@@ -46,17 +46,26 @@ Un trait `Backend` (`src/agent.rs`) sépare ce qui dépend du fournisseur de ce 
   le jeton de `claude setup-token` dans `CLAUDE_CODE_OAUTH_TOKEN`, passé à `claude` seulement (jamais en argv ni au
   journal, masqué partout). L'environnement de `claude` est vidé puis limité à `PATH HOME LANG TERM TMPDIR` et
   `DISABLE_AUTOUPDATER=1` : aucune variable `CLAUDE*` ou `ANTHROPIC*` héritée. `--sandbox none` est refusé avec ce
-  backend (bash lirait `~/.claude`).
+  backend (bash lirait `~/.claude`). Si `claude` ne démarre pas, ou ne dit plus rien pendant 120 s avant
+  `system/init` puis 30 min entre deux messages, la session s'arrête sur `claude_error` (ligne `error` avec la
+  phase, puis `summary`). La ligne d'une requête est écrite quand son message est fini (message suivant ou
+  `result`), après ses lignes `tool`, qui portent déjà son numéro de tour.
 - `api` (secours, feature cargo `api` : `cargo build --features api`) : `POST /v1/messages` avec
   `ANTHROPIC_API_KEY` (`x-api-key`). Le client ne suit aucune redirection et n'accepte une base `http://` que vers la
   boucle locale.
 
 Codex n'est pas implémenté (PRD 06 si le banc le justifie).
 
-`--sandbox docker:<conteneur>` (banc) : chaque commande devient
-`docker exec -i -w <workdir> <conteneur> timeout -s KILL <s> bash -c <commande>` ; `--workdir` est un chemin du
-conteneur, et `AGENTS.md` et l'index des skills y sont lus par le même exécuteur. Le conteneur ne reçoit que les
-commandes : ni environnement, ni proxy, ni jeton, ni binaire. `--secret` et `--allow-host` y sont refusés.
+`--sandbox docker:[<utilisateur>@]<conteneur>` (banc) : chaque commande devient
+`docker exec -i -e LEANHARNESS_EXEC=1 [-u <utilisateur>] -w <workdir> <conteneur> timeout -s KILL <s> bash -c <commande>` ;
+`--workdir` est un chemin du conteneur, et `AGENTS.md` et l'index des skills y sont lus par le même exécuteur.
+Le conteneur ne reçoit que les commandes et le marqueur `LEANHARNESS_EXEC=1` (qui permet au banc de retrouver et
+d'arrêter une commande en cours) : ni autre variable, ni proxy, ni jeton, ni binaire. `--secret` et `--allow-host`
+y sont refusés.
+
+Avec `--sandbox bwrap`, un `--workdir` ou un `--skills-dir` qui est `$HOME`, le contient ou se trouve dans
+`~/.claude` (après résolution des liens) est refusé : il serait monté après le `$HOME` vide et exposerait le login
+de Claude Code.
 
 - Contexte : prompt système court + `AGENTS.md` du workdir + index des skills (nom, description, chemin).
   Le corps d'une skill n'entre dans le contexte que si le modèle le lit avec `cat`. Ces fichiers sont lus côté

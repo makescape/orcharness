@@ -36,9 +36,10 @@ options:
   --base-url <url>        api only: base URL (default $ANTHROPIC_BASE_URL, else https://api.anthropic.com)
   --sandbox <kind>        where bash runs: bwrap (default: namespaces, read-only system dirs, workdir
                           the only writable host path, network only through the egress proxy);
-                          none (api only: on the host, same proxy, no isolation); docker:<container>
-                          (each command through `docker exec` in that running container, --workdir
-                          being a path in the container; no proxy, no secret)
+                          none (api only: on the host, same proxy, no isolation);
+                          docker:[<user>@]<container> (each command through `docker exec` in that
+                          running container, as <user> if given, --workdir being a path in the
+                          container; no proxy, no secret)
   --secret <NAME=h1,h2>   the value is read from $NAME; bash only sees NAME=LEAN_SECRET_NAME and the
                           proxy swaps it for the value in credential headers of http:// requests to
                           h1, h2 (sent over HTTPS)
@@ -228,16 +229,27 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 cfg.sandbox = match value.as_str() {
                     "bwrap" => sandbox::Backend::Bwrap,
                     "none" => sandbox::Backend::None,
-                    v => match v.strip_prefix("docker:") {
-                        Some(c) if !c.is_empty() && !c.starts_with('-') => {
-                            sandbox::Backend::Docker(c.into())
+                    v => {
+                        // Each part an option-free word: `docker exec` gets them as arguments.
+                        let word = |s: &str| {
+                            !s.is_empty()
+                                && !s.starts_with('-')
+                                && s.chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || "_.:-".contains(c))
+                        };
+                        match v.strip_prefix("docker:") {
+                            Some(spec)
+                                if spec.split('@').count() <= 2 && spec.split('@').all(word) =>
+                            {
+                                sandbox::Backend::Docker(spec.into())
+                            }
+                            _ => {
+                                return Err("--sandbox: expected bwrap, none or \
+                                            docker:[<user>@]<container>"
+                                    .into());
+                            }
                         }
-                        _ => {
-                            return Err(
-                                "--sandbox: expected bwrap, none or docker:<container>".into()
-                            );
-                        }
-                    },
+                    }
                 }
             }
             "--secret" => {
@@ -340,13 +352,26 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             cfg.journal.display()
         ));
     }
+    // bwrap mounts the workdir and the skills dir after the empty $HOME: one that
+    // is $HOME, holds it, or lies in ~/.claude (the Claude login) would expose it.
+    // Canonical paths: a symlink is mounted as its target.
     let home = std::env::var_os("HOME").and_then(|h| PathBuf::from(h).canonicalize().ok());
-    if cfg.sandbox == sandbox::Backend::Bwrap && home.as_ref() == Some(&cfg.workdir) {
-        return Err(
-            "--workdir is $HOME: the sandbox would expose it whole (credentials, shell rc); \
-                    pick a project directory"
-                .into(),
-        );
+    if let (sandbox::Backend::Bwrap, Some(home)) = (&cfg.sandbox, home) {
+        let login = home.join(".claude");
+        let login = login.canonicalize().unwrap_or(login);
+        for (flag, dir) in [
+            ("--workdir", &cfg.workdir),
+            ("--skills-dir", &cfg.skills_dir),
+        ] {
+            let dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+            if home.starts_with(&dir) || dir.starts_with(&login) {
+                return Err(format!(
+                    "{flag} {}: the sandbox would expose $HOME or ~/.claude (credentials, \
+                     shell rc); pick a project directory",
+                    dir.display()
+                ));
+            }
+        }
     }
     cfg.policy = Arc::new(proxy::Policy {
         secrets: Vec::new(),
@@ -516,6 +541,44 @@ mod tests {
     }
 
     #[test]
+    fn bwrap_mounts_never_reach_the_claude_login() {
+        let home = PathBuf::from(std::env::var("HOME").unwrap());
+        // A link to $HOME is mounted as $HOME; ~/.claude and what holds $HOME likewise.
+        let link = std::env::temp_dir().join(format!("lh-home-link-{}", std::process::id()));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        let inside = home.join(".claude/skills");
+        let parent = home.parent().unwrap();
+        let tmp = std::env::temp_dir().join(format!("lh-login-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        for (flag, dir) in [
+            ("--skills-dir", link.as_path()),
+            ("--skills-dir", inside.as_path()),
+            ("--skills-dir", parent),
+            ("--workdir", link.as_path()),
+        ] {
+            let a = [
+                "run",
+                "--task",
+                "t",
+                "--journal",
+                "/tmp/lh-login.jsonl",
+                "--workdir",
+                tmp.to_str().unwrap(),
+                flag,
+                dir.to_str().unwrap(),
+            ];
+            let err = parse(&a.map(String::from)).err();
+            assert!(
+                err.as_ref().is_some_and(|e| e.contains("~/.claude")),
+                "{flag} {dir:?}: {err:?}"
+            );
+        }
+        std::fs::remove_file(&link).unwrap();
+        std::fs::remove_dir(&tmp).unwrap();
+    }
+
+    #[test]
     fn claude_backend_refuses_host_bash_and_api_options() {
         for extra in [
             &["--sandbox", "none"][..],
@@ -553,7 +616,21 @@ mod tests {
         assert_eq!(cfg.workdir, PathBuf::from("/app"));
         assert_eq!(cfg.skills_dir, PathBuf::from("/app/skills"));
         assert!(docker(&["--allow-host", "pypi.org"]).is_err());
-        assert!(parse(&args(&["--sandbox", "docker:"])).is_err());
+        for bad in [
+            "docker:",
+            "docker:-x",
+            "docker:u@",
+            "docker:a@b@c",
+            "docker:-u@c",
+            "docker:c d",
+        ] {
+            assert!(parse(&args(&["--sandbox", bad])).is_err(), "{bad}");
+        }
+        let user = parse(&args(&["--sandbox", "docker:1000:1000@trial-1"]));
+        assert_eq!(
+            user.unwrap().0.sandbox,
+            sandbox::Backend::Docker("1000:1000@trial-1".into())
+        );
     }
 
     #[test]

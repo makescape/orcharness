@@ -9,9 +9,11 @@ certificate for api.anthropic.com are made with `openssl` in a private directory
 exit; only the CA certificate (public) is written to `<ca dir>/ca.pem`. A `CONNECT` to
 api.anthropic.com:443 is answered here: TLS ends here, each request must carry
 `Authorization: Bearer <fake token>`, which becomes the real token, and goes to `upstream`
-(https://api.anthropic.com by default) without following redirects; the real token is masked
-in every response. A `CONNECT` to any other host is tunnelled unread. Plain HTTP requests are
-refused. Without the proxy credential, nothing is relayed. A request (head and body) must
+(https://api.anthropic.com by default) without following redirects, asking for an uncompressed
+body (a compressed one is refused); the real token is masked in every response. A `CONNECT` to
+any other host is tunnelled unread, to a public address only: its name is resolved here and a
+loopback, private, link-local or reserved address is refused, so the relay never opens the
+host's local or private services to the container. Plain HTTP requests are refused. Without the proxy credential, nothing is relayed. A request (head and body) must
 arrive within 60 s, its body is capped at 32 MB, at most 64 connections at once. Prints
 `listening <port>` once ready; logs no header and no body. Standard library and openssl only.
 """
@@ -20,6 +22,7 @@ import base64
 import contextlib
 import hmac
 import http.client
+import ipaddress
 import os
 import select
 import shutil
@@ -72,9 +75,22 @@ class Masker:
 
     def feed(self, data: bytes, last: bool = False) -> bytes:
         data = (self.carry + data).replace(self.secret, b"*" * len(self.secret))
-        keep = 0 if last else len(self.secret) - 1
-        self.carry = data[len(data) - keep:] if keep else b""
-        return data[:len(data) - keep] if keep else data
+        # Kept back: the last len(secret) - 1 bytes, all of a shorter chunk.
+        cut = len(data) if last else max(0, len(data) - (len(self.secret) - 1))
+        self.carry = data[cut:]
+        return data[:cut]
+
+
+def public_address(host: str, port: int):
+    """The first address `host` resolves to when it is a public one, else None."""
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return None
+    for family, _, _, _, sockaddr in infos:
+        if ipaddress.ip_address(sockaddr[0].split("%")[0]).is_global:
+            return family, sockaddr
+    return None
 
 
 def tunnel(a: socket.socket, b: socket.socket) -> None:
@@ -139,8 +155,12 @@ def handler(real: str, fake: str, proxy_auth: str, context: ssl.SSLContext, upst
             if len(body) != int(length):
                 self.close_connection = True
                 return
-            headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+            # Every case of the names replaced here goes: the upstream gets one of each.
+            headers = {k: v for k, v in self.headers.items()
+                       if k.lower() not in HOP | {"authorization", "accept-encoding"}}
             headers["Authorization"] = f"Bearer {real}"
+            # The mask reads the bytes as sent: a compressed body would hide the token.
+            headers["Accept-Encoding"] = "identity"
             kind = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
             conn = kind(target.hostname, target.port, timeout=600)
             try:
@@ -149,6 +169,9 @@ def handler(real: str, fake: str, proxy_auth: str, context: ssl.SSLContext, upst
                 resp = conn.getresponse()
             except (OSError, http.client.HTTPException) as e:
                 return self.refuse(502, f'{{"error": "relay: upstream unreachable: {type(e).__name__}"}}')
+            if (resp.getheader("Content-Encoding") or "identity").lower() != "identity":
+                conn.close()
+                return self.refuse(502, '{"error": "relay: compressed upstream body refused"}')
             # The body is streamed (server-sent events), its end marked by closing the connection.
             self.close_connection = True
             self.send_response(resp.status, resp.reason)
@@ -185,10 +208,19 @@ def handler(real: str, fake: str, proxy_auth: str, context: ssl.SSLContext, upst
                     Api(tls, self.client_address, self.server)
                     tls.close()
                 return
+            # The address checked is the one connected to: no second resolution.
+            target_address = public_address(host, int(port))
+            if target_address is None:
+                return self.refuse(403, "relay: a public destination only")
+            family, sockaddr = target_address
+            remote = socket.socket(family, socket.SOCK_STREAM)
+            remote.settimeout(30)
             try:
-                remote = socket.create_connection((host, int(port)), timeout=30)
+                remote.connect(sockaddr)
             except OSError:
+                remote.close()
                 return self.refuse(502, "relay: host unreachable")
+            remote.settimeout(None)
             self.send_response(200, "Connection Established")
             self.end_headers()
             with remote, contextlib.suppress(OSError):

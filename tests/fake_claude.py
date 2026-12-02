@@ -10,11 +10,14 @@ script.json:
   tools         tools listed in system/init (default ["mcp__lean__bash"])
   steps         in order, each one request to the "model" unless said otherwise:
                 {"command": "..."}   2 frames of one message id (the second with the full usage),
-                                     can_use_tool for mcp__lean__bash, then tools/call `bash`
+                                     can_use_tool for mcp__lean__bash, then tools/call `bash`;
+                                     with "late": a third frame of that id after the call
                 {"permission": "X"}  can_use_tool for tool X (no request)
                 {"call": "X"}        tools/call of tool X on server `lean` (no request)
                 {"text": "..."}      a final answer
+                {"hang": true}       silent from here, process alive
   result_usage  usage of the `result` event (default: the sum of the requests)
+  hang_init     never answer `initialize`
 """
 
 import json
@@ -72,6 +75,15 @@ def assistant(content, output):
         send({"type": "assistant", "parent_tool_use_id": None, "session_id": "S1", "message": frame})
     for key in totals:
         totals[key] += usage.get(key, output if key == "output_tokens" else 0)
+    return frame
+
+
+def late(frame, text, output):
+    """A frame of the same request sent after its tool call: more text, final usage."""
+    totals["output_tokens"] += output - frame["usage"]["output_tokens"]
+    frame = {**frame, "content": [{"type": "text", "text": text}],
+             "usage": {**frame["usage"], "output_tokens": output}}
+    send({"type": "assistant", "parent_tool_use_id": None, "session_id": "S1", "message": frame})
 
 
 def call(name, arguments):
@@ -106,11 +118,15 @@ def play(prompt):
             break
         if "command" in step:
             arguments = {"command": step["command"]}
-            assistant([{"type": "tool_use", "id": "tu", "name": "mcp__lean__bash", "input": arguments}], 20)
+            frame = assistant([{"type": "tool_use", "id": "tu", "name": "mcp__lean__bash", "input": arguments}], 20)
             answer = ask({"subtype": "can_use_tool", "tool_name": "mcp__lean__bash", "input": arguments,
                           "tool_use_id": "tu"})
             log({"permission_answer": answer["response"]})
             call("bash", arguments)
+            if "late" in step:
+                late(frame, step["late"], 70)
+        elif "hang" in step:
+            threading.Event().wait()
         elif "permission" in step:
             answer = ask({"subtype": "can_use_tool", "tool_name": step["permission"], "input": {},
                           "tool_use_id": "tx"})
@@ -125,6 +141,8 @@ def play(prompt):
 def on_request(request_id, request):
     if request["subtype"] == "initialize":
         log({"initialize": request})
+        if SCRIPT.get("hang_init"):
+            return
         if request.get("sdkMcpServers"):
             log({"mcp_initialize": mcp({"jsonrpc": "2.0", "id": 0, "method": "initialize",
                                         "params": {"protocolVersion": "2025-11-25"}})})

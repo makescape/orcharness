@@ -34,7 +34,8 @@ commun du PRD 00, puis un rapport Markdown.
    deux bras.
 5. Le dossier `tbench/` de termorcharness au commit `fad3b739` (v0.2.4, `TERMORCH_TBENCH`), par exemple
    `git worktree add /tmp/termorch-fad3b739 fad3b739` dans le dépôt termorcharness, et le binaire Linux
-   `termorcharness` de ce commit (`TERMORCH_BIN`, voir la docstring de son adaptateur).
+   `termorcharness` de ce commit (`TERMORCH_BIN`, voir la docstring de son adaptateur). `compare.sh` vérifie que
+   `TERMORCH_TBENCH` est une copie de travail git à ce commit, sans modification de `tbench/`.
 6. Étape 0, avant un premier passage complet : un essai manuel sur une tâche (`ONLY=<tâche>`) montre que Claude Code
    de la version du contrat accepte, dans le conteneur, le proxy et le jeton factice. En cas d'échec, le bras
    termorcharness est collecté à part comme au PRD 04 et le rapport le dit.
@@ -61,15 +62,15 @@ l'hôte) sont facultatifs. Les jobs Harbor, journaux et résultats vont dans `.w
 avec le même nom de job reprend après un arrêt : un bras dont le job Harbor existe (`.work/bench/jobs/<job>-<bras>`)
 n'est pas rejoué, seulement collecté. Le premier lancement enregistre le contrat effectif du job
 (`.work/bench/<job>/contract.txt` : paramètres de `contract.env`, dont `AUTH`, `LEAN_BACKEND` et `CLAUDE_VERSION`,
-`SETUP`, empreinte SHA-256 du binaire leanharness, liste des tâches) ; une reprise qui en change un terme (autre
-`ONLY`, autre binaire, autre version de Claude Code) est refusée avec la différence, tout comme un job leanharness qui a des essais sans contrat
+`SETUP`, empreintes SHA-256 des binaires leanharness et termorcharness, liste des tâches) ; une reprise qui en
+change un terme (autre `ONLY`, autre binaire, autre version de Claude Code) est refusée avec la différence, tout comme un job leanharness qui a des essais sans contrat
 ou un bras qui a des essais hors de la liste des tâches. Le job termorcharness est vérifié essai par essai
 (`bench_results.py check`, sur la configuration que Harbor enregistre dans chaque `result.json`) : agent
 (`termorch_oauth_agent:TermorchOauthAgent`), modèle, `engine=claude`, `claude_auth=oauth`, `max_tool_calls`,
 `turn_timeout`, `claude_version`, multiplicateurs de temps, aucun autre réglage de l'adaptateur (`effort`,
 `flags`... ; seuls `bin_dir` et `relay` sont libres), un seul essai par
 tâche et le même `task_checksum` que l'essai leanharness de la tâche ; un écart arrête le script. Le
-binaire termorcharness utilisé n'y figure pas et n'est donc pas vérifié. Si ce job n'a pas un essai pour chaque tâche (Harbor interrompu), le script
+binaire termorcharness n'y figure pas : son empreinte est celle du contrat du job. Si ce job n'a pas un essai pour chaque tâche (Harbor interrompu), le script
 s'arrête en listant les tâches manquantes : supprimer ce dossier et relancer pour rejouer le bras.
 
 Reproductibilité (critère du PRD 04, ±1 tâche) entre deux lancements du même harness sur le même ensemble de
@@ -99,7 +100,7 @@ de leanharness : `end_turn`, `max_tool_calls`, `api_error`... ; `null` pour term
 | --- | --- | --- |
 | `turns` | ligne `summary`, sinon lignes `assistant` (requêtes au modèle) | événements `engine.claude.request` |
 | jetons | ligne `summary` (réconciliée avec le `result` de Claude Code), sinon somme des lignes `assistant` (essai coupé) | somme de `budget.usage` (`cacheWrite` + `cacheWriteLong` pour l'écriture) |
-| `cost_usd` | jetons aux prix de termorcharness (Opus 5.5 : 4 / 0,20 / 5 / 20 $ par million) | dernier `budget.usage` si tarifé |
+| `cost_usd` | jetons aux prix de termorcharness (Opus 5.5 : entrée 4, cache lu 0,20, cache écrit 5 (5 min) ou 8 (1 h), sortie 20 $ par million ; écritures d'une heure : `cache_write_1h_tokens` des requêtes, ou du `result` s'il en compte plus) | dernier `budget.usage` si tarifé |
 | `tool_errors` | lignes `tool` avec `is_error` (code non nul ou timeout) | cellules `kernel.result` dont le statut n'est pas `ok` (exception Python) : pas la même mesure, le rapport le dit |
 | `duration_s` | `agent_execution` de Harbor | idem |
 
@@ -123,16 +124,28 @@ par tâche réussie, médiane et p90 (rang le plus proche) des tours, jetons, co
 
 ## Secrets
 
-Un seul secret : le jeton `claude setup-token` de `CLAUDE_CODE_OAUTH_TOKEN`, sur l'hôte. `compare.sh` retire de son
-environnement toute autre variable `CLAUDE*` ou `ANTHROPIC_*` et n'affiche jamais le jeton.
+Un seul secret : le jeton `claude setup-token` de `CLAUDE_CODE_OAUTH_TOKEN`, sur l'hôte. `compare.sh` le retire de
+son environnement, avec toute autre variable `CLAUDE*` ou `ANTHROPIC_*`, et n'affiche jamais le jeton. Aucun des
+deux Harbor ne l'a dans son environnement : Harbor transmet le sien à `docker compose`, et le fichier compose d'une
+tâche pourrait l'interpoler dans le conteneur.
 
 leanharness : l'adaptateur est un agent externe. leanharness tourne sur l'hôte avec le backend `claude` et
-`--sandbox docker:<conteneur de la tâche>` ; le jeton passe de l'environnement de Harbor à leanharness, qui se relance
-sans lui et ne le donne qu'à `claude`. Seules les commandes bash du modèle entrent dans le conteneur
-(`docker exec ... timeout -s KILL <s> bash -c <commande>`), avec la lecture d'`AGENTS.md` et des skills : ni jeton,
-ni relais, ni binaire leanharness, ni Claude Code. Le conteneur est trouvé par son nom d'hôte (par défaut l'identifiant
-court du conteneur), vérifié par `docker inspect` ; le journal est écrit directement dans le dossier de logs de
-l'essai, hors du conteneur, donc hors d'atteinte du modèle.
+`--sandbox docker:<utilisateur>@<conteneur de la tâche>`. Le jeton est écrit par `compare.sh` dans un fichier 0600
+d'un dossier privé (`.work/bench/<job>/.token.*`, hors de tout montage, supprimé à la sortie) ; Harbor ne reçoit
+que son chemin (`LEANHARNESS_TOKEN_FILE`), l'adaptateur le lit et le passe à leanharness seul, qui se relance sans
+lui et ne le donne qu'à `claude`. L'adaptateur refuse de démarrer si le jeton est dans l'environnement de Harbor.
+Seules les commandes bash du modèle entrent dans le conteneur (`docker exec ... timeout -s KILL <s> bash -c
+<commande>`), avec la lecture d'`AGENTS.md` et des skills (tâches avec `skills_dir` : l'adaptateur déclare la
+capacité `skills`) : ni jeton, ni relais, ni binaire leanharness, ni Claude Code. Le conteneur est le service
+`main` du projet Compose de l'essai (identifiant de session de Harbor), trouvé par ses étiquettes puis prouvé : un
+fichier aléatoire écrit par l'exec de Harbor doit se relire par `docker exec` dans ce conteneur. Les commandes
+tournent avec l'utilisateur (`id -u:id -g`) et le dossier de l'exec de Harbor (`agent.user` de la tâche). Le journal
+est écrit directement dans le dossier de logs de l'essai ; ce dossier est monté dans le conteneur, donc
+`leanharness.txt` et le journal y sont créés de façon exclusive (`O_EXCL`, sans suivre de lien) : une entrée
+laissée là par la tâche fait échouer l'essai au lieu d'écraser un fichier de l'hôte. Quand Harbor annule l'essai
+(limite de temps), l'adaptateur tue leanharness et son `claude` (un groupe de processus), puis, dans le conteneur,
+le groupe de processus de chaque commande encore en cours (marquée `LEANHARNESS_EXEC=1`), et attend la fin de cet
+arrêt avant de laisser l'annulation continuer (le résultat est noté dans `agent/leanharness.txt`).
 
 termorcharness : l'adaptateur épinglé (`fad3b739`) fait tourner Claude Code dans le conteneur et lui passe
 `CLAUDE_CODE_OAUTH_TOKEN` par l'environnement de l'exec. `termorch_oauth_agent.py` (sous-classe, sans modifier
@@ -143,8 +156,12 @@ pas ces deux variables. Harbor est lancé pour ce bras sans le vrai jeton, et l'
 le voit. `oauth_relay.py` tourne sur l'hôte avec le vrai jeton : au démarrage, `openssl` crée une CA et un certificat
 pour `api.anthropic.com` dans un dossier privé, supprimé à l'arrêt (seul le certificat public de la CA est écrit
 dans `.work/bench/<job>/relay/ca.pem`). Un `CONNECT` vers `api.anthropic.com:443` est terminé en TLS par le relais :
-chaque requête doit porter le jeton factice, remplacé par le vrai, sans suivre de redirection, et le vrai jeton est
-masqué dans les réponses. Tout autre hôte est tunnelé sans être lu. Sans l'identifiant de proxy, rien n'est
+chaque requête doit porter le jeton factice, remplacé par le vrai (un seul en-tête `Authorization` part, quelle que
+soit la casse reçue), sans suivre de redirection ; le relais demande un corps non compressé et refuse (502) une
+réponse compressée, et le vrai jeton est masqué dans les réponses, même coupé entre deux lectures. Tout autre hôte
+est tunnelé sans être lu, vers une adresse publique seulement : le nom est résolu par le relais et une adresse de
+boucle locale, privée, de lien local ou réservée est refusée (403), puis la connexion part vers l'adresse
+vérifiée. Le conteneur n'atteint donc par le relais aucun service local ou privé de l'hôte. Sans l'identifiant de proxy, rien n'est
 relayé ; une requête doit arriver en entier sous 60 s (32 Mo au plus), 64 connexions au plus. Aucun en-tête ni corps
 n'est journalisé.
 
@@ -154,11 +171,21 @@ n'est journalisé.
   relais, le temps du lancement ; le vrai jeton n'y entre jamais. Même limite que le relais de clé du PRD 04.
 - Non vérifié ici (étape 0 ci-dessus) : que Claude Code de la version du contrat accepte, dans le conteneur, le proxy
   avec identifiant (`http://<utilisateur>:<mot de passe>@...`), la CA de `NODE_EXTRA_CA_CERTS` et le jeton factice.
-- Non vérifié ici : un vrai `harbor run` (Harbor n'est pas installé sur la machine de développement), en particulier
-  le nom d'hôte des conteneurs de Harbor (un service compose avec `hostname:` ferait échouer la recherche du
-  conteneur, essai classé en erreur d'infrastructure) et le fait que Harbor ne transmette pas son environnement
-  (donc le jeton, pour le bras leanharness) aux conteneurs. Les adaptateurs sont testés contre des substituts de
-  Harbor, une tâche simulée, un faux `docker`, un faux `claude` et le vrai relais vers une API simulée.
+- Non vérifié ici : un vrai `harbor run` (Harbor n'est pas lisible depuis la machine de développement), en
+  particulier le nom du projet Compose (l'identifiant de session de Harbor, en minuscules, `.` remplacé par `-`)
+  et le service `main`. Une erreur de l'un ou de l'autre fait échouer l'installation de l'agent (aucun conteneur
+  trouvé, ou preuve par fichier non relue) : l'essai est classé en erreur d'infrastructure, jamais exécuté dans un
+  autre conteneur. Les adaptateurs sont testés contre des substituts de Harbor, une tâche simulée, un faux
+  `docker`, un faux `claude` et le vrai relais vers une API simulée.
+- Fichier compose d'une tâche : le banc empêche seulement qu'il interpole le jeton depuis l'environnement de Harbor.
+  Un fichier compose peut monter n'importe quel chemin de l'hôte (`~/.claude` compris) : les définitions de tâches
+  du corpus sont tenues pour sûres sur ce point, comme pour le bras termorcharness.
+- Relais OAuth : un tunnel vers une adresse publique reste ouvert à tout port, comme le réseau du conteneur
+  lui-même ; la vérification ne porte que sur ce que le relais ajouterait (l'accès aux services de l'hôte et des
+  réseaux privés). Le relais ne lit pas le contenu de ces tunnels.
+- Arrêt à l'annulation : `timeout` de GNU mène son propre groupe de processus ; un `timeout` sans ce comportement
+  (busybox) n'est tué que lui-même. Un processus que le modèle a détaché de ce groupe (`setsid`) survit, comme à
+  l'expiration du `timeout` de la commande.
 
 - Effort : ni leanharness ni termorcharness (lancé sans `--claude-effort`) ne règlent l'effort : chacun garde la
   valeur par défaut de Claude Code.

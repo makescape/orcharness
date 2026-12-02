@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from contextlib import closing
@@ -76,7 +77,13 @@ def install_stubs() -> None:
 
     for name in ("harbor", "harbor.agents", "harbor.environments", "harbor.models", "harbor.models.agent"):
         module(name)
+    class AgentCapabilities:
+        def __init__(self, skills=False, mcp_servers=False):
+            self.skills, self.mcp_servers = skills, mcp_servers
+
+    BaseAgent.capabilities = AgentCapabilities()
     module("harbor.agents.base", BaseAgent=BaseAgent)
+    module("harbor.agents.capabilities", AgentCapabilities=AgentCapabilities)
     module("harbor.environments.base", BaseEnvironment=object)
     module("harbor.models.agent.context", AgentContext=types.SimpleNamespace)
     module("termorcharness_agent", TermorcharnessAgent=TermorcharnessAgent)
@@ -102,14 +109,16 @@ class PureParts(unittest.TestCase):
         args = agent.launch_args(binary=Path("/opt/lh/leanharness"), task_file=Path("/tmp/x/task.md"),
                                  journal=Path("/logs/t/leanharness.jsonl"), model="claude-opus-5-5",
                                  max_tool_calls=7, cache=False, skills_dir="/skills", container="c" * 64,
-                                 workdir="/app")
+                                 workdir="/app", user="1000:1000")
         command = " ".join(args)
         self.assertIn("run --backend claude --task-file /tmp/x/task.md", command)
         # The tool-call limit binds, as termorcharness's: one request more is never reached.
         self.assertIn("--max-tool-calls 7 --max-turns 8", command)
-        self.assertIn(f"--sandbox docker:{'c' * 64} --workdir /app", command)
-        self.assertIn("--no-cache", command)
+        self.assertIn(f"--sandbox docker:1000:1000@{'c' * 64} --workdir /app", command)
+        self.assertIn("--no-cache --skills-dir /skills", command)
         self.assertNotIn("api", args)
+        # Harbor refuses a task with skills to an agent that does not declare them.
+        self.assertTrue(agent.LeanharnessAgent.capabilities.skills)
 
     def test_the_default_gateway_is_read_from_the_route_table(self):
         route = "Iface\tDestination\tGateway\tFlags\neth0\t000011AC\t00000000\t0001\neth0\t00000000\t010011AC\t0003\n"
@@ -127,6 +136,33 @@ class PureParts(unittest.TestCase):
         masker = oauth_relay.Masker(b"SECRET")
         out = masker.feed(b"a SEC") + masker.feed(b"RET b SE") + masker.feed(b"CRET", last=True)
         self.assertEqual(out, b"a ****** b ******")
+        # Chunks shorter than the secret: every cut, nothing of it gets out before it is whole.
+        text = b"xx SECRET yy SECRET"
+        for size in (1, 2, 3, 5):
+            masker, out = oauth_relay.Masker(b"SECRET"), b""
+            for i in range(0, len(text), size):
+                out += masker.feed(text[i:i + size])
+                self.assertNotIn(b"SECR", out)
+            out += masker.feed(b"", last=True)
+            self.assertEqual(out, b"xx ****** yy ******", size)
+
+    def test_relay_tunnels_reach_public_addresses_only(self):
+        for host in ("127.0.0.1", "localhost", "10.1.2.3", "192.168.1.1", "172.17.0.1", "169.254.169.254",
+                     "::1", "fd00::1", "0.0.0.0", "no-such-host.invalid"):
+            self.assertIsNone(oauth_relay.public_address(host, 443), host)
+        family, sockaddr = oauth_relay.public_address("1.1.1.1", 443)
+        self.assertEqual((family, sockaddr), (socket.AF_INET, ("1.1.1.1", 443)))
+
+    def test_cost_prices_one_hour_cache_writes_apart(self):
+        # 1 M written, 400 k of them for one hour: 0.6 * 5 + 0.4 * 8.
+        self.assertAlmostEqual(bench_results.cost_usd("claude-opus-5-5", 0, 0, 1_000_000, 0, 400_000), 6.2)
+        lines = [{"role": "assistant", "cache_write_tokens": 100, "cache_write_1h_tokens": 60},
+                 {"role": "assistant", "cache_write_tokens": 50}]
+        self.assertEqual(bench_results.lean_totals(lines)["cache_write_1h_tokens"], 60)
+        # The result counted more one-hour writes than the frames seen; the summary, more writes.
+        lines += [{"role": "result", "usage": {"cache_creation": {"ephemeral_1h_input_tokens": 120}}},
+                  {"role": "summary", "cache_write_tokens": 200}]
+        self.assertEqual(bench_results.lean_totals(lines)["cache_write_1h_tokens"], 120)
 
     def test_a_task_played_twice_is_refused(self):
         twice = [line("leanharness", "t0", False, 1), line("leanharness", "t0", True, 1)]
@@ -372,6 +408,9 @@ def write_result(trial: Path, task: str, agent_name: str, reward: float, agent_r
 class LocalEnvironment:
     """The task container, played by bash in `workdir`; uploads are plain copies."""
 
+    # Harbor's trial session: the Compose project of the trial's containers.
+    session_id = "hello-sim__abc1234"
+
     def __init__(self, workdir: Path):
         self.workdir = workdir
         self.envs = []
@@ -388,21 +427,28 @@ class LocalEnvironment:
         shutil.copy(source, target)
 
 
-# A stand-in `docker` on the host: `inspect` names a container, `exec` runs the command locally in -w.
+# A stand-in `docker` on the host, logging its calls: `ps` lists one container, `exec` runs the
+# command locally in -w with the -e variables (-u is the user's own here).
 FAKE_DOCKER = """#!/bin/bash
+printf '%s\\n' "$*" >> "$(dirname "$0")/docker.log"
 case "$1" in
-  inspect) printf '%064d\\n' 7 ;;
-  exec) [ "$2 $3" = "-i -w" ] || exit 99; cd "$4" && shift 5 && exec "$@" ;;
+  ps) printf '%064d\\n' 7 ;;
+  exec)
+    shift; vars=(); dir=.
+    while [ "${1#-}" != "$1" ]; do
+      case "$1" in -i) shift ;; -u) shift 2 ;; -w) dir=$2; shift 2 ;; -e) vars+=("$2"); shift 2 ;; *) exit 97 ;; esac
+    done
+    shift
+    cd "$dir" && exec env ${vars[@]+"${vars[@]}"} "$@" ;;
   *) exit 98 ;;
 esac
 """
 
 
 class SimulatedTask(unittest.TestCase):
-    def play(self, steps, max_tool_calls):
-        """One trial of the simulated task: the adapter's setup, run and post-run steps, with
-        leanharness on the host, `docker exec` played locally and the fake `claude`.
-        Returns (root, job, trial, workdir, context)."""
+    def prepare(self, steps, max_tool_calls):
+        """The adapter after its setup, with leanharness on the host, `docker exec` played locally
+        and the fake `claude`. Returns (lean, environment, root, job, trial, workdir)."""
         binary = Path(os.environ.get("LEANHARNESS_BIN", REPO / "target" / "debug" / "leanharness"))
         self.assertTrue(binary.is_file(), f"{binary} absent : lancer `cargo build` d'abord")
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -416,16 +462,75 @@ class SimulatedTask(unittest.TestCase):
         shutil.copy(REPO / "tests" / "fake_claude.py", root / "claude" / "claude")
         (root / "claude" / "script.json").write_text(json.dumps({"steps": steps}))
         (root / "home" / ".claude" / ".credentials.json").write_text(CREDENTIALS)
+        token = root / "token"
+        token.write_text(REAL_TOKEN)
+        token.chmod(0o600)
         self.enterContext(mock.patch.dict(os.environ, {
             "PATH": f"{root / 'bin'}:{os.environ['PATH']}", "HOME": str(root / "home"),
-            "LEANHARNESS_CLAUDE": str(root / "claude" / "claude"), "CLAUDE_CODE_OAUTH_TOKEN": REAL_TOKEN,
+            "LEANHARNESS_CLAUDE": str(root / "claude" / "claude"), "LEANHARNESS_TOKEN_FILE": str(token),
         }))
+        os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
         lean = agent.LeanharnessAgent(logs_dir=trial / "agent", model_name="anthropic/claude-opus-5-5",
                                       bin_dir=str(root / "bin"), max_tool_calls=max_tool_calls)
         environment = LocalEnvironment(workdir)
-        context = types.SimpleNamespace()
         asyncio.run(lean.setup(environment))
-        self.assertEqual((lean.container, lean.workdir), ("0" * 63 + "7", str(workdir)))
+        self.assertEqual((lean.container, lean.user, lean.workdir),
+                         ("0" * 63 + "7", f"{os.getuid()}:{os.getgid()}", str(workdir)))
+        # The container is the trial's Compose `main` service, proved by a file read back.
+        calls = (root / "bin" / "docker.log").read_text().splitlines()
+        self.assertIn("label=com.docker.compose.project=hello-sim__abc1234", calls[0])
+        self.assertIn("label=com.docker.compose.service=main", calls[0])
+        self.assertRegex(calls[1], r"^exec -u 0 0{63}7 cat /tmp/\.leanharness-[0-9a-f]{32}$")
+        self.assertFalse(list(Path("/tmp").glob(".leanharness-*")))
+        return lean, environment, root, job, trial, workdir
+
+    def test_the_token_never_enters_harbor_and_the_logs_are_never_followed(self):
+        lean, environment, root, _, trial, _ = self.prepare([], 1)
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": REAL_TOKEN}):
+            with self.assertRaisesRegex(RuntimeError, "LEANHARNESS_TOKEN_FILE"):
+                asyncio.run(lean.run("t", environment, types.SimpleNamespace()))
+        # A link the task left in its logs directory (mounted in the container) is never opened.
+        victim = root / "victim"
+        victim.write_text("kept")
+        (trial / "agent").mkdir(parents=True, exist_ok=True)
+        (trial / "agent" / "leanharness.txt").symlink_to(victim)
+        with self.assertRaises(FileExistsError):
+            asyncio.run(lean.run("t", environment, types.SimpleNamespace()))
+        self.assertEqual(victim.read_text(), "kept")
+
+    def test_a_cancelled_trial_stops_its_command_in_the_container(self):
+        lean, environment, root, _, trial, workdir = self.prepare([{"command": "echo $$ > pid; exec sleep 60"}], 5)
+
+        async def cancel_while_running():
+            run = asyncio.create_task(lean.run("t", environment, types.SimpleNamespace()))
+            for _ in range(300):
+                if (workdir / "pid").is_file() and (workdir / "pid").read_text().strip():
+                    break
+                await asyncio.sleep(0.1)
+            run.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await run
+
+        asyncio.run(cancel_while_running())
+        pid = int((workdir / "pid").read_text())
+        for _ in range(50):
+            try:
+                if Path(f"/proc/{pid}/stat").read_text().split(")")[1].split()[0] == "Z":
+                    break
+            except FileNotFoundError:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail(f"the command {pid} still runs after the cancellation")
+        self.assertIn("in the container: stopped 1 (exit 0)", (trial / "agent" / "leanharness.txt").read_text())
+        calls = (root / "bin" / "docker.log").read_text()
+        self.assertIn(f"exec -i -e LEANHARNESS_EXEC=1 -u {os.getuid()}:{os.getgid()} -w {workdir} ", calls)
+
+    def play(self, steps, max_tool_calls):
+        """One trial of the simulated task: the adapter's setup, run and post-run steps.
+        Returns (root, job, trial, workdir, context)."""
+        lean, environment, root, job, trial, workdir = self.prepare(steps, max_tool_calls)
+        context = types.SimpleNamespace()
         asyncio.run(lean.run("Create hello.txt containing hello.", environment, context))
         lean.populate_context_post_run(context)
         # The container never gets the token: no exec carries an environment.
@@ -459,7 +564,7 @@ class SimulatedTask(unittest.TestCase):
         to_model = json.dumps([e for e in log if "received" in e])
         self.assertNotIn(REAL_TOKEN, to_model)
         for path in root.rglob("*"):
-            if path.is_file() and "claude" not in path.parts[-2:] and path.name != "leanharness":
+            if path.is_file() and "claude" not in path.parts[-2:] and path.name not in ("leanharness", "token"):
                 self.assertNotIn(REAL_TOKEN.encode(), path.read_bytes(), path)
 
         [row] = bench_results.collect("leanharness", job)
@@ -482,13 +587,20 @@ class Upstream(BaseHTTPRequestHandler):
     """api.anthropic.com stand-in: records the Authorization header and echoes it back."""
 
     seen: list = []
+    encodings: list = []
 
     def do_POST(self):  # noqa: N802
         self.rfile.read(int(self.headers["Content-Length"]))
         auth = self.headers.get("Authorization")
         Upstream.seen.append(auth)
+        Upstream.encodings.append(self.headers.get_all("Accept-Encoding"))
+        # Every Authorization header, whatever its case, must be the relay's single one.
+        if len(self.headers.get_all("Authorization") or []) != 1:
+            Upstream.seen.append("duplicate Authorization")
         reply = json.dumps({"echo": auth}).encode()
         self.send_response(200)
+        if self.path == "/gzip":
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(reply)))
         self.end_headers()
         self.wfile.write(reply)
@@ -515,7 +627,7 @@ except urllib.error.HTTPError as e:
 
 class OauthRelay(unittest.TestCase):
     def start(self):
-        Upstream.seen = []
+        Upstream.seen, Upstream.encodings = [], []
         upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
         certs = Path(self.enterContext(tempfile.TemporaryDirectory()))
         oauth_relay.make_certs(certs)
@@ -577,9 +689,13 @@ class OauthRelay(unittest.TestCase):
                 conn.sendall(conn.recv(100).upper())
         threading.Thread(target=answer, daemon=True).start()
         auth = "Basic " + __import__("base64").b64encode(PROXY_AUTH.encode()).decode()
-        with socket.create_connection(("127.0.0.1", relay.server_port), timeout=10) as conn:
-            conn.sendall(f"CONNECT 127.0.0.1:{echo.getsockname()[1]} HTTP/1.1\r\n"
-                         f"Proxy-Authorization: {auth}\r\n\r\n".encode())
+        connect = f"CONNECT 127.0.0.1:{echo.getsockname()[1]} HTTP/1.1\r\nProxy-Authorization: {auth}\r\n\r\n"
+        # A host-local destination is refused; a public one (the echo server, said public) is tunnelled.
+        self.assertTrue(self.raw(relay, connect.encode()).startswith(b"HTTP/1.1 403"))
+        public = (socket.AF_INET, ("127.0.0.1", echo.getsockname()[1]))
+        with mock.patch.object(oauth_relay, "public_address", return_value=public), \
+                socket.create_connection(("127.0.0.1", relay.server_port), timeout=10) as conn:
+            conn.sendall(connect.encode())
             self.assertTrue(conn.recv(4096).startswith(b"HTTP/1.1 200"))
             conn.sendall(b"opaque")
             self.assertEqual(conn.recv(100), b"OPAQUE")
@@ -593,6 +709,33 @@ class OauthRelay(unittest.TestCase):
                             b"Authorization: Bearer sk-ant-oat01-other\r\nContent-Length: 2\r\n\r\n{}")
                 self.assertTrue(tls.recv(4096).startswith(b"HTTP/1.1 401"))
         self.assertEqual(Upstream.seen, [])
+
+    def api_request(self, relay, certs, head: bytes) -> bytes:
+        """One request inside the TLS session for api.anthropic.com; the whole answer."""
+        auth = "Basic " + __import__("base64").b64encode(PROXY_AUTH.encode()).decode()
+        with socket.create_connection(("127.0.0.1", relay.server_port), timeout=10) as conn:
+            conn.sendall(f"CONNECT api.anthropic.com:443 HTTP/1.1\r\nProxy-Authorization: {auth}\r\n\r\n".encode())
+            self.assertTrue(conn.recv(4096).startswith(b"HTTP/1.1 200"))
+            context = ssl.create_default_context(cafile=certs / "ca.pem")
+            with context.wrap_socket(conn, server_hostname="api.anthropic.com") as tls:
+                tls.sendall(head + b"Content-Length: 2\r\n\r\n{}")
+                answer = b""
+                while chunk := tls.recv(4096):
+                    answer += chunk
+                return answer
+
+    def test_the_relay_sends_one_authorization_and_reads_uncompressed_bodies_only(self):
+        relay, certs = self.start()
+        head = (b"POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\n"
+                b"authorization: Bearer " + FAKE_TOKEN.encode() + b"\r\nAccept-Encoding: gzip, br\r\n")
+        answer = self.api_request(relay, certs, head)
+        self.assertTrue(answer.startswith(b"HTTP/1.1 200"), answer)
+        self.assertNotIn(REAL_TOKEN.encode(), answer)
+        self.assertEqual((Upstream.seen, Upstream.encodings), ([f"Bearer {REAL_TOKEN}"], [["identity"]]))
+        # An upstream that compresses anyway: its body is never passed on unmasked.
+        answer = self.api_request(relay, certs, head.replace(b"/v1/messages", b"/gzip"))
+        self.assertTrue(answer.startswith(b"HTTP/1.1 502"), answer)
+        self.assertNotIn(REAL_TOKEN.encode(), answer)
 
     def test_the_relay_refuses_to_start_without_its_secrets_and_never_prints_them(self):
         env = {"PATH": os.environ["PATH"], "CLAUDE_CODE_OAUTH_TOKEN": REAL_TOKEN,
@@ -610,8 +753,13 @@ def stub_bin(tmp: Path) -> Path:
     bin_dir = tmp / "bin"
     bin_dir.mkdir()
     harbor = (f'#!/bin/sh\n[ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] && t=token || t=none\n'
-              f'[ -n "$LEANHARNESS_FAKE_TOKEN" ] && f=fake || f=none\necho "$t $f $*" >> {tmp}/calls\n')
+              f'[ -n "$LEANHARNESS_FAKE_TOKEN" ] && f=fake || f=none\n'
+              f'[ -s "$LEANHARNESS_TOKEN_FILE" ] && k=file || k=none\necho "$t $f $k $*" >> {tmp}/calls\n')
+    commit = next(line.split("=", 1)[1] for line in (HERE / "contract.env").read_text().splitlines()
+                  if line.startswith("TERMORCH_COMMIT="))
     scripts = {"harbor": harbor, "leanharness": "#!/bin/sh\nexit 0\n", "termorcharness": "#!/bin/sh\nexit 0\n",
+               # termorcharness's sources at the pinned commit, unmodified.
+               "git": f'#!/bin/sh\ncase "$*" in *rev-parse*) echo {commit} ;; esac\n',
                "claude": '#!/bin/sh\necho "2.1.319 (Claude Code)"\n'}
     for name, text in scripts.items():
         (bin_dir / name).write_text(text)
@@ -648,6 +796,8 @@ class DryRun(unittest.TestCase):
                       done.stdout)
         self.assertIn("tâche cad-model absente", done.stdout)
         self.assertIn("TERMORCH_TBENCH", done.stdout)
+        # Sources outside a checkout of the pinned commit are not the reference.
+        self.assertIn("TERMORCH_TBENCH : révision inconnue", done.stdout)
 
 
 class JobContract(unittest.TestCase):
@@ -693,9 +843,12 @@ class JobContract(unittest.TestCase):
         calls = (tmp / "calls").read_text().splitlines()
         lean_call = next(c for c in calls if "leanharness_agent" in c)
         term_call = next(c for c in calls if "termorch_oauth_agent" in c)
-        # leanharness's Harbor has the token (leanharness runs on the host); termorcharness's has the fake only.
-        self.assertTrue(lean_call.startswith("token none "), lean_call)
-        self.assertTrue(term_call.startswith("none fake "), term_call)
+        # Neither Harbor has the token in its environment (Docker Compose reads it): leanharness's gets
+        # the file its adapter reads, termorcharness's the fake token only.
+        self.assertTrue(lean_call.startswith("none none file "), lean_call)
+        self.assertTrue(term_call.startswith("none fake none "), term_call)
+        self.assertFalse(list((tmp / "work/essai").glob(".token.*")), "token file left behind")
+        self.assertIn("TERMORCH_SHA256=", contract)
         self.assertRegex(term_call, r"--ak relay=[1-9][0-9]* ")
         relay = tmp / "work/essai/relay"
         self.assertEqual(os.listdir(relay), ["ca.pem"])

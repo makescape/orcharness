@@ -171,10 +171,21 @@ impl Harness<'_> {
 
     /// Journal one request to the model and add its tokens to the totals.
     /// `usage` holds the Messages API fields; `extra` is merged in the line.
+    #[cfg(feature = "api")]
     pub fn request(&mut self, usage: &Value, extra: Value) -> Result<(), String> {
+        let turn = self.next_turn();
+        self.log_request(turn, usage, extra)
+    }
+
+    /// Open the next turn: tool and proxy lines from here carry its number.
+    pub fn next_turn(&mut self) -> u32 {
         self.totals.turns += 1;
-        let turn = self.totals.turns;
-        self.journal.lock().unwrap().turn = turn;
+        self.journal.lock().unwrap().turn = self.totals.turns;
+        self.totals.turns
+    }
+
+    /// Journal the request of `turn` (from `next_turn`), possibly after its tool calls.
+    pub fn log_request(&mut self, turn: u32, usage: &Value, extra: Value) -> Result<(), String> {
         let tokens = |k: &str| usage[k].as_u64().unwrap_or(0);
         let t = &mut self.totals;
         t.input_tokens += tokens("input_tokens");

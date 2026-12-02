@@ -1,35 +1,62 @@
 """Harbor agent: leanharness on a Terminal-Bench task, run on the host (PRD 05).
 
-    CLAUDE_CODE_OAUTH_TOKEN=... PYTHONPATH=bench harbor run -d terminal-bench/terminal-bench@4.1.0 \\
+    LEANHARNESS_TOKEN_FILE=<0600 file holding the token> PYTHONPATH=bench harbor run -d terminal-bench/terminal-bench@4.1.0 \\
         -a leanharness_agent:LeanharnessAgent -m anthropic/claude-opus-5-5 \\
         --ak bin_dir=<dir holding the leanharness binary> --ak max_tool_calls=300
 
 An external agent: leanharness runs on the host with its default backend (`claude -p` on the
 operator's Claude subscription) and `--sandbox docker:<task container>`, so only its bash
 commands enter the container, through `docker exec`. The container never gets the token, the
-binary, Claude Code or a relay. The token (`claude setup-token`) is read from this process's
-environment and handed to leanharness alone, which passes it to `claude` alone; without it,
-`claude` uses the host's login. The task's instruction goes in a file (never on a command
-line, where a model's `pkill -f` would match it); the journal is written straight to the
-trial's logs directory, which Harbor keeps as the trial's `agent/` directory.
+binary, Claude Code or a relay. The token (`claude setup-token`) is read from the file named
+by LEANHARNESS_TOKEN_FILE and handed to leanharness alone, which passes it to `claude` alone;
+without it, `claude` uses the host's login. The token itself must not be in Harbor's
+environment, which Harbor hands to `docker compose` (a task's compose file could interpolate
+it into the container): this agent refuses to run if it is. The task's instruction goes in a
+file (never on a command line, where a model's `pkill -f` would match it); the journal is
+written straight to the trial's logs directory, which Harbor keeps as the trial's `agent/`
+directory. That directory is mounted in the container: leanharness.txt is created there
+exclusively, never through a link the task left (the journal likewise, by leanharness).
 
-The container is found by its hostname (Docker's default: the short container id), checked
-with `docker inspect` on the host; the working directory is the container's, as Harbor's exec
-starts it.
+The container is the `main` service of the trial's Compose project (Harbor's session id),
+listed by its labels, then proved: a random file written through Harbor's exec must be read
+back through `docker exec` in that container. Commands run as the user and in the directory
+of Harbor's exec (the task's `agent.user`). When Harbor cancels the trial (time limit),
+leanharness and its `claude` are killed, then the commands still running in the container
+(those carrying LEANHARNESS_EXEC=1, see src/sandbox.rs) are killed with their process group,
+before the cancellation goes on.
 """
 
 import asyncio
 import os
+import secrets
+import signal
 import tempfile
 from pathlib import Path
 
 from harbor.agents.base import BaseAgent
+from harbor.agents.capabilities import AgentCapabilities
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
 import bench_results as results
 
 TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
+TOKEN_FILE_ENV = "LEANHARNESS_TOKEN_FILE"
+# Harbor's main service in a task's compose file.
+SERVICE = "main"
+# Kills, in the container, the process group of each `timeout` that leanharness's `docker exec`
+# started (GNU timeout leads its own group) and that still runs. Bash builtins only.
+STOP_COMMANDS = r"""n=0
+for p in /proc/[0-9]*; do
+  read -r comm 2>/dev/null < "$p/comm" && [ "$comm" = timeout ] || continue
+  hit=
+  while IFS= read -r -d '' e; do [ "$e" = LEANHARNESS_EXEC=1 ] && hit=1; done 2>/dev/null < "$p/environ"
+  [ -n "$hit" ] || continue
+  kill -KILL -- "-${p#/proc/}" 2>/dev/null || kill -KILL "${p#/proc/}" 2>/dev/null
+  n=$((n + 1))
+done
+echo "stopped $n"
+"""
 # What leanharness gets from this process: enough to find `claude` and `docker`, plus the token.
 HOST_ENV = ("PATH", "HOME", "LANG", "TERM", "TMPDIR", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG",
             "LEANHARNESS_CLAUDE")
@@ -38,13 +65,14 @@ NEEDED = "command -v bash && command -v timeout && command -v realpath"
 
 
 def launch_args(*, binary: Path, task_file: Path, journal: Path, model: str, max_tool_calls: int,
-                cache: bool, skills_dir: str | None, container: str, workdir: str) -> list[str]:
+                cache: bool, skills_dir: str | None, container: str, workdir: str,
+                user: str | None = None) -> list[str]:
     """`--max-turns` is one more than the tool calls: a request without a tool call ends the
     run, so the tool-call limit, the one termorcharness applies, always binds first."""
     args = [str(binary), "run", "--backend", "claude", "--task-file", str(task_file),
             "--journal", str(journal), "--model", model,
             "--max-tool-calls", str(max_tool_calls), "--max-turns", str(max_tool_calls + 1),
-            "--sandbox", f"docker:{container}", "--workdir", workdir]
+            "--sandbox", f"docker:{user + '@' if user else ''}{container}", "--workdir", workdir]
     if not cache:
         args.append("--no-cache")
     if skills_dir:
@@ -60,7 +88,15 @@ async def host(*args: str) -> tuple[int, str]:
     return proc.returncode, out.decode(errors="replace").strip()
 
 
+def open_exclusive(path: Path) -> int:
+    """A new file, never an existing one nor a link: the directory is the container's too."""
+    return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+
+
 class LeanharnessAgent(BaseAgent):
+    # Tasks with an `environment.skills_dir`: leanharness reads it in the container (--skills-dir).
+    capabilities = AgentCapabilities(skills=True)
+
     def __init__(self, *args, bin_dir: str | None = None, max_tool_calls: int | str = 300,
                  cache: str = "on", **kwargs):
         super().__init__(*args, **kwargs)
@@ -86,21 +122,50 @@ class LeanharnessAgent(BaseAgent):
         tools = await environment.exec(command=NEEDED)
         if tools.return_code != 0:
             raise RuntimeError("leanharness agent: the task image lacks bash, timeout or realpath")
-        found = await environment.exec(command="cat /etc/hostname && pwd")
+        session = getattr(environment, "session_id", None)
+        if not session:
+            raise RuntimeError("leanharness agent: Harbor gave no session id to find the trial's container")
+        # Compose's project name for this trial, as Harbor's docker environment sets it.
+        project = session.lower().replace(".", "-")
+        code, listed = await host("docker", "ps", "-q", "--no-trunc",
+                                  "--filter", f"label=com.docker.compose.project={project}",
+                                  "--filter", f"label=com.docker.compose.service={SERVICE}")
+        candidates = listed.split()
+        if code != 0 or len(candidates) != 1 or len(candidates[0]) != 64:
+            raise RuntimeError(f"leanharness agent: not one `{SERVICE}` container in Compose project {project}")
+        container = candidates[0]
+        # Proof that Harbor's exec and `docker exec` reach the same container; the identity and
+        # directory of Harbor's exec are the ones leanharness's commands get.
+        proof = f"/tmp/.leanharness-{secrets.token_hex(16)}"
+        found = await environment.exec(command=f"printf %s {proof} > {proof} && id -u && id -g && pwd")
         lines = (found.stdout or "").split()
-        if found.return_code != 0 or len(lines) != 2:
-            raise RuntimeError("leanharness agent: cannot read the container's hostname and directory")
-        code, container = await host("docker", "inspect", "--format", "{{.Id}}", lines[0])
-        if code != 0 or len(container) != 64:
-            raise RuntimeError(f"leanharness agent: no container found for hostname {lines[0]}")
-        self.container, self.workdir = container, lines[1]
+        try:
+            code, echoed = await host("docker", "exec", "-u", "0", container, "cat", proof)
+        finally:
+            await host("docker", "exec", "-u", "0", container, "rm", "-f", proof)
+        if found.return_code != 0 or len(lines) != 3 or code != 0 or echoed != proof:
+            raise RuntimeError(f"leanharness agent: container {container[:12]} is not the trial's")
+        self.container, self.user, self.workdir = container, f"{lines[0]}:{lines[1]}", lines[2]
+
+    async def stop(self, proc: asyncio.subprocess.Process, out: int) -> None:
+        """leanharness and its `claude` (one process group), then its commands in the container."""
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+        code, said = await host("docker", "exec", "-u", "0", self.container, "bash", "-c", STOP_COMMANDS)
+        os.write(out, f"\nleanharness agent: cancelled; in the container: {said} (exit {code})\n".encode())
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         logs = Path(self.logs_dir)
         logs.mkdir(parents=True, exist_ok=True)
         env = {k: os.environ[k] for k in HOST_ENV if k in os.environ}
         if os.environ.get(TOKEN_ENV):
-            env[TOKEN_ENV] = os.environ[TOKEN_ENV]
+            raise RuntimeError(f"leanharness agent: {TOKEN_ENV} is in Harbor's environment, which Docker "
+                               f"Compose reads; pass it in a file named by {TOKEN_FILE_ENV}")
+        if os.environ.get(TOKEN_FILE_ENV):
+            env[TOKEN_ENV] = Path(os.environ[TOKEN_FILE_ENV]).read_text().strip()
         with tempfile.TemporaryDirectory() as tmp:
             task = Path(tmp) / "task.md"
             task.write_text(instruction, encoding="utf-8")
@@ -108,18 +173,21 @@ class LeanharnessAgent(BaseAgent):
                 binary=self.bin_dir / "leanharness", task_file=task, journal=logs / results.LEAN_JOURNAL,
                 model=(self.model_name or "").split("/", 1)[-1], max_tool_calls=self.max_tool_calls,
                 cache=self.cache, skills_dir=getattr(self, "skills_dir", None),
-                container=self.container, workdir=self.workdir,
+                container=self.container, workdir=self.workdir, user=self.user,
             )
-            with open(logs / "leanharness.txt", "wb") as out:
+            out = open_exclusive(logs / "leanharness.txt")
+            try:
+                # Its own process group: `claude` goes with it.
                 proc = await asyncio.create_subprocess_exec(*args, env=env, stdin=asyncio.subprocess.DEVNULL,
-                                                            stdout=out, stderr=out)
+                                                            stdout=out, stderr=out, start_new_session=True)
                 try:
                     code = await proc.wait()
                 except asyncio.CancelledError:
-                    # Harbor's time limit: leanharness (and its `claude`) stop with the trial.
-                    proc.kill()
-                    await proc.wait()
+                    # Harbor's time limit: nothing of the trial keeps running past it.
+                    await self.stop(proc, out)
                     raise
+            finally:
+                os.close(out)
         # A tool-call limit (3) or an error (1) is a finished trial: the verifier judges, the
         # journal says how leanharness stopped.
         self._exit = "zero" if code == 0 else "non-zero"
@@ -136,7 +204,7 @@ class LeanharnessAgent(BaseAgent):
             context.n_output_tokens = totals["output_tokens"]
             context.cost_usd = results.cost_usd(
                 self.model_name, totals["input_tokens"], totals["cache_read_tokens"],
-                totals["cache_write_tokens"], totals["output_tokens"],
+                totals["cache_write_tokens"], totals["output_tokens"], totals["cache_write_1h_tokens"],
             )
             metadata.update(turns=totals["turns"], toolErrors=totals["tool_errors"], stop=totals["stop"])
         context.metadata = metadata

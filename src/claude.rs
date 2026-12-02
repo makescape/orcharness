@@ -7,6 +7,8 @@
 //! `tools/call` runs through `Harness::bash` (sandbox, proxy, journal).
 //! Closed by default: the session stops unless `system/init` lists exactly
 //! `mcp__lean__bash`; any other permission or control request is refused.
+//! A `claude` that cannot start, or stays silent too long, ends the run as
+//! `claude_error`, journaled: the bench tells it from a failure of the model.
 
 use crate::agent::{Backend, Harness};
 use crate::sandbox;
@@ -25,6 +27,11 @@ const TOOL: &str = "mcp__lean__bash";
 const ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "LANG", "TERM", "TMPDIR"];
 /// After an interrupt, how long Claude Code gets to end its turn.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(30);
+/// Silence of Claude Code that ends the session: until `system/init`, then
+/// between two messages (a long reply streams no frame until it is done).
+/// `LEANHARNESS_CLAUDE_STALL_S` sets both (tests).
+const INIT_STALL: Duration = Duration::from_secs(120);
+const TURN_STALL: Duration = Duration::from_secs(1800);
 const STDERR_TAIL: usize = 4096;
 
 pub struct Claude {
@@ -93,6 +100,7 @@ fn merge_max(into: &mut Value, from: &Value) {
 /// One request to the model, as seen across its frames.
 struct Request {
     id: String,
+    turn: u32,
     usage: Value,
     text: String,
     stop_reason: Value,
@@ -279,7 +287,7 @@ fn flush(h: &mut Harness, current: &mut Option<Request>) -> Result<(), String> {
             extra[field] = json!(n);
         }
     }
-    h.request(&r.usage, extra)
+    h.log_request(r.turn, &r.usage, extra)
 }
 
 /// The `result` event: its totals win over the requests seen when they are
@@ -323,7 +331,18 @@ fn reconcile(h: &mut Harness, result: &Value) -> Result<(), String> {
 impl Backend for Claude {
     fn run(&mut self, h: &mut Harness, system: &str) -> Result<String, String> {
         let cmd = self.command(h, system);
-        let mut s = Session::spawn(cmd).map_err(|e| format!("cannot start claude: {e}"))?;
+        // Not the model's failure: the bench reads `claude_error` as infrastructure.
+        let mut s = match Session::spawn(cmd) {
+            Ok(s) => s,
+            Err(e) => {
+                h.write(json!({"role": "error", "error": format!("cannot start claude: {e}")}))?;
+                return Ok("claude_error".into());
+            }
+        };
+        let stall = std::env::var("LEANHARNESS_CLAUDE_STALL_S")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .map(Duration::from_secs);
         let init_id = s.request(json!({"subtype": "initialize", "sdkMcpServers": [SERVER]}));
         let (mut checked, mut seen) = (false, Vec::<String>::new());
         let mut current: Option<Request> = None;
@@ -340,12 +359,21 @@ impl Backend for Claude {
                 }
             };
         loop {
-            let wait = interrupted.map_or(Duration::from_secs(3600), |t| {
+            let silence = stall.unwrap_or(if checked { TURN_STALL } else { INIT_STALL });
+            let wait = interrupted.map_or(silence, |t| {
                 (t + INTERRUPT_GRACE).saturating_duration_since(Instant::now())
             });
             let msg = match s.lines.recv_timeout(wait) {
                 Ok(msg) => msg,
-                Err(mpsc::RecvTimeoutError::Timeout) if interrupted.is_none() => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) if interrupted.is_none() => {
+                    let phase = if checked { "turn" } else { "initialize" };
+                    let error =
+                        format!("claude sent nothing for {} s ({phase})", silence.as_secs());
+                    let tail = s.stderr_tail();
+                    h.write(json!({"role": "error", "error": error, "stderr": tail}))?;
+                    stop = Some("claude_error".into());
+                    break;
+                }
                 Err(_) => {
                     if stop.is_none() {
                         let tail = s.stderr_tail();
@@ -395,6 +423,7 @@ impl Backend for Claude {
                         seen.push(id.clone());
                         current = Some(Request {
                             id,
+                            turn: h.next_turn(),
                             usage: json!({}),
                             text: String::new(),
                             stop_reason: Value::Null,
@@ -441,7 +470,8 @@ impl Backend for Claude {
                             } else {
                                 None
                             };
-                            flush(h, &mut current)?;
+                            // The request stays open: later frames of its message
+                            // still add to its line, written at the next message.
                             match h.bash(&input, refuse)? {
                                 Some((text, is_error)) => {
                                     s.mcp_reply(&id, tool_result(&rpc_id, &text, is_error))

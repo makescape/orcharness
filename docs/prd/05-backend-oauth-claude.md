@@ -89,12 +89,15 @@ pas les transports. Le coût rapporté reste un équivalent API calculé depuis 
   `CLAUDE_CODE_OAUTH_TOKEN` (jeton `claude setup-token`, un seul compte pour les deux bras) et vérifie
   `claude --version` de l'hôte contre `CLAUDE_VERSION`.
 - Bras leanharness (`bench/leanharness_agent.py`) : agent Harbor externe (pas *installed*), qui lance
-  leanharness **sur l'hôte** avec `--backend claude --sandbox docker:<conteneur>` et le journal écrit
-  directement dans le dossier de logs de l'essai. Nouvel exécuteur `docker:<conteneur>` : chaque commande
-  devient `docker exec -i -w <workdir> <conteneur> timeout -s KILL <s> bash -c <cmd>` (l'arrêt d'un
-  `docker exec` client ne tue pas le processus du conteneur, d'où `timeout` dedans) ; `AGENTS.md` et
-  l'index des skills sont lus par ce même exécuteur. Le conteneur ne voit que les commandes : ni jeton,
-  ni relais, ni binaire leanharness. Disparaissent : l'upload du binaire, les gardes ptrace et ancêtres,
+  leanharness **sur l'hôte** avec `--backend claude --sandbox docker:<utilisateur>@<conteneur>` et le journal
+  écrit directement dans le dossier de logs de l'essai. Nouvel exécuteur `docker:[<utilisateur>@]<conteneur>` :
+  chaque commande devient `docker exec -i -e LEANHARNESS_EXEC=1 [-u <utilisateur>] -w <workdir> <conteneur>
+  timeout -s KILL <s> bash -c <cmd>` (l'arrêt d'un `docker exec` client ne tue pas le processus du conteneur,
+  d'où `timeout` dedans, et le marqueur qui permet à l'adaptateur de l'arrêter quand Harbor annule l'essai) ;
+  `AGENTS.md` et l'index des skills sont lus par ce même exécuteur. Le conteneur ne voit que les commandes et
+  le marqueur : ni jeton, ni relais, ni binaire leanharness. Le jeton n'entre pas dans l'environnement de
+  Harbor (transmis à `docker compose`) : l'adaptateur le lit dans un fichier privé (`LEANHARNESS_TOKEN_FILE`).
+  Le conteneur est le service `main` du projet Compose de l'essai, prouvé par un fichier aléatoire relu. Disparaissent : l'upload du binaire, les gardes ptrace et ancêtres,
   la passerelle, `--allow-plain-http`, le nettoyage du jeton dans les logs.
 - Bras termorcharness : `compare.sh` le lance enfin. L'adaptateur épinglé (`fad3b739`, mode
   `claude_auth=oauth` déjà présent) fait tourner Claude Code dans le conteneur ; on ne le modifie pas.
@@ -103,8 +106,9 @@ pas les transports. Le coût rapporté reste un équivalent API calculé depuis 
   la passerelle et `NODE_EXTRA_CA_CERTS` vers une CA de session uploadée ; termorcharness ne retire pas
   ces deux variables (`engine_env.rs`). Nouveau `bench/oauth_relay.py` (remplace `key_relay.py`) sur
   l'hôte : CA et certificat éphémères générés par `openssl` au démarrage, TLS terminé pour
-  `api.anthropic.com` seulement, `Authorization: Bearer <factice>` remplacé par le vrai jeton, tout autre
-  hôte tunnelé (`CONNECT`) sans être lu ; aucun en-tête ni corps journalisé.
+  `api.anthropic.com` seulement, `Authorization: Bearer <factice>` remplacé par le vrai jeton (corps non
+  compressé exigé pour le masquage), tout autre hôte tunnelé (`CONNECT`) sans être lu, vers une adresse
+  publique seulement ; aucun en-tête ni corps journalisé.
 - Étape 0, avant tout le reste : un essai manuel sur une tâche montre que Claude Code (version du contrat)
   accepte ce proxy et ce jeton factice. En cas d'échec, le bras termorcharness reste collecté à part
   comme au PRD 04, et le rapport le dit.

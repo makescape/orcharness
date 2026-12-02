@@ -27,10 +27,10 @@ from pathlib import Path
 HARNESSES = ("leanharness", "termorcharness")
 FIELDS = ("harness", "task_id", "success", "turns", "input_tokens", "output_tokens",
           "cache_read_tokens", "cache_write_tokens", "cost_usd", "duration_s", "tool_errors")
-# $ per million tokens: (input, cache read, cache write 5 min, output). Same figures as
-# termorcharness (crates/termorcharness-core/src/harness/budget/prices.rs, read 2026-11-26),
-# so both harnesses are priced alike. An unknown model is never guessed: cost null.
-PRICES = {"claude-opus-5-5": (4.0, 0.20, 5.0, 20.0)}
+# $ per million tokens: (input, cache read, cache write 5 min, output, cache write 1 h). Same
+# figures as termorcharness (crates/termorcharness-core/src/harness/budget/prices.rs, read
+# 2026-11-26), so both harnesses are priced alike. An unknown model is never guessed: cost null.
+PRICES = {"claude-opus-5-5": (4.0, 0.20, 5.0, 20.0, 8.0)}
 LEAN_JOURNAL = "leanharness.jsonl"
 # Harbor's exceptions that say the infrastructure, not the harness, ended a trial (the list of
 # codeharness-tbench/bilan.py), plus any exception without a verifier reward. A time limit
@@ -43,11 +43,12 @@ TERMORCH_JOURNAL = "journal.sqlite3"
 CLAUDE_STOPS = {"claude_error": "ClaudeError", "tool_check": "ToolCheck"}
 
 
-def cost_usd(model: str | None, input_tokens, cache_read, cache_write, output) -> float | None:
+def cost_usd(model: str | None, input_tokens, cache_read, cache_write, output, cache_write_1h=0) -> float | None:
+    """`cache_write` counts every cache write; `cache_write_1h`, the one-hour ones among them."""
     rates = PRICES.get((model or "").rsplit("/", 1)[-1])
-    if rates is None or None in (input_tokens, cache_read, cache_write, output):
+    if rates is None or None in (input_tokens, cache_read, cache_write, output, cache_write_1h):
         return None
-    tokens = (input_tokens, cache_read, cache_write, output)
+    tokens = (input_tokens, cache_read, cache_write - cache_write_1h, output, cache_write_1h)
     return sum(n * rate for n, rate in zip(tokens, rates)) / 1e6
 
 
@@ -58,12 +59,18 @@ def lean_totals(lines: list[dict]) -> dict:
     turns = [r for r in lines if r.get("role") == "assistant"]
     summary = next((r for r in lines if r.get("role") == "summary"), {})
     total = lambda key: summary[key] if key in summary else sum(r.get(key) or 0 for r in turns)  # noqa: E731
+    # One-hour writes: per request, or Claude Code's `result` when it counted more; never more
+    # than all the writes.
+    result = next((r for r in lines if r.get("role") == "result"), {})
+    long_writes = max(sum(r.get("cache_write_1h_tokens") or 0 for r in turns),
+                      ((result.get("usage") or {}).get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0)
     return {
         "turns": summary.get("turns", len(turns)),
         "input_tokens": total("input_tokens"),
         "output_tokens": total("output_tokens"),
         "cache_read_tokens": total("cache_read_tokens"),
         "cache_write_tokens": total("cache_write_tokens"),
+        "cache_write_1h_tokens": min(long_writes, total("cache_write_tokens")),
         "tool_errors": sum(1 for r in lines if r.get("role") == "tool" and r.get("is_error")),
         "stop": summary.get("stop"),
         "api_error": next((r.get("error") for r in lines if r.get("role") == "error"), None),
@@ -155,7 +162,8 @@ def collect(harness: str, job: Path) -> list[dict]:
                 line["infra_error"] = line["infra_error"] or "ApiError"
             line["infra_error"] = line["infra_error"] or CLAUDE_STOPS.get(totals["stop"])
             totals["cost_usd"] = cost_usd(model, totals["input_tokens"], totals["cache_read_tokens"],
-                                          totals["cache_write_tokens"], totals["output_tokens"])
+                                          totals["cache_write_tokens"], totals["output_tokens"],
+                                          totals.pop("cache_write_1h_tokens"))
             line.update(totals, journal=str(journal))
         elif harness == "leanharness":
             # leanharness never started (usage error 2, no container found, binary not runnable):

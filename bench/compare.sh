@@ -53,6 +53,11 @@ command -v harbor >/dev/null || missing+=("harbor (uv tool install harbor)")
 command -v openssl >/dev/null || missing+=("openssl (CA de session du relais OAuth)")
 [ -x "${LEAN_BIN:-}/leanharness" ] || missing+=("LEAN_BIN : dossier du binaire leanharness")
 [ -f "${TERMORCH_TBENCH:-}/termorcharness_agent.py" ] || missing+=("TERMORCH_TBENCH : tbench/ de termorcharness au commit ${TERMORCH_COMMIT:0:8}")
+# Les sources réellement jouées : le commit du contrat, sans modification de tbench/.
+termorch_rev=$(git -C "${TERMORCH_TBENCH:-/nonexistent}" rev-parse HEAD 2>/dev/null) || termorch_rev=
+termorch_dirty=$(git -C "${TERMORCH_TBENCH:-/nonexistent}" status --porcelain -- . 2>/dev/null) || termorch_dirty=
+[ "$termorch_rev" = "$TERMORCH_COMMIT" ] || missing+=("TERMORCH_TBENCH : révision ${termorch_rev:-inconnue}, $TERMORCH_COMMIT attendue")
+[ -z "$termorch_dirty" ] || missing+=("TERMORCH_TBENCH : sources modifiées depuis $TERMORCH_COMMIT")
 [ -x "${TERMORCH_BIN:-}/termorcharness" ] || missing+=("TERMORCH_BIN : dossier du binaire termorcharness")
 [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || missing+=("CLAUDE_CODE_OAUTH_TOKEN (claude setup-token)")
 [ "$host_claude" = "$CLAUDE_VERSION" ] || missing+=("Claude Code ${host_claude:-absent} sur l'hôte, $CLAUDE_VERSION attendu")
@@ -99,7 +104,8 @@ mkdir -p "$out" "$WORK/jobs"
 contract=$(printf '%s\n' "DATASET=$DATASET" "MODEL=$MODEL" "MAX_TOOL_CALLS=$MAX_TOOL_CALLS" "LIMIT_MIN=$LIMIT_MIN" \
   "TASK_SECONDS=$TASK_SECONDS" "CACHE=$CACHE" "K=$K" "SETUP=${SETUP:-5}" "TERMORCH_COMMIT=$TERMORCH_COMMIT" \
   "AUTH=$AUTH" "LEAN_BACKEND=$LEAN_BACKEND" "CLAUDE_VERSION=$CLAUDE_VERSION" \
-  "LEAN_SHA256=$(sha256sum < "$LEAN_BIN/leanharness" | cut -d' ' -f1)" "TASKS=${tasks[*]}")
+  "LEAN_SHA256=$(sha256sum < "$LEAN_BIN/leanharness" | cut -d' ' -f1)" \
+  "TERMORCH_SHA256=$(sha256sum < "$TERMORCH_BIN/termorcharness" | cut -d' ' -f1)" "TASKS=${tasks[*]}")
 if [ -f "$out/contract.txt" ]; then
   if [ "$(cat "$out/contract.txt")" != "$contract" ]; then
     diff "$out/contract.txt" - <<< "$contract" >&2 || true
@@ -110,12 +116,24 @@ elif [ -e "$WORK/jobs/$job-leanharness" ]; then
 else
   printf '%s\n' "$contract" > "$out/contract.txt"
 fi
+# Le jeton quitte l'environnement : Harbor transmet le sien à `docker compose`, où le fichier compose d'une
+# tâche pourrait l'interpoler dans le conteneur. Il reste dans une variable non exportée de ce script, et
+# dans un fichier 0600 d'un dossier privé, hors de tout montage, que seul l'adaptateur de leanharness lit
+# (LEANHARNESS_TOKEN_FILE) ; le dossier est supprimé à la sortie.
+oauth_token=$CLAUDE_CODE_OAUTH_TOKEN
+token_dir=$(mktemp -d "$out/.token.XXXXXX")
+relay_pid=
+cleanup() {
+  [ -z "$relay_pid" ] || kill "$relay_pid" 2>/dev/null || true
+  rm -rf "$token_dir"
+}
+trap cleanup EXIT
+(umask 077 && printf '%s' "$oauth_token" > "$token_dir/token")
 # Rien d'ambiant ne choisit le modèle, l'effort ou une autre identité (une session Claude Code exporte
-# CLAUDE_EFFORT) : seul le jeton reste.
+# CLAUDE_EFFORT), ni ne porte le jeton.
 for name in $(env | grep -E '^(CLAUDE|ANTHROPIC_)[A-Z0-9_]*=' | cut -d= -f1); do
-  [ "$name" = CLAUDE_CODE_OAUTH_TOKEN ] || unset "$name"
+  unset "$name"
 done
-export CLAUDE_CODE_OAUTH_TOKEN
 
 # Le relais garde le vrai jeton sur l'hôte ; les conteneurs de termorcharness reçoivent un jeton factice et
 # l'identifiant du proxy, tirés pour ce lancement. Il écoute sur toutes les interfaces (un conteneur l'atteint
@@ -124,10 +142,9 @@ hex() { od -An -tx1 -N"$1" /dev/urandom | tr -d ' \n'; }
 start_relay() {
   fake_token=sk-ant-oat01-$(hex 32)
   proxy_auth=lh:$(hex 24)
-  LEANHARNESS_FAKE_TOKEN=$fake_token LEANHARNESS_PROXY_AUTH=$proxy_auth \
+  CLAUDE_CODE_OAUTH_TOKEN=$oauth_token LEANHARNESS_FAKE_TOKEN=$fake_token LEANHARNESS_PROXY_AUTH=$proxy_auth \
     python3 -I "$here/oauth_relay.py" "0.0.0.0:$RELAY_PORT" "$out/relay" > "$out/relay.log" 2>&1 &
   relay_pid=$!
-  trap 'kill "$relay_pid" 2>/dev/null' EXIT
   for _ in $(seq 100); do
     relay_port=$(sed -n 's/^listening //p' "$out/relay.log")
     [ -z "$relay_port" ] || return 0
@@ -145,8 +162,9 @@ for arm in leanharness termorcharness; do
     say "$job : $arm déjà joué, collecte seule"
   elif [ "$arm" = leanharness ]; then
     say "$job : $arm sur ${#tasks[@]} tâches"
-    # leanharness et son `claude` tournent sur l'hôte : le jeton reste dans ce processus et ses enfants.
-    PYTHONPATH=$here "${shared[@]}" "${lean[@]}" > "$out/$arm.log" 2>&1 \
+    # leanharness et son `claude` tournent sur l'hôte : l'adaptateur lit le jeton dans son fichier et ne le
+    # donne qu'à leanharness.
+    LEANHARNESS_TOKEN_FILE=$token_dir/token PYTHONPATH=$here "${shared[@]}" "${lean[@]}" > "$out/$arm.log" 2>&1 \
       || say "$arm : harbor a fini en erreur (voir $out/$arm.log)"
   else
     say "$job : $arm sur ${#tasks[@]} tâches"
@@ -154,11 +172,11 @@ for arm in leanharness termorcharness; do
     termorch_args "$relay_port"
     (
       # Harbor et l'adaptateur ne voient jamais le vrai jeton pour ce bras.
-      unset CLAUDE_CODE_OAUTH_TOKEN
       export LEANHARNESS_FAKE_TOKEN=$fake_token LEANHARNESS_PROXY_AUTH=$proxy_auth LEANHARNESS_RELAY_CA=$out/relay/ca.pem
       PYTHONPATH=$here:$TERMORCH_TBENCH "${shared[@]}" "${termorch[@]}" > "$out/$arm.log" 2>&1
     ) || say "$arm : harbor a fini en erreur (voir $out/$arm.log)"
     kill "$relay_pid" 2>/dev/null || true
+    relay_pid=
   fi
   # Le job termorcharness doit suivre le contrat : même modèle, mêmes limites, même Claude Code, OAuth par le
   # relais, aucun autre réglage de l'adaptateur (effort, flags...), un essai par tâche, mêmes tâches que leanharness.

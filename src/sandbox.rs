@@ -17,10 +17,11 @@
 //! the sandbox binds lives in its own namespace and stays usable. A host
 //! socket bound later in another namespace (a container), or under a system
 //! directory, is not covered.
-//! `Docker(container)`: each command runs in a running container through
-//! `docker exec`, with `timeout` inside (stopping the `docker` client does not
-//! stop the process in the container). The container gets the command only:
-//! no environment, no proxy, no harness binary. Context files are read there too.
+//! `Docker("[user@]container")`: each command runs in a running container
+//! through `docker exec`, as `user` when given, with `timeout` inside
+//! (stopping the `docker` client does not stop the process in the container).
+//! The container gets the command and `EXEC_MARKER` only: no other variable,
+//! no proxy, no harness binary. Context files are read there too.
 
 use crate::context::{self, Files};
 use crate::{bash, proxy};
@@ -39,6 +40,19 @@ pub enum Backend {
     Bwrap,
     None,
     Docker(String),
+}
+
+/// Set on each `docker exec`: whoever stops the run (bench/leanharness_agent.py)
+/// finds the commands still running in the container by it, and kills them.
+const EXEC_MARKER: &str = "LEANHARNESS_EXEC=1";
+
+/// `[user@]container` of `--sandbox docker:...`: the user (name or uid[:gid])
+/// commands run as, else the image's.
+fn docker_target(spec: &str) -> (Option<&str>, &str) {
+    match spec.split_once('@') {
+        Some((user, container)) => (Some(user), container),
+        None => (None, spec),
+    }
 }
 
 /// Extra time the host waits for `docker exec` past the in-container timeout.
@@ -314,10 +328,12 @@ impl Sandbox {
     }
 
     pub fn exec(&mut self, command: &str, timeout: Duration) -> std::io::Result<bash::Output> {
-        if let Backend::Docker(container) = &self.backend {
+        if let Backend::Docker(spec) = &self.backend {
             let secs = timeout.as_secs().max(1);
+            let (user, container) = docker_target(spec);
+            let user = user.map_or(String::new(), |u| format!("-u {} ", quote(u)));
             let line = format!(
-                "docker exec -i -w {} {} timeout -s KILL {secs} bash -c {}",
+                "docker exec -i -e {EXEC_MARKER} {user}-w {} {} timeout -s KILL {secs} bash -c {}",
                 quote(&self.workdir.to_string_lossy()),
                 quote(container),
                 quote(command)

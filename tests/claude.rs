@@ -224,11 +224,11 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
         [
             "start",
             "denied",
-            "assistant",
             "tool",
             "tool",
             "assistant",
             "tool",
+            "assistant",
             "assistant",
             "result",
             "reconcile",
@@ -238,7 +238,13 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
     assert_eq!(journal[0]["claude_code_version"], "9.9.9");
     assert_eq!(journal[0]["api_key_source"], "none");
     assert_eq!(journal[0]["tools"], json!(["mcp__lean__bash"]));
-    let first = &journal[2];
+    // A request's line comes once its message is over, after its tool calls,
+    // which carry its turn.
+    assert_eq!(
+        (&journal[2]["turn"], &journal[5]["turn"]),
+        (&json!(1), &json!(2))
+    );
+    let first = &journal[4];
     assert_eq!(
         (
             first["message_id"].as_str(),
@@ -248,7 +254,7 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
     );
     assert_eq!(first["cache_write_tokens"], 50);
     assert_eq!(first["cache_write_5m_tokens"], 50);
-    assert_eq!(journal[5]["cache_read_tokens"], 200);
+    assert_eq!(journal[6]["cache_read_tokens"], 200);
     assert_eq!(journal[7]["text"], "Done.");
     assert_eq!(
         journal[9]["gaps"]["output_tokens"],
@@ -263,6 +269,67 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
     assert_eq!(summary["tool_errors"], 1);
     // Claude Code was told to stop: stdin closed.
     assert!(!t.find("stdin_closed").is_empty());
+}
+
+#[test]
+fn a_frame_after_the_tool_call_still_counts_in_its_request() {
+    let t = Trial::new(
+        "late",
+        json!({"steps": [{"command": "true", "late": "Checked."}, {"text": "Done."}]}),
+    );
+    let out = t.run(&[], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let journal = t.journal();
+    let first = journal.iter().find(|l| l["message_id"] == "msg1").unwrap();
+    assert_eq!(
+        (first["turn"].as_u64(), first["output_tokens"].as_u64()),
+        (Some(1), Some(70))
+    );
+    assert_eq!(first["text"], "Checked.");
+    // No gap left for the result to fill: the request line has the final count.
+    assert!(journal.iter().all(|l| l["role"] != "reconcile"));
+}
+
+#[test]
+fn a_silent_claude_ends_the_run_as_claude_error() {
+    for (name, script) in [
+        ("hang-init", json!({"hang_init": true, "steps": []})),
+        (
+            "hang-turn",
+            json!({"steps": [{"command": "true"}, {"hang": true}]}),
+        ),
+    ] {
+        let t = Trial::new(name, script);
+        let started = Instant::now();
+        let out = t.run(&[], &[("LEANHARNESS_CLAUDE_STALL_S", "2")]);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        assert!(started.elapsed() < Duration::from_secs(30));
+        let journal = t.journal();
+        let phase = if name == "hang-init" {
+            "(initialize)"
+        } else {
+            "(turn)"
+        };
+        let error = journal.iter().find(|l| l["role"] == "error").unwrap();
+        assert!(error["error"].as_str().unwrap().ends_with(phase), "{error}");
+        assert_eq!(journal.last().unwrap()["stop"], "claude_error");
+    }
+}
+
+#[test]
+fn a_claude_that_cannot_start_leaves_a_claude_error_summary() {
+    let t = Trial::new("spawn", json!({"steps": []}));
+    let missing = t.root.join("no-such-claude");
+    let out = t.run(&[], &[("LEANHARNESS_CLAUDE", missing.to_str().unwrap())]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let journal = t.journal();
+    assert!(
+        journal[0]["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("cannot start claude")
+    );
+    assert_eq!(journal.last().unwrap()["stop"], "claude_error");
 }
 
 #[test]
@@ -422,8 +489,9 @@ fn the_docker_executor_runs_commands_and_reads_the_context_in_the_container() {
     std::fs::write(
         bin.join("docker"),
         format!(
-            "#!/bin/bash\nprintf '%s\\n' \"$*\" >> {}\n[ \"$1 $2 $3\" = \"exec -i -w\" ] || exit 99\n\
-             cd \"$4\" && shift 5 && exec \"$@\"\n",
+            "#!/bin/bash\nprintf '%s\\n' \"$*\" >> {}\n\
+             [ \"$1 $2 $3 $4 $5 $6 $7\" = \"exec -i -e LEANHARNESS_EXEC=1 -u 1000:1000 -w\" ] || exit 99\n\
+             cd \"$8\" && shift 9 && exec \"$@\"\n",
             calls.display()
         ),
     )
@@ -438,7 +506,7 @@ fn the_docker_executor_runs_commands_and_reads_the_context_in_the_container() {
         .status()
         .unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let sandbox = "docker:trial-1";
+    let sandbox = "docker:1000:1000@trial-1";
     let out = t.run(&["--sandbox", sandbox], &[("PATH", &path)]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(t.work.join("in-container.txt").exists());
