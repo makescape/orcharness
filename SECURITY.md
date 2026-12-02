@@ -54,9 +54,11 @@ Per platform, for the kernel:
   its folder once links are resolved (a companion's link keeps its own name too, made again by the Linux launcher
   beneath a hidden root), never the folder above nor where a link there leads elsewhere. Linux keeps the system
   denied roots not made yet (`/run/user`, `/run/media`), so that `/run` is never granted whole; a relative denied
-  root is judged from the current folder. On Windows the user's profile (`USERPROFILE`) and every user's
-  (`%SystemDrive%\Users`) are denied roots, failing closed when `USERPROFILE` is unset or wrong: an AppContainer
-  reads nothing that is not granted to it, but a grant is inherited by all it holds.
+  root is judged from the current folder. On Windows the user's profile, as the system gives it for the
+  process token (`GetUserProfileDirectoryW`) and as `USERPROFILE` says, and every user's (`%SystemDrive%\Users`) are
+  denied roots; a launch is refused when the system cannot tell the profile, and a grant that is the profile or holds
+  it is refused whatever the caller denied: an AppContainer reads nothing that is not granted to it, but a grant is
+  inherited by all it holds.
 
 - **macOS** (Seatbelt): file reads are allowed in general and chosen roots are denied: `/Users`,
   `/private/var/folders`, `/private/tmp`, `/Volumes` and `$HOME`, except the task paths and the profile's own

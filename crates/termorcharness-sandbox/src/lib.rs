@@ -598,10 +598,50 @@ pub fn check_profile(profile: &SandboxProfile) -> Result<(), SandboxError> {
         .iter()
         .chain(&profile.writable_siblings)
         .chain(&profile.readable);
+    // On Windows the user's profile as the system knows it, whatever `USERPROFILE`
+    // says and whatever the caller denied: no launch when it cannot be told.
+    #[cfg(windows)]
+    let own = [user_profile().ok_or_else(|| {
+        SandboxError::InvalidPath(
+            "profil Windows de l’utilisateur introuvable : aucun lancement confiné sans lui".into(),
+        )
+    })?];
+    #[cfg(not(windows))]
+    let own: [PathBuf; 0] = [];
     for root in granted {
         refuse_around(root, &profile.denied)?;
+        refuse_around(root, &own)?;
     }
     Ok(())
+}
+
+/// The user's profile folder as Windows gives it for this process's token, not as
+/// `USERPROFILE` says (unset, wrong, or a profile moved to another drive): `None` when
+/// Windows cannot tell.
+#[cfg(windows)]
+fn user_profile() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: the pseudo handle of this process; `token` is written on success only.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let mut size = 0u32;
+    // SAFETY: a null buffer asks for the size, written to `size`.
+    unsafe { GetUserProfileDirectoryW(token, std::ptr::null_mut(), &mut size) };
+    let mut buffer = vec![0u16; size as usize];
+    // SAFETY: `buffer` holds `size` characters, as `size` says.
+    let found =
+        size > 0 && unsafe { GetUserProfileDirectoryW(token, buffer.as_mut_ptr(), &mut size) } != 0;
+    // SAFETY: the token opened above, closed once.
+    unsafe { CloseHandle(token) };
+    let length = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]));
+    (found && path.is_absolute()).then_some(path)
 }
 
 /// Refuses a task folder that holds `data_dir`, termorcharness's data and the accounts'
@@ -627,44 +667,54 @@ pub fn refuse_enclosing(folder: &Path, data_dir: &Path) -> Result<(), SandboxErr
 /// Task paths are re-allowed after these rules.
 pub fn default_denied_roots() -> Vec<PathBuf> {
     // An AppContainer reads nothing that is not granted to it, but a grant is inherited
-    // by all it holds: the user's profile is listed so that no grant holds it whole.
-    // Fails closed when the profile is not where `USERPROFILE` says, or it is unset:
-    // the folder of every user's profile is denied too.
-    if cfg!(windows) {
+    // by all it holds: the user's profile is listed so that no grant holds it whole,
+    // as Windows gives it (`check_profile` refuses a launch when it cannot), and as
+    // `USERPROFILE` says. The folder of every user's profile is denied too.
+    #[cfg(windows)]
+    {
         let drive = std::env::var_os("SystemDrive").unwrap_or_else(|| "C:".into());
         let mut users = PathBuf::from(drive);
         users.push("\\Users");
-        return std::env::var_os("USERPROFILE")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
+        let mut roots: Vec<PathBuf> = user_profile()
             .into_iter()
+            .chain(
+                std::env::var_os("USERPROFILE")
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from),
+            )
             .chain([users])
             .collect();
+        roots.dedup();
+        roots
     }
-    let system: &[&str] = if cfg!(target_os = "linux") {
-        &[
-            "/home",
-            "/root",
-            "/tmp",
-            "/var/tmp",
-            "/dev/shm",
-            "/run/user",
-            "/run/media",
-            "/media",
-            "/mnt",
-        ]
-    } else {
-        &["/Users", "/private/var/folders", "/private/tmp", "/Volumes"]
-    };
-    let mut roots: Vec<PathBuf> = system.iter().map(PathBuf::from).collect();
-    roots.extend(std::env::var_os("HOME").map(PathBuf::from));
-    kept_roots(roots)
+    #[cfg(not(windows))]
+    {
+        let system: &[&str] = if cfg!(target_os = "linux") {
+            &[
+                "/home",
+                "/root",
+                "/tmp",
+                "/var/tmp",
+                "/dev/shm",
+                "/run/user",
+                "/run/media",
+                "/media",
+                "/mnt",
+            ]
+        } else {
+            &["/Users", "/private/var/folders", "/private/tmp", "/Volumes"]
+        };
+        let mut roots: Vec<PathBuf> = system.iter().map(PathBuf::from).collect();
+        roots.extend(std::env::var_os("HOME").map(PathBuf::from));
+        kept_roots(roots)
+    }
 }
 
 /// Linux keeps a denied root not made yet (`/run/user` before the first login,
 /// `/run/media`): its launcher judges it where it will be, so `/run` is never granted
 /// whole to a child that outlives its making. Seatbelt resolves each root it denies:
 /// only those that exist there.
+#[cfg(not(windows))]
 fn kept_roots(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
     if !cfg!(target_os = "linux") {
         roots.retain(|p| p.is_dir());
@@ -872,6 +922,23 @@ mod enclosing {
         assert_eq!(plain("/home/a"), PathBuf::from("/home/a"));
         #[cfg(windows)]
         assert!(plain(r"\\?\C:\Users\a\very\long").starts_with(plain(r"C:\Users\a")));
+    }
+
+    /// The profile Windows gives for this process is refused whole and around, even to a
+    /// launch that denies nothing itself, whatever `USERPROFILE` says. Not run on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_grant_of_or_around_the_system_s_user_profile_is_refused() {
+        let profile = user_profile().expect("profil donné par Windows");
+        let granting = |root: PathBuf| SandboxProfile {
+            readable: vec![root],
+            denied: Vec::new(),
+            ..EngineSandbox::default().profile(Path::new(r"C:\Windows"), &[])
+        };
+        assert!(check_profile(&granting(profile.clone())).is_err());
+        assert!(check_profile(&granting(profile.parent().unwrap().to_path_buf())).is_err());
+        assert!(check_profile(&granting(profile.join("projet"))).is_ok());
+        assert!(default_denied_roots().contains(&profile));
     }
 
     /// The user's profile is a denied root on Windows: no grant may hold it whole.
