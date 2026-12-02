@@ -195,24 +195,14 @@ fn claude_code_signs_in_outside_the_engine_sandbox_and_reads_its_status_inside()
     );
 }
 
-#[test]
-fn a_chatgpt_login_of_the_codex_cli_is_used_from_a_sandboxed_app_server() {
-    if !sandbox_or_skip() {
-        return;
-    }
+/// A fake Codex in one file, the program's own (the sandbox reads it, never the
+/// checkout): it answers `--version` (read on the host) and notes, by absolute path, any
+/// start outside the sandbox. `None` (test skipped) without Python.
+fn fake_codex(machine: &Machine) -> Option<PathBuf> {
     let Some(python) = termorcharness::kernel::find_python() else {
         testing::skip("le faux app-server est un script Python 3, introuvable ici");
-        return;
+        return None;
     };
-    let machine = Machine::new();
-    std::fs::write(
-        machine.home().join(".codex/auth.json"),
-        r#"{"auth_mode":"chatgpt","tokens":{"access_token":"fake-access","refresh_token":"fake-refresh","account_id":"acct-fake"}}"#,
-    )
-    .unwrap();
-    // The fake app-server in one file, the program's own: the sandbox reads it, never
-    // the checkout. It answers `--version` (read on the host) and notes, by absolute
-    // path, any start outside the sandbox.
     let codex = machine.dir.path().join("codex");
     let fake = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -229,23 +219,101 @@ fn a_chatgpt_login_of_the_codex_cli_is_used_from_a_sandboxed_app_server() {
         ),
         0o755,
     );
-    let log = machine.dir.path().join("data/codex-home/fake.log");
-    let out = machine.run(
-        &["login"],
-        &[("TERMORCHARNESS_CODEX", &codex), ("FAKE_LOG", &log)],
-    );
-    let text = stdout(&out);
+    Some(codex)
+}
+
+const CLI_CHATGPT: &str = r#"{"auth_mode":"chatgpt","tokens":{"access_token":"fake-access","refresh_token":"fake-refresh","account_id":"acct-fake"}}"#;
+
+impl Machine {
+    /// `termorcharness login` on the fake Codex, `signed_in` as `FAKE_SIGNED_IN`; its
+    /// output and the fake's log.
+    fn login_codex(&self, codex: &Path, signed_in: &str) -> (String, String) {
+        let log = self.dir.path().join("data/codex-home/fake.log");
+        let output = Command::new(env!("CARGO_BIN_EXE_termorcharness"))
+            .arg("--data")
+            .arg(self.dir.path().join("data"))
+            .arg("login")
+            .env("HOME", self.home())
+            .env("CODEX_HOME", self.home().join(".codex"))
+            .env("NO_COLOR", "1")
+            .env("TERMORCHARNESS_CODEX", codex)
+            .env("FAKE_LOG", &log)
+            .env("FAKE_SIGNED_IN", signed_in)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        (
+            stdout(&output),
+            std::fs::read_to_string(&log).unwrap_or_default(),
+        )
+    }
+}
+
+#[test]
+fn a_chatgpt_login_of_the_codex_cli_is_used_from_a_sandboxed_app_server() {
+    if !sandbox_or_skip() {
+        return;
+    }
+    let machine = Machine::new();
+    let Some(codex) = fake_codex(&machine) else {
+        return;
+    };
+    std::fs::write(machine.home().join(".codex/auth.json"), CLI_CHATGPT).unwrap();
+    let (text, log) = machine.login_codex(&codex, "0");
     assert!(
         text.contains("Déjà connecté à ChatGPT via le CLI Codex"),
-        "{out:?}"
+        "{text}"
     );
     assert!(
         !machine.outside("codex-outside"),
         "app-server in the sandbox"
     );
-    let log = std::fs::read_to_string(&log).unwrap_or_default();
     assert!(log.contains("account/read"), "the fake answered: {log}");
     assert!(!log.contains("account/login/start"), "{log}");
     // termorcharness's own home was asked, without the CLI's token.
     assert!(!log.contains("fake-access"), "{log}");
+}
+
+/// A `codex-home` with an API key runs on it, as a start decides: the CLI's ChatGPT
+/// login is never announced nor borrowed, and ChatGPT's own sign-in is offered.
+#[test]
+fn a_codex_home_with_an_api_key_never_announces_the_cli_login() {
+    if !sandbox_or_skip() {
+        return;
+    }
+    let machine = Machine::new();
+    let Some(codex) = fake_codex(&machine) else {
+        return;
+    };
+    std::fs::write(machine.home().join(".codex/auth.json"), CLI_CHATGPT).unwrap();
+    let (text, log) = machine.login_codex(&codex, "apikey");
+    assert!(!text.contains("via le CLI Codex"), "{text}");
+    assert!(
+        !log.contains("chatgptAuthTokens") && !log.contains("fake-access"),
+        "{log}"
+    );
+}
+
+/// On Linux ChatGPT signs in by device code, app-server staying in the sandbox: the
+/// browser could never reach its localhost there.
+#[test]
+fn chatgpt_signs_in_by_device_code_from_a_sandboxed_app_server() {
+    if !sandbox_or_skip() {
+        return;
+    }
+    let machine = Machine::new();
+    let Some(codex) = fake_codex(&machine) else {
+        return;
+    };
+    let (text, log) = machine.login_codex(&codex, "0");
+    assert!(
+        text.contains("https://auth.openai.com/codex/device") && text.contains("FAKE-CODE"),
+        "{text}"
+    );
+    assert!(text.contains("Connecté à ChatGPT"), "{text}");
+    assert!(log.contains("chatgptDeviceCode"), "{log}");
+    assert!(
+        !machine.outside("codex-outside"),
+        "app-server in the sandbox"
+    );
 }

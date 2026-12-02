@@ -1132,7 +1132,11 @@ impl Agents {
                 bound.id
             ));
         }
-        Ok(EngineIdentity::account(bound.account))
+        // Nothing named for it: its default account may run on the CLI's login.
+        Ok(EngineIdentity {
+            cli_fallback: bound.cli_fallback,
+            ..EngineIdentity::account(bound.account)
+        })
     }
 }
 
@@ -1443,6 +1447,34 @@ mod tests {
         assert!(refused.contains("désactivée"), "{refused}");
         // On its own engine, the task's account goes with it.
         assert_eq!(agents.identity_for(claude).unwrap().account, work);
+    }
+
+    /// A Claude sub-agent of a Codex task runs on Claude's default account, nothing named:
+    /// down to the configuration its engine starts with, it may run on the CLI's login.
+    /// The task's own engine keeps the task's identity, which named its account.
+    #[test]
+    fn a_claude_sub_agent_of_another_engine_may_run_on_the_cli_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex = EngineChoice::parse("codex").unwrap();
+        let claude = EngineChoice::parse("claude").unwrap();
+        let agents = Agents::new(
+            dir.path().to_path_buf(),
+            Flags::default(),
+            EngineIdentity::account(AccountId::default()),
+            codex,
+        );
+        let delegated = agents.identity_for(claude).unwrap();
+        let config = claude_identity_config(dir.path(), &delegated).unwrap();
+        assert_eq!(config.cli_fallback.as_deref(), Some(dir.path()));
+        let own = Agents::new(
+            dir.path().to_path_buf(),
+            Flags::default(),
+            EngineIdentity::account(AccountId::default()),
+            claude,
+        );
+        let config =
+            claude_identity_config(dir.path(), &own.identity_for(claude).unwrap()).unwrap();
+        assert_eq!(config.cli_fallback, None);
     }
 
     #[test]
