@@ -1038,8 +1038,10 @@ mod enclosing {
     #[cfg(windows)]
     #[test]
     fn the_user_profile_is_denied_on_windows() {
-        let profile = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
-        assert!(default_denied_roots().contains(&profile));
+        // `USERPROFILE` when it is set: the system's profile is denied in any case.
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|p| !p.is_empty()) {
+            assert!(default_denied_roots().contains(&PathBuf::from(profile)));
+        }
         // Every user's profile too, whatever `USERPROFILE` says.
         assert!(default_denied_roots()
             .iter()
