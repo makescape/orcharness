@@ -36,8 +36,8 @@ pub fn login_chatgpt(
 }
 
 /// By device code on Linux (`auth::DEVICE_CODE_ONLY`): its URL and code wait in `login`
-/// for the window (`harness_login_device_code`), the URL also goes to `on_url`.
-/// Elsewhere the browser opens and hands the login back on localhost.
+/// for the window (`harness_login_device_code`) until ChatGPT authorizes it, the URL
+/// also goes to `on_url`. Elsewhere the browser opens and hands the login back on localhost.
 fn sign_in(server: &mut AppServer, login: &Login, on_url: impl Fn(&str)) -> Result<(), String> {
     if auth::account(server)
         .map_err(|e| e.to_string())?
@@ -61,6 +61,7 @@ fn sign_in(server: &mut AppServer, login: &Login, on_url: impl Fn(&str)) -> Resu
                 on_url(url);
             }
         },
+        || login.clear_prompt(),
     )
     .map(|_| ())
     .map_err(|e| e.to_string())
@@ -167,7 +168,8 @@ for line in sys.stdin:
 "#;
 
     /// On Linux the window's sign-in asks for a device code and keeps it for
-    /// `harness_login_device_code`, before its URL reaches `on_url`.
+    /// `harness_login_device_code`, before its URL reaches `on_url`, until ChatGPT
+    /// authorizes it: then the code and the link are spent and read nothing.
     #[test]
     fn a_linux_sign_in_asks_for_a_device_code_and_keeps_it_for_the_window() {
         let Some(python) = termorcharness_kernel::find_python() else {
@@ -181,7 +183,9 @@ for line in sys.stdin:
         let mut server = AppServer::spawn(command).unwrap();
         let (login, _codes) = Login::new();
         let seen = Mutex::new(Vec::new());
+        // As `HarnessHost::login` hands it: the link kept for `harness_login_url`.
         sign_in(&mut server, &login, |url| {
+            login.set_url(url);
             seen.lock()
                 .unwrap()
                 .push((url.to_owned(), login.device_code()))
@@ -195,6 +199,7 @@ for line in sys.stdin:
             seen.into_inner().unwrap(),
             vec![(URL.to_owned(), Some(code.clone()))]
         );
-        assert_eq!(login.device_code(), Some(code));
+        assert_eq!(login.device_code(), None);
+        assert_eq!(login.url(), None);
     }
 }

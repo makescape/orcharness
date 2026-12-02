@@ -167,16 +167,26 @@ pub fn login(
     timeout: Duration,
     show: impl FnOnce(&LoginPrompt),
 ) -> Result<Account, LoginError> {
-    login_cancellable(server, device_code, timeout, &AtomicBool::new(false), show)
+    login_cancellable(
+        server,
+        device_code,
+        timeout,
+        &AtomicBool::new(false),
+        show,
+        || {},
+    )
 }
 
-/// [`login`], stopped early when `cancelled` is set (the desktop window).
+/// [`login`], stopped early when `cancelled` is set (the desktop window). `authorized`
+/// runs once ChatGPT accepted the sign-in, before the account is read: its prompt is
+/// spent from then on.
 pub fn login_cancellable(
     server: &mut AppServer,
     device_code: bool,
     timeout: Duration,
     cancelled: &AtomicBool,
     show: impl FnOnce(&LoginPrompt),
+    authorized: impl FnOnce(),
 ) -> Result<Account, LoginError> {
     let kind = if device_code {
         "chatgptDeviceCode"
@@ -222,6 +232,7 @@ pub fn login_cancellable(
                     continue;
                 }
                 if params.get("success").and_then(Value::as_bool) == Some(true) {
+                    authorized();
                     return Ok(account(server)?);
                 }
                 let error = params

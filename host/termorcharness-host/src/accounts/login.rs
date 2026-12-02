@@ -48,6 +48,17 @@ impl Login {
         self.device_code.lock().ok()?.clone()
     }
 
+    /// The link and the code are spent once the sign-in is authorized, while the
+    /// account stays reserved for the checks that follow.
+    pub fn clear_prompt(&self) {
+        if let Ok(mut url) = self.url.lock() {
+            *url = None;
+        }
+        if let Ok(mut code) = self.device_code.lock() {
+            *code = None;
+        }
+    }
+
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
