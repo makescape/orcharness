@@ -23,7 +23,7 @@ for name in sys.argv[2:]:
         shutil.copytree(os.path.join(ladder, "repo"), os.path.join(dst, "repo"))
         continue
     task = os.path.join(TASKS, name)
-    shutil.copytree(task, dst, ignore=shutil.ignore_patterns("ref", "ref.sh", "setup.sh", "task.md", "meta.json", "__pycache__"))
+    shutil.copytree(task, dst, ignore=shutil.ignore_patterns("ref", "ref.sh", "task.md", "meta.json", "__pycache__"))
     subprocess.run(["bash", os.path.join(task, "setup.sh"), os.path.join(dst, "repo")], check=True)
     cell = ("import os, subprocess\nr = subprocess.run(['bash', '{case}/verify.sh', os.getcwd()], capture_output=True, text=True)\n"
             "print(r.stdout[-1500:], r.stderr[-500:])\nr.stdout.strip().splitlines()[-1:] == ['PASS']")
