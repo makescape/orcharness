@@ -648,21 +648,27 @@ pub fn check_profile(profile: &SandboxProfile) -> Result<(), SandboxError> {
         .iter()
         .chain(&profile.writable_siblings)
         .chain(&profile.readable);
-    // On Windows the user's profile as the system knows it, whatever `USERPROFILE`
-    // says and whatever the caller denied: no launch when it cannot be told.
-    #[cfg(windows)]
-    let own = [user_profile().ok_or_else(|| {
-        SandboxError::InvalidPath(
-            "profil Windows de l’utilisateur introuvable : aucun lancement confiné sans lui".into(),
-        )
-    })?];
-    #[cfg(not(windows))]
-    let own: [PathBuf; 0] = [];
+    let own = required_roots()?;
     for root in granted {
         refuse_around(root, &profile.denied)?;
         refuse_around(root, &own)?;
     }
     Ok(())
+}
+
+/// The roots no confined grant may be or hold whatever the caller denied: on Windows
+/// the user's profile as the system knows it, whatever `USERPROFILE` says, and an
+/// error when the system cannot tell it, so that no launch, and no task checked
+/// before its first write, goes on without it. None elsewhere.
+pub fn required_roots() -> Result<Vec<PathBuf>, SandboxError> {
+    #[cfg(windows)]
+    return user_profile().map(|profile| vec![profile]).ok_or_else(|| {
+        SandboxError::InvalidPath(
+            "profil Windows de l’utilisateur introuvable : aucun lancement confiné sans lui".into(),
+        )
+    });
+    #[cfg(not(windows))]
+    Ok(Vec::new())
 }
 
 /// The user's profile folder as Windows gives it for this process's token, not as
@@ -1015,6 +1021,17 @@ mod enclosing {
         assert!(check_profile(&granting(profile.parent().unwrap().to_path_buf())).is_err());
         assert!(check_profile(&granting(profile.join("projet"))).is_ok());
         assert!(default_denied_roots().contains(&profile));
+    }
+
+    /// What a task checks before its first write is the system's profile too, required
+    /// as the launch requires it. Not run on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_task_checks_the_system_s_profile_before_it_writes() {
+        assert_eq!(
+            required_roots().unwrap(),
+            [user_profile().expect("profil donné par Windows")]
+        );
     }
 
     /// The user's profile is a denied root on Windows: no grant may hold it whole.

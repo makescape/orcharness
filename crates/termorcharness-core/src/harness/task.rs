@@ -1051,7 +1051,11 @@ impl Harness {
             data.join(SESSIONS).join(task_id),
         ];
         let shared = [data.join("repos"), data.join(SESSIONS)];
-        let system = sandbox::default_denied_roots();
+        let mut system = sandbox::default_denied_roots();
+        if confined {
+            // Failing here when Windows cannot tell the profile: before anything is written.
+            system.extend(sandbox::required_roots().map_err(refused)?);
+        }
         for (root, planned) in [(folder, &own), (git_dir, &shared)] {
             let root = sandbox::resolve_existing(root).map_err(refused)?;
             if root.starts_with(&data) && !planned.iter().any(|place| root.starts_with(place)) {
