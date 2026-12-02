@@ -5,26 +5,25 @@
 //!
 //! Never built with the `host` backend: under `--features server` it only refuses.
 //!
-//! `termorcharnessd --rpc-protocol` prints the RPC protocol it speaks and exits, touching no
-//! data folder, lock, log or network: what a client checks a candidate package with.
+//! `termorcharnessd --rpc-protocol`, the flag anywhere among the arguments, prints the RPC
+//! protocol it speaks and exits, touching no data folder, lock, log or network: what a client
+//! checks a candidate package with.
 
-/// The flag that prints [`termorcharness_rpc::PROTOCOL_VERSION`] and exits.
-const RPC_PROTOCOL_ARG: &str = "--rpc-protocol";
+use termorcharness_host::daemon::local;
 
 fn main() {
-    // First, before anything starts: this flag reads nothing and writes nothing.
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|a| a == RPC_PROTOCOL_ARG)
-    {
-        println!("{}", termorcharness_rpc::PROTOCOL_VERSION);
-        return;
-    }
     // Whatever started this process, its children take their signals (the kernel's interrupt).
     termorcharness_platform::start_with_no_signal_blocked();
-    // Children of the daemon are started through it, as from the app.
+    // Children of the daemon are started through it, as from the app. First: the arguments
+    // of a launched program are never the daemon's, `--rpc-protocol` among them.
     termorcharness_sandbox::run_launcher_if_asked();
+    // Then, before any work, in any position: this flag reads nothing and writes nothing
+    // (`local::RPC_PROTOCOL_ARG`).
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if local::rpc_protocol_asked(&args) {
+        local::print_rpc_protocol();
+        return;
+    }
     if args
         .first()
         .is_some_and(|a| a == termorcharness_host::daemon::local::RESET_ARG)

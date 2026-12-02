@@ -7,12 +7,39 @@ const TERMORCHARNESSD: &str = env!("CARGO_BIN_EXE_termorcharnessd");
 
 #[test]
 fn the_rpc_protocol_flag_prints_the_constant_and_touches_nothing() {
+    // Alone, after the app's launch prefix (as Codescape starts it), and after the options
+    // of a daemon on its standard streams.
+    for args in [
+        &["--rpc-protocol"][..],
+        &["--termorcharnessd", "--rpc-protocol"],
+        &["--stdio", "--data", "data", "--rpc-protocol"],
+    ] {
+        answers_and_touches_nothing(args);
+    }
+}
+
+/// Through `local::run`, the entry the app's `run_if_asked` takes after its prefix.
+#[test]
+fn the_shared_entry_answers_the_flag_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let args = [
+        "--termorcharnessd",
+        "--data",
+        data.to_str().unwrap(),
+        "--rpc-protocol",
+    ];
+    termorcharness_host::daemon::local::run(args.map(Into::into)).unwrap();
+    assert!(!data.exists());
+}
+
+fn answers_and_touches_nothing(args: &[&str]) {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let home = dir.path().join("home");
     std::fs::create_dir(&home).unwrap();
     let output = Command::new(TERMORCHARNESSD)
-        .arg("--rpc-protocol")
+        .args(args)
         .current_dir(dir.path())
         .env(termorcharness_host::DATA_ENV, &data)
         .env("HOME", &home)
@@ -24,7 +51,7 @@ fn the_rpc_protocol_flag_prints_the_constant_and_touches_nothing() {
         .env("APPDATA", home.join("roaming"))
         .output()
         .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    assert!(output.status.success(), "{args:?}: {output:?}");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         format!("{}\n", termorcharness_rpc::PROTOCOL_VERSION)

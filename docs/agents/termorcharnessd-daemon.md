@@ -12,9 +12,12 @@ Window: `daemon_connect` (starts `termorcharnessd` outside the app's process gro
 
 `termorcharnessd --rpc-protocol` (02/12/2026) prints the RPC protocol the binary speaks
 (`termorcharness_rpc::PROTOCOL_VERSION`, the `rpcProtocol` of `harness_status`) on stdout and exits 0, before
-anything else: no data folder, lock, log or network. termorcli's `check-package` asks it of a candidate package's
+any work: no data folder, lock, log or network. The flag counts in any position (`local::rpc_protocol_asked`), in
+`termorcharnessd` and in `local::run`, which the app's `--termorcharnessd` entry (`run_if_asked`) also takes; only
+the sandbox launcher's own arguments, handled first, never are the daemon's. termorcli's `check-package` asks it of a candidate package's
 daemon before the package becomes the active one; a daemon older than the flag fails as on any unknown argument.
-Tested by `tests/rpc_protocol_flag.rs` (the constant, nothing created).
+Tested by `tests/rpc_protocol_flag.rs` (alone, after `--termorcharnessd`, after `--stdio --data`, and through
+`local::run`: the constant, nothing created).
 
 ## `termorcharnessd --stdio`
 
