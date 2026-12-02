@@ -123,8 +123,11 @@ What is lost, each item in the status text:
    at launch, is granted whole. It works by descriptor from the root down: each entry is opened once with
    `O_PATH | O_NOFOLLOW`, its kind read on that descriptor, a folder listed through it, and the Landlock rule made on
    it, so a link is never granted beyond itself, even when a rename swaps a folder for a link while the launcher lists
-   it. The protected paths, and the folders on the way to them, are recognized by inode, not by name: another name of
-   a protected file in such a folder (a hard link, or `.ENV` in a case-insensitive folder, `chattr +F`) is held too.
+   it. The protected paths, and the folders on the way to them, are recognized both by name, compared without case,
+   and by the inode they had when the launcher read them: an atomic save that gives a protected file a new inode
+   before the walk keeps its name, and another name of it (a hard link, or `.ENV` in a case-insensitive folder,
+   `chattr +F`) keeps its inode. A protected path, or a folder on the way to one, that exists but cannot be opened
+   fails the launch rather than granting its folder.
    So a protected path that exists cannot be written, removed, renamed, replaced or linked elsewhere, and one absent
    cannot be created where its folder is one of those. The price: nothing is created, removed or renamed directly at
    the worktree's root (a new top-level file fails, an atomic save by rename of a top-level file fails, writing one in
@@ -144,8 +147,9 @@ What is lost, each item in the status text:
 6. No PID namespace. Three processes: the launcher, which the caller holds and kills; a keeper it forks, unconfined,
    in a process group of its own and a child subreaper; the program, confined, forked by the keeper. The launcher
    passes its signals to the keeper, which passes them to the program. When the program ends, or the launcher dies
-   (even by `SIGKILL`: the keeper gets a signal of its own through `PR_SET_PDEATHSIG`), the keeper kills every
-   descendant left (orphans come back to it, `setsid` or not) and reaps them. What survives: only what a keeper
+   (even by `SIGKILL`: the keeper gets a signal of its own through `PR_SET_PDEATHSIG`, whose handler kills the
+   program at once, wherever the keeper is, and the keeper checks it again right after forking the program), the
+   keeper kills every descendant left (orphans come back to it, `setsid` or not) and reaps them. What survives: only what a keeper
    killed itself leaves, by its own pid or group, which nothing of termorcharness signals; the kernel cannot even
    leave the keeper's group (`setsid`, `setpgid` refused).
 

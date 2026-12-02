@@ -96,8 +96,9 @@ followed. The rest of a `.git` directory stays writable, so a cell commits in pl
 - **Linux without user namespaces** (partial confinement above): no mount can hold a path read-only, and Landlock
   cannot take a right back. The worktree root, and each folder on the way to a protected path, is granted read only;
   each of its other entries, as listed at launch, is granted whole, by descriptor opened without following links (a
-  link is never granted beyond itself, whatever is renamed meanwhile). Protected paths are recognized by inode, so
-  another name of one in those folders (a hard link, `.ENV` in a case-insensitive folder) is held too. The protected
+  link is never granted beyond itself, whatever is renamed meanwhile). Protected paths are recognized by name
+  (without case) and by inode, so an atomic save of one during the launch, or another name of one in those folders
+  (a hard link, `.ENV` in a case-insensitive folder), is held too; one that cannot be looked at fails the launch. The protected
   paths that exist, and the whole `.git`, therefore cannot be written, removed, renamed, replaced or linked elsewhere,
   and nothing can be created at the root. The price, said in the status: no new file, removal or rename directly at
   the worktree root, and no commit from the kernel (`git add`, `git commit` and `git checkout` need
