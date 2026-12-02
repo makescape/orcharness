@@ -14,12 +14,14 @@ REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 RATE = re.compile(r"rate.?limit|usage limit|quota|overloaded|\b429\b", re.I)
 
 
-def clean_env(claude_bin, effort=None):
+def clean_env(claude_bin, effort=None, cache_ttl=None):
     env = {k: v for k, v in os.environ.items()
            if not re.match(r"(CLAUDE|ANTHROPIC|CMUX|IMPECCABLE|OPENAI|CODEX)", k)}
     env["DISABLE_AUTOUPDATER"] = "1"
     env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
     env["LEANHARNESS_CLAUDE"] = claude_bin
+    if cache_ttl:
+        env["CLAUDE_CODE_PROMPT_CACHE_TTL"] = cache_ttl  # native arm; leanharness gets --cache-ttl instead
     if effort:
         env["CLAUDE_CODE_EFFORT_LEVEL"] = effort  # same effort for both arms (claude reads it)
     env["PATH"] = os.path.dirname(claude_bin) + ":" + env.get("PATH", "/usr/bin:/bin")
@@ -100,8 +102,11 @@ def parse_lean(stdout_path, journal_path):
     return m
 
 
-def verify(task, work, out_txt):
-    r = subprocess.run(["bash", os.path.join(TASKS, task, "verify.sh"), work], capture_output=True, text=True, timeout=300)
+def verify(task, work, out_txt, final_txt=None):
+    env = dict(os.environ)
+    if final_txt:
+        env["LH_FINAL_TEXT"] = final_txt  # final answer of the agent, for read-only tasks (t20)
+    r = subprocess.run(["bash", os.path.join(TASKS, task, "verify.sh"), work], capture_output=True, text=True, timeout=600, env=env)
     txt = (r.stdout + r.stderr).strip()
     open(out_txt, "w").write(txt + "\n")
     return r.returncode == 0 and txt.splitlines()[-1:] == ["PASS"], txt[-200:]
@@ -123,12 +128,16 @@ def do_run(a):
         for l in open(resf):
             d = json.loads(l); done.add((d["task"], d["arm"]))
     tasks = a.tasks.split(",") if a.tasks else sorted(d for d in os.listdir(TASKS) if re.match(r"t\d\d-", d))
-    env = clean_env(a.claude, a.effort)
+    env = clean_env(a.claude, a.effort, a.cache_ttl)
     scratch = tempfile.mkdtemp(prefix="lhbench-")
     cum = sum(json.loads(l).get("cost_usd") or 0 for l in open(resf)) if os.path.exists(resf) else 0.0
     status("START bench-local %s tasks=%d model=%s timeout=%ds" % (os.path.basename(out), len(tasks), a.model, a.timeout), wstatus)
     for i, task in enumerate(tasks):
         prompt = open(os.path.join(TASKS, task, "task.md")).read().strip()
+        mp = os.path.join(TASKS, task, "meta.json")
+        meta = json.load(open(mp)) if os.path.exists(mp) else {}
+        t_timeout = meta.get("timeout", a.timeout)
+        t_turns = meta.get("max_turns", a.max_turns)
         for arm in (["lean", "native"] if (i + a.offset) % 2 == 0 else ["native", "lean"]):
             if arm not in a.arms.split(",") or (task, arm) in done:
                 continue
@@ -140,22 +149,26 @@ def do_run(a):
                 journal = os.path.join(rd, "journal.jsonl")
                 if os.path.exists(journal):
                     os.remove(journal)
-                cmd = [a.lean, "run", "--task", prompt, "--workdir", work, "--model", a.model, "--max-turns", str(a.max_turns),
+                cmd = [a.lean, "run", "--task", prompt, "--workdir", work, "--model", a.model, "--max-turns", str(t_turns),
                        "--journal", journal, "--sandbox", "bwrap"]
+                if a.cache_ttl:
+                    cmd += ["--cache-ttl", a.cache_ttl]
                 if a.effort:  # leanharness gives claude an allowlisted env: the variable never reaches it
                     cmd += ["--effort", a.effort]
-                rc, wall, to = run_proc(cmd, work, env, a.timeout, so, se)
+                rc, wall, to = run_proc(cmd, work, env, t_timeout, so, se)
                 m = parse_lean(so, journal)
             else:
                 cmd = [a.claude, "-p", prompt, "--output-format", "stream-json", "--verbose", "--model", a.model,
-                       "--max-turns", str(a.max_turns), "--no-session-persistence", "--disable-slash-commands",
+                       "--max-turns", str(t_turns), "--no-session-persistence", "--disable-slash-commands",
                        "--strict-mcp-config", "--setting-sources=", "--safe-mode", "--no-chrome",
                        "--permission-mode", "acceptEdits",
                        "--allowedTools", "Bash", "Read", "Edit", "Write", "Glob", "Grep", "NotebookEdit", "TodoWrite",
                        "--disallowedTools", "WebSearch", "WebFetch"]
-                rc, wall, to = run_proc(cmd, work, env, a.timeout, os.path.join(rd, "stream.jsonl"), se)
+                rc, wall, to = run_proc(cmd, work, env, t_timeout, os.path.join(rd, "stream.jsonl"), se)
                 m, _ = parse_native(os.path.join(rd, "stream.jsonl"))
-            ok, vtxt = verify(task, work, os.path.join(rd, "verify.txt"))
+            final = os.path.join(rd, "final.txt")
+            open(final, "w").write(m.get("result_text") or "")
+            ok, vtxt = verify(task, work, os.path.join(rd, "verify.txt"), final)
             with tarfile.open(os.path.join(rd, "work.tar.gz"), "w:gz") as tf:
                 tf.add(work, arcname="work")
             shutil.rmtree(os.path.dirname(work), ignore_errors=True)
@@ -249,7 +262,7 @@ def do_rejudge(a):
         tmp = tempfile.mkdtemp(prefix="lhrejudge-")
         with tarfile.open(os.path.join(rd, "work.tar.gz")) as tf:
             tf.extractall(tmp)
-        ok, txt = verify(r["task"], os.path.join(tmp, "work"), os.path.join(rd, "verify-rejudged.txt"))
+        ok, txt = verify(r["task"], os.path.join(tmp, "work"), os.path.join(rd, "verify-rejudged.txt"), os.path.join(rd, "final.txt") if os.path.exists(os.path.join(rd, "final.txt")) else None)
         shutil.rmtree(tmp, ignore_errors=True)
         if ok != r["pass"]:
             r["pass_original"] = r["pass"]; r["pass"] = ok; r["rejudged"] = True
@@ -274,6 +287,7 @@ if __name__ == "__main__":
     ap.add_argument("--claude", default=os.path.expanduser("~/.local/bin/claude"))
     ap.add_argument("--status-log")
     ap.add_argument("--effort", help="low|medium|high|...: CLAUDE_CODE_EFFORT_LEVEL for both arms")
+    ap.add_argument("--cache-ttl", choices=["5m", "1h"], help="same prompt-cache TTL for both arms (default: each arm's own)")
     ap.add_argument("--arms", default="lean,native", help="subset of arms to run")
     ap.add_argument("--offset", type=int, default=0, help="shift the alternation of the arm order (1 for a second pass)")
     a = ap.parse_args()
