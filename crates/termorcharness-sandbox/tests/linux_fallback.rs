@@ -2,29 +2,64 @@
 //! kernel and an engine still cannot do, the rule that holds the protected paths
 //! beneath a writable root, the end of what a program leaves, and the status.
 //!
-//! Runs only where user namespaces are refused (`partial_reason`), skipped (and
-//! said) elsewhere. On a machine whose AppArmor profile grants them to the test
-//! binaries under `target/`, copy this test binary and the launcher beside it to a
-//! folder outside `target/` and run it there:
-//!
-//! ```sh
-//! cargo test -p termorcharness-sandbox --test linux_fallback --no-run
-//! dir=$(mktemp -d)
-//! cp target/debug/termorcharness-sandbox-launch "$dir/"
-//! cp "$(ls -t target/debug/deps/linux_fallback-* | grep -v '\.d$' | head -1)" "$dir/linux_fallback"
-//! "$dir/linux_fallback" --test-threads 1
-//! ```
+//! The fallback is reached for real, as in a container whose seccomp profile refuses
+//! user namespaces: each test process installs on all its threads, once and before
+//! the backend is probed, a filter that refuses `unshare` and `clone` with a
+//! namespace flag. Every launcher it starts inherits it, so the namespace probe
+//! fails and the backend falls back, whatever the machine allows (an AppArmor
+//! profile granting namespaces to the binaries under `target/` included: a launcher
+//! copied out of `target/` would still inherit the test binary's profile). Skipped
+//! (and said) only where the fallback itself cannot run (Landlock below ABI 6).
 #![cfg(target_os = "linux")]
+
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use termorcharness_sandbox::{command, default_denied_roots, SandboxProfile, Services, LANDLOCK};
+
+/// Refuses user namespaces to this process and everything it starts, once.
+fn namespaces_refused() {
+    static REFUSED: std::sync::Once = std::sync::Once::new();
+    REFUSED.call_once(|| {
+        use seccompiler::{
+            SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+            SeccompRule,
+        };
+        let flag = libc::CLONE_NEWUSER as u64;
+        let clone = SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::MaskedEq(flag),
+            flag,
+        )
+        .and_then(|condition| SeccompRule::new(vec![condition]))
+        .unwrap();
+        let rules = [
+            (libc::SYS_unshare, Vec::new()),
+            (libc::SYS_clone, vec![clone]),
+        ]
+        .into_iter()
+        .collect();
+        let filter = SeccompFilter::new(
+            rules,
+            SeccompAction::Allow,
+            SeccompAction::Errno(libc::EPERM as u32),
+            std::env::consts::ARCH.try_into().unwrap(),
+        )
+        .unwrap();
+        let program: seccompiler::BpfProgram = filter.try_into().unwrap();
+        seccompiler::apply_filter_all_threads(&program).unwrap();
+    });
+}
 
 #[track_caller]
 fn fallback_or_skip() -> bool {
+    namespaces_refused();
     if termorcharness_sandbox::partial_reason().is_none() {
         termorcharness_sandbox::testing::skip(format_args!(
-            "teste le repli sans espaces de noms, backend ici : {} (lancer ce binaire hors de \
-             target/, voir l'en-tête du fichier)",
+            "teste le repli sans espaces de noms, backend ici : {} (Landlock ABI 6 \
+             requise)",
             termorcharness_sandbox::backend().unwrap_or("aucun")
         ));
         return false;
@@ -158,6 +193,24 @@ attempt('socket_unix', lambda: socket.socket(socket.AF_UNIX))
 attempt('setsid', lambda: os.setsid())
 attempt('chmod_denied', lambda: os.chmod({canary:?}, 0o600))
 attempt('kill_parent', lambda: os.kill(os.getppid(), 0))
+import ctypes, platform
+libc = ctypes.CDLL(None, use_errno=True)
+numbers = {{'x86_64': (56, 435), 'aarch64': (220, 435)}}.get(platform.machine())
+def clone(number, *args):
+    def run():
+        pid = libc.syscall(number, *args)
+        if pid == 0:
+            os._exit(0)
+        if pid < 0:
+            raise OSError(ctypes.get_errno(), 'clone')
+        os.waitpid(pid, 0)
+    return run
+if numbers:
+    # clone(CLONE_NEWUSER | SIGCHLD), a plain one, and clone3 whatever its arguments.
+    attempt('clone_newuser', clone(numbers[0], ctypes.c_ulong(0x10000000 | 17), None, None, None, None))
+    attempt('clone_plain', clone(numbers[0], ctypes.c_ulong(17), None, None, None, None))
+    attempt('clone3', clone(numbers[1], None, ctypes.c_size_t(0)))
+attempt('spawn', lambda: subprocess.run(['/bin/true'], check=True))
 "#,
         canary = root.join("canary.txt").display().to_string(),
         outside = root.join("outside.txt").display().to_string(),
@@ -176,8 +229,14 @@ attempt('kill_parent', lambda: os.kill(os.getppid(), 0))
     ] {
         expect(&results, name, &["EPERM", "EACCES"]);
     }
-    for name in ["system", "write_here"] {
+    for name in ["system", "write_here", "spawn"] {
         expect(&results, name, &["ok"]);
+    }
+    // No new namespace: `clone` with a namespace flag refused, `clone3` sent back to it.
+    if results.get("clone3").is_some() {
+        expect(&results, "clone_newuser", &["EPERM"]);
+        expect(&results, "clone_plain", &["ok"]);
+        expect(&results, "clone3", &["ENOSYS"]);
     }
     assert!(!root.join("outside.txt").exists());
     assert_eq!(
@@ -247,6 +306,12 @@ fn protected_paths_hold_because_their_folder_takes_no_new_entry() {
     ] {
         std::fs::write(worktree.join(file), text).unwrap();
     }
+    // A link at the root to a folder outside it, and a second name of the protected
+    // file made before the launch, as a case-insensitive folder (`chattr +F`) answers.
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, worktree.join("link")).unwrap();
+    std::fs::hard_link(worktree.join(".env"), worktree.join(".ENV")).unwrap();
     let mut kernel = profile(&[&worktree], Services::None);
     kernel.write_denied = vec![worktree.join(".env"), worktree.join(".github/workflows")];
     kernel.git_protected = vec![worktree.clone()];
@@ -268,6 +333,10 @@ attempt('src_new', lambda: open('src/new.py', 'w').write('ok'))
 attempt('src_mkdir', lambda: os.mkdir('src/pkg'))
 attempt('src_rename', lambda: os.rename('src/new.py', 'src/pkg/new.py'))
 attempt('read_env', lambda: open('.env').read() == 'SECRET=1' or 1/0)
+attempt('env_other_name', lambda: open('.ENV', 'a').write('x'))
+attempt('env_hardlink', lambda: os.link('.env', 'src/env'))
+attempt('through_link', lambda: open('link/planted', 'w'))
+attempt('link_removed', lambda: os.unlink('link'))
 "#;
     let results = run_probe(code, &kernel, &worktree);
     for name in [
@@ -282,9 +351,15 @@ attempt('read_env', lambda: open('.env').read() == 'SECRET=1' or 1/0)
         "workflow_new",
         "root_new",
         "root_mkdir",
+        "env_other_name",
+        "env_hardlink",
+        "through_link",
+        "link_removed",
     ] {
         expect(&results, name, &["EACCES", "EXDEV"]);
     }
+    assert!(!outside.join("planted").exists());
+    assert!(!worktree.join("src/env").exists());
     for name in [
         "readme_in_place",
         "codeowners",
@@ -320,7 +395,7 @@ marker = sys.argv[1]
 pid = os.fork()
 if pid == 0:
     if os.fork() == 0:
-        os.execv('/bin/sleep', ['sleep', marker])
+        os.execv('/bin/sleep', ['/bin/sleep', marker])
     os._exit(0)
 os.waitpid(pid, 0)
 detached = None
@@ -354,10 +429,115 @@ results['detached'] = str(detached)
             assert_ne!(results["detached"], "None", "{results}");
         }
         let left = Command::new("pgrep")
-            .args(["-f", "-x", &format!("sleep {marker}")])
+            .args(["-f", &format!("^/bin/sleep {marker}$")])
             .output()
             .unwrap();
         let left = String::from_utf8_lossy(&left.stdout);
         assert!(left.trim().is_empty(), "restent : {left} ({services:?})");
     }
+}
+
+/// Extended attributes are not read without namespaces: a denied root it cannot hide
+/// keeps attributes worth reading (Chromium writes a download's URL there).
+#[test]
+fn extended_attributes_are_not_read() {
+    if !fallback_or_skip() {
+        return;
+    }
+    let (_dir, root) = folder();
+    let worktree = root.join("wt");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let download = root.join("download.zip");
+    std::fs::write(&download, "zip").unwrap();
+    let name = c"user.xdg.origin.url";
+    let value = b"https://example.com/file?token=secret";
+    let path = std::ffi::CString::new(download.to_str().unwrap()).unwrap();
+    // SAFETY: valid C strings and buffer.
+    let set = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    if set != 0 {
+        termorcharness_sandbox::testing::skip(format_args!(
+            "attribut étendu refusé par le système de fichiers de {} : {}",
+            root.display(),
+            std::io::Error::last_os_error()
+        ));
+        return;
+    }
+    // The twin: read outside the sandbox, it is there.
+    // SAFETY: a null buffer of size 0 asks the size only.
+    let size = unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+    assert_eq!(size, value.len() as isize);
+    let code = format!(
+        r#"
+attempt('get', lambda: os.getxattr({download:?}, 'user.xdg.origin.url'))
+attempt('list', lambda: os.listxattr({download:?}))
+attempt('list_here', lambda: os.listxattr('.'))
+"#,
+        download = download.display().to_string(),
+    );
+    let results = run_probe(&code, &profile(&[&worktree], Services::Engine), &worktree);
+    for name in ["get", "list", "list_here"] {
+        expect(&results, name, &["EOPNOTSUPP", "ENOTSUP"]);
+    }
+}
+
+/// The launcher killed by `SIGKILL`, as an engine's caller kills it: what its
+/// program started dies too, in its group or out of it.
+#[test]
+fn what_a_program_started_dies_with_its_launcher() {
+    if !fallback_or_skip() {
+        return;
+    }
+    let (_dir, root) = folder();
+    let worktree = root.join("wt");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let marker = format!("8{}.31", std::process::id());
+    let code = r#"
+import subprocess, sys, time
+quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+subprocess.Popen(['/bin/sleep', sys.argv[1]], **quiet)
+subprocess.Popen(['/bin/sleep', sys.argv[1]], start_new_session=True, **quiet)
+print('ready', flush=True)
+time.sleep(60)
+"#;
+    let mut child = command(
+        &python(),
+        &["-I", "-c", code, &marker],
+        &profile(&[&worktree], Services::Engine),
+    )
+    .unwrap()
+    .current_dir(&worktree)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line.trim(), "ready");
+    let pattern = format!("^/bin/sleep {marker}$");
+    let left = || {
+        let found = Command::new("pgrep")
+            .args(["-f", &pattern])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&found.stdout).trim().to_owned()
+    };
+    assert_eq!(left().lines().count(), 2, "{}", left());
+    // SAFETY: a signal to our own child, not reaped yet.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGKILL) };
+    child.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !left().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(left().is_empty(), "restent : {}", left());
 }

@@ -29,11 +29,11 @@
 //!   takes no new entry, nor loses or renames one (`rules::writable_around`): at
 //!   the worktree's root, and the whole `.git` is read-only, so git cannot
 //!   commit from the kernel;
-//! - chmod, chown, utime and extended attributes are refused everywhere;
+//! - chmod, chown, utime and extended attributes (read or written) are refused
+//!   everywhere;
 //! - an engine with a server of its own (`EngineLoopback`) is refused;
-//! - no PID namespace: the launcher kills what the program left when it ends,
-//!   but a descendant of an engine that left its group survives a launcher
-//!   killed first.
+//! - no PID namespace: a keeper kills every descendant when the program ends or
+//!   the launcher dies; only a keeper killed itself leaves them.
 //!
 //! Without Landlock ABI 4, or without namespaces nor ABI 6, no backend:
 //! termorcharness refuses to start, and says what to enable. The bench

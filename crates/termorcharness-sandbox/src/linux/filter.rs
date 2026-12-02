@@ -153,10 +153,10 @@ const REFUSED_WITHOUT_NAMESPACES: &[i64] = &[
     libc::SYS_setns,
 ];
 
-/// Refused to the kernel without namespaces: leaving the process group its caller
-/// kills (`killpg`), which no PID namespace backs. An engine or a networked server
-/// keeps them: Node's `detached` children call `setsid`, and the launcher still
-/// kills such a descendant when the program ends (`landlock_only::run`).
+/// Refused to the kernel without namespaces: it stays in the keeper's process
+/// group, a second hold besides the keeper's subreaper. An engine or a networked
+/// server keeps them: Node's `detached` children call `setsid`, and the keeper still
+/// kills such a descendant (`landlock_only::run`).
 const PROCESS_GROUP: [i64; 2] = [libc::SYS_setsid, libc::SYS_setpgid];
 
 /// The legacy forms x86_64 still has (aarch64 and riscv64 only have the `*at` ones).
@@ -185,9 +185,65 @@ const SELF_ONLY_WITHOUT_NAMESPACES: [(i64, u8); 7] = [
     (libc::SYS_sched_setattr, 0),
 ];
 
-/// The filter of the mode without namespaces (`landlock_only`): [`program`]'s,
-/// plus what the namespaces and the read-only mounts held.
-pub(crate) fn program_without_namespaces(services: Services) -> Result<BpfProgram, String> {
+/// Reads of extended attributes, refused without namespaces with `EOPNOTSUPP`, the
+/// answer of a file system without them, which every tool takes as "none": Landlock
+/// does not check them, and a denied root it cannot hide keeps attributes worth
+/// reading (Chromium writes a download's URL, tokens included, in
+/// `user.xdg.origin.url`). `getxattrat` and `listxattrat` share the table of Linux 6.13.
+const XATTR_READS: [i64; 8] = [
+    libc::SYS_getxattr,
+    libc::SYS_lgetxattr,
+    libc::SYS_fgetxattr,
+    libc::SYS_listxattr,
+    libc::SYS_llistxattr,
+    libc::SYS_flistxattr,
+    464,
+    465,
+];
+
+/// `clone(2)` flags that make a namespace. `CLONE_NEWTIME` is not one of `clone`'s:
+/// its bit is the exit signal's there.
+const NAMESPACE_FLAGS: [u64; 7] = [
+    libc::CLONE_NEWNS as u64,
+    libc::CLONE_NEWCGROUP as u64,
+    libc::CLONE_NEWUTS as u64,
+    libc::CLONE_NEWIPC as u64,
+    libc::CLONE_NEWUSER as u64,
+    libc::CLONE_NEWPID as u64,
+    libc::CLONE_NEWNET as u64,
+];
+
+/// The filters of the mode without namespaces (`landlock_only`), all installed:
+/// [`program`]'s plus what the namespaces and the read-only mounts held, refused
+/// with `EPERM` (`clone` with a namespace flag included); `clone3`, whose flags sit
+/// in memory seccomp cannot read, with `ENOSYS`, so that the C library falls back
+/// to `clone`; the reads of extended attributes ([`XATTR_READS`]) with `EOPNOTSUPP`.
+pub(crate) fn programs_without_namespaces(services: Services) -> Result<Vec<BpfProgram>, String> {
+    Ok(vec![
+        program_without_namespaces(services)?,
+        refusing(libc::ENOSYS, &[libc::SYS_clone3])?,
+        refusing(libc::EOPNOTSUPP, &XATTR_READS)?,
+    ])
+}
+
+/// A filter that refuses `syscalls` with `errno`, whatever their arguments.
+fn refusing(errno: i32, syscalls: &[i64]) -> Result<BpfProgram, String> {
+    let error = |e: seccompiler::BackendError| format!("seccomp : {e}");
+    let arch =
+        TargetArch::try_from(std::env::consts::ARCH).map_err(|e| format!("seccomp : {e}"))?;
+    let rules = syscalls.iter().map(|s| (*s, Vec::new())).collect();
+    let filter = SeccompFilter::new(
+        rules,
+        SeccompAction::Allow,
+        SeccompAction::Errno(errno as u32),
+        arch,
+    )
+    .map_err(error)?;
+    filter.try_into().map_err(error)
+}
+
+/// The first of [`programs_without_namespaces`]: refusals with `EPERM`.
+fn program_without_namespaces(services: Services) -> Result<BpfProgram, String> {
     let error = |e: seccompiler::BackendError| format!("seccomp : {e}");
     let kernel: &[i64] = if services == Services::None {
         &PROCESS_GROUP
@@ -206,10 +262,24 @@ pub(crate) fn program_without_namespaces(services: Services) -> Result<BpfProgra
             .map_err(error)?;
         extra.insert(syscall, vec![other]);
     }
+    let clone = NAMESPACE_FLAGS
+        .into_iter()
+        .map(|flag| {
+            SeccompCondition::new(
+                0,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::MaskedEq(flag),
+                flag,
+            )
+            .and_then(|condition| SeccompRule::new(vec![condition]))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(error)?;
+    extra.insert(libc::SYS_clone, clone);
     program_with(services, extra)
 }
 
-/// Installs the filter on the calling thread, for good (`no_new_privs` is set
+/// Installs a filter on the calling thread, for good (`no_new_privs` is set
 /// by Landlock before).
 pub(crate) fn apply(program: &BpfProgram) -> Result<(), String> {
     seccompiler::apply_filter(program).map_err(|e| format!("seccomp : {e}"))
@@ -247,6 +317,7 @@ mod tests {
             let product = program(services).unwrap();
             let bare = program_without_namespaces(services).unwrap();
             assert!(bare.len() > product.len());
+            assert_eq!(programs_without_namespaces(services).unwrap().len(), 3);
             // The product's own filter is the one it always was.
             assert_eq!(program_with(services, BTreeMap::new()).unwrap(), product);
         }

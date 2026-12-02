@@ -14,8 +14,9 @@
 //!   entry and the whole `.git` stays read-only. A denied root is not hidden:
 //!   its names and sizes stay visible to `stat`, never its content.
 //! - Metadata Landlock leaves to a file it lets read or a denied root it cannot
-//!   hide (mode, owner, extended attributes, times): refused by seccomp
-//!   (`filter::program_without_namespaces`), everywhere.
+//!   hide (mode, owner, extended attributes read or written, times): refused by
+//!   seccomp (`filter::programs_without_namespaces`), everywhere. So is any new
+//!   namespace (`unshare`, `setns`, `clone` with a namespace flag, `clone3`).
 //! - Network: Landlock's TCP rules and seccomp's socket families, as with
 //!   namespaces. An engine with a server of its own (`EngineLoopback`) is
 //!   refused ([`LOOPBACK_REFUSED`]): without a network namespace, Landlock filters
@@ -23,11 +24,10 @@
 //!   to the engine alone.
 //! - Processes: the Landlock scopes of ABI 6 (no signal, no abstract Unix socket
 //!   outside the domain), Landlock's own ptrace rule, and seccomp against
-//!   tracing, another process's memory or limits. No PID namespace: the launcher
-//!   is a child subreaper and kills every descendant left when the program ends,
-//!   `setsid` included; the kernel cannot leave the process group its caller
-//!   kills. A descendant of an engine that left the group survives a launcher
-//!   killed before its program ended.
+//!   tracing, another process's memory or limits. No PID namespace: a keeper
+//!   between the launcher and the program, a child subreaper in a group of its
+//!   own, kills every descendant left when the program ends or the launcher dies
+//!   (`run`), `setsid` included; the kernel cannot leave the keeper's group.
 //! - Capabilities: all dropped (bounding set when it can be, ambient, then
 //!   effective, permitted and inheritable), `no_new_privs`: root in a
 //!   container gets none back at `exec`.
@@ -47,6 +47,7 @@ use std::ffi::OsStr;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 /// Descriptors the program keeps: the standard streams, and the two of a
@@ -56,16 +57,21 @@ const KEPT_FDS: libc::c_int = 5;
 /// What the fallback loses against the namespaces, as the status says it.
 pub(crate) const LOST: &str = "Perdu par rapport au confinement complet : \
     1) les racines refusées (dossiers personnels, /tmp, /run/user) ne sont pas cachées, \
-    seulement illisibles : leurs noms et tailles restent visibles par `stat` ; \
+    seulement illisibles : noms, tailles, dates et droits de leurs entrées restent visibles par \
+    `stat`, jamais leur contenu ni leurs attributs étendus ; \
     2) les autres processus de la machine restent visibles (`ps`, /proc/<pid>/cmdline) ; \
     3) un chemin protégé sous un dossier inscriptible (.env, .git) n'est tenu qu'en retirant \
     l'écriture directe dans son dossier : à la racine du worktree et dans chaque dossier menant \
-    à un chemin protégé, rien ne se crée, ne se supprime ni ne se renomme, et tout le .git est \
-    en lecture seule (git add et git commit échouent dans le kernel) ; \
-    4) chmod, chown, utime et attributs étendus refusés partout, dossier de travail compris ; \
+    à un chemin protégé, rien ne se crée, ne se supprime ni ne se renomme, tout le .git est en \
+    lecture seule (git add et git commit échouent dans le kernel), et un fichier de la racine \
+    que l'hôte remplace par renommage pendant le lancement n'y est plus inscriptible avant le \
+    suivant ; \
+    4) chmod, chown, utime et attributs étendus (lus ou écrits) refusés partout, dossier de \
+    travail compris ; \
     5) un moteur avec serveur local (boucle locale, OpenCode) refusé sous le sandbox du moteur ; \
-    6) sans espace de noms PID, un descendant d'un moteur sorti de son groupe (`setsid`) survit \
-    au lanceur tué avant la fin de son programme";
+    6) sans espace de noms PID, un gardien tue tous les descendants du programme quand il se \
+    termine ou que son lanceur meurt, `setsid` compris : seul un gardien tué lui-même (par son \
+    pid ou son groupe, que termorcharness ne vise jamais) les laisse vivre";
 
 /// Why `Services::EngineLoopback` is refused without namespaces.
 pub(crate) const LOOPBACK_REFUSED: &str = "Linux : confinement partiel, sans espace de noms \
@@ -184,8 +190,8 @@ pub(crate) fn probe() -> Result<(), String> {
         args: Vec::new(),
         landlock_only: true,
     };
-    let filter = filter::program_without_namespaces(Services::None)?;
-    confine(&plan, &filter)?;
+    let filters = filter::programs_without_namespaces(Services::None)?;
+    confine(&plan, &filters)?;
     // SAFETY: plain syscalls; signal 0 only checks the permission.
     let refused = unsafe { libc::kill(libc::getppid(), 0) } != 0
         && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
@@ -195,46 +201,92 @@ pub(crate) fn probe() -> Result<(), String> {
     Ok(())
 }
 
-/// Runs the program confined, in the launcher's process group, and ends like it.
-/// The launcher stays unconfined as the program's parent: a child subreaper that
-/// passes its signals on and, once the program ends, kills every descendant left
-/// (orphans come back to it, `setsid` or not). What no PID namespace backs: a
-/// launcher killed by SIGKILL leaves those to its caller's `killpg`, which a
-/// descendant out of the group escapes (refused to the kernel by seccomp).
+/// Runs the program confined and ends like it, through a keeper: the launcher (the
+/// process the caller holds) forks the keeper and passes its signals to it; the keeper,
+/// unconfined, in a process group of its own and a child subreaper, forks the program,
+/// passes the signals on and, once the program ends, kills every descendant left
+/// (orphans come back to it, `setsid` or not). When the launcher dies first, even by
+/// `SIGKILL` (an engine's caller kills that pid alone), the keeper gets [`orphaned`]
+/// (`PR_SET_PDEATHSIG`) and kills them all the same. Only a keeper killed itself, by
+/// its own pid or group, which nothing of termorcharness signals, leaves them.
 pub(crate) fn run(plan: &Plan) -> Result<i32, String> {
     if plan.services == Services::EngineLoopback {
         return Err(LOOPBACK_REFUSED.into());
     }
-    let filter = filter::program_without_namespaces(plan.services)?;
+    let filters = filter::programs_without_namespaces(plan.services)?;
     close_inherited()?;
     reset_sigchld();
-    // SAFETY: plain syscalls; the launcher has a single thread.
-    let launcher = unsafe {
-        if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, ON, NONE, NONE, NONE) != 0 {
-            return Err(format!(
-                "récupération des descendants : {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        libc::getpid()
-    };
+    // SAFETY: plain syscall.
+    let launcher = unsafe { libc::getpid() };
     // SAFETY: no other thread exists in the launcher.
     match unsafe { libc::fork() } {
         -1 => Err(format!("fork : {}", std::io::Error::last_os_error())),
-        0 => std::process::exit(start(plan, &filter, launcher)),
-        program => {
+        0 => std::process::exit(keep(plan, &filters, launcher)),
+        keeper => {
             // Only the program holds the caller's pipes and the kernel's channel.
             quiet(&open_fds(), &[]);
-            forward_signals(program);
-            let ended = wait_program(program);
-            end_descendants();
-            ended.map(end_like)
+            forward_signals(keeper);
+            wait_program(keeper, || false).map(end_like)
         }
     }
 }
 
+/// Set by [`orphaned`]: the launcher is gone.
+static ORPHANED: AtomicBool = AtomicBool::new(false);
+
+/// The keeper's signal when the launcher dies: one no caller forwards.
+fn orphaned() -> libc::c_int {
+    libc::SIGRTMIN()
+}
+
+extern "C" fn on_orphaned(_: libc::c_int) {
+    ORPHANED.store(true, Ordering::Relaxed);
+}
+
+/// The keeper's side of [`run`]: the program's parent until every descendant is gone.
+fn keep(plan: &Plan, filters: &[BpfProgram], launcher: libc::pid_t) -> i32 {
+    // SAFETY: a zeroed sigaction with a valid handler and an empty mask, without
+    // SA_RESTART: the wait below returns at once.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_orphaned as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(orphaned(), &action, std::ptr::null_mut());
+        libc::prctl(libc::PR_SET_PDEATHSIG, orphaned() as Arg, NONE, NONE, NONE);
+        // The launcher may have died before PDEATHSIG was set.
+        if libc::getppid() != launcher {
+            return SETUP_FAILED;
+        }
+        // Out of the caller's group: a `killpg` of the launcher's reaches the keeper
+        // through PDEATHSIG, never before it could clean up.
+        libc::setpgid(0, 0);
+        if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, ON, NONE, NONE, NONE) != 0 {
+            eprintln!(
+                "termorcharness-sandbox-launch : récupération des descendants : {}",
+                std::io::Error::last_os_error()
+            );
+            return SETUP_FAILED;
+        }
+    }
+    // SAFETY: plain syscall.
+    let keeper = unsafe { libc::getpid() };
+    // SAFETY: the keeper has a single thread.
+    let program = match unsafe { libc::fork() } {
+        -1 => return SETUP_FAILED,
+        0 => std::process::exit(start(plan, filters, keeper)),
+        program => program,
+    };
+    forward_signals(program);
+    let ended = wait_program(program, || ORPHANED.load(Ordering::Relaxed));
+    end_descendants();
+    match ended {
+        Ok(raw) => end_like(raw),
+        Err(_) => SETUP_FAILED,
+    }
+}
+
 /// The program's side of [`run`]: confined, then executed. Returns only on failure.
-fn start(plan: &Plan, filter: &BpfProgram, launcher: libc::pid_t) -> i32 {
+fn start(plan: &Plan, filters: &[BpfProgram], keeper: libc::pid_t) -> i32 {
     // SAFETY: plain syscalls.
     unsafe {
         libc::prctl(
@@ -245,11 +297,11 @@ fn start(plan: &Plan, filter: &BpfProgram, launcher: libc::pid_t) -> i32 {
             NONE,
         )
     };
-    // The launcher may have died before PDEATHSIG was set.
-    if unsafe { libc::getppid() } != launcher {
+    // The keeper may have died before PDEATHSIG was set.
+    if unsafe { libc::getppid() } != keeper {
         return SETUP_FAILED;
     }
-    if let Err(reason) = confine(plan, filter) {
+    if let Err(reason) = confine(plan, filters) {
         eprintln!("termorcharness-sandbox-launch : {reason}");
         return SETUP_FAILED;
     }
@@ -265,8 +317,9 @@ fn start(plan: &Plan, filter: &BpfProgram, launcher: libc::pid_t) -> i32 {
     }
 }
 
-/// The wait status of the program, reaping the orphans that come back meanwhile.
-fn wait_program(program: libc::pid_t) -> Result<libc::c_int, String> {
+/// The wait status of the program, reaping the orphans that come back meanwhile;
+/// an error once `stop` says so after a signal.
+fn wait_program(program: libc::pid_t, stop: impl Fn() -> bool) -> Result<libc::c_int, String> {
     loop {
         let mut raw = 0;
         // SAFETY: plain syscall.
@@ -278,10 +331,13 @@ fn wait_program(program: libc::pid_t) -> Result<libc::c_int, String> {
         if pid < 0 && error.kind() != std::io::ErrorKind::Interrupted {
             return Err(format!("attente du programme : {error}"));
         }
+        if stop() {
+            return Err("lanceur disparu".into());
+        }
     }
 }
 
-/// Kills and reaps every child of the launcher until none is left: what the
+/// Kills and reaps every child of the keeper until none is left: what the
 /// program left behind comes back to the subreaper as its parents die.
 fn end_descendants() {
     loop {
@@ -305,7 +361,7 @@ fn end_descendants() {
     }
 }
 
-/// The launcher's children, from each of its threads' `children` file.
+/// The keeper's children, from each of its threads' `children` file.
 fn children() -> Vec<libc::pid_t> {
     let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
         return Vec::new();
@@ -323,7 +379,7 @@ fn children() -> Vec<libc::pid_t> {
 
 /// Descriptors, capabilities, `no_new_privs`, Landlock, then seccomp, in that
 /// order: dropping capabilities needs the syscalls seccomp refuses afterwards.
-fn confine(plan: &Plan, filter: &BpfProgram) -> Result<(), String> {
+fn confine(plan: &Plan, filters: &[BpfProgram]) -> Result<(), String> {
     close_inherited()?;
     drop_capabilities()?;
     // SAFETY: plain syscall.
@@ -334,7 +390,7 @@ fn confine(plan: &Plan, filter: &BpfProgram) -> Result<(), String> {
         ));
     }
     rules::restrict(plan)?;
-    filter::apply(filter)
+    filters.iter().try_for_each(filter::apply)
 }
 
 /// Closes every descriptor above the kept ones: a writable file of the task
