@@ -29,14 +29,17 @@ use termorcharness_search::{IndexConfig, IndexOptions, WorktreeSearch, DEFAULT_M
 /// Taken to open a folder's shared history or to remove it: a deletion must not
 /// remove the history of a task being created.
 /// Where termorcharness keeps the history of the tasks that work in `dir` itself. It
-/// exists as long as one of them does. Named after `dir` resolved as far as it exists:
+/// exists as long as one of them does. Named after `dir` resolved as far as it exists,
+/// in the form a resolution of the whole path gives ([`termorcharness_platform::canonicalize`]):
 /// a folder not made yet (a fork's, checked before its export) gets the name it will
-/// have once made, Windows' verbatim prefix kept as the resolution keeps it.
+/// have once made, even when its own name makes a Windows path long, and a history
+/// made before keeps its name.
 pub fn folder_history(data_dir: &Path, dir: &Path) -> std::io::Result<PathBuf> {
     let dir = std::path::absolute(dir)?;
     let mut resolved = dir.clone();
     for folder in dir.ancestors() {
-        match termorcharness_platform::canonicalize(folder) {
+        // The full form here, the short one judged below on the whole path.
+        match std::fs::canonicalize(folder) {
             Ok(found) => {
                 resolved = match dir.strip_prefix(folder) {
                     Ok(rest) if !rest.as_os_str().is_empty() => found.join(rest),
@@ -52,6 +55,7 @@ pub fn folder_history(data_dir: &Path, dir: &Path) -> std::io::Result<PathBuf> {
             Err(e) => return Err(e),
         }
     }
+    let resolved = termorcharness_platform::simplified(&resolved);
     let mut hasher = DefaultHasher::new();
     resolved.hash(&mut hasher);
     Ok(data_dir
@@ -1300,6 +1304,26 @@ mod tests {
             before,
             folder_history(data.path(), &real.join("sessions/desk-f")).unwrap()
         );
+    }
+
+    /// On Windows a fork's folder may make a long path where its `sessions` is short: the
+    /// history it checks before export is the one it opens once made. Not run on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_long_windows_folder_not_made_yet_has_the_history_it_will_have_once_made() {
+        let data = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let base = elsewhere.path().to_string_lossy().len();
+        // `sessions` under 260 characters, the fork's folder beyond.
+        let sessions = elsewhere
+            .path()
+            .join("s".repeat(250usize.saturating_sub(base)));
+        std::fs::create_dir_all(&sessions).unwrap();
+        let fork = sessions.join("desk-fork-with-a-long-enough-name");
+        assert!(fork.to_string_lossy().len() > 260);
+        let before = folder_history(data.path(), &fork).unwrap();
+        std::fs::create_dir(&fork).unwrap();
+        assert_eq!(before, folder_history(data.path(), &fork).unwrap());
     }
 
     #[test]
