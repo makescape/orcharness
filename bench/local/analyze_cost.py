@@ -89,23 +89,27 @@ def main():
                     if totals is None:
                         totals = {c: sum(x[c] for x in t) for c in CATS}
                     runs.append(dict(dir=os.path.basename(d.rstrip("/")), task=task, arm=arm, turns=t, cost=cost, totals=totals))
-    # prix ajustés (USD / Mtok) : input, output, cw5m (absent => fixé), cw1h, cread
+    # prix ajustés (USD / Mtok) par moindres carrés, une catégorie par écriture de cache (5m, 1h) ;
+    # l'entrée non cachée (négligeable : <10 tokens par tour) et toute catégorie absente des
+    # données gardent le prix mesuré.
     rows = [r for r in runs if r["cost"] is not None]
     def tot(r, c): return r["totals"][c]
-    cats = ["input", "output", "cw1h", "cread"]
-    cats3 = ["output", "cw1h", "cread"]
-    # prix de l'input non caché fixé à 5 $/M (il est négligeable : <10 tokens par tour)
-    A = [[tot(r, c) / 1e6 for c in cats3] for r in rows]
-    b = [r["cost"] - 5.0 * tot(r, "input") / 1e6 for r in rows]
-    price = dict(zip(cats3, solve(A, b)))
-    price["input"] = 5.0
+    cats = CATS
+    measured = dict(input=5.0, output=20.0, cw5m=5.0, cw1h=8.0, cread=0.20)
+    fit = [c for c in cats if c != "input" and any(tot(r, c) for r in rows)]
+    fixed = [c for c in cats if c not in fit]
+    price = dict(measured)
+    if fit:
+        A = [[tot(r, c) / 1e6 for c in fit] for r in rows]
+        b = [r["cost"] - sum(measured[c] * tot(r, c) for c in fixed) / 1e6 for r in rows]
+        price.update(zip(fit, solve(A, b)))
     A = [[tot(r, c) / 1e6 for c in cats] for r in rows]
     b = [r["cost"] for r in rows]
     out = []
     out.append("# Décomposition du coût (bench-local)\n")
     out.append("Prix ajustés par moindres carrés sur total_cost_usd (USD / M tokens) : " +
                ", ".join("%s=%.2f" % (c, price[c]) for c in cats) +
-               "  (input fixé à 5 ; cache écrit 5m absent des données : tout est en 1h).\n")
+               "  (fixés au prix mesuré : %s).\n" % ", ".join(fixed))
     res = 0
     for r, a, y in zip(rows, A, b):
         res = max(res, abs(sum(x * price[c] for x, c in zip(a, cats)) - y))
@@ -143,11 +147,11 @@ def main():
         for r in rows:
             if r["arm"] == arm and r["task"].startswith("t07"):
                 out.append("\n%s : coût mesuré %.4f $\n" % (arm, r["cost"]))
-                out.append("| tour | input | output | cache écrit 1h | cache lu | coût $ |")
-                out.append("|---|---|---|---|---|---|")
+                out.append("| tour | input | output | cache écrit 5m | cache écrit 1h | cache lu | coût $ |")
+                out.append("|---|---|---|---|---|---|---|")
                 for t in r["turns"]:
                     c = sum((t[k] if (k != "output" or arm == "lean") else 0) * price[k] for k in cats) / 1e6
-                    out.append("| %d | %d | %s | %d | %d | %.4f |" % (t["n"], t["input"], t["output"] if arm == "lean" else "n/d", t["cw1h"] + t["cw5m"], t["cread"], c))
+                    out.append("| %d | %d | %s | %d | %d | %d | %.4f |" % (t["n"], t["input"], t["output"] if arm == "lean" else "n/d", t["cw5m"], t["cw1h"], t["cread"], c))
                 break
     txt = "\n".join(out)
     print(txt)

@@ -319,7 +319,7 @@ impl Claude {
         if !h.cfg.cache {
             cmd.env("DISABLE_PROMPT_CACHING", "1");
         }
-        // 5m writes cost 1.25x input, 1h ones 2x (PRD 06).
+        // 5m writes cost 5 $/M, 1h ones 8 $/M (measured on the subscription, PRD 06).
         cmd.env("CLAUDE_CODE_PROMPT_CACHE_TTL", &h.cfg.cache_ttl);
         // With docker the workdir is a container path: `claude`, which has no
         // tool, starts in the run's private directory instead.
@@ -564,7 +564,8 @@ impl Backend for Claude {
                         stop = Some("claude_error".into());
                         break;
                     }
-                    let text = context::first_message(&h.cfg.workdir, &h.cfg.task);
+                    let text =
+                        context::first_message(&h.cfg.workdir, &h.cfg.skills_dir, &h.cfg.task);
                     s.send(
                         &json!({"type": "user", "session_id": "", "parent_tool_use_id": null,
                         "message": {"role": "user", "content": [{"type": "text", "text": text}]}}),

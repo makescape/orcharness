@@ -74,9 +74,11 @@ def lean_cost(lines: list[dict], default_model: str | None) -> float | None:
     (`default_model` for a line without one, the api backend's), raised per kind to Claude
     Code's `modelUsage` when it counted more (frames not seen, another model's requests), and
     for a single model to the `result`'s `usage`. The 5 min writes the `result` counts beyond
-    the frames' go to the writes the frames did not split; the rest is priced at 1 h, as
-    termorcharness does (`split` in engine/usage.rs), except the api backend's, which asks 5 min
-    writes only. A model without a price leaves the cost unknown."""
+    the frames' go to the writes the frames did not split; the rest is priced at the journal's
+    `cache_ttl` (its `start` line), else at 1 h as termorcharness does (`split` in
+    engine/usage.rs), except the api backend's, which asks 5 min writes only. A model without a
+    price leaves the cost unknown."""
+    ttl = next((r.get("cache_ttl") for r in lines if r.get("role") == "start"), None)
     model_of = lambda name: (name or default_model or "").rsplit("/", 1)[-1]  # noqa: E731
     per = {}
     for r in requests(lines):
@@ -108,6 +110,8 @@ def lean_cost(lines: list[dict], default_model: str | None) -> float | None:
         take = max(0, min(unsplit, spare))
         n["cache_write_5m_tokens"] += take
         spare -= take
+        if ttl == "5m":
+            n["cache_write_5m_tokens"] += max(0, unsplit - take)
     usd = 0.0
     for model, n in used.items():
         rates = PRICES.get(model)

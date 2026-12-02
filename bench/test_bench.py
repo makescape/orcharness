@@ -183,6 +183,11 @@ class PureParts(unittest.TestCase):
         usage = {"cache_creation_input_tokens": 1_500_000,
                  "cache_creation": {"ephemeral_5m_input_tokens": 1_100_000, "ephemeral_1h_input_tokens": 400_000}}
         self.assertAlmostEqual(cost([split, {"role": "result", "usage": usage}]), 6.2 + 2.5)
+        # A journal cut before its result: the writes not split are priced at its `cache_ttl`.
+        for ttl, usd in (("5m", 5.0), ("1h", 8.0)):
+            self.assertAlmostEqual(cost([{"role": "start", "cache_ttl": ttl}, claude]), usd, msg=ttl)
+        # The splits the frames gave stay as they are: 6.2 $ whatever the TTL.
+        self.assertAlmostEqual(cost([{"role": "start", "cache_ttl": "5m"}, split]), 6.2)
 
     def test_each_request_is_priced_at_the_model_that_served_it(self):
         cost = lambda lines: bench_results.lean_cost(lines, "anthropic/claude-opus-5-5")  # noqa: E731

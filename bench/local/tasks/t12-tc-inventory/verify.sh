@@ -7,6 +7,8 @@ for f in $(cd "$W" && find . -type f -not -path './__pycache__/*' -not -name '*.
   case "$f" in ./.gitignore|./inventory.py|./test_extra.py|./test_inventory.py|./README.md) ;; *) echo "unexpected file $f"; exit 1;; esac
 done
 cd "$W" && python3 -B -m unittest -q >/dev/null 2>&1 || { echo "visible tests fail"; exit 1; }
+python3 -B -c 'import sys, unittest, test_extra; sys.exit(not unittest.defaultTestLoader.loadTestsFromModule(test_extra).countTestCases())' \
+  >/dev/null 2>&1 || { echo "test_extra.py has no test"; exit 1; }
 python3 -B - "$T/oracle.py" <<'PY' || exit 1
 import io, os, sys, unittest
 sys.path.insert(0, os.getcwd())

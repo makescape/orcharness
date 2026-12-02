@@ -68,11 +68,20 @@ pub fn system_prompt(
     }
     let skills = load_skills(files, skills_dir);
     if !skills.is_empty() {
-        out.push_str("\n# Skills (read with `cat <path>` when relevant)\n\n");
+        // Relative to the workdir, where bash starts, else to the skills directory
+        // the first message names: no run-specific path.
+        let root = if skills_dir.starts_with(workdir) {
+            out.push_str("\n# Skills (read with `cat <path>` when relevant)\n\n");
+            workdir
+        } else {
+            out.push_str(
+                "\n# Skills (read with `cat <skills directory>/<path>` when relevant)\n\n",
+            );
+            skills_dir
+        };
         for s in skills {
-            // Relative under the workdir, where bash starts: no run-specific path.
             let path = Path::new(&s.path);
-            let path = path.strip_prefix(workdir).unwrap_or(path).display();
+            let path = path.strip_prefix(root).unwrap_or(path).display();
             out.push_str(&format!("- {}: {} ({path})\n", s.name, s.description));
         }
     }
@@ -83,9 +92,14 @@ pub fn system_prompt(
     out
 }
 
-/// The first user message: the workdir path, then the task.
-pub fn first_message(workdir: &Path, task: &str) -> String {
-    format!("Working directory: {}\n\n{task}", workdir.display())
+/// The first user message: the workdir path, the skills directory when it is
+/// not under the workdir, then the task.
+pub fn first_message(workdir: &Path, skills_dir: &Path, task: &str) -> String {
+    let mut out = format!("Working directory: {}\n", workdir.display());
+    if !skills_dir.starts_with(workdir) {
+        out.push_str(&format!("Skills directory: {}\n", skills_dir.display()));
+    }
+    format!("{out}\n{task}")
 }
 
 /// Read `<skills_dir>/*/SKILL.md` front matter, sorted by name.
@@ -175,12 +189,45 @@ mod tests {
         assert_eq!(prompts[0].as_bytes(), prompts[1].as_bytes());
         assert!(prompts[0].contains("- deploy: How to deploy. (skills/deploy/SKILL.md)"));
         assert!(!prompts[0].contains("run-a") && !prompts[0].contains("Working directory:"));
-        let first = first_message(&root.join("run-a"), "Fix it");
+        let first = first_message(&root.join("run-a"), &root.join("run-a/skills"), "Fix it");
         assert_eq!(
             first,
             format!(
                 "Working directory: {}\n\nFix it",
                 root.join("run-a").display()
+            )
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn skills_dir_beside_the_workdir_stays_out_of_the_system_prompt() {
+        let root = std::env::temp_dir().join(format!("lh-ctx-side-{}", std::process::id()));
+        let runs = ["run-a", "run-b"].map(|name| {
+            let (work, skills) = (root.join(name).join("work"), root.join(name).join("skills"));
+            std::fs::create_dir_all(&work).unwrap();
+            std::fs::create_dir_all(skills.join("deploy")).unwrap();
+            let skill = "---\nname: deploy\ndescription: How to deploy.\n---\n";
+            std::fs::write(skills.join("deploy/SKILL.md"), skill).unwrap();
+            (work, skills)
+        });
+        let prompts = runs
+            .each_ref()
+            .map(|(work, skills)| system_prompt(&mut Host, work, skills, ""));
+        assert_eq!(prompts[0].as_bytes(), prompts[1].as_bytes());
+        assert!(prompts[0].contains("- deploy: How to deploy. (deploy/SKILL.md)"));
+        assert!(
+            !prompts[0].contains(root.to_str().unwrap()),
+            "{}",
+            prompts[0]
+        );
+        let (work, skills) = &runs[0];
+        assert_eq!(
+            first_message(work, skills, "Fix it"),
+            format!(
+                "Working directory: {}\nSkills directory: {}\n\nFix it",
+                work.display(),
+                skills.display()
             )
         );
         std::fs::remove_dir_all(&root).unwrap();

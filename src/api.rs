@@ -153,7 +153,7 @@ impl Backend for Client {
         let cfg = h.cfg;
         let tool = tool_definition(cfg);
         h.write(json!({"role": "start", "backend": "api", "model": cfg.model, "cache_ttl": cfg.cache_ttl}))?;
-        let text = context::first_message(&cfg.workdir, &cfg.task);
+        let text = context::first_message(&cfg.workdir, &cfg.skills_dir, &cfg.task);
         let mut messages =
             vec![json!({"role": "user", "content": [{"type": "text", "text": text}]})];
         while h.totals.turns < cfg.max_turns {
