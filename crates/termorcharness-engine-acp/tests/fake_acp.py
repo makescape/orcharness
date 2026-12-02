@@ -5,6 +5,7 @@ is logged to FAKE_LOG (none if unset), one JSON object per line.
 
 FAKE_NAME, FAKE_VERSION  agentInfo answered to `initialize`
 FAKE_SYSTEM_PROMPT=1     declares sessionCapabilities.systemPrompt
+FAKE_IMAGES=1            declares promptCapabilities.image
 FAKE_MODELS=1            declares a model option and a `plan` mode in `session/new`
 FAKE_REFUSE_MODEL=m      `session/set_config_option` and `session/set_model` refuse the model m
 FAKE_TURN=tool           permission for run_code, one run_code through MCP, a reply, usage
@@ -297,6 +298,8 @@ def handle(message):
             log({"home_readable": False})
         capabilities = {"loadSession": os.environ.get("FAKE_LOAD") == "1", "promptCapabilities": {},
                         "mcpCapabilities": {"http": False, "sse": False}}
+        if os.environ.get("FAKE_IMAGES") == "1":
+            capabilities["promptCapabilities"] = {"image": True}
         if os.environ.get("FAKE_SYSTEM_PROMPT") == "1":
             capabilities["sessionCapabilities"] = {"systemPrompt": {}}
         send({"jsonrpc": "2.0", "id": rid, "result": {

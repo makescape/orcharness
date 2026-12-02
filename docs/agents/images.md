@@ -11,9 +11,19 @@ and `harness_send` (`ImageInput` in `packages/harness-client`: `content`, a `dat
 and an optional `name`). The field alone needs no `PROTOCOL_VERSION` bump: a client that sends none is unchanged, and a host
 older than this field ignores it (the bump to 2 the same day is for removed methods, `host/termorcharness-rpc/src/lib.rs`). They are checked once, at the RPC boundary (`ToolImage::from_data_url` in `image.rs`, called by
 `attachments::decode_images` in `termorcharness-host`): the claimed type must be one of the four formats, then the bytes
-alone decide, with the same limits as a cell's images (complete structure, 1568 px, 2 MiB) and 10 per message
-(`MAX_IMAGES_PER_TURN`). A message that fails is refused whole, in French, before anything is admitted, its error naming the element and never
-repeating what the client sent (« images[0] refusée : 4000x10 px, au-delà de 1568 px sur son plus grand côté »; a
+alone decide (`ToolImage::joined`, also for a message read back from its line): complete structure and 10 per
+message (`MAX_IMAGES_PER_TURN`) as a cell's images, but 3,750,000 bytes (`MAX_USER_IMAGE_BYTES`) and 3000 px on the longest side (`MAX_USER_IMAGE_EDGE`), not 1568
+(02/12/2026). 1568 px is the size Claude reads unscaled, the one the kernel shrinks a cell's figure to; the harness has no
+image codec to shrink a joined one, and need not: Anthropic takes up to 8000x8000 px and OpenAI any size within its
+patch limits, both downscaling themselves. 3000 px because Anthropic refuses larger images once a request holds more
+than 20, earlier turns included, and names 3000 px as safe on every platform
+(https://platform.claude.com/docs/en/build-with-claude/vision, "Request limits";
+https://developers.openai.com/api/docs/guides/images-vision, "Image input requirements"). A 2880x1800 screenshot of a
+high-density screen passes. The bytes are not a cell's 2 MiB either, which a PNG screenshot often exceeds: 3,750,000,
+5 MB in base64, the per-image limit of Amazon Bedrock and Google-managed Vertex, the lowest a provider sets (the Claude
+API takes 10 MB; same page). A 3 MB PNG passes; one of 3,760,000 bytes is refused (« 3760000 octets, au-delà de la limite
+de 3750000 octets »). A message that fails is refused whole, in French, before anything is admitted, its error naming the element and never
+repeating what the client sent (« images[0] refusée : 4000x10 px, au-delà de 3000 px sur son plus grand côté »; a
 malformed element: « images[1].content : une chaîne est attendue »). Every RPC parameter error follows the same rule
 (`invalid_params` in `rpc.rs`): the kind of error and what was expected, never the value. A message may hold only images: its text is then
 empty. Unlike `attachments`, they are never written to the task folder. A keyed admission (`message-queue.md`) stages
@@ -28,8 +38,11 @@ signatures of `start_turn` and `continue_turn` are unchanged: every engine and e
 as it was. Codex gets an `image` `UserInput` item with a `url` data URL after the text in `turn/start` (app-server schema
 0.171; not checked against 0.164 by a real turn). Claude Code gets the images first, as base64 `image` blocks, then the
 text, in the `content` of its `user` frame; the SDK bridge passes those two block kinds and refuses any other
-(`userMessage` in `claude-sdk/src/protocol.ts`). Any other engine (ACP, OpenCode, OpenRouter) refuses a turn with images
-(« ce moteur ne prend pas d’image jointe à un message »). The journal keeps `engine.user_images` in the turn (each image
+(`userMessage` in `claude-sdk/src/protocol.ts`). An ACP agent, through the kernel driver or the native one (`agy`), whose `initialize` announces
+`agentCapabilities.promptCapabilities.image` (OpenCode 2.2.6 does) gets ACP `image` blocks (`mimeType`, base64 `data`)
+after the text of its `session/prompt`; one that does not refuses the turn before anything is sent (« <agent> ne prend
+pas d’image jointe à un message (son initialize n’annonce pas promptCapabilities.image) »). Any other engine (OpenRouter,
+the API engines) refuses a turn with images (« ce moteur ne prend pas d’image jointe à un message »). The journal keeps `engine.user_images` in the turn (each image
 by `sha256`, `mimeType`, size and `label`, never its bytes, through `ToolImage`'s serialization and `strip_images`),
 which the transcript shows as « Images jointes : capture.png. ». Not verified without a real turn: that either provider
 shows the image to the model.

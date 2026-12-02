@@ -33,7 +33,8 @@ pub struct StatusView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prepare_protocol: Option<u32>,
     /// The version of the wire this machine speaks (`termorcharness_rpc::PROTOCOL_VERSION`).
-    /// Absent from an older machine; announced only, nothing refuses another version.
+    /// Absent from an older machine. termorcli refuses a daemon that announces another version,
+    /// or none.
     pub rpc_protocol: u32,
     pub available: bool,
     pub reason: Option<String>,

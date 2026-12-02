@@ -1222,10 +1222,10 @@ mod tests {
         );
         let wide = crate::attachments::tests::png_url(4000, 10);
         let text = refused(json!([{ "content": wide }]));
-        assert!(text.contains("4000x10 px, au-delà de 1568 px"), "{text}");
+        assert!(text.contains("4000x10 px, au-delà de 3000 px"), "{text}");
         let heavy = format!(
             "data:image/png;base64,{}",
-            "A".repeat(termorcharness_core::image::MAX_IMAGE_BYTES / 3 * 4 + 8)
+            "A".repeat(termorcharness_core::image::MAX_USER_IMAGE_BYTES / 3 * 4 + 8)
         );
         let text = refused(json!([{ "content": heavy }]));
         assert!(text.contains("refusée : plus de"), "{text}");

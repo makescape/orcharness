@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use termorcharness_core::engine::Capabilities;
+use termorcharness_core::engine::{Capabilities, Engine};
 use termorcharness_core::permissions::{Answer, Approver, Card, Decision};
 use termorcharness_core::{Harness, HarnessConfig, NullSink};
 use termorcharness_engine_acp::engine::AcpEngine;
@@ -389,7 +389,14 @@ fn opencode_answers_initialize_as_the_validated_version_and_lists_its_models() {
     let Some(opencode) = OpenCode::new(json!({})) else {
         return;
     };
-    let engine = AcpEngine::connect(opencode.config.clone(), TURN).unwrap();
+    let mut engine = AcpEngine::connect(opencode.config.clone(), TURN).unwrap();
+    // It announces `promptCapabilities.image`: an image the user joins reaches it.
+    let png = termorcharness_core::image::decode_base64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    )
+    .unwrap();
+    let image = termorcharness_core::image::ToolImage::check(png, "capture.png").unwrap();
+    engine.attach_images(vec![image]).unwrap();
     drop(engine);
     // Another validated version would be refused at startup: its entry's, or the one
     // the app's manifest would accept instead (DEV-ESC-82).

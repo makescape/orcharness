@@ -511,6 +511,20 @@ fn claude_cycle(
         call(&daemon, &window, &deadline, "server_version", Value::Null),
         manifest["version"]
     );
+    // And it speaks the RPC protocol the manifest announces: termorcli refuses any other, and
+    // a package or a daemon that announces none.
+    let announced =
+        call(&daemon, &window, &deadline, "harness_status", Value::Null)["rpcProtocol"].clone();
+    assert!(
+        announced.is_u64(),
+        "harness_status: rpcProtocol {announced}"
+    );
+    assert!(
+        manifest["rpcProtocol"].is_u64(),
+        "harness.json: rpcProtocol {}",
+        manifest["rpcProtocol"]
+    );
+    assert_eq!(announced, manifest["rpcProtocol"]);
 
     let folder = work_folder(dir.path());
     let log = dir.path().join("claude.log");

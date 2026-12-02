@@ -153,7 +153,7 @@ impl Turn {
             let name = reference["name"].as_str().ok_or("pièce jointe sans nom")?;
             let image = reference["image"] == true;
             let limit = if image {
-                termorcharness_core::image::MAX_IMAGE_BYTES
+                termorcharness_core::image::MAX_USER_IMAGE_BYTES
             } else {
                 MAX_BYTES
             };
@@ -181,7 +181,7 @@ impl Turn {
             }
             if image {
                 images.push(
-                    ToolImage::check(bytes, name)
+                    ToolImage::joined(bytes, name)
                         .map_err(|e| format!("image en attente illisible : {e}"))?,
                 );
                 continue;

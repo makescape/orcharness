@@ -208,6 +208,8 @@ pub struct NativeAcpEngine {
     failed: Option<String>,
     refusal: Option<termorcharness_core::refusal::Refusal>,
     stop_probe: termorcharness_core::engine::StopProbe,
+    /// The images the user joined to the next prompt, when the agent takes them.
+    images: Vec<termorcharness_core::image::ToolImage>,
 }
 
 impl NativeAcpEngine {
@@ -253,6 +255,7 @@ impl NativeAcpEngine {
             failed: None,
             refusal: None,
             stop_probe: Default::default(),
+            images: Vec::new(),
         })
     }
 
@@ -475,7 +478,20 @@ impl Engine for NativeAcpEngine {
         Ok(())
     }
 
+    /// As the kernel driver: kept when the agent announces `promptCapabilities.image`,
+    /// refused before anything is sent otherwise.
+    fn attach_images(
+        &mut self,
+        images: Vec<termorcharness_core::image::ToolImage>,
+    ) -> Result<(), EngineError> {
+        crate::engine::takes_images(&self.init, self.config.agent.name, &images)?;
+        self.images = images;
+        Ok(())
+    }
+
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+        // Taken before anything can fail: a prompt that never left keeps none for the next.
+        let images = std::mem::take(&mut self.images);
         self.prompt_accepted = false;
         self.model_refused = false;
         if let Some(reason) = &self.stopped {
@@ -495,6 +511,7 @@ impl Engine for NativeAcpEngine {
             prompt.push(json!({ "type": "text", "text": notes }));
         }
         prompt.push(json!({ "type": "text", "text": consigne }));
+        prompt.extend(images.iter().map(crate::engine::image_block));
         let session = self.session.as_ref().expect("opened above").id.clone();
         let id = self
             .process()?
@@ -504,6 +521,10 @@ impl Engine for NativeAcpEngine {
             )
             .map_err(err)?;
         self.prompt = Some(id);
+        if !images.is_empty() {
+            self.steps
+                .push_back(termorcharness_core::engine::user_images(&images));
+        }
         self.text.clear();
         self.thought.clear();
         self.message_id = None;
