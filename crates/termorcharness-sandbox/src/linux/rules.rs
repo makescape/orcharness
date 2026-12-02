@@ -270,7 +270,7 @@ impl Marks {
 
     fn holds(&self, path: &Path, inode: Inode) -> bool {
         let name = folded(path);
-        self.held.contains(&inode) || self.held_names.iter().any(|held| *held == name)
+        self.held.contains(&inode) || self.held_names.contains(&name)
     }
 
     fn leads_to_one(&self, path: &Path, inode: Inode) -> bool {
@@ -435,7 +435,7 @@ mod tests {
             std::fs::write(wt.join(".env.tmp"), "new").unwrap();
             std::fs::rename(wt.join(".env.tmp"), wt.join(".env")).unwrap();
         });
-        assert_eq!(read, [wt.clone()]);
+        assert_eq!(read, std::slice::from_ref(&wt));
         assert_eq!(write, [wt.join("README.md")]);
     }
 
@@ -453,7 +453,7 @@ mod tests {
         let wt = termorcharness_platform::canonicalize(dir.path()).unwrap();
         std::fs::create_dir_all(wt.join("config")).unwrap();
         std::fs::write(wt.join("config/secret"), "").unwrap();
-        std::fs::set_permissions(wt.join("config"), std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(wt.join("config"), std::fs::Permissions::from_mode(0o0)).unwrap();
         let refused = Marks::read(std::slice::from_ref(&wt), &[wt.join("config/secret")]);
         std::fs::set_permissions(wt.join("config"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
