@@ -171,12 +171,13 @@ impl Harness {
         // Before the session folder, the export and the index are made: where the fork and
         // its history will be, judged where links lead (a `repos` moved by a link).
         let confined = self.confined_start(start.mode, start.system.as_ref());
-        self.check_grants(
-            task_id,
-            &data.join("sessions").join(task_id),
-            &history,
-            confined,
-        )?;
+        let dest = termorcharness_sandbox::resolve_existing(&data.join("sessions").join(task_id))
+            .map_err(termorcharness_kernel::KernelError::Sandbox)?;
+        // The source's history, then the fork's own (named after its folder), whose entry
+        // may lead elsewhere by itself.
+        self.check_grants(task_id, &dest, &history, confined)?;
+        let own_history = crate::harness::task::history_at(data, &dest);
+        self.check_grants(task_id, &dest, &own_history, confined)?;
         let index = self.scratch(task_id)?.join("fork.index");
         // Made here or not at all: a folder that was there is not ours to fill or remove.
         std::fs::create_dir_all(data.join("sessions"))?;

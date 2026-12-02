@@ -1169,3 +1169,39 @@ fn a_projectless_fork_is_refused_before_its_export() {
     assert!(!data.join("sessions/solo-2").exists());
     assert!(harness.journal().task_events("solo-2").unwrap().is_empty());
 }
+
+/// The fork's own history (named after its folder) a link elsewhere in the data, the
+/// source's left as it is: refused before the fork's folder is made or exported.
+#[cfg(unix)]
+#[test]
+fn a_projectless_fork_whose_own_history_leads_elsewhere_is_refused_before_its_export() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let data = dir.path().join("data");
+    let harness = with_flags(dir.path(), &[]);
+    let folder = termorcharness::harness::placement::session_folder(&data, "solo-1").unwrap();
+    let mut task = harness.create_task_in_folder(&folder, "solo-1").unwrap();
+    cell(&harness, &mut task, "open('a.txt', 'w').write('a')");
+    harness.close_task(task).unwrap();
+    // Where the fork's history will be: named after its folder, made here for the name.
+    let dest = data.join("sessions/solo-2");
+    std::fs::create_dir_all(&dest).unwrap();
+    let own = termorcharness::harness::folder_history(&data, &dest).unwrap();
+    std::fs::remove_dir(&dest).unwrap();
+    let elsewhere = data.join("codex-home/history");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &own).unwrap();
+    let error = harness
+        .fork_task("solo-1", "1", "solo-2")
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("hors des dossiers de cette session"),
+        "{error}"
+    );
+    assert!(!dest.exists());
+    assert!(harness.journal().task_events("solo-2").unwrap().is_empty());
+}

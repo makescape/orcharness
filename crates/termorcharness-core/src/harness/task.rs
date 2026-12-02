@@ -31,11 +31,19 @@ use termorcharness_search::{IndexConfig, IndexOptions, WorktreeSearch, DEFAULT_M
 /// Where termorcharness keeps the history of the tasks that work in `dir` itself. It
 /// exists as long as one of them does.
 pub fn folder_history(data_dir: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+    Ok(history_at(
+        data_dir,
+        &termorcharness_platform::canonicalize(dir)?,
+    ))
+}
+
+/// [`folder_history`] of a folder already resolved, made or not yet (a fork's).
+pub(super) fn history_at(data_dir: &Path, resolved: &Path) -> PathBuf {
     let mut hasher = DefaultHasher::new();
-    termorcharness_platform::canonicalize(dir)?.hash(&mut hasher);
-    Ok(data_dir
+    resolved.hash(&mut hasher);
+    data_dir
         .join("repos")
-        .join(format!("folder-{:016x}", hasher.finish())))
+        .join(format!("folder-{:016x}", hasher.finish()))
 }
 
 /// The mark of a folder a task worked in, named like its history. It outlives
