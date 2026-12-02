@@ -75,6 +75,68 @@ pub struct ClaudeProcess {
     secrets: Vec<termorcharness_core::engine_env::SecretValue>,
 }
 
+/// Masks known secret values in a stream read in pieces: a value cut between two reads
+/// is held back (at most its length less one byte) until the next one completes it.
+pub(crate) struct Masker {
+    secrets: Vec<termorcharness_core::engine_env::SecretValue>,
+    carry: Vec<u8>,
+}
+
+impl Masker {
+    pub(crate) fn new(secrets: Vec<termorcharness_core::engine_env::SecretValue>) -> Self {
+        let secrets = secrets
+            .into_iter()
+            .filter(|s| s.expose().len() >= 8)
+            .collect();
+        Self {
+            secrets,
+            carry: Vec::new(),
+        }
+    }
+
+    fn mask(&self, bytes: Vec<u8>) -> Vec<u8> {
+        let mut bytes = bytes;
+        for secret in &self.secrets {
+            let needle = secret.expose().as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut at = 0;
+            while at < bytes.len() {
+                if bytes[at..].starts_with(needle) {
+                    out.extend_from_slice(termorcharness_core::engine_exit::REDACTED.as_bytes());
+                    at += needle.len();
+                } else {
+                    out.push(bytes[at]);
+                    at += 1;
+                }
+            }
+            bytes = out;
+        }
+        bytes
+    }
+
+    /// What can be kept of `bytes`, masked: all but the bytes that may still begin a value.
+    pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut joined = std::mem::take(&mut self.carry);
+        joined.extend_from_slice(bytes);
+        let mut masked = self.mask(joined);
+        let hold = self
+            .secrets
+            .iter()
+            .map(|s| s.expose().len() - 1)
+            .max()
+            .unwrap_or(0)
+            .min(masked.len());
+        self.carry = masked.split_off(masked.len() - hold);
+        masked
+    }
+
+    /// What was held back, once the stream ended.
+    pub(crate) fn finish(&mut self) -> Vec<u8> {
+        let carry = std::mem::take(&mut self.carry);
+        self.mask(carry)
+    }
+}
+
 impl ClaudeProcess {
     pub fn spawn(mut command: Command) -> Result<Self, StreamError> {
         let secrets = crate::secret_values(&command);
@@ -104,14 +166,11 @@ impl ClaudeProcess {
         let tail = Arc::clone(&stderr);
         let stderr_done = Arc::new(AtomicBool::new(false));
         let done = Arc::clone(&stderr_done);
+        let mut masker = Masker::new(secrets.clone());
         std::thread::spawn(move || {
-            let mut buffer = [0u8; 4096];
-            while let Ok(n) = stderr_pipe.read(&mut buffer) {
-                if n == 0 {
-                    break;
-                }
+            let push = |bytes: Vec<u8>| {
                 if let Ok(mut tail) = tail.lock() {
-                    tail.push_str(&String::from_utf8_lossy(&buffer[..n]));
+                    tail.push_str(&String::from_utf8_lossy(&bytes));
                     if tail.len() > STDERR_TAIL {
                         let cut = tail.len() - STDERR_TAIL;
                         let cut = (cut..tail.len())
@@ -120,7 +179,16 @@ impl ClaudeProcess {
                         tail.drain(..cut);
                     }
                 }
+            };
+            let mut buffer = [0u8; 4096];
+            while let Ok(n) = stderr_pipe.read(&mut buffer) {
+                if n == 0 {
+                    break;
+                }
+                // Masked before it is kept, and so before the tail is cut.
+                push(masker.feed(&buffer[..n]));
             }
+            push(masker.finish());
             done.store(true, Ordering::Release);
         });
 
@@ -761,5 +829,62 @@ mod json_line_tests {
         assert!(!line.contains('\u{2028}') && !line.contains('\u{2029}') && !line.contains('\n'));
         assert!(line.contains("\\u2028") && line.contains("\\u2029"));
         assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), message);
+    }
+}
+
+#[cfg(test)]
+mod masking_tests {
+    use super::{ClaudeProcess, Masker, STDERR_TAIL};
+    use termorcharness_core::engine_env::SecretValue;
+
+    const TOKEN: &str = "fake-token-0123456789-abcdef";
+
+    #[test]
+    fn a_secret_cut_between_two_reads_is_masked_whole() {
+        let mut masker = Masker::new(vec![SecretValue::new(TOKEN.into())]);
+        let mut out = masker.feed(format!("before {}", &TOKEN[..10]).as_bytes());
+        out.extend(masker.feed(format!("{} after", &TOKEN[10..]).as_bytes()));
+        out.extend(masker.finish());
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "before {} after",
+                termorcharness_core::engine_exit::REDACTED
+            )
+        );
+    }
+
+    /// The token is written in two pieces (two reads), and the 8 KiB cut of the tail
+    /// falls inside it: no piece of it is left in what the process is said to have written.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_straddling_a_read_and_the_tail_cut_leaves_no_piece() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                r#"printf '%s' "$FILLER$P1" >&2; sleep 0.3; printf '%s' "$P2$SUFFIX" >&2; exit 3"#,
+            ])
+            .env("CLAUDE_CODE_OAUTH_TOKEN", TOKEN)
+            .env("FILLER", "x".repeat(100))
+            .env("P1", &TOKEN[..10])
+            .env("P2", &TOKEN[10..])
+            .env("SUFFIX", "z".repeat(STDERR_TAIL - 5));
+        let mut process = ClaudeProcess::spawn(command).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let exit = loop {
+            if let Some(exit) = process.exit() {
+                break exit;
+            }
+            assert!(std::time::Instant::now() < deadline, "never ended");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let tail = process.stderr_tail();
+        for piece in [&TOKEN[..10], &TOKEN[TOKEN.len() - 5..], "0123456789"] {
+            assert!(!tail.contains(piece), "{piece} left");
+            assert!(!exit.stderr.contains(piece), "{piece} left");
+        }
+        assert!(tail.ends_with('z'));
     }
 }

@@ -435,10 +435,13 @@ pub(crate) fn secret_values(
 ) -> Vec<termorcharness_core::engine_env::SecretValue> {
     command
         .get_envs()
+        // Whatever the case: on Windows a variable set over an inherited one of another
+        // case keeps the inherited name.
         .filter(|(name, _)| {
+            let name = name.to_string_lossy();
             [CLI_TOKEN_ENV, API_KEY_ENV, AUTH_TOKEN_ENV]
                 .iter()
-                .any(|secret| name == secret)
+                .any(|secret| name.eq_ignore_ascii_case(secret))
         })
         .filter_map(|(_, value)| value?.to_str())
         .filter(|value| !value.is_empty())
@@ -969,6 +972,23 @@ mod tests {
             "Claude_Code_OAuth_Token_Termorcharness_Test"
         ));
         assert!(inherited_identity("cmux_hook") && !inherited_identity("PATH"));
+    }
+
+    /// A key set under another case of its name (what Windows keeps when it replaces an
+    /// inherited `anthropic_api_key`) is still one of the values to mask.
+    #[test]
+    fn secret_values_are_found_whatever_the_case_of_their_name() {
+        let mut command = std::process::Command::new("claude");
+        command
+            .env("anthropic_api_key", "fake-key-lowercase-0123")
+            .env("Claude_Code_OAuth_Token", "fake-token-mixedcase-0123")
+            .env("OTHER", "not-a-secret-0123");
+        let found: Vec<String> = secret_values(&command)
+            .iter()
+            .map(|v| v.expose().to_owned())
+            .collect();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(!found.iter().any(|v| v.starts_with("not-a-secret")));
     }
 
     #[test]

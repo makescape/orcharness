@@ -143,17 +143,38 @@ pub(crate) fn renew_cli_login(config: &ClaudeConfig) -> Result<(), AuthError> {
         .on_the_host()
         .base_command()
         .map_err(AuthError::Spawn)?;
-    command.args(["auth", "status", "--text"]);
-    // Nothing of what it wrote: the renewed token is in no environment to mask.
-    run(&mut command, "status", config.request_timeout)
-        .map(|_| ())
-        .map_err(|error| match error {
-            AuthError::Failed { command, .. } => AuthError::Failed {
-                command,
-                detail: "Claude Code n’a pas renouvelé la connexion".into(),
-            },
-            other => other,
+    // Decided on its exit status alone: nothing it writes is read, so nothing of it (the
+    // renewed token is in no environment to mask) can reach an error or a log.
+    let mut child = command
+        .args(["auth", "status", "--text"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(AuthError::Spawn)?;
+    let deadline = Instant::now() + config.request_timeout;
+    let exit = loop {
+        if let Some(exit) = child.try_wait().map_err(AuthError::Spawn)? {
+            break exit;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AuthError::Timeout {
+                command: "status".into(),
+                seconds: config.request_timeout.as_secs(),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if exit.success() {
+        Ok(())
+    } else {
+        Err(AuthError::Failed {
+            command: "status".into(),
+            detail: format!("Claude Code n’a pas renouvelé la connexion ({exit})"),
         })
+    }
 }
 
 /// Interactive: Claude Code opens the browser and may ask for a code in the

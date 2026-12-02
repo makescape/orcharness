@@ -176,9 +176,50 @@ struct CliCredentials {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CliOauth {
-    access_token: Option<String>,
+    access_token: Option<Token>,
     /// Milliseconds since the epoch; absent counts as valid, as Claude Code does.
     expires_at: Option<i64>,
+}
+
+/// The access token, in a [`SecretValue`] from its first allocation: if the parse fails
+/// after it, it is still wiped when dropped.
+struct Token(SecretValue);
+
+impl<'de> Deserialize<'de> for Token {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = Token;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Token, E> {
+                Ok(Token(SecretValue::new(value.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Token, E> {
+                Ok(Token(SecretValue::new(value)))
+            }
+        }
+        deserializer.deserialize_string(Visitor)
+    }
+}
+
+/// Where a file that is not the CLI's credentials failed to parse, and how: never
+/// serde's message, which may quote what it read.
+fn unreadable(file: &Path, error: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let kind = match error.classify() {
+        Category::Io => "lecture",
+        Category::Syntax => "syntaxe",
+        Category::Data => "contenu inattendu",
+        Category::Eof => "fin de fichier prématurée",
+    };
+    format!(
+        "{} illisible ({kind}, ligne {}, colonne {})",
+        file.display(),
+        error.line(),
+        error.column()
+    )
 }
 
 /// The file as read, refresh token included: zeroed before its memory is given back,
@@ -198,11 +239,10 @@ fn read_access_token(file: &Path) -> Result<Option<(SecretValue, Option<i64>)>, 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{} illisible ({e})", file.display())),
     };
-    // serde's message names a line and a column, never the text read.
-    let credentials: CliCredentials = serde_json::from_slice(&bytes.0)
-        .map_err(|e| format!("{} illisible ({e})", file.display()))?;
+    let credentials: CliCredentials =
+        serde_json::from_slice(&bytes.0).map_err(|e| unreadable(file, &e))?;
     Ok(credentials.oauth.and_then(|oauth| {
-        let token = SecretValue::new(oauth.access_token?);
+        let Token(token) = oauth.access_token?;
         (!token.expose().is_empty()).then_some((token, oauth.expires_at))
     }))
 }
@@ -738,6 +778,28 @@ mod tests {
             Err(AccountError::Logout { .. })
         ));
         assert!(account_dir(dir.path(), &id).is_dir());
+    }
+
+    /// A file cut after a complete access token: refused by position and kind, never with
+    /// anything it holds.
+    #[test]
+    fn a_cut_credentials_file_is_refused_without_its_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".credentials.json");
+        std::fs::write(
+            &file,
+            r#"{"claudeAiOauth":{"accessToken":"fake-access-cut-0123","refreshToken":"fake-refr"#,
+        )
+        .unwrap();
+        let error = read_access_token(&file).unwrap_err();
+        assert!(error.contains("ligne 1, colonne"), "{error}");
+        assert!(!error.contains("fake-"), "{error}");
+        std::fs::write(&file, r#"{"claudeAiOauth":{"accessToken":12345678901}}"#).unwrap();
+        let error = read_access_token(&file).unwrap_err();
+        assert!(
+            error.contains("contenu inattendu") && !error.contains("12345678901"),
+            "{error}"
+        );
     }
 
     #[test]
