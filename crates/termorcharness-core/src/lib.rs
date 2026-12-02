@@ -38,6 +38,10 @@ pub mod semver;
 pub mod taint;
 pub mod usage;
 
+#[cfg(all(test, unix, feature = "orchestration"))]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
+
 /// Version of termorcharness, one for the harness and `termorcharness-server` (`[workspace.package]`
 /// of `Cargo.toml`).
 /// Every task journals it in `task.created` (`termorcharnessVersion`).

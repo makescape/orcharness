@@ -67,6 +67,7 @@ impl Harness {
             identity: Identity {
                 account: (account != DEFAULT_ACCOUNT).then(|| account.to_owned()),
                 instance: journaled_instance(&events).map(str::to_owned),
+                engine: None,
             },
             forked_from: Some(json!({
                 "task": source, "checkpoint": known.commit, "turn": known.turn, "recap": recap,
@@ -127,7 +128,7 @@ impl Harness {
         };
         let (repo, created) = (field("repo")?, field("base")?);
         let base = base.unwrap_or(created);
-        let user = self.user_rules()?;
+        let user = self.user_rules(start.engine())?;
         let repo = termorcharness_platform::canonicalize(repo)?;
         let _placement = PLACEMENT.lock().unwrap_or_else(|p| p.into_inner());
         let (path, scratch) = self.worktree_slot(&repo, task_id)?;
@@ -180,7 +181,7 @@ impl Harness {
             let _ = remove_session_folder(data, task_id);
             return Err(error.into());
         }
-        let user = self.user_rules()?;
+        let user = self.user_rules(start.engine())?;
         self.start_in_folder(&dest, task_id, python, user, start)
     }
 }

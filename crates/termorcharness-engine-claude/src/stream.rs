@@ -535,7 +535,6 @@ fn exited_unreaped(child: &mut Child) -> bool {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     /// A child that never reads its input: a control request too large for the pipe cannot
     /// block past its timeout, and the stream is then closed (its line half written).
@@ -593,8 +592,7 @@ mod tests {
     fn a_missing_bridge_interpreter_includes_an_actionable_hint() {
         let dir = tempfile::tempdir().unwrap();
         let bridge = dir.path().join("bridge");
-        std::fs::write(&bridge, "#!/definitely-absent-interpreter\n").unwrap();
-        std::fs::set_permissions(&bridge, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::executable_fixture::write(&bridge, "#!/definitely-absent-interpreter\n", 0o755);
         let mut command = Command::new(&bridge);
         command.env("TERMORCHARNESS_SDK_BRIDGE", "1");
         let error = match ClaudeProcess::spawn(command) {
@@ -624,19 +622,17 @@ mod tests {
 #[cfg(all(test, unix))]
 mod shutdown_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     /// A fake bridge running `script`, with `$PID_FILE` where it writes its child's pid.
     fn bridge(script: &str) -> (tempfile::TempDir, ClaudeProcess, i32) {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("child.pid");
         let program = dir.path().join("bridge");
-        std::fs::write(
+        crate::executable_fixture::write(
             &program,
             format!("#!/bin/sh\nPID_FILE='{}'\n{script}", pid_file.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         let mut command = Command::new(&program);
         command.env("TERMORCHARNESS_SDK_BRIDGE", "1");
         let process = ClaudeProcess::spawn(command).unwrap();

@@ -29,6 +29,10 @@ pub mod opencode;
 pub mod rpc;
 pub mod setup;
 
+#[cfg(all(test, unix))]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
+
 pub use termorcharness_sandbox::EngineSandbox;
 
 use std::ffi::{OsStr, OsString};

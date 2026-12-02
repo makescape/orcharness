@@ -52,7 +52,7 @@ impl Harness {
         let (root, dir) = self.task_root(folder)?;
         let found = Declarations::read_down(&root, &dir);
         let trusted = self.trusted_of(found, || self.project_of_folder(folder))?;
-        let skills = self.skills_in(&root, &trusted, None)?;
+        let skills = self.skills_in(&root, &trusted, None, Default::default())?;
         let agents = agents
             .map(|source| self.agents_in(&root, &trusted, &skills, &[], source, None))
             .unwrap_or_default();

@@ -86,6 +86,10 @@ mod systems;
 pub mod trust;
 pub mod workers;
 
+#[cfg(all(test, unix))]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
+
 /// Overrides the data directory (tests, a second profile).
 pub const DATA_ENV: &str = "TERMORCHARNESS_DATA";
 /// A card left unanswered this long is refused.
@@ -169,13 +173,15 @@ impl HarnessHost {
         let mut config = HarnessConfig::new(&data_dir);
         config.flags = flags.clone();
         configure_web(&mut config);
-        // The user's rules of this machine, besides each project's: termorcharness's for
-        // every engine, and the file each agent reads natively for that engine.
+        // The user's rules of this machine, besides each project's: the file each agent
+        // reads natively for that engine, else termorcharness's.
         config.user_rules = termorcharness_core::harness::user_rules_path();
         config.native_user_rules = termorcharness_core::harness::native_user_rules();
         // MCP servers of `mcp.json` in the data directory and of trusted projects (DEV-ESC-64).
         config.declared_mcp = true;
+        config.native_mcp = termorcharness_core::harness::native_mcp_files();
         config.user_skills = termorcharness_core::harness::user_skills_path();
+        config.native_user_skills = termorcharness_core::harness::native_user_skills();
         // The user's declared agents, for `delegate(agent=…)` (DEV-ESC-70).
         config.user_agents = termorcharness_core::harness::user_agents_path();
         // Turns each engine may run at once, kept by « Exécution et file » (DEV-ESC-45).

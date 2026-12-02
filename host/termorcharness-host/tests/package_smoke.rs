@@ -10,6 +10,8 @@
 //! every test and hung every Claude turn, because none of them ran the packaged bridge behind
 //! the packaged daemon (see `docs/agents/release.md`).
 #![cfg(unix)]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -119,18 +121,13 @@ fn offline_data(dir: &Path) -> PathBuf {
     data
 }
 
-fn executable(path: &Path, script: String) {
-    std::fs::write(path, script).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-}
-
 /// `claude` for the daemon: the scripted CLI, signed in, with its settings in the script since
 /// the engine's environment is cleared. Each start records its parent's command line, which
 /// tells the SDK bridge that started it.
 fn claude(dir: &Path, python: &Path) -> PathBuf {
     let script = dir.join("claude");
     let version = termorcharness_engine_claude::CLAUDE_VERSION;
-    executable(
+    executable_fixture::write(
         &script,
         format!(
             "#!/bin/sh\n\
@@ -142,6 +139,7 @@ fn claude(dir: &Path, python: &Path) -> PathBuf {
             log = dir.join("claude.log").display(),
             python = python.display(),
         ),
+        0o700,
     );
     script
 }
@@ -149,7 +147,7 @@ fn claude(dir: &Path, python: &Path) -> PathBuf {
 /// `codex` for the daemon: the scripted app-server, its turn a `run_code` that writes a file.
 fn codex(dir: &Path, python: &Path) -> PathBuf {
     let script = dir.join("codex");
-    executable(
+    executable_fixture::write(
         &script,
         format!(
             "#!/bin/sh\nexec '{}' '{FAKE_CODEX}' FAKE_VERSION={} FAKE_TURN=tool 'FAKE_LOG={}' \"$@\"\n",
@@ -157,6 +155,7 @@ fn codex(dir: &Path, python: &Path) -> PathBuf {
             termorcharness_engine_codex::CODEX_VERSION,
             dir.join("codex.log").display()
         ),
+        0o700,
     );
     script
 }
@@ -567,13 +566,14 @@ fn a_bridge_that_hangs_fails_within_the_cycle_and_leaves_no_process() {
         claude_cycle(&package, &python, limit, &seen, |root| {
             let bridge = root.join(BRIDGE);
             std::fs::remove_file(&bridge).unwrap();
-            executable(
+            executable_fixture::write(
                 &bridge,
                 format!(
                     "#!/bin/sh\necho $$ > '{}'\nsleep 600 &\necho $! > '{}'\nwait\n",
                     bridge_pid.display(),
                     child_pid.display()
                 ),
+                0o700,
             );
         })
     }));

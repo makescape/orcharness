@@ -48,6 +48,9 @@ pub struct Skill {
     /// Its folder: relative to the task's folder with `/`, or absolute for the user's.
     pub path: String,
     pub origin: SkillOrigin,
+    /// Left out of the model's list, and never loaded by it: the user's `/skill:name` only.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub disable_model_invocation: bool,
     /// Of every file of its folder, as in a declaration.
     pub sha256: String,
     pub files: usize,
@@ -59,6 +62,9 @@ pub struct Skill {
     #[serde(skip)]
     captured: Option<(String, Vec<(String, String)>)>,
 }
+
+/// A skill's files with their digests, relative to its folder.
+type Listing = Vec<(String, String)>;
 
 /// A skill there but not loaded, and why, for the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -91,8 +97,9 @@ impl Skills {
     /// The skills of a task: `trusted`, what [`crate::harness::Harness::trusted_declarations`]
     /// allows of the task's folder `root`, then those of the user's folder `user`. Each one
     /// is read again beneath its root and must have the digest it was found with. On a
-    /// name used twice, the project's skill of the deepest folder wins.
-    pub fn resolve(root: &Path, trusted: &[Declaration], user: Option<&Path>) -> Self {
+    /// name used twice, the project's skill of the deepest folder wins, then the user's
+    /// folder that comes first.
+    pub fn resolve(root: &Path, trusted: &[Declaration], users: &[&Path]) -> Self {
         let mut warnings = Vec::new();
         let mut candidates: Vec<Candidate> = trusted
             .iter()
@@ -109,7 +116,7 @@ impl Skills {
             })
             .collect();
         candidates.sort_by_key(|c| (Reverse(depth(&c.folder)), c.folder.clone()));
-        if let Some(user) = user {
+        for user in users {
             candidates.extend(user_candidates(user, &mut warnings));
         }
         let mut skills: Vec<Skill> = Vec::new();
@@ -159,6 +166,7 @@ impl Skills {
                 description: front.description,
                 path: format!("system:{}/{folder}", system.binding.id),
                 origin: SkillOrigin::System,
+                disable_model_invocation: front.disable_model_invocation,
                 sha256: listing_digest(&files),
                 files: files.len(),
                 root: PathBuf::new(),
@@ -177,7 +185,11 @@ impl Skills {
     fn assemble(skills: Vec<Skill>, warnings: Vec<SkillWarning>) -> Self {
         let mut block = String::from(HEADER);
         let (mut bytes, mut truncated) = (0, false);
-        for (index, skill) in skills.iter().enumerate() {
+        let listed: Vec<&Skill> = skills
+            .iter()
+            .filter(|skill| !skill.disable_model_invocation)
+            .collect();
+        for (index, skill) in listed.iter().enumerate() {
             let description = skill.description.split_whitespace().collect::<Vec<_>>();
             let entry = format!(
                 "\n\n<skill name=\"{}\" path=\"{}\">{}</skill>",
@@ -187,7 +199,7 @@ impl Skills {
             );
             if bytes + entry.len() > SKILLS_LIMIT {
                 truncated = true;
-                let left: Vec<&str> = skills[index..].iter().map(|s| s.name.as_str()).collect();
+                let left: Vec<&str> = listed[index..].iter().map(|s| s.name.as_str()).collect();
                 block += &format!(
                     "\n\n[Note: the list of skills is cut here, at {SKILLS_LIMIT} bytes. Left out: {}. \
 `termorcharness.skill(name)` loads them all the same.]",
@@ -199,7 +211,7 @@ impl Skills {
             block += &entry;
         }
         Self {
-            block: (!skills.is_empty()).then_some(block),
+            block: (!listed.is_empty()).then_some(block),
             skills,
             warnings,
             bytes,
@@ -253,12 +265,21 @@ impl Skills {
         }
     }
 
-    /// `termorcharness.skill(name)`: the skill's `SKILL.md` and its files, read again beneath its
-    /// folder, refused if anything in it changed since it was resolved (and so trusted).
-    /// What the kernel gets, then what the journal keeps of it. Errors are for the model.
-    pub fn open(&self, name: &str) -> Result<(Value, Value), String> {
-        let Some(skill) = self.skills.iter().find(|s| s.name == name) else {
-            let known: Vec<&str> = self.skills.iter().map(|s| s.name.as_str()).collect();
+    /// The skill `name` read whole, as resolved: its `SKILL.md` and its files, refused if
+    /// anything in it changed since. `by_user`: the user's `/skill:name`, which also
+    /// brings a skill the model may not load. Errors are for the model.
+    fn whole(&self, name: &str, by_user: bool) -> Result<(&Skill, String, Listing), String> {
+        let found = self
+            .skills
+            .iter()
+            .find(|s| s.name == name && (by_user || !s.disable_model_invocation));
+        let Some(skill) = found else {
+            let known: Vec<&str> = self
+                .skills
+                .iter()
+                .filter(|s| !s.disable_model_invocation)
+                .map(|s| s.name.as_str())
+                .collect();
             return Err(match known.is_empty() {
                 true => format!("no skill named `{name}`: this task has no skill"),
                 false => format!(
@@ -278,14 +299,43 @@ impl Skills {
             Some((text, files)) => (text.clone(), files.clone()),
             None => {
                 let Read { text, files, .. } = read(&candidate).map_err(|_| {
-            format!(
-                "the skill `{name}` changed since it was loaded: it is not given until your next message, \
+                    format!(
+                        "the skill `{name}` changed since it was loaded: it is not given until your next message, \
 and only if it is still allowed"
-            )
+                    )
                 })?;
                 (text, files)
             }
         };
+        Ok((skill, text, files))
+    }
+
+    /// The user's `/skill:name args` as the engine gets it: the skill's instructions
+    /// (its `SKILL.md` after the front matter), then `args`. `None` when no skill of the
+    /// task has that name or it changed since it was resolved: the message goes as written.
+    pub fn expand(&self, name: &str, args: &str) -> Option<String> {
+        let (skill, text, _) = self.whole(name, true).ok()?;
+        let body = match frontmatter::split(&text) {
+            Ok((_, body)) => body,
+            Err(_) => text,
+        };
+        let body = body.trim();
+        let cut = &body[..floor_char_boundary(body, CONTENT_LIMIT)];
+        let block = format!(
+            "<skill name=\"{}\" path=\"{}\">\nThe user asked for this skill. Paths in it are relative to its folder, `{}`.\n\n{cut}\n</skill>",
+            skill.name, skill.path, skill.path
+        );
+        Some(match args.trim() {
+            "" => block,
+            args => format!("{block}\n\n{args}"),
+        })
+    }
+
+    /// `termorcharness.skill(name)`: the skill's `SKILL.md` and its files, read again beneath its
+    /// folder, refused if anything in it changed since it was resolved (and so trusted).
+    /// What the kernel gets, then what the journal keeps of it. Errors are for the model.
+    pub fn open(&self, name: &str) -> Result<(Value, Value), String> {
+        let (skill, text, files) = self.whole(name, false)?;
         let cut = floor_char_boundary(&text, CONTENT_LIMIT);
         let files: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
         let summary = json!({
@@ -374,6 +424,7 @@ fn read(candidate: &Candidate) -> Result<Read, String> {
         description: front.description,
         path: path.clone(),
         origin: *origin,
+        disable_model_invocation: front.disable_model_invocation,
         sha256: expected.clone(),
         files: files.len(),
         root: root.clone(),
@@ -441,7 +492,7 @@ mod tests {
             &skill_md("review", "User review."),
         );
         let trusted = Declarations::read_down(&root, "app").items;
-        let skills = Skills::resolve(&root, &trusted, Some(&user));
+        let skills = Skills::resolve(&root, &trusted, &[&user]);
         let user_root = termorcharness_platform::canonicalize(&user).unwrap();
         let notes = user_root.join("notes").display().to_string();
         assert_eq!(
@@ -506,7 +557,7 @@ mod tests {
         );
         write(root, ".claude/skills/review/scripts/run.py", "print('ok')");
         let trusted = Declarations::read(root).items;
-        let skills = Skills::resolve(root, &trusted, None);
+        let skills = Skills::resolve(root, &trusted, &[]);
         let (value, summary) = skills.open("review").unwrap();
         assert!(value["content"].as_str().unwrap().contains("Do it well."));
         assert_eq!(value["files"], json!(["SKILL.md", "scripts/run.py"]));
@@ -521,7 +572,7 @@ mod tests {
         );
         assert!(skills.open("review").unwrap_err().contains("changed"));
         // Resolved with the digest it was trusted with, it is a warning, not a skill.
-        let again = Skills::resolve(root, &trusted, None);
+        let again = Skills::resolve(root, &trusted, &[]);
         assert!(again.skills.is_empty());
         assert!(again.warnings[0].reason.contains("changé"));
         assert!(!again.same_as(&skills.journal()));
@@ -539,7 +590,7 @@ mod tests {
             ".claude/skills/review/SKILL.md",
             &skill_md("review", "Reviews."),
         );
-        let none = Skills::resolve(root, &[], None);
+        let none = Skills::resolve(root, &[], &[]);
         assert!(none.is_empty() && none.block().is_none());
         assert!(none.open("review").is_err());
 
@@ -552,7 +603,7 @@ mod tests {
                 &skill_md(&name, &"d".repeat(300)),
             );
         }
-        let skills = Skills::resolve(root, &[], Some(&user));
+        let skills = Skills::resolve(root, &[], &[&user]);
         assert_eq!(skills.skills.len(), 40);
         assert!(skills.truncated && skills.bytes <= SKILLS_LIMIT);
         let block = skills.block().unwrap();

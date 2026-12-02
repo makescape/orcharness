@@ -1,6 +1,8 @@
 //! Codex engine and ChatGPT login against a fake app-server
 //! (`tests/fake_app_server.py`): no network, no subscription used.
 #![cfg(unix)]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
 use serde_json::Value;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -547,16 +549,15 @@ fn the_cli_runs_a_newer_codex_and_refuses_one_replaced_before_its_start() {
     // `--version` and `initialize` both say FAKE_VERSION, as one installed Codex does.
     let codex = fake.dir.path().join("codex");
     let (python, server) = (&fake.config.program[0], &fake.config.program[1]);
-    std::fs::write(
+    executable_fixture::write(
         &codex,
         format!(
             "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo \"codex-cli $FAKE_VERSION\"; exit 0; }}\nexec '{}' '{}' \"$@\"\n",
             Path::new(python).display(),
             Path::new(server).display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     struct Unset;
     impl Drop for Unset {
         fn drop(&mut self) {

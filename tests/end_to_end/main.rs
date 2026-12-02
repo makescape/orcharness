@@ -5,6 +5,9 @@ mod bench;
 mod budget;
 mod checkpoints;
 mod declared_agents;
+#[cfg(unix)]
+#[path = "../support/executable.rs"]
+mod executable_fixture;
 mod explicit_messages;
 mod goal;
 mod image_taint;

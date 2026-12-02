@@ -146,10 +146,8 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     pub(crate) fn fake(dir: &Path, name: &str, script: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::executable_fixture::write(&path, format!("#!/bin/sh\n{script}\n"), 0o755);
         path
     }
 

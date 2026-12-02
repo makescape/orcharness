@@ -228,7 +228,7 @@ impl Harness {
         task.turn_control.reset();
         task.agents_stop
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        let mut prompt = consigne.to_owned();
+        let mut prompt = super::messages::expand_skill_command(&task.skills, consigne);
         let (jobs, job_note) = if engine.uses_native_tools() {
             (Vec::new(), String::new())
         } else {

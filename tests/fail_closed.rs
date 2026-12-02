@@ -5,15 +5,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[cfg(unix)]
+#[path = "support/executable.rs"]
+mod executable_fixture;
+
+#[cfg(unix)]
 fn fake_engine(dir: &Path, name: &str, marker: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
     let script = format!(
         "#!/bin/sh\necho \"{name} $*\" >> '{}'\nexit 1\n",
         marker.display()
     );
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    executable_fixture::write(&path, script, 0o755);
     path
 }
 

@@ -2,6 +2,8 @@
 //! reached on its socket as the window reaches it, with the scripted Codex app-server
 //! standing in for Codex (`TERMORCHARNESS_CODEX`), so no model runs.
 #![cfg(unix)]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
 
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
@@ -41,8 +43,7 @@ fn agent(dir: &Path, python: &Path, turn: &str, settings: &[(&str, &Path)]) -> P
         line.push_str(&format!(" '{key}={}'", path.display()));
     }
     let script = dir.join("codex");
-    std::fs::write(&script, format!("#!/bin/sh\n{line} \"$@\"\n")).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    executable_fixture::write(&script, format!("#!/bin/sh\n{line} \"$@\"\n"), 0o700);
     script
 }
 

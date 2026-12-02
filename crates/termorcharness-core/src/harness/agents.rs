@@ -165,6 +165,10 @@ struct Run<'a> {
     turn: u32,
     tool_id: &'a str,
     kernel: &'a KernelConfig,
+    /// The session's engine, whose user skills folders `kernel` reads.
+    home: super::RulesFor,
+    /// The user's skills folders `kernel` reads ([`Task::user_skill_roots`]).
+    user_skill_roots: &'a [std::path::PathBuf],
     scratch: &'a Path,
     search: Option<&'a WorktreeSearch>,
     /// The parent's interruption (`agents_stop`), reset when a `delegate` call starts.
@@ -194,6 +198,21 @@ impl Harness {
     ) -> Result<(Value, Vec<TaintSource>, Option<HarnessError>), HarnessError> {
         let source = task.agents.as_deref().expect("checked by the turn");
         let specs = parse(input, &task.declared_agents, source).and_then(|specs| {
+            // A sub-agent whose own user rules file does not read gets its error.
+            for spec in &specs {
+                let engine = spec
+                    .agent
+                    .as_deref()
+                    .and_then(|name| task.declared_agents.find(name))
+                    .map(|agent| agent.runs_on.engine.clone())
+                    .or_else(|| spec.engine.clone())
+                    .unwrap_or_default();
+                if !engine.is_empty() {
+                    task.rules
+                        .check(super::RulesFor::of(&engine))
+                        .map_err(|error| format!("delegate: {error}"))?;
+                }
+            }
             if let Some(system) = &task.system {
                 for spec in &specs {
                     if !system.allows_agent(spec.agent.as_deref()) {
@@ -222,7 +241,11 @@ impl Harness {
         };
         let started = std::time::Instant::now();
         task.agents_stop.store(false, Ordering::SeqCst);
-        let launches: Vec<Launch> = specs.iter().map(|spec| launch(task, spec)).collect();
+        let skills_of = |engine: &str| self.skills_for(task, engine);
+        let launches: Vec<Launch> = specs
+            .iter()
+            .map(|spec| launch(task, spec, &skills_of))
+            .collect::<Result<_, _>>()?;
         let values = task.secrets.values();
         let run = Run {
             harness: self,
@@ -231,6 +254,8 @@ impl Harness {
             turn,
             tool_id,
             kernel: &task.kernel.config,
+            home: task.engine,
+            user_skill_roots: &task.user_skill_roots,
             scratch: &task.scratch,
             search: task.search.as_ref(),
             stop: &task.agents_stop,
@@ -369,7 +394,13 @@ they differ from the above, they win, except that your kernel stays read-only.";
 /// What the sub-agent of `spec` runs on and with: a declared agent's engine, model,
 /// instructions and skills, or a bare engine with the task's skills. A model the call
 /// names replaces the declared one, on the same engine.
-fn launch(task: &Task, spec: &AgentSpec) -> Launch {
+/// `skills_of`: the skills a sub-agent on an engine may load ([`Harness::skills_for`]),
+/// before its declaration's own list.
+fn launch(
+    task: &Task,
+    spec: &AgentSpec,
+    skills_of: &dyn Fn(&str) -> Result<Skills, HarnessError>,
+) -> Result<Launch, HarnessError> {
     let declared = spec
         .agent
         .as_deref()
@@ -395,19 +426,21 @@ fn launch(task: &Task, spec: &AgentSpec) -> Launch {
             Some(model) => named(model),
             None => inherit(&engine),
         };
-        return Launch {
-            context: task.agent_context(&task.skills, &engine),
+        let skills = skills_of(&engine)?;
+        return Ok(Launch {
+            context: task.agent_context(&skills, &engine),
             engine,
             choice,
             inherited,
             notes: AGENT_NOTE.to_owned(),
-            skills: task.skills.clone(),
+            skills,
             profile: None,
-        };
+        });
     };
+    let skills = skills_of(&agent.runs_on.engine)?;
     let skills = match &agent.skills {
-        Some(names) => task.skills.subset(names),
-        None => task.skills.clone(),
+        Some(names) => skills.subset(names),
+        None => skills,
     };
     let (choice, inherited) = match &spec.model {
         Some(model) => named(model),
@@ -432,7 +465,7 @@ fn launch(task: &Task, spec: &AgentSpec) -> Launch {
     profile["modelFromCall"] = json!(spec.model.is_some());
     // What it runs with here: a sub-agent reads, whatever its declaration allows a worker.
     profile["access"] = json!("read");
-    Launch {
+    Ok(Launch {
         engine: agent.runs_on.engine.clone(),
         choice,
         inherited,
@@ -440,7 +473,7 @@ fn launch(task: &Task, spec: &AgentSpec) -> Launch {
         context: task.agent_context(&skills, &agent.runs_on.engine),
         skills,
         profile: Some(profile),
-    }
+    })
 }
 
 impl Run<'_> {
@@ -502,7 +535,14 @@ impl Run<'_> {
             started["agent"] = profile.clone();
         }
         self.record("agent.started", started)?;
-        let mut kernel = KernelSupervisor::new(self.kernel_config(&id));
+        let mut config = self.kernel_config(&id);
+        self.harness.skills_kernel(
+            &mut config,
+            self.user_skill_roots,
+            self.home,
+            &launch.engine,
+        );
+        let mut kernel = KernelSupervisor::new(config);
         let mut usage = None;
         let outcome = self.drive(&id, spec, launch, &mut kernel, &mut usage);
         // Stopped: its kernel is killed, not asked to finish what it runs.
