@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use termorcharness::engine::ScriptedEngine;
 use termorcharness::kernel::{ExecHandler, KernelConfig, KernelSupervisor, Outcome};
-use termorcharness::permissions::{Decision, StaticApprover};
+use termorcharness::permissions::{Decision, PermissionMode, StaticApprover};
 use termorcharness::protocol::Stream;
 use termorcharness::{kernel, Harness, HarnessConfig};
 
@@ -850,13 +850,15 @@ fn a_removed_host_method_is_refused_without_its_data_in_the_journal() {
 }
 
 /// A folder that holds termorcharness's data (the accounts' logins in it) is never
-/// granted to a sandboxed kernel: the task is refused before anything starts.
+/// granted to a sandboxed kernel: refused before anything of the task exists (no
+/// history, no mark, nothing journaled), so the same task starts once the data moved.
 #[test]
 fn a_task_in_a_folder_holding_the_data_directory_is_refused() {
     if python().is_none() {
         return;
     }
     let dir = tempdir();
+    let data = dir.path().join("data");
     let harness = harness(
         dir.path(),
         Arc::new(StaticApprover(Decision::Allow)),
@@ -868,4 +870,95 @@ fn a_task_in_a_folder_holding_the_data_directory_is_refused() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("données de termorcharness"), "{error}");
+    assert!(harness
+        .journal()
+        .task_events("around-1")
+        .unwrap()
+        .is_empty());
+    for left in ["repos", "worked-folders", "scratch/around-1"] {
+        assert!(!data.join(left).exists(), "{left} created");
+    }
+    drop(harness);
+
+    let elsewhere = tempdir();
+    std::fs::rename(&data, elsewhere.path().join("data")).unwrap();
+    let harness = Harness::open(
+        HarnessConfig::new(elsewhere.path().join("data")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let task = harness
+        .create_task_in_folder(dir.path(), "around-1")
+        .unwrap();
+    harness.close_task(task).unwrap();
+}
+
+/// Beneath or around the data directory, both ways: a repository whose `.git` holds the
+/// data is refused (its worktree's kernel would read that `.git`), and so is an account's
+/// folder under the data taken as a task's folder. Nothing of either task is created.
+#[test]
+fn a_kernel_is_granted_nothing_around_the_data_nor_an_account_folder_in_it() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let data = repo.join(".git/termorcharness");
+    let harness = Harness::open(
+        HarnessConfig::new(&data),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let error = harness
+        .create_task(&repo, "inside-1", "main")
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("données de termorcharness"), "{error}");
+    assert!(!data.join("worktrees/inside-1").exists());
+
+    let account = data.join("codex-home");
+    std::fs::create_dir_all(&account).unwrap();
+    let error = harness
+        .create_task_in_folder(&account, "account-1")
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("hors des dossiers de cette session"),
+        "{error}"
+    );
+    assert!(harness
+        .journal()
+        .task_events("account-1")
+        .unwrap()
+        .is_empty());
+}
+
+/// A task started in full access in a folder holding the data (its kernel unconfined
+/// reads it anyway) cannot then confine its kernel there: the switch is refused and the
+/// mode stays.
+#[test]
+fn a_kernel_never_becomes_confined_in_a_folder_holding_the_data_directory() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let harness = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut task = harness
+        .create_task_in_folder_with(dir.path(), "full-1", PermissionMode::Full, None)
+        .unwrap();
+    let error = harness
+        .set_mode(&mut task, PermissionMode::Plan)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("données de termorcharness"), "{error}");
+    assert_eq!(task.mode(), PermissionMode::Full);
+    harness.close_task(task).unwrap();
 }

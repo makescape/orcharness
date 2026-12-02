@@ -35,8 +35,11 @@ Per platform, for the kernel:
 - **Every platform**: termorcharness's data directory, where the accounts keep their logins (`codex-home/auth.json`,
   Claude Code's folders), is denied to kernels, engines and MCP servers wherever it lies (`TERMORCHARNESS_DATA`
   outside the home included), except the paths each profile grants beneath it (the task's scratch, the engine's own
-  account folder, the worktrees). A task folder that holds it, or is it, is refused (`refuse_enclosing`), since no
-  rule takes back part of a granted folder everywhere. Windows denies it already: an AppContainer reads nothing that
+  account folder, the worktrees). A task folder or a `.git` git runs in that holds it, or is it, is refused
+  (`refuse_enclosing`, `check_grants`), since no rule takes back part of a granted folder everywhere; beneath it a
+  confined kernel is granted only the task's own places (its worktree or session folder, the histories in `repos`),
+  never an account's folder. Checked before anything of a new task is created and whenever a kernel becomes confined
+  (`set_mode` from `Full`). A fallback web search (an OpenCode session searching through Claude or Codex) denies it too. Windows denies it already: an AppContainer reads nothing that
   is not granted to it.
 
 - **macOS** (Seatbelt): file reads are allowed in general and chosen roots are denied: `/Users`,
