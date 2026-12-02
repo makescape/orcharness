@@ -25,6 +25,9 @@ pub struct Bound {
     pub entry: Instance,
     /// Its own home, for an instance that is not an account of the engine's book.
     pub home: Option<PathBuf>,
+    /// Bound by default, nothing named: its default account may run on the CLI's login
+    /// while it has none of its own (`EngineIdentity::cli_fallback`).
+    pub cli_fallback: bool,
 }
 
 impl Bound {
@@ -79,6 +82,7 @@ impl Bound {
             home: self.home.clone(),
             secret_env: SecretEnv::new(secret_env),
             endpoint: api.map(|api| api.endpoint),
+            cli_fallback: self.cli_fallback,
         };
         Ok((identity, resolved))
     }
@@ -179,6 +183,7 @@ pub(super) fn bind_entry(
         account,
         entry,
         home,
+        cli_fallback: false,
     })
 }
 
@@ -189,7 +194,11 @@ pub fn bind_default(data_dir: &Path, engine: EngineChoice) -> Result<Bound, Stri
     let book = store::load(data_dir)?;
     let id = InstanceId::default_of(engine.id());
     let entry = entry_of(&book, engine, &id)?;
-    bind_entry(data_dir, engine, id, entry)
+    let bound = bind_entry(data_dir, engine, id, entry)?;
+    Ok(Bound {
+        cli_fallback: bound.account.is_default() && bound.home.is_none(),
+        ..bound
+    })
 }
 
 impl HarnessHost {
@@ -327,6 +336,28 @@ mod tests {
 
     fn claude() -> EngineChoice {
         EngineChoice::parse("claude").unwrap()
+    }
+
+    /// Only a binding where nothing was named may run the default account on the CLI's
+    /// login; an instance or an account named, the default one included, never does.
+    #[test]
+    fn only_an_unnamed_default_binding_falls_back_on_the_cli_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().to_path_buf());
+        let named = host
+            .bind_instance(
+                claude(),
+                Some(&InstanceId::default_of("claude")),
+                &AccountId::default(),
+            )
+            .unwrap();
+        let by_account = host
+            .bind_instance(claude(), None, &AccountId::default())
+            .unwrap();
+        let unnamed = bind_default(dir.path(), claude()).unwrap();
+        let fallback = |bound: &Bound| bound.identity(dir.path()).unwrap().0.cli_fallback;
+        assert!(!fallback(&named) && !fallback(&by_account));
+        assert!(fallback(&unnamed));
     }
 
     #[test]

@@ -7,7 +7,9 @@
 
 **Claude** follows the t3code model (decision of 05/11/2026): the user signs in within termorcharness, Claude Code
 keeps its login in a `CLAUDE_CONFIG_DIR`, and reads and renews it itself. termorcharness never reads, passes or renews
-a token, and makes no inference using this account. No direct API calls with the Claude Code identity.
+a token of these accounts, and makes no inference using this account. The one exception is the CLI account under the
+engine sandbox on Linux and Windows (decision of 02/12/2026, below): termorcharness reads that login's current access
+token from the CLI's own file at each start and passes it to Claude Code, never stores it, never renews it itself. No direct API calls with the Claude Code identity.
 The account and quotas are read from the control protocol, without inference: `initialize` (`account`) and `get_usage`
 (`rate_limits`, as in T3 Code), in `engine/account.rs` of `termorcharness-engine-claude`; the journal (`engine.claude.rate_limit`,
 which carries the account) is the fallback. A session refuses to start without a sign-in: `claude auth status` says so
@@ -57,13 +59,59 @@ Under Seatbelt with `engine.sandbox`, the profile opens `~/.claude` and `~/.clau
 `~/.claude.json.<suffix>` allowed to be created (`writable_siblings` in `termorcharness-sandbox`, a Seatbelt regex), nothing
 else from HOME, because Claude Code saves it by taking a lock `~/.claude.json.lock` and renaming a
 `~/.claude.json.tmp.<pid>.<hex>` (measured on 07/11/2026 with 2.1.319: without them, its lock is refused and the save
-is lost, without the turn failing). On Windows and Linux with `engine.sandbox`, enabled by default since 08/11/2026
-(DEV-ESC-85, `permission-modes.md`), it is refused (`CLI_UNSANDBOXABLE`), never launched outside the sandbox; it runs
-on an SSH machine (`host`), where no engine profile applies. Where it is refused, its instance `claude-cli` is listed
-unavailable with that reason (`InstanceSpec::borrowed_refusal`) and holds no account for the rule against duplicates:
-the same account signs in as an account of termorcharness's own, which is then its only usable listing (30/11/2026; before,
-that sign-in was signed out again as a duplicate of a login that could not run, and such a user had no way to run
-Claude). The `claude@natif` bench engine (`bench --account cli`)
+is lost, without the turn failing). On Linux and Windows with `engine.sandbox`, enabled by default since 08/11/2026
+(DEV-ESC-85, `permission-modes.md`), neither Landlock nor an AppContainer grants that family of names, so the CLI
+account runs as Codex's does (`with_cli_login`, 02/12/2026; `CLI_UNSANDBOXABLE`, which refused it there, is removed):
+Claude Code runs in termorcharness's `claude-cli` (`CLAUDE_CONFIG_DIR`, HOME and transcripts there) and receives only the
+CLI's current access token, read from `~/.claude/.credentials.json` (`claudeAiOauth.accessToken`) at each start, in
+`CLAUDE_CODE_OAUTH_TOKEN` (`accounts::CLI_TOKEN_ONLY`, `CLI_TOKEN_ENV`). Never the refresh token (the parser skips it),
+never a copy of the file: a temporary config dir with a link to it was rejected, since Claude Code rewrites its
+credentials by rename and would fork the single-use refresh token away from the user's CLI. Within 5 minutes of its
+expiry (`RENEW_MARGIN`, Claude Code's own window: it renews no sooner), the token is renewed first by the official CLI,
+outside the sandbox, in the user's own configuration: `claude auth status --text` renews it without a model call
+(measured with 2.1.334 on 02/12/2026; `--json` renews nothing), then the file is read again. Still expiring, the start
+is refused with `CLI_RENEW_FAILED` ("ouvre Claude Code une fois pour renouveler la connexion"); termorcharness never
+renews it itself. The CLI's login is always read on the host (`auth::cli_status`, `--json`, no renewal). Known limit:
+the token is read when Claude Code starts, and Claude Code 2.1.334 asks its host for a new one only for its desktop and
+IDE entrypoints (`CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH`), so a session that outlives its token fails its next turn as
+signed out. Measured on Linux with a fake Claude Code (`tests/cli_token.rs`); not measured on Windows. On macOS
+nothing changes (keychain, Seatbelt grant above). The SSH machine (`host`) runs it as on macOS, without a profile.
+
+The **default account falls back on the CLI login** while it has none of its own, as Codex's does (`cli_fallback`,
+`ClaudeConfig::on_cli_login`, 02/12/2026, as t3code and Synara detect an existing login): when `claude auth status`
+says `claude-home` is signed out and the CLI's Claude Code is signed in, the engine starts on the CLI account instead.
+Only when nobody named an account: the CLI without `--account`, and in the host a default binding nothing named (a
+sub-agent on another engine, `Bound::cli_fallback`). An account or instance the user or the window chose, the main one
+included, never falls back. The listing already leaves a signed-out default account out beside the CLI account
+(`shown`), which is then the first one. `termorcharness login --engine claude` without `--account` says "Déjà connecté
+via Claude Code" instead of starting a sign-in, only once the start path's own check passes (`cli_login_usable`: the
+token readable and fresh, or renewed by the CLI); otherwise it says why and signs in termorcharness's own account
+(`--account default` does so anyway). `termorcharness status` says "via Claude Code (login du CLI)". The same for Codex:
+the CLI's runs take `codex-home`, else `~/.codex/auth.json` (`with_cli_login`), whose login is read, and renewed by the
+CLI, only once `codex-home` says it has none; `termorcharness login` says "Déjà connecté à ChatGPT via le CLI Codex"
+once the login is usable as a start would find it (`cli_login_usable`), and its sign-in and sign-out only ever touch
+`codex-home` (`tests/cli_login.rs`). Errors never carry the borrowed token: secret values are masked in Claude Code's stderr before it is cut short
+(`stream::Masker`, values cut between two reads included), errors keep a short redacted tail
+(`engine_exit::masked_tail`), and a renewal is decided on its exit status alone, its output never read.
+
+**Outside the sandbox** (Linux, macOS and Windows alike, unless said; never a model call). The user's official CLIs acting
+on their own login, by design, as Codex's renewal always was:
+- `claude auth status --json` in the CLI's own configuration (`auth::cli_status`): reads whether the CLI's Claude Code is
+  signed in, for the listing, `status`, `login` and the sign-in check of the CLI account; renews nothing (measured).
+- `claude auth status --text` in the CLI's own configuration (`auth::renew_cli_login`): only within 5 minutes of the
+  CLI's access token expiry, when a sandboxed engine is about to start on it (Linux and Windows); it renews without a
+  model call (measured with 2.1.334). The lightest command found that renews.
+- `codex app-server` in the CLI's own `~/.codex` with `account/read {refreshToken: true}` (`CodexConfig::renew_cli_login`):
+  only within 5 minutes of the Codex CLI's access token expiry, and only once `codex-home` said it has no login.
+  `codex login status` renews nothing (measured with 0.171.0 on 02/12/2026, `last_refresh` moved past Codex's 8-day
+  window), the only lighter command measured.
+- `claude auth login` itself, into termorcharness's isolated account folder, on Linux and Windows (`linux.md`), and
+  Codex's sign-in on Windows (an AppContainer receives no localhost callback).
+- `<program> --version`, to choose and show the installed programs.
+Everything else stays in the sandbox: the status reads of termorcharness's own accounts, Codex's app-server for its
+own home (its sign-in by device code on Linux), and every engine.
+
+The `claude@natif` bench engine (`bench --account cli`)
 does not have these flags, since it measures Claude Code as-is: it receives `--setting-sources=project,local` and
 `--strict-mcp-config` to leave out settings, plugins, hooks, global `CLAUDE.md` and MCP servers from `~/.claude`,
 as with the empty folder for the `default` account (measured on 07/11/2026: otherwise 172 MCP tools and 10 k context

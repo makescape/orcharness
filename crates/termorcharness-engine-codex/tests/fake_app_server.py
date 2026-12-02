@@ -2,6 +2,8 @@
 0.164.0 protocol, scripted turns. Every client message is logged to FAKE_LOG.
 
 FAKE_SIGNED_IN=1   account/read answers with a ChatGPT account
+FAKE_SIGNED_IN=apikey  account/read answers with an API key login
+                   (`account/login/start` with `chatgptDeviceCode` answers a verification URL and a code)
 FAKE_TURN=tool     turn: Codex approval request, one run_code call, a reply
 FAKE_TURN=hang     turn never completes (timeout test)
 FAKE_TURN=crash    the process dies during the turn (code 3, a secret on stderr)
@@ -56,6 +58,7 @@ from pathlib import Path
 
 LOG = os.environ["FAKE_LOG"]
 signed_in = os.environ.get("FAKE_SIGNED_IN") == "1"
+api_key = os.environ.get("FAKE_SIGNED_IN") == "apikey"
 lock = threading.Lock()
 waiting = {}
 raw_events = False
@@ -108,6 +111,8 @@ def pending_requests():
 def account():
     if signed_in:
         return {"account": {"type": "chatgpt", "email": "kevin@example.test", "planType": "pro"}, "requiresOpenaiAuth": True}
+    if api_key:
+        return {"account": {"type": "apiKey"}, "requiresOpenaiAuth": True}
     return {"account": None, "requiresOpenaiAuth": True}
 
 
@@ -365,6 +370,12 @@ def main():
             send({"id": request_id, "result": {"userAgent": f"fake/{version} (test)", "codexHome": os.environ.get("CODEX_HOME")}})
         elif method == "account/read":
             send({"id": request_id, "result": account()})
+        elif method == "account/login/start" and params.get("type") == "chatgptDeviceCode":
+            send({"id": request_id, "result": {"type": "chatgptDeviceCode", "loginId": "L1",
+                                               "verificationUrl": "https://auth.openai.com/codex/device",
+                                               "userCode": "FAKE-CODE"}})
+            signed_in = True
+            send({"method": "account/login/completed", "params": {"loginId": "L1", "success": True, "error": None}})
         elif method == "account/login/start":
             send({"id": request_id, "result": {"type": "chatgpt", "loginId": "L1",
                                                "authUrl": "https://auth.openai.com/oauth/authorize?state=x"}})

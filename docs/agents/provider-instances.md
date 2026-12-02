@@ -94,9 +94,10 @@ remain those of termorcharness, whatever the instance: sandbox, `engine_env`, is
 ### Sign-in, by driver
 
 - **Claude, subscription**: keep what termorcharness does better than T3, sign in within the app (`claude auth login
-  --claudeai`) in the instance's managed home. termorcharness never reads, passes or renews a token. Account and quotas go
-  through the control protocol. The "Compte du CLI" (CLI account) becomes borrowed instance `claude-cli`: termorcharness
-  never signs it in or out, or deletes it.
+  --claudeai`) in the instance's managed home. termorcharness never reads, passes or renews a token of its own instances.
+  Account and quotas go through the control protocol. The "Compte du CLI" (CLI account) becomes borrowed instance
+  `claude-cli`: termorcharness never signs it in or out, or deletes it; under the engine sandbox on Linux and Windows it
+  passes only that login's current access token, renewed by the official CLI (`engine-accounts.md`), as Codex's does.
 - **Codex, subscription**: a per-instance managed `CODEX_HOME`, signed in outside the sandbox in that home, which
   keeps and renews its own login (keychain on macOS), as `codex-home` always has. The CLI's **borrowed** login passes
   only its access token (`chatgptAuthTokens`), never a copy of `auth.json` (clarified 08/11/2026). We **do not copy**
@@ -362,10 +363,9 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
     `duplicateOf`, on `InstanceView` and in `harness_engine_accounts`;
   - a sign-in that lands on an account already present is immediately signed out, never the CLI one, with a message
     naming the other one;
-  - a borrowed login that cannot run on the machine (Claude's under `engine.sandbox` on Windows and Linux,
-    `InstanceSpec::borrowed_refusal`) is listed `unavailable` with its reason and is left out of all of the above
-    (30/11/2026): it is never a duplicate nor the holder of one, and signing its account in as one of termorcharness's
-    own is kept. An unavailable instance of termorcharness's own still holds its account: it can be signed out or removed.
+  - an unavailable instance of termorcharness's own still holds its account: it can be signed out or removed. (Claude's
+    borrowed login is no longer unavailable under `engine.sandbox` on Windows and Linux since 02/12/2026, and
+    `InstanceSpec::borrowed_refusal` is removed: `engine-accounts.md`.)
 - A default Codex with no own login, borrowing the CLI one, has no action on its row: it "utilise le login de « Compte
   du CLI »" (uses the login for "CLI account") (`duplicateAction`, `borrowsCli`).
 - Not verified in real use:

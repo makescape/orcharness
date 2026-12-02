@@ -1,6 +1,7 @@
 //! Sign-in delegated to `claude auth` in the isolated `CLAUDE_CONFIG_DIR`:
 //! Claude Code runs the OAuth flow and keeps the tokens (macOS keychain):
-//! termorcharness never reads them. Quotas come from `engine::probe`.
+//! termorcharness never reads them (the CLI's access token aside: [`crate::accounts`]).
+//! Quotas come from `engine::probe`.
 use super::ClaudeConfig;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -77,7 +78,10 @@ pub fn parse_status(value: &Value) -> Status {
     }
 }
 
+/// Its error says what Claude Code wrote last on stderr, short, redacted, and without the
+/// secrets of its environment.
 fn run(command: &mut Command, name: &str, timeout: Duration) -> Result<String, AuthError> {
+    let secrets = crate::secret_values(command);
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -104,7 +108,10 @@ fn run(command: &mut Command, name: &str, timeout: Duration) -> Result<String, A
     if !output.status.success() && stdout.trim().is_empty() {
         return Err(AuthError::Failed {
             command: name.into(),
-            detail: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            detail: termorcharness_core::engine_exit::masked_tail(
+                &String::from_utf8_lossy(&output.stderr),
+                &secrets.iter().map(|s| s.expose()).collect::<Vec<_>>(),
+            ),
         });
     }
     Ok(stdout)
@@ -121,10 +128,59 @@ pub fn status(config: &ClaudeConfig) -> Result<Status, AuthError> {
     Ok(parse_status(&value))
 }
 
+/// The CLI's login as the CLI's own Claude Code says, in its own configuration, outside
+/// the sandbox: `--json` reads it and renews nothing.
+pub fn cli_status(config: &ClaudeConfig) -> Result<Status, AuthError> {
+    status(&config.on_the_host())
+}
+
+/// Asks the CLI's own Claude Code, on the host and in its own configuration, to renew
+/// its login: `claude auth status --text` renews a token within 5 minutes of its expiry
+/// without a model call (measured with 2.1.334; `--json` renews nothing). A single-use
+/// refresh token must have a single user: termorcharness never renews it itself.
+pub(crate) fn renew_cli_login(config: &ClaudeConfig) -> Result<(), AuthError> {
+    let mut command = config
+        .on_the_host()
+        .base_command()
+        .map_err(AuthError::Spawn)?;
+    // Decided on its exit status alone: nothing it writes is read, so nothing of it (the
+    // renewed token is in no environment to mask) can reach an error or a log.
+    let mut child = command
+        .args(["auth", "status", "--text"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(AuthError::Spawn)?;
+    let deadline = Instant::now() + config.request_timeout;
+    let exit = loop {
+        if let Some(exit) = child.try_wait().map_err(AuthError::Spawn)? {
+            break exit;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AuthError::Timeout {
+                command: "status".into(),
+                seconds: config.request_timeout.as_secs(),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if exit.success() {
+        Ok(())
+    } else {
+        Err(AuthError::Failed {
+            command: "status".into(),
+            detail: format!("Claude Code n’a pas renouvelé la connexion ({exit})"),
+        })
+    }
+}
+
 /// Interactive: Claude Code opens the browser and may ask for a code in the
 /// terminal, so stdio is inherited. `console` bills the Anthropic Console
-/// (API) instead of the Claude subscription.
-pub fn login(config: &ClaudeConfig, console: bool) -> Result<Status, AuthError> {
+/// (API) instead of the Claude subscription. The caller reads the status after it.
+pub fn login(config: &ClaudeConfig, console: bool) -> Result<(), AuthError> {
     if config.account.is_cli() {
         return Err(AuthError::Borrowed);
     }
@@ -139,7 +195,7 @@ pub fn login(config: &ClaudeConfig, console: bool) -> Result<Status, AuthError> 
             detail: format!("sortie {exit}"),
         });
     }
-    status(config)
+    Ok(())
 }
 
 /// The sign-in URL in a line of `claude auth login`, if any.

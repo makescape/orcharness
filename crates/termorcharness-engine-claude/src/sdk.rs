@@ -1,5 +1,7 @@
 //! Optional transport through the pinned public Agent SDK. Authentication remains
-//! in the selected Claude Code binary; the bridge never opens its credentials.
+//! in the selected Claude Code binary; the bridge never opens its credentials. It passes
+//! Claude Code the environment termorcharness built: the CLI's access token, when the CLI
+//! account runs under the engine sandbox on Linux and Windows ([`crate::accounts`]).
 use crate::{ClaudeConfig, Mode};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,6 +13,17 @@ pub const PROTOCOL_VERSION: u64 = 2;
 /// Written beside the bridge by its build (`claude-sdk/scripts/build.ts`) and shipped with
 /// it (`scripts-package.ts`): the protocol it speaks, read without running anything.
 pub const METADATA: &str = "bridge.json";
+
+/// The bridge's argument naming the Claude Code binary it drives.
+const CLI_FLAG: &str = "--termorcharness-sdk-cli";
+
+/// The Claude Code binary of a program, also when the bridge stands in front of it.
+pub(crate) fn claude_program(program: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    match program {
+        [_, flag, cli] if flag == CLI_FLAG => vec![cli.clone()],
+        _ => program.to_vec(),
+    }
+}
 
 /// Embedded at compilation: an installed application never reads a project manifest.
 pub fn version() -> std::io::Result<String> {
@@ -240,7 +253,7 @@ pub(super) fn command(config: &ClaudeConfig, bridge: &Path) -> std::io::Result<C
     }
     config.program = vec![
         bridge.as_os_str().to_owned(),
-        "--termorcharness-sdk-cli".into(),
+        CLI_FLAG.into(),
         cli.into_os_string(),
     ];
     let mut command = config.base_command()?;

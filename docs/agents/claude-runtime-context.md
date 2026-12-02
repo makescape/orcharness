@@ -33,7 +33,9 @@ it during the research. Do not present our architecture as approved by Anthropic
 
 [Official authentication](https://code.claude.com/docs/en/authentication) distinguishes native login from
 `claude setup-token` for scripts/CI. The latter is technically supported, but our rule remains not to collect a Claude
-token: the binary manages its connection. Beware of an inherited API key: in `-p` mode it can take priority over login
+token: the binary manages its connection. One exception (decision of 02/12/2026): the CLI account under the engine
+sandbox on Linux and Windows gets the CLI login's current access token, read from the CLI's own file at each start,
+never stored and never renewed by termorcharness (`engine-accounts.md`). Beware of an inherited API key: in `-p` mode it can take priority over login
 and change billing. `--bare` does not use subscription authentication.
 
 Three counters remain distinct: plan limits, Claude extra usage and API credits in the Console. The [monthly API

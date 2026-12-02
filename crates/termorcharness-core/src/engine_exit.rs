@@ -138,6 +138,20 @@ fn cut(line: &str) -> String {
     }
 }
 
+/// What a masked value becomes.
+pub use termorcharness_store::redact::REDACTED;
+
+/// [`stderr_tail`] with each of `values` masked first: what a program wrote last on
+/// stderr, short, without the secrets it was given in its environment (a value under
+/// 8 bytes is not masked, as everywhere else). For an error message.
+pub fn masked_tail(stderr: &str, values: &[&str]) -> String {
+    let mut text = stderr.to_owned();
+    for value in values.iter().filter(|v| v.len() >= 8) {
+        text = text.replace(value, termorcharness_store::redact::REDACTED);
+    }
+    stderr_tail(&text)
+}
+
 /// The last [`STDERR_LINES`] non-empty lines, each cut, redacted.
 fn stderr_tail(stderr: &str) -> String {
     let lines: Vec<&str> = stderr

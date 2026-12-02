@@ -26,7 +26,6 @@ pub(super) fn entry() -> Entry {
         instances: InstanceSpec {
             home: "openrouter-home",
             borrowed_login: false,
-            borrowed_refusal: |_| None,
             auth: &[crate::providers::AuthMethod::ApiKey],
             env: &["OPENROUTER_API_KEY"],
             endpoints: &[crate::providers::endpoint::OPENROUTER],
@@ -97,7 +96,6 @@ pub(super) fn compatible_entry() -> Entry {
         instances: InstanceSpec {
             home: "openai-compatible-home",
             borrowed_login: false,
-            borrowed_refusal: |_| None,
             auth: &[crate::providers::AuthMethod::ApiKey],
             env: &[declarative::KEY_VAR],
             // Its address is the instance's own `baseUrl`, never one of termorcharness's endpoints.

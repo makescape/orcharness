@@ -24,7 +24,6 @@ pub(super) fn entry(agent: &'static AcpAgent) -> Entry {
         instances: super::InstanceSpec {
             home: Box::leak(format!("acp/{}", agent.id).into_boxed_str()),
             borrowed_login: false,
-            borrowed_refusal: |_| None,
             auth: &[crate::providers::AuthMethod::AgentProviders],
             env: &[],
             endpoints: &[],

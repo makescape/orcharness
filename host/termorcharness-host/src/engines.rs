@@ -86,6 +86,10 @@ pub struct EngineIdentity {
     /// Where an instance billed to the API sends its requests; `None`: its account's
     /// provider, or the engine's direct API.
     pub endpoint: Option<crate::providers::Endpoint>,
+    /// The default account may run on the CLI's login while it has none of its own:
+    /// only when nobody named it (a sub-agent on another engine), never for an instance
+    /// or an account the window or a client chose.
+    pub cli_fallback: bool,
 }
 
 impl EngineIdentity {
@@ -217,8 +221,6 @@ impl Driver {
 /// What [`AccountBook::list`] gets from the host.
 pub struct Listing<'a> {
     pub data_dir: &'a Path,
-    /// `engine.sandbox` is on: the engine says which of its accounts cannot run so.
-    pub engine_sandbox: bool,
     /// A sign-in of this account runs now: its card stays, with the link and the code field.
     pub signing_in: &'a dyn Fn(&AccountId) -> bool,
 }
@@ -230,10 +232,6 @@ pub(crate) struct InstanceSpec {
     pub home: &'static str,
     /// The machine's own CLI login is an instance of its own (`<driver>-cli`).
     pub borrowed_login: bool,
-    /// Why that borrowed login cannot run with this `engine.sandbox` setting on this
-    /// machine, if it cannot: its instance is then listed unavailable with this reason,
-    /// and holds no account for the rule against duplicates (`providers::identity`).
-    pub borrowed_refusal: fn(engine_sandbox: bool) -> Option<&'static str>,
     /// The sign-in methods it accepts, the first one for a new instance.
     pub auth: &'static [crate::providers::AuthMethod],
     /// The environment variables an instance may set; none until a driver declares one.
@@ -353,7 +351,6 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
                 home: "codex-home",
                 borrowed_login: true,
                 // Only its access token goes to the sandboxed engine: it runs everywhere.
-                borrowed_refusal: |_| None,
                 auth: &[
                     crate::providers::AuthMethod::Subscription,
                     crate::providers::AuthMethod::ApiKey,
@@ -414,10 +411,6 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
             instances: InstanceSpec {
                 home: "claude-home",
                 borrowed_login: true,
-                borrowed_refusal: |engine_sandbox| {
-                    (!claude_accounts::cli_runs_with(engine_sandbox))
-                        .then_some(claude_accounts::CLI_UNSANDBOXABLE)
-                },
                 auth: &[
                     crate::providers::AuthMethod::Subscription,
                     crate::providers::AuthMethod::ApiKey,
@@ -958,11 +951,16 @@ fn claude_identity_config(
         Some(home) => ClaudeConfig {
             config_dir: home.clone(),
             work_dir: home.clone(),
+            cli_fallback: None,
             ..ClaudeConfig::isolated(data_dir)
         },
         None => {
             claude_accounts::require(data_dir, &identity.account).map_err(|e| e.to_string())?;
-            ClaudeConfig::for_account(data_dir, &identity.account)
+            let mut config = ClaudeConfig::for_account(data_dir, &identity.account);
+            if !identity.cli_fallback {
+                config.cli_fallback = None;
+            }
+            config
         }
     };
     config.secret_env = identity.secret_env.clone();
@@ -1155,7 +1153,11 @@ impl Agents {
                 bound.id
             ));
         }
-        Ok(EngineIdentity::account(bound.account))
+        // Nothing named for it: its default account may run on the CLI's login.
+        Ok(EngineIdentity {
+            cli_fallback: bound.cli_fallback,
+            ..EngineIdentity::account(bound.account)
+        })
     }
 }
 
@@ -1280,11 +1282,7 @@ fn claude_account_list(at: &Listing<'_>) -> Result<Vec<EngineAccount>, String> {
     if termorcharness_sandbox::require().is_err() {
         return Ok(list);
     }
-    if let Some(mut cli) = claude_accounts::cli_account(at.data_dir) {
-        // Said here, before a turn fails on it (Windows, engine sandbox on).
-        if !claude_accounts::cli_runs_with(at.engine_sandbox) {
-            cli.error = Some(claude_accounts::CLI_UNSANDBOXABLE.to_owned());
-        }
+    if let Some(cli) = claude_accounts::cli_account(at.data_dir) {
         list.insert(0, cli);
     }
     let default = AccountId::default();
@@ -1477,6 +1475,34 @@ mod tests {
         assert_eq!(agents.identity_for(claude).unwrap().account, work);
     }
 
+    /// A Claude sub-agent of a Codex task runs on Claude's default account, nothing named:
+    /// down to the configuration its engine starts with, it may run on the CLI's login.
+    /// The task's own engine keeps the task's identity, which named its account.
+    #[test]
+    fn a_claude_sub_agent_of_another_engine_may_run_on_the_cli_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex = EngineChoice::parse("codex").unwrap();
+        let claude = EngineChoice::parse("claude").unwrap();
+        let agents = Agents::new(
+            dir.path().to_path_buf(),
+            Flags::default(),
+            EngineIdentity::account(AccountId::default()),
+            codex,
+        );
+        let delegated = agents.identity_for(claude).unwrap();
+        let config = claude_identity_config(dir.path(), &delegated).unwrap();
+        assert_eq!(config.cli_fallback.as_deref(), Some(dir.path()));
+        let own = Agents::new(
+            dir.path().to_path_buf(),
+            Flags::default(),
+            EngineIdentity::account(AccountId::default()),
+            claude,
+        );
+        let config =
+            claude_identity_config(dir.path(), &own.identity_for(claude).unwrap()).unwrap();
+        assert_eq!(config.cli_fallback, None);
+    }
+
     #[test]
     fn a_codex_account_that_is_gone_is_refused_never_replaced() {
         let dir = tempfile::tempdir().unwrap();
@@ -1545,6 +1571,7 @@ mod tests {
             home: Some(home.clone()),
             secret_env: key(name),
             endpoint: Some(crate::providers::Endpoint::Openrouter),
+            cli_fallback: false,
         };
         let claude = claude_identity_config(dir.path(), &identity("ANTHROPIC_AUTH_TOKEN")).unwrap();
         assert_eq!(

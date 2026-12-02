@@ -66,8 +66,7 @@ impl HarnessHost {
         if import(&ready.data_dir, &mut book)? {
             store::save(&ready.data_dir, &book)?;
         }
-        let engine_sandbox = termorcharness_core::engine::engine_sandboxed(&ready.flags);
-        Ok(views(&ready.data_dir, &book, engine_sandbox))
+        Ok(views(&ready.data_dir, &book))
     }
 }
 
@@ -186,7 +185,7 @@ fn implicit(engine: EngineChoice) -> Vec<(InstanceId, Instance)> {
     implicit
 }
 
-fn views(data_dir: &Path, book: &Book, engine_sandbox: bool) -> Vec<InstanceView> {
+fn views(data_dir: &Path, book: &Book) -> Vec<InstanceView> {
     let mut views = Vec::new();
     let mut listed = std::collections::BTreeSet::new();
     // The declarative driver is out of the registry's list: its instances are listed
@@ -220,16 +219,7 @@ fn views(data_dir: &Path, book: &Book, engine_sandbox: bool) -> Vec<InstanceView
         own.extend(others);
         for (id, instance) in own {
             listed.insert(id.to_string());
-            let mut view = view(data_dir, engine, id, instance);
-            // A borrowed login the engine's sandbox cannot run (Claude's under AppContainer
-            // and Landlock) says so here rather than at its first turn. It is refused, never
-            // run unsandboxed.
-            let refusal = (engine.instances().borrowed_refusal)(engine_sandbox);
-            if let (true, Availability::Ready, Some(reason)) =
-                (view.borrowed, &view.availability, refusal)
-            {
-                view.availability = Availability::Unavailable(reason.to_owned());
-            }
+            let view = view(data_dir, engine, id, instance);
             views.push(view);
         }
     }
