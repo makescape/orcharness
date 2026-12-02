@@ -169,6 +169,19 @@ pub(crate) fn command<A: AsRef<OsStr>>(
     Ok(command)
 }
 
+/// Nothing there: absent (`ENOENT`), or beneath a file (`ENOTDIR`), as creatable later.
+fn gone(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR))
+}
+
+fn unreadable(path: &Path, error: &std::io::Error) -> SandboxError {
+    SandboxError::InvalidPath(format!(
+        "chemin protégé {} illisible ({error}) : lancement refusé plutôt que de le laisser \
+         inscriptible",
+        path.display()
+    ))
+}
+
 pub(super) fn resolve<A: AsRef<OsStr>>(
     program: &Path,
     args: &[A],
@@ -186,6 +199,13 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
         .iter()
         .filter_map(|path| termorcharness_platform::canonicalize(path).ok())
         .collect();
+    // A protected path that exists but cannot be resolved (a folder on its way the user
+    // cannot cross) refuses the launch: dropped, its folder would be granted whole.
+    let existing = |path: &PathBuf| match termorcharness_platform::canonicalize(path) {
+        Ok(path) => Ok(Some(path)),
+        Err(e) if gone(&e) => Ok(None),
+        Err(e) => Err(unreadable(path, &e)),
+    };
     let beneath_writable = |path: &PathBuf| {
         writable
             .iter()
@@ -194,20 +214,16 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
     // A protected path absent now cannot be bound: it stays creatable (AGENTS.md), unless
     // `sandbox.linux_absent_guard` (below) gives it a placeholder.
     // Outside a writable root it is read-only already.
-    let protected: Vec<PathBuf> = profile
-        .write_denied
-        .iter()
-        .filter_map(|path| termorcharness_platform::canonicalize(path).ok())
-        .filter(beneath_writable)
-        .collect();
+    let mut protected = Vec::new();
+    for path in &profile.write_denied {
+        protected.extend(existing(path)?.filter(beneath_writable));
+    }
     // The worktrees whose `.git` the launcher holds, as it finds it then (`ns::protect_git`).
     // Outside a writable root it is read-only already.
-    let git = profile
-        .git_protected
-        .iter()
-        .filter_map(|root| termorcharness_platform::canonicalize(root).ok())
-        .filter(|root| writable.iter().any(|w| root.starts_with(w)))
-        .collect();
+    let mut git = Vec::new();
+    for root in &profile.git_protected {
+        git.extend(existing(root)?.filter(|root| writable.iter().any(|w| root.starts_with(w))));
+    }
     // Experimental `sandbox.linux_absent_guard`, off (`None`): nothing of it is computed.
     // On, each protected path absent now whose folder exists beneath a writable root, the
     // folder resolved, gets a placeholder from the launcher (`absent.rs`). Its registry is
@@ -216,17 +232,22 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
     let (absent, record) = match &profile.linux_absent_guard {
         None => (Vec::new(), None),
         Some(record) => {
-            let absent: Vec<PathBuf> = profile
-                .write_denied
-                .iter()
-                .filter(|path| std::fs::symlink_metadata(path).is_err())
-                .filter_map(|path| {
-                    let name = path.file_name()?;
-                    let folder = termorcharness_platform::canonicalize(path.parent()?).ok()?;
-                    Some(folder.join(name))
-                })
-                .filter(beneath_writable)
-                .collect();
+            let mut absent = Vec::new();
+            for path in &profile.write_denied {
+                match std::fs::symlink_metadata(path) {
+                    Err(e) if gone(&e) => {}
+                    Err(e) => return Err(unreadable(path, &e)),
+                    Ok(_) => continue,
+                }
+                let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
+                    continue;
+                };
+                absent.extend(
+                    existing(&parent.to_path_buf())?
+                        .map(|folder| folder.join(name))
+                        .filter(beneath_writable),
+                );
+            }
             let record = (!absent.is_empty() || !protected.is_empty()).then(|| record.clone());
             (absent, record)
         }
@@ -300,6 +321,55 @@ mod tests {
             probe(Command::new("/bin/false"), PROBE_LOOPBACK),
             Err("Linux : ".into())
         );
+    }
+
+    /// A protected path behind a folder the user cannot cross is neither absent nor
+    /// dropped: the launch is refused, guarded or not, so that its folder is never
+    /// granted whole (without namespaces, `rules::writable_around`).
+    #[test]
+    fn a_protected_path_that_cannot_be_resolved_refuses_the_launch() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: plain query.
+        if unsafe { libc::geteuid() } == 0 {
+            crate::testing::skip("root passe outre les droits du dossier");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let wt = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(wt.join("config")).unwrap();
+        std::fs::write(wt.join("config/secret"), "").unwrap();
+        let profile = SandboxProfile {
+            writable: vec![wt.clone()],
+            writable_siblings: vec![],
+            write_denied: vec![wt.join("config/secret")],
+            git_protected: vec![],
+            windows_guard: false,
+            linux_absent_guard: None,
+            readable: vec![],
+            denied: vec![],
+            services: Services::None,
+            loopback_ports: Vec::new(),
+        };
+        let guarded = SandboxProfile {
+            linux_absent_guard: Some(wt.join("registry")),
+            write_denied: vec![wt.join("config/missing")],
+            ..profile.clone()
+        };
+        let locked = std::fs::Permissions::from_mode(0o0);
+        std::fs::set_permissions(wt.join("config"), locked).unwrap();
+        let plain = resolve(Path::new("/bin/true"), &[] as &[&str], &profile);
+        let absent = resolve(Path::new("/bin/true"), &[] as &[&str], &guarded);
+        let open = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(wt.join("config"), open).unwrap();
+        for refused in [plain, absent] {
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains("illisible"), "{refused}");
+        }
+        // Readable again: resolved, and an absent one is absent.
+        let plan = resolve(Path::new("/bin/true"), &[] as &[&str], &profile).unwrap();
+        assert_eq!(plan.protected, [wt.join("config/secret")]);
+        let plan = resolve(Path::new("/bin/true"), &[] as &[&str], &guarded).unwrap();
+        assert_eq!(plan.absent, [wt.join("config/missing")]);
     }
 
     #[test]

@@ -205,7 +205,8 @@ pub(crate) struct Found<'a> {
 /// without case (a case-insensitive folder, `chattr +F`), and by the inode it had
 /// when [`Marks::read`] looked: an atomic save that gives `.env` a new inode keeps its
 /// name, a hard link keeps its inode. A held path or a folder on the way to one that
-/// exists but cannot be opened fails the launch.
+/// exists but cannot be opened fails the launch here too; the parent refused it
+/// already when it could not resolve it (`launcher::resolve`).
 pub(crate) fn writable_around(
     writable: &[PathBuf],
     held: &[PathBuf],
