@@ -292,7 +292,7 @@ fn launcher_gone(alive: &PipeReader) -> bool {
 /// `proxy` port when it has one. Returns only on failure.
 /// The wait status of our child `pid`; an error if it was not ours to reap any more
 /// (`ECHILD`: reaped behind our back, its end unknown), never a status of zero.
-fn wait_child(pid: libc::pid_t) -> Result<libc::c_int, String> {
+pub(super) fn wait_child(pid: libc::pid_t) -> Result<libc::c_int, String> {
     loop {
         let mut raw = 0;
         // SAFETY: plain syscall on our own child.
@@ -450,7 +450,7 @@ fn supervise(
     code(raw)
 }
 
-fn code(raw: libc::c_int) -> i32 {
+pub(super) fn code(raw: libc::c_int) -> i32 {
     if libc::WIFEXITED(raw) {
         libc::WEXITSTATUS(raw)
     } else if libc::WIFSIGNALED(raw) {
