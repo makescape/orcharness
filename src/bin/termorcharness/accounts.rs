@@ -11,11 +11,6 @@ use termorcharness::codex::auth::{self, LoginPrompt};
 /// outside it, in the same isolated account directory, and runs no model.
 const BROWSER_CALLBACK_NEEDS_THE_HOST: bool = cfg!(windows);
 
-/// On Linux app-server signs in under the engine profile, which listens on no port: the
-/// browser could never hand the login back on localhost, so ChatGPT's sign-in there is
-/// by device code (a URL and a code to type), and app-server stays in the sandbox.
-const DEVICE_CODE_ONLY: bool = cfg!(target_os = "linux");
-
 /// The same for `claude auth login` alone on Linux: the engine profile listens on no port
 /// and opens no Unix socket (no browser through D-Bus), and the launcher runs the program
 /// in a process group of its own, never the terminal's foreground one, so `claude auth
@@ -135,7 +130,7 @@ pub fn login(options: &Options) -> Result<(), String> {
             paint(AMBER, "Le login du CLI Codex ne sert pas")
         );
     }
-    let account = auth::login(&mut server, options.device || DEVICE_CODE_ONLY, auth::LOGIN_TIMEOUT, |prompt| match prompt {
+    let account = auth::login(&mut server, options.device || auth::DEVICE_CODE_ONLY, auth::LOGIN_TIMEOUT, |prompt| match prompt {
         LoginPrompt::Browser { url } => {
             println!("Ouverture du navigateur pour se connecter à ChatGPT…\nSi rien ne s'ouvre : {url}");
             let _ = termorcharness_platform::open_https(url);

@@ -7,6 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// On Linux app-server signs in under the engine profile, which listens on no port: the
+/// browser could never hand the login back on localhost, so ChatGPT's sign-in there is
+/// by device code (a URL and a code to type), from the CLI as from the window.
+pub const DEVICE_CODE_ONLY: bool = cfg!(target_os = "linux");
 const SHORT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
