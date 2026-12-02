@@ -1016,11 +1016,13 @@ mod enclosing {
         assert!(default_denied_roots().contains(&profile));
     }
 
-    /// What a task checks before its first write is the system's profile too, required
-    /// as the launch requires it. Not run on Linux.
+    /// What it proves, no more: the roots a task checks before its first write
+    /// (`required_roots`, also `check_profile`'s) are the profile the system gives. A
+    /// profile Windows cannot tell, and so the refusal before any write, cannot be
+    /// brought about here. Not run on Linux.
     #[cfg(windows)]
     #[test]
-    fn a_task_checks_the_system_s_profile_before_it_writes() {
+    fn the_required_roots_are_the_system_s_profile() {
         assert_eq!(
             required_roots().unwrap(),
             [user_profile().expect("profil donné par Windows")]
