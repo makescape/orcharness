@@ -191,6 +191,8 @@ pub(crate) fn probe() -> Result<(), String> {
         landlock_only: true,
     };
     let filters = filter::programs_without_namespaces(Services::None)?;
+    // Before the confinement, as the keeper does it: unconfined.
+    keeper_signals_a_child()?;
     confine(&plan, &filters)?;
     // SAFETY: plain syscalls; signal 0 only checks the permission.
     let refused = unsafe { libc::kill(libc::getppid(), 0) } != 0
@@ -199,6 +201,61 @@ pub(crate) fn probe() -> Result<(), String> {
         return Err("Landlock : la portée des signaux ne tient pas".into());
     }
     Ok(())
+}
+
+/// What the keeper needs to end its program whatever happens: a pidfd of a child
+/// (`pidfd_open`) and a signal through it (`pidfd_send_signal`), tried on a child of
+/// the probe that waits to be killed. Refused (a seccomp profile, a kernel without
+/// them): no fallback, rather than launches that would all fail.
+fn keeper_signals_a_child() -> Result<(), String> {
+    // SAFETY: the launcher has a single thread; the child only waits.
+    let child = unsafe { libc::fork() };
+    if child < 0 {
+        return Err(format!("fork : {}", std::io::Error::last_os_error()));
+    }
+    if child == 0 {
+        loop {
+            // SAFETY: waits for the probe's signal.
+            unsafe { libc::pause() };
+        }
+    }
+    let pidfd = open_pidfd(child);
+    let sent = pidfd.as_ref().map_err(String::clone).and_then(|pidfd| {
+        // SAFETY: a pidfd just opened.
+        let sent = unsafe { pidfd_kill(*pidfd) };
+        if sent == 0 {
+            Ok(())
+        } else {
+            Err(pidfd_refused("pidfd_send_signal"))
+        }
+    });
+    // SAFETY: our own child, killed whatever the pidfd did, then reaped; the pidfd closed.
+    unsafe {
+        libc::kill(child, libc::SIGKILL);
+        libc::waitpid(child, std::ptr::null_mut(), 0);
+        if let Ok(pidfd) = pidfd {
+            libc::close(pidfd);
+        }
+    }
+    sent
+}
+
+/// `pidfd_open(pid)`, or why not.
+fn open_pidfd(pid: libc::pid_t) -> Result<libc::c_int, String> {
+    // SAFETY: plain syscall.
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as libc::c_int;
+    if pidfd < 0 {
+        return Err(pidfd_refused("pidfd_open"));
+    }
+    Ok(pidfd)
+}
+
+fn pidfd_refused(call: &str) -> String {
+    format!(
+        "{call} refusé ({}) : le gardien du confinement sans espaces de noms ne pourrait pas \
+         arrêter son programme",
+        std::io::Error::last_os_error()
+    )
 }
 
 /// Runs the program confined and ends like it, through a keeper: the launcher (the
@@ -261,18 +318,18 @@ extern "C" fn on_orphaned(_: libc::c_int) {
     }
 }
 
-/// `pidfd_send_signal(pidfd, SIGKILL)`.
+/// `pidfd_send_signal(pidfd, SIGKILL)`, 0 when sent.
 ///
 /// # Safety
 /// `pidfd` is a descriptor the caller owns.
-unsafe fn pidfd_kill(pidfd: libc::c_int) {
+unsafe fn pidfd_kill(pidfd: libc::c_int) -> libc::c_long {
     libc::syscall(
         libc::SYS_pidfd_send_signal,
         pidfd,
         libc::SIGKILL,
         std::ptr::null::<libc::siginfo_t>(),
         0,
-    );
+    )
 }
 
 /// The keeper's side of [`run`]: the program's parent until every descendant is gone.
@@ -308,14 +365,18 @@ fn keep(plan: &Plan, filters: &[BpfProgram], launcher: libc::pid_t) -> i32 {
         0 => std::process::exit(start(plan, filters, keeper)),
         program => program,
     };
-    // SAFETY: plain syscall on our own child, not reaped yet.
-    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, program, 0) } as libc::c_int;
-    if pidfd < 0 {
-        // SAFETY: plain syscall on our own child, not reaped yet.
-        unsafe { libc::kill(program, libc::SIGKILL) };
-        end_descendants();
-        return SETUP_FAILED;
-    }
+    let pidfd = match open_pidfd(program) {
+        Ok(pidfd) => pidfd,
+        Err(reason) => {
+            // SAFETY: plain syscall on our own child, not reaped yet.
+            unsafe { libc::kill(program, libc::SIGKILL) };
+            end_descendants();
+            // Straight to descriptor 2, whoever captures `eprintln!` in this process.
+            let line = format!("termorcharness-sandbox-launch : {reason}\n");
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+            return SETUP_FAILED;
+        }
+    };
     PROGRAM.store(pidfd, Ordering::SeqCst);
     // A notice that came before the pidfd was known: the handler could not kill it.
     if ORPHANED.load(Ordering::SeqCst) {
@@ -546,6 +607,99 @@ fn drop_capabilities() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Refuses `pidfd_open` to this process (all its threads) and what it starts.
+    fn pidfd_open_refused(all_threads: bool) {
+        use seccompiler::{SeccompAction, SeccompFilter};
+        let rules = [(libc::SYS_pidfd_open, Vec::new())].into_iter().collect();
+        let filter = SeccompFilter::new(
+            rules,
+            SeccompAction::Allow,
+            SeccompAction::Errno(libc::EPERM as u32),
+            std::env::consts::ARCH.try_into().unwrap(),
+        )
+        .unwrap();
+        let program: BpfProgram = filter.try_into().unwrap();
+        if all_threads {
+            seccompiler::apply_filter_all_threads(&program).unwrap();
+        } else {
+            seccompiler::apply_filter(&program).unwrap();
+        }
+    }
+
+    /// Set in the child of the test below, which runs alone without `pidfd_open`.
+    const PIDFD_REFUSED_CHILD: &str = "TERMORCHARNESS_TEST_PIDFD_REFUSED";
+
+    /// Without `pidfd_open` the keeper could not end its program: the probe of the
+    /// mode without namespaces refuses it, with the call named, so the status never
+    /// says the fallback works while every launch would fail. Run in a child of its
+    /// own: the filter stays on the process.
+    #[test]
+    fn without_pidfd_open_the_mode_without_namespaces_is_refused_by_its_probe() {
+        const NAME: &str = "linux::landlock_only::tests::without_pidfd_open_the_mode_without_namespaces_is_refused_by_its_probe";
+        if std::env::var_os(PIDFD_REFUSED_CHILD).is_none() {
+            if let Err(reason) = status() {
+                crate::testing::skip(reason);
+                return;
+            }
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(PIDFD_REFUSED_CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{stdout}");
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+        pidfd_open_refused(true);
+        let refused = check().unwrap_err();
+        println!("{refused}");
+        assert!(refused.contains("pidfd_open refusé"), "{refused}");
+    }
+
+    /// The keeper's own branch: `pidfd_open` refused after the program was forked. The
+    /// program is killed with whatever it started, the launch fails, and stderr says why.
+    #[test]
+    fn a_keeper_without_pidfd_kills_its_program_and_says_why() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        if let Err(reason) = status() {
+            crate::testing::skip(reason);
+            return;
+        }
+        let marker = format!("9{}.71", std::process::id());
+        let (mut err_r, err_w) = std::io::pipe().unwrap();
+        // SAFETY: plain query.
+        let me = unsafe { libc::getpid() };
+        let keeper = super::super::run::fork_for_test();
+        if keeper == 0 {
+            // SAFETY: plain syscall in the child: its stderr is the pipe.
+            unsafe { libc::dup2(err_w.as_raw_fd(), 2) };
+            pidfd_open_refused(false);
+            let mut plan = Plan::nothing(Services::None);
+            plan.program = PathBuf::from("/bin/sleep");
+            plan.args = vec![marker.clone().into()];
+            plan.landlock_only = true;
+            let filters = filter::programs_without_namespaces(Services::None).unwrap();
+            std::process::exit(keep(&plan, &filters, me));
+        }
+        drop(err_w);
+        let raw = super::super::run::wait_child(keeper).unwrap();
+        let mut said = String::new();
+        err_r.read_to_string(&mut said).unwrap();
+        assert_eq!(super::super::run::code(raw), SETUP_FAILED, "{said}");
+        assert!(said.contains("pidfd_open refusé"), "{said}");
+        let left = Command::new("pgrep")
+            .args(["-f", &format!("^/bin/sleep {marker}$")])
+            .output()
+            .unwrap();
+        assert!(
+            left.stdout.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&left.stdout)
+        );
+    }
 
     /// The launcher killed while its keeper has forked the program but does not wait
     /// yet: the notice kills the program anyway, never left until it ends by itself.
