@@ -1,6 +1,8 @@
 //! `termorcharnessd --stdio` from the outside: the binary on a data directory of its own,
 //! reached on its standard streams as a window that started it reaches it. The only
 //! way in on Windows, and the same lines as the socket everywhere.
+// The local daemon refuses to start when the server feature enables the SSH host backend.
+#![cfg(not(feature = "server"))]
 
 use serde_json::{json, Value};
 use std::io::Write;

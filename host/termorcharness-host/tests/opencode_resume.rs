@@ -4,7 +4,8 @@
 //! ACP agent of `termorcharness-engine-acp` standing for OpenCode, once with the real
 //! OpenCode the contract validates (`TERMORCHARNESS_OPENCODE`, skipped unless it is that
 //! version, failed then under `TERMORCHARNESS_CONTRACT_REQUIRED=1`).
-#![cfg(unix)]
+// The local daemon refuses to start when the server feature enables the SSH host backend.
+#![cfg(all(unix, not(feature = "server")))]
 #[path = "../../../tests/support/executable.rs"]
 mod executable_fixture;
 use serde_json::{json, Value};

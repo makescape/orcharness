@@ -4,7 +4,8 @@
 //! the recap after an engine switch, a checkpoint restore, or a session Claude Code refuses;
 //! deleting the task removes the transcripts it kept. The scripted Claude Code
 //! (`fake_claude.py`, `claude -p`) keeps its sessions as Claude Code does, so no model runs.
-#![cfg(unix)]
+// The local daemon refuses to start when the server feature enables the SSH host backend.
+#![cfg(all(unix, not(feature = "server")))]
 use serde_json::{json, Value};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
