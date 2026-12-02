@@ -7,7 +7,9 @@
 
 **Claude** follows the t3code model (decision of 05/11/2026): the user signs in within termorcharness, Claude Code
 keeps its login in a `CLAUDE_CONFIG_DIR`, and reads and renews it itself. termorcharness never reads, passes or renews
-a token, and makes no inference using this account. No direct API calls with the Claude Code identity.
+a token of these accounts, and makes no inference using this account. The one exception is the CLI account under the
+engine sandbox on Linux and Windows (decision of 02/12/2026, below): termorcharness reads that login's current access
+token from the CLI's own file at each start and passes it to Claude Code, never stores it, never renews it itself. No direct API calls with the Claude Code identity.
 The account and quotas are read from the control protocol, without inference: `initialize` (`account`) and `get_usage`
 (`rate_limits`, as in T3 Code), in `engine/account.rs` of `termorcharness-engine-claude`; the journal (`engine.claude.rate_limit`,
 which carries the account) is the fallback. A session refuses to start without a sign-in: `claude auth status` says so
@@ -77,12 +79,18 @@ nothing changes (keychain, Seatbelt grant above). The SSH machine (`host`) runs 
 The **default account falls back on the CLI login** while it has none of its own, as Codex's does (`cli_fallback`,
 `ClaudeConfig::on_cli_login`, 02/12/2026, as t3code and Synara detect an existing login): when `claude auth status`
 says `claude-home` is signed out and the CLI's Claude Code is signed in, the engine starts on the CLI account instead.
-An account the user chose never falls back. The listing already leaves a signed-out default account out beside the CLI
-account (`shown`), which is then the first one. `termorcharness login --engine claude` without `--account` says
-"Déjà connecté via Claude Code" instead of starting a sign-in (`--account default` signs `claude-home` in anyway);
-`termorcharness status` says "via Claude Code (login du CLI)". The same for Codex: the CLI's runs take `codex-home`, else
-`~/.codex/auth.json` (`with_cli_login`), `termorcharness login` says "Déjà connecté à ChatGPT via le CLI Codex", and its
-sign-in and sign-out only ever touch `codex-home` (`tests/cli_login.rs`).
+Only when nobody named an account: the CLI without `--account`, and in the host a default binding nothing named (a
+sub-agent on another engine, `Bound::cli_fallback`). An account or instance the user or the window chose, the main one
+included, never falls back. The listing already leaves a signed-out default account out beside the CLI account
+(`shown`), which is then the first one. `termorcharness login --engine claude` without `--account` says "Déjà connecté
+via Claude Code" instead of starting a sign-in, only once the start path's own check passes (`cli_login_usable`: the
+token readable and fresh, or renewed by the CLI); otherwise it says why and signs in termorcharness's own account
+(`--account default` does so anyway). `termorcharness status` says "via Claude Code (login du CLI)". The same for Codex:
+the CLI's runs take `codex-home`, else `~/.codex/auth.json` (`with_cli_login`), whose login is read, and renewed by the
+CLI, only once `codex-home` says it has none; `termorcharness login` says "Déjà connecté à ChatGPT via le CLI Codex"
+once the login is usable as a start would find it (`cli_login_usable`), and its sign-in and sign-out only ever touch
+`codex-home` (`tests/cli_login.rs`). Errors never carry the borrowed token: Claude Code's stderr is masked by value
+and cut short (`ClaudeProcess::stderr_tail`, `engine_exit::masked_tail`), and a failed renewal keeps only its status.
 The `claude@natif` bench engine (`bench --account cli`)
 does not have these flags, since it measures Claude Code as-is: it receives `--setting-sources=project,local` and
 `--strict-mcp-config` to leave out settings, plugins, hooks, global `CLAUDE.md` and MCP servers from `~/.claude`,

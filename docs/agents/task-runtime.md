@@ -142,8 +142,10 @@ kernel server declared by Rust are exposed. The permission callback authorizes o
 reviewer's Plan mode; actual authorization remains in Rust. Any announced or called native tool remains an error.
 Settings sources are empty, hooks are disabled, no HTTP interception.
 
-The bridge starts the selected official binary and retains the chosen home/account. It does not read, pass or renew any
-OAuth token. Cache settings and identities remain those of the existing adapter. The root process and its descendants
+The bridge starts the selected official binary and retains the chosen home/account. It does not read or renew any OAuth
+token and opens no credentials file. It hands Claude Code the environment termorcharness built for it (`env:
+{ ...process.env }` in `claude-sdk/src/main.ts`): for the CLI account under the engine sandbox on Linux and Windows, that
+environment carries the CLI login's current access token (`CLAUDE_CODE_OAUTH_TOKEN`, `engine-accounts.md`). Cache settings and identities remain those of the existing adapter. The root process and its descendants
 are stopped together. The bridge protocol/version is checked at initialization. The SDK version is derived from the only
 pin in `claude-sdk/package.json`, embedded in the bridge and Rust at build time; it is not copied into a Rust
 constant. `get_usage` still depends on an explicitly experimental SDK method: the contract must be rerun for every update.
