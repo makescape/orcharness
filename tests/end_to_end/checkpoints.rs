@@ -372,3 +372,13 @@ fn a_session_without_a_project_forks_into_its_own_folder_and_a_user_folder_does_
     );
     harness.close_task(reopened.task).unwrap();
 }
+
+/// A folder gone before its task opens: refused, and nothing of the task is left.
+#[test]
+fn a_task_in_a_folder_gone_leaves_nothing() {
+    let dir = tempdir();
+    let harness = open(dir.path());
+    let gone = dir.path().join("gone");
+    assert!(harness.create_task_in_folder(&gone, "gone-1").is_err());
+    assert!(!dir.path().join("data/scratch/gone-1").exists());
+}

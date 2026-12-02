@@ -778,6 +778,14 @@ impl Harness {
         start: Start,
     ) -> Result<Task, HarnessError> {
         let _placement = PLACEMENT.lock().unwrap_or_else(|p| p.into_inner());
+        // Made already, a fork's included: a folder gone leaves nothing of the task.
+        if !dir.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("dossier introuvable : {}", dir.display()),
+            )
+            .into());
+        }
         self.check_folder(dir)?;
         let git_dir = folder_history(&self.config.data_dir, dir)?;
         // Before its history, snapshot or journal: a refused folder leaves nothing behind.
