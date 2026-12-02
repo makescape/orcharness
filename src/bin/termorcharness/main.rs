@@ -176,7 +176,8 @@ Options
   --credentials <mode>  keyring | file | auto : stockage des jetons par Codex
                         (défaut : keyring sous macOS, file sous Linux et Windows)
   --claude-home <dir>   CLAUDE_CONFIG_DIR à utiliser au lieu du compte isolé
-  --account <id>        Compte Claude (login, logout, status, run) : default, cli ou un compte ajouté
+  --account <id>        Compte Claude (login, logout, status, run) : default, cli ou un compte ajouté ;
+                        login Codex : default seul, le compte géré même si le CLI Codex est connecté
   --console             login Claude : facturation Anthropic Console au lieu de l'abonnement
   --turn-timeout <s>    Délai d'un tour entre deux résultats d'outil, prolongé tant que le modèle
                         écrit encore, jusqu'à 4 fois (défaut 900)

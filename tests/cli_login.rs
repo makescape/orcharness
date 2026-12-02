@@ -227,12 +227,13 @@ const CLI_CHATGPT: &str = r#"{"auth_mode":"chatgpt","tokens":{"access_token":"fa
 impl Machine {
     /// `termorcharness login` on the fake Codex, `signed_in` as `FAKE_SIGNED_IN`; its
     /// output and the fake's log.
-    fn login_codex(&self, codex: &Path, signed_in: &str) -> (String, String) {
+    fn login_codex(&self, codex: &Path, signed_in: &str, extra: &[&str]) -> (String, String) {
         let log = self.dir.path().join("data/codex-home/fake.log");
         let output = Command::new(env!("CARGO_BIN_EXE_termorcharness"))
             .arg("--data")
             .arg(self.dir.path().join("data"))
             .arg("login")
+            .args(extra)
             .env("HOME", self.home())
             .env("CODEX_HOME", self.home().join(".codex"))
             .env("NO_COLOR", "1")
@@ -259,7 +260,7 @@ fn a_chatgpt_login_of_the_codex_cli_is_used_from_a_sandboxed_app_server() {
         return;
     };
     std::fs::write(machine.home().join(".codex/auth.json"), CLI_CHATGPT).unwrap();
-    let (text, log) = machine.login_codex(&codex, "0");
+    let (text, log) = machine.login_codex(&codex, "0", &[]);
     assert!(
         text.contains("Déjà connecté à ChatGPT via le CLI Codex"),
         "{text}"
@@ -271,6 +272,25 @@ fn a_chatgpt_login_of_the_codex_cli_is_used_from_a_sandboxed_app_server() {
     assert!(log.contains("account/read"), "the fake answered: {log}");
     assert!(!log.contains("account/login/start"), "{log}");
     // termorcharness's own home was asked, without the CLI's token.
+    assert!(!log.contains("fake-access"), "{log}");
+}
+
+/// The managed account named: signed in even while the CLI's login would serve (that
+/// login may be another identity, say after the keyring moved to a file on Linux).
+#[test]
+fn a_named_default_account_signs_chatgpt_in_beside_the_codex_cli_login() {
+    if !sandbox_or_skip() {
+        return;
+    }
+    let machine = Machine::new();
+    let Some(codex) = fake_codex(&machine) else {
+        return;
+    };
+    std::fs::write(machine.home().join(".codex/auth.json"), CLI_CHATGPT).unwrap();
+    let (text, log) = machine.login_codex(&codex, "0", &["--account", "default"]);
+    assert!(!text.contains("via le CLI Codex"), "{text}");
+    assert!(text.contains("Connecté à ChatGPT"), "{text}");
+    assert!(log.contains("account/login/start"), "{log}");
     assert!(!log.contains("fake-access"), "{log}");
 }
 
@@ -286,7 +306,7 @@ fn a_codex_home_with_an_api_key_never_announces_the_cli_login() {
         return;
     };
     std::fs::write(machine.home().join(".codex/auth.json"), CLI_CHATGPT).unwrap();
-    let (text, log) = machine.login_codex(&codex, "apikey");
+    let (text, log) = machine.login_codex(&codex, "apikey", &[]);
     assert!(!text.contains("via le CLI Codex"), "{text}");
     assert!(
         !log.contains("chatgptAuthTokens") && !log.contains("fake-access"),
@@ -305,7 +325,7 @@ fn chatgpt_signs_in_by_device_code_from_a_sandboxed_app_server() {
     let Some(codex) = fake_codex(&machine) else {
         return;
     };
-    let (text, log) = machine.login_codex(&codex, "0");
+    let (text, log) = machine.login_codex(&codex, "0", &[]);
     assert!(
         text.contains("https://auth.openai.com/codex/device") && text.contains("FAKE-CODE"),
         "{text}"

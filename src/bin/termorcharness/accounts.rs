@@ -93,6 +93,17 @@ pub fn login(options: &Options) -> Result<(), String> {
     if options.kind()?.is_claude() {
         return login_claude(options);
     }
+    // Named, the managed account is signed in even while the CLI's login would serve,
+    // never the CLI's reported instead (its own login may be another identity).
+    let named = match options.account.as_deref() {
+        None => false,
+        Some(termorcharness::codex::accounts::DEFAULT_ACCOUNT) => true,
+        Some(other) => {
+            return Err(format!(
+                "--account avec Codex : seul « default », le compte géré par termorcharness (pas {other})"
+            ))
+        }
+    };
     let mut config = options.codex()?;
     if BROWSER_CALLBACK_NEEDS_THE_HOST {
         config.sandbox = None;
@@ -111,7 +122,7 @@ pub fn login(options: &Options) -> Result<(), String> {
     }
     // As a start decides: a home with any login of its own (an API key included) runs on
     // it, and the CLI's login is not even read.
-    let cli_home = cli_home.filter(|_| current.kind.is_none());
+    let cli_home = cli_home.filter(|_| current.kind.is_none() && !named);
     if let Some(home) = cli_home.filter(|home| auth::read_cli_login(home).is_some()) {
         // As a start would find it: renewed by the CLI first when about to expire.
         let cli = termorcharness::codex::CodexConfig {
