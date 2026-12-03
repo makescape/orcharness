@@ -656,13 +656,20 @@ pub fn check_profile(profile: &SandboxProfile) -> Result<(), SandboxError> {
 /// before its first write, goes on without it. None elsewhere.
 pub fn required_roots() -> Result<Vec<PathBuf>, SandboxError> {
     #[cfg(windows)]
-    return user_profile().map(|profile| vec![profile]).ok_or_else(|| {
+    return profile_roots(user_profile());
+    #[cfg(not(windows))]
+    Ok(Vec::new())
+}
+
+/// The required roots from what the profile lookup gave: the profile, or the refusal
+/// when Windows could not tell it.
+#[cfg(any(windows, test))]
+fn profile_roots(profile: Option<PathBuf>) -> Result<Vec<PathBuf>, SandboxError> {
+    profile.map(|profile| vec![profile]).ok_or_else(|| {
         SandboxError::InvalidPath(
             "profil Windows de l’utilisateur introuvable : aucun lancement confiné sans lui".into(),
         )
-    });
-    #[cfg(not(windows))]
-    Ok(Vec::new())
+    })
 }
 
 /// The user's profile folder as Windows gives it for this process's token, not as
@@ -1017,10 +1024,8 @@ mod enclosing {
         assert!(default_denied_roots().contains(&profile));
     }
 
-    /// What it proves, no more: the roots a task checks before its first write
-    /// (`required_roots`, also `check_profile`'s) are the profile the system gives. A
-    /// profile Windows cannot tell, and so the refusal before any write, cannot be
-    /// brought about here. Not run on Linux.
+    /// The roots a task checks before its first write (`required_roots`, also
+    /// `check_profile`'s) are the profile the system gives. Not run on Linux.
     #[cfg(windows)]
     #[test]
     fn the_required_roots_are_the_system_s_profile() {
@@ -1028,6 +1033,22 @@ mod enclosing {
             required_roots().unwrap(),
             [user_profile().expect("profil donné par Windows")]
         );
+    }
+
+    /// A profile the lookup cannot tell is a refusal, on every platform: what
+    /// `required_roots` gives on Windows from `user_profile`'s result. What it proves, no
+    /// more: that a task then writes nothing rests on `check_grants` running before its
+    /// scratch, which no test here brings about with this refusal (the lookup cannot be
+    /// made to fail without a hook in the product code).
+    #[test]
+    fn a_profile_the_system_cannot_tell_is_a_refusal() {
+        let error = profile_roots(None).unwrap_err().to_string();
+        assert!(
+            error.contains("profil Windows de l’utilisateur introuvable"),
+            "{error}"
+        );
+        let profile = PathBuf::from(r"C:\Users\a");
+        assert_eq!(profile_roots(Some(profile.clone())).unwrap(), [profile]);
     }
 
     /// The user's profile is a denied root on Windows: no grant may hold it whole.
