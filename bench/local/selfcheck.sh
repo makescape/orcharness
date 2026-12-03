@@ -21,5 +21,9 @@ for m in "$H"/../tc/cases/*/mutants/*; do
   [ "$res" = "PASS" ] && { echo "mutant $name/$(basename "$m") ACCEPTE"; bad=1; }
   rm -rf "$D"
 done
+# Mutants scellés du pilote (t24..t26) : descellés dans un dossier privé le temps du check (pilotcase.py).
+for name in multifile tool-heavy long-context; do
+  python3 -B "$H/../tc/pilotcase.py" mutants "$name" || bad=1
+done
 echo "mutants verifies"
 exit $bad
