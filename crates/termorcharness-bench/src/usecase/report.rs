@@ -21,6 +21,19 @@ pub struct TurnRecord {
     pub consigne: String,
     pub outcome: Result<TurnSummary, String>,
     pub seconds: f64,
+    /// Ended by the Stop its case planned (`stopAfterActions`): expected, never a failure.
+    pub stopped: bool,
+    /// That Stop came after the counted action had already ended, not while it ran.
+    pub stopped_late: bool,
+    /// How long after the counted action was journaled as started the Stop was raised.
+    pub stop_lag_ms: Option<i64>,
+}
+
+impl TurnRecord {
+    /// The turn failed, other than by the Stop its case planned.
+    pub fn failed(&self) -> bool {
+        self.outcome.is_err() && !self.stopped
+    }
 }
 
 /// What a run, or a set of runs, says. Exit code of the CLI: 0, 1, 2.
@@ -83,7 +96,7 @@ pub struct RunReport {
 
 impl RunReport {
     pub fn passed(&self) -> bool {
-        self.turns.iter().all(|t| t.outcome.is_ok()) && self.checks.iter().all(|c| c.passed)
+        self.turns.iter().all(|t| !t.failed()) && self.checks.iter().all(|c| c.passed)
     }
 
     /// Why this run says nothing about the harness: a failed control (refusals
@@ -159,6 +172,9 @@ pub fn markdown(report: &RunReport) -> String {
             turn.consigne
         );
         match &turn.outcome {
+            Err(error) if turn.stopped => {
+                let _ = writeln!(out, "Arrêté comme prévu par le cas : {error}\n");
+            }
             Err(error) => {
                 let _ = writeln!(out, "Échec : {error}\n");
             }
@@ -215,12 +231,19 @@ pub fn bench_record(reports: &[RunReport], meta: Value) -> Value {
                 "checks": r.checks.iter().map(|c| serde_json::json!({
                     "label": c.label, "passed": c.passed, "detail": c.detail, "control": c.control,
                 })).collect::<Vec<_>>(),
-                "turnErrors": r.turns.iter().filter_map(|t| t.outcome.as_ref().err()).collect::<Vec<_>>(),
+                "turnErrors": r.turns.iter().filter(|t| t.failed()).filter_map(|t| t.outcome.as_ref().err()).collect::<Vec<_>>(),
+                "stoppedTurns": r.turns.iter().filter(|t| t.stopped).count(),
+                "lateStops": r.turns.iter().filter(|t| t.stopped_late).count(),
+                "stopLagMs": r.turns.iter().filter_map(|t| t.stop_lag_ms).max(),
                 "seconds": (m.seconds * 10.0).round() / 10.0,
                 "runtime": {"compactions":m.compactions,"engineCompactions":m.engine_compactions,"resumes":m.resumes,"reconstructions":m.reconstructions,"reviews":m.reviews,"verifications":m.reviews,"reviewSessions":m.review_sessions,"reviewTrigger":m.review_trigger,"corrections":m.corrections,"completion":m.completion},
                 "tokens": m.tokens,
                 "inputTokens": m.input_tokens,
                 "cachedTokens": m.cached_tokens,
+                "uncachedInputTokens": m.uncached_input_tokens,
+                "outputTokens": m.output_tokens,
+                "cacheWriteTokens": m.cache_write_tokens,
+                "cacheWriteLongTokens": m.cache_write_long_tokens,
                 "resentTokens": m.resent_tokens,
                 "reusedTokens": m.reused_tokens,
                 "carriedTokens": m.carried_tokens,
@@ -231,6 +254,7 @@ pub fn bench_record(reports: &[RunReport], meta: Value) -> Value {
                 "failedActions": m.failed_actions,
                 "cards": m.cards,
                 "costUsd": m.cost_usd,
+                "costFloorUsd": m.cost_floor_usd,
                 "costEstimated": m.cost_estimated,
                 "changedFiles": m.changed_files,
                 "tracedFiles": m.traced_files,
@@ -262,7 +286,7 @@ pub fn bench_markdown(reports: &[RunReport]) -> String {
             .filter(|c| !c.passed)
             .map(|c| c.label.as_str())
             .collect();
-        let turn_error = r.turns.iter().any(|t| t.outcome.is_err());
+        let turn_error = r.turns.iter().any(TurnRecord::failed);
         let _ = writeln!(
             out,
             "| `{}` | {} | {}{}/{}{}{} | {:.0} s | {} ({}) | {} | {} | {} | {} ({}) | {} | {}/{} | {}{} |",

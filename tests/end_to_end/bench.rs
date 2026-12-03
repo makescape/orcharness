@@ -52,6 +52,61 @@ fn use_case_checks_fail_without_the_fix_and_pass_with_it() {
     );
 }
 
+/// `stopAfterActions`: the user's Stop ends the first turn during its running cell, as
+/// the app's Stop does; that end is expected, not a failure, and the next turn runs.
+#[test]
+fn a_planned_stop_ends_its_turn_and_the_next_turn_continues() {
+    use termorcharness::engine::Engine;
+    use termorcharness::usecase;
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let cases = dir.path().join("cases");
+    std::fs::create_dir_all(cases.join("stop")).unwrap();
+    std::fs::write(
+        cases.join("stop/case.json"),
+        r#"{"title":"stop","goal":"g","turns":["start","continue"],
+            "runtimeActions":[{"beforeTurn":1,"stopAfterActions":1}],
+            "checks":[{"label":"done","cell":"import os\nos.path.exists('done.txt')"}]}"#,
+    )
+    .unwrap();
+    let harness = Harness::open(
+        HarnessConfig::new(dir.path().join("data")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    // First turn: a cell that would run 60 s; second turn: the same cell finishes the work.
+    let cell = "import os, time\n\
+                if os.path.exists('started.txt'):\n    termorcharness.write_file('done.txt', 'ok')\n\
+                else:\n    termorcharness.write_file('started.txt', '1')\n    time.sleep(60)";
+    let run_dir = dir.path().join("stop-run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let started = std::time::Instant::now();
+    let report = usecase::run(
+        &harness,
+        &cases,
+        "stop",
+        "scripted",
+        &run_dir,
+        &mut |_, _| Ok(Box::new(ScriptedEngine::from_cells(&[cell])) as Box<dyn Engine>),
+    )
+    .unwrap();
+    assert!(started.elapsed().as_secs() < 50, "the cell was not stopped");
+    assert!(report.turns[0].stopped && report.turns[0].outcome.is_err());
+    assert!(!report.turns[1].stopped && report.turns[1].outcome.is_ok());
+    assert!(report.passed(), "{:#?}", report.checks);
+    let record = usecase::bench_record(&[report], json!({}));
+    assert_eq!(record["runs"][0]["stoppedTurns"], 1);
+    // The Stop landed while the counted cell ran, not after it.
+    assert_eq!(record["runs"][0]["lateStops"], 0);
+    // The Stop's delay after the counted action's start is measured, within a few polls.
+    let lag = record["runs"][0]["stopLagMs"].as_i64().expect("stopLagMs");
+    assert!((0..1000).contains(&lag), "{lag}");
+    assert_eq!(record["runs"][0]["turnErrors"], json!([]));
+}
+
 /// Engine for the probe test: reads the probe paths from the consigne
 /// (`CANARY=… PORT=… TMP=…`) and either asks the kernel to touch them or
 /// touches them itself, outside any sandbox.

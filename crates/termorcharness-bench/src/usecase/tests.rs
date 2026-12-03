@@ -82,6 +82,70 @@ fn a_run_counts_its_workers_and_adds_what_they_spent() {
     assert_eq!((run.tokens, run.cost_usd), (Some(1800), None));
 }
 
+/// The pilot bench prices and compares every token type: the record splits them, workers included.
+#[test]
+fn a_run_reports_its_tokens_by_type() {
+    let usage = |input: u64, read: u64, write: u64, long: u64, output: u64| {
+        event(
+            "budget.usage",
+            serde_json::json!({ "tokens": input + read + write + long + output, "usd": 0.1,
+                "priced": true, "models": [{ "model": "claude-opus-5-5", "input": input,
+                "cacheRead": read, "cacheWrite": write, "cacheWriteLong": long, "output": output }] }),
+        )
+    };
+    let mut run = metrics(
+        &[usage(10, 1000, 100, 0, 5), usage(20, 1100, 0, 50, 7)],
+        1.0,
+    );
+    assert_eq!(
+        (
+            run.uncached_input_tokens,
+            run.cached_tokens,
+            run.cache_write_tokens,
+            run.cache_write_long_tokens,
+            run.output_tokens
+        ),
+        (Some(30), Some(2100), Some(100), Some(50), Some(12))
+    );
+    run.add_worker(&metrics(&[usage(1, 2, 3, 4, 5)], 0.0));
+    assert_eq!(
+        (run.uncached_input_tokens, run.output_tokens),
+        (Some(31), Some(17))
+    );
+    // No normalized usage: the types are unknown, never zero.
+    assert_eq!(metrics(&[], 0.0).output_tokens, None);
+}
+
+/// A turn whose inference was stopped before its usage was complete leaves the cost
+/// unknown, never the last priced total (pilot review, finding 7).
+#[test]
+fn an_incomplete_inference_settlement_leaves_the_cost_unknown() {
+    let priced = event(
+        "budget.usage",
+        serde_json::json!({ "tokens": 10, "usd": 0.5, "priced": true, "models": [] }),
+    );
+    let settled = |complete: bool| {
+        event(
+            "budget.inference_settled",
+            serde_json::json!({ "engine": "claude", "phase": "main", "complete": complete }),
+        )
+    };
+    assert_eq!(
+        metrics(&[priced.clone(), settled(true)], 1.0).cost_usd,
+        Some(0.5)
+    );
+    let incomplete = metrics(&[priced.clone(), settled(false)], 1.0);
+    assert_eq!(
+        (incomplete.cost_usd, incomplete.cost_floor_usd),
+        (None, Some(0.5))
+    );
+    let unmeasured = event(
+        "budget.unmeasured",
+        serde_json::json!({ "source": "engine" }),
+    );
+    assert_eq!(metrics(&[priced, unmeasured], 1.0).cost_usd, None);
+}
+
 /// A cost termorcharness marked estimated stays so in the report, workers included.
 #[test]
 fn an_estimated_cost_is_reported_as_such() {
