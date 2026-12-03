@@ -63,7 +63,7 @@ impl Turn {
             ],
             "goal.status" => vec![emit.notice(goal_status(p))],
             "kernel.job_finished" => vec![emit.notice(format!("Commande {} terminée ({})", str_of(p, "id"), match p["status"].as_str() {
-                Some("succeeded") => "succès", Some("timed_out") => "délai dépassé", Some("interrupted") => "interruption", _ => "échec",
+                Some("succeeded") => "succès", Some("timed_out") => "délai dépassé", Some("interrupted") => "interruption", Some("cpu_limit") => "temps CPU dépassé", Some("memory_limit") => "mémoire dépassée", _ => "échec",
             }))],
             "kernel.state_unavailable" => vec![emit.notice("Les données Python sauvegardées sont indisponibles.".into())],
             "kernel.started" if p["state"].is_object() => vec![emit.notice(kernel_state(&p["state"]))],

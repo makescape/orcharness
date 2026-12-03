@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use termorcharness_kernel::{ExecHandler, KernelConfig, KernelSupervisor, Outcome};
+use termorcharness_kernel::{Breach, ExecHandler, KernelConfig, KernelSupervisor, Outcome};
 use termorcharness_protocol::Stream;
 
 const MAX_JOBS: usize = 8;
@@ -112,11 +112,17 @@ struct Completion {
     status: &'static str,
     exit_code: Option<i64>,
     duration_ms: u128,
+    /// The kernel cap that stopped it, for `cpu_limit` and `memory_limit`.
+    limit: Option<Breach>,
 }
 
 impl Completion {
     fn payload(&self, id: &str) -> Value {
-        json!({"id": id, "status": self.status, "exitCode": self.exit_code, "durationMs": self.duration_ms})
+        let mut payload = json!({"id": id, "status": self.status, "exitCode": self.exit_code, "durationMs": self.duration_ms});
+        if let Some(limit) = self.limit {
+            payload["limit"] = json!(limit);
+        }
+        payload
     }
 }
 
@@ -181,6 +187,17 @@ impl Jobs {
         // The task kernel's own profile (its mode's sandbox, read-only in Plan, protected
         // paths denied): a command can do nothing a cell could not. Its HOME is its own.
         let mut config = config.clone();
+        // Its CPU time follows its own timeout as a cell's follows the cell time limit
+        // (4 x by default): the cell's cap would stop a long command early. The memory
+        // cap stays the kernel's.
+        if let Some(cpu) = config
+            .limits
+            .cell_cpu
+            .filter(|_| !config.exec_timeout.is_zero())
+        {
+            let scale = timeout as f64 / config.exec_timeout.as_secs_f64();
+            config.limits.cell_cpu = Duration::try_from_secs_f64(cpu.as_secs_f64() * scale).ok();
+        }
         config.task_id = format!("{task}-job-{id}");
         config.scratch_dir = scratch.join("jobs").join(&id);
         config.helpers.clear();
@@ -228,6 +245,7 @@ impl Jobs {
                     status: "launch_failed",
                     exit_code: None,
                     duration_ms: 0,
+                    limit: None,
                 }),
             ),
         };
@@ -481,6 +499,7 @@ impl Job {
                 status: "interrupted",
                 exit_code: None,
                 duration_ms: 0,
+                limit: None,
             }));
         }
     }
@@ -551,6 +570,11 @@ fn run(config: KernelConfig, code: String, mut handler: Capture, started: Instan
         kernel.exec(&code, &mut handler).map(Some)
     });
     kernel.terminate();
+    let limit = outcome
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .and_then(|outcome| outcome.limit);
     let (status, exit_code) = match outcome {
         Ok(Some(outcome)) if outcome.status == Outcome::Ok => {
             let code = outcome.value.and_then(|value| value.parse().ok());
@@ -563,6 +587,8 @@ fn run(config: KernelConfig, code: String, mut handler: Capture, started: Instan
                 code,
             )
         }
+        Ok(Some(ref outcome)) if outcome.status == Outcome::CpuLimit => ("cpu_limit", None),
+        Ok(Some(ref outcome)) if outcome.status == Outcome::MemoryLimit => ("memory_limit", None),
         _ if handler.is_interrupted() => ("interrupted", None),
         _ if Instant::now() >= handler.deadline => ("timed_out", None),
         Err(_) => ("launch_failed", None),
@@ -572,6 +598,7 @@ fn run(config: KernelConfig, code: String, mut handler: Capture, started: Instan
         status,
         exit_code,
         duration_ms: started.elapsed().as_millis(),
+        limit,
     }
 }
 

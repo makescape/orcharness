@@ -387,7 +387,8 @@ as the command ends, and the cell time limit pauses while waiting (`handle.wait(
 `handle.status()[\"status\"]` reads the current status. `handle.tail(lines=50)`, `handle.output()` and `handle.cancel()` work at any time, and \
 `termorcharness.job(id)` finds a handle again. A command you do not wait for goes on: you are told when it ends, with the \
 next tool result or at the next turn, which starts by itself when the session is idle. Up to 8 commands run at once, \
-each up to `timeout` seconds (`None`: 24 h). Each command has its own scratch directory in `TERMORCHARNESS_JOB_SCRATCH`.";
+each up to `timeout` seconds (`None`: 24 h) with CPU time in proportion to that timeout, as a cell's is to the cell time limit, \
+and this kernel's memory cap; a command stopped by a cap says which one in its `status`. Each command has its own scratch directory in `TERMORCHARNESS_JOB_SCRATCH`.";
 
 impl Task {
     /// The next turn is not the goal's after all (a human turn went first).
