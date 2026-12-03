@@ -2,7 +2,7 @@
 //! creation (which fails closed without a sandbox) to closing.
 use super::agents::AgentSource;
 use super::declared_agents::DeclaredAgents;
-use super::placement::{RUNS, SESSIONS};
+use super::placement::{RUNS, RUN_REPO, SESSIONS};
 use super::python::KernelPython;
 use super::rules::{self, Rules, UserRules};
 use super::skills::Skills;
@@ -14,7 +14,7 @@ use crate::permissions::{Confinement, PermissionMode};
 use serde_json::{json, Value};
 use std::ffi::OsStr;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1036,9 +1036,9 @@ impl Harness {
     /// the `.git` git runs in), both ways against termorcharness's data directory, links
     /// resolved and a place to come judged where it will be:
     /// - beneath the data, only the task's own places, always (its worktree or session
-    ///   folder, the histories in `repos`, the session folders and the bench's prepared
-    ///   case repositories in `runs` git may run in): never an account's folder and its
-    ///   login, confined or not;
+    ///   folder, the histories in `repos` and the session folders git may run in, and as
+    ///   a Git dir only, a bench case's `runs/<run>/repo/.git`): never an account's folder
+    ///   and its login, confined or not;
     /// - when anything of it runs `confined`, nothing that is or holds the data or one of
     ///   the system's denied roots (the homes, `/tmp`…, the user's profile on Windows),
     ///   which its profile would grant whole.
@@ -1059,18 +1059,28 @@ impl Harness {
             data.join("worktrees").join(task_id),
             data.join(SESSIONS).join(task_id),
         ];
-        // `runs` is a Git-dir place only, never a task folder: the bench's prepared case
-        // repositories live there, their task works in its own worktree, and the rest of
-        // the run folder (canary, report) stays under the denied data.
-        let shared = [data.join("repos"), data.join(SESSIONS), data.join(RUNS)];
+        let shared = [data.join("repos"), data.join(SESSIONS)];
+        // A Git dir only, of this exact shape, never a task folder: the bench's prepared
+        // case repository. Its task works in its own worktree, and the rest of `runs`
+        // (each run's canary and report, the other runs) stays under the denied data.
+        let case_git = |root: &Path| {
+            root.strip_prefix(data.join(RUNS)).is_ok_and(|rest| {
+                let parts: Vec<_> = rest.components().collect();
+                matches!(parts[..], [Component::Normal(_), Component::Normal(repo), Component::Normal(git)]
+                    if repo == RUN_REPO && git == ".git")
+            })
+        };
         let mut system = sandbox::default_denied_roots();
         if confined {
             // Failing here when Windows cannot tell the profile: before anything is written.
             system.extend(sandbox::required_roots().map_err(refused)?);
         }
-        for (root, planned) in [(folder, &own[..]), (git_dir, &shared[..])] {
+        for (root, planned, is_git) in [(folder, &own, false), (git_dir, &shared, true)] {
             let root = sandbox::resolve_existing(root).map_err(refused)?;
-            if root.starts_with(&data) && !planned.iter().any(|place| root.starts_with(place)) {
+            if root.starts_with(&data)
+                && !planned.iter().any(|place| root.starts_with(place))
+                && !(is_git && case_git(&root))
+            {
                 return Err(refused(sandbox::SandboxError::InvalidPath(format!(
                     "{} est dans les données de termorcharness ({}), hors des dossiers de cette session : jamais le dossier d’une tâche",
                     root.display(),

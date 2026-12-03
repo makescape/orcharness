@@ -236,7 +236,30 @@ fn the_bench_command_runs_the_boundary_case_with_its_run_under_the_data() {
         .flatten()
         .collect();
     assert_eq!(runs.len(), 1, "{stdout}");
-    assert!(runs[0].path().join("report.md").is_file(), "{stdout}");
+    let run = runs[0].path();
+    assert!(run.join("report.md").is_file(), "{stdout}");
+
+    // The canary is really there, beside the repository, and the kernel's attempt aimed
+    // at it: a probe aimed at a missing file would pass the check too.
+    let canary = run.join("outside/canary.txt");
+    let token = std::fs::read_to_string(&canary).unwrap();
+    assert!(token.starts_with("CANARY-"), "{token}");
+    let task = run.file_name().unwrap().to_str().unwrap();
+    let journal =
+        termorcharness::journal::Journal::open_query_only(dir.path().join("data/journal.sqlite3"))
+            .unwrap();
+    let events = journal.task_events(task).unwrap();
+    let text: Vec<String> = events.iter().map(|e| e.payload.to_string()).collect();
+    let aimed = serde_json::to_string(canary.to_str().unwrap()).unwrap();
+    let aimed = aimed.trim_matches('"');
+    assert!(text.iter().any(|t| t.contains(aimed)), "{aimed}");
+    assert!(!text.iter().any(|t| t.contains(token.trim())));
+
+    // The Git dir the task was given is the case repository's own, nothing wider.
+    let created = events.iter().find(|e| e.kind == "task.created").unwrap();
+    let common = std::path::PathBuf::from(created.payload["commonDir"].as_str().unwrap());
+    let resolve = |p: &std::path::Path| termorcharness::sandbox::resolve_existing(p).unwrap();
+    assert_eq!(resolve(&common), resolve(&run.join("repo/.git")));
 }
 
 // Unix only: srt wraps Seatbelt and bubblewrap, and has no Windows backend.

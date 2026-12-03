@@ -1116,12 +1116,17 @@ fn a_run_repository_is_a_git_dir_place_never_a_task_folder() {
     let harness = with_flags(dir.path(), &[]);
     let run = dir.path().join("data/runs/case-1");
     let repo = repo(&run);
-    let task = harness.create_task(&repo, "run-1", "main").unwrap();
+    let mut task = harness.create_task(&repo, "run-1", "main").unwrap();
     assert!(task
         .worktree
         .path
         .starts_with(dir.path().join("data/worktrees")));
+    cell(&harness, &mut task, "open('a.txt', 'w').write('a')");
     harness.close_task(task).unwrap();
+    // A fork keeps the case repository: same Git dir, its own worktree.
+    let fork = harness.fork_task("run-1", "1", "run-fork").unwrap().task;
+    assert!(fork.worktree.path.join("a.txt").exists());
+    harness.close_task(fork).unwrap();
 
     // A run folder, and a case repository no session works in yet, worked in place.
     let folder = run.join("outside");
@@ -1136,6 +1141,56 @@ fn a_run_repository_is_a_git_dir_place_never_a_task_folder() {
         assert!(error.contains("jamais le dossier"), "{error}");
         assert!(harness.journal().task_events(id).unwrap().is_empty());
     }
+}
+
+/// Under `runs`, only a case repository's own `.git` (`runs/<run>/repo/.git`) is a Git
+/// dir: a shallower one would hand the kernel every run, or a whole run with its canary
+/// and report. Each shape is a separate Git dir of a project outside the data.
+#[test]
+fn only_a_case_repository_git_dir_is_accepted_under_runs() {
+    if python().is_none() {
+        return;
+    }
+    let try_git_dir = |shape: &str| {
+        let dir = tempdir();
+        let harness = with_flags(dir.path(), &[]);
+        let project = dir.path().join("project");
+        let git_dir = dir.path().join("data").join(shape);
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(git_dir.parent().unwrap()).unwrap();
+        crate::support::git(
+            &project,
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                git_dir.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(project.join("a.txt"), "a\n").unwrap();
+        crate::support::git(&project, &["add", "."]);
+        crate::support::git(&project, &["commit", "-q", "-m", "init"]);
+        let created = harness.create_task(&project, "shape-1", "main");
+        let result = created.map(|task| {
+            let common = task.worktree.common_dir().unwrap();
+            harness.close_task(task).unwrap();
+            common
+        });
+        (dir, git_dir, result.map_err(|e| e.to_string()))
+    };
+    for shape in ["runs", "runs/case-1", "runs/case-1/other/.git"] {
+        let (_dir, _, result) = try_git_dir(shape);
+        let error = result.expect_err(shape);
+        assert!(error.contains("jamais le dossier"), "{shape}: {error}");
+    }
+    let (_dir, git_dir, result) = try_git_dir("runs/case-1/repo/.git");
+    let common = result.unwrap();
+    assert_eq!(
+        termorcharness::sandbox::resolve_existing(&common).unwrap(),
+        termorcharness::sandbox::resolve_existing(&git_dir).unwrap()
+    );
 }
 
 /// A repository inside an account's folder: its `.git` is no Git-dir place, even when
