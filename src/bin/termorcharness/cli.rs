@@ -435,6 +435,12 @@ impl Options {
         Flags::load(&self.data_dir(), env.as_deref(), &self.flags).map_err(|e| e.to_string())
     }
 
+    /// Claude Code's refusal fallback as the engine gets it and the bench reports it:
+    /// `--claude-refusal-fallback` or the flag `claude.refusal_fallback`, either one.
+    pub fn claude_refusal_fallback(&self) -> Result<bool, String> {
+        Ok(self.claude_refusal_fallback || self.flags()?.on(flags::Flag::ClaudeRefusalFallback))
+    }
+
     /// `--since` as a start time in ms since the epoch; `None` for `all`.
     pub fn since_ms(&self) -> Result<Option<i64>, String> {
         let now = std::time::SystemTime::now()
@@ -541,7 +547,7 @@ impl Options {
         }
         config.model = self.claude_model.clone();
         config.effort = self.claude_effort.clone();
-        config.refusal_fallback = self.claude_refusal_fallback;
+        config.refusal_fallback = self.claude_refusal_fallback()?;
         config.prompt_cache_ttl = self.claude_cache_ttl();
         config.sandbox = self.engine_sandbox(None)?;
         if self.claude_api_key_env.is_some() || self.claude_oauth_token_env.is_some() {
@@ -1020,5 +1026,28 @@ mod tests {
         let secret = options.claude_secret_env().unwrap();
         assert_eq!(secret.names(), ["CLAUDE_CODE_OAUTH_TOKEN"]);
         assert!(!format!("{secret:?} {:?}", options.claude_oauth_token).contains("FAKE"));
+    }
+
+    /// The engine (`claude()`) and the bench's record (`claude_refusal_fallback()`) read the
+    /// same value whichever way the fallback is asked for: the option, the flag, or neither.
+    #[test]
+    fn the_engine_and_the_bench_record_agree_on_the_refusal_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_str().unwrap();
+        for (asked, expected) in [
+            (&["--claude-refusal-fallback"][..], true),
+            (&["--flag", "claude.refusal_fallback=on"][..], true),
+            (&[][..], false),
+        ] {
+            let mut args = vec!["--data", data, "bench"];
+            args.extend_from_slice(asked);
+            let options = parse_from(args.iter().map(|a| a.to_string())).unwrap();
+            assert_eq!(options.claude_refusal_fallback(), Ok(expected), "{asked:?}");
+            assert_eq!(
+                options.claude().unwrap().refusal_fallback,
+                expected,
+                "{asked:?}"
+            );
+        }
     }
 }

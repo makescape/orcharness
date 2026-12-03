@@ -220,7 +220,6 @@ pub fn connect_engine_with(
         config.capabilities = capabilities(options, kind, task)?;
         config.sandbox = options.engine_sandbox(cwd)?;
         let flags = options.flags()?;
-        config.refusal_fallback = flags.on(Flag::ClaudeRefusalFallback);
         if config.mode == claude::Mode::Termorcharness && flags.on(Flag::ClaudeSdk) {
             config.sdk_bridge =
                 Some(claude::sdk::program(&options.data_dir()).map_err(|e| e.to_string())?);
