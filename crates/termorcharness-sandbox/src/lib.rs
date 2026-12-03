@@ -179,7 +179,7 @@ impl EngineSandbox {
     }
 }
 
-/// What a script installed by a package manager reads beside its own file, so
+/// What a program installed by a package manager reads beside its own file, so
 /// that it starts under an engine profile wherever the user installed it (a
 /// `node_modules` under the home is denied otherwise):
 /// - the outermost `node_modules` folder it lies in (npm, bun, pnpm and yarn put
@@ -193,11 +193,10 @@ impl EngineSandbox {
 /// - for a pnpm shim (a shell script in `PNPM_HOME` that runs the package's bin
 ///   with `node`, or execs it), the same for the program it runs.
 ///
-/// Nothing for a native program, even inside a `node_modules` (a copied binary reads
-/// its own file only), and nothing on Windows: an AppContainer is granted folders by
-/// ACL, and the engines there start an `.exe`.
+/// Nothing on Windows: an AppContainer is granted folders by ACL, and the engines
+/// there start an `.exe`.
 pub fn program_support(program: &Path) -> Vec<PathBuf> {
-    if cfg!(windows) || !is_script(program) {
+    if cfg!(windows) {
         return Vec::new();
     }
     let mut found = Vec::new();
@@ -818,6 +817,20 @@ mod tests {
 
         let profile = EngineSandbox::default().profile(&script, &[]);
         assert!(profile.readable.contains(&global), "{:?}", profile.readable);
+    }
+
+    /// A native program a package manager put in a `node_modules` (Claude Code's platform
+    /// package, an ACP agent's binary) reads its tree there too: a tool shipped beside
+    /// it (a vendored `rg`) is in it.
+    #[test]
+    fn a_native_program_inside_node_modules_reads_its_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        let global = root.join("global/node_modules");
+        let native = global.join("@scope/tool-linux-x64/bin/tool");
+        write(&native, "\x7fELF native");
+        write(&global.join("@scope/tool-linux-x64/vendor/rg"), "rg");
+        assert_eq!(program_support(&native), [global]);
     }
 
     fn write(path: &Path, text: &str) {

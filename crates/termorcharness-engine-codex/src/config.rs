@@ -208,6 +208,24 @@ fn engine_install(binary: &Path) -> PathBuf {
     }
 }
 
+/// The engine profile of `binary`, on its [`engine_install`] (`releases/<version>`: the
+/// release holds codex-code-mode-host too): a native Codex reads its install and
+/// nothing a package manager put around it (`program_support`'s `node_modules`), which
+/// only a launcher script needs.
+fn engine_profile(
+    sandbox: &termorcharness_sandbox::EngineSandbox,
+    binary: &Path,
+    writable: &[PathBuf],
+) -> termorcharness_sandbox::SandboxProfile {
+    let install = engine_install(binary);
+    let mut profile = sandbox.profile(&install, writable);
+    if !termorcharness_sandbox::is_script(binary) {
+        let support = termorcharness_sandbox::program_support(&install);
+        profile.readable.retain(|root| !support.contains(root));
+    }
+    profile
+}
+
 impl CodexConfig {
     /// [`Self::isolated`] on the Codex [`choose_program`] chooses with `manifest` (the one
     /// the app would use, read offline), at its version only: the CLI and the bench, which
@@ -350,11 +368,10 @@ impl CodexConfig {
                 let binary = termorcharness_sandbox::resolve_program(program).ok_or_else(|| {
                     std::io::Error::other(format!("codex introuvable : {program:?}"))
                 })?;
-                // `releases/<version>/bin/codex`: the release holds codex-code-mode-host too.
-                let install = engine_install(&binary);
                 let tmp = self.codex_home.join("tmp");
                 std::fs::create_dir_all(&tmp)?;
-                let mut profile = sandbox.profile(&install, std::slice::from_ref(&self.codex_home));
+                let mut profile =
+                    engine_profile(sandbox, &binary, std::slice::from_ref(&self.codex_home));
                 profile.denied.extend(excluded.map(Path::to_path_buf));
                 let mut command = termorcharness_sandbox::command(&binary, &args, &profile)
                     .map_err(std::io::Error::other)?;
@@ -819,25 +836,16 @@ mod tests {
         let lone = outer.join(".bin/codex");
         std::fs::create_dir_all(lone.parent().unwrap()).unwrap();
         std::fs::write(&lone, b"\x7fELF native").unwrap();
-        let read = |binary: &Path| {
-            termorcharness_sandbox::EngineSandbox::default()
-                .profile(&engine_install(binary), &[])
-                .readable
+        // Exactly what the profile grants on top of the engine's home paths.
+        let added = |binary: &Path| {
+            let home = termorcharness_sandbox::engine_home_paths();
+            let sandbox = termorcharness_sandbox::EngineSandbox::default();
+            let mut readable = engine_profile(&sandbox, binary, &[]).readable;
+            readable.retain(|root| !home.contains(root));
+            readable
         };
-        let packaged = read(&binary);
-        assert!(packaged.contains(&package), "{packaged:?}");
-        assert!(
-            !packaged.iter().any(|r| outer.starts_with(r)),
-            "{packaged:?}"
-        );
-        let alone = read(&lone);
-        assert!(alone.contains(&lone), "{alone:?}");
-        assert!(
-            !alone
-                .iter()
-                .any(|r| outer.starts_with(r) || package.starts_with(r)),
-            "{alone:?}"
-        );
+        assert_eq!(added(&binary), [package]);
+        assert_eq!(added(&lone), [lone]);
     }
 
     /// A Codex package (termorcharness's copy in `runtime/codex/<version>`, its manifest

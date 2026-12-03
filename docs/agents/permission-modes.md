@@ -124,7 +124,9 @@ nested: the flag still applies only to termorcharness mode.
 - **Engine programs**: besides the program (or Codex release, `releases/<version>`), the profile reads what a package
   manager installed alongside it (`program_support` in `termorcharness-sandbox`, except Windows): the highest `node_modules`
   folder containing it (Codex's native binary is the neighboring `@openai/codex-<platform>` package; pnpm links it from
-  `.pnpm`) and its first-line interpreter (`#!/usr/bin/env node`), searched in the login shell's PATH. Codex in termorcharness
+  `.pnpm`) and its first-line interpreter (`#!/usr/bin/env node`), searched in the login shell's PATH. Codex keeps that tree for its
+  launcher script only: a native Codex reads its package (its `codex-package.json` root) or its own file, never the
+  `node_modules` around it (`engine_profile` in `termorcharness-engine-codex`). Codex in termorcharness
   mode receives this PATH, as do Claude Code and ACP agents: an app launched from the desktop does not inherit it, and
   `node` was missing for the npm Codex. Measured 08/11/2026 (macOS 26, Seatbelt): without this change, Codex 0.164.0
   installed by `bun add -g` in HOME failed under the sandbox ("Missing optional dependency @openai/codex-darwin-arm64");
