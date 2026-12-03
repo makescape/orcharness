@@ -537,3 +537,99 @@ fn interrupted_job_is_recovered_once() {
     assert_eq!(stopped[0].payload["status"], "interrupted");
     h.close_task(reopened.task).unwrap();
 }
+
+/// A command's CPU time follows its own timeout, not a cell's: four jobs asked for 400
+/// and 900 s all ended `failed` at the 240 s a 60 s cell may use. A cap that does stop a
+/// command is named, with its value, in its status and in what the model reads.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_command_gets_cpu_time_for_its_own_timeout_and_a_cap_that_stops_it_is_named() {
+    use termorcharness::kernel::Cap;
+    use termorcharness::permissions::{Decision, StaticApprover};
+    use termorcharness::{Harness, HarnessConfig};
+    let Some(_) = python() else { return };
+    let directory = tempdir();
+    let mut config = HarnessConfig::new(directory.path().join("data"));
+    // A cell may use 1 s of CPU in its 10 s: a command gets a tenth of its timeout.
+    config.exec_timeout = std::time::Duration::from_secs(10);
+    config.cell_cpu = Cap::Set(std::time::Duration::from_secs(1));
+    let h = Harness::open(
+        config,
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let root = repo(directory.path());
+    let mut t = h.create_task(&root, "job-cpu", "HEAD").unwrap();
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let burn = "import sys\nburn = lambda s: [sys.executable, '-c', f'import time\\nt = time.process_time()\\nwhile time.process_time() - t < {s}: pass']";
+    let mut engine = Recording(
+        ScriptedEngine::from_cells(&[
+            burn,
+            // 2 s of CPU: over a cell's 1 s, within the 3 s of a 30 s command.
+            "s = termorcharness.run(burn(2), timeout=30).wait()\nprint(s['status'], s['exitCode'])",
+            // 20 s of CPU: over the 1 s of a 10 s command.
+            "s = termorcharness.run(burn(20), timeout=10).wait()\nprint(s['status'], s['limit'])",
+        ]),
+        Arc::clone(&results),
+    );
+    h.run_turn(&mut t, "Burn", &mut engine).unwrap();
+    let results = results.lock().unwrap();
+    assert_eq!(results.len(), 3, "{results:?}");
+    assert!(results[1].contains("succeeded 0"), "{}", results[1]);
+    assert!(
+        results[2].contains("cpu_limit") && results[2].contains("'limitMs': 1000"),
+        "{}",
+        results[2]
+    );
+    assert!(
+        results[2].contains("1-2: cpu_limit (stopped by its CPU time limit: ")
+            && results[2].contains("over the 1.0 s it may use"),
+        "{}",
+        results[2]
+    );
+    drop(results);
+    let events = h.journal().task_events(&t.id).unwrap();
+    let finished: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "kernel.job_finished")
+        .map(|event| &event.payload)
+        .collect();
+    assert_eq!(finished[1]["status"], "cpu_limit", "{finished:?}");
+    assert_eq!(finished[1]["limit"]["kind"], "cpu", "{finished:?}");
+    assert_eq!(finished[1]["limit"]["limitMs"], 1000, "{finished:?}");
+    h.close_task(t).unwrap();
+}
+
+/// A cell stopped by the time limit tells the model the limit, what was lost and kept,
+/// and the background command that runs longer work: after a kill without that, an agent
+/// worked in tiny cautious steps for the rest of its run.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_cell_past_the_time_limit_names_what_was_lost_and_how_to_run_longer() {
+    let Some(_) = python() else { return };
+    let directory = tempdir();
+    let h = harness_with_short_cells(directory.path());
+    let root = repo(directory.path());
+    let mut t = h.create_task(&root, "slow-cell", "HEAD").unwrap();
+    let kept = cell(
+        &h,
+        &mut t,
+        "open('written.txt', 'w').write('x')\nwhile True:\n    pass",
+    );
+    assert_eq!(kept["status"], "interrupted", "{kept}");
+    let stubborn = "import time\nwhile True:\n    try:\n        time.sleep(5)\n    except KeyboardInterrupt:\n        pass";
+    let killed = cell(&h, &mut t, stubborn);
+    assert_eq!(killed["status"], "timed_out", "{killed}");
+    for (result, said) in [(&kept, "kept its state"), (&killed, "are gone")] {
+        let error = result["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains(said)
+                && error.contains("1 s")
+                && error.contains("termorcharness.run(command, timeout=600)"),
+            "{result}"
+        );
+    }
+    assert!(t.worktree.path.join("written.txt").exists());
+    h.close_task(t).unwrap();
+}

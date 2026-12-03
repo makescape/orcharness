@@ -22,7 +22,9 @@ own (« Lancer en arrière-plan : … »). Its `HOME` is its own scratch directo
 21/11/2026 a job was always read-only: a build or a test run that writes could not run as one.
 
 **Limits.** Eight commands at once; a timeout from 1 s to 24 h (`timeout=None`); at most 1 MiB of combined output
-kept, `tail()` replies capped at 16 KiB with detected credentials masked; the last 32 records keep their output in
+kept, `tail()` replies capped at 16 KiB with detected credentials masked; the kernel's memory cap and a CPU time cap in
+proportion to the command's own timeout, as a cell's is to `exec_timeout` (4 x the timeout by default: before
+03/12/2026 a command had the cell's 240 s and ended `failed` past it, with no reason); the last 32 records keep their output in
 memory while the session is open, and the journal keeps status, exit code and duration across reopen. The timeout
 covers startup and output drainage. Backends: Seatbelt, Landlock and the bench container (whose process-group
 cleanup is the kernel's own). Windows waits for AppContainer validation and the SSH host fallback for its own.
@@ -33,7 +35,9 @@ covers the process group; a program that deliberately calls `setsid` can termorc
 Landlock uses the normal PID-namespace launcher, which also bounds detached descendants.
 
 **Telling the model.** The journal has `kernel.job_started` (`id`, `command` cut at 2000 characters, `timeout`) and
-`kernel.job_finished` (`id`, `status`, `exitCode`, `durationMs`). A command that ended before or during a cell is
+`kernel.job_finished` (`id`, `status`, `exitCode`, `durationMs`, and `limit` as in `kernel.result` when the status
+is `cpu_limit` or `memory_limit`, [kernel limits](kernel-limits.md)). The line the model reads then names the cap and
+its value. A command that ended before or during a cell is
 told with that cell's result (`[termorcharness] Background commands finished:` and one line per command), recorded as
 `kernel.jobs_noticed`; the others open the next turn's prompt (`[termorcharness background commands finished]`, `rlmJobs` of
 `turn.started`). Each is told once. The first cell result after a command starts also reminds the model how to wait

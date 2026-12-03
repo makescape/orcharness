@@ -269,6 +269,12 @@ impl Kernel {
                         outcome.kept_output = kept_output;
                         return Ok(outcome);
                     }
+                    // Interrupted for the wall time limit, not by a person or a cap.
+                    let error =
+                        match status == Outcome::Interrupted && interrupted && !user_interrupt {
+                            true => Some(time_limit(config, false)),
+                            false => error,
+                        };
                     return Ok(ExecOutcome {
                         status,
                         value,
@@ -357,10 +363,7 @@ impl Kernel {
                         error: Some(if user_interrupt {
                             "Cell ignored the interrupt: kernel killed.".into()
                         } else {
-                            format!(
-                                "Cell exceeded {} s and ignored the interrupt: kernel killed.",
-                                config.exec_timeout.as_secs()
-                            )
+                            time_limit(config, true)
                         }),
                         duration_ms: elapsed(),
                         limit: None,
@@ -424,4 +427,29 @@ impl Drop for Kernel {
     fn drop(&mut self) {
         self.kill();
     }
+}
+
+/// What the model reads of a cell stopped by the wall time limit: the limit, what was
+/// lost and what survived, and how to run longer work. Model-facing, so in English.
+fn time_limit(config: &KernelConfig, killed: bool) -> String {
+    let secs = config.exec_timeout.as_secs();
+    let what = match killed {
+        true => format!(
+            "Cell exceeded {secs} s and ignored the interrupt: kernel killed. Variables and \
+             imports of earlier cells are gone; files on disk, including those this cell already \
+             wrote, are kept. The next cell runs on a new kernel."
+        ),
+        false => format!(
+            "Cell interrupted: it ran past the {secs} s a cell may run. The kernel kept its \
+             state, and files this cell already wrote are kept."
+        ),
+    };
+    let longer = match config.helpers.iter().any(|helper| helper == "rlm_jobs") {
+        true => {
+            "For work that takes longer, run it as a background command with its own \
+             timeout: `h = termorcharness.run(command, timeout=600)`, then `h.wait()`."
+        }
+        false => "Split longer work into cells that each end within that limit.",
+    };
+    format!("{what} {longer}")
 }

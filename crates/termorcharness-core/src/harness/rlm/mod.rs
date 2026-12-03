@@ -89,13 +89,33 @@ fn finished_note(pending: Vec<&Event>, title: &str) -> (Vec<String>, String) {
             let exit = event.payload["exitCode"]
                 .as_i64()
                 .map(|code| format!(" (exit {code})"))
-                .unwrap_or_default();
+                .unwrap_or_default()
+                + &stopped_by(&event.payload["limit"]);
             note.push_str(&format!(
                 "- {id}: {status}{exit}. To inspect retained output, use termorcharness.job({id:?}).tail().\n"
             ));
         }
     }
     (ids, note)
+}
+
+/// Which kernel cap stopped a command, and its value (`limit` of `kernel.job_finished`).
+fn stopped_by(limit: &serde_json::Value) -> String {
+    let field = |name: &str| limit[name].as_u64().unwrap_or_default();
+    match limit["kind"].as_str() {
+        Some("cpu") => format!(
+            " (stopped by its CPU time limit: {:.1} s of CPU time used, every process and core \
+             counted, over the {:.1} s it may use)",
+            field("usedMs") as f64 / 1000.0,
+            field("limitMs") as f64 / 1000.0
+        ),
+        Some("memory") => format!(
+            " (stopped by its memory limit: {} MiB held, over the {} MiB it may hold)",
+            field("usedBytes").div_ceil(1024 * 1024),
+            field("limitBytes").div_ceil(1024 * 1024)
+        ),
+        _ => String::new(),
+    }
 }
 
 pub(super) fn pending_jobs(events: &[Event], automatic: bool) -> Vec<&Event> {

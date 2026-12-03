@@ -113,16 +113,19 @@ pub const FLAGS: &[FlagSpec] = &[
     // visible. On, Claude Code retries a refused answer on another model and keeps it for the
     // session (`claude.refusal` with `fallback: true`); Harbor's Claude Code agent leaves it on,
     // and Unharnessed's published Terminal-Bench run shows "Opus 5.5 → Opus 5" on tasks Opus 5.5
-    // refused (21/11/2026). A run that turns it on must say so.
+    // refused (21/11/2026). A run that turns it on must say so. Claude Code routes a refusal by
+    // category and only `bio`, `cyber` and `frontier_llm` have a route for Opus 5.5; on, the flag
+    // also opens its catch-all route (`CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL=1`), without which a
+    // `reasoning_extraction` refusal still ended the turn (harness v2 bench, 03/12/2026).
     FlagSpec {
         flag: Flag::ClaudeRefusalFallback,
         name: "claude.refusal_fallback",
         default: false,
         stage: Stage::Experimental,
         block: "Moteurs et comptes",
-        summary: "Quand le modèle refuse de répondre, Claude Code reprend sur un autre modèle et le \
-                  garde pour la session ; chaque bascule est journalisée (claude.refusal). Inactif, \
-                  un refus termine le tour.",
+        summary: "Quand le modèle refuse de répondre, quelle que soit la catégorie du refus, Claude Code \
+                  reprend sur un autre modèle et le garde pour la session ; chaque bascule est \
+                  journalisée (claude.refusal). Inactif, un refus termine le tour.",
     },
     FlagSpec {
         flag: Flag::WebAccess,

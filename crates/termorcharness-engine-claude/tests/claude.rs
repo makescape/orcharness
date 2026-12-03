@@ -1975,7 +1975,8 @@ fn continuations_stop_after_four_and_the_turn_fails() {
 }
 
 /// `claude.refusal_fallback=on` leaves Claude Code its own refusal fallback: the variable that
-/// turns it off is no longer set for the agent process. Off by default (the test below).
+/// turns it off is no longer set for the agent process, and the catch-all route is opened so
+/// that every refusal category switches. Off by default (the test below).
 #[test]
 fn the_refusal_fallback_flag_leaves_claude_code_its_fallback() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -2002,6 +2003,51 @@ fn the_refusal_fallback_flag_leaves_claude_code_its_fallback() {
         .find(|e| e["argv"][0] == "-p")
         .unwrap();
     assert!(agent["refusal_fallback_disabled"].is_null(), "{agent}");
+    assert_eq!(agent["refusal_catch_all"], "1", "{agent}");
+}
+
+/// Through the SDK bridge too (the bench's transport): the bridge hands its environment on to
+/// Claude Code, so the flag on opens the catch-all route and off turns the fallback off.
+#[test]
+fn the_refusal_fallback_flag_reaches_claude_code_through_the_sdk_bridge() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    for on in [true, false] {
+        let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tool")]) else {
+            return;
+        };
+        if !through_the_bridge(&mut fake) {
+            return;
+        }
+        fake.config.refusal_fallback = on;
+        let repo = repo(fake.dir.path());
+        let harness = harness(&fake);
+        let id = format!("claude-sdk-fallback-{on}");
+        let mut task = harness.create_task(&repo, &id, "HEAD").unwrap();
+        let mut engine =
+            ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+        engine.set_cwd(task.worktree.path.clone());
+        let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+        summary.unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
+        let agent = fake
+            .log()
+            .into_iter()
+            .find(|e| {
+                e["argv"]
+                    .as_array()
+                    .is_some_and(|argv| argv.iter().any(|a| a == "--input-format"))
+            })
+            .unwrap_or_else(|| panic!("no agent process in {:?}", fake.log()));
+        if on {
+            assert!(agent["refusal_fallback_disabled"].is_null(), "{agent}");
+            assert_eq!(agent["refusal_catch_all"], "1", "{agent}");
+        } else {
+            assert_eq!(agent["refusal_fallback_disabled"], "1", "{agent}");
+            assert!(agent["refusal_catch_all"].is_null(), "{agent}");
+        }
+    }
 }
 
 /// With the fallback on, a refusal Claude Code answered on another model does not end the
@@ -2214,6 +2260,7 @@ fn native_mode_keeps_claude_code_tools_and_sandbox_as_the_benchmark_baseline() {
         agent["refusal_fallback_disabled"], "1",
         "the model under test stays the same"
     );
+    assert!(agent["refusal_catch_all"].is_null(), "{agent}");
 }
 
 #[test]

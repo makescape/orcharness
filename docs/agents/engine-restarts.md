@@ -103,7 +103,7 @@ stall watchdog went from 6 minutes to 300 s ([below](#a-turn-timeout-that-activi
 | Turn timeout | 900 s, `TURN_TIMEOUT` (`termorcharness-host/src/engines.rs`); `--turn-timeout` in the CLI, same default | the engine's own time, from the prompt or a continuation, and again from each tool result sent back; once spent and the prompt accepted, Claude Code, Codex and ACP agents are cut only when the model of the current request also wrote nothing new for `ACTIVITY_WINDOW` (300 s, `termorcharness-core/src/engine.rs`), and at the latest at `ACTIVITY_CEILING` (4) turn timeouts | Claude Code interrupted, its session kept once the interrupt is confirmed (stopped as a cap otherwise); an ACP agent cancelled then stopped as a cap; Codex `turn/interrupt`, its thread kept. The turn fails; the host starts a stopped engine again at the next message | 900 s: no reason written here; already in the snapshot imported at the extraction (commit 9e2372e, 11/11/2026). 300 s: pi 1.7.0's idle timeout ([below](#a-turn-timeout-that-activity-extends)) |
 | Claude stall watchdog | 300 s, `ClaudeConfig::stall_timeout` (termorcharness mode only) | silence of foreground frames (text, thinking, tool use, and since 01/12/2026 Claude Code's own API retries, `api_retry`, journaled as `claude.api_retry`; never a ping) while termorcharness waits for the model | the request is interrupted; once confirmed the turn continues (`requête Claude figée`, one of four continuations); unconfirmed, the turn fails | commit 94728aa (22/11/2026) brought it from 45 to 6 min after Terminal-Bench stalls of 7 to 20 min that produced almost nothing ([below](#continuing-after-a-turn-error-the-session-survives)); 300 s since 29/11/2026, pi 1.7.0's idle timeout; not a bound on genuine reasoning |
 | Engine restarts | 3 in 5 min, `MAX_RESTARTS`, `RESTART_WINDOW` (`engine_exit.rs`) | restarts of one session's engine after an exit that is not a cap | `task.engine_restart_refused`; the window opens again when the oldest restart leaves it | DEV-ESC-100, "like 3 kernel crashes in 5 minutes"; no measurement written |
-| Cell | 60 s, `HarnessConfig::exec_timeout`; `--cell-timeout` in the CLI | a cell's wall time from its dispatch, paused while a host call blocks | SIGINT: a cell that stops returns `interrupted`; one that goes on 2 s more (`interrupt_grace`) has its kernel killed, and the model reads `timed_out` | no reason written here; already in the imported snapshot (commit 9e2372e) |
+| Cell | 60 s, `HarnessConfig::exec_timeout`; `--cell-timeout` in the CLI | a cell's wall time from its dispatch, paused while a host call blocks | SIGINT: a cell that stops returns `interrupted`; one that goes on 2 s more (`interrupt_grace`) has its kernel killed, and the model reads `timed_out`. Either error names the limit, says what was lost (variables and imports, on a kill) and kept (files on disk), and points to `termorcharness.run(command, timeout=600)` when background commands are on (`time_limit` of `exec.rs`) | no reason written here; already in the imported snapshot (commit 9e2372e) |
 
 Each one is changed where the table names it; the machine host (desktop, `termorcharnessd`, `termorcharness-server`) has no
 setting for any of them.
@@ -274,10 +274,25 @@ streams. Tests: `a_stalled_request_is_interrupted_and_the_turn_continues`, `the_
 A refusal ends the turn because termorcharness turns off Claude Code's own refusal fallback (`CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`,
 `ClaudeConfig::refusal_fallback`): a run is answered by the model under test. The flag `claude.refusal_fallback`
 (experimental, off) leaves Claude Code its fallback: a refused answer is retried on another model, kept for the session,
-and journaled as `engine.claude.refusal` with `fallback: true` and both models. Harbor's Claude Code agent leaves the
+and journaled as `engine.claude.refusal` with `fallback: true` and both models. Claude Code picks that model by refusal
+category, and for `claude-opus-5-5` only `bio`, `cyber` and `frontier_llm` have a route (Claude Code 2.1.336): any other
+category, such as the `reasoning_extraction` refusals of the harness v2 bench (03/12/2026), still ended in
+`model_refusal_no_fallback`. So the flag also sets `CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL=1`, Claude Code's catch-all
+route to the same fallback model, and the switch covers every category. Which model that route arms depends on the
+login: Claude Code arms `claude-opus-5`, but on a first-party login without the scope `user:profile` it walks the Opus
+line-up down to `claude-opus-4-8`. On Linux and Windows the CLI's login reaches a sandboxed Claude Code as its access
+token alone (`accounts::CLI_TOKEN_ONLY`), and with a token alone Claude Code assumes `user:inference` only. So, with the
+flag on, termorcharness also passes that login's real scopes in `CLAUDE_CODE_OAUTH_SCOPES`, read from the same entry as
+the token (none if the entry lists none), and the run falls back to the model the CLI itself would use. This is tied to
+the flag on purpose: Claude Code gates other behaviours on `user:profile`, and they are not inventoried yet. The CLI's `--claude-refusal-fallback` asks for
+the same thing, and the bench's report shows the value the engine got. Harbor's Claude Code agent leaves the
 fallback on, and Unharnessed's published Terminal-Bench run shows "Claude Opus 5.5 → Claude Opus 5" on tasks Opus 5.5
-refused (21/11/2026); a score measured with it on must say so. Test:
-`the_refusal_fallback_flag_leaves_claude_code_its_fallback`.
+refused (21/11/2026); a score measured with it on must say so. Tests:
+`the_refusal_fallback_flag_leaves_claude_code_its_fallback`,
+`the_refusal_fallback_flag_reaches_claude_code_through_the_sdk_bridge`,
+`the_engine_and_the_bench_record_agree_on_the_refusal_fallback`,
+`with_the_refusal_fallback_the_token_carries_its_login_s_scopes_on_both_transports`,
+`without_the_fallback_or_without_scopes_no_scopes_are_passed`.
 
 The host also sets the lifetime of Claude Code's prompt-cache writes (since 01/12/2026) from
 `TERMORCHARNESS_CLAUDE_CACHE_TTL` (`5m` or `1h`, read at each connection, `engines.rs`), as the CLI does from
