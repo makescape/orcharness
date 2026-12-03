@@ -323,7 +323,12 @@ impl Claude {
         cmd.env("DISABLE_AUTOUPDATER", "1");
         // By default a refused answer is not retried on another model: the run
         // stays on `--model`, as termorcharness's Claude engine does by default.
-        if !cfg.refusal_fallback {
+        // `--refusal-fallback`: Claude Code 2.1.336 routes a refusal by its category
+        // (bio, cyber, frontier_llm for claude-opus-5-5); any other category, such as
+        // `reasoning_extraction`, falls back only with the catch-all route.
+        if cfg.refusal_fallback {
+            cmd.env("CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL", "1");
+        } else {
             cmd.env("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1");
         }
         if !self.token.is_empty() {
@@ -649,8 +654,8 @@ impl Backend for Claude {
                     }
                     checked = true;
                 }
-                // Claude Code's refusal notices (SDK schema; no recording yet): the
-                // switch to another model, or a refusal it did not retry.
+                // Claude Code's refusal notices (recorded with 2.1.336): the switch to
+                // another model, or a refusal no other model takes over.
                 "system"
                     if matches!(
                         msg["subtype"].as_str(),
@@ -696,7 +701,8 @@ impl Backend for Claude {
                         (_, Some("message_start")) => event["message"].clone(),
                         (_, Some("message_delta")) => match &current {
                             Some(r) => json!({"id": r.id, "usage": event["usage"],
-                                "stop_reason": event["delta"]["stop_reason"]}),
+                                "stop_reason": event["delta"]["stop_reason"],
+                                "stop_details": event["delta"]["stop_details"]}),
                             None => continue,
                         },
                         _ => continue,
@@ -744,7 +750,8 @@ impl Backend for Claude {
                         if r.stop_reason == "refusal" && refused != Some(r.turn) {
                             refused = Some(r.turn);
                             h.write(json!({"role": "refusal", "turn": r.turn,
-                                "model": r.model, "message_id": r.id}))?;
+                                "model": r.model, "message_id": r.id,
+                                "category": m["stop_details"]["category"]}))?;
                         }
                         // A run killed before the next event keeps the tokens seen.
                         if r.logged.0 != r.usage {

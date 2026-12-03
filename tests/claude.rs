@@ -660,11 +660,20 @@ fn a_refusal_ends_the_run_as_a_refusal_by_default() {
     let out = t.run(&["--model", "claude-first"], &[]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     let journal = t.journal();
+    // The refused request and Claude Code's own retry; the no-fallback notice repeats the second.
     let refusal: Vec<_> = journal.iter().filter(|l| l["role"] == "refusal").collect();
-    assert_eq!(refusal.len(), 1, "{journal:?}");
+    let seen: Vec<_> = refusal
+        .iter()
+        .map(|l| (&l["turn"], &l["model"], &l["category"]))
+        .collect();
+    let first = (json!("claude-first"), json!("reasoning_extraction"));
     assert_eq!(
-        (&refusal[0]["model"], &refusal[0]["turn"]),
-        (&json!("claude-first"), &json!(2))
+        seen,
+        [
+            (&json!(2), &first.0, &first.1),
+            (&json!(3), &first.0, &first.1)
+        ],
+        "{journal:?}"
     );
     assert!(!journal.iter().any(|l| l["role"] == "model_switch"));
     assert_eq!(journal.last().unwrap()["stop"], "refusal");
@@ -679,13 +688,11 @@ fn with_refusal_fallback_another_model_answers_and_the_run_names_both() {
     );
     let out = t.run(&["--model", "claude-first", "--refusal-fallback"], &[]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    assert!(
-        t.find("env")[0]
-            .get("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK")
-            .is_none()
-    );
+    let env = &t.find("env")[0];
+    assert!(env.get("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK").is_none());
+    assert_eq!(env["CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL"], "1");
     let journal = t.journal();
-    // One line per switch: the end-of-turn notice repeats the one already seen.
+    // The notice comes inside the retried request: the next request is no second switch.
     let switch: Vec<_> = journal
         .iter()
         .filter(|l| l["role"] == "model_switch")
@@ -695,7 +702,11 @@ fn with_refusal_fallback_another_model_answers_and_the_run_names_both() {
         (&switch[0]["from"], &switch[0]["to"], &switch[0]["turn"]),
         (&json!("claude-first"), &json!("claude-other"), &json!(3))
     );
-    assert_eq!(journal.iter().filter(|l| l["role"] == "refusal").count(), 1);
+    assert_eq!(
+        (&switch[0]["trigger"], &switch[0]["category"]),
+        (&json!("refusal"), &json!("reasoning_extraction"))
+    );
+    assert_eq!(journal.iter().filter(|l| l["role"] == "refusal").count(), 2);
     let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(summary["stop"], "end_turn");
     let models = summary["models"].as_object().unwrap();
@@ -703,10 +714,10 @@ fn with_refusal_fallback_another_model_answers_and_the_run_names_both() {
         models.keys().collect::<Vec<_>>(),
         ["claude-first", "claude-other"]
     );
-    // msg1 and the refused msg2 on the first model, msg3 and msg4 on the other.
-    assert_eq!(models["claude-first"]["cache_read_tokens"], 300);
-    assert_eq!(models["claude-other"]["cache_read_tokens"], 700);
-    assert_eq!(summary["cache_read_tokens"], 1000);
+    // msg1 and the refused msg2 and msg3 on the first model, msg4 and msg5 on the other.
+    assert_eq!(models["claude-first"]["cache_read_tokens"], 600);
+    assert_eq!(models["claude-other"]["cache_read_tokens"], 900);
+    assert_eq!(summary["cache_read_tokens"], 1500);
 }
 
 #[test]

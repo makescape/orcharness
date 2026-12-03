@@ -27,10 +27,13 @@ script.json:
                 {"fail": {...}}      a failed request: a synthetic assistant message (with
                                      `error` if given), then an error result with `text` and
                                      `status` (api_error_status)
-                {"refuse": "M2"}     a request the model refuses (`stop_reason: refusal`, as
-                                     recorded); without CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK, the
-                                     next requests come from model M2 and a `model_refusal_fallback`
-                                     notice precedes the result; with it, the error result recorded
+                {"refuse": "M2"}     as recorded with Claude Code 2.1.336 (category
+                                     reasoning_extraction): a refused request, Claude Code's retry
+                                     on the same model refused too; with CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK
+                                     or without CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL, then
+                                     `model_refusal_no_fallback` and the error result; otherwise a
+                                     `model_refusal_fallback` notice to M2 inside the retry, before its
+                                     `message_delta`, and the next requests come from M2
   result_usage  usage of the `result` event (default: the sum of the requests)
   model_usage   modelUsage of the `result` event (default: the model, with the result's input)
   hang_init     never answer `initialize`
@@ -66,7 +69,6 @@ MODEL = ARGV[ARGV.index("--model") + 1] if "--model" in ARGV else "claude-fake"
 # The model answering now, and the tokens of each model that answered (modelUsage keys).
 model = [MODEL]
 per_model = {}
-notices = []
 MAX_TURNS = int(ARGV[ARGV.index("--max-turns") + 1]) if "--max-turns" in ARGV else None
 SESSION = next((ARGV[i + 1] for i, a in enumerate(ARGV) if a in ("--session-id", "--resume")), "S1")
 prompts = [0]
@@ -150,23 +152,33 @@ def count(usage, output):
 
 
 def refuse(fallback):
-    """The refused request, as recorded with the fallback off: `message_start`, then a
-    `message_delta` with `stop_reason: refusal` and no block. True when Claude Code falls back."""
-    requests[0] += 1
-    n = requests[0]
-    message_start(n)
-    stream({"type": "message_delta", "delta": {"stop_reason": "refusal"}, "usage": {"output_tokens": 30}})
-    count(request_usage(n), 30)
-    if "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK" in os.environ:
-        result("success", is_error=True,
-               result="API Error: the model's safeguards flagged this message. Details: [fake]")
-        return False
-    notices.append({"type": "system", "subtype": "model_refusal_fallback", "trigger": "refusal",
-                    "direction": "retry", "scope": "session", "original_model": model[0],
-                    "fallback_model": fallback, "request_id": "req_fake", "api_refusal_category": None,
-                    "session_id": SESSION, "uuid": str(uuid.uuid4())})
-    model[0] = fallback
-    return True
+    """The refused request and Claude Code's retry. True when Claude Code falls back."""
+    falls_back = ("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK" not in os.environ
+                  and os.environ.get("CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL") == "1")
+    details = {"type": "refusal", "category": "reasoning_extraction", "explanation": "blocked"}
+    for attempt in (1, 2):
+        requests[0] += 1
+        n = requests[0]
+        message_start(n)
+        if attempt == 2 and falls_back:
+            send({"type": "system", "subtype": "model_refusal_fallback", "trigger": "refusal",
+                  "direction": "retry", "scope": "session", "original_model": model[0],
+                  "fallback_model": fallback, "request_id": f"req{n}",
+                  "api_refusal_category": "reasoning_extraction", "session_id": SESSION,
+                  "uuid": str(uuid.uuid4())})
+        stream({"type": "message_delta", "usage": {"output_tokens": 30},
+                "delta": {"stop_reason": "refusal", "stop_sequence": None, "stop_details": details}})
+        stream({"type": "message_stop"})
+        count(request_usage(n), 30)
+    if falls_back:
+        model[0] = fallback
+        return True
+    send({"type": "system", "subtype": "model_refusal_no_fallback", "original_model": model[0],
+          "request_id": f"req{requests[0]}", "api_refusal_category": "reasoning_extraction",
+          "session_id": SESSION, "uuid": str(uuid.uuid4())})
+    result("success", is_error=True,
+           result="API Error: the model's safeguards flagged this message. Details: [reasoning_extraction]")
+    return False
 
 
 def late(frame, text, output):
@@ -271,8 +283,6 @@ def play(prompt):
             call(step["call"], {"command": "touch other-tool-ran"})
         elif "text" in step:
             assistant([{"type": "text", "text": step["text"]}], 5)
-    for notice in notices:
-        send(notice)
     result("error_during_execution" if interrupted.is_set() else "success")
 
 

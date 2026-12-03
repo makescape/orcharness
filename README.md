@@ -34,9 +34,12 @@ interrompu, une ligne `stop` avec son délai journalisée et le fichier supprim�
 précède chaque appel bash), `--then <texte>` (second message dans le même processus, après le premier tour).
 La transcription est celle de Claude Code (`~/.claude/projects/`) : leanharness ne garde aucune mémoire.
 Bascule sur refus (claude seulement, PRD 05, décision du 03/12/2026) : `--refusal-fallback` (inactif par défaut)
-laisse Claude Code reprendre une réponse refusée sur un autre modèle, gardé pour la session. Le journal dit chaque
-refus (`{"role":"refusal","turn":6,"model":"claude-opus-5-5","message_id":"msg_..."}`) et chaque changement de
-modèle (`{"role":"model_switch","turn":7,"from":"claude-opus-5-5","to":"claude-opus-5","trigger":"refusal",...}`,
+laisse Claude Code reprendre une réponse refusée sur un autre modèle, gardé pour la session : la variable
+`CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK` n'est pas posée et `CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL=1` l'est (Claude Code
+2.1.336 ne bascule seul que pour les catégories `bio`, `cyber` et `frontier_llm` ; un refus `reasoning_extraction`
+ne bascule qu'avec cette route par défaut). Claude Code réessaie d'abord une fois sur le même modèle. Le journal dit chaque
+refus (`{"role":"refusal","turn":3,"model":"claude-opus-5-5","message_id":"msg_...","category":"reasoning_extraction"}`) et chaque changement de
+modèle (`{"role":"model_switch","turn":4,"from":"claude-opus-5-5","to":"claude-opus-5","trigger":"refusal",...}`,
 `trigger: observed` quand aucun avis de Claude Code ne l'a annoncé) ; le `summary` porte `models`, les tokens de
 chaque modèle qui a répondu. Sans l'option, un refus arrête l'exécution sur `refusal` (code 1).
 `cargo run -- run` sans argument affiche l'aide complète.
@@ -72,7 +75,7 @@ défaut `5m`), `--effort` `claude --effort`. Authentification : le login de l'h�
   journal, masqué partout). L'environnement de `claude` est vidé puis limité à `PATH HOME LANG TERM TMPDIR`,
   `DISABLE_AUTOUPDATER=1`, `CLAUDE_CODE_PROMPT_CACHE_TTL` et `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` (pas de bascule sur un autre modèle après un
   refus : l'exécution reste sur `--model`, comme le moteur Claude de termorcharness par défaut ; sauf avec
-  `--refusal-fallback`, qui ne pose pas cette variable) : aucune variable
+  `--refusal-fallback`, qui pose `CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL=1` à sa place) : aucune variable
   `CLAUDE*` ou `ANTHROPIC*` héritée. `--sandbox none` est refusé avec ce
   backend (bash lirait `~/.claude`). Si `claude` ne démarre pas, ou ne progresse plus pendant 120 s avant
   `system/init` puis 30 min entre deux messages (un `keep_alive` n'est pas un progrès ; le délai repart après
