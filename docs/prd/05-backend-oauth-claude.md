@@ -36,8 +36,8 @@ pas les transports. Le coût rapporté reste un équivalent API calculé depuis 
   processus (les deux s'excluent ; sans elles, rien ne change). La transcription est celle de Claude Code, dans
   son propre dossier (`~/.claude/projects/`) : leanharness ne stocke aucune mémoire. `--stop-file <chemin>` est le
   Stop : quand le fichier apparaît, la commande bash en cours est arrêtée (bwrap), l'`interrupt` existant est
-  envoyé, une ligne `stop` (avec son délai) est journalisée et le fichier est supprimé ; une ligne `tool_start`
-  précède chaque appel bash pour qu'un banc voie une action commencer. `--then <texte>` envoie un second message
+  envoyé, une ligne `stop` (avec son délai) est journalisée et le fichier est supprimé ; avec ce
+  fichier, une ligne `tool_start` précède chaque appel bash pour qu'un banc voie une action commencer. `--then <texte>` envoie un second message
   utilisateur dans le même processus une fois le premier tour terminé.
 - Un seul outil, sans processus MCP séparé (approche de termorcharness, `engine/mcp.rs`) : la requête de
   contrôle `initialize` déclare `sdkMcpServers: ["lean"]` ; leanharness répond lui-même aux messages MCP

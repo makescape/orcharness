@@ -952,3 +952,79 @@ fn cache_ttl_and_effort_reach_claude_and_the_start_line() {
         (&json!("5m"), &Value::Null)
     );
 }
+
+#[test]
+fn a_stop_file_cuts_the_command_interrupts_the_turn_and_then_continues_in_the_same_process() {
+    let t = Trial::new("stop-then", json!({}));
+    // In the workdir, so the command itself can play the runner that creates it.
+    let stop = t.work.join("stop");
+    let script = json!({
+        "steps": [
+            {"command": format!("echo first > first.txt && touch {} && sleep 30 && touch never", stop.display())},
+            {"wait_interrupt": true},
+            {"text": "not reached"}
+        ],
+        "steps2": [{"command": "echo resumed > resumed.txt"}, {"text": "Done."}]
+    });
+    std::fs::write(t.fake.join("script.json"), script.to_string()).unwrap();
+    let started = Instant::now();
+    let out = t.run(
+        &["--stop-file", stop.to_str().unwrap(), "--then", "continue"],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    // The running command was killed at the Stop, well before its 30 s.
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert!(
+        t.results()[0].contains("[stopped by the user]"),
+        "{:?}",
+        t.results()
+    );
+    assert!(!t.work.join("never").exists() && !stop.exists());
+    assert_eq!(t.find("interrupt").len(), 1);
+    // The second message reached the same process, which ran its turn.
+    assert_eq!(t.find("prompt"), [json!(prompt(&t)), json!("continue")]);
+    assert_eq!(t.find("argv").len(), 1);
+    assert!(t.work.join("resumed.txt").exists());
+    let journal = t.journal();
+    let roles: Vec<&str> = journal
+        .iter()
+        .map(|l| l["role"].as_str().unwrap())
+        .collect();
+    let at = |role: &str| roles.iter().position(|r| *r == role).unwrap();
+    assert!(
+        at("tool_start") < at("tool") && at("tool") < at("stop"),
+        "{roles:?}"
+    );
+    assert!(journal[at("stop")]["lag_ms"].as_u64().is_some());
+    assert_eq!(roles.iter().filter(|r| **r == "result").count(), 2);
+    assert_eq!(journal.last().unwrap()["stop"], "end_turn");
+}
+
+#[test]
+fn a_kept_session_is_resumed_by_a_new_process_with_the_same_id() {
+    const ID: &str = "0b5e2c1a-7f3d-4e8b-9a6c-2d1f0e9b8c7a";
+    let t = Trial::new("resume", json!({"steps": [{"text": "Done."}]}));
+    let out = t.run(&["--session-id", ID], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let second = t.root.join("journal-2.jsonl");
+    let out = t.run(
+        &["--resume", ID, "--journal", second.to_str().unwrap()],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let argv: Vec<Vec<String>> = t
+        .find("argv")
+        .iter()
+        .map(|a| serde_json::from_value(a.clone()).unwrap())
+        .collect();
+    let has = |a: &[String], pair: [&str; 2]| a.windows(2).any(|w| w == pair);
+    assert!(has(&argv[0], ["--session-id", ID]) && has(&argv[1], ["--resume", ID]));
+    assert!(
+        argv.iter()
+            .all(|a| !a.contains(&"--no-session-persistence".to_string()))
+    );
+    for journal in [t.journal(), read_jsonl(&second)] {
+        assert_eq!(journal[0]["session_id"], ID);
+    }
+}

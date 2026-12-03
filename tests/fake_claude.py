@@ -17,6 +17,7 @@ script.json:
                 {"permission": "X"}  can_use_tool for tool X (no request)
                 {"call": "X"}        tools/call of tool X on server `lean` (no request)
                 {"text": "..."}      a final answer
+                {"wait_interrupt": true}  wait (10 s at most) for the host's interrupt
                 {"hang": true}       silent from here, process alive; with "ping": a
                                      `keep_alive` every that many seconds; with "snapshot":
                                      log the harness journal after that many seconds; with
@@ -32,6 +33,9 @@ script.json:
   deaf          answer `initialize` (no MCP handshake), then never read stdin again
   no_init       never send `system/init`
   ignore_max_turns  make requests past --max-turns (default: stop before, error_max_turns)
+  steps2        the steps of every later user message of the process (default: none)
+
+system/init and the result carry the --session-id or --resume value as session_id (default S1).
 
 The system prompt of --system-prompt-file is logged as {"system": ...}.
 """
@@ -55,6 +59,8 @@ ARGV = sys.argv[1:]
 # The model asked for: what Claude Code reports when it does not fall back.
 MODEL = ARGV[ARGV.index("--model") + 1] if "--model" in ARGV else "claude-fake"
 MAX_TURNS = int(ARGV[ARGV.index("--max-turns") + 1]) if "--max-turns" in ARGV else None
+SESSION = next((ARGV[i + 1] for i, a in enumerate(ARGV) if a in ("--session-id", "--resume")), "S1")
+prompts = [0]
 
 
 def log(entry):
@@ -147,7 +153,7 @@ def call(name, arguments):
 
 def result(subtype="success", **extra):
     usage = SCRIPT.get("result_usage", totals)
-    send({"type": "result", "subtype": subtype, "is_error": subtype != "success", "session_id": "S1",
+    send({"type": "result", "subtype": subtype, "is_error": subtype != "success", "session_id": SESSION,
           "num_turns": requests[0], "total_cost_usd": 0.01, "usage": usage,
           "modelUsage": SCRIPT.get("model_usage", {MODEL: {"inputTokens": usage["input_tokens"]}}),
           "permission_denials": [],
@@ -165,11 +171,16 @@ def turn(prompt):
 
 def play(prompt):
     log({"prompt": prompt})
+    prompts[0] += 1
+    interrupted.clear()
+    steps = SCRIPT["steps"] if prompts[0] == 1 else SCRIPT.get("steps2", [])
     if not SCRIPT.get("no_init"):
-        send({"type": "system", "subtype": "init", "session_id": "S1", "model": MODEL,
+        send({"type": "system", "subtype": "init", "session_id": SESSION, "model": MODEL,
               "tools": SCRIPT.get("tools", ["mcp__lean__bash"]), "apiKeySource": "none",
               "mcp_servers": [{"name": "lean", "status": "connected"}], "claude_code_version": "9.9.9"})
-    for step in SCRIPT["steps"]:
+    for step in steps:
+        if step.get("wait_interrupt"):
+            interrupted.wait(10)
         if interrupted.is_set():
             break
         # Claude Code checks --max-turns before sending the next request.

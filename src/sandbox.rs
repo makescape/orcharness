@@ -33,7 +33,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Backend {
@@ -90,6 +90,8 @@ pub struct Sandbox {
     session: Option<Session>,
     /// `None` backend: background processes of the run, killed on drop.
     groups: bash::Groups,
+    /// `--stop-file`: once it exists, a running bwrap command is killed (the Stop).
+    pub stop_file: Option<PathBuf>,
 }
 
 struct Session {
@@ -243,6 +245,7 @@ impl Sandbox {
             sockets,
             session: None,
             groups: bash::Groups::default(),
+            stop_file: None,
         })
     }
 
@@ -380,19 +383,47 @@ impl Sandbox {
         let limit = timeout + EXCHANGE_GRACE;
         let (done, wait) = mpsc::channel::<()>();
         let child = Arc::clone(&s.child);
+        let stop_file = self.stop_file.clone();
+        let started = Instant::now();
+        // Some(true): out of time; Some(false): stopped by the stop file. Both kill the session.
         let watchdog = std::thread::spawn(move || {
-            let expired = wait.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout);
-            if expired {
+            let why = loop {
+                let tick = Duration::from_millis(20).min(limit.saturating_sub(started.elapsed()));
+                match wait.recv_timeout(tick) {
+                    Err(mpsc::RecvTimeoutError::Timeout) if started.elapsed() >= limit => {
+                        break Some(true);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                        if stop_file.as_ref().is_some_and(|f| f.exists()) =>
+                    {
+                        break Some(false);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => break None,
+                }
+            };
+            if why.is_some() {
                 let _ = child.lock().unwrap().kill();
             }
-            expired
+            why
         });
         let req = json!({"command": command, "timeout_ms": timeout.as_millis() as u64});
         let mut line = String::new();
         let sent = writeln!(s.stdin, "{req}").and_then(|_| s.stdin.flush());
         let read = sent.and_then(|_| s.stdout.read_line(&mut line));
         drop(done);
-        if watchdog.join().unwrap_or(true) {
+        let why = watchdog.join().unwrap_or(Some(true));
+        if why == Some(false) {
+            self.session = None;
+            return Ok(bash::Output {
+                text: "[stopped by the user]".into(),
+                dropped: 0,
+                exit_code: None,
+                timed_out: false,
+                duration: started.elapsed(),
+            });
+        }
+        if why == Some(true) {
             self.session = None;
             let msg = format!(
                 "the sandbox did not answer within {} s: session restarted",
