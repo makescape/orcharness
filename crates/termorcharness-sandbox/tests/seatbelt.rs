@@ -89,6 +89,7 @@ impl Task {
                 .collect(),
             denied: default_denied_roots(),
             services: Services::None,
+            loopback_ports: Vec::new(),
         }
     }
 
@@ -259,6 +260,7 @@ fn a_cell_neither_lists_nor_inspects_processes_outside_its_sandbox() {
     // A stdio MCP server given the network has the same rule.
     let network = SandboxProfile {
         services: Services::Network,
+        loopback_ports: Vec::new(),
         ..kernel
     };
     assert_eq!(
@@ -510,6 +512,7 @@ fn files_given_to_reads_cannot_change_through_fcntl() {
             .into_iter()
             .chain([task.worktree.clone(), outside.path().to_path_buf()])
             .collect(),
+        ..Default::default()
     }
     .profile(&python, &[]);
     for profile in [&profile, &engine] {
@@ -637,6 +640,7 @@ impl Repo {
                 .collect(),
             denied: default_denied_roots(),
             services: Services::None,
+            loopback_ports: Vec::new(),
         }
     }
 

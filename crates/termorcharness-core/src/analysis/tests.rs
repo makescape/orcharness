@@ -255,7 +255,6 @@ fn claude_tools_of_the_harness_pass_and_any_other_is_an_error() {
         json!(["mcp__kernel__delegate", "mcp__kernel__run_code"]),
         json!([
             "mcp__kernel__plan_tasks",
-            "mcp__kernel__send_task",
             "mcp__kernel__result",
             "mcp__kernel__run_code",
             "mcp__kernel__spawn_task",

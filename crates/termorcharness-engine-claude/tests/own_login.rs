@@ -10,6 +10,7 @@ fn a_sandboxed_claude_reads_its_own_login_without_a_token_from_termorcharness() 
     config.sandbox = Some(EngineSandbox {
         writable: Vec::new(),
         readable: Vec::new(),
+        denied: Vec::new(),
     });
 
     let status = auth::status(&config).unwrap();

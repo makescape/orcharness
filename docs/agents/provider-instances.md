@@ -65,7 +65,7 @@ The diagram shows what each machine owns and where each identity is resolved.
  +--------------------------+   driver   +--------------------------+   env filtré   +--------------------+
  |  ENGINES (termorcharness-host)   | ---------> |  lancement du moteur     | -------------> |  moteur sandboxé   |
  |  drivers compilés,       |            |  home de l'instance      |  engine_env +  |  Claude Code,      |
- |  testés par contrat      |            |  + variables déclarées   |  masquage des  |  Codex, ACP        |
+ |  testés par contrat      |            |  + variables déclarées   |  masquage des  |  Codex            |
  +--------------------------+            +--------------------------+  valeurs       +--------------------+
 
  journal de la tâche : task.created.instance, task.engine_changed {fromInstance, toInstance}  (append-only)
@@ -94,9 +94,10 @@ remain those of termorcharness, whatever the instance: sandbox, `engine_env`, is
 ### Sign-in, by driver
 
 - **Claude, subscription**: keep what termorcharness does better than T3, sign in within the app (`claude auth login
-  --claudeai`) in the instance's managed home. termorcharness never reads, passes or renews a token. Account and quotas go
-  through the control protocol. The "Compte du CLI" (CLI account) becomes borrowed instance `claude-cli`: termorcharness
-  never signs it in or out, or deletes it.
+  --claudeai`) in the instance's managed home. termorcharness never reads, passes or renews a token of its own instances.
+  Account and quotas go through the control protocol. The "Compte du CLI" (CLI account) becomes borrowed instance
+  `claude-cli`: termorcharness never signs it in or out, or deletes it; under the engine sandbox on Linux and Windows it
+  passes only that login's current access token, renewed by the official CLI (`engine-accounts.md`), as Codex's does.
 - **Codex, subscription**: a per-instance managed `CODEX_HOME`, signed in outside the sandbox in that home, which
   keeps and renews its own login (keychain on macOS), as `codex-home` always has. The CLI's **borrowed** login passes
   only its access token (`chatgptAuthTokens`), never a copy of `auth.json` (clarified 08/11/2026). We **do not copy**
@@ -221,7 +222,7 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
   instance, and disabled instance. Sign-in remains account reading.
 - `InstanceSpec` on each `ENGINES` entry: Claude (`claude-home`, borrowed CLI), Codex (`codex-home`, borrowed CLI) and
   every ACP agent (`acp/<id>`, `agent-providers`).
-- Read: `harness_provider_instances` (Tauri, RPC), and `loadProviderInstances(host)` in the console, which returns
+- Read: `harness_provider_instances` (RPC), and `loadProviderInstances(host)` in the console, which returns
   `null` for an older `termorcharness-server`. The command is not in `STARTS_WORK`: it is a read, and the import write is only
   a side effect. No screen changes.
 - Tests: `providers::tests` (11), one branch in `rpc::tests`, `tests/provider-instances.test.ts`.
@@ -328,12 +329,12 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
     "Se déconnecter" (Sign out) for the default account, which cannot be removed.
 - The API key is sent once in `harness_provider_instance_add`, neither kept nor redisplayed by the console. It is
   behind the `api-keys` dev feature.
-- Not verified on screen: mcp-app-desktop does not attach to the current `tauri dev`.
+- Not verified on screen.
 - Still per provider, not per instance: analytics.
 - `AddConnectionMenu` and `AddAccountDialog` were no longer used by any screen: removed on 09/11/2026, with their test.
 
 **Step 6 on the host, completed on 08/11/2026: sessions start on an instance, and the window manages instances.**
-- `harness_provider_instance_add`, `_update` and `_remove` (Tauri and RPC, in `STARTS_WORK`) go through
+- `harness_provider_instance_add`, `_update` and `_remove` (RPC, in `STARTS_WORK`) go through
   `providers/manage.rs`.
 - A subscription instance remains an account of its engine: it is created, renamed and removed through account calls.
 - An "API key" instance:
@@ -362,10 +363,9 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
     `duplicateOf`, on `InstanceView` and in `harness_engine_accounts`;
   - a sign-in that lands on an account already present is immediately signed out, never the CLI one, with a message
     naming the other one;
-  - a borrowed login that cannot run on the machine (Claude's under `engine.sandbox` on Windows and Linux,
-    `InstanceSpec::borrowed_refusal`) is listed `unavailable` with its reason and is left out of all of the above
-    (30/11/2026): it is never a duplicate nor the holder of one, and signing its account in as one of termorcharness's
-    own is kept. An unavailable instance of termorcharness's own still holds its account: it can be signed out or removed.
+  - an unavailable instance of termorcharness's own still holds its account: it can be signed out or removed. (Claude's
+    borrowed login is no longer unavailable under `engine.sandbox` on Windows and Linux since 02/12/2026, and
+    `InstanceSpec::borrowed_refusal` is removed: `engine-accounts.md`.)
 - A default Codex with no own login, borrowing the CLI one, has no action on its row: it "utilise le login de « Compte
   du CLI »" (uses the login for "CLI account") (`duplicateAction`, `borrowsCli`).
 - Not verified in real use:
@@ -443,7 +443,7 @@ journal on the next turn through the restart mechanism. Tokens are accumulated p
 images produced by tools. Offline tests cover HTTP/SSE, HTTP refusal, missing end, cancellation, fragmented calls,
 unknown tools, unexpected results and token counting. These checks do not include a real billed call.
 
-OpenCode remains a separate ACP entry, under test. The Providers page separates "Agents" and "API providers".
+OpenCode remains a separate ACP entry, a kernel engine since 01/12/2026. The Providers page separates "Agents" and "API providers".
 Sources: [OpenRouter streaming](https://openrouter.ai/docs/api-reference/streaming),
 [OpenRouter tools](https://openrouter.ai/docs/guides/features/tool-calling).
 
@@ -452,7 +452,7 @@ Sources: [OpenRouter streaming](https://openrouter.ai/docs/api-reference/streami
 `termorcharness-host/src/model_catalog/` keeps two embedded public snapshots: `models-dev.json` (community-wide reference,
 `https://models.dev/api.json?type=all`, MIT license retained alongside it) and `openrouter.json` (official catalog,
 `https://openrouter.ai/api/v1/models`). `snapshot.json` keeps download date, URLs and SHA-256 values; tests check
-fingerprints and schemas. `cd apps/desktop && bun run models:update` refreshes snapshots for the next build, without a key
+fingerprints and schemas. The client app's `bun run models:update` refreshes snapshots for the next build, without a key
 or additional dependency.
 
 When each host starts, the service copies snapshots to `<data>/model-catalog/` if they are not already there. Each
@@ -473,36 +473,25 @@ prove account access or replace Codex or Claude Code catalogs. Direct connection
 current engine until integration of the shared API engine.
 
 `harness_model_catalog` (`engine`, `provider`) exposes a preview of this local data, without an instance or key, over
-Tauri and RPC. It refuses an endpoint not declared by the engine and returns `source`, `fetchedAtMs`, `error`, `models`
+RPC. It refuses an endpoint not declared by the engine and returns `source`, `fetchedAtMs`, `error`, `models`
 (`id`, `name`, `context`, `compatible`). `compatible: null` means the public catalog does not prove compatibility;
 only the standalone OpenRouter driver determines it using its text/tools filter. This read does not start an engine
 process or trigger a download.
 
-### Native OpenCode (09/11/2026)
+### OpenCode, a kernel engine (01/12/2026)
 
-At the user's explicit request, the app registry now exposes OpenCode as a native driver, without the ACP flag.
-Comparison reference: [T3 Code, OpenCode documentation](https://github.com/pingdotgg/t3code/blob/main/docs/user/providers-opencode.md)
-and its driver `packages/provider-opencode/src/server/v2`, as well as settings in the app installed on Mac.
-The local contract uses OpenCode 2.2.6 and an isolated fake HTTP provider, without paid inference.
-
-`termorcharness-host/src/opencode_native` starts `opencode serve` on loopback with a random password, or joins the configured
-URL without starting or stopping its server. The usual HOME/XDG profile and CLI providers are retained. This driver
-uses native tools: an explicit exception to the kernel and its isolation rule. Native permissions produce harness
-cards; Plan selects the Plan agent and refuses writes, Ask and Auto keep actions under approval, Full allows tools
-without a card. An answer for the turn or the task covers the same action on the same resources only (`bash ls` never
-covers another command); a request without a readable `resources` list is asked card by card. Native forms are tied to
-the task, shown in the thread and answered through the OpenCode protocol. An interruption must be confirmed by the
-server before the run is considered stopped; a server that does not answer never keeps the task from being
-interrupted, closed or deleted locally, and the turn is journaled as unconfirmed. A turn has 900 s of the engine's own
-time (reset after each card), then is abandoned, whatever it still sends: unlike Codex, Claude and ACP, whose turn timeout
-the model's activity extends, up to four times, since 29/11/2026 ([engine-restarts.md](engine-restarts.md#a-turn-timeout-that-activity-extends)).
-
-`opencode-native.json` stores activation, name, binary path, URL, secret references, variables and custom models.
-Secret values remain in the vault, never in IPC responses or this JSON. Changes are refused during an OpenCode turn.
-Native sessions are linked to tasks through private files under `native-opencode/sessions`: resume full history if
-profile and session match, explicit error if the server cannot be reached, new context if the native session was
-deleted. The private server registry can find an authenticated process after an unexpected stop; an external server
-never belongs to the app. Favorites, order and model visibility are kept in the console's local preferences.
+The native OpenCode driver of 09/11/2026 (`opencode serve` on the user's own profile and providers, its own tools
+behind harness cards, `opencode-native.json`, the `native-opencode/` folder, the `harness_opencode_*` methods and their
+types) is removed. OpenCode runs through its ACP agent ([acp-agents.md](acp-agents.md)) in the app as in the CLI: its
+model is given termorcharness kernel tools only (`run_code`, and `delegate` when the task delegates), run in the
+isolated kernel, and its process runs under the engine sandbox (Linux: a
+network namespace of its own; macOS: the machine's loopback; refused on Windows, where `harness_engines` lists it
+`enabled: false` with its `unavailable` reason). Its login and providers are its own, in `acp/opencode/` of the data
+folder, signed in from its terminal (`terminalLogin` in its descriptor). A factory reset still removes the
+`opencode-native.json` and `native-opencode/` that driver left (`reset/ownership.rs`). A task journaled on it
+(`engine.opencode.isolation` `native`) refuses to reopen, whatever engine is asked, with a French message that says to
+start a new session (`sessions::refuse_native_opencode`): its conversation lived on that driver's server, and its tools
+acted outside the kernel.
 
 Isolation per session (12/11/2026): `TaskView.isolation` (`Isolation` in `termorcharness-rpc`) is `kernel` (actions only through
 `run_code` in the isolated kernel: its sandbox, mode cards, cell journal and taint apply) or `native` (the engine's
@@ -511,8 +500,10 @@ starts. Sole owner: `engines/isolation.rs` in `termorcharness-host`, from the re
 (`Launch::connect`, new, reopened, restarted or worker) checks it against `Engine::uses_native_tools`, refuses a
 mismatch, then journals `engine.<id>.isolation`. An older server sends no `isolation`: a client must not read its
 absence as `kernel`. A kernel session is never offered a native engine for `delegate`, `spawn_task` or `plan_tasks`
-(`EngineChoice::agent_engines`), and a native permission that may leave the machine (anything but `LOCAL_ACTIONS`:
-`shell`, `webfetch`, `websearch`, MCP tools…) is a taint exit (12/11/2026, `docs/agents/taint.md`). The driver also
-reports each tool event (`EngineStep::NativeTool`: path, command, `exit`): a native `read` or `shell` that names `.env`,
-or a result the redaction or known values change, taints the task, and in Full access a tainted exit is journaled
-(`nativeExit`) for `journal check`; observation only, OpenCode's permission rules are unchanged.
+(`EngineChoice::agent_engines`), and a native permission that may leave the machine is a taint exit (12/11/2026,
+`docs/agents/taint.md`). A native driver also reports each tool event (`EngineStep::NativeTool`: path, command,
+`exit`): a native `read` or `shell` that names `.env`, or a result the redaction or known values change, taints the
+task, and in Full access a tainted exit is journaled (`nativeExit`) for `journal check`; observation only. Since
+01/12/2026 the native engines are the native ACP agents (`agy`, [acp-native-agents.md](acp-native-agents.md)). agy is on
+standby: only a build with the cargo feature `agy` has it in `harness_engines` and the registry. Without it, no native
+engine exists, and a saved agy instance stays in `providers.json` but is not listed (`engines::STANDBY`).

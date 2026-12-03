@@ -94,9 +94,6 @@ pub(crate) enum Hold {
     Apply,
     /// Publishing this task's checkpoint while Git and the remote are busy.
     Publish,
-    /// Preparing, materializing or reconciling an automatic plan assembly.
-    #[cfg(feature = "orchestration")]
-    Assembly,
 }
 
 impl Hold {
@@ -117,10 +114,6 @@ impl Hold {
             ),
             Self::Publish => format!(
                 "la tâche {task_id} est en cours de publication : réessaie dans un instant"
-            ),
-            #[cfg(feature = "orchestration")]
-            Self::Assembly => format!(
-                "l’assemblage de la tâche {task_id} est en cours : réessaie dans un instant"
             ),
         }
     }
@@ -161,39 +154,27 @@ impl HarnessHost {
             .journal()
             .task_events(task_id)
             .map_err(|e| e.to_string())?;
+        let retired = ready
+            .harness
+            .retired_plans_of(task_id)
+            .map_err(|error| error.to_string())?;
         let mut holds = Vec::new();
-        let plan_ids: std::collections::HashSet<_> =
-            plans.iter().map(|plan| plan.id.clone()).collect();
-        let mut revisions = std::collections::HashSet::new();
-        for event in events
-            .iter()
-            .rev()
-            .filter(|event| matches!(event.kind.as_str(), "plan.revision_held" | "plan.revised"))
-        {
-            let Some(id) = event.payload["proposalId"].as_str() else {
-                continue;
-            };
-            if !revisions.insert(id) || event.kind != "plan.revision_held" {
-                continue;
-            }
-            let (Some(plan), Some(node), Some(reason)) = (
-                event.payload["plan"].as_str(),
-                event.payload["node"].as_str(),
-                event.payload["reason"].as_str(),
-            ) else {
-                continue;
-            };
-            if plan_ids.contains(plan) {
-                holds.push(termorcharness_rpc::session::PlanHold {
-                    plan: plan.into(),
-                    node: node.into(),
-                    state: "revision_held".into(),
-                    reason: reason.into(),
-                    action: "Résoudre le blocage puis reprendre le plan".into(),
-                });
-            }
-        }
         for plan in plans {
+            // Never advanced again: resuming it changes nothing, only a new plan does.
+            if retired.contains(&plan.id) {
+                for node in plan.nodes {
+                    if node.state != termorcharness_core::harness::NodeState::Done {
+                        holds.push(termorcharness_rpc::session::PlanHold {
+                            plan: plan.id.clone(),
+                            node: node.node.id,
+                            state: "retired".into(),
+                            reason: termorcharness_core::harness::RETIRED_PLAN.into(),
+                            action: "Déclarer un nouveau plan pour les étapes restantes".into(),
+                        });
+                    }
+                }
+                continue;
+            }
             for node in plan.nodes {
                 let (state, reason, action) = match node.state {
                     termorcharness_core::harness::NodeState::Uncertain => (
@@ -270,9 +251,6 @@ impl HarnessHost {
             .harness
             .set_plan_paused(task_id, paused)
             .map_err(|error| error.to_string())?;
-        if matches!(action, PlanAction::Resume) {
-            ready.postman.advance_plan(task_id);
-        }
         if matches!(action, PlanAction::Stop) {
             let active = self.sessions()?.contains_key(task_id);
             if active {
@@ -416,32 +394,6 @@ impl HarnessHost {
 
     fn reserve_deletion<'a>(&'a self, task_id: &'a str) -> Result<Held<'a>, String> {
         self.hold(task_id, Hold::Deletion, |_| Ok(()))
-    }
-
-    /// The instance the workers of a coordinator on `bound` take by default: the one the
-    /// coordinator fell back from when it runs on a quota relay (its workers keep the
-    /// identity their plan approved, and are relayed themselves when refused), else its own.
-    fn workers_bound(
-        &self,
-        task_id: &str,
-        engine: EngineChoice,
-        bound: &providers::Bound,
-    ) -> providers::Bound {
-        let Ok(ready) = self.ready_ref() else {
-            return bound.clone();
-        };
-        let home = ready
-            .harness
-            .journal()
-            .task_events(task_id)
-            .ok()
-            .and_then(|events| crate::fallback::journaled_home(&events, &bound.id));
-        match home {
-            Some(home) => self
-                .bind_instance(engine, Some(&home), &crate::engines::AccountId::default())
-                .unwrap_or_else(|_| bound.clone()),
-            None => bound.clone(),
-        }
     }
 
     /// Where the workers of a coordinator on `home` run; `None` when only stopping them.
@@ -640,6 +592,7 @@ impl HarnessHost {
             flags: ready.flags.clone(),
             origin: Origin::New,
             permission_mode,
+            reopen_mode: None,
             system,
             worker: None,
             workers,
@@ -700,16 +653,6 @@ impl HarnessHost {
         };
         let view = {
             let mut sessions = self.sessions()?;
-            // The one engine never set up ahead: OpenCode's native driver keeps its
-            // conversation on OpenCode's own server (the user's, possibly another
-            // machine), where connecting creates a session the harness could not be sure
-            // to remove if no message came, and where its tools run outside the kernel.
-            if engine.is_native() {
-                return Err(format!(
-                    "{} ne se prépare pas d’avance : sa session s’ouvre sur le serveur OpenCode, au premier message",
-                    engine.name()
-                ));
-            }
             let (spec, print) = self.new_task(&wanted, permission_mode, runtime.as_ref())?;
             match (ready.prepared.get(&task_id), sessions.get(&task_id)) {
                 (Some(entry), Some(session))
@@ -785,7 +728,7 @@ impl HarnessHost {
     /// Reopens a task closed here or by an earlier launch of the app, on its
     /// worktree, and runs `turn` as its next one. A task still open, or one
     /// that never started, is refused. `account`: the Claude account to go on
-    /// with; `None` keeps the one of the journal (an older window says none).
+    /// with; `None` keeps the one of the journal (a window that names none).
     /// Claude Code's own history stays in the folder of an account, so the
     /// engine always starts over from the recap, whichever account it was.
     pub fn resume(
@@ -816,6 +759,13 @@ impl HarnessHost {
         let mut sessions = self.sessions()?;
         self.refuse_held(&task_id)?;
         self.refuse_during_update(engine.id())?;
+        // Before anything is journaled: a task that cannot reopen leaves no admission.
+        refuse_native_opencode(ready.harness.journal(), &task_id)?;
+        ready
+            .harness
+            .refuse_standby(&task_id)
+            .map_err(|e| e.to_string())?;
+        let repo = created_repo(ready.harness.journal(), &task_id)?;
         termorcharness_sandbox::require().map_err(|e| e.to_string())?;
         if let Some(identity) = identity {
             let queue = crate::session::queue::Queue {
@@ -839,7 +789,6 @@ impl HarnessHost {
                 _ => return Err(format!("la tâche {task_id} est encore ouverte")),
             }
         }
-        let repo = created_repo(ready.harness.journal(), &task_id)?;
         // The instance the window names, else the one of the journal on this engine, else
         // that of the account (named, or the journal's): an older journal maps to it.
         let instance = match (instance, &account) {
@@ -862,9 +811,7 @@ impl HarnessHost {
             )
             .map_err(|e| e.to_string())?;
         let workers = workers
-            .then(|| {
-                self.host_workers(Some((engine, self.workers_bound(&task_id, engine, &bound))))
-            })
+            .then(|| self.host_workers(Some((engine, bound.clone()))))
             .transpose()?;
         let session = Session::spawn_keyed(
             Arc::clone(&ready.harness),
@@ -880,6 +827,7 @@ impl HarnessHost {
                 origin: Origin::Reopen,
                 system: None,
                 permission_mode: PermissionMode::default(),
+                reopen_mode: None,
                 worker: None,
                 workers,
                 postman: Some(Arc::clone(&ready.postman)),
@@ -986,27 +934,14 @@ impl HarnessHost {
         session.send_keyed(turn, identity)
     }
 
-    /// Refuses the waiting cards and stops the running cell, and the workers it started;
-    /// a request waiting for its quota stops waiting.
+    /// Refuses the waiting cards and stops the running cell, and the workers it started.
     pub fn interrupt(&self, task_id: &str) -> Result<bool, String> {
         let ready = self.ready_ref()?;
         ready
             .approver
             .deny_task(task_id, "the user interrupted the task");
-        // An OpenCode server that does not answer must not keep the task from stopping
-        // here: its turn is abandoned locally, and marked unconfirmed by the engine.
-        let native = crate::opencode_native::forms::interrupt(&ready.data_dir, task_id);
-        // A request waiting for its quota (`quota.wait`) stops waiting.
-        let interrupted = self.with_session(task_id, |s| {
-            let cancelled = s.cancel_quota_wait();
-            s.interrupt() || cancelled
-        })? || matches!(native, Ok(true));
+        let interrupted = self.with_session(task_id, |s| s.interrupt())?;
         self.stop_workers(task_id, "interrompu")?;
-        if let Err(error) = native {
-            return Err(format!(
-                "tâche arrêtée ici, mais le serveur OpenCode ne confirme pas l’interruption : {error}"
-            ));
-        }
         Ok(interrupted)
     }
 
@@ -1033,7 +968,6 @@ impl HarnessHost {
     pub fn close(&self, task_id: &str) -> Result<(), String> {
         let ready = self.ready_ref()?;
         ready.approver.deny_task(task_id, "the task was closed");
-        native_interrupt(&ready.data_dir, task_id);
         self.with_session(task_id, |s| {
             s.interrupt();
             s.close();
@@ -1051,7 +985,6 @@ impl HarnessHost {
             self.reaper()?.release(task_id)?;
         }
         let _held = self.reserve_deletion(task_id)?;
-        native_interrupt(&ready.data_dir, task_id);
         // A task of an earlier launch has no session here: it is already stopped.
         let _ = self.with_session(task_id, Session::close);
         // Its workers stop, and stay: deleting them is the user's choice, one by one.
@@ -1091,16 +1024,6 @@ impl HarnessHost {
     ) -> Result<(), String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
-        if let Some(task) = ready
-            .harness
-            .answer_plan_revision_card(card_id, &answer)
-            .map_err(|error| error.to_string())?
-        {
-            if let Some(session) = self.sessions()?.get(&task) {
-                session.advance_plan(false);
-            }
-            return Ok(());
-        }
         ready.approver.answer(card_id, answer)
     }
 }
@@ -1142,30 +1065,6 @@ fn engine_account(engine: EngineChoice, account: Option<AccountId>) -> AccountId
         return AccountId::default();
     }
     account.unwrap_or_default()
-}
-
-/// The instance [`HarnessHost::resume`] binds, resolved as it does: named, else the
-/// journal's on this engine, else its account's. The quota fallback reads it first.
-pub(crate) fn resume_target(
-    harness: &termorcharness_core::harness::Harness,
-    task_id: &str,
-    engine: EngineChoice,
-    account: &Option<AccountId>,
-    instance: &Option<InstanceId>,
-) -> Result<InstanceId, String> {
-    if let Some(instance) = instance {
-        return Ok(instance.clone());
-    }
-    if account.is_none() {
-        if let Some(journaled) = resume_instance(harness, task_id, engine)? {
-            return Ok(journaled);
-        }
-    }
-    let account = resume_account(harness, task_id, engine, account.clone())?;
-    Ok(providers::instance_of(
-        engine,
-        &engine_account(engine, account),
-    ))
 }
 
 /// The instance the journal names for a reopened task on `engine`, when that engine ran
@@ -1210,27 +1109,46 @@ fn resume_account(
     }
 }
 
-/// The repository a task was created on, from its `task.created` event.
+/// A task whose session ran on OpenCode's native driver (`engine.opencode.isolation`
+/// native), removed on 01/12/2026, is not reopened: its conversation lived on that driver's
+/// server and its tools acted outside the kernel. A new session starts it again.
+fn refuse_native_opencode(
+    journal: &termorcharness_store::journal::Journal,
+    task_id: &str,
+) -> Result<(), String> {
+    let native = journal
+        .task_events(task_id)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .any(|e| e.kind == "engine.opencode.isolation" && e.payload["isolation"] == "native");
+    if native {
+        return Err(format!(
+            "la tâche {task_id} a tourné sur l’ancien pilote natif d’OpenCode, retiré : elle ne \
+             se rouvre pas. Ouvre une nouvelle session (OpenCode passe désormais par le kernel)."
+        ));
+    }
+    Ok(())
+}
+
+/// The repository of a task that can be resumed. A worker started in another project
+/// (a removed feature) never reopens: refused here, as `reopen_task` refuses it.
 fn created_repo(
     journal: &termorcharness_store::journal::Journal,
     task_id: &str,
 ) -> Result<PathBuf, String> {
-    journal
+    let created = journal
         .task_events(task_id)
         .map_err(|e| e.to_string())?
         .into_iter()
         .find(|e| e.kind == "task.created")
-        .and_then(|e| e.payload["repo"].as_str().map(PathBuf::from))
-        .ok_or_else(|| format!("la tâche {task_id} est absente du journal"))
-}
-
-/// Asks the OpenCode server to stop the task's turn, if one runs there. A server that
-/// does not answer is logged and never blocks a close or deletion: the local turn is
-/// abandoned anyway, and the engine journals the stop as unconfirmed.
-fn native_interrupt(data_dir: &std::path::Path, task_id: &str) {
-    if let Err(error) = crate::opencode_native::forms::interrupt(data_dir, task_id) {
-        eprintln!("[termorcharness] interruption OpenCode non confirmée pour {task_id} : {error}");
+        .ok_or_else(|| format!("la tâche {task_id} est absente du journal"))?;
+    if !created.payload["worker"]["project"].is_null() {
+        return Err("un worker lancé dans un autre projet ne se rouvre plus".into());
     }
+    created.payload["repo"]
+        .as_str()
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("la tâche {task_id} est absente du journal"))
 }
 
 #[cfg(test)]
@@ -1273,6 +1191,7 @@ mod tests {
             request_review: false,
             consigne: "suite".into(),
             attachments: Vec::new(),
+            images: Vec::new(),
             model: None,
             permission_mode: None,
         };
@@ -1304,36 +1223,6 @@ mod tests {
         host.delete("desk-earlier-1").unwrap();
     }
 
-    /// An OpenCode server that does not answer never keeps a task from being closed,
-    /// interrupted or deleted here.
-    #[test]
-    fn an_unreachable_opencode_server_does_not_block_a_stop_or_a_deletion() {
-        use std::sync::{atomic::AtomicBool, Arc};
-        let dir = tempfile::tempdir().unwrap();
-        let host = HarnessHost::open(dir.path().to_path_buf());
-        let task = "desk-native-1";
-        let server = crate::opencode_native::server::Server::unreachable(dir.path());
-        let bind = || {
-            crate::opencode_native::forms::bind(
-                dir.path(),
-                task,
-                "ses_dead",
-                &server,
-                Arc::new(AtomicBool::new(true)),
-                Arc::new(AtomicBool::new(false)),
-            )
-        };
-        bind();
-        let interrupted = host.interrupt(task).unwrap_err();
-        // The local stop ran first: the window hears of this task, not of the server.
-        assert!(interrupted.contains("inconnue"), "{interrupted}");
-        bind();
-        let closed = host.close(task).unwrap_err();
-        assert!(closed.contains("inconnue"), "{closed}");
-        bind();
-        host.delete(task).unwrap();
-    }
-
     #[test]
     fn a_task_being_deleted_cannot_start_or_come_back() {
         let dir = tempfile::tempdir().unwrap();
@@ -1345,6 +1234,7 @@ mod tests {
             request_review: false,
             consigne: "suite".into(),
             attachments: Vec::new(),
+            images: Vec::new(),
             model: None,
             permission_mode: None,
         };
@@ -1468,6 +1358,120 @@ mod tests {
             .bind_instance(engine("claude"), kept.as_ref(), &AccountId::default())
             .unwrap_err();
         assert!(refused.contains("claude-cle"), "{refused}");
+    }
+
+    /// A task of OpenCode's former native driver is refused, whatever engine reopens it,
+    /// before the journal says anything; one that ran on OpenCode through ACP is not.
+    #[test]
+    fn a_task_of_the_native_opencode_driver_refuses_to_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().to_path_buf());
+        let journal = host.ready_ref().unwrap().harness.journal();
+        let created = serde_json::json!({ "repo": dir.path() });
+        for (task, isolation) in [("desk-native-1", "native"), ("desk-acp-1", "kernel")] {
+            journal
+                .append(task, None, "task.created", created.clone())
+                .unwrap();
+            journal
+                .append(
+                    task,
+                    Some(1),
+                    "engine.opencode.isolation",
+                    serde_json::json!({ "isolation": isolation }),
+                )
+                .unwrap();
+        }
+        let resume = |task: &str, engine_id: &str| {
+            host.resume(
+                task.into(),
+                engine(engine_id),
+                None,
+                None,
+                crate::attachments::Turn {
+                    runtime: None,
+                    review: None,
+                    request_review: false,
+                    consigne: "suite".into(),
+                    attachments: Vec::new(),
+                    images: Vec::new(),
+                    model: None,
+                    permission_mode: None,
+                },
+                false,
+            )
+        };
+        for engine_id in ["opencode", "codex"] {
+            let refused = resume("desk-native-1", engine_id).unwrap_err();
+            assert!(
+                refused.contains("ancien pilote natif d’OpenCode")
+                    && refused.contains("nouvelle session"),
+                "{refused}"
+            );
+        }
+        let kinds = journal.task_events("desk-native-1").unwrap();
+        assert_eq!(kinds.len(), 2, "rien de journalisé : {kinds:?}");
+        assert_eq!(
+            refuse_native_opencode(journal, "desk-acp-1"),
+            Ok(()),
+            "une tâche d’OpenCode par ACP se rouvre"
+        );
+    }
+
+    /// A task that ran on Antigravity is refused by a build without `agy`, in French and
+    /// whatever engine reopens it, before the journal says anything; another task is not.
+    #[cfg(not(feature = "agy"))]
+    #[test]
+    fn a_task_of_agy_refuses_to_reopen_without_the_feature() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().to_path_buf());
+        let journal = host.ready_ref().unwrap().harness.journal();
+        let created = serde_json::json!({ "repo": dir.path() });
+        for (task, kind, payload) in [
+            ("desk-agy-1", "engine.agy.usage", serde_json::json!({})),
+            (
+                "desk-agy-2",
+                "task.engine_changed",
+                serde_json::json!({ "from": "agy", "to": "codex" }),
+            ),
+            ("desk-codex-1", "engine.codex.usage", serde_json::json!({})),
+        ] {
+            journal
+                .append(task, None, "task.created", created.clone())
+                .unwrap();
+            journal.append(task, Some(1), kind, payload).unwrap();
+        }
+        for task in ["desk-agy-1", "desk-agy-2"] {
+            for engine_id in ["codex", "opencode"] {
+                let refused = host
+                    .resume(
+                        task.into(),
+                        engine(engine_id),
+                        None,
+                        None,
+                        crate::attachments::Turn {
+                            runtime: None,
+                            review: None,
+                            request_review: false,
+                            consigne: "suite".into(),
+                            attachments: Vec::new(),
+                            images: Vec::new(),
+                            model: None,
+                            permission_mode: None,
+                        },
+                        false,
+                    )
+                    .unwrap_err();
+                assert!(
+                    refused.contains("Antigravity (agy), en veille")
+                        && refused.contains("nouvelle session"),
+                    "{refused}"
+                );
+            }
+            let events = journal.task_events(task).unwrap();
+            assert_eq!(events.len(), 2, "rien de journalisé : {events:?}");
+        }
+        let harness = &host.ready_ref().unwrap().harness;
+        assert!(harness.refuse_standby("desk-codex-1").is_ok());
     }
 
     /// A journal older than the instances goes on with the one its engine and account

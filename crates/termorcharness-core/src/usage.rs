@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 /// Tokens of one model, split as providers bill them. Each field counts tokens of
 /// its own kind only: `input` excludes what was read from or written to the cache.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsage {
     /// The model that served the requests, as the provider names it; `None` when the
@@ -23,6 +23,11 @@ pub struct TokenUsage {
     pub cache_write_long: u64,
     /// Output tokens, reasoning included.
     pub output: u64,
+    /// What these tokens cost in US dollars, as the engine's provider billed them (an
+    /// ACP agent's `usage_update.cost`): the budget counts it instead of the price
+    /// table. `None` when the engine does not say, or says it in another currency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
 }
 
 /// Appended to a model run in its fast tier: `claude-opus-5-5@fast`.
@@ -40,6 +45,11 @@ impl TokenUsage {
         self.cache_write += other.cache_write;
         self.cache_write_long += other.cache_write_long;
         self.output += other.output;
+        self.cost_usd = match (self.cost_usd, other.cost_usd) {
+            (Some(mine), Some(theirs)) => Some(mine + theirs),
+            // Part of the tokens without a billed cost: the price table counts them all.
+            _ => None,
+        };
     }
 
     /// What `self` has more than `before`, field by field, never below zero: a
@@ -54,6 +64,9 @@ impl TokenUsage {
                 .cache_write_long
                 .saturating_sub(before.cache_write_long),
             output: self.output.saturating_sub(before.output),
+            cost_usd: self
+                .cost_usd
+                .map(|now| (now - before.cost_usd.unwrap_or(0.0)).max(0.0)),
         }
     }
 }

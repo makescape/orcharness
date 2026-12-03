@@ -26,7 +26,7 @@ harness start. A refusal before the harness receives the call is recorded as `to
 tool ID, name and redacted reason. Before closing the turn, the harness sends one recovery note per refused cell in the
 same Claude session. The bridge always uses Claude Code's `auto` permission mode on the `host` backend and in benchmark
 containers. With `claude.sdk` off, the direct `claude -p` path uses Claude Code's `auto` permission mode.
-**Full access** (`full`): no cards and kernel outside the sandbox (`unconfined_command`, same launcher and same job on
+**Full access** (`full`): no cards (a `secret.call` keeps its card when the secrets broker is on) and kernel outside the sandbox (`unconfined_command`, same launcher and same job on
 Windows), with the user's PATH and HOME, without engine variables (`is_engine_variable`). A mode lifts a card, never a
 refusal: `.git` remains forbidden everywhere. Policy protected paths (`protected_paths`: `.env`, `.github`, `Cargo.lock`,
 `bun.lock`) are read-only in the kernel profile whether or not they exist (DEV-ESC-30, 07/11/2026):
@@ -44,19 +44,21 @@ never written, and the worktree root and its writable parents are pinned in plac
 therefore refused in a confined cell (a sub-folder works). Linux holds what exists at launch, while it stays in place:
 the launcher binds a `.git` file read-only, or the existing settings of a `.git` directory read-only and the directory
 over itself so it cannot move; an entry absent at launch, or replaced by the host while the kernel runs, is writable
-until the next launch. Windows applies none of it (`windows.md`). Not covered on any platform, and the details: see
+until the next launch. Linux without user namespaces (partial confinement, `linux.md`) holds the whole `.git` and
+the worktree root read-only instead, every other entry of the root writable: no commit from the kernel, and no new
+top-level file. Windows applies none of it (`windows.md`). Not covered on any platform, and the details: see
 `SECURITY.md`. Tests: `a_cell_cannot_plant_code_for_git_in_the_worktree` (`tests/seatbelt.rs`, real Seatbelt), and in
 `tests/linux.rs` (container, Linux 7.2) `the_worktrees_git_entry_and_settings_stay_read_only_while_commits_work`,
 `a_git_entry_the_host_replaces_is_held_again_only_at_the_next_launch` and
-`the_launcher_holds_the_git_entry_it_opens_not_the_one_planned`. **The engine remains confined in every mode**: it only acts through the
+`the_launcher_holds_the_git_entry_it_opens_not_the_one_planned`. **Codex and Claude Code remain confined in every mode while `engine.sandbox` is on under a confining backend**: it only acts through the
 kernel, so a sandbox is still required to start it. T3 Code and Synara do not isolate anything and pass the mode to the
-engine. Console side: `apps/desktop/src/permission-modes.ts`. "Nouvelle session" (new session) offers the choice, with Auto as the default
+engine. Console side: `permission-modes.ts`. "Nouvelle session" (new session) offers the choice, with Auto as the default
 (DEV-ESC-89, decision of 08/11/2026, replacing Full access, chosen on 05/11/2026: the kernel stays sandboxed, and a
 model without Auto falls back to Ask), and the thread composer lets the user change it. Modes follow the model:
 `ModelInfo.modes` comes from the catalog (Auto only if Claude declares `supportsAutoMode`, all Codex models),
 `fitMode` falls back to Ask, and `modeName` gives each engine its own name ("Bypass permissions" for Claude). The choice
 is sent with every message, like the model (`Turn.permission_mode`, `setSessionMode`), and covers resuming a closed task:
-no dedicated Tauri command. `Harness::set_mode` applies between turns and forgets authorizations already given. A kernel
+no dedicated host command. `Harness::set_mode` applies between turns and forgets authorizations already given. A kernel
 whose rights change (Full access, Plan) restarts, and its Python state is lost. The engine learns this through a note placed
 before the next message, kept in `task.mode_changed` and absent from `turn.started` (`PermissionMode::change_note`: the
 mode, then its kernel, "This replaces what you were told of the kernel before."). When a session starts in a mode other
@@ -93,9 +95,14 @@ backend there), Windows and Linux.
 ## Engine sandbox (`engine.sandbox`)
 
 Active by default on macOS, Linux and Windows (DEV-ESC-85, 08/11/2026; it was already active on Windows): in termorcharness mode,
-codex app-server, Claude Code and ACP agents run under their own profile (`Services::Engine` in `termorcharness-sandbox`: their
-account folder writable, worktrees and task folder readable, outgoing HTTPS and DNS, keychain on macOS; the rest of the
-user's disk unreadable). Previously, on macOS and Linux, the engine was kept on termorcharness's tools only by its configuration
+codex app-server and Claude Code run under their own profile (`Services::Engine` in `termorcharness-sandbox`, built by
+`EngineSandbox::profile`); OpenCode, a kernel engine driven over ACP in the app, the CLI and the bench (01/12/2026), asks for `Services::EngineLoopback` (Linux: a network
+namespace of its own, see [Linux](linux.md); refused on Windows). In broad terms the engine writes its account folders (with the Claude CLI account on macOS, also its CLI files) and reads the worktrees, the task folder and its own
+program; the exact rights and network limits differ per backend and are the code's: `seatbelt.rs`, `linux/rules.rs` and
+`linux/filter.rs` (see [Linux](linux.md)), `appcontainer/` (see [Windows](windows.md)). **Not covered** (checked 01/12/2026): native ACP agents (`agy`, on standby: only in a build with the cargo feature
+`agy`, [native ACP agents](acp-native-agents.md#standby-the-cargo-feature-agy)), which `native()` in
+`termorcharness-engine-acp/src/native/mod.rs` takes out of the engine sandbox: they run with the rights of the user's
+account. OpenCode's former native driver, which started `opencode serve` without any wrapper, is removed (01/12/2026). Previously, on macOS and Linux, the engine was kept on termorcharness's tools only by its configuration
 (`--tools ""`, `check_init`, OpenCode configuration); the sandbox is the defense in depth. It changes nothing about the
 kernel, which keeps its own profile, or the modes: Full access takes the kernel out of the sandbox, never the engine.
 
@@ -103,7 +110,10 @@ kernel, which keeps its own profile, or the modes: Full access takes the kernel 
   that confines. `termorcharness-server` under Landlock is included (DEV-ESC-86, 08/11/2026: active by default, same refusals as
 the Linux app, `remote-hosts.md`). Under `host` (`termorcharness-server` without Landlock) and `container` (Terminal-Bench
 bench), children run without a wrapper: no profile is applied, `engine_sandbox` returns `None`, and `harness_status`
-says `engineSandbox: false`. Without a backend (Linux without Landlock), nothing starts, including the engine. Bench
+says `engineSandbox: false`. Without a backend (Linux without Landlock), nothing starts, including the engine. Linux
+without user namespaces confines with Landlock and seccomp alone (partial confinement, `sandboxReason` of
+`harness_status`, `linux.md`): the engine sandbox stays on, with the same file and TCP rules, minus what that section
+lists. Bench
 native modes (`codex@natif`, `claude@natif`, `claude@bypass`) launch their own sandbox, which macOS does not allow to be
 nested: the flag still applies only to termorcharness mode.
 - **Turning it off**: `"engine.sandbox": false` in the data folder's `flags.json` (`termorcharness flags set
@@ -114,7 +124,9 @@ nested: the flag still applies only to termorcharness mode.
 - **Engine programs**: besides the program (or Codex release, `releases/<version>`), the profile reads what a package
   manager installed alongside it (`program_support` in `termorcharness-sandbox`, except Windows): the highest `node_modules`
   folder containing it (Codex's native binary is the neighboring `@openai/codex-<platform>` package; pnpm links it from
-  `.pnpm`) and its first-line interpreter (`#!/usr/bin/env node`), searched in the login shell's PATH. Codex in termorcharness
+  `.pnpm`) and its first-line interpreter (`#!/usr/bin/env node`), searched in the login shell's PATH. Codex keeps that tree for its
+  launcher script only: a native Codex reads its package (its `codex-package.json` root) or its own file, never the
+  `node_modules` around it (`engine_profile` in `termorcharness-engine-codex`). Codex in termorcharness
   mode receives this PATH, as do Claude Code and ACP agents: an app launched from the desktop does not inherit it, and
   `node` was missing for the npm Codex. Measured 08/11/2026 (macOS 26, Seatbelt): without this change, Codex 0.164.0
   installed by `bun add -g` in HOME failed under the sandbox ("Missing optional dependency @openai/codex-darwin-arm64");
@@ -155,12 +167,20 @@ nested: the flag still applies only to termorcharness mode.
     `NODE_REDIRECT_WARNINGS` (module search, loaded data and caches, a parent Node channel); `BUN_OPTIONS` (arguments added
     to every Bun executable, including `--preload`) and `BUN_BE_BUN` (turns an executable compiled by Bun, Claude Code or
     OpenCode, into the Bun CLI); `LD_PRELOAD`, `LD_AUDIT`, `DYLD_INSERT_LIBRARIES`.
-  - Kept: `BUN_INSTALL`, `PNPM_HOME`, `npm_config_*` (read by installers, not launchers: pnpm's shim uses its own folder,
-    Bun's link points to the script or native binary; `BUN_INSTALL` only changes the Codex launcher indication
-    `CODEX_MANAGED_BY_BUN`), `NODE_EXTRA_CA_CERTS` (Node only warns if it cannot read it).
-  - Journal: `turn.started.engineEnvWithheld` gives excluded names, never a value (`Engine::withheld_env`, empty for an
-    engine without a process); absent when nothing is excluded. A sub-agent (`delegate`) is filtered the same way;
-    `agent.started` does not repeat the names, those of the turn that launched it apply to it.
+  - The Codex and Claude Code engine launchers retain `BUN_INSTALL`, `PNPM_HOME` and `npm_config_*`. These are
+    installer settings; `BUN_INSTALL` only changes Codex's `CODEX_MANAGED_BY_BUN` indication.
+  - ACP sessions, side commands, interactive login programs and host version and maintenance probes start from an empty environment. The
+    shared allowlist in `termorcharness-engine-acp` includes the login shell's PATH, locale and terminal settings,
+    platform startup variables, proxies, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE` and safe `NODE_OPTIONS`
+    as checked by `engine_env::passes`. Commands add the agent's profile or private probe folders explicitly.
+    Login scripts read allowlisted variables, including `TERM`, `COLORTERM`, `LANG`, proxies and CA settings, from the
+    environment of the terminal that runs them. They omit `NODE_OPTIONS`, whose value check runs in the Rust launchers.
+    The private script remains available for manual login. It stores the names of inherited variables and passes their
+    values through an anonymous pipe to a clean shell, which exports them before executing the login program.
+  - Journal: `turn.started.engineEnvWithheld` reports names of withheld launcher variables, never values
+    (`Engine::withheld_env`). ACP records which tracked host values the prepared session command withheld, including
+    `NODE_OPTIONS` when the command excludes it. The field is absent when no tracked variable is excluded.
+    A sub-agent (`delegate`) uses the same filter. `agent.started` carries no separate list.
   Tests: offline unit tests (`engine_env`, `program_support` with pnpm 11 layout); real installations, ignored by default
   because they require the network and all three installers (in a temporary folder, never the user's installations):
   `TERMORCHARNESS_CONTRACT_REQUIRED=1 cargo test -p termorcharness-engine-codex --test installers -- --ignored` and
@@ -169,23 +189,29 @@ nested: the flag still applies only to termorcharness mode.
   under the sandbox (`initialize` replied, without a model turn), with and without
   `NODE_OPTIONS=--require <file under /var/folders>`; previously, npm and Bun Codex failed with this `NODE_OPTIONS`, and
   pnpm installations always failed. npm and Bun Claude Code is a native binary: it did not already read `NODE_OPTIONS`.
-  OpenCode (ACP agent) receives the same filtering; its contract was not rerun. Linux (Landlock) and Windows: not measured.
+  Those installer measurements were on macOS only.
 - **Login and quotas**: `claude auth login`, `claude auth status`, `get_usage` and the catalog (`initialize`) read by the
   app use a configuration without an engine profile, as before: the flag does not change them. The CLI (`status`,
   `usecase`, `bench`) launches its engines with the profile, now by default; `--in-place` adds the task folder to reads,
   as the app does.
 - **What the sandbox refuses, reported before the turn**:
   - Claude CLI account (`cli`) on Linux and Windows: `writable_siblings` does not exist there (`~/.claude.json` writes
-    to neighboring names that will be created). Decision: a clear refusal, never launch outside the sandbox or silently
-    make an exception. The account list shows `CLI_UNSANDBOXABLE` ("connecte un compte dans escape" (connect an account in termorcharness)), the turn refuses it
-    at startup, its instance is listed unavailable with the same reason (and is then no duplicate holder: the same
-    account signs in as one of termorcharness's own, `provider-instances.md`), and "Réglages → Sandbox" says so. On macOS, the profile opens `~/.claude`, `~/.claude.json` and its
-    neighbors (`tests/cli_sandbox.rs`, temporary HOME); the real turn using the CLI login (`tests/cli_login.rs`, ignored
-    by default) was not rerun on 08/11/2026 because it writes to `~/.claude`.
-  - OpenCode on Linux: its local server requires `Services::EngineLoopback`, which Landlock cannot enforce (it filters
-    TCP by port, never by host). Decision: refuse at startup through `loopback_unsandboxable` in `termorcharness-engine-acp`
-    (before the launcher), which says to turn off the flag to use it, with the kernel remaining isolated; never silently
-    launch outside the sandbox. OpenCode is still experimental (dev feature `acp`); not measured on a Linux machine on
-    08/11/2026 (the unit test only exercises the refusal there under Landlock).
+    to neighboring names that will be created). Since 02/12/2026 it runs in the sandbox anyway, never outside it: in
+    termorcharness's `claude-cli` with the CLI's current access token alone, renewed by the official CLI on the host
+    (`engine-accounts.md`; the former refusal `CLI_UNSANDBOXABLE` is removed). On macOS, the profile opens `~/.claude`,
+    `~/.claude.json` and its neighbors (`tests/cli_sandbox.rs`, temporary HOME); the real turn using the CLI login
+    (`tests/cli_login.rs`, ignored by default) was not rerun on 08/11/2026 because it writes to `~/.claude`.
+  - OpenCode (a kernel engine over ACP) where `loopback_status` fails: Windows (an AppContainer reaches the
+    loopback only through an exemption that needs an administrator and opens every local service), or a Linux kernel
+    whose launcher cannot give a network namespace with an ephemeral port (`--probe-loopback`), which includes every
+    machine under the partial confinement without user namespaces (`landlock_only::LOOPBACK_REFUSED`: Landlock alone
+    cannot keep an ephemeral port to the engine). Its local server requires
+    `Services::EngineLoopback`. Decision: refuse at startup through `loopback_unsandboxable` in
+    `termorcharness-engine-acp` (before the launcher), which names the missing prerequisite and says to turn off the flag
+    to use it, with the kernel remaining isolated; never silently launch outside the sandbox. On Linux it runs in its own
+    network namespace since 01/12/2026 (measured with OpenCode 2.2.6, see [Linux](linux.md)). `harness_engines` lists
+    OpenCode `enabled: false` with its `unavailable` reason, whatever its own settings say
+    (`engines::loopback_refusal`): on Windows, whose refusal no setting lifts, and on Linux while
+    `engine.sandbox` is on and the probe fails, saying to turn the flag off.
 - Neither the managed Python environment (DEV-ESC-83, owned by the kernel) nor value masking (DEV-ESC-84, on the
   harness side) uses the engine profile.

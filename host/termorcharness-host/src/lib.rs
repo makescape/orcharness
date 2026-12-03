@@ -1,7 +1,6 @@
-//! The harness as a host: in the Tauri main process as the reference schema puts it
-//! in `docs/`, in `termorcharnessd` beside the window, or in
-//! `termorcharness-server` on a machine reached over SSH. Commands in, events out; neither
-//! side of it knows about Tauri.
+//! The harness as a host: in a client's own process, in `termorcharnessd` beside it, or in
+//! `termorcharness-server` on a machine reached over SSH. Commands in, events out; it
+//! knows nothing of the client's interface.
 //!
 //! - [`hub`]: the channel and the projection of committed journal events
 //! - [`approver`]: permission cards answered in the window, refused by default
@@ -23,7 +22,6 @@
 //! - [`trust`]: the user's trust in what a project declares, read and revoked from « Réglages »
 //! - [`mcp`]: the machine's and its projects' MCP servers, for « Réglages → MCP »
 //! - [`places`]: how many turns of each engine run at once, for « Exécution et file »
-//! - [`schedules`]: ordinary tasks started at the times of `schedules.json` (flag `schedules`)
 //! - [`reset`]: factory reset admission, durable recovery, quarantine and purge
 //! - [`secret_identities`]: the values of the secret broker's identities, in the machine's vault
 //! - [`api`]: the DTOs and input checks of that surface
@@ -57,7 +55,6 @@ pub mod accounts;
 pub mod activity;
 pub mod api;
 pub mod approver;
-mod assembly;
 pub mod attachments;
 pub mod browse;
 pub mod changes;
@@ -68,7 +65,6 @@ pub mod engine_restart;
 pub mod engine_setup;
 pub mod engines;
 pub mod explorer;
-pub mod fallback;
 pub mod files;
 pub mod hub;
 pub mod install;
@@ -81,16 +77,18 @@ pub mod places;
 mod prepare;
 pub mod programs;
 pub mod providers;
-pub mod quota_wait;
 pub mod rebase;
 pub mod reset;
 pub mod rpc;
-pub mod schedules;
 pub mod secret_identities;
 pub mod session;
 mod systems;
 pub mod trust;
 pub mod workers;
+
+#[cfg(all(test, unix))]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
 
 /// Overrides the data directory (tests, a second profile).
 pub const DATA_ENV: &str = "TERMORCHARNESS_DATA";
@@ -165,25 +163,36 @@ impl HarnessHost {
         let reset = reset::gate::machine(&reset_data_dir);
         let _opening = reset.enter()?;
         reset.attach(&reset_data_dir)?;
-        // Provider homes retain the spelling supplied by the caller. Reset alone
-        // uses canonical identity, so existing bindings and public paths stay stable.
-        let data_dir = opened_data_dir;
+        // The local API keeps the spelling supplied by the caller: the CLI derives its
+        // address from the same `--data` (a pipe name on Windows, a socket path on Unix).
+        // Everything else is absolute: a relative path handed to a child (CODEX_HOME, a
+        // catalog) would be read from the child's own folder. Given absolute, it keeps
+        // its spelling (bindings and public paths stay stable); given relative, it is
+        // resolved, since a `..` it keeps may cross a folder the sandbox hides. Reset
+        // alone uses canonical identity.
+        let api_data_dir = opened_data_dir;
+        let data_dir = match api_data_dir.is_relative() {
+            true => termorcharness_sandbox::resolve_existing(&api_data_dir)
+                .map_err(|e| e.to_string())?,
+            false => api_data_dir.clone(),
+        };
         let env = std::env::var(FLAGS_ENV).ok();
         let flags = Flags::load(&data_dir, env.as_deref(), &[]).map_err(|e| e.to_string())?;
         let hub = Arc::new(Hub::default());
         let approver = Arc::new(UiApprover::new(Arc::clone(&hub), CARD_TIMEOUT));
         let mut config = HarnessConfig::new(&data_dir);
         config.flags = flags.clone();
+        config.standby_engines = engines::STANDBY;
         configure_web(&mut config);
-        // The user's rules of this machine, besides each project's: termorcharness's for
-        // every engine, and the file each agent reads natively for that engine.
+        // The user's rules of this machine, besides each project's: the file each agent
+        // reads natively for that engine, else termorcharness's.
         config.user_rules = termorcharness_core::harness::user_rules_path();
         config.native_user_rules = termorcharness_core::harness::native_user_rules();
-        // Claude Code's own memory index, read for Claude only once `claude.native_memory` is on.
-        config.native_memory = termorcharness_core::harness::native_memory_source();
         // MCP servers of `mcp.json` in the data directory and of trusted projects (DEV-ESC-64).
         config.declared_mcp = true;
+        config.native_mcp = termorcharness_core::harness::native_mcp_files();
         config.user_skills = termorcharness_core::harness::user_skills_path();
+        config.native_user_skills = termorcharness_core::harness::native_user_skills();
         // The user's declared agents, for `delegate(agent=…)` (DEV-ESC-70).
         config.user_agents = termorcharness_core::harness::user_agents_path();
         // Turns each engine may run at once, kept by « Exécution et file » (DEV-ESC-45).
@@ -203,7 +212,7 @@ impl HarnessHost {
         reset::ownership::opening(&reset_data_dir)?;
         // The back office reads the journal through it. Without it the app works the same;
         // another launch, or `termorcharness api serve`, may already hold the socket.
-        if let Err(error) = Self::start_api(&data_dir, &reset) {
+        if let Err(error) = Self::start_api(&api_data_dir, &reset) {
             eprintln!("[termorcharness] API locale non démarrée : {error}");
         }
         // The compatibility manifest online, when an address is set: nothing waits for it.
@@ -307,6 +316,9 @@ impl HarnessHost {
         let Ok(ready) = self.ready_ref() else {
             return;
         };
+        if !ready.flags.on(Flag::PythonEnv) {
+            return;
+        }
         let harness = Arc::clone(&ready.harness);
         let spawned =
             ready
@@ -330,5 +342,3 @@ impl HarnessHost {
         }
     }
 }
-
-pub mod opencode_native;

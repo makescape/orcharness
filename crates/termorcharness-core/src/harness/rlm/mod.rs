@@ -1,9 +1,7 @@
-//! Experimental REPL capabilities. The task thread owns their journal and lifecycle.
+//! Background commands of the kernel (`kernel.jobs`). The task thread owns their journal
+//! and lifecycle.
 mod jobs;
 pub(super) use jobs::shown_command;
-mod state;
-mod variables;
-pub(super) use variables::restored_note;
 
 use super::{Harness, HarnessError, Task};
 use crate::flags::Flag;
@@ -14,31 +12,11 @@ use termorcharness_store::journal::Event;
 pub(super) struct Runtime {
     pub(super) jobs: jobs::Jobs,
     pub(super) job_wait_noticed: bool,
-    pub(super) state: state::State,
-    /// In memory only: for a kernel that restarts within this session.
-    pub(super) variables: variables::Variables,
-    pub(super) query_turn: u32,
-    pub(super) query_count: u32,
-    pub(super) query_unmeasured: bool,
 }
 
 impl Harness {
-    pub fn rlm_enabled(&self) -> bool {
-        self.config.flags.on(Flag::KernelRlm)
-    }
-
-    pub(super) fn rlm_state_enabled(&self) -> bool {
-        self.config.flags.on(Flag::KernelRlmState)
-    }
-
-    /// The namespace's JSON variables, kept in memory for a kernel that restarts.
-    pub(super) fn rlm_variables_enabled(&self) -> bool {
-        self.config.flags.on(Flag::KernelRlmVariables)
-    }
-
-    /// Background commands asked for: `kernel.jobs`, or `kernel.rlm` which includes them.
     fn jobs_flag(&self) -> bool {
-        self.config.flags.on(Flag::KernelJobs) || self.rlm_enabled()
+        self.config.flags.on(Flag::KernelJobs)
     }
 
     /// `termorcharness.run` is in the kernel: asked for, and a backend whose process-tree cleanup
@@ -162,21 +140,4 @@ impl Task {
     pub fn has_rlm_jobs(&self) -> bool {
         self.rlm.jobs.active()
     }
-}
-
-pub(super) fn unknown_query_usage(events: &[termorcharness_store::journal::Event]) -> bool {
-    let measured: std::collections::HashSet<_> = events
-        .iter()
-        .filter(|event| event.kind == "kernel.query_finished" && event.payload["measured"] == true)
-        .filter_map(|event| Some((event.turn?, event.payload["id"].as_str()?)))
-        .collect();
-    events
-        .iter()
-        .filter(|event| event.kind == "kernel.query_started")
-        .any(|event| {
-            event
-                .turn
-                .zip(event.payload["id"].as_str())
-                .is_none_or(|key| !measured.contains(&key))
-        })
 }

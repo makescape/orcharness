@@ -15,10 +15,12 @@ use termorcharness_protocol::Stream;
 const OUTPUT_LIMIT: usize = 256 * 1024;
 /// Calls refused past the cell limit before the auxiliary session is stopped.
 const MAX_DENIED_AFTER_LIMIT: usize = 3;
-struct Reader {
+struct Reader<'a> {
     output: String,
+    /// The reviewer's own catalog, for `termorcharness.skill`.
+    skills: &'a crate::harness::Skills,
 }
-impl ExecHandler for Reader {
+impl ExecHandler for Reader<'_> {
     fn on_output(&mut self, _: Stream, text: &str) {
         let room = OUTPUT_LIMIT.saturating_sub(self.output.len());
         self.output.extend(text.chars().scan(0, |used, c| {
@@ -26,9 +28,12 @@ impl ExecHandler for Reader {
             (*used <= room).then_some(c)
         }));
     }
-    fn on_host_call(&mut self, method: &str, _: &Value) -> Result<Value, String> {
+    fn on_host_call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         match method {
             "env.info" => Ok(json!({"readOnly":true,"auxiliary":true})),
+            "skill.load" => {
+                crate::harness::host::load_skill(self.skills, params).map(|reply| reply.value)
+            }
             _ => Err("This read-only verification kernel has no host actions; use Python to inspect files.".into()),
         }
     }
@@ -89,9 +94,14 @@ impl Harness {
             }
         }
         self.budget_left(task)?;
+        // Confined read-only whatever the task's mode, its kernel inherits the task's
+        // folder: checked before any engine of it connects (a second app-server, its
+        // catalog written), never after.
+        let git = task.worktree.common_dir()?;
+        self.check_grants(&task.id, &task.worktree.path, &git, true)?;
         let instructions = "You are an independent read-only verifier. Use only the kernel tools. \
             Do not delegate, write files, contact services or request permissions. Report only evidence you observed.";
-        let (mut engine, reviewer) = match review {
+        let (mut engine, reviewer, skills) = match review {
             Some(config) => {
                 let instructions = if config.instructions.is_empty() {
                     instructions.to_owned()
@@ -101,11 +111,16 @@ impl Harness {
                         config.instructions
                     )
                 };
-                super::review::connect(task, parent, config, &instructions)?
+                let skills_of = |engine: &str| {
+                    self.skills_for(task, engine)
+                        .map_err(|error| EngineError(error.to_string()))
+                };
+                super::review::connect(task, parent, config, &instructions, &skills_of)?
             }
             None => (
                 parent.auxiliary(instructions)?,
                 json!({"kind":"inherit","engine":parent.id()}),
+                task.skills.clone(),
             ),
         };
         if engine.uses_native_tools() {
@@ -125,7 +140,15 @@ impl Harness {
         config.keep_outputs = false;
         config
             .helpers
-            .retain(|helper| !matches!(helper.as_str(), "say" | "web" | "rlm_variables"));
+            .retain(|helper| !matches!(helper.as_str(), "say" | "web"));
+        // The reviewer's own engine: its user skills folders and its catalog.
+        let reviewer_engine = reviewer["engine"].as_str().unwrap_or_default().to_owned();
+        self.skills_kernel(
+            &mut config,
+            &task.user_skill_roots,
+            task.engine,
+            &reviewer_engine,
+        );
         let mut kernel = KernelSupervisor::new(config);
         self.record(
             &task.id,
@@ -167,11 +190,7 @@ impl Harness {
                         "vérification interrompue".into(),
                     )));
                 }
-                let step = match self.next_budgeted(
-                    task.coordinator().unwrap_or(&task.id),
-                    engine.as_mut(),
-                    last.take(),
-                ) {
+                let step = match engine.next(last.take()).map_err(HarnessError::from) {
                     // A cut or overloaded answer leaves the session usable: the review goes on
                     // instead of ending the turn without a verdict, at most as often as a turn.
                     Err(HarnessError::Engine(error)) if engine.continuable_failure() => {
@@ -299,15 +318,11 @@ impl Harness {
                         kernel.ensure_started()?;
                         let mut reader = Reader {
                             output: String::new(),
+                            skills: &skills,
                         };
                         let result = kernel.exec(code, &mut reader)?;
-                        let (output, held) = engine_output(
-                            &result,
-                            &reader.output,
-                            false,
-                            0,
-                            &task.secrets.values(),
-                        );
+                        let (output, held) =
+                            engine_output(&result, &reader.output, false, &task.secrets.values());
                         for source in held.sources("verification") {
                             self.taint(&task.id, task.turn, &mut task.taint, source, &id)?;
                         }

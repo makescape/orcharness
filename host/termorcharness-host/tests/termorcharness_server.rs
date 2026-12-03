@@ -10,9 +10,10 @@
 //! with `--security-opt seccomp=unconfined --security-opt systempaths=unconfined` for
 //! Landlock, or without them for the fallback (`docs/agents/remote-hosts.md`).
 #![cfg(target_os = "linux")]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
 
 use serde_json::{json, Value};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -70,8 +71,7 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 /// A HOME with termorcharness's data: no Python environment to download, and the engine
-/// sandbox as `engine_sandbox` says (OpenCode, the scripted agent here, is refused
-/// under it on Landlock, as in the Linux app).
+/// sandbox as `engine_sandbox` says.
 fn home(dir: &Path, name: &str, engine_sandbox: bool) -> PathBuf {
     use termorcharness_core::flags::{write_file, Flag};
     let home = dir.join(name);
@@ -92,7 +92,7 @@ fn agent(dir: &Path, python: &Path, canary: &Path) -> PathBuf {
     )
     .unwrap();
     let script = dir.join("opencode");
-    std::fs::write(
+    executable_fixture::write(
         &script,
         format!(
             "#!/bin/sh\nexec '{}' '{FAKE}' FAKE_NAME=OpenCode FAKE_VERSION={} FAKE_TURN=code '{}' \"$@\"\n",
@@ -100,9 +100,8 @@ fn agent(dir: &Path, python: &Path, canary: &Path) -> PathBuf {
             termorcharness_engine_acp::opencode::OPENCODE_VERSION,
             format_args!("FAKE_CODE={}", code.display()),
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     script
 }
 
@@ -215,18 +214,31 @@ fn termorcharness_server_keeps_landlock_or_says_why_it_runs_without_sandbox() {
         return;
     }
     assert_eq!(status["sandbox"], "landlock", "{status}");
-    assert_eq!(status["sandboxReason"], Value::Null, "{status}");
+    // Without user namespaces, Landlock alone: said partial, with its cause. A home
+    // file is then unreadable rather than hidden.
+    let partial = status["sandboxReason"].as_str().map(str::to_owned);
+    match &partial {
+        Some(reason) => {
+            assert!(reason.contains("confinement partiel"), "{status}");
+            assert!(server.log().contains(reason.as_str()), "{}", server.log());
+        }
+        None => assert!(
+            server.log().contains("(sandbox : landlock)"),
+            "{}",
+            server.log()
+        ),
+    }
+    let canary = if partial.is_some() {
+        "CANARI PermissionError"
+    } else {
+        "CANARI FileNotFoundError"
+    };
     assert_eq!(status["engineSandbox"], true, "{status}");
-    assert!(
-        server.log().contains("(sandbox : landlock)"),
-        "{}",
-        server.log()
-    );
     window.call("server_shutdown", Value::Null).unwrap();
     drop((window, server));
 
-    // OpenCode needs the loopback, which Landlock cannot give alone: the engine sandbox
-    // off for the scripted agent, the kernel still isolated.
+    // What follows checks the kernel's confinement alone: the engine sandbox off for the
+    // scripted agent, the kernel still isolated.
     let data = home.join(".termorcharness").join("data");
     termorcharness_core::flags::write_file(
         &data,
@@ -241,7 +253,7 @@ fn termorcharness_server_keeps_landlock_or_says_why_it_runs_without_sandbox() {
     let work = folder(dir.path(), "auto");
     start(&window, "desk-esc86-auto", &work, "auto").unwrap();
     let auto = reply(&window, "desk-esc86-auto");
-    assert!(auto.contains("CANARI FileNotFoundError"), "{auto}");
+    assert!(auto.contains(canary), "{auto}");
     assert!(auto.contains("ECRIT OK"), "{auto}");
     assert!(work.join("ecrit.txt").exists());
 
@@ -249,10 +261,7 @@ fn termorcharness_server_keeps_landlock_or_says_why_it_runs_without_sandbox() {
     let plan = folder(dir.path(), "plan");
     start(&window, "desk-esc86-plan", &plan, "plan").unwrap();
     let read_only = reply(&window, "desk-esc86-plan");
-    assert!(
-        read_only.contains("CANARI FileNotFoundError"),
-        "{read_only}"
-    );
+    assert!(read_only.contains(canary), "{read_only}");
     assert!(
         read_only.contains("ECRITURE PermissionError"),
         "{read_only}"

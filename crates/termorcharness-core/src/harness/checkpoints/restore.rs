@@ -98,8 +98,10 @@ impl Harness {
         if task.worktree.base != before {
             self.follow_base(task);
         }
-        // Variables of earlier cells describe files that went back: a new kernel.
+        // Variables of earlier cells describe files that went back: a new kernel, and
+        // none of them comes back at a reopening.
         task.kernel.shutdown();
+        task.kernel.discard_state();
         // The next cell compares with the folder as it is now, not as the last cell left it.
         task.last_tree = None;
         let note = format!(
@@ -125,12 +127,7 @@ impl Harness {
         }
         payload["kernelRestarted"] = json!(true);
         payload["note"] = json!(note);
-        let epoch = self
-            .record(&task.id, None, "checkpoint.restored", payload)?
-            .seq;
-        self.invalidate_rlm_state(task, epoch)?;
-        // The kept variables describe files that went back: none in the new kernel.
-        task.rlm.variables.discard();
+        self.record(&task.id, None, "checkpoint.restored", payload)?;
         task.add_note(note);
         Ok(restored)
     }

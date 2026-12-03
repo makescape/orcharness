@@ -34,6 +34,9 @@ pub struct Entry {
     pub name: String,
     pub kind: Kind,
     pub disabled: bool,
+    /// The server's line in its file, where the source has lines (Codex's TOML): a
+    /// refusal at [`Entry::resolve`] names it.
+    pub line: Option<usize>,
 }
 
 fn strings(name: &str, key: &str, value: Option<&Value>) -> Result<Vec<String>, String> {
@@ -69,9 +72,7 @@ impl Entry {
     /// `server`, one value of `mcpServers`, checked; nothing resolved, nothing run.
     pub fn parse(name: &str, server: &Value) -> Result<Self, String> {
         if !termorcharness_mcp::valid_name(name) {
-            return Err(format!(
-                "nom de serveur invalide « {name} » (lettres, chiffres, - et _, 64 au plus)"
-            ));
+            return Err("nom de serveur invalide (lettres, chiffres, - et _, 64 au plus)".into());
         }
         let object = server
             .as_object()
@@ -101,7 +102,7 @@ impl Entry {
             let transport = match declared_type.unwrap_or("http") {
                 "http" | "streamable-http" | "streamableHttp" => TransportKind::StreamableHttp,
                 "sse" => TransportKind::Sse,
-                other => return Err(format!("{name} : type inconnu « {other} »")),
+                _ => return Err(format!("{name} : type inconnu")),
             };
             Kind::Remote {
                 transport,
@@ -117,6 +118,7 @@ impl Entry {
             name: name.to_owned(),
             kind,
             disabled,
+            line: None,
         })
     }
 
@@ -161,8 +163,16 @@ impl Entry {
 
     /// The server as `termorcharness-mcp` reaches it, its variables taken from `found`.
     pub fn resolve(&self, found: &HashMap<String, String>) -> Result<ServerSpec, String> {
+        self.spec(found).map_err(|e| match self.line {
+            Some(line) => format!("ligne {line} : {e}"),
+            None => e,
+        })
+    }
+
+    fn spec(&self, found: &HashMap<String, String>) -> Result<ServerSpec, String> {
         let mut secrets = Vec::new();
-        let mut expand = |text: &str| expand(&self.name, text, found, &mut secrets);
+        let mut expand =
+            |field: &str, text: &str| expand(&self.name, field, text, found, &mut secrets);
         let mut spec = match &self.kind {
             Kind::Stdio {
                 command,
@@ -170,13 +180,13 @@ impl Entry {
                 env,
                 network,
             } => {
-                let mut argv = vec![expand(command)?];
+                let mut argv = vec![expand("command", command)?];
                 for arg in args {
-                    argv.push(expand(arg)?);
+                    argv.push(expand("args", arg)?);
                 }
                 let env = env
                     .iter()
-                    .map(|(k, v)| Ok((k.clone(), expand(v)?)))
+                    .map(|(k, v)| Ok((k.clone(), expand("env", v)?)))
                     .collect::<Result<Vec<_>, String>>()?;
                 ServerSpec::stdio(&self.name, argv, *network)?.with_env(env)?
             }
@@ -185,16 +195,39 @@ impl Entry {
                 url,
                 headers,
             } => {
-                let url = expand(url)?;
+                let url = expand("url", url)?;
                 let headers = headers
                     .iter()
-                    .map(|(k, v)| Ok((k.clone(), expand(v)?)))
+                    .map(|(k, v)| Ok((k.clone(), expand("headers", v)?)))
                     .collect::<Result<Vec<_>, String>>()?;
                 ServerSpec::remote(&self.name, *transport, &url)
                     .map_err(|e| redact::mask(&e, &secrets))?
                     .with_headers(headers)?
             }
         };
+        // A header or a variable given to the server is a secret whatever its source,
+        // written as it is or from a variable; so is the token of an authorization
+        // scheme (`Bearer`, `Basic`, `Token`, in any case), which a server may echo
+        // alone. Only those of `redact::SHORTEST_SECRET` bytes or more are masked.
+        let given = spec.headers.iter().chain(&spec.env).map(|(_, value)| value);
+        for value in given {
+            // Surrounding blanks never hide the scheme: ` BEARER tok` is a Bearer token.
+            let token = value
+                .trim()
+                .split_once(char::is_whitespace)
+                .and_then(|(scheme, token)| {
+                    ["bearer", "basic", "token"]
+                        .iter()
+                        .any(|known| scheme.eq_ignore_ascii_case(known))
+                        .then_some(token)
+                });
+            for secret in std::iter::once(value.as_str()).chain(token) {
+                let secret = secret.trim();
+                if !secret.is_empty() && !secrets.iter().any(|s| s == secret) {
+                    secrets.push(secret.to_owned());
+                }
+            }
+        }
         spec.secrets = secrets;
         Ok(spec)
     }
@@ -236,6 +269,16 @@ impl Entry {
             Kind::Remote { .. } => Vec::new(),
         }
     }
+}
+
+/// Why a file's JSON does not read, by position only: serde's own message may quote
+/// a value of the file, which may be a secret.
+pub fn json_error(error: &serde_json::Error) -> String {
+    format!(
+        "JSON illisible ligne {}, colonne {}",
+        error.line(),
+        error.column()
+    )
 }
 
 /// The JSON of a server added from the window: `config` checked as a declaration,
@@ -284,9 +327,12 @@ fn references(text: &str) -> Vec<Reference<'_>> {
 }
 
 /// `text` with its variables replaced; each value taken from a variable joins
-/// `secrets`, a default does not.
+/// `secrets`, a default does not. A missing one names the `field`, never the
+/// variable: a token pasted where a name goes (Codex's `bearer_token_env_var`)
+/// reads as a name.
 fn expand(
     server: &str,
+    field: &str,
     text: &str,
     found: &HashMap<String, String>,
     secrets: &mut Vec<String>,
@@ -305,8 +351,7 @@ fn expand(
             (None, Some(default)) => out.push_str(default),
             (None, None) => {
                 return Err(format!(
-                    "{server} : variable {} absente sur cette machine",
-                    reference.name
+                    "{server} : {field}, variable absente sur cette machine"
                 ))
             }
         }
@@ -374,7 +419,28 @@ mod tests {
     }
 
     #[test]
-    fn variables_resolve_into_secrets_and_a_missing_one_says_its_name() {
+    fn a_scheme_after_blanks_still_gives_its_token() {
+        let entry = Entry::parse(
+            "x",
+            &json!({ "url": "https://h/mcp", "headers": { "Authorization": " BEARER tok-0123456789 " } }),
+        )
+        .unwrap();
+        let spec = entry.resolve(&vars(&[])).unwrap();
+        assert_eq!(spec.secrets, ["BEARER tok-0123456789", "tok-0123456789"]);
+    }
+
+    #[test]
+    fn a_url_with_credentials_is_refused_without_them() {
+        let entry = Entry::parse("x", &json!({ "url": "https://me:hunter2pass@h/mcp" })).unwrap();
+        let reason = entry.resolve(&vars(&[])).unwrap_err();
+        assert!(
+            reason.contains("identifiants") && !reason.contains("hunter2pass"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn variables_resolve_into_secrets_and_a_missing_one_says_its_field() {
         let entry = Entry::parse(
             "api",
             &json!({ "url": "https://h/mcp?key=${KEY}", "headers": { "Authorization": "Bearer ${TOKEN}", "X-Env": "${ENV:-prod}" } }),
@@ -385,12 +451,16 @@ mod tests {
         assert_eq!(spec.url.as_deref(), Some("https://h/mcp?key=k-1234567"));
         assert_eq!(spec.headers[0].1, "Bearer t-abcdefgh");
         assert_eq!(spec.headers[1].1, "prod");
-        assert_eq!(spec.secrets, ["k-1234567", "t-abcdefgh"]);
+        // The variables' values, then every header value whole and a Bearer's token.
+        assert_eq!(
+            spec.secrets,
+            ["k-1234567", "t-abcdefgh", "Bearer t-abcdefgh", "prod"]
+        );
         let journal = spec.journal().to_string();
         assert!(!journal.contains("k-1234567") && !journal.contains("t-abcdefgh"));
         let error = entry.resolve(&vars(&[("KEY", "k")])).unwrap_err();
         assert!(
-            error.contains("TOKEN") && error.contains("absente"),
+            error == "api : headers, variable absente sur cette machine",
             "{error}"
         );
         assert_eq!(entry.missing(&vars(&[("KEY", "k")])), ["TOKEN"]);

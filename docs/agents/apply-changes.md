@@ -19,7 +19,7 @@ Beside the known filters (below), no other key of the system configuration reach
 `core.symlinks` and `core.longpaths` stay out. They also set `core.safecrlf=false`, since git's
 warning about a line ending would read as a failed command. Applying leaves the files as the user's `git apply` would:
 a patched file takes the checkout's line endings, and one the task wrote in CRLF stays in CRLF. A task's worktree,
-checkpoints, the assembly of a plan and folders worked in place are unchanged, written and read without the system
+checkpoints and folders worked in place are unchanged, written and read without the system
 configuration: a file a task wrote in CRLF is stored so in its checkpoint, and published so, unless an attribute or the
 user's global configuration normalizes it.
 
@@ -63,16 +63,13 @@ The changes view exposes an optional `applyRecovery` while an intent has no rece
 files to both stored trees and reports `before`, `after` or `uncertain`, the checkpoint and the available action.
 This read does not apply the patch or write a receipt; the next apply request reconciles under the project lock.
 
-For a worker admitted by an automatic plan, the requested checkpoint must also be the exact checkpoint accepted by
-the coordinator for that attempt. Its most recent `verification.finished` must report `verified` for the same Git
-tree, with the tree unchanged during the checks. Verification uses a strict snapshot: an unreadable file, a dirty
-submodule or a worktree changing during capture stops the verification. The existing `runtime.verify` configuration
-and its independent reviewer determine whether a verification can be marked `verified`. A later checkpoint with a
-different tree needs new verification and acceptance before it can be applied.
+Automatic plans were removed on 01/12/2026. Applying the changes of a coordinator or worker whose journal declared
+one is refused: their acceptance evidence is no longer checked, so they are never applied. A receipt is still completed
+for changes already applied before a stop, even for such a plan, while any new apply stays refused.
 
 Attachment paths are excluded from new snapshots by host-owned Git pathspecs, including the Unicode long-s aliases
 that case-insensitive APFS resolves to the reserved directory. The exclusions are fixed before Git starts and do not
-depend on enumerating the mutable worktree. Applying, combining or publishing an
+depend on enumerating the mutable worktree. Applying or publishing an
 older change containing `.termorcharness-attachments` is refused before its effects, including when its ignore file is absent.
 If a legacy base already tracks that directory, creating a new checkpoint is refused with an explicit error; existing
 files stay in place, and the project index must be corrected before checkpointing can resume.

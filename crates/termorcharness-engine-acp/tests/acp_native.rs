@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use termorcharness_core::engine::{Engine, EngineStep, ModelChoice, ToolResult};
 use termorcharness_core::permissions::PermissionMode;
+use termorcharness_engine_acp::native::agy::{AGY, AGY_VERSION};
 use termorcharness_engine_acp::native::{self, NativeAcpEngine};
 use termorcharness_engine_acp::{no_env, AcpAgent, AcpConfig};
 
@@ -114,6 +115,54 @@ fn said(steps: &[EngineStep]) -> String {
             _ => None,
         })
         .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agy_keeps_its_linux_profile_environment_and_safe_node_options() {
+    const TEST: &str = "agy_keeps_its_linux_profile_environment_and_safe_node_options";
+    const DBUS: &str = "unix:path=/tmp/termorcharness-test-dbus";
+    const RUNTIME: &str = "/tmp/termorcharness-test-runtime";
+    if std::env::var("DBUS_SESSION_BUS_ADDRESS").as_deref() != Ok(DBUS) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env("DBUS_SESSION_BUS_ADDRESS", DBUS)
+            .env("XDG_RUNTIME_DIR", RUNTIME)
+            .env("NODE_OPTIONS", "--use-system-ca")
+            .env("NODE_EXTRA_CA_CERTS", "/tmp/termorcharness-test-ca.pem")
+            .env("NODE_PATH", "/tmp/termorcharness-test-modules")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    use termorcharness_engine_acp::native::agy::AGY;
+    let run = Run::new();
+    let mut config = run.config(&[
+        format!("FAKE_NAME={}", AGY.agent_name),
+        format!("FAKE_VERSION={}", AGY.version),
+    ]);
+    config.agent = &AGY;
+    config.accepted_versions = vec![AGY.version.to_owned()];
+    let script = format!(
+        r#"
+        test "${{DBUS_SESSION_BUS_ADDRESS:-}}" = '{DBUS}' &&
+        test "${{XDG_RUNTIME_DIR:-}}" = '{RUNTIME}' &&
+        test "${{NODE_OPTIONS:-}}" = '--use-system-ca' &&
+        test "${{NODE_EXTRA_CA_CERTS:-}}" = '/tmp/termorcharness-test-ca.pem' &&
+        test -z "${{NODE_PATH+x}}" || exit 1
+        exec "$@"
+        "#
+    );
+    config.program.splice(
+        ..0,
+        ["/bin/sh".into(), "-c".into(), script.into(), "agy".into()],
+    );
+    let engine = NativeAcpEngine::connect(config, None, Duration::from_secs(30)).unwrap();
+    let withheld = engine.withheld_env();
+    assert!(withheld.iter().any(|name| name == "NODE_PATH"));
+    assert!(!withheld.iter().any(|name| name == "NODE_OPTIONS"));
 }
 
 #[test]
@@ -327,4 +376,79 @@ fn a_stop_kills_what_its_own_tools_started() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(engine.exited().is_some());
+}
+
+/// A 1x1 PNG, as a user joins it.
+fn capture() -> termorcharness_core::image::ToolImage {
+    let png = termorcharness_core::image::decode_base64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    )
+    .unwrap();
+    termorcharness_core::image::ToolImage::check(png, "capture.png").unwrap()
+}
+
+#[test]
+fn an_agent_that_takes_images_gets_them_after_the_text() {
+    let run = Run::new();
+    let config = run.config(&["FAKE_TURN=reply".into(), "FAKE_IMAGES=1".into()]);
+    let mut engine = NativeAcpEngine::connect(config, None, Duration::from_secs(30)).unwrap();
+    engine.set_cwd(run.task.clone());
+    let image = capture();
+    engine.attach_images(vec![image.clone()]).unwrap();
+    let (steps, error) = turn(&mut engine, true);
+    assert_eq!(error, None);
+    assert!(steps.iter().any(
+        |step| matches!(step, EngineStep::Event { kind, payload } if kind == "user_images"
+            && payload["images"][0]["sha256"] == image.sha256.as_str())
+    ));
+    let prompt = std::fs::read_to_string(&run.log)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|entry| entry["got"]["method"] == "session/prompt")
+        .expect("session/prompt")["got"]["params"]["prompt"]
+        .clone();
+    let blocks = prompt.as_array().unwrap();
+    assert_eq!(
+        blocks[blocks.len() - 2],
+        json!({ "type": "text", "text": "go" })
+    );
+    assert_eq!(
+        blocks[blocks.len() - 1],
+        json!({ "type": "image", "mimeType": "image/png", "data": image.base64() })
+    );
+}
+
+#[test]
+fn an_agent_that_does_not_take_images_refuses_them_naming_the_capability() {
+    let run = Run::new();
+    let mut engine = run.engine("reply");
+    let error = engine.attach_images(vec![capture()]).unwrap_err();
+    assert_eq!(
+        error.0,
+        "Agent natif ne prend pas d’image jointe à un message (son initialize n’annonce pas \
+         promptCapabilities.image)"
+    );
+    engine.attach_images(Vec::new()).unwrap();
+}
+
+/// The candidate program (`TERMORCHARNESS_AGY`, which `validate-engine agy` sets) answers
+/// `initialize` as Antigravity, in the version under test
+/// (`TERMORCHARNESS_AGY_CONTRACT_VERSION`, else `AGY_VERSION`). No account needed. Without a
+/// candidate it is skipped, failed under `TERMORCHARNESS_CONTRACT_REQUIRED=1`.
+#[test]
+fn the_candidate_answers_initialize_as_agy() {
+    let Some(program) = std::env::var_os("TERMORCHARNESS_AGY") else {
+        termorcharness_sandbox::testing::skip(
+            "TERMORCHARNESS_AGY absent : donner le programme agy à valider",
+        );
+        return;
+    };
+    let version =
+        std::env::var("TERMORCHARNESS_AGY_CONTRACT_VERSION").unwrap_or_else(|_| AGY_VERSION.into());
+    let dir = tempfile::tempdir().unwrap();
+    let config = AcpConfig::new(&AGY, dir.path()).with_program(program, vec![version]);
+    if let Err(refused) = NativeAcpEngine::connect(config, None, Duration::from_secs(60)) {
+        panic!("{}", refused.0);
+    }
 }

@@ -28,12 +28,7 @@ pub const ALLOWED_CODE_MODE_TOOLS: &[&str] = &[
     // Workers and their plan (DEV-ESC-71, DEV-ESC-72), when the task can run them: served
     // only if announced (`Capabilities::offers`).
     "spawn_task",
-    "list_worker_projects",
-    "propose_schedule",
     "plan_tasks",
-    "send_task",
-    "ask_coordinator",
-    "answer",
     "wait",
     "result",
     // Fails with "No usable execution environment": threads get `environments: []`.
@@ -241,31 +236,25 @@ mod tests {
     }
 
     #[test]
-    fn mail_is_a_known_code_mode_tool_but_only_offered_with_its_flag() {
+    fn the_removed_coordination_tools_are_unknown_to_code_mode() {
         let set = ToolSet::from_item(&item(json!([functions(&[
             "run_code",
-            "send_task",
-            "ask_coordinator",
-            "answer"
+            "spawn_task",
+            "plan_tasks",
+            "wait",
+            "result"
         ])])))
         .unwrap();
         assert_eq!(set.check(), Ok(()));
-        for mail in [false, true] {
-            let caps = termorcharness_core::engine::Capabilities {
-                workers: true,
-                mail,
-                ..Default::default()
-            };
-            assert_eq!(caps.offers("send_task"), mail);
-            assert_eq!(caps.offers("answer"), mail);
-            assert!(!caps.offers("ask_coordinator"));
-            let worker = termorcharness_core::engine::Capabilities {
-                workers: false,
-                ask: true,
-                ..caps
-            };
-            assert_eq!(worker.offers("ask_coordinator"), mail);
-            assert!(!worker.offers("answer"));
+        for removed in [
+            "send_task",
+            "ask_coordinator",
+            "answer",
+            "list_worker_projects",
+        ] {
+            let set =
+                ToolSet::from_item(&item(json!([functions(&["run_code", removed])]))).unwrap();
+            assert!(set.check().is_err(), "{removed}");
         }
     }
 

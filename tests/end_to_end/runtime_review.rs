@@ -24,232 +24,6 @@ fn enable(h: &termorcharness::Harness, task: &mut termorcharness::Task) {
 }
 
 #[test]
-fn automatic_plan_coordinator_cannot_apply_a_candidate_changed_after_verification() {
-    use crate::workers::{coordinator, eventually, setup_with, tool, write};
-    use serde_json::json;
-    use termorcharness::harness::{WorkerSource, WorkerState};
-
-    let Some(at) = setup_with(|config| {
-        config.flags =
-            termorcharness::flags::Flags::load(&config.data_dir, Some("plan.auto-advance"), &[])
-                .unwrap();
-    }) else {
-        return;
-    };
-    let id = "candidate-after-review";
-    let mut task = coordinator(&at, id);
-    let mut plan = ScriptedEngine::new(vec![tool(
-        "plan",
-        "plan_tasks",
-        json!({"tasks":[
-            {"id":"a", "title":"a", "prompt":write("one.txt", "one\n")}
-        ]}),
-    )]);
-    at.harness.run_turn(&mut task, "Plan", &mut plan).unwrap();
-    eventually("worker finished", || {
-        at.workers.state("candidate-after-review-w1") == WorkerState::Idle
-    });
-    at.harness.advance_automatic_plans(&task).unwrap();
-
-    enable(&at.harness, &mut task);
-    at.harness
-        .configure_review(
-            &task,
-            &ReviewConfig {
-                trigger: ReviewTrigger::Always,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let mut actor = Runtime::new(
-        r#"{"status":"ready","summary":"checked"}"#,
-        &["open('one.txt', 'w', newline='').write('one\\n')"],
-    );
-    assert_eq!(
-        at.harness
-            .run_turn(&mut task, "Integrate and verify", &mut actor)
-            .unwrap()
-            .completion,
-        Some(CompletionStatus::Verified)
-    );
-    // The same bytes and a valid verification do not establish that the
-    // accepted worker checkpoint was assembled.
-    assert!(at
-        .harness
-        .apply_changes(id)
-        .unwrap_err()
-        .to_string()
-        .contains("filiation"));
-    let proposal = at.harness.propose_plan_assembly(&mut task, "p1").unwrap();
-    at.harness
-        .materialize_plan_assembly(&mut task, &proposal)
-        .unwrap();
-    assert!(at
-        .harness
-        .apply_changes(id)
-        .unwrap_err()
-        .to_string()
-        .contains("filiation"));
-    let mut actor = Runtime::new(r#"{"status":"ready","summary":"verified assembly"}"#, &[]);
-    assert_eq!(
-        at.harness
-            .run_turn(&mut task, "Verify assembly", &mut actor)
-            .unwrap()
-            .completion,
-        Some(CompletionStatus::Verified)
-    );
-
-    at.harness
-        .configure_runtime(
-            &mut task,
-            RuntimeOptions {
-                verify: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    at.harness
-        .run_turn(
-            &mut task,
-            "Change after review",
-            &mut ScriptedEngine::from_cells(&[
-                "open('one.txt', 'w', newline='').write('changed\\n')",
-            ]),
-        )
-        .unwrap();
-    assert!(at
-        .harness
-        .apply_changes(id)
-        .unwrap_err()
-        .to_string()
-        .contains("arbre exact"));
-    assert!(!at.repo.join("one.txt").exists());
-
-    enable(&at.harness, &mut task);
-    let mut actor = Runtime::new(
-        r#"{"status":"ready","summary":"checked again"}"#,
-        &["open('one.txt', 'w', newline='').write('one\\n')"],
-    );
-    assert_eq!(
-        at.harness
-            .run_turn(&mut task, "Restore and verify", &mut actor)
-            .unwrap()
-            .completion,
-        Some(CompletionStatus::Verified)
-    );
-    at.harness.apply_changes(id).unwrap();
-    assert_eq!(
-        std::fs::read_to_string(at.repo.join("one.txt")).unwrap(),
-        "one\n"
-    );
-    at.harness.close_task(task).unwrap();
-}
-
-#[test]
-fn sequential_plans_require_verification_of_the_complete_assembled_tree() {
-    use crate::workers::{coordinator, eventually, setup_with, tool, write};
-    use serde_json::json;
-    use termorcharness::harness::{WorkerSource, WorkerState};
-
-    let Some(at) = setup_with(|config| {
-        config.flags =
-            termorcharness::flags::Flags::load(&config.data_dir, Some("plan.auto-advance"), &[])
-                .unwrap();
-    }) else {
-        return;
-    };
-    let id = "candidate-sequential-review";
-    let mut task = coordinator(&at, id);
-    for (node, file, number) in [("one", "one.txt", 1), ("two", "two.txt", 2)] {
-        let mut engine = ScriptedEngine::new(vec![tool(
-            node,
-            "plan_tasks",
-            json!({"tasks":[
-                {"id":node,"title":node,"prompt":write(file, node)}
-            ]}),
-        )]);
-        at.harness.run_turn(&mut task, "Plan", &mut engine).unwrap();
-        let worker = format!("{id}-w{number}");
-        eventually("worker finished", || {
-            at.workers.state(&worker) == WorkerState::Idle
-        });
-        at.harness.advance_automatic_plans(&task).unwrap();
-    }
-    let proposal = at.harness.propose_plan_assembly(&mut task, "p2").unwrap();
-    at.harness
-        .materialize_plan_assembly(&mut task, &proposal)
-        .unwrap();
-    assert!(at.harness.apply_changes(id).is_err());
-    enable(&at.harness, &mut task);
-    at.harness
-        .configure_review(
-            &task,
-            &ReviewConfig {
-                trigger: ReviewTrigger::Always,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let mut actor = Runtime::new(r#"{"status":"ready","summary":"verified assembly"}"#, &[]);
-    assert_eq!(
-        at.harness
-            .run_turn(&mut task, "Verify", &mut actor)
-            .unwrap()
-            .completion,
-        Some(CompletionStatus::Verified)
-    );
-    // A changed earlier accepted result invalidates the whole verified manifest.
-    let events = at.harness.journal().task_events(id).unwrap();
-    let first = events
-        .iter()
-        .find(|event| {
-            event.kind == "plan.node"
-                && event.payload["plan"] == "p1"
-                && event.payload["state"] == "done"
-        })
-        .unwrap();
-    let second = events
-        .iter()
-        .find(|event| {
-            event.kind == "plan.node"
-                && event.payload["plan"] == "p2"
-                && event.payload["state"] == "done"
-        })
-        .unwrap();
-    let mut changed = first.payload.clone();
-    changed["accepted"]["commit"] = second.payload["accepted"]["commit"].clone();
-    let db = rusqlite::Connection::open(at.data.join("journal.sqlite3")).unwrap();
-    db.execute(
-        "UPDATE events SET payload = ?1 WHERE seq = ?2",
-        rusqlite::params![changed.to_string(), first.seq],
-    )
-    .unwrap();
-    assert!(at
-        .harness
-        .apply_changes(id)
-        .unwrap_err()
-        .to_string()
-        .contains("filiation"));
-    db.execute(
-        "UPDATE events SET payload = ?1 WHERE seq = ?2",
-        rusqlite::params![first.payload.to_string(), first.seq],
-    )
-    .unwrap();
-    at.harness.apply_changes(id).unwrap();
-    assert_eq!(
-        std::fs::read_to_string(at.repo.join("one.txt")).unwrap(),
-        "one"
-    );
-    assert_eq!(
-        std::fs::read_to_string(at.repo.join("two.txt")).unwrap(),
-        "two"
-    );
-    at.workers.stop(&format!("{id}-w1"));
-    at.workers.stop(&format!("{id}-w2"));
-    at.harness.close_task(task).unwrap();
-}
-
-#[test]
 fn a_check_that_changes_the_tree_cannot_verify_the_candidate() {
     if python().is_none() {
         return;
@@ -611,4 +385,175 @@ fn review_configuration_rejects_unknown_fields_and_unsafe_limits() {
     }
     .validate()
     .is_err());
+}
+
+/// A reviewer whose engine plays one cell, then says it is ready.
+struct CellReviewer(String);
+impl AgentSource for CellReviewer {
+    fn home_engine(&self) -> &str {
+        "runtime-test"
+    }
+    fn engines(&self) -> Vec<String> {
+        vec!["codex".into()]
+    }
+    fn connect(
+        &self,
+        _: &str,
+        _: &Path,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<Box<dyn Engine>, String> {
+        let actor = ScriptedEngine::new(vec![
+            EngineStep::UseTool {
+                id: "skills".into(),
+                name: "run_code".into(),
+                input: serde_json::json!({ "code": self.0 }),
+            },
+            EngineStep::Say {
+                text: r#"{"status":"ready","summary":"checked"}"#.into(),
+            },
+        ]);
+        Ok(Box::new(Other {
+            actor,
+            choices: Arc::default(),
+        }))
+    }
+}
+
+/// A declared reviewer that lists its skills loads those only in its kernel, as its
+/// instructions list them: `notes` is refused.
+#[test]
+fn a_declared_reviewer_loads_only_the_skills_it_lists() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let write = |path: &str, text: &str| {
+        let path = repo.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        ".termorcharness/agents/reviewer.md",
+        "---\nname: reviewer\ndescription: Reviews.\nmodel: codex:strong\nskills: [review]\n---\nREVIEW\n",
+    );
+    for name in ["review", "notes"] {
+        write(
+            &format!(".claude/skills/{name}/SKILL.md"),
+            &format!("---\nname: {name}\ndescription: The {name} skill.\n---\nDo it.\n"),
+        );
+    }
+    for args in [
+        &["add", "."][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "r",
+        ],
+    ] {
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut task = h.create_task(&repo, "listed-review", "HEAD").unwrap();
+    enable(&h, &mut task);
+    let cell =
+        "for name in ['review', 'notes']:\n    try:\n        termorcharness.skill(name)\n        \
+                print('loaded', name)\n    except Exception:\n        print('refused', name)\n";
+    task.set_agents(Arc::new(CellReviewer(cell.into())));
+    h.settle_trust(&mut task).unwrap();
+    h.load_skills(&mut task).unwrap();
+    h.load_agents(&mut task).unwrap();
+    h.configure_review(
+        &task,
+        &ReviewConfig {
+            trigger: ReviewTrigger::Always,
+            reviewer: Reviewer::Agent {
+                name: "reviewer".into(),
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut actor = Runtime::new(r#"{"status":"ready","summary":"parent"}"#, &[]);
+    h.run_turn(&mut task, "Review", &mut actor).unwrap();
+    let events = h.journal().task_events(&task.id).unwrap();
+    let output: String = events
+        .iter()
+        .filter(|e| e.kind == "runtime.auxiliary_result")
+        .map(|e| e.payload.to_string())
+        .collect();
+    assert!(output.contains("loaded review"), "{output}");
+    assert!(
+        output.contains("refused notes") && !output.contains("loaded notes"),
+        "{output}"
+    );
+    h.close_task(task).unwrap();
+}
+
+/// A reviewer on Codex whose own user rules file does not read is refused with that
+/// error, as `delegate` refuses such a sub-agent, rather than reviewing with another file.
+#[test]
+fn a_reviewer_whose_own_rules_file_does_not_read_is_refused_with_its_error() {
+    if python().is_none() || termorcharness::sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let codex = dir.path().join("codex/AGENTS.md");
+    std::fs::create_dir_all(&codex).unwrap();
+    let mut config = termorcharness::HarnessConfig::new(dir.path().join("data"));
+    config.native_user_rules = vec![termorcharness::harness::NativeUserRules {
+        audience: termorcharness::harness::Audience::Codex,
+        candidates: vec![codex],
+    }];
+    let h = termorcharness::Harness::open(
+        config,
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let mut task = h.create_task(&repo, "rules-review", "HEAD").unwrap();
+    enable(&h, &mut task);
+    task.set_agents(Arc::new(CellReviewer("print(1)".into())));
+    h.configure_review(
+        &task,
+        &ReviewConfig {
+            trigger: ReviewTrigger::Always,
+            reviewer: Reviewer::Engine {
+                engine: "codex".into(),
+                model: None,
+                effort: None,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut actor = Runtime::new(r#"{"status":"ready","summary":"parent"}"#, &[]);
+    let error = h
+        .run_turn(&mut task, "Review", &mut actor)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("relecteur") && error.contains("illisibles"),
+        "{error}"
+    );
+    let events = h.journal().task_events(&task.id).unwrap();
+    assert!(!events.iter().any(|e| e.kind == "runtime.auxiliary_started"));
+    h.close_task(task).unwrap();
 }

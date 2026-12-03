@@ -24,17 +24,27 @@ pub mod engine;
 // Answered by the bridge, which only serves on Unix (`bridge::Bridge::start`).
 #[cfg_attr(not(unix), allow(dead_code))]
 mod mcp;
+#[cfg(feature = "agy")]
 pub mod native;
 pub mod opencode;
 pub mod rpc;
 pub mod setup;
 
+#[cfg(all(test, unix))]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
+
 pub use termorcharness_sandbox::EngineSandbox;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+use termorcharness_core::engine_env;
+
+/// Whether this build compiles the native ACP agents ([`native`], feature `agy`), whose
+/// modules then count in the contracts of this crate.
+pub const NATIVE: bool = cfg!(feature = "agy");
 
 /// The ACP version termorcharness speaks (`protocolVersion` of `initialize`).
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -64,31 +74,36 @@ pub struct AcpAgent {
     pub version: &'static str,
     /// Its own variables, given its folder in the data directory, whose subfolders it
     /// creates: where it keeps its configuration, login and data, and what keeps it on
-    /// termorcharness's tools. Set after the inherited ones of the engines are removed.
+    /// termorcharness's tools. Set on top of the launch environment.
     pub env: fn(&Path) -> std::io::Result<AgentEnv>,
-    /// It talks to a server of its own on the loopback: under the engine sandbox it may
-    /// listen on a local port and connect to any (`Services::EngineLoopback`).
+    /// It talks to a server of its own on the loopback: under the engine sandbox it gets
+    /// `Services::EngineLoopback` (Seatbelt: the machine's loopback; Linux: a network
+    /// namespace of its own, the machine's ports of [`AcpConfig::loopback_ports`] forwarded).
     pub loopback: bool,
     /// What termorcharness does for it outside its sessions: install it, read its version, and
     /// its providers' connections ([`setup`]); `None`: nothing, its user does it.
     pub setup: Option<&'static setup::AgentSetup>,
 }
 
-/// Whether this machine's backend can give an agent the loopback alone
-/// (`Services::EngineLoopback`): Seatbelt can; Landlock filters TCP by port, never
-/// by host, so it would open those ports to every host. Never unsandboxed instead.
+/// Whether this machine's backend can give an agent a loopback under the engine
+/// sandbox (`Services::EngineLoopback`): Seatbelt can; Linux can when its launcher
+/// gives a network namespace of its own (`loopback_status`); an AppContainer never
+/// can. Never unsandboxed instead.
 pub fn loopback_confinable() -> bool {
-    termorcharness_sandbox::backend() != Some(termorcharness_sandbox::LANDLOCK)
+    termorcharness_sandbox::loopback_status().is_ok()
 }
 
 /// The refusal of an agent with a local server ([`AcpAgent::loopback`]) where
-/// [`loopback_confinable`] is false: what to do about it, in the user's language.
+/// [`loopback_confinable`] is false: the missing prerequisite and what to do, in the
+/// user's language.
 pub fn loopback_unsandboxable(agent: &str) -> String {
+    let missing = termorcharness_sandbox::loopback_status()
+        .err()
+        .unwrap_or("boucle locale du sandbox indisponible");
     format!(
-        "{agent} ne tourne pas sous le sandbox du moteur sous Linux : son serveur local demande la \
-         boucle locale, que Landlock ne sait pas ouvrir sans ouvrir les mêmes ports vers tous les \
-         hôtes. Pour l'utiliser ici, coupe le flag engine.sandbox (Réglages → Sandbox dit comment) : \
-         le kernel reste isolé."
+        "{agent} ne tourne pas sous le sandbox du moteur ici : son serveur local demande une \
+         boucle locale confinée, refusée sur cette machine ({missing}). Pour l'utiliser ici, \
+         coupe le flag engine.sandbox (Réglages → Sandbox dit comment) : le kernel reste isolé."
     )
 }
 
@@ -148,6 +163,10 @@ pub struct AcpConfig {
     pub extra_instructions: Option<String>,
     /// Flag `engine.sandbox`: the agent runs under the engine profile.
     pub sandbox: Option<EngineSandbox>,
+    /// For an agent with a local server under the engine sandbox on Linux: the
+    /// machine's local ports it reaches, beside those of its configuration
+    /// ([`opencode::local_ports`], read when it starts).
+    pub loopback_ports: Vec<u16>,
     /// `initialize`, `session/new` and the other requests outside a turn.
     pub request_timeout: Duration,
     /// Model chosen in the composer; `None` keeps the agent's.
@@ -173,6 +192,7 @@ impl AcpConfig {
             rules: None,
             extra_instructions: None,
             sandbox: None,
+            loopback_ports: Vec::new(),
             request_timeout: Duration::from_secs(30),
             model: None,
             accepted_versions: vec![agent.version.to_owned()],
@@ -208,7 +228,7 @@ impl AcpConfig {
             .program
             .split_first()
             .ok_or_else(|| std::io::Error::other("programme de l’agent ACP vide"))?;
-        let mut command = match &self.sandbox {
+        let (mut command, sandbox_tmp) = match &self.sandbox {
             Some(sandbox) => {
                 if self.agent.loopback && !loopback_confinable() {
                     return Err(std::io::Error::other(loopback_unsandboxable(
@@ -223,69 +243,198 @@ impl AcpConfig {
                 let mut profile = sandbox.profile(&binary, std::slice::from_ref(&self.work_dir));
                 if self.agent.loopback {
                     profile.services = termorcharness_sandbox::Services::EngineLoopback;
+                    profile.loopback_ports = self.loopback_ports.clone();
+                    if self.agent.id == opencode::OPENCODE.id {
+                        profile
+                            .loopback_ports
+                            .extend(opencode::local_ports(&self.work_dir));
+                    }
                 }
-                let mut command = termorcharness_sandbox::command(&binary, leading, &profile)
+                let command = termorcharness_sandbox::command(&binary, leading, &profile)
                     .map_err(std::io::Error::other)?;
-                command.env("TMPDIR", &tmp);
-                termorcharness_sandbox::set_home(&mut command, &self.work_dir, &tmp);
-                command
+                (command, Some(tmp))
             }
             None => {
                 let mut command = Command::new(program);
                 command.args(leading);
-                command
+                (command, None)
             }
         };
-        self.prepare(&mut command)?;
+        self.prepare(&mut command, sandbox_tmp.as_deref())?;
+        self.apply_vault_env(&mut command)?;
         Ok(command)
     }
 
     /// What every command of the agent gets, a session or not ([`setup`]): its folder as
-    /// working directory, the login shell's PATH, its own variables and none of the
-    /// engines' nor termorcharness's.
-    fn prepare(&self, command: &mut Command) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.work_dir)?;
-        termorcharness_platform::restrict_dir(&self.work_dir)?;
-        // A program installed by npm needs `node` from the login shell's PATH.
-        command
-            .current_dir(&self.work_dir)
-            .env("PATH", termorcharness_platform::shell_path::login_path());
-        // Like a kernel in full access: nothing of the engines' logins nor of termorcharness's.
-        for (key, _) in std::env::vars_os() {
-            if termorcharness_kernel::is_engine_variable(&key) {
-                command.env_remove(key);
-            }
+    /// working directory, the login shell's PATH and an explicit environment.
+    fn prepare(&self, command: &mut Command, sandbox_tmp: Option<&Path>) -> std::io::Result<()> {
+        apply_inherited_env(command);
+        command.current_dir(&self.work_dir);
+        if let Some(tmp) = sandbox_tmp {
+            command.env("TMPDIR", tmp);
+            termorcharness_sandbox::set_home(command, &self.work_dir, tmp);
         }
-        // Nor what loads code into its launcher (an agent installed by npm runs on `node`).
-        termorcharness_core::engine_env::withhold(command);
-        for (key, value) in (self.agent.env)(&self.work_dir)? {
-            command.env(key, value);
-        }
-        for (key, value) in &self.env {
-            command.env(key, value);
-        }
-        self.secret_env
-            .apply(command, &["OPENROUTER_API_KEY"])
-            .map_err(std::io::Error::other)?;
+        command.envs(self.setup_agent_env()?);
         Ok(())
     }
+
+    fn setup_agent_env(&self) -> std::io::Result<AgentEnv> {
+        std::fs::create_dir_all(&self.work_dir)?;
+        termorcharness_platform::restrict_dir(&self.work_dir)?;
+        let mut env = (self.agent.env)(&self.work_dir)?;
+        env.extend_from_slice(&self.env);
+        Ok(env)
+    }
+
+    fn apply_vault_env(&self, command: &mut Command) -> std::io::Result<()> {
+        self.secret_env
+            .apply(command, &["OPENROUTER_API_KEY"])
+            .map_err(std::io::Error::other)
+    }
+}
+
+const INHERITED_ENV: &[&str] = &[
+    "LANG",
+    "LC_ALL",
+    "LC_ADDRESS",
+    "LC_COLLATE",
+    "LC_CTYPE",
+    "LC_IDENTIFICATION",
+    "LC_MEASUREMENT",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NAME",
+    "LC_NUMERIC",
+    "LC_PAPER",
+    "LC_TELEPHONE",
+    "LC_TIME",
+    "TZ",
+    "TERM",
+    "COLORTERM",
+    // A network that needs a proxy or its own certificate authority.
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "CURL_CA_BUNDLE",
+    "NODE_OPTIONS",
+    #[cfg(target_os = "macos")]
+    "__CF_USER_TEXT_ENCODING",
+    #[cfg(windows)]
+    "SystemRoot",
+    #[cfg(windows)]
+    "windir",
+    #[cfg(windows)]
+    "ComSpec",
+    #[cfg(windows)]
+    "PATHEXT",
+];
+
+/// Starts an ACP command from an empty environment and adds only shared launch variables.
+/// Callers add the agent's profile or private probe folders afterwards.
+pub fn apply_inherited_env(command: &mut Command) {
+    // A program installed by npm needs `node` from the login shell's PATH.
+    command
+        .env_clear()
+        .env("PATH", termorcharness_platform::shell_path::login_path());
+    for &name in INHERITED_ENV {
+        if let Some(value) =
+            std::env::var_os(name).filter(|value| engine_env::passes(name.as_ref(), value))
+        {
+            command.env(name, value);
+        }
+    }
+}
+
+fn same_env_name(a: &OsStr, b: &OsStr) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+/// Report the launcher variables tracked by the journal using the environment sent at spawn.
+fn withheld_env(command: &Command) -> Vec<String> {
+    let mut names: Vec<_> = std::env::vars_os()
+        .filter(|(name, value)| {
+            (same_env_name(name, OsStr::new("NODE_OPTIONS")) || !engine_env::passes(name, value))
+                && !command
+                    .get_envs()
+                    .any(|(key, set)| same_env_name(key, name) && set == Some(value.as_os_str()))
+        })
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Withheld from the engine (DEV-ESC-97): the variable is removed, not passed.
-    fn withheld(command: &std::process::Command, name: &str) -> bool {
-        command.get_envs().any(|(k, v)| k == name && v.is_none())
+    #[cfg(unix)]
+    #[test]
+    fn agent_commands_do_not_inherit_secrets_or_launcher_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AcpConfig::new(&AGENT, dir.path());
+        let args = [
+            "-c",
+            r#"test -z "${ACP_TEST_UNRELATED_API_TOKEN+x}" && test -z "${NODE_PATH+x}""#,
+        ];
+        config.program = ["/bin/sh"]
+            .into_iter()
+            .chain(args)
+            .map(Into::into)
+            .collect();
+        let variables = [
+            ("ACP_TEST_UNRELATED_API_TOKEN", "dummy"),
+            ("NODE_PATH", "/outside/node_modules"),
+        ];
+        let previous = variables.map(|(name, value)| {
+            let previous = std::env::var_os(name);
+            std::env::set_var(name, value);
+            (name, previous)
+        });
+        let results = [config.command(), config.side_command(&args)]
+            .map(|command| command.and_then(|mut command| command.status()));
+        for (name, value) in previous {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+        for result in results {
+            assert!(result.unwrap().success());
+        }
     }
 
     #[test]
-    fn an_agent_never_gets_what_loads_code_into_node() {
-        std::env::set_var("NODE_PATH", "/outside/node_modules");
+    fn agent_commands_keep_the_login_path_and_allowlisted_variables() {
         let dir = tempfile::tempdir().unwrap();
         let config = AcpConfig::new(&AGENT, dir.path());
-        assert!(withheld(&config.command().unwrap(), "NODE_PATH"));
+        let previous = std::env::var_os("LC_TIME");
+        std::env::set_var("LC_TIME", "C");
+        let commands = [config.command(), config.side_command(&["--version"])];
+        match previous {
+            Some(value) => std::env::set_var("LC_TIME", value),
+            None => std::env::remove_var("LC_TIME"),
+        }
+        let path = termorcharness_platform::shell_path::login_path();
+        for command in commands {
+            let command = command.unwrap();
+            let env: std::collections::HashMap<_, _> = command.get_envs().collect();
+            assert_eq!(env[std::ffi::OsStr::new("PATH")], Some(path.as_os_str()));
+            assert_eq!(env[std::ffi::OsStr::new("LC_TIME")], Some("C".as_ref()));
+        }
     }
 
     static AGENT: AcpAgent = AcpAgent {
@@ -341,13 +490,17 @@ mod tests {
         config.sandbox = Some(EngineSandbox::default());
         assert_eq!(
             loopback_confinable(),
-            termorcharness_sandbox::backend() != Some(termorcharness_sandbox::LANDLOCK)
+            termorcharness_sandbox::loopback_status().is_ok()
         );
         let refusal = loopback_unsandboxable("Essai");
         assert!(refusal.contains("engine.sandbox"), "{refusal}");
+        if let Err(missing) = termorcharness_sandbox::loopback_status() {
+            assert!(refusal.contains(missing), "{refusal}");
+        }
         let result = config.command().map(drop).map_err(|e| e.to_string());
         if loopback_confinable() {
-            // Seatbelt holds the loopback alone: not refused for it (the program is missing here).
+            // Seatbelt or a network namespace holds it: not refused for it (the program is
+            // missing here).
             assert_ne!(result, Err(refusal));
         } else {
             // Said before anything starts, with what to do; never started unsandboxed instead.

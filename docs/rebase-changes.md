@@ -70,7 +70,7 @@ command, nothing renamed). Test `merge_tree::tests::both_paths_write_the_same_tr
 installed Git and requires the same tree id (so the same bytes), the same conflict list and exit, and no new ref
 or reflog entry, for a clean merge, content and modify/delete conflicts in the three marker styles, a marker size
 from `.gitattributes`, and a base older than the sides' own common commit. `TERMORCHARNESS_GIT_MERGE_BASE=synthetic`
-forces that path on any Git: the termorcharness-git, rebase, combine and publish suites pass with it (13/11/2026).
+forces that path on any Git: the termorcharness-git, rebase and publish suites pass with it (13/11/2026).
 
 ## Journal
 

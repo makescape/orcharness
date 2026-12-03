@@ -236,7 +236,7 @@ impl PermissionMode {
         // A worker writes: none starts in a mode that writes nothing, nor any plan of them.
         let worker = matches!(
             request.key().as_str(),
-            "tool:spawn_task" | "tool:plan_tasks" | "tool:send_task"
+            "tool:spawn_task" | "tool:plan_tasks"
         );
         if self == Self::Plan && worker {
             return Evaluation::deny("plan mode is read-only: no worker starts".into());
@@ -248,11 +248,7 @@ impl PermissionMode {
         // Both stay inside a sandbox: a sub-agent is read-only in every mode.
         let confined = matches!(
             request.key().as_str(),
-            "tool:run_code"
-                | "tool:delegate"
-                | "host:rlm.job_start"
-                | "host:rlm.job_cancel"
-                | "host:rlm.state_save"
+            "tool:run_code" | "tool:delegate" | "host:rlm.job_start" | "host:rlm.job_cancel"
         );
         // A worker runs in this same mode, with its own cards: Auto starts it as it runs code.
         // A plan's card covers its tasks: they start without one, as their dependencies end.
@@ -290,11 +286,6 @@ impl From<Decision> for Answer {
 
 /// Resolves cards. Implementations must fail closed (deny) on timeout or error.
 pub trait Approver: Send + Sync {
-    /// Interactive hosts can answer revision cards after the turn returns.
-    fn supports_durable_revision_cards(&self) -> bool {
-        false
-    }
-
     fn decide(&self, card: &Card) -> Answer;
 }
 
@@ -360,7 +351,6 @@ pub const READ_ONLY_HOST_METHODS: &[&str] = &[
     "rlm.job_status",
     "rlm.job_wait",
     "rlm.job_tail",
-    "rlm.state_load",
     "goal.get",
     "goal.complete",
     "goal.block",
@@ -385,8 +375,6 @@ pub const HOST_METHODS: &[&str] = &[
     "rlm.job_wait",
     "rlm.job_tail",
     "rlm.job_cancel",
-    "rlm.state_save",
-    "rlm.state_load",
     "goal.get",
     "goal.complete",
     "goal.block",
@@ -464,17 +452,11 @@ impl Policy {
                 }
             }
         }
-        // Reading workers and exchanging content questions need no card. Explicit
-        // policy refusals still apply; these tools never decide a permission card.
+        // Reading workers needs no card. Explicit policy refusals still apply; these
+        // tools never decide a permission card.
         let reads = request.kind == RequestKind::Tool
-            && [
-                crate::engine::WAIT_TOOL,
-                crate::engine::RESULT_TOOL,
-                crate::engine::ASK_COORDINATOR_TOOL,
-                crate::engine::ANSWER_TOOL,
-                crate::engine_tools::LIST_WORKER_PROJECTS_TOOL,
-            ]
-            .contains(&request.name.as_str());
+            && [crate::engine::WAIT_TOOL, crate::engine::RESULT_TOOL]
+                .contains(&request.name.as_str());
         Evaluation::rule(self.rules.get(&request.key()).copied().unwrap_or(if reads {
             Rule::Allow
         } else {

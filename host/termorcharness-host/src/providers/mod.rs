@@ -66,8 +66,7 @@ impl HarnessHost {
         if import(&ready.data_dir, &mut book)? {
             store::save(&ready.data_dir, &book)?;
         }
-        let engine_sandbox = termorcharness_core::engine::engine_sandboxed(&ready.flags);
-        Ok(views(&ready.data_dir, &book, engine_sandbox))
+        Ok(views(&ready.data_dir, &book))
     }
 }
 
@@ -186,7 +185,7 @@ fn implicit(engine: EngineChoice) -> Vec<(InstanceId, Instance)> {
     implicit
 }
 
-fn views(data_dir: &Path, book: &Book, engine_sandbox: bool) -> Vec<InstanceView> {
+fn views(data_dir: &Path, book: &Book) -> Vec<InstanceView> {
     let mut views = Vec::new();
     let mut listed = std::collections::BTreeSet::new();
     // The declarative driver is out of the registry's list: its instances are listed
@@ -220,21 +219,12 @@ fn views(data_dir: &Path, book: &Book, engine_sandbox: bool) -> Vec<InstanceView
         own.extend(others);
         for (id, instance) in own {
             listed.insert(id.to_string());
-            let mut view = view(data_dir, engine, id, instance);
-            // A borrowed login the engine's sandbox cannot run (Claude's under AppContainer
-            // and Landlock) says so here rather than at its first turn. It is refused, never
-            // run unsandboxed.
-            let refusal = (engine.instances().borrowed_refusal)(engine_sandbox);
-            if let (true, Availability::Ready, Some(reason)) =
-                (view.borrowed, &view.availability, refusal)
-            {
-                view.availability = Availability::Unavailable(reason.to_owned());
-            }
+            let view = view(data_dir, engine, id, instance);
             views.push(view);
         }
     }
     // Entries of no driver of this build (a newer one's, or one that cannot be read):
-    // listed unavailable, kept in the file.
+    // listed unavailable, kept in the file. Those of an engine on standby are kept, unlisted.
     for (id, value) in &book.instances {
         if listed.contains(id) {
             continue;
@@ -246,6 +236,10 @@ fn views(data_dir: &Path, book: &Book, engine_sandbox: bool) -> Vec<InstanceView
         let driver = instance
             .as_ref()
             .map_or_else(|_| String::new(), |i| i.driver.clone());
+        // An engine on standby is absent from this build, its instances with it.
+        if crate::engines::STANDBY.iter().any(|(id, _)| *id == driver) {
+            continue;
+        }
         let reason = match &instance {
             Err(e) => e.clone(),
             Ok(i) => format!(

@@ -24,7 +24,8 @@ const RESERVED: [&str; 22] = [
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-pub use termorcharness_rpc::session::AttachmentInput;
+use termorcharness_core::image::{ToolImage, MAX_IMAGES_PER_TURN};
+pub use termorcharness_rpc::session::{AttachmentInput, ImageInput};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Attachment {
@@ -47,6 +48,10 @@ pub struct Turn {
     pub request_review: bool,
     pub consigne: String,
     pub attachments: Vec<Attachment>,
+    /// Shown to the model with the consigne ([`Engine::attach_images`]), checked here once.
+    ///
+    /// [`Engine::attach_images`]: termorcharness_core::engine::Engine::attach_images
+    pub images: Vec<ToolImage>,
     /// The choice of the composer, when it has one.
     pub model: Option<ModelChoice>,
     /// Applied before the turn; a new task takes its own at creation.
@@ -60,22 +65,47 @@ impl Turn {
         id: &str,
     ) -> Result<serde_json::Value, String> {
         let mut refs = Vec::new();
-        for (index, attachment) in self.attachments.iter().enumerate() {
-            let path = format!("queued-turns/{id}/{index}");
-            write_attachment(root, &path, &attachment.bytes).map_err(|e| e.to_string())?;
+        // Images are written beside the files, and come back as images (`image`).
+        let files = self
+            .attachments
+            .iter()
+            .enumerate()
+            .map(|(index, attachment)| {
+                (
+                    index.to_string(),
+                    attachment.name.as_str(),
+                    &attachment.bytes[..],
+                    false,
+                )
+            });
+        let images = self.images.iter().enumerate().map(|(index, image)| {
+            (
+                format!("image-{index}"),
+                image.label.as_str(),
+                &image.data[..],
+                true,
+            )
+        });
+        for (file, name, bytes, image) in files.chain(images) {
+            let path = format!("queued-turns/{id}/{file}");
+            write_attachment(root, &path, bytes).map_err(|e| e.to_string())?;
             termorcharness_platform::restrict_file(&root.join(&path)).map_err(|e| e.to_string())?;
             termorcharness_platform::sync_file(&root.join(&path)).map_err(|e| e.to_string())?;
-            refs.push(serde_json::json!({
-                "name": attachment.name,
+            let mut reference = serde_json::json!({
+                "name": name,
                 "path": path,
-                "size": attachment.bytes.len(),
-                "sha256": format!("{:x}", Sha256::digest(&attachment.bytes)),
-            }));
+                "size": bytes.len(),
+                "sha256": format!("{:x}", Sha256::digest(bytes)),
+            });
+            if image {
+                reference["image"] = serde_json::json!(true);
+            }
+            refs.push(reference);
         }
         // The journal may refer to these names as soon as admission commits.
         // Flush each newly created directory entry before committing that reference.
         #[cfg(unix)]
-        if !self.attachments.is_empty() {
+        if self.has_files() {
             for dir in [
                 root.join("queued-turns").join(id),
                 root.join("queued-turns"),
@@ -94,27 +124,44 @@ impl Turn {
         Ok(serde_json::json!(refs))
     }
 
+    /// Whether a keyed admission writes files for it (attachments or images).
+    pub(crate) fn has_files(&self) -> bool {
+        !self.attachments.is_empty() || !self.images.is_empty()
+    }
+
+    /// The files and the images of a keyed admission, as [`Self::persist_attachments`]
+    /// wrote them.
     pub(crate) fn recover_attachments(
         root: &Path,
         refs: &serde_json::Value,
-    ) -> Result<Vec<Attachment>, String> {
+    ) -> Result<(Vec<Attachment>, Vec<ToolImage>), String> {
         let refs = refs
             .as_array()
             .ok_or("références des pièces jointes illisibles")?;
         let mut attachments = Vec::new();
-        let mut total = 0;
-        if refs.len() > MAX_FILES {
+        let mut images = Vec::new();
+        // The limits of admission, each part on its own (`decode`, `decode_images`).
+        let image_refs = refs.iter().filter(|r| r["image"] == true).count();
+        if refs.len() - image_refs > MAX_FILES || image_refs > MAX_IMAGES_PER_TURN {
             return Err("trop de pièces jointes en attente".into());
         }
+        let mut total = 0;
         for reference in refs {
             let path = reference["path"]
                 .as_str()
                 .ok_or("pièce jointe sans référence")?;
             let name = reference["name"].as_str().ok_or("pièce jointe sans nom")?;
-            let (bytes, cut) =
-                termorcharness_core::harness::read_beneath(root, path, MAX_BYTES as u64)
-                    .map_err(|e| format!("pièce jointe en attente {path} : {e}"))?;
-            total += bytes.len();
+            let image = reference["image"] == true;
+            let limit = if image {
+                termorcharness_core::image::MAX_USER_IMAGE_BYTES
+            } else {
+                MAX_BYTES
+            };
+            let (bytes, cut) = termorcharness_core::harness::read_beneath(root, path, limit as u64)
+                .map_err(|e| format!("pièce jointe en attente {path} : {e}"))?;
+            if !image {
+                total += bytes.len();
+            }
             if cut || total > MAX_BYTES {
                 return Err("pièces jointes en attente trop grandes".into());
             }
@@ -132,12 +179,19 @@ impl Turn {
                 }
                 _ => return Err(format!("vérification de pièce jointe incomplète : {path}")),
             }
+            if image {
+                images.push(
+                    ToolImage::joined(bytes, name)
+                        .map_err(|e| format!("image en attente illisible : {e}"))?,
+                );
+                continue;
+            }
             attachments.push(Attachment {
                 name: safe_name(name),
                 bytes,
             });
         }
-        Ok(attachments)
+        Ok((attachments, images))
     }
 
     /// A turn the goal loop starts: its consigne is the continuation, nothing else.
@@ -155,6 +209,7 @@ impl Turn {
             request_review: false,
             consigne: String::new(),
             attachments: Vec::new(),
+            images: Vec::new(),
             model: None,
             permission_mode: None,
         }
@@ -201,15 +256,38 @@ impl Turn {
     }
 }
 
+/// The images of one message, checked once here ([`ToolImage::from_data_url`]): the
+/// message is refused, in French, on the first one that does not pass.
+pub fn decode_images(inputs: Vec<ImageInput>) -> Result<Vec<ToolImage>, String> {
+    if inputs.len() > MAX_IMAGES_PER_TURN {
+        return Err(format!("{MAX_IMAGES_PER_TURN} images au plus par message"));
+    }
+    inputs
+        .into_iter()
+        .enumerate()
+        .map(|(index, input)| {
+            let label = input
+                .name
+                .as_deref()
+                .map(safe_name)
+                .unwrap_or_else(|| format!("image {}", index + 1));
+            ToolImage::from_data_url(&input.content, &label)
+                .map_err(|error| format!("images[{index}] refusée : {error}"))
+        })
+        .collect()
+}
+
 pub fn decode(inputs: Vec<AttachmentInput>) -> Result<Vec<Attachment>, String> {
     if inputs.len() > MAX_FILES {
         return Err(format!("{MAX_FILES} pièces jointes au plus par message"));
     }
     let mut total = 0;
     let mut attachments = Vec::with_capacity(inputs.len());
-    for input in inputs {
-        let bytes = data_url_bytes(&input.content)
-            .ok_or_else(|| format!("pièce jointe illisible : {}", input.name))?;
+    for (index, input) in inputs.into_iter().enumerate() {
+        // Named by its place, never by what the client sent.
+        let bytes = data_url_bytes(&input.content).ok_or_else(|| {
+            format!("attachments[{index}].content : une URL data: en base64 est attendue")
+        })?;
         total += bytes.len();
         if total > MAX_BYTES {
             return Err(format!(
@@ -319,7 +397,7 @@ fn free_name(taken: &mut HashSet<String>, name: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::process::Command;
@@ -340,6 +418,7 @@ mod tests {
             permission_mode: None,
             consigne: consigne.into(),
             attachments: decode(inputs).unwrap(),
+            images: Vec::new(),
         }
     }
 
@@ -442,7 +521,7 @@ mod tests {
         let staged = turn("x", vec![input("a.txt", "data:text/plain;base64,aGk=")]);
         let refs = staged.persist_attachments(dir.path(), "admission").unwrap();
         assert_eq!(
-            Turn::recover_attachments(dir.path(), &refs).unwrap(),
+            Turn::recover_attachments(dir.path(), &refs).unwrap().0,
             staged.attachments
         );
 
@@ -468,9 +547,78 @@ mod tests {
         legacy[0].as_object_mut().unwrap().remove("size");
         legacy[0].as_object_mut().unwrap().remove("sha256");
         assert_eq!(
-            Turn::recover_attachments(dir.path(), &legacy).unwrap(),
+            Turn::recover_attachments(dir.path(), &legacy).unwrap().0,
             staged.attachments
         );
+    }
+
+    /// A PNG of `width` x `height` as a data URL (structure only: no pixel is checked).
+    pub(crate) fn png_url(width: u32, height: u32) -> String {
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = |kind: &[u8], body: &[u8]| {
+            data.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            data.extend_from_slice(kind);
+            data.extend_from_slice(body);
+            data.extend_from_slice(&[0; 4]);
+        };
+        let mut header = width.to_be_bytes().to_vec();
+        header.extend_from_slice(&height.to_be_bytes());
+        header.extend_from_slice(&[8, 6, 0, 0, 0]);
+        chunk(b"IHDR", &header);
+        chunk(b"IDAT", &[0; 10]);
+        chunk(b"IEND", &[]);
+        format!(
+            "data:image/png;base64,{}",
+            termorcharness_core::image::encode_base64(&data)
+        )
+    }
+
+    /// A keyed admission is recovered under the limits it was admitted with: its files
+    /// within theirs, its images within theirs, never summed under the files' limit.
+    #[test]
+    fn a_recovered_admission_counts_files_and_images_as_admission_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut staged = Turn::mail();
+        staged.attachments = vec![Attachment {
+            name: "big.bin".into(),
+            bytes: vec![7; MAX_BYTES - 1024 * 1024],
+        }];
+        // A PNG of 1.5 MiB: structure only, its IDAT padded.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = |kind: &[u8], body: &[u8]| {
+            png.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            png.extend_from_slice(kind);
+            png.extend_from_slice(body);
+            png.extend_from_slice(&[0; 4]);
+        };
+        let mut header = 64u32.to_be_bytes().to_vec();
+        header.extend_from_slice(&48u32.to_be_bytes());
+        header.extend_from_slice(&[8, 6, 0, 0, 0]);
+        chunk(b"IHDR", &header);
+        chunk(b"IDAT", &vec![0; 1536 * 1024]);
+        chunk(b"IEND", &[]);
+        staged.images = vec![ToolImage::check(png, "capture.png").unwrap()];
+        let refs = staged.persist_attachments(dir.path(), "admission").unwrap();
+        let (files, images) = Turn::recover_attachments(dir.path(), &refs).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(images.len(), 1);
+    }
+
+    #[test]
+    fn staged_images_come_back_as_images_beside_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut staged = turn("x", vec![input("a.txt", "data:text/plain;base64,aGk=")]);
+        staged.images = decode_images(vec![ImageInput {
+            name: Some("capture.png".into()),
+            content: png_url(64, 48),
+        }])
+        .unwrap();
+        let refs = staged.persist_attachments(dir.path(), "admission").unwrap();
+        assert_eq!(refs[1]["image"], true);
+        let (files, images) = Turn::recover_attachments(dir.path(), &refs).unwrap();
+        assert_eq!(files, staged.attachments);
+        assert_eq!(images, staged.images);
+        assert_eq!(images[0].label, "capture.png");
     }
 
     #[test]

@@ -122,7 +122,7 @@ fn live_web_search_through_claude() {
     ) -> Result<Box<dyn Engine>, EngineError> {
         let config = ClaudeConfig::for_account(data, &AccountId::cli());
         Ok(Box::new(ClaudeEngine::connect_web_search(
-            config, worktree, deadline,
+            config, worktree, data, deadline,
         )?))
     }
 
@@ -201,6 +201,7 @@ fn a_termorcharness_session_starts_under_the_engine_sandbox() {
     config.sandbox = Some(termorcharness_engine_claude::EngineSandbox {
         writable: Vec::new(),
         readable: vec![dir.path().join("worktree")],
+        denied: Vec::new(),
     });
     termorcharness_session(config, &expected, dir.path());
 }

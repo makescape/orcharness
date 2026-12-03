@@ -105,9 +105,6 @@ impl HarnessHost {
         termorcharness_sandbox::require().map_err(|e| e.to_string())?;
         // An ACP agent is its own provider: its program and its providers' connections.
         if let Some(engine) = EngineChoice::of_provider(provider) {
-            if engine.is_native() {
-                return crate::opencode_native::account(&ready.data_dir);
-            }
             if let Ok(agent) = engine.agent_setup() {
                 let program = engine.program_rechecked(&ready.data_dir);
                 return Ok(accounts::agent(agent, &ready.data_dir, program.as_ref()));
@@ -323,10 +320,28 @@ impl HarnessHost {
 
     /// The link of the sign-in in progress, once the engine printed it.
     pub fn login_url(&self, provider: &str, account: &AccountId) -> Result<Option<String>, String> {
+        self.read_sign_in(provider, account, accounts::Login::url)
+    }
+
+    /// The URL and code of a sign-in by device code in progress, once the engine printed them.
+    pub fn login_device_code(
+        &self,
+        provider: &str,
+        account: &AccountId,
+    ) -> Result<Option<accounts::DeviceCode>, String> {
+        self.read_sign_in(provider, account, accounts::Login::device_code)
+    }
+
+    fn read_sign_in<T>(
+        &self,
+        provider: &str,
+        account: &AccountId,
+        read: impl FnOnce(&accounts::Login) -> Option<T>,
+    ) -> Result<Option<T>, String> {
         let key = login_key(provider, account)?;
         let held = self.ready_ref()?.logins.lock().map_err(|e| e.to_string())?;
         Ok(match held.get(&key) {
-            Some(AccountOp::SignIn(login)) => login.url(),
+            Some(AccountOp::SignIn(login)) => read(login),
             _ => None,
         })
     }
@@ -345,7 +360,6 @@ impl HarnessHost {
             |account: &AccountId| self.login_in_progress(engine.provider(), account).is_ok();
         let accounts = book.list(&Listing {
             data_dir: &ready.data_dir,
-            engine_sandbox: termorcharness_core::engine::engine_sandboxed(&ready.flags),
             signing_in: &signing_in,
         })?;
         Ok(crate::providers::flag_accounts(

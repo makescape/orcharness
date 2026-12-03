@@ -34,11 +34,6 @@ pub enum ToKernel {
         /// scratch directory): the kernel creates and writes it, never the harness.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outputs: Option<String>,
-        /// JSON variables the harness saved from an earlier kernel of the task, set in the
-        /// namespace before the first cell (helper `rlm_variables`). Data only: the kernel
-        /// reads them with its JSON parser. Left out when empty.
-        #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
-        variables: serde_json::Map<String, Value>,
     },
     Exec {
         id: u64,
@@ -60,7 +55,49 @@ pub enum ToKernel {
         number: u64,
         keep: bool,
     },
+    /// Between cells: pickle the namespace into `path` (a file of the kernel's own
+    /// scratch directory), at most `limit` bytes of values. Answered by [`FromKernel::Saved`].
+    Snapshot {
+        id: u64,
+        path: String,
+        limit: u64,
+        /// How long the harness waits for it: a snapshot that took longer is not
+        /// tried again by the kernel until a name is bound to another object.
+        budget_ms: u64,
+    },
+    /// Right after `ready`: load the snapshot the harness copied to `path`, only if its
+    /// bytes hash to `sha256`. Answered by [`FromKernel::Restored`].
+    Restore {
+        id: u64,
+        path: String,
+        sha256: String,
+        limit: u64,
+    },
     Shutdown,
+}
+
+/// A name the snapshot left out or could not load. A closed reason only: the
+/// harness composes the sentence itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateSkip {
+    pub name: String,
+    pub reason: SkipReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// A function or class defined in a cell: pickle saves those by reference only.
+    DefinedInCell,
+    /// `pickle` refused it (an open file, a socket, a lock, a generator…).
+    Unpicklable,
+    /// Over what was left of the snapshot's cap.
+    TooLarge,
+    /// An object of a library whose reducer copies it whole in memory (torch…), of no
+    /// cheap size: not pickled, so that the snapshot cannot exhaust the kernel's memory.
+    SizeUnknown,
+    /// Saved, but loading it failed (a library changed, a device is gone).
+    LoadFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,12 +147,34 @@ pub enum FromKernel {
         /// Any other status than those listed fails the frame.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kept_output: Option<KeptOutput>,
-        /// The namespace's top-level JSON variables as the cell left them (helper
-        /// `rlm_variables`): one snapshot per cell, carried by its final result. The cell
-        /// runs in the same process and can forge it: the harness checks and bounds it as
-        /// untrusted input.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        variables: Option<Value>,
+    },
+    /// The answer to [`ToKernel::Snapshot`]. `failed`: nothing was written.
+    Saved {
+        id: u64,
+        #[serde(default)]
+        saved: Vec<String>,
+        #[serde(default)]
+        skipped: Vec<StateSkip>,
+        #[serde(default)]
+        bytes: u64,
+        #[serde(default)]
+        sha256: String,
+        #[serde(default)]
+        failed: bool,
+        /// Not tried: the same namespace as a snapshot that went past `budget_ms`.
+        #[serde(default)]
+        slow: bool,
+    },
+    /// The answer to [`ToKernel::Restore`]. `refused`: the file did not match its
+    /// hash, or was larger than the limit; nothing was loaded.
+    Restored {
+        id: u64,
+        #[serde(default)]
+        restored: Vec<String>,
+        #[serde(default)]
+        failed: Vec<StateSkip>,
+        #[serde(default)]
+        refused: bool,
     },
 }
 
@@ -221,7 +280,6 @@ mod tests {
             worktree: "/w".into(),
             helpers,
             outputs: None,
-            variables: Default::default(),
         };
         assert_eq!(
             serde_json::to_string(&init(Vec::new())).unwrap(),
@@ -235,37 +293,6 @@ mod tests {
             serde_json::from_str(r#"{"type":"init","protocol":1,"task_id":"t","worktree":"/w"}"#)
                 .unwrap();
         assert_eq!(old, init(Vec::new()));
-        let mut restored = init(Vec::new());
-        if let ToKernel::Init { variables, .. } = &mut restored {
-            variables.insert("rows".into(), serde_json::json!([1]));
-        }
-        assert_eq!(
-            serde_json::to_string(&restored).unwrap(),
-            r#"{"type":"init","protocol":1,"task_id":"t","worktree":"/w","variables":{"rows":[1]}}"#
-        );
-    }
-
-    #[test]
-    fn a_result_carries_variables_of_any_shape_for_the_harness_to_check() {
-        let old = r#"{"type":"result","exec_id":3,"status":"ok","duration_ms":1}"#;
-        let read: FromKernel = serde_json::from_str(old).unwrap();
-        assert!(matches!(
-            read,
-            FromKernel::Result {
-                variables: None,
-                ..
-            }
-        ));
-        for values in [r#"{"rows":[1]}"#, "[1]"] {
-            let frame = format!(
-                r#"{{"type":"result","exec_id":3,"status":"ok","duration_ms":1,"variables":{values}}}"#
-            );
-            let read: FromKernel = serde_json::from_str(&frame).unwrap();
-            let FromKernel::Result { variables, .. } = read else {
-                panic!("{read:?}")
-            };
-            assert_eq!(variables, Some(serde_json::from_str(values).unwrap()));
-        }
     }
 
     #[test]
@@ -307,7 +334,6 @@ mod tests {
                 error: Some("stop".into()),
                 duration_ms: 12,
                 kept_output: None,
-                variables: None,
             }
         );
         let raw = br#"{"type":"result","exec_id":4,"status":"ok","value":null,"error":null,"duration_ms":1,"kept_output":{"number":3,"bytes":40000,"removed":1,"status":"pending"}}"#;

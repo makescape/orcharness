@@ -20,7 +20,7 @@ from orchestration_corpus import (
     CONTINUE, GATE, OID, SUBMIT, compare_tree, expected_entries, schedule, tree_entries,
 )
 from orchestration_host import (
-    RunError, ShutdownUncertain, arm_flags, check_host, check_profile, daemon, events, safe_bootstrap_card, select, write_json,
+    RunError, ShutdownUncertain, check_host, check_profile, daemon, events, launch_flags, safe_bootstrap_card, select, write_json,
 )
 from orchestration_metrics import accounting, workflow_issues
 
@@ -148,10 +148,10 @@ def preflight(binary, profile_path, approval_files=False):
         try:
             directory = Path(tempfile.mkdtemp(prefix="esc-pre-", dir="/tmp"))
             report["evidenceDir"] = str(directory)
-            with daemon(binary, directory, arm_flags("revision"), profile, time.monotonic() + 55) as (rpc, _):
+            with daemon(binary, directory, launch_flags(), profile, time.monotonic() + 55) as (rpc, _):
                 status = check_host(rpc)
                 report["host"] = {key: status.get(key) for key in
-                                  ("sandbox", "engineSandbox", "planControlProtocol", "poolProtocol", "reviewProtocol", "version")}
+                                  ("sandbox", "engineSandbox", "planControlProtocol", "reviewProtocol", "version")}
                 report["build"] = rpc.call("server_version")
                 if profile is not None:
                     report["resolvedProfile"] = check_profile(rpc, profile)
@@ -180,14 +180,15 @@ def answer(rpc, card, decision):
         raise RunError(f"native approval card {card['id']} could not be answered")
 
 
-def budget_gate(rpc, data, repo, owner, budget, interventions, flags=None):
+def start_gate(rpc, data, repo, owner, interventions, flags=None):
+    """The fixture's trust card holds the first model turn until the launch flags are checked."""
     def observed(snapshot):
         for card in snapshot["cards"]:
             if not safe_bootstrap_card(card, repo, owner):
-                raise RunError("unexpected approval before budget installation")
+                raise RunError("unexpected approval before the launch check")
             rows = events(data)
             if select(rows, "turn.started", owner):
-                raise RunError("a model turn started before the budget receipt")
+                raise RunError("a model turn started before the launch check")
             if flags is not None:
                 created = select(rows, "task.created", owner)
                 if len(created) != 1 or any(
@@ -195,17 +196,13 @@ def budget_gate(rpc, data, repo, owner, budget, interventions, flags=None):
                     for name, enabled in flags.items()
                 ):
                     raise RunError("journaled launch flags do not match the preregistered arm")
-            limit = rpc.call("harness_budget_set",
-                             {"taskId": owner, "shared": True, "tokens": budget["tokens"], "usd": budget["usd"]})
-            if limit.get("tokens") != budget["tokens"] or limit.get("usd") != budget["usd"]:
-                raise RunError("the native budget does not match the preregistered limit")
             interventions.append({"kind": "fixture-trust", "cardId": card["id"], "decision": "allow"})
             answer(rpc, card, "allow")
-            return limit
+            return True
         if select(events(data), "turn.started", owner):
             raise RunError("no initial trust gate blocked the first model turn")
         if any(task["state"] in ("failed", "closed") for task in snapshot["tasks"] if task["taskId"] == owner):
-            raise RunError("coordinator closed before the budget was installed")
+            raise RunError("coordinator closed before the launch check")
         return None
     return wait_snapshot(rpc, observed)
 
@@ -306,7 +303,7 @@ def response_marker(rows, owner, turn, marker):
     return any(marker in text.splitlines() for text in observed)
 
 
-def phase_finished(rpc, data, owner, arm, phase, marker, interventions, directory, approval_files):
+def phase_finished(rpc, data, owner, phase, marker, interventions, directory, approval_files):
     seen = set()
 
     def observed(snapshot):
@@ -331,32 +328,6 @@ def phase_finished(rpc, data, owner, arm, phase, marker, interventions, director
             raise RunError(f"coordinator failed before completing stage {phase}: {error or 'no terminal receipt'}")
         if not response_marker(rows, owner, phase, marker):
             raise RunError(f"coordinator did not emit stage {phase} marker {marker}")
-        if arm in ("fixed", "revision"):
-            plans = select(rows, "plan.declared", owner)
-            if len(plans) != 1:
-                raise RunError("stage did not declare exactly one native plan")
-            expected = {node["id"] for node in plans[0]["payload"]["nodes"]}
-            if arm == "revision" and phase >= 2:
-                revisions = select(rows, "plan.revised", owner)
-                if not revisions:
-                    if not select(rows, "plan.revision_proposed", owner):
-                        raise RunError("the coordinator completed stage 2 without an additive proposal")
-                    if any(item["kind"] == "operator-approval" and item["name"] == "plan_tasks"
-                           and item["decision"] == "deny" for item in interventions):
-                        raise RunError("the operator declined the additive proposal")
-                    holds = rpc.call("harness_plan_state", {"taskId": owner})
-                    if holds.get("paused"):
-                        raise RunError("revision admission is paused")
-                    return None
-                proposals = {row["payload"]["proposalId"]: row["payload"]["proposal"]["revision"]
-                             for row in select(rows, "plan.revision_proposed", owner)}
-                expected.update(proposals[row["payload"]["proposalId"]]["task"]["id"] for row in revisions)
-            states = {row["payload"]["node"]: row["payload"]["state"]
-                      for row in select(rows, "plan.node", owner)}
-            if any(states.get(node) in ("failed", "interrupted") for node in expected):
-                raise RunError("a native plan worker failed or was interrupted")
-            if not all(states.get(node) == "done" for node in expected):
-                return None
         return finished
 
     return wait_snapshot(rpc, observed)
@@ -390,31 +361,6 @@ def native_review(case):
     checks = ", ".join(f"Path({name!r}).read_bytes() == {text.encode()!r}" for name, text in outputs.items())
     code = f"from pathlib import Path\nall([{checks}])"
     return {"trigger": "manual", "checks": [{"name": "Requested artifact bytes", "code": code}]}
-
-
-def materialize_submission(rpc, data, repo, owner, case, directory):
-    plans = select(events(data), "plan.declared", owner)
-    if len(plans) != 1 or not isinstance(plans[0]["payload"].get("plan"), str):
-        raise RunError("the coordinator did not declare a unique plan to materialize")
-    plan = plans[0]["payload"]["plan"]
-    response = rpc.call("harness_plan_assembly", {"taskId": owner, "action": "propose", "plan": plan}, timeout=30)
-    proposal = response.get("proposal") if isinstance(response, dict) else None
-    candidate = proposal.get("candidate") if isinstance(proposal, dict) else None
-    if not isinstance(candidate, str) or OID.fullmatch(candidate) is None:
-        raise RunError("the native assembly omitted an exact candidate")
-    diff = compare_tree(expected_entries(case), tree_entries(git(repo, "ls-tree", "-r", "-z", candidate)))
-    evidence = {"proposal": proposal, "diff": diff, "materialized": None}
-    path = directory / "assembly.json"
-    write_json(path, evidence)
-    if any(diff.values()):
-        raise RunError("the proposed native assembly does not match the exact fixture")
-    checkpoint = rpc.call("harness_plan_assembly", {"taskId": owner, "action": "materialize", "proposal": proposal},
-                          timeout=30)
-    evidence["materialized"] = checkpoint
-    write_json(path, evidence)
-    if not isinstance(checkpoint, dict) or checkpoint.get("commit") != candidate:
-        raise RunError("the native materialization did not return the proposed checkpoint")
-    return evidence
 
 
 def verify_submission(rpc, data, repo, owner, case, finished, directory, base):
@@ -465,9 +411,8 @@ def assignment(binary, protocol, profile, directory, case, arm, approval_files):
     directory.mkdir(mode=0o700)
     repo, base = make_repo(directory / "repo", case)
     owner = "desk-campaign"
-    flags, budget = arm_flags(arm), protocol["budget"]
+    flags, budget = launch_flags(), protocol["budget"]
     interventions = []
-    pool = None
     result = {"case": case.id, "family": case.family, "arm": arm, "base": base, "flags": flags,
               "outcome": "incomplete", "interventions": interventions, "terminationConfirmed": False}
     write_json(directory / "result.json", result)
@@ -483,18 +428,16 @@ def assignment(binary, protocol, profile, directory, case, arm, approval_files):
                     "model": profile["model"], "effort": profile["effort"], "attachments": [],
                     "consigne": case.first_prompt(arm), "runtime": {"context": False, "verify": True},
                 })
-                result["budgetReceipt"] = budget_gate(rpc, data, repo, owner, budget, interventions, flags)
-                phase_finished(rpc, data, owner, arm, 1, CONTINUE, interventions, directory, approval_files)
+                start_gate(rpc, data, repo, owner, interventions, flags)
+                phase_finished(rpc, data, owner, 1, CONTINUE, interventions, directory, approval_files)
                 for number, prompt in ((2, case.second_prompt(arm)), (3, case.final_prompt(arm))):
                     turn = {"taskId": owner, "consigne": prompt, "attachments": [],
                             "idempotencyKey": f"campaign-phase-{number}"}
                     if number == 3:
-                        if arm in ("fixed", "revision"):
-                            result["assembly"] = materialize_submission(rpc, data, repo, owner, case, directory)
                         turn.update(review=native_review(case), requestReview=True)
                     interventions.append({"kind": "protocol-message", "stage": number})
                     rpc.call("harness_send", turn)
-                    finished = phase_finished(rpc, data, owner, arm, number,
+                    finished = phase_finished(rpc, data, owner, number,
                                               SUBMIT if number == 3 else CONTINUE,
                                               interventions, directory, approval_files)
                 issues = workflow_issues(events(data), owner, arm, case,
@@ -517,10 +460,6 @@ def assignment(binary, protocol, profile, directory, case, arm, approval_files):
             finally:
                 result["elapsedSeconds"] = time.monotonic() - started
                 result["terminationConfirmed"] = close_tasks(rpc)
-                try:
-                    pool = rpc.call("harness_budget_pool", {"taskId": owner}, timeout=3)
-                except (RunError, OSError, ValueError):
-                    pass
     except ShutdownUncertain as error:
         result["outcome"] = "incomplete"
         result["terminationConfirmed"] = False
@@ -532,7 +471,6 @@ def assignment(binary, protocol, profile, directory, case, arm, approval_files):
     data = directory / "d"
     rows = events(data)
     write_json(directory / "events.json", rows)
-    result["finalPool"] = pool
     result.setdefault("elapsedSeconds", time.monotonic() - started)
     result["operatorWaitSeconds"] = sum(item["waitSeconds"] for item in interventions
                                         if item["kind"] == "operator-approval")
@@ -540,7 +478,7 @@ def assignment(binary, protocol, profile, directory, case, arm, approval_files):
     # rejects an unexpected journal shape. Such a run remains unscoreable
     # without complete accounting.
     write_json(directory / "result.json", result)
-    result["accounting"] = accounting(rows, owner, profile["model"], pool)
+    result["accounting"] = accounting(rows, owner, profile["model"])
     if not result["terminationConfirmed"]:
         result["accounting"]["costUsd"] = None
         result["accounting"]["incomplete"].append("execution termination is unconfirmed")
@@ -603,23 +541,18 @@ def carried_expense(paths):
         path = path.resolve()
         contents = path.read_bytes()
         original = json.loads(contents)
-        receipt = original.get("nativePool") or original.get("finalPool") or {}
         usage = original.get("accounting") or {}
         cost = usage.get("costUsd")
-        native_cost = receipt.get("knownUsd")
         tokens = usage.get("knownTokens")
         if (
             isinstance(cost, bool) or not isinstance(cost, (float, int))
             or not math.isfinite(cost) or cost < 0
             or original.get("terminationConfirmed") is not True
-            or receipt.get("usdComplete") is not True
-            or receipt.get("tokensComplete") is not True
-            or type(native_cost) not in (int, float) or not math.isclose(cost, native_cost, abs_tol=1e-8)
-            or type(tokens) is not int or tokens < 0 or tokens != receipt.get("knownTokens")
+            or type(tokens) is not int or tokens < 0
         ):
             raise RunError(f"prior receipt has incomplete spend or termination evidence: {path}")
         receipts.append({"path": str(path), "sha256": hashlib.sha256(contents).hexdigest(), "costUsd": cost,
-                         "knownTokens": tokens, "budgetTokens": receipt.get("tokens")})
+                         "knownTokens": tokens})
     if len({item["sha256"] for item in receipts}) != len(receipts):
         raise RunError("the same prior receipt was supplied twice")
     return receipts
@@ -640,8 +573,7 @@ def campaign_manifest(args, protocol, protocol_digest, order, readiness):
         "operatorMode": "files" if args.approval_files else "TTY",
         "priorAttempts": prior,
         "availableAtStartUsd": round(protocol["campaignUsd"] - sum(item["costUsd"] for item in prior), 12),
-        "stopOnTokenLimit": any(item["budgetTokens"] is not None
-                                and item["knownTokens"] >= item["budgetTokens"] for item in prior),
+        "stopOnTokenLimit": any(item["knownTokens"] >= protocol["budget"]["tokens"] for item in prior),
     }
 
 
@@ -679,7 +611,7 @@ def campaign(args):
 
 def start_campaign(args, order, manifest):
     directory = args.run.absolute()
-    if len(os.fsencode(directory / "000-revision" / "d" / "termorcharnessd.sock")) >= 104:
+    if len(os.fsencode(directory / "000-delegation" / "d" / "termorcharnessd.sock")) >= 104:
         raise RunError("campaign path is too long; choose a shorter path under /tmp")
     directory.mkdir(mode=0o700)
     write_json(directory / "campaign.json", manifest)

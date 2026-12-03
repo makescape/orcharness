@@ -2,6 +2,7 @@
 //! creation (which fails closed without a sandbox) to closing.
 use super::agents::AgentSource;
 use super::declared_agents::DeclaredAgents;
+use super::placement::SESSIONS;
 use super::python::KernelPython;
 use super::rules::{self, Rules, UserRules};
 use super::skills::Skills;
@@ -28,10 +29,35 @@ use termorcharness_search::{IndexConfig, IndexOptions, WorktreeSearch, DEFAULT_M
 /// Taken to open a folder's shared history or to remove it: a deletion must not
 /// remove the history of a task being created.
 /// Where termorcharness keeps the history of the tasks that work in `dir` itself. It
-/// exists as long as one of them does.
+/// exists as long as one of them does. Named after `dir` resolved as far as it exists,
+/// in the form a resolution of the whole path gives ([`termorcharness_platform::canonicalize`]):
+/// a folder not made yet (a fork's, checked before its export) gets the name it will
+/// have once made, even when its own name makes a Windows path long, and a history
+/// made before keeps its name.
 pub fn folder_history(data_dir: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+    let dir = std::path::absolute(dir)?;
+    let mut resolved = dir.clone();
+    for folder in dir.ancestors() {
+        // The full form here, the short one judged below on the whole path.
+        match std::fs::canonicalize(folder) {
+            Ok(found) => {
+                resolved = match dir.strip_prefix(folder) {
+                    Ok(rest) if !rest.as_os_str().is_empty() => found.join(rest),
+                    _ => found,
+                };
+                break;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let resolved = termorcharness_platform::simplified(&resolved);
     let mut hasher = DefaultHasher::new();
-    termorcharness_platform::canonicalize(dir)?.hash(&mut hasher);
+    resolved.hash(&mut hasher);
     Ok(data_dir
         .join("repos")
         .join(format!("folder-{:016x}", hasher.finish())))
@@ -95,6 +121,9 @@ pub(super) static FOLDER_HISTORY: std::sync::Mutex<()> = std::sync::Mutex::new((
 /// check before the other leaves its trace. Taken before [`FOLDER_HISTORY`].
 pub(super) static PLACEMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Under the data directory: one folder per task kernel whose variables are kept (gap 14).
+const KERNEL_STATE_DIR: &str = "kernel-state";
+
 /// What `task.created` says of a new task beyond its folder.
 /// Longest wait for one MCP request (connection, answer).
 const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
@@ -112,6 +141,10 @@ pub(super) fn mcp_timeout(config: &super::HarnessConfig) -> Duration {
 pub struct Identity {
     pub account: Option<String>,
     pub instance: Option<String>,
+    /// The registry id of the engine the task runs on, when the caller knows it: its
+    /// agent's own user files (rules, skills, MCP servers) are read for it from the
+    /// start, the kernel's readable folders included. Not journaled.
+    pub engine: Option<String>,
 }
 
 impl Identity {
@@ -120,6 +153,7 @@ impl Identity {
         Self {
             account: account.map(str::to_owned),
             instance: None,
+            engine: None,
         }
     }
 }
@@ -136,6 +170,11 @@ pub(super) struct Start {
 }
 
 impl Start {
+    /// The engine of the task, as its caller said ([`Identity::engine`]).
+    pub(super) fn engine(&self) -> rules::RulesFor {
+        rules::RulesFor::of(self.identity.engine.as_deref().unwrap_or_default())
+    }
+
     pub fn new(mode: PermissionMode, identity: Identity) -> Self {
         Self {
             mode,
@@ -246,7 +285,7 @@ impl TurnControl {
 
     /// The stop for good ([`Self::stop`]), as before the admitted turn's stop existed.
     /// Everything outside the turn loop reads this one (host calls of a cell, sub-agents,
-    /// `wait`, the line for an engine's place, web, mail, plans, background commands, the
+    /// `wait`, the line for an engine's place, web, plans, background commands, the
     /// kernel's cancellation): a user's Stop never raises it, so they behave under it
     /// exactly as under the interruption that comes with it.
     pub(super) fn stopped(&self) -> Option<String> {
@@ -292,7 +331,6 @@ pub struct Task {
     pub(super) search: Option<WorktreeSearch>,
     /// Tree of the worktree after the last cell, for `kernel.files`.
     pub(super) last_tree: Option<String>,
-    pub(super) cell_changes: Option<super::cell::WorktreeChanges>,
     /// MCP servers of the task, connected on first use; `None` without `--mcp`.
     pub(super) mcp: Option<termorcharness_mcp::Hub>,
     /// Where sub-agents come from; `None` leaves the task without `delegate`.
@@ -309,19 +347,20 @@ pub struct Task {
     pub(super) workers: Option<Arc<dyn WorkerSource>>,
     /// The task that started this one as a worker, from its `task.created`.
     pub(super) coordinator: Option<String>,
-    pub(super) worker_project: Option<String>,
     pub(super) system: Option<BoundSystem>,
     pub(super) system_ready: bool,
     /// The project rules as the engine last got them.
     pub(super) rules: Rules,
-    /// Claude Code's memory index (`claude.native_memory`): what was last journaled of
-    /// it, and the engine and block last given it. Kept apart from every instruction:
-    /// it reaches the model only with a message of a Claude turn ([`super::native_memory`]).
-    pub(super) native_memory: super::native_memory::Delivery,
     /// Whether the user said « not now » to the project's declarations in this session.
     pub(super) trust: super::trust::TaskTrust,
     /// The skills as the engine last got them.
     pub(super) skills: Skills,
+    /// The engine of the session, whose own user files (skills, MCP servers) the task
+    /// reads ([`Task::set_engine`]); [`rules::RulesFor::Other`] until the host says.
+    pub(super) engine: rules::RulesFor,
+    /// The user's skills folders the kernel was given to read ([`Harness::guard_skills`]),
+    /// as resolved then: a sub-agent's or a reviewer's kernel takes them out.
+    pub(super) user_skill_roots: Vec<PathBuf>,
     /// The declared agents as the engine last got them.
     pub(super) declared_agents: DeclaredAgents,
     /// The declared MCP servers as last journaled (`mcp.servers`).
@@ -364,31 +403,14 @@ impl Task {
         self.system.as_ref().map(|system| &system.binding)
     }
 
-    pub fn system_schedule_drafts(&self) -> Option<&str> {
-        if !self.system_ready {
-            return None;
-        }
-        self.system.as_ref()?.schedule_drafts()
-    }
-
     pub fn mode(&self) -> PermissionMode {
         self.mode
-    }
-
-    pub fn is_cross_project_worker(&self) -> bool {
-        self.worker_project.is_some()
     }
 
     /// The project rules, for the instructions of an engine in termorcharness mode: each
     /// engine gets its block ([`Rules::block`], [`crate::engine::compose_instructions`]).
     pub fn rules(&self) -> &Rules {
         &self.rules
-    }
-
-    /// A new engine process or session for this task: Claude Code's notes, if any, go
-    /// again with its first message (the host calls it before each connection).
-    pub fn engine_session_changed(&mut self) {
-        self.native_memory.forget();
     }
 
     /// The skills of the task: the user's, and the project's the user trusted.
@@ -431,11 +453,8 @@ impl Task {
             kernel,
             python,
             helpers.iter().any(|helper| helper == "say").then_some(super::messages::INSTRUCTIONS),
-            helpers.iter().any(|helper| helper == "rlm").then_some("You can use top-level `await`. Keep large data in Python, and call `termorcharness.llm_query(prompt, context=selected_data, agent=None)` to analyze selected data in a read-only sub-agent when a supported engine and token budget are available. Its result stays in Python until returned or printed."),
             helpers.iter().any(|helper| helper == "rlm_jobs").then_some(JOBS_NOTE),
             helpers.iter().any(|helper| helper == "web").then_some(super::web::INSTRUCTIONS),
-            helpers.iter().any(|helper| helper == "rlm_state").then_some("Use `termorcharness.state.save(name, value)` for explicit JSON data saved on a successful checkpoint; reload with `termorcharness.state.load(name)`."),
-            helpers.iter().any(|helper| helper == "rlm_variables").then_some("If the kernel restarts within this session, top-level variables holding plain JSON (numbers, strings, booleans, None, lists and string-keyed dicts of them) are set again in the new one, within limits; objects, imports, functions and open files are not. Nothing is kept once the session is closed."),
             helpers.iter().any(|helper| helper == "goal").then_some("The user may give this session a goal that persists across turns: its messages start with `[goal]`. `termorcharness.goal.get()` returns it (or `None`); `termorcharness.goal.complete(summary)` claims it done, `termorcharness.goal.block(reason)` says only the user can lift what stops it."),
             self.system
                 .as_ref()
@@ -449,30 +468,6 @@ impl Task {
             self.skills.block(),
             agents,
         ])
-    }
-
-    pub fn schedule_draft_context(&self) -> Option<String> {
-        let drafts: serde_json::Value =
-            serde_json::from_str(self.system_schedule_drafts()?).ok()?;
-        let drafts = drafts["schedules"].as_object()?;
-        let ids: Vec<_> = drafts
-            .keys()
-            .filter(|id| {
-                !id.is_empty()
-                    && id.len() <= 40
-                    && id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            })
-            .take(32)
-            .map(String::as_str)
-            .collect();
-        (!ids.is_empty()).then(|| {
-            format!(
-                "Trusted system schedule draft IDs for propose_schedule: {}.",
-                ids.join(", ")
-            )
-        })
     }
 
     /// The same for a sub-agent, which cannot delegate and runs the same Python in a
@@ -529,6 +524,13 @@ impl Task {
     /// For the host, to act on the running turn from another thread.
     pub fn turn_control(&self) -> TurnControl {
         self.turn_control.clone()
+    }
+
+    /// The host says which engine the session runs on (its registry id), before the
+    /// skills and the MCP servers are loaded: each engine gets the user's own of its
+    /// agent. Each turn says it again ([`super::Harness::refresh_rules`]).
+    pub fn set_engine(&mut self, engine: &str) {
+        self.engine = rules::RulesFor::of(engine);
     }
 
     /// The host says which model and effort the session's engine now runs on: what its
@@ -648,16 +650,43 @@ impl Harness {
         start: Start,
     ) -> Result<Task, HarnessError> {
         let python = self.preflight(task_id)?;
-        let user = self.user_rules()?;
+        let user = self.user_rules(start.engine())?;
         // Resolved once: what is checked here is what git is then run in.
         let repo = &termorcharness_platform::canonicalize(repo)?;
         let _placement = PLACEMENT.lock().unwrap_or_else(|p| p.into_inner());
+        self.check_worktree_start(repo, task_id, &start)?;
         let (worktree_path, scratch) = self.worktree_slot(repo, task_id)?;
         let worktree = Worktree::create_at(repo, &worktree_path, task_id, base, checkout)?;
         // The folder the session was opened on, inside the repository: its rules count too.
         let dir = rules::relative_dir(&worktree.repo, repo);
         let rules = (dir.as_str(), user);
         self.start_task(worktree, scratch, task_id, python, None, start, rules)
+    }
+
+    /// Whether anything of a task starting in `mode` under `system` runs confined: its
+    /// kernel, in the mode the system's ceiling leaves, or its engine (`engine.sandbox`).
+    /// A sub-agent's or a reviewer's kernel is confined whatever the mode: the profile
+    /// check at their launch holds them (`sandbox::check_profile`).
+    pub(super) fn confined_start(
+        &self,
+        mode: PermissionMode,
+        system: Option<&BoundSystem>,
+    ) -> bool {
+        system.map_or(mode, |system| system.mode(mode)).sandboxed()
+            || crate::engine::engine_sandboxed(&self.config.flags)
+    }
+
+    /// [`Self::check_grants`] of a worktree task about to be made in `repo` (resolved):
+    /// its worktree's place and the `.git` git runs in, before anything is written.
+    pub(super) fn check_worktree_start(
+        &self,
+        repo: &Path,
+        task_id: &str,
+        start: &Start,
+    ) -> Result<(), HarnessError> {
+        let confined = self.confined_start(start.mode, start.system.as_ref());
+        let slot = self.config.data_dir.join("worktrees").join(task_id);
+        self.check_grants(task_id, &slot, &git::common_dir(repo)?, confined)
     }
 
     /// Where the worktree of `task_id` goes, and its scratch directory, once
@@ -726,7 +755,9 @@ impl Harness {
         system: Option<BoundSystem>,
     ) -> Result<Task, HarnessError> {
         let python = self.preflight(task_id)?;
-        let user = self.user_rules()?;
+        let user = self.user_rules(rules::RulesFor::of(
+            identity.engine.as_deref().unwrap_or_default(),
+        ))?;
         if !self.journal.task_events(task_id)?.is_empty() {
             return Err(HarnessError::TaskExists(task_id.into()));
         }
@@ -747,9 +778,20 @@ impl Harness {
         start: Start,
     ) -> Result<Task, HarnessError> {
         let _placement = PLACEMENT.lock().unwrap_or_else(|p| p.into_inner());
+        // Made already, a fork's included: a folder gone leaves nothing of the task.
+        if !dir.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("dossier introuvable : {}", dir.display()),
+            )
+            .into());
+        }
         self.check_folder(dir)?;
-        let scratch = self.scratch(task_id)?;
         let git_dir = folder_history(&self.config.data_dir, dir)?;
+        // Before its history, snapshot or journal: a refused folder leaves nothing behind.
+        let confined = self.confined_start(start.mode, start.system.as_ref());
+        self.check_grants(task_id, dir, &git_dir, confined)?;
+        let scratch = self.scratch(task_id)?;
         // Journaled before the lock is released: a deletion sees this task as a user.
         let _history = FOLDER_HISTORY.lock().unwrap_or_else(|p| p.into_inner());
         let worktree = Worktree::in_place(dir, &git_dir, task_id)?;
@@ -801,19 +843,35 @@ impl Harness {
     /// made for the run (Terminal-Bench): elsewhere the user's checkout would
     /// change with no review, so it is refused.
     pub fn create_task_in_place(&self, repo: &Path, task_id: &str) -> Result<Task, HarnessError> {
+        self.create_task_in_place_on(repo, task_id, None)
+    }
+
+    /// [`Self::create_task_in_place`] on `engine` (a registry id), whose user files it reads.
+    pub fn create_task_in_place_on(
+        &self,
+        repo: &Path,
+        task_id: &str,
+        engine: Option<&str>,
+    ) -> Result<Task, HarnessError> {
         let python = self.preflight(task_id)?;
         if sandbox::backend() != Some(sandbox::CONTAINER) {
             return Err(HarnessError::InPlace);
         }
-        let user = self.user_rules()?;
-        let scratch = self.scratch(task_id)?;
+        let identity = Identity {
+            engine: engine.map(str::to_owned),
+            ..Identity::default()
+        };
+        let user = self.user_rules(rules::RulesFor::of(engine.unwrap_or_default()))?;
         // termorcharness's repository for the task lives in its data, never in the task directory.
         let git_dir = self.config.data_dir.join("repos").join(task_id);
         if git_dir.exists() {
             return Err(HarnessError::TaskExists(task_id.into()));
         }
+        // Before its scratch and snapshot: a reviewer's read-only kernel is confined even here.
+        self.check_grants(task_id, repo, &git_dir, true)?;
+        let scratch = self.scratch(task_id)?;
         let worktree = Worktree::in_place(repo, &git_dir, task_id)?;
-        let start = Start::new(PermissionMode::default(), Identity::default());
+        let start = Start::new(PermissionMode::default(), identity);
         self.start_task(worktree, scratch, task_id, python, None, start, ("", user))
     }
 
@@ -850,7 +908,12 @@ impl Harness {
         git_dir: Option<&Path>,
         Start {
             mode,
-            identity: Identity { account, instance },
+            identity:
+                Identity {
+                    account,
+                    instance,
+                    engine,
+                },
             forked_from,
             mut worker,
             system,
@@ -858,6 +921,15 @@ impl Harness {
         // The folder of the session under the task's, and the user's rules read before.
         (dir, user): (&str, Vec<UserRules>),
     ) -> Result<Task, HarnessError> {
+        // Workers in another project are retired: refused, never started half way.
+        if worker
+            .as_ref()
+            .is_some_and(|worker| !worker["project"].is_null())
+        {
+            return Err(HarnessError::System(
+                "les workers dans un autre projet ne sont plus pris en charge".into(),
+            ));
+        }
         let mode = system.as_ref().map_or(mode, |system| system.mode(mode));
         if system.is_some() && sandbox::host_reason().is_some() {
             return Err(HarnessError::System(
@@ -906,9 +978,11 @@ impl Harness {
         task.coordinator = worker
             .as_ref()
             .and_then(super::workers::journaled_coordinator_of);
-        task.worker_project = worker.as_ref().and_then(super::worker_projects::project_id);
         task.rules = rules;
         task.system = system;
+        if let Some(engine) = engine {
+            task.set_engine(&engine);
+        }
         if !self.config.budget.is_empty() {
             self.set_budget(&mut task, self.config.budget.clone())?;
         }
@@ -921,41 +995,21 @@ impl Harness {
     /// its Python state; earlier answers no longer hold, as with a new policy.
     pub fn set_mode(&self, task: &mut Task, mode: PermissionMode) -> Result<(), HarnessError> {
         self.check_task_system(task)?;
-        let mode = self.worker_project_mode(task, self.system_mode(task, mode)?)?;
-        #[cfg(feature = "orchestration")]
-        if self.plan_auto_advance_enabled()
-            && task.workers.is_some()
-            && mode != task.mode
-            && mode.narrowest(task.mode) == mode
-        {
-            let id = task.id.clone();
-            return self.with_plan_lock(&id, || self.set_mode_locked(task, mode));
-        }
-        self.set_mode_locked(task, mode)
-    }
-
-    fn set_mode_locked(&self, task: &mut Task, mode: PermissionMode) -> Result<(), HarnessError> {
-        self.check_task_system(task)?;
-        let mode = self.worker_project_mode(task, self.system_mode(task, mode)?)?;
+        let mode = self.system_mode(task, mode)?;
         if mode == task.mode {
             return Ok(());
         }
-        #[cfg(feature = "orchestration")]
-        let narrowed = mode.narrowest(task.mode) == mode;
+        // A kernel becoming confined is granted its folder: checked as at a confined start.
+        if mode.sandboxed() && !task.mode.sandboxed() {
+            let git = task.worktree.common_dir()?;
+            self.check_grants(&task.id, &task.worktree.path, &git, true)?;
+        }
         let restarted =
             mode.sandboxed() != task.mode.sandboxed() || mode.read_only() != task.mode.read_only();
         let mut note = mode.change_note(Confinement::current());
         if restarted {
             note.push_str(
-                if self.rlm_variables_enabled()
-                    && !task.rlm.variables.is_empty()
-                    && task.taint.sources().is_empty()
-                {
-                    " The kernel restarted: the JSON variables of earlier cells are set again before \
-                     the next cell; imports, functions and other objects of earlier cells are gone."
-                } else {
-                    " The kernel restarted: variables and imports of earlier cells are gone."
-                },
+                " The kernel restarted: variables and imports of earlier cells are gone.",
             );
             self.stop_rlm_jobs(task)?;
         }
@@ -967,20 +1021,61 @@ impl Harness {
         )?;
         if restarted {
             task.kernel.shutdown();
+            // Never loaded across modes: a value read in full access stays out of a confined kernel.
+            task.kernel.discard_state();
             task.kernel.config.sandboxed = mode.sandboxed();
             task.kernel.config.read_only = mode.read_only();
         }
         self.grants().forget(&task.id);
         task.mode = mode;
         task.note = Some(note);
-        #[cfg(feature = "orchestration")]
-        if narrowed && self.plan_auto_advance_enabled() {
-            if let Some(source) = &task.workers {
-                self.stop_workers(
-                    &task.id,
-                    source.as_ref(),
-                    "les permissions du coordinateur ont été réduites",
-                )?;
+        Ok(())
+    }
+
+    /// What a kernel or engine of `task_id` is granted of the user's choosing (its folder,
+    /// the `.git` git runs in), both ways against termorcharness's data directory, links
+    /// resolved and a place to come judged where it will be:
+    /// - beneath the data, only the task's own places, always (its worktree or session
+    ///   folder, the histories in `repos` and the session folders git may run in): never
+    ///   an account's folder and its login, confined or not;
+    /// - when anything of it runs `confined`, nothing that is or holds the data or one of
+    ///   the system's denied roots (the homes, `/tmp`…, the user's profile on Windows),
+    ///   which its profile would grant whole.
+    ///
+    /// Checked before anything of a task is written, whenever a kernel becomes confined,
+    /// and before a sub-agent's or a reviewer's kernel inherits the task's folder.
+    pub(super) fn check_grants(
+        &self,
+        task_id: &str,
+        folder: &Path,
+        git_dir: &Path,
+        confined: bool,
+    ) -> Result<(), HarnessError> {
+        let refused =
+            |error: sandbox::SandboxError| HarnessError::from(KernelError::Sandbox(error));
+        let data = sandbox::resolve_existing(&self.config.data_dir).map_err(refused)?;
+        let own = [
+            data.join("worktrees").join(task_id),
+            data.join(SESSIONS).join(task_id),
+        ];
+        let shared = [data.join("repos"), data.join(SESSIONS)];
+        let mut system = sandbox::default_denied_roots();
+        if confined {
+            // Failing here when Windows cannot tell the profile: before anything is written.
+            system.extend(sandbox::required_roots().map_err(refused)?);
+        }
+        for (root, planned) in [(folder, &own), (git_dir, &shared)] {
+            let root = sandbox::resolve_existing(root).map_err(refused)?;
+            if root.starts_with(&data) && !planned.iter().any(|place| root.starts_with(place)) {
+                return Err(refused(sandbox::SandboxError::InvalidPath(format!(
+                    "{} est dans les données de termorcharness ({}), hors des dossiers de cette session : jamais le dossier d’une tâche",
+                    root.display(),
+                    data.display()
+                ))));
+            }
+            if confined {
+                sandbox::refuse_enclosing(&root, &data).map_err(refused)?;
+                sandbox::refuse_around(&root, &system).map_err(refused)?;
             }
         }
         Ok(())
@@ -1007,8 +1102,11 @@ impl Harness {
         turn: u32,
         mode: PermissionMode,
     ) -> Result<Task, HarnessError> {
-        let denied_roots = kernel::default_denied_roots();
+        // termorcharness's data, the accounts' logins among them, wherever it lies.
+        let mut denied_roots = kernel::default_denied_roots();
+        denied_roots.push(self.config.data_dir.clone());
         let common_dir = worktree.common_dir()?;
+        self.check_grants(task_id, &worktree.path, &common_dir, mode.sandboxed())?;
         let readable_roots = vec![common_dir.clone()];
         let python_note = python.note();
         // Its own environment over termorcharness's, for a kernel in full access, lives
@@ -1024,17 +1122,8 @@ impl Harness {
         if self.explicit_messages_enabled() {
             helpers.push("say".into());
         }
-        if self.rlm_enabled() {
-            helpers.push("rlm".into());
-        }
         if self.jobs_enabled() {
             helpers.push("rlm_jobs".into());
-        }
-        if self.rlm_state_enabled() {
-            helpers.push("rlm_state".into());
-        }
-        if self.rlm_variables_enabled() {
-            helpers.push("rlm_variables".into());
         }
         if self.goal_enabled() {
             helpers.push("goal".into());
@@ -1052,7 +1141,7 @@ impl Harness {
                     .join("scratch")
                     .join(".sandbox-placeholders")
             });
-        let kernel = KernelSupervisor::new(KernelConfig {
+        let mut kernel = KernelSupervisor::new(KernelConfig {
             python: python.path,
             python_env,
             task_id: task_id.into(),
@@ -1078,6 +1167,7 @@ impl Harness {
             // Off by default: review left the kept file's guarantees open (kernel-python.md).
             keep_outputs: self.config.flags.on(Flag::KernelKeepOutputs),
         });
+        kernel.keep_state(self.kernel_state_dir(task_id));
         let search = self.search_for(&worktree, common_dir, task_id);
         let mut task = Task {
             runtime: super::RuntimeOptions::from_flags(&self.config.flags),
@@ -1091,7 +1181,6 @@ impl Harness {
             note: None,
             search,
             last_tree: None,
-            cell_changes: None,
             mcp: (!self.config.mcp_servers.is_empty())
                 .then(|| self.hub(self.config.mcp_servers.clone(), mcp_timeout(&self.config))),
             agents: None,
@@ -1101,13 +1190,13 @@ impl Harness {
             #[cfg(feature = "orchestration")]
             workers: None,
             coordinator: None,
-            worker_project: None,
             system: None,
             system_ready: false,
             rules: Rules::default(),
-            native_memory: Default::default(),
             trust: Default::default(),
             skills: Skills::default(),
+            engine: Default::default(),
+            user_skill_roots: Vec::new(),
             declared_agents: DeclaredAgents::default(),
             mcp_journaled: None,
             taint: Default::default(),
@@ -1151,8 +1240,44 @@ impl Harness {
             .then(|| WorktreeSearch::new(&worktree.path))
     }
 
+    /// Where a task kernel's variables are kept between two openings: out of the
+    /// scratch folders and the worktree, so out of every sandbox's writable roots.
+    pub(super) fn kernel_state_dir(&self, task_id: &str) -> PathBuf {
+        self.config.data_dir.join(KERNEL_STATE_DIR).join(task_id)
+    }
+
+    /// The kernel's variables kept for a reopening, at an idle point (end of a turn,
+    /// closing). A task that may hold secrets keeps none on disk: they could be
+    /// replayed after their file changed, past the masking of its known values.
+    pub(super) fn save_kernel_state(&self, task: &mut Task) {
+        if !task.taint.sources().is_empty() {
+            if task.kernel.discard_state() {
+                let _ = self.record(
+                    &task.id,
+                    None,
+                    "kernel.snapshot",
+                    json!({ "withheld": "secrets" }),
+                );
+            }
+            return;
+        }
+        // A secret read without naming its file (`load_dotenv()`) taints nothing: its
+        // known values are looked for in the snapshot itself, in every form.
+        let values = task.secrets.values();
+        let holds_secret = |bytes: &[u8]| !values.find_bytes(bytes).is_empty();
+        if let Some(saved) = task.kernel.save_state(task.turn, &holds_secret) {
+            let _ = self.record(
+                &task.id,
+                Some(task.turn),
+                "kernel.snapshot",
+                serde_json::to_value(saved).unwrap_or(Value::Null),
+            );
+        }
+    }
+
     pub fn close_task(&self, mut task: Task) -> Result<(), HarnessError> {
         let jobs = self.stop_rlm_jobs(&mut task);
+        self.save_kernel_state(&mut task);
         task.kernel.shutdown();
         self.grants().forget(&task.id);
         let closed = self.record(
@@ -1161,14 +1286,57 @@ impl Harness {
             "task.closed",
             json!({ "worktree": task.worktree.path }),
         );
+        // Its engine is gone: a transcript holding a secret must not outlive the session.
+        let forgotten = self.forget_barred_sessions(&task.id);
         self.forget_secrets(&task.id);
-        jobs.and(closed.map(drop))
+        jobs.and(closed.map(drop)).and(forgotten)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fork checks its history before its folder is made, and opens it once made: one
+    /// name for both, its folder's way through a link resolved.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_not_made_yet_has_the_history_it_will_have_once_made() {
+        let data = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let real = elsewhere.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = elsewhere.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let fork = link.join("sessions/desk-f");
+        let before = folder_history(data.path(), &fork).unwrap();
+        std::fs::create_dir_all(&fork).unwrap();
+        assert_eq!(before, folder_history(data.path(), &fork).unwrap());
+        assert_eq!(
+            before,
+            folder_history(data.path(), &real.join("sessions/desk-f")).unwrap()
+        );
+    }
+
+    /// On Windows a fork's folder may make a long path where its `sessions` is short: the
+    /// history it checks before export is the one it opens once made. Not run on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_long_windows_folder_not_made_yet_has_the_history_it_will_have_once_made() {
+        let data = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let base = elsewhere.path().to_string_lossy().len();
+        // `sessions` under 260 characters, the fork's folder beyond.
+        let sessions = elsewhere
+            .path()
+            .join("s".repeat(250usize.saturating_sub(base)));
+        std::fs::create_dir_all(&sessions).unwrap();
+        let fork = sessions.join("desk-fork-with-a-long-enough-name");
+        assert!(fork.to_string_lossy().len() > 260);
+        let before = folder_history(data.path(), &fork).unwrap();
+        std::fs::create_dir(&fork).unwrap();
+        assert_eq!(before, folder_history(data.path(), &fork).unwrap());
+    }
 
     #[test]
     fn a_folder_a_task_could_write_is_known_whatever_it_holds() {

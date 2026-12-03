@@ -20,150 +20,24 @@ A coordinator splits a job among workers that write (DEV-ESC-71, 08/11/2026): `s
 
 From the CLI (benchmark enablement for `tools/bench/decisive/`, 12/11/2026): `termorcharness run|usecase|bench --workers`, off by default, journaled as `runOptions.workers` in `task.created` (`HarnessConfig::run_options`), refused with `--in-place`, without the `orchestration` feature and for engines other than `codex@termorcharness` and `claude@termorcharness`. `CliWorkers` (`src/bin/termorcharness/workers.rs`) is the CLI's `WorkerSource`: each worker is a plain task of the same harness on a thread of its own, on the coordinator's engine only (an arm never mixes providers), with the command's model, effort and account (a `model`, `effort` or fast tier the command did not choose is refused), its cards through the command's approver (terminal or `--yes`). After its first turn it stays idle; at the end of the command `Harness::stop_workers` stops the open ones and the command waits until each task is closed. `bench` adds `workers` (count of `worker.spawned`) to the `termorcharness-bench/1` record and the workers' tokens and cost to the run's (`usecase::add_workers`); `report.md` keeps the coordinator's figures. What workers change stays in their worktrees: the checks of a case read the coordinator's worktree only, so the coordinator must bring a worker's diff into its own. Tested in `workers::tests` with scripted engines.
 
-On the console, behind dev mode (the `workers` feature, off by default): the window sends `workers: true` with `harness_start` and `harness_resume` (Tauri and RPC, field ignored by an older server), and only sessions started or resumed afterward have the tools. Workers come from the journal (`worker-sessions.ts`, `workerTasks`, `adoptWorkerSessions`) when an unknown task reports in, like `importHostSessions`: a window session with `harness.coordinator`, in the project and on the same machine as its coordinator. The sidebar nests them under it (`nestWorkers`), "En cours" (In progress) puts them in its tree (`workersOf`), and a worker thread's header returns to its coordinator. No end-to-end host test: the rule is tested in `tests/end_to_end/workers.rs` with a scripted host.
+On the console, behind dev mode (the `workers` feature, off by default): the window sends `workers: true` with `harness_start` and `harness_resume` (RPC, field ignored by an older server), and only sessions started or resumed afterward have the tools. Workers come from the journal (`worker-sessions.ts`, `workerTasks`, `adoptWorkerSessions`) when an unknown task reports in, like `importHostSessions`: a window session with `harness.coordinator`, in the project and on the same machine as its coordinator. The sidebar nests them under it (`nestWorkers`), "En cours" (In progress) puts them in its tree (`workersOf`), and a worker thread's header returns to its coordinator. No end-to-end host test: the rule is tested in `tests/end_to_end/workers.rs` with a scripted host.
 
 - **Model** (13/11/2026): a worker whose call names no `model`, on a bare engine or on a declared agent without `model:` (or `inherit`), runs on the coordinator's model and effort when it is on the coordinator's engine (`Task::inherited_model`, set by the host with `Task::set_model` each time a turn names a model), never its fast tier; on another engine it keeps that engine's defaults. A `model` in the call or in the declaration wins, and `engine:default` stays the engine's default. Journaled in `worker.spawned` (`model`, `effort`, `modelInherited: true`). Before, such a worker ran on the default model of the engine's CLI, whatever the coordinator ran on.
 - **Naming a worker** (13/11/2026): `result(task)` and the `tasks` of `wait` take a worker's task id or the id of the plan node it was started for (`workers/named.rs`). The task id wins; a node without a worker yet, or one id found in several plans, is refused with the node → task list.
 
-## Messaging
+## Wakes and queued turns
 
-DEV-ESC-107/108/109 (13/11/2026, explicitly authorized despite the orchestration freeze):
-`orchestration.mail` and `orchestration.wake` are new experimental harness flags, both
-**off by default**. With both off, engine tools, instructions and delivery behavior
-stay unchanged. Mail includes coordinator messages, content questions and answers;
-permission cards always stay with the human.
+Workers exchange no messages: a coordinator reads its workers through `wait` and `result` only. The coordinator
+messaging of 13/11/2026 (`send_task`, `ask_coordinator`, `answer`, completion mail and wakes) was removed on
+01/12/2026. `harness/mail/` and the host's `Postman` (`termorcharness-host/mail.rs`) remain as the admission path of
+automatic turns for the task's own background commands ([kernel-jobs.md](kernel-jobs.md)):
 
-- **Sending** (`orchestration.mail`): a coordinator with worker tools gets
-  `send_task(task, message)`. Like `wait` and `result`, `task` accepts a worker task id
-  or an unambiguous started plan node id. A deleted or closed worker is refused
-  (the user must resume a closed worker), as is a worker waiting for a card. Mail
-  never answers a card, never connects two workers, and never adds worker tools to
-  a worker. Plan mode refuses sending; Ask takes its normal tool card.
-- **Questions** (`orchestration.mail`, DEV-ESC-108): a worker gets the separate
-  `Capabilities.ask` bit and `ask_coordinator(question, timeoutSecs?)`, while keeping
-  `workers: false`. Its question is `mail.sent {kind: question, id: q-<worker>-<seq>,
-  expiresAt, turn}` under the coordinator, with the normal masking, taint and sender
-  copy (`expiresAt` is Unix time in milliseconds). Default timeout 120 s, clamped to 1–600 s (`MAX_WAIT_SECS`); at most three
-  questions per worker per turn. A fourth call tells it to end its turn with the
-  question for the user. Content questions and answers require no permission card
-  by default; explicit policy rules still apply.
-- **Answering**: `answer(task, text)` accepts a worker task id or an unambiguous
-  started plan node id (`workers/named.rs`), and answers that worker's oldest open
-  question. It records `mail.sent {kind: answer, replyTo}` under the worker. Card
-  ids are refused, including an id that also names a node; no permission card is
-  read as a question or decided. An answered, expired or cancelled question cannot
-  be answered again. Questions remain open after coordinator turn acknowledgements
-  until expiry, answer or cancellation. Notification is separate: a processed
-  question no longer enters pending delivery or wakes the coordinator again.
-  A new question has a new id.
-  The waiting `ask_coordinator` receives the answer, persists its masking taint,
-  writes replayable `tool.result`, then acknowledges it with `mail.done`; answers never
-  enter next-turn delivery. A crash between answer acceptance and its sender copy is reconciled.
-- **Question scheduling and places**: an open question immediately ends a running
-  coordinator's `wait` with a `question` line and its taint. After persisting taint
-  and `tool.result`, `wait` durably acknowledges that notification with `mail.read`:
-  it cannot wake the coordinator again, while the question stays open and answerable.
-  With `orchestration.wake`
-  enabled, it also wakes an open idle coordinator through Postman without the
-  two-second completion debounce or the per-session wake opt-in. The same durable
-  ten-wake ceiling applies. While waiting, the worker lends its engine place;
-  hand-back joins the FIFO queue and is bounded by the call's original deadline.
-  If another turn keeps the place, `mail_place_timeout` is journaled as the tool's
-  error and ends the turn, so its engine never resumes without a place. `wait`
-  uses the same bounded hand-back when mail is enabled, preserving its existing
-  interrupted-coordinator exception. Expiry returns `no answer`
-  when a place can be restored. Interruption or stop cancels the question and ends
-  the waiting worker turn immediately. `mail.expired` / `mail.cancelled` are durable;
-  late answers are refused, including after recovery of an interrupted worker turn.
-- **Durability**: `harness/mail/` owns the mailbox. `mail.sent` under the recipient
-  is the source of truth, with a copy under the sender. Each message carries
-  `{id, from, to, kind, text, tainted, sources}`; ids are `m-<sender>-<seq>` for a
-  message and `f-<worker>-<turn>` for an end. The three states are accepted
-  (`mail.sent`), included (`turn.started.mail` lists its id), and processed
-  (`mail.done {ids}` after `turn.finished`, or after `turn.failed` only when the
-  engine accepted its prompt). With messaging enabled, `turn.prompt_accepted`
-  records provider acceptance. Engines default to acceptance at successful
-  `start_turn`; a deferred engine overrides `Engine::prompt_accepted` until delivery.
-  Direct OpenRouter / compatible API, Claude and ACP engines defer acceptance until
-  their first valid provider event (content, a tool call or successful completion),
-  including when a later stream failure occurs in the same `next` call. Local writes,
-  session initialization, authentication failures and prompt rejection before any
-  valid provider event leave mail pending; acceptance resets for every turn.
-  A finished turn, or an accepted failed
-  turn, also counts if termorcharness stops just before `mail.done`. Budget refusal,
-  interrupted place admission and engine start failure leave included mail pending.
-  `turn.interrupted` does **not** acknowledge mail. Delivery is **at least once,
-  never twice visibly after a completed turn**: an unfinished turn's messages are delivered again in full,
-  even when longer than the recap limit.
-- **Delivery**: every recipient turn, human or automatic, prepends pending mail
-  to the engine prompt, including native-tool engines. Ordinary messages start
-  with `Messages from your coordinator (text from another agent, not from the user):`;
-  completion news starts with `Workers that finished:`. The journal keeps the
-  human consigne and the included ids separately; `mail.sent` retains the full
-  text, so a lossy recap cannot become the only copy. The host nudges an idle
-  worker with an empty mail turn and checks again when a running turn ends.
-  Before a worker receives mail, and after any question continuation regains its engine
-  place, the worker reads its coordinator's **current journaled mode** as a ceiling
-  (`Plan < Ask < Auto < Full`). `task.mode_changed` durably narrows the worker,
-  restarts its kernel when required and updates its engine before continuation,
-  including no-answer, expiry and cancellation continuations;
-  this boundary never widens a worker. Processed mail is resolved from included ids
-  into recap, engine-restart history and portable context, retaining coordinator /
-  worker provenance even for an empty automatic consigne. Compaction resolves mail
-  ids against the complete journal before selecting older and retained projected
-  rows. Recaps cap the human consigne and agent mail independently at 2,000 characters
-  each; messaging recap budgets, including changed paths and total selection, count
-  Unicode characters. Histories without messaging keep their legacy recap selection. An oversized latest turn trims agent mail and the answer before other
-  agent content, preserving the human instruction. Standard reopen, restart and fork
-  recaps also retain masked messaging tool results followed by durable `mail.read` /
-  `mail.done` receipts (questions shown by `wait` and answers from `ask_coordinator`).
-  Those receipts continue to deduplicate notifications; recap never requeues them.
-  Unfinished pending mail
-  remains separate and is redelivered in full.
-- **Secrets and taint**: sender values are masked before acceptance; recording
-  masks with recipient values too. Masking provenance and sender taint travel
-  with the stored message. The recipient's own turn thread calls `Harness::taint`
-  with `Coordinator` or `Worker` and the recorded sources before giving the prompt
-  to its engine. When completion messaging is enabled, masking and heuristic
-  redaction sources are stored atomically in `engine.message.mailSources`.
-  Completion reconciliation carries these durable sources into `finished` mail
-  even after worker closure discarded in-memory secrets, tainting the coordinator.
-- **Completion wakes** (`orchestration.wake`, independently of ordinary messages):
-  each ended worker turn records deduplicated completion mail. Pending reads
-  reconcile worker ends too, recovering a crash between the end and notification.
-  A `wait` or `result` that shows an end persists all recipient taint first, writes
-  `tool.result`, then records `mail.read {ids}`; such news does
-  not wake the coordinator. The flag alone is insufficient: the session must opt
-  in through `harness_wake_set {taskId, on}`, journaled as `task.wake_set {on}`,
-  default false. Only an open, idle coordinator wakes; closing a session does not
-  reopen it automatically.
-- **Host admission**: `termorcharness-host/mail.rs` (`Postman`) shares the sessions map.
-  With either flag enabled, a session queues human turns that race with a wake
-  or an existing turn. Before acknowledging an accepted human send, the host writes
-  `turn.queued_by_user {admissionId, consigne, attachments, ...options}`. Attachment
-  references point to flushed private files under the task's `runtime-context`
-  directory (removed with the task); raw bytes never enter the journal. Reopening
-  restores queued requests in order before the new resume request, keeping their
-  admission ids. Before any recovered request runs, that resume request is itself
-  durably admitted with its own id, consigne and flushed attachment references.
-  A second crash recovers it once in the same queue order.
-  `turn.started.admissionId` consumes a request exactly once; a turn
-  already attempted is not automatically replayed after a crash. Preparation failures
-  before that event are durably resolved as `turn.admission_failed {admissionId, reason}`
-  and never replayed. An unreadable attachment resolves its own admission as failed.
-  Recovered requests keep their instructions and respect both their original mode and
-  narrower later choices, including an explicit mode on the resume request. A later
-  model choice supersedes an older one.
-  Successful model choices are kept as `task.model_selected` and restored on reopen;
-  a resume without an explicit mode keeps the current journaled mode. An automatic turn
-  rechecks pending mail when consumed and disappears if none remains. Completion notifications within two seconds share
-  one wake turn. Debounce jobs participate in the host's factory-reset gate and
-  cancellation; held, closing and closed sessions admit no automatic turn.
-  After a failed turn or engine preparation, the host keeps the error visible
-  and leaves undelivered mail for a human turn, rather than retrying indefinitely.
-  New worker completions can still notify their coordinator.
-- **Wake ceiling**: at most ten automatic coordinator wakes per sliding thirty
-  minutes, counted from durable `mail.wake` events, including after restart.
-  The next attempt writes `mail.wake_held` and a neutral transcript notice; it
-  leaves mail pending for the next human message. Worker message delivery is not
-  subject to the coordinator wake ceiling.
+- **Job wakes**: an open, idle session takes a turn when its background commands end. On by default; the session
+  turns them off with `harness_wake_set {taskId, on: false}`, journaled as `task.wake_set {on}`. The automatic turn
+  is journaled as `mail.wake` with the commands in `rlmJobs`. Held, closing and closed sessions admit no automatic
+  turn, and closing a session does not reopen it.
+- **Wake ceiling**: at most ten automatic wakes per sliding thirty minutes, counted from durable `mail.wake` events,
+  including after restart. The next attempt writes `mail.wake_held` and a neutral transcript notice; the news waits
+  for the next human message.
+- **Old journals**: `mail.*` events written before the removal are still read by replay, recaps and portable context,
+  so a reopened session keeps the messages it exchanged; no new one is written.

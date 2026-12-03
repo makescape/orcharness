@@ -171,7 +171,7 @@ impl Spend {
                 let before = self.turn.iter().find(|u| u.model == now.model);
                 before.map_or_else(|| now.clone(), |before| now.since(before))
             })
-            .filter(|usage| usage.total() > 0)
+            .filter(|usage| usage.total() > 0 || usage.cost_usd.is_some_and(|usd| usd > 0.0))
             .collect();
         for now in report {
             match self.turn.iter_mut().find(|u| u.model == now.model) {
@@ -204,9 +204,17 @@ impl Spend {
                     0
                 }
             };
-            // A total that would not be a number counts as unknown: never journaled.
-            let cost = Prices::table()
-                .cost(usage, floor)
+            // What the provider billed, when the engine says it; else the price table. A
+            // total that would not be a number counts as unknown: never journaled.
+            let billed = usage
+                .cost_usd
+                .filter(|usd| usd.is_finite() && *usd >= 0.0)
+                .map(|usd| super::Cost {
+                    usd,
+                    estimated: false,
+                });
+            let cost = billed
+                .or_else(|| Prices::table().cost(usage, floor))
                 .filter(|cost| (self.usd + cost.usd).is_finite());
             added.per_model.push(
                 cost.as_ref()
@@ -337,6 +345,51 @@ mod tests {
         }
     }
 
+    /// A cost the provider billed (an ACP agent's `usage_update.cost` in USD) counts in
+    /// place of the price table, for a model without a price too: the budget in dollars
+    /// then applies. Reports are cumulative within a turn, so is their cost.
+    #[test]
+    fn a_billed_cost_counts_instead_of_the_price_table() {
+        let mut spend = Spend::new(Budget {
+            tokens: None,
+            usd: Some(1.0),
+        });
+        let billed = |input: u64, usd: f64| TokenUsage {
+            cost_usd: Some(usd),
+            ..usage(Some("local/unpriced-model"), input, 0)
+        };
+        spend.start_turn();
+        let added = {
+            let added = spend.report(&[billed(100, 0.25)]);
+            spend.add(&added)
+        };
+        assert_eq!((added.usd, added.estimated), (Some(0.25), false));
+        let added = {
+            let added = spend.report(&[billed(300, 0.875)]);
+            spend.add(&added)
+        };
+        assert_eq!(added.usd, Some(0.625));
+        assert_eq!(spend.usd(), Some(0.875));
+        assert!(spend.unpriced().is_empty());
+        let (warnings, exceeded) = spend.crossings();
+        assert_eq!(warnings.len(), 1);
+        assert!(exceeded.is_none());
+        {
+            let added = spend.report(&[billed(300, 1.0)]);
+            spend.add(&added)
+        };
+        assert_eq!(spend.exceeded().map(|c| c.limit), Some(Limit::Usd));
+        // Without it, the same model has no price and the budget in dollars stops applying.
+        let mut unbilled = Spend::default();
+        unbilled.start_turn();
+        let added = {
+            let added = unbilled.report(&[usage(Some("local/unpriced-model"), 9, 0)]);
+            unbilled.add(&added)
+        };
+        assert_eq!(added.usd, None);
+        assert_eq!(unbilled.unpriced(), ["local/unpriced-model"]);
+    }
+
     fn tokens(n: u64) -> Budget {
         Budget {
             tokens: Some(n),
@@ -465,6 +518,23 @@ mod tests {
         // A new budget warns afresh.
         let events = [events, vec![event("budget.set", json!({ "tokens": 5000 }))]].concat();
         assert!(Spend::journaled(&events).warned.is_empty());
+    }
+
+    #[test]
+    fn the_dollar_limit_still_holds_after_a_haiku_report() {
+        // Claude Code runs Haiku besides the session's model: without its price, the
+        // whole task lost its dollar limit (parity #15).
+        let mut spend = Spend::new(Budget {
+            tokens: None,
+            usd: Some(1.0),
+        });
+        spend.start_turn();
+        let added = spend.add(&[usage(Some("claude-haiku-5-5"), 50_000, 1_000)]);
+        assert!(added.unpriced.is_empty(), "{added:?}");
+        assert!((spend.usd().unwrap() - 0.0055).abs() < 1e-12);
+        // 1 M output tokens of Opus 5.5 afterwards: 20 $, over the 1 $ limit.
+        spend.add(&[usage(Some("claude-opus-5-5"), 0, 1_000_000)]);
+        assert_eq!(spend.exceeded().unwrap().limit, Limit::Usd);
     }
 
     #[test]

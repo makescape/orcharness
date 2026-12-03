@@ -21,6 +21,7 @@ fn profile(writable: &[&Path], readable: &[&Path], services: Services) -> Sandbo
         readable: readable.iter().map(|p| p.to_path_buf()).collect(),
         denied: Vec::new(),
         services,
+        loopback_ports: Vec::new(),
     }
 }
 

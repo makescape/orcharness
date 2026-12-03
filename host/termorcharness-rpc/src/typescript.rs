@@ -13,9 +13,8 @@ use ts_rs::{Config, TS};
 
 use crate::methods::{SERVER_SHUTDOWN, SERVER_VERSION, SUBSCRIBE};
 use crate::{
-    accounts, activity, budget, changes, envelope, files, models, modules, opencode,
-    orchestration_review, programs, providers, reset, session, systems, usage, METHODS,
-    PROTOCOL_VERSION,
+    accounts, activity, changes, envelope, files, models, modules, programs, providers, reset,
+    session, systems, usage, METHODS, PROTOCOL_VERSION,
 };
 
 /// Set to write the file instead of comparing it.
@@ -80,15 +79,6 @@ fn contract() -> String {
         union(METHODS.iter().map(|method| method.name))
     ));
     out.push_str(&format!(
-        "/** The former name an older window may still send for a method of `METHODS`. */\n\
-         export type LegacyHarnessMethod = {};\n\n",
-        union(
-            METHODS
-                .iter()
-                .filter_map(|method| method.legacy.map(|legacy| legacy.name))
-        )
-    ));
-    out.push_str(&format!(
         "/** Served by the connection or the daemon itself, never by `harness_call`. */\n\
          export type ConnectionMethod = {};\n\n",
         union([SUBSCRIBE, SERVER_VERSION, SERVER_SHUTDOWN])
@@ -101,10 +91,6 @@ fn contract() -> String {
     declare::<systems::SystemImport>(&cfg, &mut out);
     declare::<systems::SystemRef>(&cfg, &mut out);
     declare::<systems::SystemView>(&cfg, &mut out);
-    declare::<budget::BudgetSet>(&cfg, &mut out);
-    declare::<budget::PoolView>(&cfg, &mut out);
-    declare::<orchestration_review::ReviewAnchor>(&cfg, &mut out);
-    declare::<orchestration_review::ReviewRemark>(&cfg, &mut out);
     declare::<session::TaskState>(&cfg, &mut out);
     declare::<session::Isolation>(&cfg, &mut out);
     declare::<session::TaskView>(&cfg, &mut out);
@@ -115,13 +101,12 @@ fn contract() -> String {
     declare::<session::GoalControl>(&cfg, &mut out);
     declare::<session::GoalAction>(&cfg, &mut out);
     declare::<session::PlanAction>(&cfg, &mut out);
-    declare::<session::PlanAssemblyAction>(&cfg, &mut out);
-    declare::<session::PlanAssemblyProposalView>(&cfg, &mut out);
     declare::<session::PlanHold>(&cfg, &mut out);
     declare::<session::PlanControl>(&cfg, &mut out);
     declare::<session::PlanControlState>(&cfg, &mut out);
     declare::<session::ForkView>(&cfg, &mut out);
     declare::<session::AttachmentInput>(&cfg, &mut out);
+    declare::<session::ImageInput>(&cfg, &mut out);
 
     section(&mut out, "files");
     declare::<files::TaskFile>(&cfg, &mut out);
@@ -142,6 +127,7 @@ fn contract() -> String {
     declare::<accounts::UsageWindow>(&cfg, &mut out);
     declare::<accounts::ConfiguredView>(&cfg, &mut out);
     declare::<accounts::LoginEnd>(&cfg, &mut out);
+    declare::<accounts::DeviceCode>(&cfg, &mut out);
     declare::<accounts::TerminalLogin>(&cfg, &mut out);
     declare::<accounts::InstallProgress>(&cfg, &mut out);
 
@@ -162,15 +148,6 @@ fn contract() -> String {
     declare::<modules::FileState>(&cfg, &mut out);
     declare::<modules::FlagView>(&cfg, &mut out);
     declare::<modules::FlagSet>(&cfg, &mut out);
-    declare::<modules::QuotaFallbacks>(&cfg, &mut out);
-    declare::<modules::QuotaFallbacksSave>(&cfg, &mut out);
-    declare::<modules::ScheduleRule>(&cfg, &mut out);
-    declare::<modules::ScheduleApproval>(&cfg, &mut out);
-    declare::<modules::ScheduleEntry>(&cfg, &mut out);
-    declare::<modules::ScheduleRun>(&cfg, &mut out);
-    declare::<modules::ScheduleView>(&cfg, &mut out);
-    declare::<modules::Schedules>(&cfg, &mut out);
-    declare::<modules::SchedulesSave>(&cfg, &mut out);
     declare::<modules::SecretIdentityEntry>(&cfg, &mut out);
     declare::<modules::SecretIdentityView>(&cfg, &mut out);
     declare::<modules::SecretIdentities>(&cfg, &mut out);
@@ -180,13 +157,6 @@ fn contract() -> String {
     declare::<modules::EndpointAdd>(&cfg, &mut out);
     declare::<modules::PublishCall>(&cfg, &mut out);
     declare::<modules::RebaseCall>(&cfg, &mut out);
-
-    section(&mut out, "opencode");
-    declare::<opencode::CustomModel>(&cfg, &mut out);
-    declare::<opencode::View>(&cfg, &mut out);
-    declare::<opencode::Update>(&cfg, &mut out);
-    declare::<opencode::VariableUpdate>(&cfg, &mut out);
-    declare::<opencode::Questions>(&cfg, &mut out);
 
     section(&mut out, "providers");
     declare::<providers::AuthMethod>(&cfg, &mut out);

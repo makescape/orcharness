@@ -2,7 +2,8 @@ import { EventEmitter } from 'node:events'
 import { z } from 'zod'
 import packageJson from '../package.json'
 
-export const VERSION = 1
+// 2: `--termorcharness-sdk-harness-compaction`, and a kept session no longer turns compaction off.
+export const VERSION = 2
 export const SDK_VERSION = z.string().regex(/^\d+\.\d+\.\d+$/)
   .parse(packageJson.dependencies['@anthropic-ai/claude-agent-sdk'])
 
@@ -14,12 +15,26 @@ export const toolDefinition = z.object({
 export const message = z.object({ type: z.string() }).catchall(z.unknown())
 export type Message = z.infer<typeof message>
 
+const textBlock = z.object({ type: z.literal('text'), text: z.string() })
+// The formats the harness checked at its RPC boundary (`ToolImage::from_data_url`).
+const imageBlock = z.object({ type: z.literal('image'), source: z.object({
+  type: z.literal('base64'),
+  media_type: z.enum(['image/png', 'image/jpeg', 'image/gif', 'image/webp']),
+  data: z.string(),
+}) })
+/** A user message of the host: its text alone, or the images the user joined to it as image
+ * blocks, then its text. Nothing else reaches Claude Code as the user's. */
+export const userMessage = z.object({
+  role: z.literal('user'),
+  content: z.union([z.string(), z.array(z.discriminatedUnion('type', [textBlock, imageBlock])).min(1)]),
+})
+
 /** The bridge accepts only the flags emitted by the Rust adapter. */
 export function argumentsFor(args: string[]) {
   const values = new Map<string, string>()
   const switches = new Set(['-p', '--verbose', '--no-session-persistence', '--disable-slash-commands',
     '--include-partial-messages', '--strict-mcp-config', '--exclude-dynamic-system-prompt-sections',
-    '--setting-sources=', '--safe-mode'])
+    '--setting-sources=', '--safe-mode', '--termorcharness-sdk-harness-compaction'])
   const pairs = new Set(['--termorcharness-sdk-cli', '--output-format', '--input-format', '--model', '--effort',
     '--fast-mode', '--append-system-prompt', '--tools', '--mcp-config', '--permission-mode',
     '--permission-prompt-tool', '--allowedTools', '--termorcharness-sdk-resume', '--termorcharness-sdk-session'])
@@ -34,7 +49,9 @@ export function argumentsFor(args: string[]) {
     throw new Error('An absolute Claude Code executable is required')
   }
   if (values.get('--tools') !== '') throw new Error('Built-in tools must be disabled')
-  return { executable, values, persistent: !args.includes('--no-session-persistence') }
+  // A kept session is not one termorcharness compacts: only the harness's compaction turns Claude Code's off.
+  return { executable, values, persistent: !args.includes('--no-session-persistence'),
+    harnessCompaction: args.includes('--termorcharness-sdk-harness-compaction') }
 }
 
 /** A queue preserves user messages while a previous turn awaits tool results. */

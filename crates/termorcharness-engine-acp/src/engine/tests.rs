@@ -15,6 +15,11 @@ static AGENT: crate::AcpAgent = crate::AcpAgent {
 };
 
 fn scripted(dir: &std::path::Path, mode: &str) -> Option<AcpEngine> {
+    scripted_with(dir, mode, &[])
+}
+
+/// [`scripted`], with more settings of the fake agent (`FAKE_…`).
+fn scripted_with(dir: &std::path::Path, mode: &str, env: &[(&str, &str)]) -> Option<AcpEngine> {
     let Some(python) = termorcharness_kernel::find_python() else {
         termorcharness_sandbox::testing::skip("Python indisponible pour le transport scripté");
         return None;
@@ -23,7 +28,8 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<AcpEngine> {
     command
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_acp.py"))
         .env("FAKE_TURN", mode)
-        .env("FAKE_LOG", dir.join("fake.log"));
+        .env("FAKE_LOG", dir.join("fake.log"))
+        .envs(env.iter().copied());
     let config = AcpConfig::new(&AGENT, dir);
     let (sender, receiver) = rpc::channel();
     let bridge = Bridge::start(&config.work_dir, config.capabilities, sender.clone()).unwrap();
@@ -33,16 +39,21 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<AcpEngine> {
     Some(AcpEngine {
         name: format!("termorcharness-{}", config.agent.id),
         config,
+        withheld_env: Vec::new(),
         process: Some(process),
         bridge,
         init,
         cwd: None,
         session: None,
+        opened: Vec::new(),
+        resumed: false,
+        load_tried: false,
         turn_timeout,
         deadline: None,
         activity_window: termorcharness_core::engine::ACTIVITY_WINDOW,
         last_activity: None,
         prompt_accepted: false,
+        model_refused: false,
         prompt: None,
         steps: VecDeque::new(),
         waiting: None,
@@ -53,6 +64,9 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<AcpEngine> {
         tracker: Tracker::default(),
         terminals: Terminals::default(),
         context: None,
+        session_cost: None,
+        turn_cost: None,
+        turn_cost_from: 0.0,
         plan: false,
         instructions_sent: false,
         next_tool: 0,
@@ -61,6 +75,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<AcpEngine> {
         failed: None,
         refusal: None,
         stop_probe: Default::default(),
+        images: Vec::new(),
     })
 }
 
@@ -99,4 +114,83 @@ fn mail_acp_acceptance_waits_for_provider_content_and_resets_each_turn() {
             }
         }
     }
+}
+
+/// Every step of the running turn, until it ends.
+fn drain(engine: &mut AcpEngine) -> Vec<EngineStep> {
+    let mut steps = Vec::new();
+    loop {
+        match engine.next(None).unwrap() {
+            EngineStep::Done => return steps,
+            step => steps.push(step),
+        }
+    }
+}
+
+#[test]
+fn an_agent_that_takes_images_gets_them_after_the_text_and_the_journal_their_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted_with(dir.path(), "text", &[("FAKE_IMAGES", "1")]) else {
+        return;
+    };
+    engine.set_cwd(dir.path().to_owned());
+    let image = ToolImage::check(crate::bridge::result_tests::png(), "capture.png").unwrap();
+    engine.attach_images(vec![image.clone()]).unwrap();
+    engine.start_turn("Look").unwrap();
+    let steps = drain(&mut engine);
+    let journaled = steps
+        .iter()
+        .find_map(|step| match step {
+            EngineStep::Event { kind, payload } if kind == "user_images" => Some(payload),
+            _ => None,
+        })
+        .expect("user_images journaled");
+    assert_eq!(journaled["images"][0]["sha256"], json!(image.sha256));
+    assert!(!journaled.to_string().contains(&image.base64()));
+    let log = std::fs::read_to_string(dir.path().join("fake.log")).unwrap();
+    let prompt = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|entry| entry["received"] == "session/prompt")
+        .expect("session/prompt")["params"]["prompt"]
+        .clone();
+    let blocks = prompt.as_array().unwrap();
+    assert_eq!(
+        blocks[blocks.len() - 2],
+        json!({ "type": "text", "text": "Look" })
+    );
+    assert_eq!(
+        blocks[blocks.len() - 1],
+        json!({ "type": "image", "mimeType": "image/png", "data": image.base64() })
+    );
+    // Sent once: the next prompt has none.
+    engine.start_turn("Again").unwrap();
+    drain(&mut engine);
+    let log = std::fs::read_to_string(dir.path().join("fake.log")).unwrap();
+    let images = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| entry["received"] == "session/prompt")
+        .flat_map(|entry| entry["params"]["prompt"].as_array().cloned().unwrap())
+        .filter(|block| block["type"] == "image")
+        .count();
+    assert_eq!(images, 1);
+}
+
+#[test]
+fn an_agent_that_does_not_take_images_refuses_them_before_anything_is_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "text") else {
+        return;
+    };
+    let image = ToolImage::check(crate::bridge::result_tests::png(), "capture.png").unwrap();
+    let error = engine.attach_images(vec![image]).unwrap_err();
+    assert_eq!(
+        error.0,
+        "Scripted ne prend pas d’image jointe à un message (son initialize n’annonce pas \
+         promptCapabilities.image)"
+    );
+    engine.attach_images(Vec::new()).unwrap();
+    let log = std::fs::read_to_string(dir.path().join("fake.log")).unwrap_or_default();
+    assert!(!log.contains("session/prompt"));
 }

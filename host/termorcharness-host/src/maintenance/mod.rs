@@ -196,9 +196,9 @@ impl HarnessHost {
         let latest_version = LATEST.of(&sources, wait);
         let installed = match installed {
             Some(version) => Some(version.to_owned()),
-            None if owner != Owner::Missing && !wait.is_zero() => {
-                program.as_deref().and_then(run::installed_version)
-            }
+            None if owner != Owner::Missing && !wait.is_zero() => program
+                .as_deref()
+                .and_then(|path| run::installed_version(engine.id(), path)),
             None => None,
         };
         let os = Os::current();
@@ -255,7 +255,7 @@ impl HarnessHost {
         self.ready_ref()?
             .reset
             .spawn(
-                &format!("termorcharness-update-{}", engine.id()),
+                &format!("{}{}", crate::reset::gate::ENGINE_UPDATE_JOB, engine.id()),
                 move |_| {
                     job.run(timeout);
                 },
@@ -325,7 +325,7 @@ impl HarnessHost {
         let product = products::of(engine.id());
         let sources = latest::sources(&owner, &product, latest::machine_claude_channel);
         let latest = LATEST.of(&sources, latest::LATEST_TIMEOUT);
-        let installed = run::installed_version(program);
+        let installed = run::installed_version(engine.id(), program);
         let (target, blocked) = target_of(
             engine,
             &owner,
@@ -352,6 +352,13 @@ impl HarnessHost {
             engine: engine.id(),
             program: program.to_path_buf(),
             action,
+            native_acp: matches!(
+                owner,
+                Owner::Native {
+                    native: products::NativeInstaller::OpenCode,
+                    ..
+                }
+            ),
             sources,
             updates: std::sync::Arc::clone(&ready.updates),
             running,
@@ -417,6 +424,7 @@ struct Job {
     engine: &'static str,
     program: PathBuf,
     action: UpdateAction,
+    native_acp: bool,
     sources: Vec<latest::Source>,
     updates: std::sync::Arc<Updates>,
     running: run::Running,
@@ -424,10 +432,10 @@ struct Job {
 
 impl Job {
     fn run(self, timeout: Duration) -> UpdateOutcome {
-        let before = run::installed_version(&self.program);
-        let (ok, output, error) = run::run_update(&self.action, timeout);
+        let before = run::installed_version(self.engine, &self.program);
+        let (ok, output, error) = run::run_update(&self.action, timeout, self.native_acp);
         LATEST.forget(&self.sources);
-        let after = run::installed_version(&self.program);
+        let after = run::installed_version(self.engine, &self.program);
         let outcome = UpdateOutcome {
             ok,
             before,
@@ -455,7 +463,7 @@ pub(crate) fn refuse_during(updates: &Updates, engine: &str) -> Result<(), Strin
     }
 }
 
-/// `harness_engine_update`, the same on Tauri and on a machine's RPC.
+/// `harness_engine_update`, the same embedded and on a machine's RPC.
 pub(crate) fn rpc(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
     #[derive(Deserialize)]
     struct Call {
@@ -465,8 +473,7 @@ pub(crate) fn rpc(host: &HarnessHost, method: &str, params: Value) -> Result<Val
         #[serde(default)]
         confirmed: bool,
     }
-    let call: Call =
-        serde_json::from_value(params).map_err(|e| format!("paramètres invalides : {e}"))?;
+    let call: Call = serde_json::from_value(params).map_err(crate::rpc::invalid_params)?;
     let engine = EngineChoice::parse(&call.engine)?;
     match method {
         "harness_engine_update" => {

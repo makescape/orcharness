@@ -9,21 +9,40 @@
 //!   read-only over itself (Landlock cannot take a right back).
 //! - Network: Landlock for TCP (none for the kernel, 443 and 53 for an engine,
 //!   any port out for a networked server, never a listening port), seccomp for
-//!   the socket families (no UDP, raw or Unix socket for the kernel).
+//!   the socket families (no UDP, raw or Unix socket for the kernel). An engine
+//!   with a server of its own (`EngineLoopback`) gets a network namespace whose
+//!   loopback is its own, and reaches the outside through the launcher (`egress`).
 //! - Processes: a PID namespace whose init dies with the launcher, so the
 //!   kernel kills whatever a cell left behind, `setsid` included.
 //!
-//! Needs Landlock ABI 4 (Linux 6.7) and unprivileged user namespaces; without
-//! either, no backend: termorcharness refuses to start, and says what to enable.
+//! Needs Landlock ABI 4 (Linux 6.7) and unprivileged user namespaces. Where the
+//! namespaces are refused (Ubuntu 23.10 and later with
+//! `kernel.apparmor_restrict_unprivileged_userns=1`, a container's seccomp
+//! profile), the backend falls back to Landlock and seccomp alone
+//! (`landlock_only`, Landlock ABI 6, Linux 6.12): partial confinement, said with
+//! its cause and what it loses in the status every client reads
+//! (`partial_reason`). Kernels and engines still start; what it loses:
 //!
-//! The bench build alone (feature `container`) adds a mode without namespaces
-//! for the read-only kernel of an auxiliary session in its container
-//! (`landlock_only`): the default build neither compiles nor parses it.
+//! - the denied roots are unreadable but not hidden (names and sizes visible to
+//!   `stat`), and the machine's other processes stay visible in /proc;
+//! - a protected path beneath a writable root holds only because its folder
+//!   takes no new entry, nor loses or renames one (`rules::writable_around`): at
+//!   the worktree's root, and the whole `.git` is read-only, so git cannot
+//!   commit from the kernel;
+//! - chmod, chown, utime and extended attributes (read or written) are refused
+//!   everywhere;
+//! - an engine with a server of its own (`EngineLoopback`) is refused;
+//! - no PID namespace: a keeper kills every descendant when the program ends or
+//!   the launcher dies; only a keeper killed itself leaves them.
+//!
+//! Without Landlock ABI 4, or without namespaces nor ABI 6, no backend:
+//! termorcharness refuses to start, and says what to enable. The bench
+//! container's read-only kernel (feature `container`) uses the same mode.
 
 mod absent;
 mod diagnose;
+mod egress;
 mod filter;
-#[cfg(feature = "container")]
 mod landlock_only;
 mod launcher;
 mod ns;
@@ -34,5 +53,5 @@ mod run;
 #[cfg(feature = "container")]
 pub(crate) use landlock_only::{command as landlock_only_command, status as landlock_only_status};
 pub use launcher::LAUNCH_FLAG;
-pub(crate) use launcher::{command, status, use_self_as_launcher};
+pub(crate) use launcher::{command, loopback_status, partial_reason, status, use_self_as_launcher};
 pub use run::launch;

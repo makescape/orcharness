@@ -320,19 +320,11 @@ mod tests {
         EngineChoice::parse("claude").unwrap()
     }
 
-    /// A host whose engines start without their profile: the CLI's login runs there on
-    /// every platform, as it does on macOS with the profile.
+    /// A host whose engines start without their profile.
     fn host_without_engine_sandbox(data_dir: &Path) -> HarnessHost {
         use termorcharness_core::flags::{write_file, Flag};
         write_file(data_dir, Flag::EngineSandbox, Some(false)).unwrap();
         HarnessHost::open(data_dir.to_path_buf())
-    }
-
-    /// Why this host's engine sandbox cannot run Claude's CLI login, if it cannot.
-    fn cli_refusal(host: &HarnessHost) -> Option<&'static str> {
-        let flags = &host.ready_ref().unwrap().flags;
-        let engine_sandbox = termorcharness_core::engine::engine_sandboxed(flags);
-        (claude().instances().borrowed_refusal)(engine_sandbox)
     }
 
     fn account(id: &str, error: Option<&str>) -> EngineAccount {
@@ -540,70 +532,6 @@ mod tests {
         };
         assert_eq!(listed(Some("hors du sandbox")), [None, None]);
         assert_eq!(listed(None), [None, Some(id("claude-cli"))]);
-    }
-
-    /// On a real host where the engine sandbox cannot run the CLI's login (Windows and
-    /// Linux, `engine.sandbox` on): that login is listed unavailable with its reason, and
-    /// signing its account in as one of termorcharness's own is kept, the only way to run it.
-    #[test]
-    fn the_account_of_a_cli_login_out_of_reach_signs_in_as_termorcharness_s_own() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = HarnessHost::open(dir.path().to_path_buf());
-        let Some(reason) = cli_refusal(&host) else {
-            if cfg!(windows) {
-                panic!("AppContainer always refuses the CLI's login");
-            }
-            termorcharness_sandbox::testing::skip(
-                "le sandbox du moteur lance le login du CLI sur cette machine",
-            );
-            return;
-        };
-        let views = host.provider_instances().unwrap();
-        let cli = views
-            .iter()
-            .find(|v| v.id.as_str() == "claude-cli")
-            .unwrap();
-        assert_eq!(cli.availability, Availability::Unavailable(reason.into()));
-        // Codex's borrowed login runs in its sandbox: nothing changes for it.
-        let codex = views.iter().find(|v| v.id.as_str() == "codex-cli").unwrap();
-        assert_eq!(codex.availability, Availability::Ready);
-
-        let default = AccountId::default();
-        let read = |_: &AccountId| Some(who("kev@example.com", None));
-        host.settle_sign_in(claude(), &default, read, || panic!("rien à déconnecter"))
-            .unwrap();
-        let known = known(dir.path());
-        assert!(known["claude"].same_account(&who("kev@example.com", None)));
-        // Listed once as usable: the default instance, no duplicate of the CLI's login.
-        remember(
-            dir.path(),
-            &id("claude-cli"),
-            Some(who("kev@example.com", None)),
-        );
-        let views = host.provider_instances().unwrap();
-        let usable: Vec<&str> = views
-            .iter()
-            .filter(|v| v.driver == "claude" && v.availability == Availability::Ready)
-            .map(|v| v.id.as_str())
-            .collect();
-        assert_eq!(usable, ["claude"]);
-        assert!(views.iter().all(|v| v.duplicate_of.is_none()));
-
-        // A second sign-in to the same account is still a duplicate, of the default one.
-        let work = host.create_engine_account(claude(), "Travail").unwrap();
-        let work = AccountId::parse(&work.id).unwrap();
-        let signed_out = Cell::new(false);
-        let error = host
-            .settle_sign_in(claude(), &work, read, || {
-                signed_out.set(true);
-                Ok(())
-            })
-            .unwrap_err();
-        assert!(
-            error.contains("« Principal »") && error.contains("jamais listé deux fois"),
-            "{error}"
-        );
-        assert!(signed_out.get());
     }
 
     #[test]

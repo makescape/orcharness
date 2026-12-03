@@ -8,7 +8,6 @@ use crate::harness::{Harness, HarnessError, Identity, Task};
 use crate::taint::TaintSource;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 /// Shown to the user in the sidebar: a few words.
@@ -27,8 +26,6 @@ pub(in crate::harness) struct Spawn {
     pub model: Option<String>,
     #[serde(default)]
     pub base: Option<String>,
-    #[serde(default)]
-    pub project: Option<String>,
 }
 
 /// Said to a declared agent working as a worker, before its own instructions.
@@ -56,12 +53,6 @@ pub(in crate::harness) struct PlanSlot<'a> {
     pub node: &'a str,
     /// A previous intent exists: only adopt its registered worker, never create one.
     pub recover_only: bool,
-    /// The resolved executor approved when an automatic plan was declared.
-    pub route: Option<&'a str>,
-    /// The journal sequence of the intent for this automatic attempt.
-    pub intent_seq: Option<i64>,
-    /// A node that combines (flag `plan.combine`): what its worker starts from.
-    pub combine: Option<&'a crate::harness::plan::combine::Combine>,
 }
 
 /// A worker started, or found again for its node after a stop in the middle of its start.
@@ -143,43 +134,13 @@ the user resumes them.",
         let source = task.workers.clone().expect("checked by the turn");
         let refuse = |reason: String| Err(Refusal::Model(reason));
         check_coordinator(task).map_err(Refusal::Model)?;
-        self.pool_left(&task.id)
-            .map_err(|error| Refusal::Model(error.to_string()))?;
         let title = one_line(&spawn.title);
         if title.is_empty() || spawn.prompt.trim().is_empty() {
             return refuse("spawn_task: `title` and `prompt` cannot be empty".into());
         }
         // Created before a stop of the app, its start never journaled: found again, never a
         // second one; its id is never taken again.
-        let project_request = spawn.project.as_ref().map(|_| format!("{turn}:{tool_id}"));
-        if let Some(request) = &project_request {
-            for worker in self.workers_of(&task.id)? {
-                let events = self
-                    .journal
-                    .task_events(&worker.task)
-                    .map_err(HarnessError::from)?;
-                if events.iter().any(|event| {
-                    event.kind == "task.created"
-                        && event.payload["worker"]["project"]["requestId"] == request.as_str()
-                }) {
-                    return Ok(Started {
-                        id: worker.task,
-                        engine: worker.engine,
-                        base: crate::harness::rebase::task_base(&events).unwrap_or_default(),
-                        recovered: true,
-                        stopped: false,
-                        adopted: Vec::new(),
-                    });
-                }
-            }
-        }
-        let (id, adopted) = match self.free_worker_id(
-            task,
-            turn,
-            tool_id,
-            slot,
-            project_request.as_deref(),
-        )? {
+        let (id, adopted) = match self.free_worker_id(task, turn, tool_id, slot)? {
             FreeId::Recovered(started) => return Ok(started),
             FreeId::Free { .. } if slot.is_some_and(|slot| slot.recover_only) => {
                 return refuse("plan_tasks: the original worker is no longer registered; reconcile its attempt before proceeding".into());
@@ -214,44 +175,10 @@ the user resumes them.",
         let launch = launch(task, source.as_ref(), spawn).map_err(Refusal::Model)?;
         let identity = worker_identity(source.as_ref(), &launch.engine)
             .map_err(|e| Refusal::Model(format!("spawn_task: {e}")))?;
-        if let Some(expected) = slot.and_then(|slot| slot.route) {
-            if !source.isolated_worker_engine(&launch.engine)
-                || launch_digest(&launch, &identity) != expected
-            {
-                return refuse(
-                    "spawn_task: the plan worker's approved engine, account or agent has changed"
-                        .into(),
-                );
-            }
-        }
-        let target = spawn
-            .project
-            .as_deref()
-            .map(|project| {
-                self.resolve_worker_project(project)
-                    .map_err(|error| Refusal::Model(error.to_string()))
-            })
-            .transpose()?;
-        if target.is_some()
-            && (!source.isolated_worker_engine(&launch.engine)
-                || !crate::engine::engine_sandboxed(&self.config.flags))
-        {
-            return refuse(
-                "spawn_task: cross-project workers require an isolated engine and kernel".into(),
-            );
-        }
-        let worker_mode = target
-            .as_ref()
-            .map_or(task.mode, |project| task.mode.narrowest(project.mode));
-        let base = match (&target, &spawn.base) {
-            (Some(project), None) => termorcharness_git::project_head(&project.path)
-                .map_err(|error| Refusal::Model(format!("spawn_task: {error}")))?,
-            (Some(_), Some(_)) => {
-                return refuse("spawn_task: omit base for a cross-project worker".into())
-            }
-            (None, Some(base)) => checked_base(base).map_err(Refusal::Model)?,
+        let base = match &spawn.base {
+            Some(base) => checked_base(base).map_err(Refusal::Model)?,
             // The coordinator's folder as it is now, its last changes included.
-            (None, None) => task
+            None => task
                 .worktree
                 .freeze_now(
                     &format!("termorcharness {} · base d'un travailleur", task.id),
@@ -259,47 +186,21 @@ the user resumes them.",
                 )
                 .map_err(|e| Refusal::Model(format!("spawn_task: {e}")))?,
         };
-        // A combining node: its files start from `base` with its dependencies' changes.
-        let combined = match slot.and_then(|s| s.combine) {
-            Some(combine) => Some(
-                combine
-                    .build(&task.worktree, &base, &task.id)
-                    .map_err(Refusal::Model)?,
-            ),
-            None => None,
-        };
         let mut worker = json!({
             "coordinator": task.id, "title": title, "engine": launch.engine,
             "agent": launch.profile.as_ref().map(|p| &p["name"]),
         });
-        if !identity.relays.is_empty() {
-            worker["relays"] = json!(identity.relays);
-        }
         if let Some(slot) = slot {
             worker["plan"] = json!(slot.plan);
             worker["node"] = json!(slot.node);
-            if let Some(seq) = slot.intent_seq {
-                worker["attempt"] = json!(1);
-                worker["intentSeq"] = json!(seq);
-            }
-        }
-        if let Some(combined) = &combined {
-            worker["combine"] = combined.journal.clone();
-        }
-        if let Some(target) = &target {
-            worker["project"] = json!({
-                "id": target.id, "requestId": project_request, "directoryIdentity": target.directory_identity,
-            });
         }
         // Its folder in the repository, as the coordinator's: the same rules apply.
-        let folder = target
-            .as_ref()
-            .map_or_else(|| session_folder(task), |project| project.path.clone());
+        let folder = session_folder(task);
         let mut worker_task = self
             .create_in_worktree(
                 &folder,
                 &id,
-                (&base, combined.as_ref().map(|c| c.commit.as_str())),
+                (&base, None),
                 super::super::task::Start {
                     worker: Some(worker),
                     system: task
@@ -308,13 +209,13 @@ the user resumes them.",
                         .map(|system| {
                             self.open_bound_system(system.binding.clone())
                                 .map(|mut bound| {
-                                    bound.inherited_mode = Some(worker_mode);
+                                    bound.inherited_mode = Some(task.mode);
                                     bound
                                 })
                         })
                         .transpose()
                         .map_err(|error| Refusal::Model(error.to_string()))?,
-                    ..super::super::task::Start::new(worker_mode, identity.identity)
+                    ..super::super::task::Start::new(task.mode, identity)
                 },
             )
             .map_err(|e| Refusal::Model(format!("spawn_task: {e}")))?;
@@ -327,18 +228,11 @@ the user resumes them.",
             };
             self.taint_from_start(&mut worker_task, coordinator)?;
         }
-        // The changes it starts with may carry what their workers saw.
-        for tainted in slot.and_then(|s| s.combine).map_or(&[][..], |c| &c.tainted) {
-            let source = TaintSource::Worker {
-                task: tainted.clone(),
-            };
-            self.taint_from_start(&mut worker_task, source)?;
-        }
         let base = worker_task.worktree.base.clone();
         let mut spawned = json!({
             "toolId": tool_id, "task": id, "title": title, "engine": launch.engine,
             "model": launch.choice.model, "effort": launch.choice.effort,
-            "agent": launch.profile, "base": base, "mode": worker_mode, "prompt": spawn.prompt,
+            "agent": launch.profile, "base": base, "mode": task.mode, "prompt": spawn.prompt,
         });
         if launch.inherited {
             spawned["modelInherited"] = json!(true);
@@ -346,24 +240,13 @@ the user resumes them.",
         if let Some(slot) = slot {
             spawned["plan"] = json!(slot.plan);
             spawned["node"] = json!(slot.node);
-            if let Some(seq) = slot.intent_seq {
-                spawned["attempt"] = json!(1);
-                spawned["intentSeq"] = json!(seq);
-            }
-        }
-        if let Some(combined) = combined {
-            spawned["combine"] = combined.journal;
         }
         self.record(&task.id, Some(turn), "worker.spawned", spawned)?;
         let start = WorkerStart {
             coordinator: task.id.clone(),
             engine: launch.engine.clone(),
             choice: launch.choice,
-            notes: if self.mail_enabled() {
-                launch.notes.replace("without asking questions", "using `ask_coordinator` for content questions when needed (permission cards belong to the user)")
-            } else {
-                launch.notes
-            },
+            notes: launch.notes,
             prompt: spawn.prompt.clone(),
         };
         if let Err(reason) = source.start(worker_task, start) {
@@ -410,7 +293,6 @@ the user resumes them.",
         turn: u32,
         tool_id: &str,
         slot: Option<PlanSlot>,
-        project_request: Option<&str>,
     ) -> Result<FreeId, Refusal> {
         let mut adopted = Vec::new();
         let spawned = self.workers_of(&task.id)?;
@@ -432,19 +314,7 @@ the user resumes them.",
             if worker["coordinator"] != task.id.as_str() {
                 continue;
             }
-            let ours = slot.is_some_and(|s| {
-                worker["plan"] == s.plan
-                    && worker["node"] == s.node
-                    && s.intent_seq.is_none_or(|seq| {
-                        created.seq > seq
-                            && worker["attempt"] == 1
-                            && worker["intentSeq"].as_i64() == Some(seq)
-                    })
-            }) || project_request
-                .is_some_and(|request| worker["project"]["requestId"] == request);
-            if !ours && slot.is_some_and(|slot| slot.intent_seq.is_some()) {
-                continue;
-            }
+            let ours = slot.is_some_and(|s| worker["plan"] == s.plan && worker["node"] == s.node);
             let started = self.adopt_worker(task, turn, tool_id, &id, &events)?;
             if ours {
                 return Ok(FreeId::Recovered(started));
@@ -479,8 +349,7 @@ left by earlier stops of the app"
             "toolId": tool_id, "task": id, "title": worker["title"], "engine": engine,
             "base": base, "mode": created.payload["permissionMode"], "recovered": true,
         });
-        for key in ["plan", "node", "combine", "attempt", "intentSeq"] {
-            // What it combined, as its creation journaled it: never combined again.
+        for key in ["plan", "node"] {
             if !worker[key].is_null() {
                 spawned[key] = worker[key].clone();
             }
@@ -646,59 +515,13 @@ fn inherit(task: &Task, engine: &str, source: &dyn WorkerSource) -> (ModelChoice
     (choice, inherited)
 }
 
-pub(in crate::harness) fn route_digest(
-    task: &Task,
-    source: &dyn WorkerSource,
-    spawn: &Spawn,
-) -> Result<String, String> {
-    let route = launch(task, source, spawn)?;
-    if !source.isolated_worker_engine(&route.engine) {
-        return Err("plan_tasks: automatic plans require isolated worker engines".into());
-    }
-    Ok(launch_digest(
-        &route,
-        &worker_identity(source, &route.engine)?,
-    ))
-}
-
-/// Who a worker runs as, and where it may be relayed.
-struct WorkerIdentity {
-    identity: Identity,
-    relays: Vec<String>,
-}
-
-impl std::ops::Deref for WorkerIdentity {
-    type Target = Identity;
-    fn deref(&self) -> &Identity {
-        &self.identity
-    }
-}
-
-fn worker_identity(source: &dyn WorkerSource, engine: &str) -> Result<WorkerIdentity, String> {
-    Ok(WorkerIdentity {
-        identity: Identity {
-            account: source.account(engine)?,
-            instance: source.instance(engine)?,
-        },
-        relays: source.relays(engine)?,
+/// Who a worker runs as.
+fn worker_identity(source: &dyn WorkerSource, engine: &str) -> Result<Identity, String> {
+    Ok(Identity {
+        account: source.account(engine)?,
+        instance: source.instance(engine)?,
+        engine: Some(engine.to_owned()),
     })
-}
-
-fn launch_digest(launch: &Launch, identity: &WorkerIdentity) -> String {
-    let mut payload = json!({
-        "engine": launch.engine,
-        "model": launch.choice.model,
-        "effort": launch.choice.effort,
-        "fast": launch.choice.fast,
-        "agent": launch.profile,
-        "account": identity.account,
-        "instance": identity.instance,
-    });
-    // Only with relays: a route approved before them keeps its digest.
-    if !identity.relays.is_empty() {
-        payload["relays"] = json!(identity.relays);
-    }
-    format!("{:x}", Sha256::digest(payload.to_string().as_bytes()))
 }
 
 /// A commit the model names: git resolves it in the repository (`--end-of-options`),

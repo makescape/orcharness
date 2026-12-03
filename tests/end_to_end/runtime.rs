@@ -1,7 +1,5 @@
 //! Common loop with scripted inference and the real isolated Python kernels.
 use crate::support::{harness, python, repo, tempdir, Collect};
-use serde_json::json;
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use termorcharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
 use termorcharness::harness::{
@@ -27,6 +25,10 @@ struct Runtime {
     /// How many review answers are cut by an API error the session survives.
     review_cuts: usize,
     review_output_cut: bool,
+    /// The session it is asked to restore is gone (an ACP agent refusing `session/load`).
+    refuse_restore: bool,
+    /// How many auxiliary engines it was asked for.
+    auxiliaries: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl Runtime {
     fn new(review: &str, cells: &[&str]) -> Self {
@@ -41,6 +43,8 @@ impl Runtime {
             review_persists: false,
             review_cuts: 0,
             review_output_cut: false,
+            refuse_restore: false,
+            auxiliaries: Arc::default(),
         }
     }
 }
@@ -51,10 +55,18 @@ impl Engine for Runtime {
     fn supports_runtime(&self) -> bool {
         true
     }
+    /// Its sessions are journaled, as Claude Code's and an ACP agent's are: only the one
+    /// `native_session` chooses is restored.
+    fn loads_sessions(&self) -> bool {
+        true
+    }
     fn runtime_session(&self) -> Option<String> {
         self.session.clone()
     }
     fn restore_session(&mut self, id: &str) -> Result<(), EngineError> {
+        if self.refuse_restore {
+            return Err(EngineError(format!("session {id} not found")));
+        }
         self.session = Some(id.into());
         Ok(())
     }
@@ -74,6 +86,8 @@ impl Engine for Runtime {
         self.actor.next(last)
     }
     fn auxiliary(&self, instructions: &str) -> Result<Box<dyn Engine>, EngineError> {
+        self.auxiliaries
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let report = if instructions.contains("verifier") {
             self.review.clone()
         } else {
@@ -166,220 +180,6 @@ impl Engine for CutReview {
     fn output_cut_before_answer(&self) -> bool {
         self.cut && self.output_cut
     }
-}
-
-const FIRST_ANSWER: &str = "First answer.";
-const AUDIT_ANSWER: &str = "Audit answer.";
-
-#[derive(Default)]
-struct SelfCheckEngine {
-    steps: VecDeque<EngineStep>,
-    prompts: Vec<String>,
-}
-
-impl SelfCheckEngine {
-    fn queue(&mut self, cells: &[&str], answer: &str) {
-        for code in cells {
-            self.steps.push_back(EngineStep::UseTool {
-                id: format!("cell-{}", self.steps.len()),
-                name: "run_code".into(),
-                input: json!({"code": code}),
-            });
-        }
-        self.steps.push_back(EngineStep::Say {
-            text: answer.into(),
-        });
-        self.steps.push_back(EngineStep::Done);
-    }
-}
-
-impl Engine for SelfCheckEngine {
-    fn name(&self) -> &str {
-        "self-check-test"
-    }
-
-    fn start_turn(&mut self, prompt: &str) -> Result<(), EngineError> {
-        self.prompts.push(prompt.into());
-        Ok(())
-    }
-
-    fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
-        self.steps
-            .pop_front()
-            .ok_or_else(|| EngineError("Unexpected self-check request".into()))
-    }
-}
-
-#[test]
-fn self_check_skips_chat_without_starting_the_kernel() {
-    let dir = tempdir();
-    let repo = repo(dir.path());
-    let h = crate::support::harness_with_flags(
-        dir.path(),
-        &["runtime.self_check"],
-        Arc::new(Collect::default()),
-    );
-    let mut t = h.create_task(&repo, "self-check-chat", "HEAD").unwrap();
-    let mut e = SelfCheckEngine::default();
-    e.queue(&[], FIRST_ANSWER);
-    let summary = h.run_turn(&mut t, "What is already here?", &mut e).unwrap();
-    assert_eq!(summary.messages, [FIRST_ANSWER]);
-    assert_eq!(e.prompts, ["What is already here?"]);
-    let events = h.journal().task_events(&t.id).unwrap();
-    assert!(!events
-        .iter()
-        .any(|e| { e.kind == "kernel.started" || e.kind.starts_with("runtime.self_check") }));
-    h.close_task(t).unwrap();
-}
-
-#[test]
-fn self_check_uses_the_checked_answer_only_if_the_worktree_changed() {
-    if python().is_none() {
-        return;
-    }
-    let initial = "from pathlib import Path\nPath('result.txt').write_text('first')";
-    let cache = "from pathlib import Path\nPath('__pycache__').mkdir(); Path('__pycache__/check.pyc').write_bytes(b'cache')";
-    let checks = ["assert Path('result.txt').read_text() == 'first'", cache];
-    let change = "Path('result.txt').write_text('corrected')";
-    let restore = "Path('result.txt').write_text('first')";
-    for (cells, audit) in [
-        (&["print(1)"][..], None),
-        (&[cache][..], None),
-        (&[initial][..], Some((&checks[..], false))),
-        (&[initial][..], Some((&[change][..], true))),
-        (&[initial][..], Some((&[change, restore][..], true))),
-    ] {
-        let dir = tempdir();
-        let repo = repo(dir.path());
-        let h = crate::support::harness_with_flags(
-            dir.path(),
-            &["runtime.self_check"],
-            Arc::new(Collect::default()),
-        );
-        let mut t = h.create_task(&repo, "self-check", "HEAD").unwrap();
-        let mut e = SelfCheckEngine::default();
-        e.queue(cells, FIRST_ANSWER);
-        if let Some((checks, _)) = audit {
-            e.queue(checks, AUDIT_ANSWER);
-        }
-        let summary = h.run_turn(&mut t, "Write it", &mut e).unwrap();
-        assert_eq!(
-            summary.executed,
-            cells.len() + audit.map_or(0, |(c, _)| c.len())
-        );
-        let expected = if audit.is_some_and(|(_, changed)| changed) {
-            &[FIRST_ANSWER, AUDIT_ANSWER][..]
-        } else {
-            &[FIRST_ANSWER][..]
-        };
-        assert_eq!(summary.messages, expected);
-        assert_eq!(
-            e.prompts.len(),
-            1 + usize::from(audit.is_some()),
-            "{:?}",
-            e.prompts
-        );
-        if audit.is_some() {
-            assert_eq!(e.prompts[1], "Run fresh checks against the current state for each stated requirement and implied edge case, including files, paths, formats, names, numbers, and constraints. Use as few cells as possible, ideally one. Fix only failures or omissions the checks reveal. If you made fixes, give the updated final answer and name the checks. Otherwise, give one short line without repeating your answer.");
-        }
-        let events = h.journal().task_events(&t.id).unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e.kind == "runtime.self_check")
-                .count(),
-            usize::from(audit.is_some()),
-        );
-        let outcomes: Vec<_> = events
-            .iter()
-            .filter(|e| e.kind == "runtime.self_check.finished")
-            .map(|e| e.payload.clone())
-            .collect();
-        assert_eq!(
-            outcomes,
-            audit
-                .map(|(_, changed)| json!({"changed": changed, "changesKnown": true}))
-                .as_slice(),
-        );
-        let chat: Vec<_> = events
-            .iter()
-            .filter(|e| e.kind == "engine.message")
-            .map(|e| e.payload["text"].as_str().unwrap())
-            .collect();
-        assert_eq!(chat, expected);
-        assert!(e.steps.is_empty());
-        h.close_task(t).unwrap();
-    }
-}
-
-#[test]
-fn self_check_preserves_the_first_explicit_answer_without_a_retry() {
-    if python().is_none() {
-        return;
-    }
-    for (audit_cell, answer) in [
-        (
-            "assert Path('result.txt').read_text() == 'first'",
-            FIRST_ANSWER,
-        ),
-        (
-            "Path('result.txt').write_text('fixed')\ntermorcharness.say('Audit answer.', final=True)",
-            AUDIT_ANSWER,
-        ),
-    ] {
-        let dir = tempdir();
-        let repo = repo(dir.path());
-        let h = crate::support::harness_with_flags(
-            dir.path(),
-            &["runtime.self_check", "kernel.explicit_messages"],
-            Arc::new(Collect::default()),
-        );
-        let mut t = h.create_task(&repo, "self-check", "HEAD").unwrap();
-        let mut e = SelfCheckEngine::default();
-        e.queue(
-            &["from pathlib import Path\nPath('result.txt').write_text('first')\ntermorcharness.say('First answer.', final=True)"],
-            "Provider text",
-        );
-        e.queue(&[audit_cell], "Provider audit text");
-        let summary = h.run_turn(&mut t, "Write it", &mut e).unwrap();
-        assert_eq!(summary.messages, [answer]);
-        assert_eq!(e.prompts.len(), 2, "{:?}", e.prompts);
-        h.close_task(t).unwrap();
-    }
-}
-
-#[test]
-fn self_check_audits_a_background_command_without_file_changes() {
-    if python().is_none() {
-        return;
-    }
-    let dir = tempdir();
-    let repo = repo(dir.path());
-    let h = crate::support::harness_with_flags(
-        dir.path(),
-        &["runtime.self_check", "kernel.jobs"],
-        Arc::new(Collect::default()),
-    );
-    if !h.jobs_enabled() {
-        return;
-    }
-    let mut t = h.create_task(&repo, "self-check-job", "HEAD").unwrap();
-    let mut e = SelfCheckEngine::default();
-    e.queue(
-        &["termorcharness.run('true', timeout=10).wait(10)"],
-        FIRST_ANSWER,
-    );
-    e.queue(&["print('checked')"], AUDIT_ANSWER);
-    let summary = h.run_turn(&mut t, "Run the command", &mut e).unwrap();
-    assert!(summary.checkpoint.unchanged);
-    assert_eq!(summary.messages, [FIRST_ANSWER]);
-    assert_eq!(e.prompts.len(), 2, "{:?}", e.prompts);
-    let events = h.journal().task_events(&t.id).unwrap();
-    assert!(events.iter().any(|e| e.kind == "kernel.job_finished"));
-    assert!(events
-        .iter()
-        .any(|e| e.kind == "runtime.self_check.finished" && e.payload["changed"] == false));
-    h.close_task(t).unwrap();
 }
 
 /// A review on every candidate, which is not the default (`on_failure`).
@@ -797,6 +597,202 @@ fn context_resumes_only_after_a_complete_turn_and_reset_retains_history() {
     h.close_task(t).unwrap();
 }
 
+/// A session the engine no longer has is not left with "restored separately" alone: the
+/// refusal is journaled and the context is rebuilt from the journal for the new session.
+#[test]
+fn a_refused_restore_rebuilds_the_context() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut t = h.create_task(&repo, "runtime-refused", "HEAD").unwrap();
+    h.configure_runtime(
+        &mut t,
+        RuntimeOptions {
+            context: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut first = Runtime::new("", &[]);
+    h.run_turn(&mut t, "Remember CEDAR", &mut first).unwrap();
+    let mut second = Runtime::new("", &[]);
+    second.refuse_restore = true;
+    h.run_turn(&mut t, "Continue", &mut second).unwrap();
+    let events = h.journal().events(&t.id, 0, u32::MAX).unwrap();
+    assert!(events.iter().any(|e| e.kind == "runtime.resume_refused"));
+    assert!(events.iter().any(|e| e.kind == "runtime.reconstructed"));
+    assert!(!events.iter().any(|e| e.kind == "runtime.resumed"));
+    let prompt = second.calls.lock().unwrap()[0].clone();
+    assert!(
+        prompt.contains("Conversation checkpoint") && prompt.contains("Remember CEDAR"),
+        "{prompt}"
+    );
+    h.close_task(t).unwrap();
+}
+
+/// An engine already on a session of its own when the turn starts (Claude Code, whose new
+/// session id is chosen ahead, after the host's load of the indexed one was refused) is not
+/// on the indexed session: the context is rebuilt, never "restored separately" alone.
+#[test]
+fn an_engine_on_another_session_than_the_indexed_one_rebuilds_the_context() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let mut t = h
+        .create_task(&repo, "runtime-other-session", "HEAD")
+        .unwrap();
+    h.configure_runtime(
+        &mut t,
+        RuntimeOptions {
+            context: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut first = Runtime::new("", &[]);
+    h.run_turn(&mut t, "Remember CEDAR", &mut first).unwrap();
+    let mut second = Runtime::new("", &[]);
+    second.session = Some("fresh-session".into());
+    h.run_turn(&mut t, "Continue", &mut second).unwrap();
+    let events = h.journal().events(&t.id, 0, u32::MAX).unwrap();
+    assert!(events.iter().any(|e| e.kind == "runtime.reconstructed"));
+    let prompt = second.calls.lock().unwrap()[0].clone();
+    assert!(
+        prompt.contains("Conversation checkpoint") && prompt.contains("Remember CEDAR"),
+        "{prompt}"
+    );
+    h.close_task(t).unwrap();
+}
+
+/// A task whose message held a masked value never gets its session back, under
+/// `runtime.context` either: the index still names it, but `native_session` does not, so
+/// the context is rebuilt. The same after a rebase.
+#[test]
+fn a_barred_or_rebased_task_is_rebuilt_never_restored() {
+    if python().is_none() {
+        return;
+    }
+    for (id, first, between) in [
+        (
+            "runtime-barred",
+            "Remember CEDAR, token ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            None,
+        ),
+        ("runtime-rebased", "Remember CEDAR", Some("task.rebased")),
+    ] {
+        let dir = tempdir();
+        let repo = repo(dir.path());
+        let h = harness(
+            dir.path(),
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(Collect::default()),
+        );
+        let mut t = h.create_task(&repo, id, "HEAD").unwrap();
+        h.configure_runtime(
+            &mut t,
+            RuntimeOptions {
+                context: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut one = Runtime::new("", &[]);
+        h.run_turn(&mut t, first, &mut one).unwrap();
+        if let Some(kind) = between {
+            h.journal()
+                .append(&t.id, None, kind, serde_json::json!({}))
+                .unwrap();
+        }
+        let mut two = Runtime::new("", &[]);
+        h.run_turn(&mut t, "Continue", &mut two).unwrap();
+        let events = h.journal().events(&t.id, 0, u32::MAX).unwrap();
+        assert!(!events.iter().any(|e| e.kind == "runtime.resumed"), "{id}");
+        assert!(
+            events.iter().any(|e| e.kind == "runtime.reconstructed"),
+            "{id}"
+        );
+        let prompt = two.calls.lock().unwrap()[0].clone();
+        assert!(prompt.contains("Conversation checkpoint"), "{id}: {prompt}");
+        h.close_task(t).unwrap();
+    }
+}
+
+/// An engine whose session opens before its first prompt (`warm`: an ACP agent's
+/// `session/new`; Claude Code's id, chosen before its process starts) has it journaled before
+/// that prompt is sent: a crash right after the send still leaves the id to resume or delete.
+#[test]
+fn the_session_is_journaled_before_the_first_prompt_is_sent() {
+    struct Opening {
+        harness: Arc<termorcharness::Harness>,
+        task: String,
+        session: Option<String>,
+        seen: Arc<Mutex<Option<bool>>>,
+        actor: ScriptedEngine,
+    }
+    impl Engine for Opening {
+        fn name(&self) -> &str {
+            "opening"
+        }
+        fn loads_sessions(&self) -> bool {
+            true
+        }
+        fn runtime_session(&self) -> Option<String> {
+            self.session.clone()
+        }
+        fn warm(&mut self) -> Result<(), EngineError> {
+            self.session = Some("W1".into());
+            Ok(())
+        }
+        fn start_turn(&mut self, prompt: &str) -> Result<(), EngineError> {
+            let events = self.harness.journal().task_events(&self.task).unwrap();
+            let journaled = events
+                .iter()
+                .any(|e| e.kind == "engine.opening.session" && e.payload["sessionId"] == "W1");
+            *self.seen.lock().unwrap() = Some(journaled);
+            self.actor.start_turn(prompt)
+        }
+        fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+            self.actor.next(last)
+        }
+    }
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let h = Arc::new(harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    ));
+    let mut t = h.create_task(&repo, "session-first", "HEAD").unwrap();
+    let seen = Arc::default();
+    let mut engine = Opening {
+        harness: Arc::clone(&h),
+        task: t.id.clone(),
+        session: None,
+        seen: Arc::clone(&seen),
+        actor: ScriptedEngine::from_cells(&[] as &[&str]),
+    };
+    h.run_turn(&mut t, "Bonjour", &mut engine).unwrap();
+    assert_eq!(*seen.lock().unwrap(), Some(true));
+    h.close_task(t).unwrap();
+}
+
 #[test]
 fn a_changing_candidate_still_stops_after_two_corrections() {
     if python().is_none() {
@@ -906,6 +902,61 @@ fn the_reviewer_cannot_write_even_when_the_task_approver_allows_tools() {
     assert!(events
         .iter()
         .any(|e| e.kind == "runtime.auxiliary_result" && e.payload["output"]["status"] != "ok"));
+    h.close_task(t).unwrap();
+}
+
+/// A task in full access with `engine.sandbox` off in a folder holding the data: its
+/// reviewer would inherit that folder confined, so the review is refused before any
+/// engine of it connects (no second app-server, no catalog written for it).
+#[test]
+fn a_reviewer_around_the_data_is_refused_before_its_engine_connects() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    // The data the task's history never takes: its journal changes during the turn.
+    std::fs::write(dir.path().join(".gitignore"), "data/\n").unwrap();
+    let h = crate::support::harness_with_flags(
+        dir.path(),
+        &["engine.sandbox=off"],
+        Arc::new(Collect::default()),
+    );
+    let mut t = h
+        .create_task_in_folder_with(
+            dir.path(),
+            "runtime-around",
+            termorcharness::permissions::PermissionMode::Full,
+            None,
+        )
+        .unwrap();
+    h.configure_runtime(
+        &mut t,
+        RuntimeOptions {
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    review_always(&h, &t);
+    let mut engine = Runtime::new(r#"{"status":"ready","summary":"no change"}"#, &[]);
+    let auxiliaries = Arc::clone(&engine.auxiliaries);
+    let error = h
+        .run_turn(&mut t, "Review", &mut engine)
+        .expect_err("le relecteur autour des données doit être refusé")
+        .to_string();
+    let events = h.journal().task_events(&t.id).unwrap();
+    // Reached the reviewer: its verification started, then the folder was refused.
+    assert!(
+        events.iter().any(|e| e.kind == "verification.started"),
+        "{error}"
+    );
+    let folder = termorcharness_platform::canonicalize(dir.path()).unwrap();
+    assert!(
+        error.contains("données de termorcharness") && error.contains(folder.to_str().unwrap()),
+        "{error}"
+    );
+    assert!(!events.iter().any(|e| e.kind == "runtime.auxiliary_started"));
+    assert_eq!(auxiliaries.load(std::sync::atomic::Ordering::SeqCst), 0);
     h.close_task(t).unwrap();
 }
 

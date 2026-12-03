@@ -7,6 +7,7 @@
 //! sub-agents may run on any of them their session's isolation allows, and the rest of the host only asks an
 //! [`EngineChoice`] what it can do, never which engine it is.
 mod acp;
+#[cfg(feature = "agy")]
 mod acp_native;
 mod contracts;
 mod isolation;
@@ -17,7 +18,7 @@ pub(crate) use openrouter::{compatible as compatible_engine, Target as ApiTarget
 
 pub(crate) use acp::config as acp_config;
 #[cfg(all(test, unix))]
-pub(crate) use acp::{scripted, unsandboxed};
+pub(crate) use acp::{scripted, scripted_with, unsandboxed};
 
 use crate::programs::{self, Choice, Machine, Managed, ProgramSpec};
 use serde::ser::{SerializeStruct, Serializer};
@@ -60,8 +61,8 @@ pub use termorcharness_engine_claude::accounts::AccountId;
 ///   at the same instant as before.
 /// - Origin: no reason is written in this repository; the value was already in the snapshot
 ///   imported when it was extracted (commit 9e2372e, 11/11/2026). The CLI has the same default.
-/// - At expiry: Claude Code is interrupted then stopped as a cap ("tour Claude de plus de
-///   900 s : interrompu"), an ACP agent is cancelled and stopped as a cap, Codex gets
+/// - At expiry: Claude Code is interrupted ("tour Claude de plus de 900 s : interrompu"),
+///   its session kept once the interrupt is confirmed, else stopped as a cap; an ACP agent is cancelled and stopped as a cap, Codex gets
 ///   `turn/interrupt` and keeps its thread.
 ///   The turn fails; the host starts a stopped engine again at the next message, without
 ///   counting a crash ([`termorcharness_core::engine_exit::RestartBudget`]).
@@ -85,6 +86,10 @@ pub struct EngineIdentity {
     /// Where an instance billed to the API sends its requests; `None`: its account's
     /// provider, or the engine's direct API.
     pub endpoint: Option<crate::providers::Endpoint>,
+    /// The default account may run on the CLI's login while it has none of its own:
+    /// only when nobody named it (a sub-agent on another engine), never for an instance
+    /// or an account the window or a client chose.
+    pub cli_fallback: bool,
 }
 
 impl EngineIdentity {
@@ -115,6 +120,10 @@ pub struct Connection<'a> {
     /// that can start what [`Engine::warm`] starts while it connects does so. Never a
     /// prompt.
     pub ahead: bool,
+    /// The engine of a task's session: an engine that can keep its sessions does, so that
+    /// the task goes on in it when reopened or restarted. Never a sub-agent's, whose
+    /// session the task never journals nor removes.
+    pub sessions: bool,
 }
 
 /// One engine of the registry: what the window shows of it, and how the host
@@ -212,8 +221,6 @@ impl Driver {
 /// What [`AccountBook::list`] gets from the host.
 pub struct Listing<'a> {
     pub data_dir: &'a Path,
-    /// `engine.sandbox` is on: the engine says which of its accounts cannot run so.
-    pub engine_sandbox: bool,
     /// A sign-in of this account runs now: its card stays, with the link and the code field.
     pub signing_in: &'a dyn Fn(&AccountId) -> bool,
 }
@@ -225,10 +232,6 @@ pub(crate) struct InstanceSpec {
     pub home: &'static str,
     /// The machine's own CLI login is an instance of its own (`<driver>-cli`).
     pub borrowed_login: bool,
-    /// Why that borrowed login cannot run with this `engine.sandbox` setting on this
-    /// machine, if it cannot: its instance is then listed unavailable with this reason,
-    /// and holds no account for the rule against duplicates (`providers::identity`).
-    pub borrowed_refusal: fn(engine_sandbox: bool) -> Option<&'static str>,
     /// The sign-in methods it accepts, the first one for a new instance.
     pub auth: &'static [crate::providers::AuthMethod],
     /// The environment variables an instance may set; none until a driver declares one.
@@ -348,7 +351,6 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
                 home: "codex-home",
                 borrowed_login: true,
                 // Only its access token goes to the sandboxed engine: it runs everywhere.
-                borrowed_refusal: |_| None,
                 auth: &[
                     crate::providers::AuthMethod::Subscription,
                     crate::providers::AuthMethod::ApiKey,
@@ -409,10 +411,6 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
             instances: InstanceSpec {
                 home: "claude-home",
                 borrowed_login: true,
-                borrowed_refusal: |engine_sandbox| {
-                    (!claude_accounts::cli_runs_with(engine_sandbox))
-                        .then_some(claude_accounts::CLI_UNSANDBOXABLE)
-                },
                 auth: &[
                     crate::providers::AuthMethod::Subscription,
                     crate::providers::AuthMethod::ApiKey,
@@ -447,31 +445,25 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
         },
     ];
     engines.push(openrouter::entry());
-    let mut native = acp::entry(&termorcharness_engine_acp::opencode::OPENCODE);
-    native.native = true;
-    native.trial = false;
-    native.driver = Driver::Native {
-        connect: crate::opencode_native::connect,
-        models: crate::opencode_native::models,
-        install: Some(|data, cancel, progress| {
-            crate::install::agent(
-                &termorcharness_engine_acp::opencode::OPENCODE,
-                data,
-                cancel,
-                progress,
-            )
-        }),
-    };
-    engines.push(native);
-    engines.extend(
-        termorcharness_engine_acp::AGENTS
-            .iter()
-            .filter(|agent| agent.id != "opencode")
-            .map(acp::entry),
-    );
+    // Every ACP agent is a kernel engine. OpenCode, validated by its contract test
+    // (`tests/opencode.rs`), is offered without dev mode; another one stays on trial.
+    engines.extend(termorcharness_engine_acp::AGENTS.iter().map(|agent| Entry {
+        trial: agent.id != termorcharness_engine_acp::opencode::OPENCODE.id,
+        ..acp::entry(agent)
+    }));
+    // Native ACP agents: Antigravity alone, on standby, only in a build with `agy`.
+    #[cfg(feature = "agy")]
     engines.extend(acp_native::entries());
     engines
 });
+
+/// Engines on standby, absent from this build, as `(id, name)`: Antigravity without the
+/// feature `agy`. A task that ran on one never reopens (`HarnessConfig::standby_engines`),
+/// and an instance of one is not listed.
+#[cfg(not(feature = "agy"))]
+pub const STANDBY: &[(&str, &str)] = &[("agy", "Antigravity")];
+#[cfg(feature = "agy")]
+pub const STANDBY: &[(&str, &str)] = &[];
 
 /// The OpenAI-compatible driver of the declarative instances (`providers::declarative`):
 /// parsed by id like an entry, but out of [`ENGINES`], so that nothing lists, offers or
@@ -492,7 +484,7 @@ impl Serialize for Entry {
                 serializer.collect_map(self.0.iter().map(|(mode, name)| (mode, name)))
             }
         }
-        let mut view = serializer.serialize_struct("EngineDescriptor", 9)?;
+        let mut view = serializer.serialize_struct("EngineDescriptor", 10)?;
         view.serialize_field("id", self.id)?;
         view.serialize_field("name", self.name)?;
         view.serialize_field("logo", self.logo)?;
@@ -505,12 +497,16 @@ impl Serialize for Entry {
             view.serialize_field("native", &true)?;
         }
         view.serialize_field("trial", &self.trial)?;
-        // Where a session on it acts, before one is started; an older window ignores it.
+        // Where a session on it acts, before one is started; a client may ignore it.
         view.serialize_field("isolation", &self.isolation())?;
         // Where its instances billed to the API may send requests, and their key's variable.
         view.serialize_field("apiEndpoints", self.instances.endpoints)?;
         if matches!(self.driver, Driver::Api { .. }) {
             view.serialize_field("api", &true)?;
+        }
+        // Its providers are connected in its own terminal (`harness_engine_login_terminal`).
+        if matches!(self.driver, Driver::Acp(agent) if agent.setup.is_some()) {
+            view.serialize_field("terminalLogin", &true)?;
         }
         view.end()
     }
@@ -521,22 +517,91 @@ pub fn descriptors() -> &'static [Entry] {
     &ENGINES
 }
 
+impl crate::HarnessHost {
+    /// The registry as `harness_engines` gives it: each entry with its settings on this
+    /// machine (declarative instances, API drivers), then the refusal of a confined
+    /// loopback this machine makes.
+    pub fn engine_descriptors(&self) -> Result<serde_json::Value, String> {
+        let mut result = serde_json::to_value(descriptors()).map_err(|e| e.to_string())?;
+        let ready = self.ready_ref()?;
+        crate::providers::declarative::describe(&ready.data_dir, &mut result)?;
+        crate::providers::drivers::describe(&ready.data_dir, &mut result)?;
+        // Last: no setting above lifts it.
+        let refusal = loopback_refusal(
+            cfg!(windows),
+            ready
+                .flags
+                .on(termorcharness_core::flags::Flag::EngineSandbox),
+            termorcharness_sandbox::loopback_status,
+        );
+        mark_loopback_refusal(&mut result, refusal)?;
+        Ok(result)
+    }
+}
+
+/// Why an agent with a local server cannot start on this machine, read from `status`
+/// (`loopback_status`), and whether turning `engine.sandbox` off would lift it. On
+/// Windows nothing lifts it: an AppContainer's loopback exemption needs an administrator
+/// and opens every local service. Elsewhere a failed probe (a Linux kernel whose
+/// launcher cannot give a network namespace) refuses it only under `engine.sandbox`,
+/// as its start does (`loopback_unsandboxable`).
+pub(crate) fn loopback_refusal(
+    windows: bool,
+    engine_sandbox: bool,
+    status: impl FnOnce() -> Result<(), &'static str>,
+) -> Option<(&'static str, bool)> {
+    if windows {
+        status().err().map(|missing| (missing, false))
+    } else if engine_sandbox {
+        status().err().map(|missing| (missing, true))
+    } else {
+        None
+    }
+}
+
+/// Marks, in the registry the window reads (`harness_engines`), each engine whose agent
+/// talks to a server of its own on the loopback (`AcpAgent::loopback`, OpenCode, found
+/// by id) `enabled: false` with its `unavailable` reason when [`loopback_refusal`] gives
+/// one, whatever its own settings said before, and what to do when a flag lifts it.
+pub(crate) fn mark_loopback_refusal(
+    engines: &mut serde_json::Value,
+    refusal: Option<(&str, bool)>,
+) -> Result<(), String> {
+    let Some((missing, lifted_by_flag)) = refusal else {
+        return Ok(());
+    };
+    for entry in engines
+        .as_array_mut()
+        .ok_or("registre des moteurs illisible")?
+    {
+        let needs_loopback = termorcharness_engine_acp::AGENTS
+            .iter()
+            .any(|agent| agent.loopback && entry["id"] == agent.id);
+        if needs_loopback {
+            let name = entry["name"].as_str().unwrap_or("cet agent").to_owned();
+            entry["enabled"] = serde_json::Value::Bool(false);
+            let mut reason = format!(
+                "{name} indisponible sur cette machine : son serveur local demande une boucle \
+                 locale confinée, refusée ici ({missing})"
+            );
+            if lifted_by_flag {
+                reason.push_str(
+                    ". Pour l’utiliser ici, coupe le flag engine.sandbox (Réglages → Sandbox \
+                     dit comment) : le kernel reste isolé",
+                );
+            }
+            entry["unavailable"] = serde_json::Value::String(reason);
+        }
+    }
+    Ok(())
+}
+
 /// An engine of the registry.
 #[derive(Clone, Copy)]
 pub struct EngineChoice(&'static Entry);
 
 impl EngineChoice {
     pub fn parse(name: &str) -> Result<Self, String> {
-        #[cfg(all(test, unix))]
-        if let Some(found) = TEST_ENGINES.with(|engines| {
-            engines
-                .borrow()
-                .iter()
-                .find(|choice| choice.id() == name)
-                .copied()
-        }) {
-            return Ok(found);
-        }
         ENGINES
             .iter()
             .find(|entry| entry.id == name)
@@ -769,14 +834,14 @@ pub fn connect(
     mcp: bool,
     program: Option<Choice>,
 ) -> Result<Box<dyn Engine>, String> {
-    connect_with_ask(
-        choice, identity, data_dir, flags, worktree, notes, rules, delegates, workers, false, mcp,
-        program, false,
+    connect_ahead(
+        choice, identity, data_dir, flags, worktree, notes, rules, delegates, workers, mcp,
+        program, false, false,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn connect_with_ask(
+pub(crate) fn connect_ahead(
     choice: EngineChoice,
     identity: &EngineIdentity,
     data_dir: &Path,
@@ -786,18 +851,15 @@ pub(crate) fn connect_with_ask(
     rules: Option<String>,
     delegates: bool,
     workers: bool,
-    ask: bool,
     mcp: bool,
     program: Option<Choice>,
     ahead: bool,
+    sessions: bool,
 ) -> Result<Box<dyn Engine>, String> {
     termorcharness_sandbox::require().map_err(|e| e.to_string())?;
     let capabilities = Capabilities {
         agents: delegates,
         workers,
-        ask: ask
-            && cfg!(feature = "orchestration")
-            && flags.on(termorcharness_core::flags::Flag::OrchestrationMail),
         mcp,
         // A kernel-isolated session is never offered a native engine.
         agent_engines: choice.agent_engines(),
@@ -816,6 +878,7 @@ pub(crate) fn connect_with_ask(
         rules,
         program,
         ahead,
+        sessions,
     })
 }
 
@@ -888,11 +951,16 @@ fn claude_identity_config(
         Some(home) => ClaudeConfig {
             config_dir: home.clone(),
             work_dir: home.clone(),
+            cli_fallback: None,
             ..ClaudeConfig::isolated(data_dir)
         },
         None => {
             claude_accounts::require(data_dir, &identity.account).map_err(|e| e.to_string())?;
-            ClaudeConfig::for_account(data_dir, &identity.account)
+            let mut config = ClaudeConfig::for_account(data_dir, &identity.account);
+            if !identity.cli_fallback {
+                config.cli_fallback = None;
+            }
+            config
         }
     };
     config.secret_env = identity.secret_env.clone();
@@ -914,8 +982,22 @@ fn connect_codex(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
     Ok(Box::new(engine))
 }
 
-fn connect_claude(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
+/// Lifetime of Claude Code's prompt-cache writes on this machine, as the CLI's
+/// `--claude-cache-ttl` sets it: `5m` or `1h`. Unset, Claude Code keeps its own choice (one
+/// hour on a subscription). One hour pays a write twice the input price instead of 1.25
+/// times, and keeps the cache across a pause of up to an hour (a card left waiting).
+pub const CLAUDE_CACHE_TTL_ENV: &str = "TERMORCHARNESS_CLAUDE_CACHE_TTL";
+
+/// The Claude Code configuration of a session, before its engine connects.
+fn claude_config(at: &Connection<'_>) -> Result<ClaudeConfig, String> {
     let mut config = claude_identity_config(at.data_dir, at.identity)?;
+    config.prompt_cache_ttl = match std::env::var(CLAUDE_CACHE_TTL_ENV) {
+        Ok(value) if !value.is_empty() => Some(
+            termorcharness_engine_claude::CacheTtl::parse(&value)
+                .map_err(|error| format!("{CLAUDE_CACHE_TTL_ENV} : {error}"))?,
+        ),
+        _ => None,
+    };
     config.refusal_fallback = at
         .flags
         .on(termorcharness_core::flags::Flag::ClaudeRefusalFallback);
@@ -930,10 +1012,19 @@ fn connect_claude(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
         config.program = vec![chosen.path.clone().into_os_string()];
     }
     config.mode = ClaudeMode::Termorcharness;
+    // A task's sessions are kept, so that it goes on in its own when reopened or restarted:
+    // in termorcharness's folder of the account (`CLAUDE_CONFIG_DIR`), removed with the task.
+    // Never in the machine's `~/.claude`, the CLI login's own folder.
+    config.persist_session = at.sessions;
     config.capabilities = at.capabilities;
-    config.sandbox = at.sandbox;
-    config.extra_instructions = at.notes;
-    config.rules = at.rules;
+    config.sandbox = at.sandbox.clone();
+    config.extra_instructions = at.notes.clone();
+    config.rules = at.rules.clone();
+    Ok(config)
+}
+
+fn connect_claude(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
+    let config = claude_config(&at)?;
     let worktree = at.worktree.to_path_buf();
     // Prepared ahead: Claude Code starts while its sign-in is checked, not after.
     let engine = if at.ahead {
@@ -977,7 +1068,7 @@ pub(crate) fn web_search_fallback(
                 deadline.remaining().map_err(EngineError)?;
                 let mut config = ClaudeConfig::for_account(data_dir, &id);
                 config.program = vec![path.clone().into_os_string()];
-                match ClaudeEngine::connect_web_search(config, worktree, deadline) {
+                match ClaudeEngine::connect_web_search(config, worktree, data_dir, deadline) {
                     Ok(engine) => return Ok(Box::new(engine)),
                     Err(error) => reason = error.to_string(),
                 }
@@ -998,7 +1089,7 @@ pub(crate) fn web_search_fallback(
             for account in codex_accounts::cli_account().into_iter().chain(accounts) {
                 deadline.remaining().map_err(EngineError)?;
                 let config = config.clone().on_account(data_dir, &account.id);
-                match CodexEngine::connect_web_search(config, worktree, deadline) {
+                match CodexEngine::connect_web_search(config, worktree, data_dir, deadline) {
                     Ok(engine) if engine.account.kind.is_some() => return Ok(Box::new(engine)),
                     Ok(_) => {}
                     Err(error) => reason = error.to_string(),
@@ -1062,47 +1153,17 @@ impl Agents {
                 bound.id
             ));
         }
-        Ok(EngineIdentity::account(bound.account))
+        // Nothing named for it: its default account may run on the CLI's login.
+        Ok(EngineIdentity {
+            cli_fallback: bound.cli_fallback,
+            ..EngineIdentity::account(bound.account)
+        })
     }
 }
 
 impl AgentSource for Agents {
     fn home_engine(&self) -> &str {
         self.engine.id()
-    }
-
-    fn supports_rlm(&self, engine: &str) -> bool {
-        engine == "codex" && self.engine.agent_engines().contains(&engine)
-    }
-
-    fn connect_rlm(
-        &self,
-        engine: &str,
-        worktree: &Path,
-        notes: &str,
-        rules: Option<&str>,
-        deadline: termorcharness_core::harness::AgentDeadline,
-    ) -> Result<Box<dyn Engine>, String> {
-        if !self.supports_rlm(engine) {
-            return Err("ce moteur ne prend pas en charge les sous-appels RLM bornés".into());
-        }
-        let choice = EngineChoice::parse_on(engine, &self.data_dir)?;
-        let identity = self.identity_for(choice)?;
-        let program = choice.program(&self.data_dir);
-        let sandbox = engine_sandbox(&self.data_dir, &self.flags, Some(worktree))
-            .map_err(|error| error.to_string())?
-            .ok_or("un sous-appel RLM exige le confinement du moteur")?;
-        let mut config = codex_identity_config(&self.data_dir, &identity, program.as_ref())?;
-        config.mode = CodexMode::Termorcharness;
-        config.capabilities = Capabilities::default();
-        config.sandbox = Some(sandbox);
-        config.extra_instructions = Some(notes.into());
-        config.rules = rules.map(str::to_owned);
-        let timeout = deadline.remaining()?;
-        let mut engine = CodexEngine::connect_until(config, timeout, Some(deadline))
-            .map_err(|error| error.to_string())?;
-        engine.set_cwd(worktree.into());
-        Ok(Box::new(engine))
     }
 
     fn engines(&self) -> Vec<String> {
@@ -1221,11 +1282,7 @@ fn claude_account_list(at: &Listing<'_>) -> Result<Vec<EngineAccount>, String> {
     if termorcharness_sandbox::require().is_err() {
         return Ok(list);
     }
-    if let Some(mut cli) = claude_accounts::cli_account(at.data_dir) {
-        // Said here, before a turn fails on it (Windows, engine sandbox on).
-        if !claude_accounts::cli_runs_with(at.engine_sandbox) {
-            cli.error = Some(claude_accounts::CLI_UNSANDBOXABLE.to_owned());
-        }
+    if let Some(cli) = claude_accounts::cli_account(at.data_dir) {
         list.insert(0, cli);
     }
     let default = AccountId::default();
@@ -1245,7 +1302,7 @@ fn claude_models(identity: &EngineIdentity, data_dir: &Path) -> Result<Vec<Model
 }
 
 /// A real install entry point with a deterministic, offline installer.
-#[cfg(all(test, not(windows)))]
+#[cfg(all(test, not(windows), not(feature = "server")))]
 pub(crate) fn reset_installer(install: Installer) -> EngineChoice {
     let mut entry = acp::entry(&termorcharness_engine_acp::AGENTS[0]);
     entry.id = "reset-installer";
@@ -1262,16 +1319,121 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Where the sandbox cannot confine a loopback, OpenCode is listed off with its reason
+    /// whatever its settings say: on Windows for good, on Linux (a probe that failed) while
+    /// `engine.sandbox` is on, with what lifts it. The other engines are left as they are,
+    /// and nothing changes where the loopback is confined or the flag is off.
+    #[test]
+    fn an_agent_with_a_local_server_is_unavailable_where_its_loopback_is_refused() {
+        let listed = || {
+            json!([
+                { "id": "opencode", "name": "OpenCode", "enabled": true },
+                { "id": "codex", "name": "Codex", "enabled": true },
+            ])
+        };
+        let refused = |reason: &'static str| move || -> Result<(), &'static str> { Err(reason) };
+        let never = || -> Result<(), &'static str> { panic!("not probed") };
+        let marked = |refusal| {
+            let mut engines = listed();
+            mark_loopback_refusal(&mut engines, refusal).unwrap();
+            assert_eq!(engines[1], listed()[1]);
+            engines[0].clone()
+        };
+        // Windows: nothing lifts it, whatever the flag.
+        for sandbox in [true, false] {
+            let windows = marked(loopback_refusal(
+                true,
+                sandbox,
+                refused("Windows : refusée"),
+            ));
+            assert_eq!(windows["enabled"], false);
+            let reason = windows["unavailable"].as_str().unwrap();
+            assert!(reason.starts_with("OpenCode indisponible") && reason.contains("Windows"));
+            assert!(!reason.contains("engine.sandbox"), "{reason}");
+        }
+        // Linux, the probe forced to fail: off under the sandbox, saying what lifts it.
+        let linux = marked(loopback_refusal(
+            false,
+            true,
+            refused("espace réseau refusé"),
+        ));
+        assert_eq!(linux["enabled"], false);
+        let reason = linux["unavailable"].as_str().unwrap();
+        assert!(
+            reason.contains("espace réseau refusé")
+                && reason.contains("coupe le flag engine.sandbox"),
+            "{reason}"
+        );
+        // Without the sandbox it starts unconfined: not probed, left as it was.
+        assert_eq!(loopback_refusal(false, false, never), None);
+        assert_eq!(
+            marked(loopback_refusal(false, true, || Ok(()))),
+            listed()[0]
+        );
+    }
+
     #[test]
     fn only_the_engines_of_the_registry_are_accepted() {
         assert_eq!(EngineChoice::parse("codex").unwrap().id(), "codex");
         assert_eq!(EngineChoice::parse("claude").unwrap().id(), "claude");
         let refused = EngineChoice::parse("api").unwrap_err();
+        let known = match cfg!(feature = "agy") {
+            true => "codex ou claude ou openrouter ou opencode ou agy",
+            false => "codex ou claude ou openrouter ou opencode",
+        };
         assert_eq!(
             refused,
-            "moteur api non branché au harness (codex ou claude ou openrouter ou opencode ou agy)"
+            format!("moteur api non branché au harness ({known})")
         );
         assert!(EngineChoice::parse("").is_err());
+    }
+
+    /// The host sets the lifetime of Claude Code's cache writes from
+    /// `TERMORCHARNESS_CLAUDE_CACHE_TTL`, as the CLI does from `--claude-cache-ttl`; unset,
+    /// Claude Code keeps its own; a wrong value is refused in French.
+    #[test]
+    fn the_claude_cache_ttl_of_the_machine_reaches_claude_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = EngineIdentity {
+            home: Some(dir.path().join("home")),
+            ..EngineIdentity::default()
+        };
+        // `claude -p`: the SDK bridge is not built for unit tests.
+        let flags = Flags::load(dir.path(), None, &["claude.sdk=off".to_owned()]).unwrap();
+        let at = Connection {
+            flags: &flags,
+            identity: &identity,
+            data_dir: dir.path(),
+            capabilities: Capabilities::default(),
+            sandbox: None,
+            worktree: dir.path(),
+            notes: None,
+            rules: None,
+            program: None,
+            ahead: false,
+            sessions: false,
+        };
+        let ttl = |at: &Connection<'_>| {
+            let mut config = claude_config(at)?;
+            config.program = vec!["claude".into()];
+            let command = config
+                .agent_command(dir.path(), Duration::from_secs(1))
+                .unwrap();
+            Ok::<_, String>(
+                command
+                    .get_envs()
+                    .find(|(key, _)| *key == "CLAUDE_CODE_PROMPT_CACHE_TTL")
+                    .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned())),
+            )
+        };
+        std::env::remove_var(CLAUDE_CACHE_TTL_ENV);
+        assert_eq!(ttl(&at).unwrap(), None);
+        std::env::set_var(CLAUDE_CACHE_TTL_ENV, "1h");
+        assert_eq!(ttl(&at).unwrap().as_deref(), Some("1h"));
+        std::env::set_var(CLAUDE_CACHE_TTL_ENV, "2h");
+        let refused = ttl(&at).unwrap_err();
+        assert!(refused.contains("durée de cache inconnue"), "{refused}");
+        std::env::remove_var(CLAUDE_CACHE_TTL_ENV);
     }
 
     #[test]
@@ -1313,6 +1475,34 @@ mod tests {
         assert_eq!(agents.identity_for(claude).unwrap().account, work);
     }
 
+    /// A Claude sub-agent of a Codex task runs on Claude's default account, nothing named:
+    /// down to the configuration its engine starts with, it may run on the CLI's login.
+    /// The task's own engine keeps the task's identity, which named its account.
+    #[test]
+    fn a_claude_sub_agent_of_another_engine_may_run_on_the_cli_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex = EngineChoice::parse("codex").unwrap();
+        let claude = EngineChoice::parse("claude").unwrap();
+        let agents = Agents::new(
+            dir.path().to_path_buf(),
+            Flags::default(),
+            EngineIdentity::account(AccountId::default()),
+            codex,
+        );
+        let delegated = agents.identity_for(claude).unwrap();
+        let config = claude_identity_config(dir.path(), &delegated).unwrap();
+        assert_eq!(config.cli_fallback.as_deref(), Some(dir.path()));
+        let own = Agents::new(
+            dir.path().to_path_buf(),
+            Flags::default(),
+            EngineIdentity::account(AccountId::default()),
+            claude,
+        );
+        let config =
+            claude_identity_config(dir.path(), &own.identity_for(claude).unwrap()).unwrap();
+        assert_eq!(config.cli_fallback, None);
+    }
+
     #[test]
     fn a_codex_account_that_is_gone_is_refused_never_replaced() {
         let dir = tempfile::tempdir().unwrap();
@@ -1333,9 +1523,7 @@ mod tests {
     /// The window reads this shape (`isEngineDescriptor` of `platform/harness.ts`).
     #[test]
     fn the_window_reads_each_engine_with_its_logo_account_and_mode_names() {
-        assert_eq!(
-            serde_json::to_value(descriptors()).unwrap(),
-            json!([
+        let mut expected = json!([
                 { "id": "codex", "name": "Codex", "logo": "openai", "provider": "chatgpt",
                   "providerName": "ChatGPT", "accounts": true, "modeNames": {}, "trial": false, "isolation": "kernel",
                   "apiEndpoints": [
@@ -1352,15 +1540,18 @@ mod tests {
                   "apiEndpoints": [{ "id": "openrouter", "name": "OpenRouter", "variable": "OPENROUTER_API_KEY" }],
                   "api": true },
                 { "id": "opencode", "name": "OpenCode", "logo": "opencode", "provider": "opencode",
-                  "providerName": "OpenCode", "accounts": false, "modeNames": {}, "trial": false, "native": true,
-                  "isolation": "native",
-                  "apiEndpoints": [] },
+                  "providerName": "OpenCode", "accounts": false, "modeNames": {}, "trial": false,
+                  "isolation": "kernel", "apiEndpoints": [], "terminalLogin": true },
+        ]);
+        if cfg!(feature = "agy") {
+            expected.as_array_mut().unwrap().push(json!(
                 { "id": "agy", "name": "Antigravity", "logo": "antigravity", "provider": "agy",
                   "providerName": "Antigravity", "accounts": false, "modeNames": {}, "trial": true, "native": true,
                   "isolation": "native",
-                  "apiEndpoints": [] },
-            ])
-        );
+                  "apiEndpoints": [] }
+            ));
+        }
+        assert_eq!(serde_json::to_value(descriptors()).unwrap(), expected);
     }
 
     /// What each endpoint's engine gets, as the host builds its configuration.
@@ -1380,6 +1571,7 @@ mod tests {
             home: Some(home.clone()),
             secret_env: key(name),
             endpoint: Some(crate::providers::Endpoint::Openrouter),
+            cli_fallback: false,
         };
         let claude = claude_identity_config(dir.path(), &identity("ANTHROPIC_AUTH_TOKEN")).unwrap();
         assert_eq!(
@@ -1421,30 +1613,42 @@ mod tests {
         );
     }
 
-    /// A kernel-isolated session offers every kernel engine of the registry, never the
-    /// native one, which it refuses by name; a native session keeps them all.
+    /// Without the feature `agy`, the registry has no native engine: Antigravity is
+    /// unknown to every path that names an engine, and nothing withholds it.
+    #[cfg(not(feature = "agy"))]
+    #[test]
+    fn a_build_without_agy_knows_no_native_engine() {
+        let kernel = ["codex", "claude", "openrouter", "opencode"];
+        assert_eq!(ENGINE_IDS.as_slice(), kernel);
+        for id in kernel {
+            let engine = EngineChoice::parse(id).unwrap();
+            assert_eq!(engine.agent_engines(), kernel, "{id}");
+            assert!(engine.withheld_engines().is_empty(), "{id}");
+        }
+        let refused = EngineChoice::parse("agy").unwrap_err();
+        assert!(refused.starts_with("moteur agy non branché"), "{refused}");
+        assert!(EngineChoice::of_provider("agy").is_none());
+    }
+
+    /// A kernel-isolated session offers every kernel engine of the registry, OpenCode
+    /// included, never the native one, which it refuses by name; a native session keeps
+    /// every engine but the native ACP agents on trial.
+    #[cfg(feature = "agy")]
     #[test]
     fn delegate_offers_the_engines_its_session_isolation_allows() {
         assert_eq!(
             ENGINE_IDS.as_slice(),
             ["codex", "claude", "openrouter", "opencode", "agy"]
         );
-        for id in ["codex", "claude", "openrouter"] {
+        let kernel = ["codex", "claude", "openrouter", "opencode"];
+        for id in kernel {
             let engine = EngineChoice::parse(id).unwrap();
-            assert_eq!(
-                engine.agent_engines(),
-                ["codex", "claude", "openrouter"],
-                "{id}"
-            );
-            assert_eq!(engine.withheld_engines(), ["opencode", "agy"], "{id}");
+            assert_eq!(engine.agent_engines(), kernel, "{id}");
+            assert_eq!(engine.withheld_engines(), ["agy"], "{id}");
         }
-        // A native session keeps every engine but the native ACP agents on trial.
-        let everyone = ["codex", "claude", "openrouter", "opencode"];
-        for id in ["opencode", "agy"] {
-            let native = EngineChoice::parse(id).unwrap();
-            assert_eq!(native.agent_engines(), everyone, "{id}");
-            assert_eq!(native.withheld_engines(), ["agy"], "{id}");
-        }
+        let agy = EngineChoice::parse("agy").unwrap();
+        assert_eq!(agy.agent_engines(), kernel);
+        assert_eq!(agy.withheld_engines(), ["agy"]);
         let agents = |id: &str| {
             Agents::new(
                 PathBuf::from("/nowhere"),
@@ -1453,32 +1657,35 @@ mod tests {
                 EngineChoice::parse(id).unwrap(),
             )
         };
-        assert_eq!(agents("codex").engines(), ["codex", "claude", "openrouter"]);
-        assert_eq!(agents("codex").withheld(), ["opencode", "agy"]);
-        assert_eq!(agents("opencode").engines(), everyone);
-        assert_eq!(agents("opencode").withheld(), ["agy"]);
+        assert_eq!(agents("codex").engines(), kernel);
+        assert_eq!(agents("codex").withheld(), ["agy"]);
+        assert_eq!(agents("opencode").engines(), kernel);
         // Never connected from a kernel session, whatever reaches it.
         let refused = agents("codex")
-            .connect("opencode", Path::new("/nowhere"), "", None)
+            .connect("agy", Path::new("/nowhere"), "", None)
             .err()
             .unwrap();
         assert!(refused.contains("hors du noyau isolé"), "{refused}");
     }
-}
 
-#[cfg(all(test, unix))]
-thread_local! {
-    /// Engines a test of this thread names (the scripted ACP agent), found by
-    /// [`EngineChoice::parse`] before the registry: a relay resolves its engine by name.
-    static TEST_ENGINES: std::cell::RefCell<Vec<EngineChoice>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Makes `choice` the engine of its name for this thread's lookups (tests only).
-#[cfg(all(test, unix))]
-pub(crate) fn name_for_this_thread(choice: EngineChoice) {
-    TEST_ENGINES.with(|engines| {
-        let mut engines = engines.borrow_mut();
-        engines.retain(|known| known.id() != choice.id());
-        engines.push(choice);
-    });
+    /// OpenCode is a kernel engine of the registry, driven over ACP: offered without dev
+    /// mode, signed in from its own terminal, its sessions acting through `run_code` only.
+    #[test]
+    fn opencode_is_a_kernel_engine_driven_over_acp() {
+        let opencode = EngineChoice::parse("opencode").unwrap();
+        assert_eq!(opencode.isolation(), Isolation::Kernel);
+        assert!(!opencode.is_native() && !opencode.0.trial);
+        assert!(matches!(opencode.0.driver, Driver::Acp(agent) if agent.id == "opencode"));
+        assert_eq!(opencode.agent_setup().unwrap().id, "opencode");
+        assert_eq!(opencode.confirm_isolation(false), Ok(Isolation::Kernel));
+        assert!(opencode.confirm_isolation(true).is_err());
+        let view = serde_json::to_value(opencode.0).unwrap();
+        assert_eq!(view["terminalLogin"], true);
+        assert!(view.get("native").is_none(), "{view}");
+        // Neither an engine without a setup of termorcharness's nor a native one says so.
+        for id in ENGINE_IDS.iter().filter(|id| **id != "opencode") {
+            let view = serde_json::to_value(EngineChoice::parse(id).unwrap().0).unwrap();
+            assert!(view.get("terminalLogin").is_none(), "{id}");
+        }
+    }
 }

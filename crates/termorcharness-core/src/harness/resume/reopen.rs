@@ -17,11 +17,52 @@ pub struct Reopened {
 }
 
 impl Harness {
+    /// Refuses a task that ran on an engine on standby in this build
+    /// ([`crate::HarnessConfig::standby_engines`]): an `engine.<id>.…` event, or a change of
+    /// engine from or to it. Its engine is absent and its tools may have acted outside the
+    /// kernel, so no other engine takes it over. Read only: every reopen path calls it
+    /// before it journals anything.
+    pub fn refuse_standby(&self, task_id: &str) -> Result<(), HarnessError> {
+        if self.config.standby_engines.is_empty() {
+            return Ok(());
+        }
+        let events = self.journal.task_events(task_id)?;
+        for (id, name) in self.config.standby_engines {
+            let ran = events.iter().any(|e| {
+                e.kind
+                    .strip_prefix("engine.")
+                    .and_then(|kind| kind.split_once('.'))
+                    .is_some_and(|(engine, _)| engine == *id)
+                    || (e.kind == "task.engine_changed"
+                        && (e.payload["to"] == *id || e.payload["from"] == *id))
+            });
+            if ran {
+                return Err(HarnessError::Reopen(format!(
+                    "{task_id} a tourné sur {name} ({id}), en veille : cette version de \
+                     termorcharness ne le contient pas. Ouvre une nouvelle session."
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Opens again a task of the journal whose worktree is still there. Refused
     /// for a task run in place, an unknown task or a worktree that is gone.
     pub fn reopen_task(&self, task_id: &str) -> Result<Reopened, HarnessError> {
+        self.reopen_task_on(task_id, None)
+    }
+
+    /// [`Self::reopen_task`] on `engine` (a registry id): its agent's own user files are
+    /// read for it from the start, the kernel's readable folders included.
+    pub fn reopen_task_on(
+        &self,
+        task_id: &str,
+        engine: Option<&str>,
+    ) -> Result<Reopened, HarnessError> {
         let python = self.preflight(task_id)?;
-        let user = self.user_rules()?;
+        self.refuse_standby(task_id)?;
+        let engine = super::super::RulesFor::of(engine.unwrap_or_default());
+        let user = self.user_rules(engine)?;
         let events = self.journal.task_events(task_id)?;
         let created = events
             .iter()
@@ -33,6 +74,12 @@ impl Harness {
         if p["inPlace"].as_bool() == Some(true) && git_dir.is_none() {
             return Err(HarnessError::Reopen(
                 "une tâche lancée sur place ne se rouvre pas".into(),
+            ));
+        }
+        // Workers in another project are retired: such a worker stays closed (fail closed).
+        if !p["worker"]["project"].is_null() {
+            return Err(HarnessError::Reopen(
+                "un worker lancé dans un autre projet ne se rouvre plus".into(),
             ));
         }
         let field = |name: &str| {
@@ -54,6 +101,17 @@ impl Harness {
         if git_dir.is_some() {
             self.check_folder(&PathBuf::from(field("worktree")?))?;
         }
+        // Before git or the journal is touched: what a confined kernel or engine of this
+        // task is granted, checked as at its start (a task made before the check existed).
+        let mode = journaled_mode(&events);
+        let mode = system.as_ref().map_or(mode, |system| system.mode(mode));
+        let confined = mode.sandboxed() || crate::engine::engine_sandboxed(&self.config.flags);
+        let folder = PathBuf::from(field("worktree")?);
+        let git = match git_dir {
+            Some(git_dir) => PathBuf::from(git_dir),
+            None => termorcharness_git::common_dir(&PathBuf::from(field("repo")?))?,
+        };
+        self.check_grants(task_id, &folder, &git, confined)?;
         // `task.created.base`, unless a rebase moved it since.
         field("base")?;
         let base = crate::harness::rebase::task_base(&events).unwrap_or_default();
@@ -84,7 +142,7 @@ impl Harness {
         }
         // Journaled as given to the engine: the journal says what the model was told.
         self.recover_rlm_jobs(task_id, &events)?;
-        let mut recap = recap(&events);
+        let recap = recap(&events);
         self.record(
             task_id,
             None,
@@ -97,32 +155,22 @@ impl Harness {
         if !rules.same_as(journaled_rules(&events)) {
             self.record(task_id, None, "task.rules_changed", rules.journal())?;
         }
-        let mode = journaled_mode(&events);
-        let mode = system.as_ref().map_or(mode, |system| system.mode(mode));
         let mut task = self.build_task(worktree, scratch, task_id, python, turn, mode)?;
         task.rules = rules;
         task.system = system;
         // What the earlier turns read stays in the recap and the worktree.
         task.taint = crate::harness::taint::Taint::journaled(&events);
+        if !task.taint.sources().is_empty() {
+            task.kernel.discard_state();
+        }
         // Its budget and what it spent go on from where they were.
         task.spend = crate::harness::budget::Spend::journaled(&events);
-        task.rlm.query_unmeasured = super::super::rlm::unknown_query_usage(&events);
         // A worker stays one, so it never starts workers of its own.
         task.coordinator = super::super::workers::journaled_coordinator(p);
-        task.worker_project = super::super::worker_projects::project_id(&p["worker"]);
-        if task.worker_project.is_some() {
-            self.set_mode(&mut task, mode)?;
-        }
-        if self.pool_enabled() || self.plan_auto_advance_enabled() {
-            self.recover_pool_measurement(&task, &self.journal.task_events(task_id)?)?;
-        }
+        task.engine = engine;
         self.guard_skills(&mut task);
         // Resolved again, against what the engine of the session last got.
         self.take_skills(&mut task, journaled_skills(&events), false)?;
-        if let Some(note) = self.recover_rlm_state(&mut task, &events)? {
-            recap.push_str("\n\n");
-            recap.push_str(&note);
-        }
         Ok(Reopened { task, recap })
     }
 }
@@ -801,7 +849,8 @@ mod tests {
         harness.close_task(task).unwrap();
         let Reopened { mut task, .. } = harness.reopen_task("bascule").unwrap();
         assert_eq!(task.mode(), PermissionMode::Full);
-        assert_eq!(output(&harness, &mut task), "lu 1");
+        // `kept` came back with the kernel's snapshot, taken in this same mode.
+        assert_eq!(output(&harness, &mut task), "lu 2");
         harness.set_mode(&mut task, PermissionMode::Ask).unwrap();
         assert_eq!(output(&harness, &mut task), "refus 1");
         harness.close_task(task).unwrap();
@@ -945,6 +994,432 @@ mod tests {
                     .is_err(),
                 "{engine}.{what}"
             );
+        }
+    }
+
+    fn open_harness(dir: &std::path::Path) -> Harness {
+        Harness::open(
+            HarnessConfig::new(dir.join("data")),
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(NullSink),
+        )
+        .unwrap()
+    }
+
+    fn last<'a>(events: &'a [Event], kind: &str) -> &'a serde_json::Value {
+        &events
+            .iter()
+            .rev()
+            .find(|e| e.kind == kind)
+            .unwrap()
+            .payload
+    }
+
+    /// Gap 14: a task kernel's variables outlive the harness. Kept when the turn ends,
+    /// loaded by the first kernel of the reopened task; what was left out is named in
+    /// the one line the model reads, and partly over the cap is still written.
+    #[test]
+    fn variables_come_back_after_a_reopening_and_the_others_are_named() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let harness = open_harness(dir.path());
+        let mut task = harness.create_task(&repo, "keep-1", "HEAD").unwrap();
+        let cell = format!(
+            "x = 41\nimport os as system\nimport threading\nlock = threading.Lock()\n\
+             def twice(v):\n    return 2 * v\nbig = b'0' * {}",
+            termorcharness_kernel::STATE_LIMIT + 1
+        );
+        let mut engine = ScriptedEngine::from_cells(&[cell.as_str()]);
+        harness.run_turn(&mut task, "Set", &mut engine).unwrap();
+        harness.close_task(task).unwrap();
+        let events = harness.journal().task_events("keep-1").unwrap();
+        let saved = last(&events, "kernel.snapshot");
+        assert_eq!(
+            saved["saved"],
+            json!(["system", "threading", "x"]),
+            "{saved}"
+        );
+        assert_eq!(
+            saved["skipped"],
+            json!([
+                { "name": "lock", "reason": "unpicklable" },
+                { "name": "twice", "reason": "defined_in_cell" },
+                { "name": "big", "reason": "too_large" },
+            ])
+        );
+        drop(harness);
+
+        // A new process: the harness has its journal, the worktree and the snapshot.
+        let harness = open_harness(dir.path());
+        let Reopened { mut task, recap } = harness.reopen_task("keep-1").unwrap();
+        assert!(recap.contains("except the variables the first cell's result says were restored"));
+        let (output, _) = harness
+            .run_code(&mut task, "t-1", "print(x + 1, system.sep)", None, None)
+            .unwrap();
+        assert_eq!(
+            output["stdout"].as_str().unwrap().trim(),
+            format!("42 {}", std::path::MAIN_SEPARATOR)
+        );
+        assert_eq!(
+            output["variablesRestored"],
+            "The Python variables saved at the end of turn 1 were restored: system, threading, x. \
+             Not restored: lock (cannot be pickled), twice (defined in a cell), big (over the size \
+             cap); run their code again if you need them."
+        );
+        let events = harness.journal().task_events("keep-1").unwrap();
+        assert_eq!(
+            last(&events, "kernel.started")["state"]["restored"],
+            json!(["system", "threading", "x"])
+        );
+        // Only the first kernel loads it: the next cell is told nothing.
+        let (output, _) = harness.run_code(&mut task, "t-2", "x", None, None).unwrap();
+        assert_eq!(output["value"], "41");
+        assert!(output.get("variablesRestored").is_none());
+        harness.close_task(task).unwrap();
+    }
+
+    /// A snapshot changed on disk is refused before the kernel sees it: what it would
+    /// run when unpickled never runs, the kernel starts clean, the model is told, and
+    /// the file is gone. Code that names a secret file keeps the task from saving any.
+    #[test]
+    fn a_tampered_snapshot_is_refused_without_running_and_secrets_are_never_saved() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let harness = open_harness(dir.path());
+        let mut task = harness.create_task(&repo, "tamper-1", "HEAD").unwrap();
+        let marker = task.worktree.path.join("ran.txt");
+        let mut engine = ScriptedEngine::from_cells(&["x = 41"]);
+        harness.run_turn(&mut task, "Set", &mut engine).unwrap();
+        harness.close_task(task).unwrap();
+        let snapshot = dir.path().join("data/kernel-state/tamper-1/snapshot");
+        let bytes = std::fs::read(&snapshot).unwrap();
+        let header = &bytes[..bytes.iter().position(|b| *b == b'\n').unwrap() + 1];
+        // The same layout, a value whose unpickling writes `ran.txt`.
+        let planted = std::process::Command::new(termorcharness_kernel::find_python().unwrap())
+            .args([
+                "-I",
+                "-c",
+                "import pickle, sys\nclass P:\n    def __reduce__(self):\n        return (open, (sys.argv[1], 'w'))\n\
+                 blob = pickle.dumps(P())\n\
+                 sys.stdout.buffer.write(b'termorcharness-kernel-state 2\\n' + b'v' + (1).to_bytes(2, 'little') + b'x'\n\
+                 + len(blob).to_bytes(8, 'little') + blob)",
+                &marker.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(planted.status.success());
+        std::fs::write(&snapshot, [header, &planted.stdout].concat()).unwrap();
+
+        let Reopened { mut task, .. } = harness.reopen_task("tamper-1").unwrap();
+        let (output, _) = harness
+            .run_code(&mut task, "t-1", "'x' in globals()", None, None)
+            .unwrap();
+        assert_eq!(output["value"], "False");
+        assert_eq!(
+            output["variablesRestored"],
+            "The saved Python variables were not restored (the saved file is damaged): variables \
+             from earlier cells are gone."
+        );
+        assert!(!marker.exists());
+        assert!(!snapshot.exists());
+        let events = harness.journal().task_events("tamper-1").unwrap();
+        assert_eq!(
+            last(&events, "kernel.started")["state"]["refused"],
+            "damaged"
+        );
+
+        // Saved again at the end of a turn; then a cell names `.env`: removed, never again.
+        let mut engine = ScriptedEngine::from_cells(&["y = 1"]);
+        harness.run_turn(&mut task, "Again", &mut engine).unwrap();
+        assert!(snapshot.is_file());
+        let mut engine = ScriptedEngine::from_cells(&["name = '.env'"]);
+        harness.run_turn(&mut task, "Secret", &mut engine).unwrap();
+        assert!(!snapshot.exists());
+        let events = harness.journal().task_events("tamper-1").unwrap();
+        assert_eq!(last(&events, "kernel.snapshot")["withheld"], "secrets");
+        harness.close_task(task).unwrap();
+        assert!(!snapshot.exists());
+    }
+
+    fn open_timed(dir: &std::path::Path, exec_timeout: std::time::Duration) -> Harness {
+        let mut config = HarnessConfig::new(dir.join("data"));
+        config.exec_timeout = exec_timeout;
+        Harness::open(
+            config,
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(NullSink),
+        )
+        .unwrap()
+    }
+
+    fn turn(harness: &Harness, task: &mut Task, cell: &str) {
+        let mut engine = ScriptedEngine::from_cells(&[cell]);
+        harness.run_turn(task, "turn", &mut engine).unwrap();
+    }
+
+    fn snapshot_of(dir: &std::path::Path, task: &str) -> std::path::PathBuf {
+        dir.join("data/kernel-state").join(task).join("snapshot")
+    }
+
+    fn first_cell(harness: &Harness, task: &mut Task) -> serde_json::Value {
+        harness
+            .run_code(task, "t-1", "'x' in globals()", None, None)
+            .unwrap()
+            .0
+    }
+
+    /// A secret the harness knows, read without naming its file (as `load_dotenv()`
+    /// does: nothing taints the task), is never written to disk: the snapshot holding
+    /// it is not kept and the one before is removed.
+    #[test]
+    fn a_snapshot_holding_a_known_secret_value_is_not_kept() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let harness = open_harness(dir.path());
+        let mut task = harness.create_task(&repo, "dotenv-1", "HEAD").unwrap();
+        std::fs::write(
+            task.worktree.path.join(".env"),
+            "API_KEY=s3cr3t-Value-9f8e7d6c5b4a\n",
+        )
+        .unwrap();
+        turn(&harness, &mut task, "x = 41");
+        let snapshot = snapshot_of(dir.path(), "dotenv-1");
+        assert!(snapshot.is_file());
+        // `load_dotenv()` without python-dotenv: the file named by pieces.
+        turn(
+            &harness,
+            &mut task,
+            "import os\nfor line in open('.e' + 'nv'):\n    name, _, value = line.strip().partition('=')\n    \
+             os.environ[name] = value\nkey = os.environ['API_KEY']",
+        );
+        assert!(task.taint.sources().is_empty(), "nothing named the file");
+        assert!(!snapshot.exists());
+        let events = harness.journal().task_events("dotenv-1").unwrap();
+        assert_eq!(last(&events, "kernel.snapshot")["error"], "secrets");
+        harness.close_task(task).unwrap();
+        assert!(!snapshot.exists());
+    }
+
+    /// A snapshot that takes longer than a cell may is abandoned: the live kernel and
+    /// its variables stay, and so does the snapshot before it.
+    #[test]
+    fn a_slow_snapshot_is_abandoned_without_killing_the_kernel() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let harness = open_timed(dir.path(), std::time::Duration::from_secs(2));
+        let mut task = harness.create_task(&repo, "slow-1", "HEAD").unwrap();
+        turn(&harness, &mut task, "x = 41");
+        let snapshot = snapshot_of(dir.path(), "slow-1");
+        let before = std::fs::read(&snapshot).unwrap();
+        // Pickling it takes 6 s, whatever interrupts it.
+        turn(
+            &harness,
+            &mut task,
+            "import time\nclass Slow:\n    def __reduce__(self):\n        end = time.monotonic() + 6\n        \
+             while time.monotonic() < end:\n            try:\n                time.sleep(end - time.monotonic())\n            \
+             except KeyboardInterrupt:\n                pass\n        return (int, ())\nslow = Slow()",
+        );
+        let events = harness.journal().task_events("slow-1").unwrap();
+        assert_eq!(last(&events, "kernel.snapshot")["error"], "timed_out");
+        assert_eq!(std::fs::read(&snapshot).unwrap(), before);
+        // The snapshot ends in the kernel, then the next cell runs in it.
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let started = |harness: &Harness| {
+            let events = harness.journal().task_events("slow-1").unwrap();
+            events.iter().filter(|e| e.kind == "kernel.started").count()
+        };
+        let kernels = started(&harness);
+        let (output, _) = harness
+            .run_code(&mut task, "t-1", "x + 1", None, None)
+            .unwrap();
+        assert_eq!(output["value"], "42");
+        assert_eq!(started(&harness), kernels, "the kernel was started again");
+        // No name bound anew: the closing does not wait on the same slow snapshot again.
+        harness.close_task(task).unwrap();
+        let events = harness.journal().task_events("slow-1").unwrap();
+        let again = last(&events, "kernel.snapshot");
+        assert_eq!(again["error"], "timed_out");
+        assert!(again["durationMs"].as_u64().unwrap() < 1000, "{again}");
+        assert_eq!(std::fs::read(&snapshot).unwrap(), before);
+    }
+
+    /// A restore that takes longer than a cell may kills that new kernel: a clean one
+    /// starts, the model is told, and the snapshot is gone.
+    #[test]
+    fn a_restore_that_hangs_gives_a_clean_kernel() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let harness = open_timed(dir.path(), std::time::Duration::from_secs(2));
+        let mut task = harness.create_task(&repo, "hang-1", "HEAD").unwrap();
+        // Unpickling it sleeps 30 s: a class of the worktree, found again at a restore.
+        std::fs::write(
+            task.worktree.path.join("slow.py"),
+            "import time\nclass Slow:\n    def __reduce__(self):\n        return (time.sleep, (30,))\n",
+        )
+        .unwrap();
+        turn(&harness, &mut task, "import slow\nx = 41\ns = slow.Slow()");
+        harness.close_task(task).unwrap();
+        let snapshot = snapshot_of(dir.path(), "hang-1");
+        assert!(snapshot.is_file());
+
+        let mut task = harness.reopen_task("hang-1").unwrap().task;
+        let output = first_cell(&harness, &mut task);
+        assert_eq!(output["value"], "False");
+        assert_eq!(
+            output["variablesRestored"],
+            "The saved Python variables were not restored (loading them stopped the kernel): \
+             variables from earlier cells are gone."
+        );
+        assert!(!snapshot.exists());
+        harness.close_task(task).unwrap();
+    }
+
+    /// What the harness drops on purpose stays dropped: a restored checkpoint, a dead
+    /// kernel, an emptied namespace and a task tainted since; a task closed before any
+    /// cell then gets nothing back.
+    #[test]
+    fn variables_dropped_on_purpose_never_come_back() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let harness = open_harness(dir.path());
+        let snapshot = snapshot_of(dir.path(), "drop-1");
+        let nothing_back = |harness: &Harness| {
+            let mut task = harness.reopen_task("drop-1").unwrap().task;
+            let output = first_cell(harness, &mut task);
+            assert_eq!(output["value"], "False");
+            assert!(output.get("variablesRestored").is_none(), "{output}");
+            harness.close_task(task).unwrap();
+        };
+        let mut task = harness.create_task(&repo, "drop-1", "HEAD").unwrap();
+
+        turn(&harness, &mut task, "x = 41");
+        assert!(snapshot.is_file());
+        harness.restore_checkpoint(&mut task, "base").unwrap();
+        assert!(!snapshot.exists());
+        harness.close_task(task).unwrap();
+        nothing_back(&harness);
+
+        let mut task = harness.reopen_task("drop-1").unwrap().task;
+        turn(&harness, &mut task, "x = 41");
+        assert!(snapshot.is_file());
+        let mut engine = ScriptedEngine::from_cells(&[
+            "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)",
+        ]);
+        let _ = harness.run_turn(&mut task, "die", &mut engine);
+        assert!(!snapshot.exists(), "the kernel died with its variables");
+        harness.close_task(task).unwrap();
+        nothing_back(&harness);
+
+        let mut task = harness.reopen_task("drop-1").unwrap().task;
+        turn(&harness, &mut task, "x = 41");
+        assert!(snapshot.is_file());
+        turn(&harness, &mut task, "del x");
+        assert!(!snapshot.exists(), "an empty namespace keeps nothing");
+
+        turn(&harness, &mut task, "x = 41");
+        harness.close_task(task).unwrap();
+        assert!(snapshot.is_file());
+        // Tainted after the snapshot (by another reader of the journal): removed at reopening.
+        harness
+            .journal()
+            .append(
+                "drop-1",
+                None,
+                "task.tainted",
+                json!({ "source": { "kind": "file", "path": ".env" } }),
+            )
+            .unwrap();
+        let task = harness.reopen_task("drop-1").unwrap().task;
+        assert!(!task.taint.sources().is_empty());
+        assert!(!snapshot.exists());
+        harness.close_task(task).unwrap();
+    }
+
+    /// A snapshot is refused, and removed, when its header names another task, another
+    /// interpreter or another mode than the kernel it would load into.
+    #[test]
+    fn a_snapshot_of_another_task_python_or_mode_is_refused() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let harness = open_harness(dir.path());
+        let snapshot = snapshot_of(dir.path(), "other-1");
+        let mut task = harness.create_task(&repo, "other-1", "HEAD").unwrap();
+        turn(&harness, &mut task, "x = 41");
+        harness.close_task(task).unwrap();
+        for (field, value, why) in [
+            (
+                "task",
+                json!("another-1"),
+                "the saved file belongs to another task",
+            ),
+            (
+                "python",
+                json!("/opt/other/python3"),
+                "the Python interpreter changed since",
+            ),
+            (
+                "version",
+                json!("2.7"),
+                "the Python interpreter changed since",
+            ),
+            ("sandboxed", json!(false), "the sandbox mode changed since"),
+        ] {
+            let bytes = std::fs::read(&snapshot).unwrap();
+            let end = bytes.iter().position(|b| *b == b'\n').unwrap();
+            let mut header: serde_json::Value = serde_json::from_slice(&bytes[..end]).unwrap();
+            header["identity"][field] = value;
+            let mut changed = serde_json::to_vec(&header).unwrap();
+            changed.extend_from_slice(&bytes[end..]);
+            std::fs::write(&snapshot, changed).unwrap();
+
+            let mut task = harness.reopen_task("other-1").unwrap().task;
+            let output = first_cell(&harness, &mut task);
+            assert_eq!(output["value"], "False", "{field}");
+            assert_eq!(
+                output["variablesRestored"],
+                format!(
+                    "The saved Python variables were not restored ({why}): variables from earlier cells are gone."
+                )
+            );
+            assert!(!snapshot.exists(), "{field}");
+            // Saved again for the next case.
+            turn(&harness, &mut task, "x = 41");
+            harness.close_task(task).unwrap();
         }
     }
 }

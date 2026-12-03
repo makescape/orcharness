@@ -4,15 +4,13 @@
 use super::*;
 use crate::attachments::Turn;
 use crate::engines::{self, AccountId};
-use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::time::Instant;
 use termorcharness_core::permissions::{Answer, Decision, Scope};
 
 fn script(path: &Path, body: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::executable_fixture::write(path, format!("#!/bin/sh\n{body}\n"), 0o755);
 }
 
 /// A program that prints the version in `state`, and whose `update` (or `brew upgrade`)
@@ -199,6 +197,7 @@ fn an_update_waits_for_the_turns_of_its_engine_and_the_turns_for_it() {
         request_review: false,
         consigne: "Calcule".into(),
         attachments: Vec::new(),
+        images: Vec::new(),
         model: None,
         permission_mode: None,
     };

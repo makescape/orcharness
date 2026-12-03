@@ -7,16 +7,16 @@ use super::plan::Plan;
 use crate::Services;
 use landlock::{
     Access, AccessFs, AccessNet, CompatLevel, Compatible, NetPort, PathBeneath, PathFd, Ruleset,
-    RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope, ABI,
+    RulesetAttr, RulesetCreated, RulesetCreatedAttr, RulesetStatus, Scope, ABI,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 /// Landlock ABI 4 (Linux 6.7): files and TCP ports. Below it, no backend.
 pub(crate) const MIN_ABI: i32 = 4;
 /// Landlock ABI 6 (Linux 6.12): the signal and abstract Unix socket scopes,
 /// required by the mode without namespaces (`landlock_only`).
-#[cfg(feature = "container")]
 pub(crate) const SCOPED_ABI: i32 = 6;
 /// The ABI of the rights termorcharness asks for, tested on Linux 7.2 (ABI 10). What a
 /// kernel between [`MIN_ABI`] and it lacks is left out (`BestEffort`): device
@@ -58,12 +58,11 @@ pub(crate) fn restrict(plan: &Plan) -> Result<(), String> {
     let error = |e: landlock::RulesetError| format!("Landlock : {e}");
     // Files and TCP as of ABI 4 must hold; newer rights are taken when there.
     let net = match plan.services {
-        // EngineLoopback is refused by `command`: closed here too if it ever gets through.
-        Services::None | Services::Engine | Services::EngineLoopback => {
-            AccessNet::from_all(ABI::V4)
-        }
-        // Any port out, no listening port.
-        Services::Network => AccessNet::BindTcp.into(),
+        Services::None | Services::Engine => AccessNet::from_all(ABI::V4),
+        // Any port out, no listening port. In a network namespace of its own
+        // (EngineLoopback), out is only its own loopback, where it binds an
+        // ephemeral port alone (the rule below).
+        Services::Network | Services::EngineLoopback => AccessNet::BindTcp.into(),
     };
     // Without namespaces (`landlock_only`), the scopes are the only thing that keeps
     // signals and abstract sockets inside: everything of ABI 6 must hold.
@@ -89,7 +88,9 @@ pub(crate) fn restrict(plan: &Plan) -> Result<(), String> {
     grants.extend(system_roots(&plan.denied).into_iter().map(|p| (p, read)));
     grants.extend(DEVICES.iter().map(|d| (PathBuf::from(d), device)));
     grants.extend(plan.readable.iter().map(|p| (p.clone(), read)));
-    grants.extend(plan.writable.iter().map(|p| (p.clone(), all)));
+    if !plan.landlock_only {
+        grants.extend(plan.writable.iter().map(|p| (p.clone(), all)));
+    }
     let mut created = ruleset.create().map_err(error)?;
     for (path, access) in grants {
         // A system path gone since it was listed grants nothing; the task's
@@ -108,12 +109,46 @@ pub(crate) fn restrict(plan: &Plan) -> Result<(), String> {
             .add_rule(PathBeneath::new(fd, access))
             .map_err(error)?;
     }
+    // Without a mount namespace, nothing binds a protected path read-only: the
+    // writable roots are granted around them instead, on the descriptors found.
+    if plan.landlock_only {
+        let rule = |created: &mut RulesetCreated, found: Found, access| {
+            let access = if found.dir {
+                access
+            } else {
+                access & AccessFs::from_file(TARGET)
+            };
+            let refused =
+                |e: &dyn std::fmt::Display| format!("Landlock : {} : {e}", found.path.display());
+            let fd = found.fd.try_clone().map_err(|e| refused(&e))?;
+            created
+                .add_rule(PathBeneath::new(fd, access))
+                .map(drop)
+                .map_err(|e| refused(&e))
+        };
+        let shared = std::cell::RefCell::new(&mut created);
+        writable_around(
+            &plan.writable,
+            &held(plan),
+            &mut |found| rule(&mut shared.borrow_mut(), found, read),
+            &mut |found| rule(&mut shared.borrow_mut(), found, all),
+        )?;
+    }
     if plan.services == Services::Engine {
-        for port in ENGINE_PORTS {
+        // An engine's plan has no loopback port: those are the egress helper's.
+        for port in ENGINE_PORTS
+            .into_iter()
+            .chain(plan.loopback_ports.iter().copied())
+        {
             created = created
                 .add_rule(NetPort::new(port, AccessNet::ConnectTcp))
                 .map_err(error)?;
         }
+    }
+    if plan.services == Services::EngineLoopback {
+        created = created
+            .add_rule(NetPort::new(0, AccessNet::BindTcp))
+            .map_err(error)?;
     }
     let status = created.restrict_self().map_err(error)?;
     if status.ruleset == RulesetStatus::NotEnforced {
@@ -127,6 +162,158 @@ pub(crate) fn restrict(plan: &Plan) -> Result<(), String> {
              espaces de noms",
             status.ruleset, status.no_new_privs
         ));
+    }
+    Ok(())
+}
+
+/// What the mode without namespaces holds read-only beneath a writable root: the
+/// protected paths that exist, the `.git` entry of each protected worktree whatever
+/// it is (folder, file or link), and, under `sandbox.linux_absent_guard`, the
+/// protected paths absent now, so that their folder refuses to create them.
+pub(crate) fn held(plan: &Plan) -> Vec<PathBuf> {
+    plan.protected
+        .iter()
+        .cloned()
+        .chain(plan.git.iter().map(|root| root.join(crate::GIT_ENTRY)))
+        .chain(plan.absent.iter().cloned())
+        .collect()
+}
+
+/// A file as the kernel knows it, whatever its name: device and inode.
+type Inode = (libc::dev_t, libc::ino_t);
+
+/// What [`writable_around`] found for one path: its descriptor, opened once without
+/// following a link, and whether it is a folder.
+pub(crate) struct Found<'a> {
+    pub path: &'a Path,
+    pub fd: &'a OwnedFd,
+    pub dir: bool,
+}
+
+/// The writable roots granted around `held` without a mount namespace: Landlock only
+/// grants, and a right on a folder covers everything beneath it. A root holding no
+/// held path is writable whole. Otherwise it, and each folder on the way to a held
+/// path, is only readable (`read`): nothing is created, removed or renamed directly
+/// in it. Each other entry of such a folder is writable whole (`write`), as listed at
+/// the launch; a link is never granted (its target keeps its own rules).
+///
+/// By descriptor from the root down, never by name again: each entry is opened once
+/// with `O_PATH | O_NOFOLLOW`, its kind read on that descriptor, a folder listed
+/// through it (`/proc/self/fd/N`), and the rule made on it, so that a rename swapping
+/// a folder for a link meanwhile grants the link itself, nothing it leads to. A held
+/// path, and each folder on the way to it, is recognized by its name, compared
+/// without case (a case-insensitive folder, `chattr +F`), and by the inode it had
+/// when [`Marks::read`] looked: an atomic save that gives `.env` a new inode keeps its
+/// name, a hard link keeps its inode. A held path or a folder on the way to one that
+/// exists but cannot be opened fails the launch here too; the parent refused it
+/// already when it could not resolve it (`launcher::resolve`).
+pub(crate) fn writable_around(
+    writable: &[PathBuf],
+    held: &[PathBuf],
+    read: &mut dyn FnMut(Found) -> Result<(), String>,
+    write: &mut dyn FnMut(Found) -> Result<(), String>,
+) -> Result<(), String> {
+    Marks::read(writable, held)?.walk(writable, read, write)
+}
+
+/// What [`writable_around`] holds, by name and by inode.
+struct Marks {
+    held_names: Vec<PathBuf>,
+    held: HashSet<Inode>,
+    on_the_way: HashSet<Inode>,
+}
+
+/// A path as compared with a held one: lower case, so that a case-insensitive folder
+/// cannot give a held name another spelling. It only ever holds more.
+fn folded(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().to_lowercase())
+}
+
+impl Marks {
+    fn read(writable: &[PathBuf], held: &[PathBuf]) -> Result<Self, String> {
+        let inode = |path: &Path| -> Result<Option<Inode>, String> {
+            match super::ns::open_at(None, path, 0).and_then(|fd| super::ns::stat(&fd)) {
+                Ok(stat) => Ok(Some((stat.st_dev, stat.st_ino))),
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(None),
+                Err(e) => Err(format!("chemin protégé {} : {e}", path.display())),
+            }
+        };
+        let mut marks = Marks {
+            held_names: held.iter().map(|path| folded(path)).collect(),
+            held: HashSet::new(),
+            on_the_way: HashSet::new(),
+        };
+        for path in held {
+            marks.held.extend(inode(path)?);
+            for folder in path.ancestors().skip(1) {
+                if !writable.iter().any(|root| folder.starts_with(root)) {
+                    break;
+                }
+                marks.on_the_way.extend(inode(folder)?);
+            }
+        }
+        Ok(marks)
+    }
+
+    fn walk(
+        &self,
+        writable: &[PathBuf],
+        read: &mut dyn FnMut(Found) -> Result<(), String>,
+        write: &mut dyn FnMut(Found) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for root in writable {
+            let fd = super::ns::open_at(None, root, 0)
+                .map_err(|e| format!("{} : {e}", root.display()))?;
+            around(root, fd, self, read, write)?;
+        }
+        Ok(())
+    }
+
+    fn holds(&self, path: &Path, inode: Inode) -> bool {
+        let name = folded(path);
+        self.held.contains(&inode) || self.held_names.contains(&name)
+    }
+
+    fn leads_to_one(&self, path: &Path, inode: Inode) -> bool {
+        let name = folded(path);
+        self.on_the_way.contains(&inode) || self.held_names.iter().any(|h| h.starts_with(&name))
+    }
+}
+
+fn around(
+    path: &Path,
+    fd: OwnedFd,
+    marks: &Marks,
+    read: &mut dyn FnMut(Found) -> Result<(), String>,
+    write: &mut dyn FnMut(Found) -> Result<(), String>,
+) -> Result<(), String> {
+    // Not granted when it cannot be read: closed, never open.
+    let Ok(stat) = super::ns::stat(&fd) else {
+        return Ok(());
+    };
+    let kind = stat.st_mode & libc::S_IFMT;
+    let inode = (stat.st_dev, stat.st_ino);
+    if kind == libc::S_IFLNK || marks.holds(path, inode) {
+        return Ok(());
+    }
+    let dir = kind == libc::S_IFDIR;
+    if !marks.leads_to_one(path, inode) {
+        return write(Found { path, fd: &fd, dir });
+    }
+    // On the way to a held path but no folder any more: nothing to list, nothing granted.
+    if !dir {
+        return Ok(());
+    }
+    read(Found { path, fd: &fd, dir })?;
+    // The folder this descriptor names, wherever its name has gone since.
+    let Ok(entries) = std::fs::read_dir(format!("/proc/self/fd/{}", fd.as_raw_fd())) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Ok(child) = super::ns::open_at(Some(&fd), Path::new(&name), 0) {
+            around(&path.join(&name), child, marks, read, write)?;
+        }
     }
     Ok(())
 }
@@ -203,6 +390,114 @@ mod tests {
         assert!(roots.contains(&root.join("run/lock")));
         assert!(!roots.iter().any(|p| p.ends_with("var-run")));
         assert!(roots.contains(&PathBuf::from("/proc")) || !Path::new("/proc").exists());
+    }
+
+    /// The paths [`writable_around`] grants read only, then whole, sorted, with
+    /// `between` run after the held paths are read and before the walk.
+    fn granted_after(
+        writable: &[PathBuf],
+        held: &[PathBuf],
+        between: impl FnOnce(),
+    ) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let (mut read, mut write) = (Vec::new(), Vec::new());
+        let marks = Marks::read(writable, held).unwrap();
+        between();
+        marks
+            .walk(
+                writable,
+                &mut |found| {
+                    read.push(found.path.to_path_buf());
+                    Ok(())
+                },
+                &mut |found| {
+                    write.push(found.path.to_path_buf());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        read.sort();
+        write.sort();
+        (read, write)
+    }
+
+    fn granted(writable: &[PathBuf], held: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        granted_after(writable, held, || {})
+    }
+
+    /// An atomic save of a held file (a new inode under its name) between the reading
+    /// of the held paths and the walk: still held, by its name.
+    #[test]
+    fn a_held_file_replaced_by_rename_before_the_walk_stays_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        std::fs::write(wt.join(".env"), "old").unwrap();
+        std::fs::write(wt.join("README.md"), "").unwrap();
+        let (read, write) = granted_after(std::slice::from_ref(&wt), &[wt.join(".env")], || {
+            std::fs::write(wt.join(".env.tmp"), "new").unwrap();
+            std::fs::rename(wt.join(".env.tmp"), wt.join(".env")).unwrap();
+        });
+        assert_eq!(read, std::slice::from_ref(&wt));
+        assert_eq!(write, [wt.join("README.md")]);
+    }
+
+    /// A held path that exists but cannot be looked at fails the launch, never grants
+    /// the folder it is in.
+    #[test]
+    fn a_held_path_that_cannot_be_read_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: plain query.
+        if unsafe { libc::geteuid() } == 0 {
+            crate::testing::skip("root passe outre les droits du dossier");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let wt = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(wt.join("config")).unwrap();
+        std::fs::write(wt.join("config/secret"), "").unwrap();
+        std::fs::set_permissions(wt.join("config"), std::fs::Permissions::from_mode(0o0)).unwrap();
+        let refused = Marks::read(std::slice::from_ref(&wt), &[wt.join("config/secret")]);
+        std::fs::set_permissions(wt.join("config"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert!(refused.is_err());
+    }
+
+    #[test]
+    fn without_namespaces_a_writable_root_is_granted_around_what_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        let wt = root.join("wt");
+        for folder in ["wt/.git/hooks", "wt/src", "wt/.github/workflows", "other"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for file in ["wt/.env", "wt/README.md", "wt/.github/CODEOWNERS"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("other"), wt.join("link")).unwrap();
+        // Another spelling of the held name, as a case-insensitive folder answers it,
+        // and a second name of the held file (a hard link).
+        std::fs::hard_link(wt.join(".env"), wt.join(".Env")).unwrap();
+        std::fs::hard_link(wt.join(".env"), wt.join("copy")).unwrap();
+        let held = [
+            wt.join(".env"),
+            wt.join(".git"),
+            wt.join(".github/workflows"),
+        ];
+        let (read, write) = granted(&[wt.clone(), root.join("other")], &held);
+        // The root and the folder on the way to a held path: read only.
+        assert_eq!(read, [wt.clone(), wt.join(".github")]);
+        // Every other entry writable whole; the link and the held file, under either
+        // name, granted nothing.
+        assert_eq!(
+            write,
+            [
+                root.join("other"),
+                wt.join(".github/CODEOWNERS"),
+                wt.join("README.md"),
+                wt.join("src"),
+            ]
+        );
+        // Nothing held: the root whole, unread.
+        assert_eq!(granted(std::slice::from_ref(&wt), &[]), (vec![], vec![wt]));
     }
 
     #[test]

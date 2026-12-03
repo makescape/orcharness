@@ -2,7 +2,7 @@ import { query, createSdkMcpServer, tool, type Query, type SDKUserMessage } from
 import { z } from 'zod'
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
 import { createCanUseTool, type PermissionMode } from './permissions'
-import { argumentsFor, frameReader, InputQueue, message, SDK_VERSION, toolDefinition, VERSION, type Message } from './protocol'
+import { argumentsFor, frameReader, InputQueue, message, SDK_VERSION, toolDefinition, userMessage, VERSION, type Message } from './protocol'
 
 const args = argumentsFor(process.argv.slice(2))
 const input = new InputQueue<SDKUserMessage>()
@@ -62,7 +62,7 @@ async function initialize() {
     allowedTools: tools.filter(t => t.name !== 'run_code').map(t => `mcp__kernel__${t.name}`),
     permissionMode,
     mcpServers: { kernel: createSdkMcpServer({ name: 'kernel', version: '1', tools }) },
-    strictMcpConfig: true, settingSources: [], settings: { disableAllHooks: true, ...(args.persistent ? { autoCompactEnabled: false, precomputeCompactionEnabled: false, idleCompaction: false } : {}) },
+    strictMcpConfig: true, settingSources: [], settings: { disableAllHooks: true, ...(args.harnessCompaction ? { autoCompactEnabled: false, precomputeCompactionEnabled: false, idleCompaction: false } : {}) },
     includePartialMessages: true, persistSession: args.persistent,
     resume: args.values.get('--termorcharness-sdk-resume'),
     sessionId: args.values.get('--termorcharness-sdk-session'),
@@ -170,7 +170,7 @@ reader.on('line', line => {
     } else if (frame.type === 'shutdown') {
       close(); reader.close()
     } else if (frame.type === 'user') {
-      const user = z.object({ role: z.literal('user'), content: z.string() }).parse(frame.message)
+      const user = userMessage.parse(frame.message)
       const uuid = z.custom<NonNullable<SDKUserMessage['uuid']>>(value => z.uuid().safeParse(value).success)
         .optional().parse(frame.uuid)
       input.push({ type: 'user', message: user, parent_tool_use_id: null, session_id: '', uuid })

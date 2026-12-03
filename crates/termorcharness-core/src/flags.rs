@@ -4,7 +4,8 @@
 //! A flag never weakens the security floor (sandbox, policy, tool checks):
 //! those have no switch. Sources, the last one wins:
 //! default < `<data>/flags.json` < `TERMORCHARNESS_FLAGS` < `--flag`. An unknown name
-//! or a malformed value is an error, never ignored.
+//! or a malformed value is an error, never ignored; a retired name ([`RETIRED_FLAGS`])
+//! in the file or the variable is left out.
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -21,24 +22,14 @@ pub enum Flag {
     ClaudeAutoClassifier,
     /// Claude Code's own refusal fallback: a refused answer is retried on another model.
     ClaudeRefusalFallback,
-    /// Claude gets, read-only and as data, the index of the memory Claude Code keeps
-    /// natively for the project (`harness::native_memory`).
-    ClaudeNativeMemory,
     RuntimeContext,
     RuntimeVerify,
-    /// Before a turn ends, the model audits its own work against the objective once.
-    RuntimeSelfCheck,
     /// A goal persists across turns until the harness accepts the model's claim.
     RuntimeGoal,
-    KernelRlm,
     /// Background commands in the task kernel's profile, with completion notices and wakes.
     KernelJobs,
-    KernelRlmState,
     /// A cut cell output kept whole in a file of the kernel's scratch, named in the result.
     KernelKeepOutputs,
-    /// The namespace's top-level JSON variables, kept in the host's memory after each cell
-    /// and set again in a kernel that restarts within the session (`harness::rlm::variables`).
-    KernelRlmVariables,
     KernelExplicitMessages,
     /// Engine processes (codex app-server, Claude Code) under their own sandbox profile.
     EngineSandbox,
@@ -57,13 +48,6 @@ pub enum Flag {
     SearchIndex,
     /// The kernel runs in termorcharness's own Python environment, once prepared (DEV-ESC-83).
     PythonEnv,
-    /// Before a turn, a task whose instance's quota is exhausted switches to a fallback
-    /// instance the machine's `engine-fallbacks.json` lists (termorcharness-host `fallback`).
-    QuotaFallback,
-    /// In an open session, a turn refused for a used-up window whose reset time the engine
-    /// gave in a structured field is sent again on the same account once it reopens
-    /// (termorcharness-host `quota_wait`).
-    QuotaWait,
     /// `termorcharness.service(...)`: HTTPS calls under a declared identity whose credential the
     /// harness adds (`harness::secret_broker`).
     SecretsBroker,
@@ -71,27 +55,10 @@ pub enum Flag {
     WebAccess,
     /// Provider instances of `providers.json` on an OpenAI-compatible HTTPS endpoint.
     ProvidersDeclarative,
-    /// The host starts ordinary tasks at the times of `schedules.json` (phase 1).
-    Schedules,
     /// The user replays a task's change on the project's current commit (`harness::rebase`).
     ChangesRebase,
-    /// A node of a plan may ask for `combine`: its worker starts with the changes of the
-    /// nodes it comes after already applied (`harness::plan::combine`).
-    PlanCombine,
-    /// The harness advances a declared plan without a coordinator turn.
-    PlanAutoAdvance,
-    /// One additive plan revision can be proposed for human approval.
-    PlanRevision,
-    /// Coordinator messages to workers, delivered at their next turn.
-    OrchestrationMail,
-    /// Completion news and bounded wakes, with a separate session opt-in.
-    OrchestrationWake,
     /// Import and run declarative orchestration packages.
     OrchestrationSystems,
-    OrchestrationPool,
-    CrossProjectWorkers,
-    ScheduleProposals,
-    ReviewLoop,
     /// A human publishes a task's change as one commit on a new branch pushed to `origin`,
     /// with a draft pull request (`harness::publish`).
     ChangesPublish,
@@ -122,9 +89,10 @@ pub const FLAGS: &[FlagSpec] = &[
         flag: Flag::ClaudeSdk,
         name: "claude.sdk",
         // On since 12/11/2026, as T3 Code, Synara and OpenCode drive Claude Code: measured the
-        // same day as neither better nor worse than `claude -p` on macOS (BENCH.md), not yet run
-        // on Windows, desktop Linux or an SSH machine. Off only by choice (`flags.json`,
-        // `TERMORCHARNESS_FLAGS`, `--flag`), which returns to `claude -p`; a missing bridge is an
+        // same day as neither better nor worse than `claude -p` on macOS
+        // (docs/agents/task-runtime.md#claude-agent-sdk), not yet run on Windows, desktop Linux
+        // or an SSH machine. Off only by choice (`flags.json`, `TERMORCHARNESS_FLAGS`, `--flag`),
+        // which returns to `claude -p`; a missing bridge is an
         // error, never a silent return to it.
         default: true,
         stage: Stage::Beta,
@@ -156,26 +124,6 @@ pub const FLAGS: &[FlagSpec] = &[
                   garde pour la session ; chaque bascule est journalisée (claude.refusal). Inactif, \
                   un refus termine le tour.",
     },
-    // Off: the notes are written by the agent, outside the user's review, and would
-    // enter every Claude session of the project (`docs/agents/memory.md`).
-    // Two Codex reviews left blocking findings, listed there: merged off at the maintainer's request.
-    FlagSpec {
-        flag: Flag::ClaudeNativeMemory,
-        name: "claude.native_memory",
-        default: false,
-        stage: Stage::Experimental,
-        block: "Moteurs et comptes",
-        summary: "Claude, en mode termorcharness, reçoit avec le premier message de sa session puis \
-                  à chaque changement, en lecture seule, l'index MEMORY.md que Claude Code tient lui-même pour ce dossier \
-                  (~/.claude/projects/<clé>/memory), présenté comme des notes non vérifiées et non \
-                  comme des règles ; secrets masqués, rien n'y est écrit. La clé est celle de Claude \
-                  Code, qui partage ces notes entre les chemins de même clé (example_a et example-a). \
-                  Non relayée : worktree lié. settings.json n'est pas lu : une mémoire qui y est \
-                  déplacée ou coupée est quand même relayée depuis le dossier par défaut. Défauts \
-                  connus, à laisser éteint : un dossier .git créé par la sandbox peut changer \
-                  l'index lu, des notes supprimées peuvent revenir à la reprise d'une session, et \
-                  une note citée par le modèle passe dans le résumé donné à un autre moteur.",
-    },
     FlagSpec {
         flag: Flag::WebAccess,
         name: "web.access",
@@ -188,19 +136,12 @@ pub const FLAGS: &[FlagSpec] = &[
         block: "Boucle de tâche", summary: "Contexte durable, reprise et compaction pilotés par le harness." },
     FlagSpec { flag: Flag::RuntimeVerify, name: "runtime.verify", default: false, stage: Stage::Experimental,
         block: "Boucle de tâche", summary: "Vérification indépendante et au plus deux corrections par tour." },
-    // The same model, with its whole context, checks its work before it ends a turn, as
-    // Unharnessed's goal mode asks on Terminal-Bench (21/11/2026); a separate reviewer starts
-    // from a summary and seldom asked for a correction.
-    FlagSpec { flag: Flag::RuntimeSelfCheck, name: "runtime.self_check", default: false, stage: Stage::Experimental,
-        block: "Boucle de tâche", summary: "Après une modification de fichier ou une commande en arrière-plan, le modèle refait une fois les contrôles de la consigne et corrige uniquement les écarts constatés. La première réponse est conservée si l’audit ne change aucun fichier." },
     // Designed on 21/11/2026 from Unharnessed's goal mode (`docs/agents/goal-loop.md`). Off: a
     // score measured with it on says so.
     FlagSpec { flag: Flag::RuntimeGoal, name: "runtime.goal", default: false, stage: Stage::Experimental,
         block: "Boucle de tâche", summary: "Un objectif persiste d’un tour à l’autre : le harness relance le modèle jusqu’à ce qu’il le déclare atteint et que les vérifications déclarées passent, ou qu’un garde-fou l’arrête." },
     FlagSpec { flag: Flag::KernelExplicitMessages, name: "kernel.explicit_messages", default: false, stage: Stage::Experimental,
         block: "Noyau", summary: "Les messages du modèle dans le chat passent par termorcharness.say en mode Termorcharness." },
-    FlagSpec { flag: Flag::KernelRlm, name: "kernel.rlm", default: false, stage: Stage::Experimental,
-        block: "Noyau", summary: "Cellules Python asynchrones et sous-appels ; inclut kernel.jobs." },
     FlagSpec {
         flag: Flag::KernelJobs,
         name: "kernel.jobs",
@@ -215,12 +156,6 @@ pub const FLAGS: &[FlagSpec] = &[
                   de la tâche et rend la main aussitôt ; le modèle est prévenu à la fin, et une \
                   session inactive se réveille pour la suite.",
     },
-    FlagSpec { flag: Flag::KernelRlmState, name: "kernel.rlm_state", default: false, stage: Stage::Experimental,
-        block: "Noyau", summary: "Sauvegarde explicite de données Python structurées par session." },
-    FlagSpec { flag: Flag::KernelRlmVariables, name: "kernel.rlm_variables", default: false, stage: Stage::Experimental,
-        block: "Noyau", summary: "Les variables Python de premier niveau en JSON pur sont gardées en mémoire par \
-                  l'hôte et remises dans un kernel qui redémarre pendant la session ; rien n'est écrit \
-                  sur disque ni rendu à la réouverture." },
     FlagSpec {
         flag: Flag::KernelKeepOutputs,
         name: "kernel.keep_outputs",
@@ -240,11 +175,11 @@ pub const FLAGS: &[FlagSpec] = &[
         default: true,
         stage: Stage::Beta,
         block: "Autres processus enfants · termorcharness-sandbox",
-        summary: "En mode termorcharness, les moteurs (codex app-server, Claude Code, agents ACP) tournent sous \
-                  le sandbox de la plateforme (Seatbelt, AppContainer, Landlock) : HTTPS sortant, DNS, \
-                  trousseau sur macOS, leur dossier de compte et les worktrees en lecture ; le reste du \
-                  disque utilisateur est illisible. Actif par défaut ; sans effet sur une machine SSH \
-                  (termorcharness-server) ni dans un conteneur de banc, qui n'ont pas de sandbox.",
+        summary: "En mode termorcharness, Codex (app-server) et Claude Code tournent sous le profil moteur du \
+                  sandbox de la plateforme (Seatbelt, AppContainer, Landlock) ; docs/agents/permission-modes.md \
+                  renvoie aux règles exactes de chaque plateforme. Actif par défaut ; sans effet \
+                  sous le backend host (machine SSH sans sandbox) ni dans un conteneur de banc. Hors \
+                  sandbox : les agents ACP natifs, avec les droits de l'utilisateur.",
     },
     // Written on 29/11/2026 from macOS, without a Windows machine: compiled for the Windows
     // target, never executed. Off until the procedure of docs/agents/windows.md has run on a
@@ -341,29 +276,6 @@ pub const FLAGS: &[FlagSpec] = &[
                   Python de la machine, comme avant. Coupé : ni préparation ni usage.",
     },
     FlagSpec {
-        flag: Flag::QuotaFallback,
-        name: "quota.fallback",
-        default: false,
-        stage: Stage::Experimental,
-        block: "Moteurs et comptes",
-        summary: "Avant un tour, une session dont l'instance a un quota épuisé (relu à l'instant) \
-                  bascule sur une instance de secours listée dans engine-fallbacks.json, par le \
-                  changement de moteur habituel (reprise avec résumé) ; chaque décision est \
-                  journalisée. Usage inconnu : aucune bascule.",
-    },
-    FlagSpec {
-        flag: Flag::QuotaWait,
-        name: "quota.wait",
-        default: false,
-        stage: Stage::Experimental,
-        block: "Moteurs et comptes",
-        summary: "Dans une session ouverte, un tour refusé parce que le quota de l'abonnement est \
-                  épuisé, quand le moteur donne l'heure de retour dans un champ structuré et que le \
-                  tour n'a rien fait, attend cette heure (plus 10 s) puis renvoie la même demande \
-                  sur le même compte : trois réveils et sept jours au plus, annulé par \
-                  l'interruption, un autre message ou la fermeture, abandonné au redémarrage.",
-    },
-    FlagSpec {
         flag: Flag::SecretsBroker,
         name: "secrets.broker",
         default: false,
@@ -385,16 +297,6 @@ pub const FLAGS: &[FlagSpec] = &[
                   machine) sans code de plus. Coupé : ces instances restent listées indisponibles.",
     },
     FlagSpec {
-        flag: Flag::Schedules,
-        name: "schedules",
-        default: false,
-        stage: Stage::Experimental,
-        block: "Hôte · termorcharness-host",
-        summary: "L'hôte démarre une tâche ordinaire aux heures de schedules.json (dossier de données \
-                  de la machine) : heures fixes ou intervalle, jours de la semaine, jamais plus large \
-                  que le mode Auto. Coupé : ni boucle ni lecture du fichier.",
-    },
-    FlagSpec {
         flag: Flag::ChangesRebase,
         name: "changes.rebase",
         default: false,
@@ -406,68 +308,9 @@ pub const FLAGS: &[FlagSpec] = &[
                   sa restauration ; un conflit ne change rien et nomme ses fichiers. Coupé : refusé.",
     },
     FlagSpec {
-        flag: Flag::PlanCombine,
-        name: "plan.combine",
-        default: false,
-        stage: Stage::Experimental,
-        block: "Travailleurs et plans",
-        summary: "Une tâche d'un plan peut demander `combine` : son travailleur part du dossier du \
-                  coordinateur avec les changements des tâches qu'elle suit déjà appliqués (fusion à \
-                  trois voies, sans toucher aucune copie de travail), pour intégrer, tester et rendre \
-                  un seul changement à appliquer. Un conflit fait échouer la tâche en nommant les \
-                  fichiers. Coupé : le champ n'existe pas.",
-    },
-    FlagSpec {
-        flag: Flag::PlanAutoAdvance,
-        name: "plan.auto-advance",
-        default: false,
-        stage: Stage::Experimental,
-        block: "Travailleurs et plans",
-        summary: "Les nouveaux plans avancent à la fin des travailleurs et à la réouverture du \
-                  coordinateur, sans réveiller son modèle.",
-    },
-    FlagSpec {
-        flag: Flag::PlanRevision,
-        name: "plan.revision",
-        default: false,
-        stage: Stage::Experimental,
-        block: "Travailleurs et plans",
-        summary: "Le coordinateur propose un nœud supplémentaire à partir d’un résultat accepté ; chaque extension requiert l’accord de l’utilisateur.",
-    },
-    FlagSpec {
-        flag: Flag::OrchestrationMail, name: "orchestration.mail", default: false,
-        stage: Stage::Experimental, block: "Travailleurs et plans",
-        summary: "Le coordinateur envoie un message à un travailleur, livré à son prochain tour.",
-    },
-    FlagSpec {
-        flag: Flag::OrchestrationWake, name: "orchestration.wake", default: false,
-        stage: Stage::Experimental, block: "Travailleurs et plans",
-        summary: "Réveille un coordinateur inactif quand un travailleur finit, si sa session l’autorise.",
-    },
-    FlagSpec {
         flag: Flag::OrchestrationSystems, name: "orchestration.systems", default: false,
         stage: Stage::Experimental, block: "Travailleurs et plans",
         summary: "Importe et utilise des systèmes d’orchestration déclaratifs.",
-    },
-    FlagSpec {
-        flag: Flag::OrchestrationPool, name: "orchestration.pool", default: false,
-        stage: Stage::Experimental, block: "Travailleurs et plans",
-        summary: "Partage un budget entre un coordinateur, ses travailleurs et leurs sous-agents.",
-    },
-    FlagSpec {
-        flag: Flag::CrossProjectWorkers, name: "orchestration.cross-project", default: false,
-        stage: Stage::Experimental, block: "Travailleurs et plans",
-        summary: "Propose des missions dans les projets explicitement autorisés.",
-    },
-    FlagSpec {
-        flag: Flag::ScheduleProposals, name: "orchestration.schedule-proposals", default: false,
-        stage: Stage::Experimental, block: "Travailleurs et plans",
-        summary: "Permet au coordinateur de proposer une planification à valider.",
-    },
-    FlagSpec {
-        flag: Flag::ReviewLoop, name: "review.loop", default: false,
-        stage: Stage::Experimental, block: "Travailleurs et plans",
-        summary: "Relit les missions avec les remarques de l’utilisateur et un nombre de révisions borné.",
     },
     FlagSpec {
         flag: Flag::ChangesPublish,
@@ -480,6 +323,29 @@ pub const FLAGS: &[FlagSpec] = &[
                   l'utilisateur, jamais forcée, puis une pull request en brouillon (gh) ou son adresse. \
                   Copie de travail, index et branches existantes intacts. Coupé : refusé.",
     },
+];
+
+/// Names of flags whose feature was deleted. Read from `flags.json` or `TERMORCHARNESS_FLAGS`,
+/// they are ignored with one log line, and [`write_file`] drops them: a machine that had
+/// one set still opens. `--flag` and a systems package that requires one are refused.
+pub const RETIRED_FLAGS: &[&str] = &[
+    "claude.native_memory",
+    "runtime.self_check",
+    "kernel.rlm",
+    "kernel.rlm_state",
+    "kernel.rlm_variables",
+    "quota.fallback",
+    "quota.wait",
+    "schedules",
+    "plan.combine",
+    "plan.auto-advance",
+    "plan.revision",
+    "orchestration.mail",
+    "orchestration.wake",
+    "orchestration.pool",
+    "orchestration.cross-project",
+    "orchestration.schedule-proposals",
+    "review.loop",
 ];
 
 impl Flag {
@@ -495,6 +361,9 @@ impl Flag {
     }
 
     pub fn parse(name: &str) -> Result<Self, FlagError> {
+        if RETIRED_FLAGS.contains(&name) {
+            return Err(FlagError::Retired(name.into()));
+        }
         FLAGS
             .iter()
             .find(|s| s.name == name)
@@ -517,6 +386,8 @@ pub enum Source {
 pub enum FlagError {
     #[error("flag inconnu : {0} (termorcharness flags pour la liste)")]
     Unknown(String),
+    #[error("flag retiré : {0} (sa fonction a été supprimée)")]
+    Retired(String),
     #[error("flag {name} : valeur {value} invalide (on, off, true, false, 1, 0)")]
     Value { name: String, value: String },
     #[error("{} : {}", .0.display(), .1)]
@@ -583,11 +454,19 @@ fn parse_assignment(text: &str) -> Result<(Flag, bool), FlagError> {
     Ok((Flag::parse(name)?, parse_value(name, value)?))
 }
 
+/// The name of an assignment when it names a retired flag.
+fn retired_name(text: &str) -> Option<&str> {
+    let name = text.split_once('=').map_or(text, |(name, _)| name).trim();
+    RETIRED_FLAGS.contains(&name).then_some(name)
+}
+
 impl Flags {
     /// File of `data_dir`, then the `TERMORCHARNESS_FLAGS` value, then `--flag` assignments.
+    /// Retired names of the file and the variable are left out, said in one log line.
     pub fn load(data_dir: &Path, env: Option<&str>, cli: &[String]) -> Result<Self, FlagError> {
         let mut flags = Self::default();
-        for (flag, on) in read_file(&data_dir.join(FLAGS_FILE))? {
+        let (values, mut retired) = read_file(&data_dir.join(FLAGS_FILE))?;
+        for (flag, on) in values {
             flags.0.insert(flag, (on, Source::File));
         }
         for item in env
@@ -595,8 +474,18 @@ impl Flags {
             .split(',')
             .filter(|s| !s.trim().is_empty())
         {
+            if let Some(name) = retired_name(item) {
+                retired.push(name.to_owned());
+                continue;
+            }
             let (flag, on) = parse_assignment(item).map_err(|e| FlagError::Env(e.to_string()))?;
             flags.0.insert(flag, (on, Source::Env));
+        }
+        if !retired.is_empty() {
+            eprintln!(
+                "[termorcharness] flags retirés ignorés ({FLAGS_FILE}, {FLAGS_ENV}) : {}",
+                retired.join(", ")
+            );
         }
         for item in cli {
             let (flag, on) = parse_assignment(item)?;
@@ -621,16 +510,8 @@ impl Flags {
             .filter(|(flag, (on, source))| {
                 !matches!(
                     flag,
-                    Flag::PlanAutoAdvance
-                        | Flag::PlanRevision
-                        | Flag::OrchestrationSystems
-                        | Flag::OrchestrationPool
-                        | Flag::CrossProjectWorkers
-                        | Flag::ScheduleProposals
-                        | Flag::ReviewLoop
-                        | Flag::QuotaWait
+                    Flag::OrchestrationSystems
                         | Flag::KernelKeepOutputs
-                        | Flag::ClaudeNativeMemory
                         | Flag::SandboxWindowsGuard
                         | Flag::SandboxWindowsTrialLaunch
                         | Flag::SandboxLinuxAbsentGuard
@@ -648,10 +529,13 @@ impl Flags {
     }
 }
 
-fn read_file(path: &Path) -> Result<Vec<(Flag, bool)>, FlagError> {
+/// The values of the file, and the retired names it still holds, left out.
+type FileValues = (Vec<(Flag, bool)>, Vec<String>);
+
+fn read_file(path: &Path) -> Result<FileValues, FlagError> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => return Err(FlagError::File(path.into(), e.to_string())),
     };
     let value: Value =
@@ -659,23 +543,27 @@ fn read_file(path: &Path) -> Result<Vec<(Flag, bool)>, FlagError> {
     let object = value.as_object().ok_or_else(|| {
         FlagError::File(path.into(), "objet JSON { \"nom\": true } attendu".into())
     })?;
-    object
-        .iter()
-        .map(|(name, on)| {
-            let flag =
-                Flag::parse(name).map_err(|e| FlagError::File(path.into(), e.to_string()))?;
-            let on = on
-                .as_bool()
-                .ok_or_else(|| FlagError::File(path.into(), format!("{name} : booléen attendu")))?;
-            Ok((flag, on))
-        })
-        .collect()
+    let mut values = Vec::new();
+    let mut retired = Vec::new();
+    for (name, on) in object {
+        if RETIRED_FLAGS.contains(&name.as_str()) {
+            retired.push(name.clone());
+            continue;
+        }
+        let flag = Flag::parse(name).map_err(|e| FlagError::File(path.into(), e.to_string()))?;
+        let on = on
+            .as_bool()
+            .ok_or_else(|| FlagError::File(path.into(), format!("{name} : booléen attendu")))?;
+        values.push((flag, on));
+    }
+    Ok((values, retired))
 }
 
 /// Sets (`Some`) or removes (`None`) a flag in `<data>/flags.json`, atomically.
 pub fn write_file(data_dir: &Path, flag: Flag, on: Option<bool>) -> Result<(), FlagError> {
     let path = data_dir.join(FLAGS_FILE);
     let mut values: BTreeMap<&'static str, bool> = read_file(&path)?
+        .0
         .into_iter()
         .map(|(f, on)| (f.name(), on))
         .collect();
@@ -744,22 +632,13 @@ mod tests {
                 "claude.auto_classifier": { "on": false, "source": "default" },
                 "claude.refusal_fallback": { "on": false, "source": "default" },
                 "runtime.context": { "on": false, "source": "default" },
-                "runtime.self_check": { "on": false, "source": "default" },
                 "runtime.goal": { "on": false, "source": "default" },
-                "quota.fallback": { "on": false, "source": "default" },
                 "runtime.verify": { "on": false, "source": "default" },
                 "kernel.explicit_messages": { "on": false, "source": "default" },
-                "kernel.rlm": { "on": false, "source": "default" },
                 "kernel.jobs": { "on": true, "source": "default" },
-                "kernel.rlm_state": { "on": false, "source": "default" },
-                "kernel.rlm_variables": { "on": false, "source": "default" },
                 "secrets.broker": { "on": false, "source": "default" },
                 "providers.declarative": { "on": false, "source": "default" },
-                "schedules": { "on": false, "source": "default" },
                 "changes.rebase": { "on": false, "source": "default" },
-                "plan.combine": { "on": false, "source": "default" },
-                "orchestration.mail": { "on": false, "source": "default" },
-                "orchestration.wake": { "on": false, "source": "default" },
                 "web.access": { "on": true, "source": "default" },
                 "changes.publish": { "on": false, "source": "default" },
             })
@@ -888,6 +767,41 @@ mod tests {
         let flags = Flags::default().with_runtime(&cli);
         assert!(!flags.on(Flag::ClaudeSdk));
         assert_eq!(flags.source(Flag::ClaudeSdk), Source::Session);
+    }
+
+    #[test]
+    fn retired_names_in_the_file_and_the_variable_are_ignored_and_dropped_on_write() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(FLAGS_FILE),
+            r#"{ "orchestration.mail": true, "plan.auto-advance": false, "engine.sandbox": false }"#,
+        )
+        .unwrap();
+        let flags = Flags::load(
+            dir.path(),
+            Some("review.loop=on,kernel.rlm,search.grep"),
+            &[],
+        )
+        .unwrap();
+        assert!(!flags.on(Flag::EngineSandbox));
+        assert_eq!(flags.source(Flag::EngineSandbox), Source::File);
+        assert!(flags.on(Flag::SearchGrep));
+        for name in RETIRED_FLAGS {
+            assert!(flags.snapshot().get(*name).is_none(), "{name}");
+            assert!(FLAGS.iter().all(|spec| spec.name != *name), "{name}");
+        }
+        write_file(dir.path(), Flag::SearchIndex, Some(true)).unwrap();
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join(FLAGS_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(
+            written,
+            json!({ "engine.sandbox": false, "search.index": true })
+        );
+        // Named on purpose (`--flag`, a systems package): refused, saying why.
+        let error = Flags::load(dir.path(), None, &["orchestration.pool".into()]).unwrap_err();
+        assert!(matches!(error, FlagError::Retired(_)));
+        assert!(error.to_string().contains("flag retiré"));
     }
 
     #[test]

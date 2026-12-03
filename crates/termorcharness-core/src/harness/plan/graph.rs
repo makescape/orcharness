@@ -21,9 +21,8 @@ pub struct PlanNode {
     pub engine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Flag `plan.combine`: its worker starts with the changes of the nodes it comes
-    /// after applied ([`super::combine`]). Journaled only when set: a plan without it
-    /// reads as it always did.
+    /// Set by earlier versions on a node that combined the changes it came after.
+    /// Still read from their journals; a new plan that sets it is refused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub combine: bool,
 }
@@ -81,9 +80,9 @@ pub fn check(nodes: Vec<PlanNode>, room: usize) -> Result<Vec<PlanNode>, String>
                 after.push(dep);
             }
         }
-        if node.combine && after.is_empty() {
+        if node.combine {
             return Err(format!(
-                "plan_tasks: the task `{}` sets `combine` but comes after no task: there is nothing to combine",
+                "plan_tasks: the task `{}` sets `combine`, which was removed: declare the plan without it",
                 node.id
             ));
         }
@@ -98,26 +97,6 @@ pub fn check(nodes: Vec<PlanNode>, room: usize) -> Result<Vec<PlanNode>, String>
         ));
     }
     Ok(tidy)
-}
-
-/// Validate an additive revision against the complete existing graph without
-/// changing previously declared nodes. `room` counts workers still available.
-pub(super) fn check_append(
-    existing: &[PlanNode],
-    node: PlanNode,
-    room: usize,
-) -> Result<PlanNode, String> {
-    if room == 0 {
-        return Err("plan revision: no worker remains available".into());
-    }
-    let mut combined = existing.to_vec();
-    combined.push(node);
-    let mut checked = check(combined, existing.len().saturating_add(room))?;
-    let added = checked.pop().expect("the revision added one node");
-    if checked != existing {
-        return Err("plan revision: existing nodes must remain unchanged".into());
-    }
-    Ok(added)
 }
 
 /// A cycle of dependencies, as `a, b, a`, if there is one.
@@ -205,25 +184,12 @@ mod tests {
         let mut empty = node("a", &[]);
         empty.prompt = " ".into();
         assert!(refused(vec![empty], 8).contains("needs a `title` and a `prompt`"));
-        let mut alone = node("b", &[]);
-        alone.combine = true;
-        let alone = refused(vec![node("a", &[]), alone], 8);
+        let mut combining = node("b", &["a"]);
+        combining.combine = true;
+        let combining = refused(vec![node("a", &[]), combining], 8);
         assert!(
-            alone.contains("`b` sets `combine` but comes after no task"),
-            "{alone}"
+            combining.contains("`b` sets `combine`, which was removed"),
+            "{combining}"
         );
-    }
-
-    #[test]
-    fn an_addition_preserves_the_graph_and_respects_remaining_capacity() {
-        let original = check(vec![node("a", &[]), node("b", &["a"])], 2).unwrap();
-        assert_eq!(
-            check_append(&original, node("c", &["b"]), 1).unwrap().id,
-            "c"
-        );
-        assert!(check_append(&original, node("c", &["b"]), 0).is_err());
-        assert!(check_append(&original, node("a", &[]), 1).is_err());
-        assert!(check_append(&original, node("c", &["missing"]), 1).is_err());
-        assert!(check_append(&original, node("c", &["c"]), 1).is_err());
     }
 }

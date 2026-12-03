@@ -168,17 +168,26 @@ fn failure(ran: &process::Ran, timeout: Duration) -> Option<String> {
 }
 
 /// A command of the machine: the user's environment, with the PATH of their login shell.
-fn command(program: &Path) -> Command {
+fn command(program: &Path, acp: bool) -> Command {
     let mut command = Command::new(program);
-    command
-        .env("PATH", termorcharness_platform::shell_path::login_path())
-        .env("NO_COLOR", "1");
+    if acp {
+        termorcharness_engine_acp::apply_inherited_env(&mut command);
+        // The native updater locates the machine's installation in the user's home.
+        for name in ["HOME", "USERPROFILE"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+    } else {
+        command.env("PATH", termorcharness_platform::shell_path::login_path());
+    }
+    command.env("NO_COLOR", "1");
     command
 }
 
 /// The `x.y.z` that `program --version` prints, or `None`.
-pub(crate) fn installed_version(program: &Path) -> Option<String> {
-    let mut version = command(program);
+pub(crate) fn installed_version(engine: &str, program: &Path) -> Option<String> {
+    let mut version = command(program, crate::programs::version::is_acp(engine));
     version.arg("--version");
     let ran = process::run(version, VERSION_TIMEOUT, 4096).ok()?;
     if !ran.succeeded() {
@@ -193,8 +202,9 @@ pub(crate) fn installed_version(program: &Path) -> Option<String> {
 pub(crate) fn run_update(
     action: &UpdateAction,
     timeout: Duration,
+    native_acp: bool,
 ) -> (bool, String, Option<String>) {
-    let mut update = command(&action.executable);
+    let mut update = command(&action.executable, native_acp);
     update.args(&action.args).envs(action.env.iter().cloned());
     match process::run(update, timeout, OUTPUT_MAX_BYTES) {
         Ok(ran) => {
@@ -213,14 +223,12 @@ pub(crate) fn run_update(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     /// An executable script at `path`.
     pub(crate) fn script(path: &Path, body: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::executable_fixture::write(path, format!("#!/bin/sh\n{body}\n"), 0o755);
     }
 
     fn action(executable: PathBuf, args: &[&str]) -> UpdateAction {
@@ -245,6 +253,7 @@ mod tests {
         let (ok, output, error) = run_update(
             &action(tool, &["upgrade", "a b; rm -rf /"]),
             Duration::from_secs(10),
+            false,
         );
         assert!(ok && error.is_none(), "{error:?}");
         assert_eq!(output, "À jour");
@@ -260,7 +269,7 @@ mod tests {
             &tool,
             "echo 'npm notice token ghp_0123456789abcdefghijklmnopqrstuvwxyz'\necho 'EACCES: permission refusée' >&2\nexit 243",
         );
-        let (ok, output, error) = run_update(&action(tool, &[]), Duration::from_secs(10));
+        let (ok, output, error) = run_update(&action(tool, &[]), Duration::from_secs(10), false);
         assert!(!ok);
         assert_eq!(
             error.as_deref(),
@@ -275,14 +284,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tool = dir.path().join("claude");
         script(&tool, "echo téléchargement\nsleep 30");
-        let (ok, output, error) =
-            run_update(&action(tool, &["update"]), Duration::from_millis(1500));
+        let (ok, output, error) = run_update(
+            &action(tool, &["update"]),
+            Duration::from_millis(1500),
+            false,
+        );
         assert!(!ok);
         assert_eq!(output, "téléchargement");
         assert!(error.unwrap().contains("arrêtée après 1 s"));
         let missing = run_update(
             &action(dir.path().join("absent"), &[]),
             Duration::from_secs(1),
+            false,
         );
         assert!(missing.2.unwrap().contains("n’a pas démarré"));
     }
@@ -292,11 +305,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tool = dir.path().join("codex");
         script(&tool, "echo 'codex-cli 0.164.0'");
-        assert_eq!(installed_version(&tool).as_deref(), Some("0.164.0"));
+        assert_eq!(
+            installed_version("codex", &tool).as_deref(),
+            Some("0.164.0")
+        );
         script(&tool, "echo 'aucune'");
-        assert_eq!(installed_version(&tool), None);
+        assert_eq!(installed_version("codex", &tool), None);
         script(&tool, "echo 1.0.0; exit 1");
-        assert_eq!(installed_version(&tool), None);
+        assert_eq!(installed_version("codex", &tool), None);
     }
 
     #[test]

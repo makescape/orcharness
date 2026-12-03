@@ -135,10 +135,8 @@ pub(crate) fn cell(harness: &Harness, task: &mut termorcharness::Task, code: &st
 /// Puts `hello-tool` in `dir` and returns what it prints.
 #[cfg(unix)]
 pub(crate) fn write_tool(dir: &Path) -> String {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join("hello-tool");
-    std::fs::write(&path, "#!/bin/sh\necho tool-ok\n").unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::executable_fixture::write(&path, "#!/bin/sh\necho tool-ok\n", 0o755);
     "tool-ok".into()
 }
 

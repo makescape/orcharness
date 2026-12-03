@@ -1,8 +1,10 @@
 //! The parent's side: finding the launcher, saying whether this machine can
-//! sandbox at all, and the command that runs a program through the launcher.
+//! sandbox at all, and how (namespaces first, else `landlock_only`), and the
+//! command that runs a program through the launcher.
 
 use super::diagnose::{landlock_refusal, Machine};
-use super::plan::{Plan, PROBE};
+use super::landlock_only;
+use super::plan::{Plan, PROBE, PROBE_LOOPBACK};
 use super::rules::{kernel_abi, MIN_ABI};
 use crate::{SandboxError, SandboxProfile, Services};
 use std::ffi::OsStr;
@@ -51,24 +53,76 @@ pub(super) fn launcher_command() -> Option<Command> {
     Some(command)
 }
 
-/// Whether Landlock, seccomp and an unprivileged user namespace are all there,
-/// checked once per process; otherwise what to enable, for the refusal.
+/// Whether this machine confines at all, checked once per process; otherwise what
+/// to enable, for the refusal. With namespaces when their probe passes, else
+/// without ([`partial_reason`]).
 pub(crate) fn status() -> Result<(), &'static str> {
-    static STATUS: OnceLock<Result<(), &'static str>> = OnceLock::new();
-    *STATUS.get_or_init(|| check().map_err(|reason| &*Box::leak(reason.into_boxed_str())))
+    mode().map(|_| ())
 }
 
-fn check() -> Result<(), String> {
+/// Why this machine confines without namespaces (`landlock_only`): the
+/// namespaces' refusal and what is lost. `None` with namespaces, or no backend.
+pub(crate) fn partial_reason() -> Option<&'static str> {
+    mode().ok().flatten()
+}
+
+/// `Ok(None)`: Landlock, seccomp and namespaces. `Ok(Some(reason))`: Landlock and
+/// seccomp alone. `Err`: neither.
+fn mode() -> Result<Option<&'static str>, &'static str> {
+    static MODE: OnceLock<Result<Option<&'static str>, &'static str>> = OnceLock::new();
+    let leak = |text: String| &*Box::leak(text.into_boxed_str());
+    *MODE.get_or_init(|| match check() {
+        Ok(partial) => Ok(partial.map(leak)),
+        Err(refusal) => Err(leak(refusal)),
+    })
+}
+
+/// Whether the launcher can give `Services::EngineLoopback` (`--probe-loopback`),
+/// checked once per process after [`status`]; otherwise why not. Never without
+/// namespaces (`landlock_only::LOOPBACK_REFUSED`).
+pub(crate) fn loopback_status() -> Result<(), &'static str> {
+    static STATUS: OnceLock<Result<(), &'static str>> = OnceLock::new();
+    *STATUS.get_or_init(|| {
+        status()?;
+        if partial_reason().is_some() {
+            return Err(landlock_only::LOOPBACK_REFUSED);
+        }
+        found_launcher()
+            .and_then(|launcher| probe(launcher, PROBE_LOOPBACK))
+            .map_err(|reason| &*Box::leak(reason.into_boxed_str()))
+    })
+}
+
+/// Landlock ABI 4, then the namespaces' probe; when it fails, the probe without
+/// namespaces (`landlock_only`): `Some` of the partial status, or the refusal of both.
+fn check() -> Result<Option<String>, String> {
     if let Some(refusal) = landlock_refusal(&kernel_abi(), MIN_ABI, Machine::read) {
         return Err(refusal);
     }
-    let mut probe = launcher_command().ok_or_else(|| {
+    let Err(namespaces) = probe(found_launcher()?, PROBE) else {
+        return Ok(None);
+    };
+    match landlock_only::status() {
+        Ok(()) => Ok(Some(landlock_only::partial(&namespaces))),
+        Err(without) => Err(format!(
+            "{namespaces}. Repli sans espaces de noms impossible : {}",
+            without.strip_prefix("Linux : ").unwrap_or(without)
+        )),
+    }
+}
+
+fn found_launcher() -> Result<Command, String> {
+    launcher_command().ok_or_else(|| {
         format!(
             "Linux : lanceur {LAUNCHER_FILE} introuvable à côté de l'exécutable ({LAUNCHER_ENV})"
         )
-    })?;
-    let output = probe
-        .arg(PROBE)
+    })
+}
+
+/// Runs `launcher` with `request` alone: `Err` carries the launcher's own line.
+fn probe(mut launcher: Command, request: &str) -> Result<(), String> {
+    let output = launcher
+        .arg(request)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -93,14 +147,14 @@ pub(crate) fn command<A: AsRef<OsStr>>(
     args: &[A],
     profile: &SandboxProfile,
 ) -> Result<Command, SandboxError> {
-    // Landlock filters TCP by port, never by host: the loopback alone cannot be opened.
-    if profile.services == Services::EngineLoopback {
-        return Err(SandboxError::Unsupported(
-            "réseau local d'un moteur (EngineLoopback) sous Seatbelt seulement : Landlock \
-             ouvrirait ces ports vers tous les hôtes",
-        ));
-    }
     status().map_err(SandboxError::Unsupported)?;
+    if partial_reason().is_some() {
+        return landlock_only::command(program, args, profile);
+    }
+    // A network namespace of its own: Landlock filters TCP by port, never by host.
+    if profile.services == Services::EngineLoopback {
+        loopback_status().map_err(SandboxError::Unsupported)?;
+    }
     // Landlock grants a hierarchy, not a family of names to come.
     if !profile.writable_siblings.is_empty() {
         return Err(SandboxError::Unsupported(
@@ -115,6 +169,30 @@ pub(crate) fn command<A: AsRef<OsStr>>(
     Ok(command)
 }
 
+/// Nothing there: absent (`ENOENT`), or beneath a file (`ENOTDIR`), as creatable later.
+fn gone(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR))
+}
+
+fn unreadable(path: &Path, error: &std::io::Error) -> SandboxError {
+    SandboxError::InvalidPath(format!(
+        "chemin protégé {} illisible ({error}) sous un dossier inscriptible du sandbox : \
+         rends le dossier traversable ou retire-le des chemins protégés",
+        path.display()
+    ))
+}
+
+/// Where `path` would be once resolved, when it cannot be: its deepest folder that
+/// can be, with the rest of the path as written.
+fn resolved_as_far_as_possible(path: &Path) -> PathBuf {
+    for folder in path.ancestors().skip(1) {
+        if let Ok(resolved) = termorcharness_platform::canonicalize(folder) {
+            return resolved.join(path.strip_prefix(folder).unwrap_or(path));
+        }
+    }
+    path.to_path_buf()
+}
+
 pub(super) fn resolve<A: AsRef<OsStr>>(
     program: &Path,
     args: &[A],
@@ -126,34 +204,45 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
     let all = |paths: &[PathBuf]| paths.iter().map(resolve).collect::<Result<Vec<_>, _>>();
     let writable = all(&profile.writable)?;
     let readable = all(&profile.readable)?;
-    // A denied root that does not exist denies nothing.
+    // A denied root not made yet stays, judged where it will be: nothing above it is
+    // granted whole (`system_roots`), so it stays denied once made. An access error
+    // on its way refuses the launch.
     let denied = profile
         .denied
         .iter()
-        .filter_map(|path| termorcharness_platform::canonicalize(path).ok())
-        .collect();
+        .map(|path| crate::resolve_existing(path))
+        .collect::<Result<Vec<_>, _>>()?;
     let beneath_writable = |path: &PathBuf| {
         writable
             .iter()
             .any(|root| path.starts_with(root) && path != root)
     };
+    let within_writable = |path: &PathBuf| writable.iter().any(|root| path.starts_with(root));
+    // A protected path resolved when it is `within` a writable root, `None` otherwise or
+    // when it does not exist. One that cannot be resolved (a folder on its way the user
+    // cannot cross) refuses the launch when it is within: dropped, its folder would be
+    // granted whole. Outside every writable root it is read-only already.
+    let existing = |path: &PathBuf, within: &dyn Fn(&PathBuf) -> bool| {
+        match termorcharness_platform::canonicalize(path) {
+            Ok(path) => Ok(Some(path).filter(within)),
+            Err(e) if gone(&e) => Ok(None),
+            Err(e) if within(&resolved_as_far_as_possible(path)) => Err(unreadable(path, &e)),
+            Err(_) => Ok(None),
+        }
+    };
     // A protected path absent now cannot be bound: it stays creatable (AGENTS.md), unless
     // `sandbox.linux_absent_guard` (below) gives it a placeholder.
     // Outside a writable root it is read-only already.
-    let protected: Vec<PathBuf> = profile
-        .write_denied
-        .iter()
-        .filter_map(|path| termorcharness_platform::canonicalize(path).ok())
-        .filter(beneath_writable)
-        .collect();
+    let mut protected = Vec::new();
+    for path in &profile.write_denied {
+        protected.extend(existing(path, &beneath_writable)?);
+    }
     // The worktrees whose `.git` the launcher holds, as it finds it then (`ns::protect_git`).
     // Outside a writable root it is read-only already.
-    let git = profile
-        .git_protected
-        .iter()
-        .filter_map(|root| termorcharness_platform::canonicalize(root).ok())
-        .filter(|root| writable.iter().any(|w| root.starts_with(w)))
-        .collect();
+    let mut git = Vec::new();
+    for root in &profile.git_protected {
+        git.extend(existing(root, &within_writable)?);
+    }
     // Experimental `sandbox.linux_absent_guard`, off (`None`): nothing of it is computed.
     // On, each protected path absent now whose folder exists beneath a writable root, the
     // folder resolved, gets a placeholder from the launcher (`absent.rs`). Its registry is
@@ -162,17 +251,24 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
     let (absent, record) = match &profile.linux_absent_guard {
         None => (Vec::new(), None),
         Some(record) => {
-            let absent: Vec<PathBuf> = profile
-                .write_denied
-                .iter()
-                .filter(|path| std::fs::symlink_metadata(path).is_err())
-                .filter_map(|path| {
-                    let name = path.file_name()?;
-                    let folder = termorcharness_platform::canonicalize(path.parent()?).ok()?;
-                    Some(folder.join(name))
-                })
-                .filter(beneath_writable)
-                .collect();
+            let mut absent = Vec::new();
+            for path in &profile.write_denied {
+                match std::fs::symlink_metadata(path) {
+                    Err(e) if gone(&e) => {}
+                    Err(e) if beneath_writable(&resolved_as_far_as_possible(path)) => {
+                        return Err(unreadable(path, &e));
+                    }
+                    _ => continue,
+                }
+                let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
+                    continue;
+                };
+                absent.extend(
+                    existing(&parent.to_path_buf(), &within_writable)?
+                        .map(|folder| folder.join(name))
+                        .filter(beneath_writable),
+                );
+            }
             let record = (!absent.is_empty() || !protected.is_empty()).then(|| record.clone());
             (absent, record)
         }
@@ -186,6 +282,7 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
         record,
         denied,
         services: profile.services,
+        loopback_ports: profile.loopback_ports.clone(),
         program: program.to_path_buf(),
         args: args.iter().map(|a| a.as_ref().to_owned()).collect(),
         landlock_only: false,
@@ -198,7 +295,7 @@ mod tests {
     use crate::Services;
 
     #[test]
-    fn the_loopback_of_an_engine_is_refused_before_any_launch() {
+    fn the_loopback_of_an_engine_is_launched_where_its_probe_passes_and_refused_otherwise() {
         let profile = SandboxProfile {
             writable: vec![],
             writable_siblings: vec![],
@@ -209,12 +306,118 @@ mod tests {
             readable: vec![],
             denied: vec![],
             services: Services::EngineLoopback,
+            loopback_ports: vec![11434],
         };
-        let refusal = command(Path::new("/bin/true"), &[] as &[&str], &profile).unwrap_err();
-        assert!(refusal.to_string().contains("EngineLoopback"), "{refusal}");
-        let args =
-            ["--services", "engine-loopback", "--", "/bin/true"].map(std::ffi::OsString::from);
-        assert!(super::super::plan::parse(args).is_err());
+        let plan = resolve(Path::new("/bin/true"), &[] as &[&str], &profile).unwrap();
+        assert_eq!(plan.loopback_ports, [11434]);
+        let parsed = super::super::plan::parse(plan.to_args()).unwrap();
+        assert_eq!(parsed, super::super::plan::Request::Run(plan));
+        match (status(), loopback_status()) {
+            (Ok(()), Ok(())) => {
+                let command = command(Path::new("/bin/true"), &[] as &[&str], &profile).unwrap();
+                let args: Vec<_> = command.get_args().collect();
+                assert!(args.windows(2).any(|w| w == ["--loopback-port", "11434"]));
+                assert!(args
+                    .windows(2)
+                    .any(|w| w == ["--services", "engine-loopback"]));
+            }
+            (_, Err(reason)) => {
+                let refusal = command(Path::new("/bin/true"), &[] as &[&str], &profile);
+                assert!(refusal.unwrap_err().to_string().contains(reason));
+            }
+            (Err(_), Ok(())) => unreachable!("the loopback probe runs after the machine's"),
+        }
+        // A failed probe refuses with the launcher's own line, or says it said nothing.
+        let mut failing = Command::new("/bin/sh");
+        failing.args([
+            "-c",
+            "echo 'termorcharness-sandbox-launch : boucle locale absente' >&2; exit 125",
+            "sh",
+        ]);
+        assert_eq!(
+            probe(failing, PROBE_LOOPBACK),
+            Err("Linux : boucle locale absente".into())
+        );
+        assert_eq!(
+            probe(Command::new("/bin/false"), PROBE_LOOPBACK),
+            Err("Linux : ".into())
+        );
+    }
+
+    /// A protected path behind a folder the user cannot cross, beneath a writable root,
+    /// is neither absent nor dropped: the launch is refused, guarded or not, with what
+    /// to do, so that its folder is never granted whole (without namespaces,
+    /// `rules::writable_around`). Outside every writable root it is read-only already:
+    /// dropped, never a refusal.
+    #[test]
+    fn a_protected_path_that_cannot_be_resolved_refuses_the_launch_beneath_a_writable_root() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: plain query.
+        if unsafe { libc::geteuid() } == 0 {
+            crate::testing::skip("root passe outre les droits du dossier");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        let (wt, outside) = (root.join("wt"), root.join("outside"));
+        for folder in [&wt, &outside] {
+            std::fs::create_dir_all(folder.join("config")).unwrap();
+            std::fs::write(folder.join("config/secret"), "").unwrap();
+        }
+        let plain = |folder: &Path, name: &str| SandboxProfile {
+            writable: vec![wt.clone()],
+            writable_siblings: vec![],
+            write_denied: vec![folder.join("config").join(name)],
+            git_protected: vec![],
+            windows_guard: false,
+            linux_absent_guard: None,
+            readable: vec![],
+            denied: vec![],
+            services: Services::None,
+            loopback_ports: Vec::new(),
+        };
+        let guarded = |folder: &Path, name: &str| SandboxProfile {
+            linux_absent_guard: Some(root.join("registry")),
+            ..plain(folder, name)
+        };
+        let profiles = [
+            plain(&wt, "secret"),
+            guarded(&wt, "missing"),
+            plain(&outside, "secret"),
+            guarded(&outside, "missing"),
+        ];
+        let lock = |mode| {
+            for folder in [&wt, &outside] {
+                let mode = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(folder.join("config"), mode).unwrap();
+            }
+        };
+        lock(0o0);
+        let locked: Vec<_> = profiles
+            .iter()
+            .map(|profile| resolve(Path::new("/bin/true"), &[] as &[&str], profile))
+            .collect();
+        lock(0o755);
+        let [inside, inside_guarded, outside_plain, outside_guarded] = locked.try_into().unwrap();
+        for (refused, name) in [(inside, "secret"), (inside_guarded, "missing")] {
+            let refused = refused.unwrap_err().to_string();
+            let path = wt.join("config").join(name);
+            assert!(refused.contains(&path.display().to_string()), "{refused}");
+            assert!(refused.contains("Permission denied"), "{refused}");
+            assert!(
+                refused.contains("rends le dossier traversable"),
+                "{refused}"
+            );
+        }
+        for dropped in [outside_plain, outside_guarded] {
+            let plan = dropped.unwrap();
+            assert!(plan.protected.is_empty() && plan.absent.is_empty());
+        }
+        // Crossable again: resolved, and an absent one is absent.
+        let plan = resolve(Path::new("/bin/true"), &[] as &[&str], &profiles[0]).unwrap();
+        assert_eq!(plan.protected, [wt.join("config/secret")]);
+        let plan = resolve(Path::new("/bin/true"), &[] as &[&str], &profiles[1]).unwrap();
+        assert_eq!(plan.absent, [wt.join("config/missing")]);
     }
 
     #[test]
@@ -241,6 +444,7 @@ mod tests {
             readable: vec![],
             denied: vec![dir.path().join("absent")],
             services: Services::None,
+            loopback_ports: Vec::new(),
         };
         let plan = resolve(Path::new("/bin/true"), &["x"], &profile).unwrap();
         let real = termorcharness_platform::canonicalize(&worktree).unwrap();
@@ -250,7 +454,13 @@ mod tests {
             vec![real.join(".github"), real.join("Cargo.lock")]
         );
         assert_eq!(plan.git, vec![real.clone()]);
-        assert!(plan.denied.is_empty());
+        // Absent, still denied where it will be.
+        assert_eq!(
+            plan.denied,
+            vec![termorcharness_platform::canonicalize(dir.path())
+                .unwrap()
+                .join("absent")]
+        );
         // `sandbox.linux_absent_guard` off: nothing of it in the plan.
         assert!(plan.absent.is_empty() && plan.record.is_none());
         let registry = dir.path().join("registry");

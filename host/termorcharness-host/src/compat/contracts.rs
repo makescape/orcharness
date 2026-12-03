@@ -2,6 +2,7 @@
 //! call: its engine crate does (`CONTRACT`), so that the CLI matches local results with the
 //! same digest (`termorcharness_core::compat::validation::Contract`).
 pub use termorcharness_core::compat::validation::Contract;
+#[cfg(feature = "agy")]
 pub use termorcharness_engine_acp::native::agy::CONTRACT as AGY;
 pub use termorcharness_engine_acp::opencode::CONTRACT as OPENCODE;
 pub use termorcharness_engine_claude::CONTRACT as CLAUDE;
@@ -50,6 +51,12 @@ mod tests {
                 .is_file());
             let mut actual = Vec::new();
             modules(&root.join("src"), &root, &mut actual);
+            // The native modules are compiled, and so counted, only where the ACP crate
+            // builds them (its feature `agy`, whatever the host's).
+            if contract.package == "termorcharness-engine-acp" && !termorcharness_engine_acp::NATIVE
+            {
+                actual.retain(|module| !module.starts_with("src/native/"));
+            }
             let mut included: Vec<_> = contract
                 .sources
                 .iter()
@@ -66,6 +73,11 @@ mod tests {
         }
         assert_ne!(CODEX.digest(), CLAUDE.digest());
         assert_ne!(CLAUDE.digest(), OPENCODE.digest());
-        assert_ne!(OPENCODE.digest(), AGY.digest());
+        #[cfg(feature = "agy")]
+        {
+            assert_ne!(OPENCODE.digest(), AGY.digest());
+            // `validate-engine agy` builds its suite with the feature that compiles it.
+            assert_eq!(AGY.features, ["agy"]);
+        }
     }
 }

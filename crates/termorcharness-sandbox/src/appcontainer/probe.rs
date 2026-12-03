@@ -165,6 +165,7 @@ fn run(program: &Path, folder: &Path, by: Instant, cancelled: &dyn Fn() -> bool)
         readable: Vec::new(),
         denied: Vec::new(),
         services: Services::None,
+        loopback_ports: Vec::new(),
     };
     let mut command = match command(program, &[] as &[&str], &profile) {
         Ok(command) => command,

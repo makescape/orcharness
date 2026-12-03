@@ -19,13 +19,20 @@ pub fn run(engine: EngineChoice, program: &Path, data: &Path) -> Result<(), Stri
     let program = std::fs::canonicalize(program).map_err(|e| e.to_string())?;
     let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
     let before = std::fs::metadata(&program).map_err(|e| e.to_string())?;
-    let found = crate::programs::version::read(&program, scratch.path())?
-        .ok_or("version du moteur illisible")?;
+    let read_version =
+        || crate::programs::version::read_engine(engine.id(), &program, scratch.path(), false);
+    let found = read_version()?.ok_or("version du moteur illisible")?;
     let result = super::result_for(engine.id(), found.clone())?;
     let mut child = Command::new("cargo")
         .args(["test", "--locked", "--manifest-path"])
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml"))
         .args(["-p", contract.package, "--test", contract.suite])
+        .args(
+            (!contract.features.is_empty())
+                .then(|| ["--features".to_owned(), contract.features.join(",")])
+                .into_iter()
+                .flatten(),
+        )
         .env(program_env, &program)
         .env(contract.version_env, &found)
         .env("TERMORCHARNESS_CONTRACT_REQUIRED", "1")
@@ -56,7 +63,7 @@ pub fn run(engine: EngineChoice, program: &Path, data: &Path) -> Result<(), Stri
     let after = std::fs::metadata(&program).map_err(|e| e.to_string())?;
     if before.len() != after.len()
         || before.modified().ok() != after.modified().ok()
-        || crate::programs::version::read(&program, scratch.path())?.as_deref() != Some(&found)
+        || read_version()?.as_deref() != Some(&found)
     {
         return Err("le programme a changé pendant les tests ; recommencer la validation".into());
     }
@@ -73,4 +80,38 @@ pub fn run(engine: EngineChoice, program: &Path, data: &Path) -> Result<(), Stri
 #[cfg(not(unix))]
 pub fn run(_engine: EngineChoice, _program: &Path, _data: &Path) -> Result<(), String> {
     Err("les suites de contrat des moteurs doivent encore être portées sur cette plateforme".into())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acp_validation_probes_with_the_allowlisted_environment() {
+        const TOKEN: &str = "CLOUDFLARE_API_TOKEN";
+        if std::env::var(TOKEN).as_deref() != Ok("dummy") {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "compat::validation::runner::tests::acp_validation_probes_with_the_allowlisted_environment",
+                ])
+                .env(TOKEN, "dummy")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let data = tempfile::tempdir().unwrap();
+        let program = crate::programs::version::tests::fake(
+            data.path(),
+            "custom-launcher",
+            // A prerelease gets through the version probe and stops before invoking Cargo.
+            r#"test -z "${CLOUDFLARE_API_TOKEN+x}" || exit 1; echo 1.2.3-beta"#,
+        );
+        let engine = EngineChoice::parse("opencode").unwrap();
+        assert_eq!(
+            run(engine, &program, data.path()).unwrap_err(),
+            "version stable du moteur attendue"
+        );
+    }
 }

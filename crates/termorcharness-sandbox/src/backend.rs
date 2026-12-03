@@ -32,7 +32,8 @@ pub const HOST_BUILD: bool = cfg!(feature = "host");
 /// Native backend of Windows.
 pub const APPCONTAINER: &str = "appcontainer";
 /// Native backend of Linux: Landlock, seccomp and namespaces, when the kernel
-/// has them (see `linux`).
+/// has them; Landlock and seccomp alone where the namespaces are refused, a
+/// partial confinement [`partial_reason`] says (see `linux`).
 pub const LANDLOCK: &str = "landlock";
 /// `TERMORCHARNESS_SANDBOX=none`: no backend on any platform, macOS included. Only
 /// ever makes termorcharness refuse; the tests use it to prove nothing starts then.
@@ -147,6 +148,18 @@ pub fn host_reason() -> Option<&'static str> {
     (backend() == Some(HOST)).then(|| HOST_REASON.get().copied().unwrap_or(HOST_ASKED))
 }
 
+/// Why this process confines only partially: [`LANDLOCK`] without namespaces, with
+/// the namespaces' refusal (the sysctl or step that failed) and what is lost. For
+/// the status every client reads. `None` under any other backend, and with
+/// namespaces.
+pub fn partial_reason() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    if backend() == Some(LANDLOCK) {
+        return linux::partial_reason();
+    }
+    None
+}
+
 /// Children run without any wrapper: the boundary is outside termorcharness.
 pub fn unwrapped() -> bool {
     matches!(backend(), Some(CONTAINER | HOST))
@@ -191,6 +204,9 @@ pub fn command<A: AsRef<OsStr>>(
     args: &[A],
     profile: &SandboxProfile,
 ) -> Result<Command, SandboxError> {
+    if !unwrapped() {
+        crate::check_profile(profile)?;
+    }
     match backend() {
         Some("seatbelt") => {}
         #[cfg(windows)]
@@ -248,6 +264,7 @@ pub fn container_read_only_command<A: AsRef<OsStr>>(
     profile: &SandboxProfile,
 ) -> Result<Command, SandboxError> {
     container_read_only().map_err(SandboxError::Unsupported)?;
+    crate::check_profile(profile)?;
     #[cfg(all(feature = "container", target_os = "linux"))]
     return linux::landlock_only_command(program, args, profile);
     #[cfg(not(all(feature = "container", target_os = "linux")))]
@@ -279,6 +296,7 @@ mod tests {
             readable: vec![],
             denied: vec![],
             services: Services::None,
+            loopback_ports: Vec::new(),
         };
         assert!(container_read_only().is_err());
         let refused = container_read_only_command(Path::new("/bin/true"), &[] as &[&str], &profile)
@@ -405,6 +423,7 @@ mod tests {
             readable: vec![],
             denied: vec![],
             services: Services::None,
+            loopback_ports: Vec::new(),
         };
         assert!(matches!(
             command(Path::new("/bin/true"), &[] as &[&str], &profile),

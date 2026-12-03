@@ -6,11 +6,11 @@
 > Code and Codex itself, it records what `termorcharness programs --json` says termorcharness would run.
 
 The separate [native orchestration campaign](termorcharness-orchestration.md)
-measures four termorcharness workflows through `termorcharnessd`, with exact Git delivery.
+measures two termorcharness workflows (solo and delegation) through `termorcharnessd`, with exact Git delivery.
 The external Codex CLI control can be selected independently with
 `--codex-baseline`.
 
-One campaign meant to settle three questions that the existing benchmarks leave open (`BENCH.md`, "What the
+One campaign meant to settle three questions that the existing benchmarks leave open (`BENCH.md` (historical report, out of the tree since 23/11/2026: `git show 0ec8fec^:BENCH.md`), "What the
 benchmark does not yet tell us"). Everything below is fixed **before** the first model call: the arms, the
 corpora, the number of repetitions, the order, the statistics and the decision rules. `protocol.json` is the only
 machine-readable source; `run.sh` and `decisive.py` read it. Changing a number after the first model run turns the
@@ -435,8 +435,9 @@ lecture seule : <why>`), before its engine or kernel starts. The main task kerne
   seccomp profile refuses (`unshare(CLONE_NEWUSER)`: `EPERM`, measured), whereas Landlock needs no privilege once
   `no_new_privs` is set and that profile lets its syscalls through (measured: ABI 10 in a default-profile
   container, OrbStack, Linux 7.2).
-- How: `termorcharness-sandbox`'s launcher gains a mode without namespaces (`--landlock-only`, parsed only with the
-  feature `container`; `crates/termorcharness-sandbox/src/linux/landlock_only.rs`), reached through
+- How: `termorcharness-sandbox`'s launcher gains a mode without namespaces (`--landlock-only`,
+  `crates/termorcharness-sandbox/src/linux/landlock_only.rs`; since 02/12/2026 also the product's fallback where user
+  namespaces are refused, `docs/agents/linux.md`), reached through
   `termorcharness_sandbox::container_read_only_command` from `termorcharness-kernel` when the kernel's config says
   `confined_in_container` (set by `runtime/auxiliary.rs` only) and the backend is `container`. Same plan and same
   Landlock rules as the product (`linux/rules.rs`, every right of ABI 6 required), the same read-only profile as
@@ -486,7 +487,9 @@ the campaign.** `claude.sdk=on` needs the
 Claude Agent SDK bridge (`termorcharness-claude-sdk`, found through `TERMORCHARNESS_CLAUDE_SDK`, `<data>/runtime/claude-sdk` or next to
 the harness binary, `crates/termorcharness-engine-claude/src/sdk.rs`). With `--ak flags=…,claude.sdk=on`, `termorcharness_agent.py`
 installs it next to termorcharness in the task container, built for the image's libc
-(`termorcharness-claude-sdk-x86_64-unknown-linux-<gnu|musl>` in `bin_dir`, chosen by the loader the image has), and records
+(`termorcharness-claude-sdk-x86_64-unknown-linux-<gnu|musl>` in `bin_dir`, chosen by the loader the image has) with the
+`bridge.json` its build wrote (kept beside it as `<bridge name>.bridge.json`, refused unless it gives that binary's
+sha256 and says the harness's `PROTOCOL_VERSION`; without it the harness passes the bridge over), and records
 `claudeTransport` (`sdk-gnu`, `sdk-musl` or `cli`). A Claude review arm without `claude.sdk=on` is still refused at
 construction. The G2 confinement itself does not depend on the engine.
 

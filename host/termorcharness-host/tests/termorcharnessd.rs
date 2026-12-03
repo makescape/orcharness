@@ -1,7 +1,10 @@
 //! `termorcharnessd` from the outside (DEV-ESC-46): the binary on a data directory of its own,
 //! reached on its socket as the window reaches it, with the scripted Codex app-server
 //! standing in for Codex (`TERMORCHARNESS_CODEX`), so no model runs.
-#![cfg(unix)]
+// The local daemon refuses to start when the server feature enables the SSH host backend.
+#![cfg(all(unix, not(feature = "server")))]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
 
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
@@ -41,8 +44,7 @@ fn agent(dir: &Path, python: &Path, turn: &str, settings: &[(&str, &Path)]) -> P
         line.push_str(&format!(" '{key}={}'", path.display()));
     }
     let script = dir.join("codex");
-    std::fs::write(&script, format!("#!/bin/sh\n{line} \"$@\"\n")).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    executable_fixture::write(&script, format!("#!/bin/sh\n{line} \"$@\"\n"), 0o700);
     script
 }
 
@@ -68,7 +70,21 @@ fn spawn_from(data: &Path, agent: &Path, blocked: bool) -> Daemon {
         .arg("--data")
         .arg(data)
         .env("TERMORCHARNESS_CODEX", agent)
+        // Ends with the test process on every Unix, also killed before `prctl` below.
+        .env(local::WATCH_PID_ENV, std::process::id().to_string())
         .stdin(Stdio::null());
+    // Killed with the test process, even when it is killed itself (no `Drop` then).
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: between fork and exec, prctl alone.
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+    }
     if blocked {
         use std::os::unix::process::CommandExt;
         // SAFETY: between fork and exec, only async-signal-safe calls on a local set.
@@ -96,10 +112,30 @@ fn spawn_from(data: &Path, agent: &Path, blocked: bool) -> Daemon {
     Daemon(child)
 }
 
+/// `termorcharnessd` as a window starts it (`local::start`), ended with the process named
+/// by `watched`: never left behind by a test that is killed, its data folder kept or not.
+fn bounded(data: &Path, watched: u32) -> PathBuf {
+    let exe = data
+        .parent()
+        .unwrap()
+        .join(format!("termorcharnessd-watching-{watched}"));
+    if !exe.exists() {
+        executable_fixture::write(
+            &exe,
+            format!(
+                "#!/bin/sh\n{}={watched} exec '{TERMORCHARNESSD}' \"$@\"\n",
+                local::WATCH_PID_ENV
+            ),
+            0o700,
+        );
+    }
+    exe
+}
+
 /// A window: its connection and the updates it receives.
 fn window(data: &Path) -> (Connection, Receiver<Value>) {
     let (sender, updates) = channel();
-    let stream = local::reach(Path::new(TERMORCHARNESSD), data).unwrap();
+    let stream = local::reach(&bounded(data, std::process::id()), data).unwrap();
     let connection = Connection::open(
         stream,
         move |update| {
@@ -333,7 +369,7 @@ fn killing_termorcharnessd_ends_its_kernels_and_engines_and_it_listens_on_no_por
     // Sessions work: neither a shutdown nor another build replaces it.
     let refused = window.call("server_shutdown_for_update", Value::Null);
     assert!(refused.is_err(), "{refused:?}");
-    let (other, build) = local::reach_current(Path::new(TERMORCHARNESSD), &data).unwrap();
+    let (other, build) = local::reach_current(&bounded(&data, std::process::id()), &data).unwrap();
     assert_eq!(build, Build::Older);
     drop(other);
 
@@ -351,7 +387,7 @@ fn the_window_starts_termorcharnessd_once_and_replaces_an_idle_one_of_another_bu
     }
     let dir = tempfile::tempdir().unwrap();
     let data = offline_data(dir.path());
-    let exe = Path::new(TERMORCHARNESSD);
+    let exe = &bounded(&data, std::process::id());
 
     let first = local::reach(exe, &data).unwrap();
     // Its harness holds the data: a window cannot open one beside it.
@@ -369,13 +405,15 @@ fn the_window_starts_termorcharnessd_once_and_replaces_an_idle_one_of_another_bu
     // This test is another build than the binary: an idle daemon is replaced.
     let (stream, build) = local::reach_current(exe, &data).unwrap();
     assert_eq!(build, Build::Current);
-    let log = std::fs::read_to_string(data.join(local::LOG)).unwrap();
-    let starts = log.lines().filter(|l| l.contains("(sandbox :")).count();
-    assert_eq!(starts, 2, "{log}");
 
     let window = Connection::open(stream, |_| {}, || {}).unwrap();
     let status = window.call("harness_status", Value::Null).unwrap();
     assert_eq!(status["available"], true, "{status}");
+    // Read once it answered: it binds its socket, logs its start, then serves, so a
+    // connection may come between the first two (seen under load: 1 start read).
+    let log = std::fs::read_to_string(data.join(local::LOG)).unwrap();
+    let starts = log.lines().filter(|l| l.contains("(sandbox :")).count();
+    assert_eq!(starts, 2, "{log}");
     assert_ne!(status["sandbox"], "host");
     // A window back without the mode dev stops the idle daemon and takes the data back.
     let lock = local::take_back(&data).unwrap();
@@ -425,6 +463,8 @@ fn a_card_left_by_a_closed_window_waits_for_the_next_one() {
         state_of(&snapshot, task).as_deref() == Some("idle")
     });
     assert!(folder.join("hello.txt").exists());
+    // Right after `idle`: the host's wake check of that turn may still run, and the
+    // shutdown waits for it (`reserve_update`), never refused for it.
     second.call("server_shutdown", Value::Null).unwrap();
     assert!(daemon.0.wait().unwrap().success());
 }
@@ -646,15 +686,22 @@ fn harness_stop_ends_a_running_cell_without_its_result_and_interrupt_lets_the_tu
                 [("turn.failed".to_owned(), json!("interrupted"))]
             );
             assert!(answers.is_empty(), "{answers:?}");
-            // The withheld call was dropped by `turn/interrupt`, not left waiting, and no
-            // reply at all ever came for it.
+            // The withheld call was dropped by `turn/interrupt`, and answered only once Codex
+            // confirmed it: a failed "Operation aborted", never its result.
             assert_eq!(logged(&log, "pending_at_interrupt"), [json!("s-2-U1")]);
-            assert!(logged(&log, "late_answer").is_empty());
-            assert!(
-                !logged(&log, "received")
-                    .iter()
-                    .any(|m| m["id"] == "s-2-U1" && m.get("method").is_none()),
-                "a reply reached the withheld call"
+            until(
+                "l’appel retenu n’a pas reçu sa réponse d’abandon",
+                || !logged(&log, "late_answer").is_empty(),
+            );
+            let replies: Vec<Value> = logged(&log, "received")
+                .into_iter()
+                .filter(|m| m["id"] == "s-2-U1" && m.get("method").is_none())
+                .collect();
+            assert_eq!(replies.len(), 1, "{replies:?}");
+            assert_eq!(replies[0]["result"]["success"], false);
+            assert_eq!(
+                replies[0]["result"]["contentItems"][0]["text"],
+                "Operation aborted"
             );
         } else {
             assert_eq!(
@@ -679,14 +726,12 @@ fn harness_stop_ends_a_running_cell_without_its_result_and_interrupt_lets_the_tu
         let answers = logged(&log, "tool_answer");
         assert_eq!(answers.last().unwrap()["id"], "s-2-U2", "{method}");
         if method == "harness_stop" {
-            // Nor did the withheld reply come later, with the next turn.
-            assert!(logged(&log, "late_answer").is_empty());
-            assert!(
-                !logged(&log, "received")
-                    .iter()
-                    .any(|m| m["id"] == "s-2-U1" && m.get("method").is_none()),
-                "a reply reached the withheld call during the next turn"
-            );
+            // Nor did another reply come later, with the next turn: the abort was the only one.
+            let replies = logged(&log, "received")
+                .into_iter()
+                .filter(|m| m["id"] == "s-2-U1" && m.get("method").is_none())
+                .count();
+            assert_eq!(replies, 1, "{method}");
         }
     }
 }
@@ -751,6 +796,87 @@ fn after_harness_stop_with_runtime_context_the_next_message_rebuilds_its_context
         "{}",
         prompts[1]
     );
+}
+
+/// With `runtime.context` on, a reopened session's engine gets no recap, yet still reads
+/// what removed features left behind: mail never delivered (named, never its text) and
+/// Python data saved by `rlm.state_save`.
+#[test]
+fn a_resumed_session_with_runtime_context_names_what_removed_features_left_pending() {
+    let Some(python) = ready() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    termorcharness_core::flags::write_file(
+        &data,
+        termorcharness_core::flags::Flag::RuntimeContext,
+        Some(true),
+    )
+    .unwrap();
+    let log = dir.path().join("codex.log");
+    let agent = agent(dir.path(), &python, "plain", &[("FAKE_LOG", &log)]);
+    let folder = folder(dir.path());
+    let task = "desk-context-left";
+    let _daemon = spawn(&data, &agent);
+    let (window, _updates) = window(&data);
+    window.call("subscribe", Value::Null).unwrap();
+    start(&window, task, &folder);
+    until("le premier tour ne s’est pas terminé", || {
+        turn_ends(&data, task).len() == 1 && state(&window, task).as_deref() == Some("idle")
+    });
+    window
+        .call("harness_close", json!({ "taskId": task }))
+        .unwrap();
+    until("la session n’est pas fermée", || {
+        state(&window, task).as_deref() == Some("closed")
+    });
+    // What an earlier version left: a question never read, Python data saved.
+    let journal =
+        termorcharness_store::journal::Journal::open(data.join("journal.sqlite3")).unwrap();
+    journal
+        .append(task, Some(1), "kernel.state_saved", json!({"name": "rows"}))
+        .unwrap();
+    journal
+        .append(
+            task,
+            None,
+            "mail.sent",
+            json!({"id": "q-1", "from": "w", "to": task, "kind": "question",
+                "text": "texte secret"}),
+        )
+        .unwrap();
+    drop(journal);
+    window
+        .call(
+            "harness_resume",
+            json!({"taskId": task, "engine": "codex", "consigne": "Continue.",
+                "attachments": []}),
+        )
+        .unwrap();
+    until("le tour repris ne s’est pas terminé", || {
+        turn_ends(&data, task).len() == 2
+    });
+    let starts: Vec<Value> = logged(&log, "received")
+        .into_iter()
+        .filter(|m| m["method"] == "thread/start")
+        .collect();
+    assert_eq!(
+        turn_ends(&data, task)[1].0,
+        "turn.finished",
+        "{:?}",
+        turn_ends(&data, task)
+    );
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    let notes = starts[1]["params"]["developerInstructions"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        notes.contains("Conversation history is restored separately"),
+        "{notes}"
+    );
+    assert!(notes.contains("question q-1 from w"), "{notes}");
+    assert!(notes.contains("`rlm.state_save`"), "{notes}");
+    assert!(!notes.contains("texte secret"), "{notes}");
 }
 
 /// `harness_prepare` (30/11/2026): the task and its engine are set up before the first
@@ -879,4 +1005,45 @@ fn a_prepared_task_runs_its_first_message_and_an_unused_one_leaves_nothing() {
     let at = |kind: &str| kinds.iter().position(|k| k == kind);
     assert!(at("task.mode_changed") < at("turn.started"), "{kinds:?}");
     assert!(at("task.mode_changed").is_some(), "{kinds:?}");
+}
+
+/// A daemon the test starts itself ([`spawn_from`]) watches the test process, so that it
+/// ends with it where no parent death signal holds (macOS, the window between fork and
+/// `prctl`). Linux only: it reads the daemon's environment in `/proc`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_daemon_the_test_starts_watches_the_test_process() {
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    let daemon = spawn(&data, &dir.path().join("codex"));
+    let environ = std::fs::read(format!("/proc/{}/environ", daemon.0.id())).unwrap();
+    let watched = format!("{}={}", local::WATCH_PID_ENV, std::process::id());
+    assert!(
+        environ.split(|b| *b == 0).any(|v| v == watched.as_bytes()),
+        "{watched} absent"
+    );
+}
+
+/// A daemon a window started (`local::start`) ends with the process its environment
+/// names, its socket and data folder still there: a killed test leaves none behind.
+#[test]
+fn a_daemon_ends_with_the_process_it_watches() {
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    let mut watched = Command::new("sleep").arg("60").spawn().unwrap();
+    let stream = local::reach(&bounded(&data, watched.id()), &data).unwrap();
+    let window = Connection::open(stream, |_| {}, || {}).unwrap();
+    assert!(window.call("server_version", Value::Null).is_ok());
+    watched.kill().unwrap();
+    watched.wait().unwrap();
+    until("le daemon survit au processus qu’il surveille", || {
+        std::os::unix::net::UnixStream::connect(local::socket(&data)).is_err()
+    });
+    assert!(data.exists());
 }

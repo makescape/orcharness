@@ -108,8 +108,10 @@ pub fn check(agent: &AcpAgent, accepted: &[String], answer: &Value) -> Result<()
 }
 
 /// The agent started, its tree held, `initialize` checked. Started one at a time.
-fn start(config: &AcpConfig) -> Result<(AgentProcess, tree::Tree, Value), String> {
-    let mut command = config.command().map_err(|e| e.to_string())?;
+fn start(
+    config: &AcpConfig,
+    mut command: std::process::Command,
+) -> Result<(AgentProcess, tree::Tree, Value), String> {
     tree::prepare(&mut command);
     let (sender, receiver) = rpc::channel();
     let _one_at_a_time = crate::starting();
@@ -131,7 +133,8 @@ pub fn models(config: &AcpConfig) -> Result<Vec<ModelInfo>, String> {
     let config = native(config.clone());
     let cwd = config.work_dir.join("catalog");
     std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
-    let (mut process, _tree, _) = start(&config)?;
+    let command = config.command().map_err(|e| e.to_string())?;
+    let (mut process, _tree, _) = start(&config, command)?;
     let answer = process
         .request(
             "session/new",
@@ -170,6 +173,7 @@ struct Session {
 
 pub struct NativeAcpEngine {
     config: AcpConfig,
+    withheld_env: Vec<String>,
     name: String,
     tree: tree::Tree,
     process: Option<AgentProcess>,
@@ -184,6 +188,8 @@ pub struct NativeAcpEngine {
     activity_window: Duration,
     last_activity: Option<Instant>,
     prompt_accepted: bool,
+    /// The last `start_turn` failed on the model set ([`Engine::model_refused`]).
+    model_refused: bool,
     /// Id of the running `session/prompt`.
     prompt: Option<Value>,
     steps: VecDeque<EngineStep>,
@@ -202,6 +208,8 @@ pub struct NativeAcpEngine {
     failed: Option<String>,
     refusal: Option<termorcharness_core::refusal::Refusal>,
     stop_probe: termorcharness_core::engine::StopProbe,
+    /// The images the user joined to the next prompt, when the agent takes them.
+    images: Vec<termorcharness_core::image::ToolImage>,
 }
 
 impl NativeAcpEngine {
@@ -213,10 +221,13 @@ impl NativeAcpEngine {
         turn_timeout: Duration,
     ) -> Result<Self, EngineError> {
         let config = native(config);
-        let (process, tree, init) = start(&config).map_err(EngineError)?;
+        let command = config.command().map_err(err)?;
+        let withheld_env = crate::withheld_env(&command);
+        let (process, tree, init) = start(&config, command).map_err(EngineError)?;
         Ok(Self {
             name: format!("termorcharness-{}", config.agent.id),
             config,
+            withheld_env,
             tree,
             process: Some(process),
             init,
@@ -229,6 +240,7 @@ impl NativeAcpEngine {
             activity_window: termorcharness_core::engine::ACTIVITY_WINDOW,
             last_activity: None,
             prompt_accepted: false,
+            model_refused: false,
             prompt: None,
             steps: VecDeque::new(),
             waiting: None,
@@ -243,6 +255,7 @@ impl NativeAcpEngine {
             failed: None,
             refusal: None,
             stop_probe: Default::default(),
+            images: Vec::new(),
         })
     }
 
@@ -418,7 +431,7 @@ impl Engine for NativeAcpEngine {
     }
 
     fn withheld_env(&self) -> Vec<String> {
-        termorcharness_core::engine_env::withheld()
+        self.withheld_env.clone()
     }
 
     fn uses_native_tools(&self) -> bool {
@@ -465,8 +478,22 @@ impl Engine for NativeAcpEngine {
         Ok(())
     }
 
+    /// As the kernel driver: kept when the agent announces `promptCapabilities.image`,
+    /// refused before anything is sent otherwise.
+    fn attach_images(
+        &mut self,
+        images: Vec<termorcharness_core::image::ToolImage>,
+    ) -> Result<(), EngineError> {
+        crate::engine::takes_images(&self.init, self.config.agent.name, &images)?;
+        self.images = images;
+        Ok(())
+    }
+
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+        // Taken before anything can fail: a prompt that never left keeps none for the next.
+        let images = std::mem::take(&mut self.images);
         self.prompt_accepted = false;
+        self.model_refused = false;
         if let Some(reason) = &self.stopped {
             return Err(EngineError(format!("agent ACP arrêté : {reason}")));
         }
@@ -475,12 +502,16 @@ impl Engine for NativeAcpEngine {
         }
         self.steps.clear();
         self.open_session()?;
-        self.apply_model()?;
+        if let Err(error) = self.apply_model() {
+            self.model_refused = true;
+            return Err(error);
+        }
         let mut prompt = Vec::new();
         if let Some(notes) = self.notes.take() {
             prompt.push(json!({ "type": "text", "text": notes }));
         }
         prompt.push(json!({ "type": "text", "text": consigne }));
+        prompt.extend(images.iter().map(crate::engine::image_block));
         let session = self.session.as_ref().expect("opened above").id.clone();
         let id = self
             .process()?
@@ -490,6 +521,10 @@ impl Engine for NativeAcpEngine {
             )
             .map_err(err)?;
         self.prompt = Some(id);
+        if !images.is_empty() {
+            self.steps
+                .push_back(termorcharness_core::engine::user_images(&images));
+        }
         self.text.clear();
         self.thought.clear();
         self.message_id = None;
@@ -507,6 +542,10 @@ impl Engine for NativeAcpEngine {
 
     fn prompt_accepted(&self) -> bool {
         self.prompt_accepted
+    }
+
+    fn model_refused(&self) -> bool {
+        self.model_refused
     }
 
     fn watch_stop(&mut self, stop: termorcharness_core::engine::StopProbe) {

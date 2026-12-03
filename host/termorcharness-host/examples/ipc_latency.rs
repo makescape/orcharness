@@ -1,6 +1,6 @@
 //! Latency of the same RPC calls, harness in the process (`rpc::dispatch`, the
-//! embedded path of the desktop) against harness in its own process (`termorcharnessd`,
-//! reached on its Unix socket, the daemon path of the desktop).
+//! embedded path) against harness in its own process (`termorcharnessd`, reached on its
+//! Unix socket, the daemon path).
 //!
 //! ipc_latency --termorcharnessd <bin> --embedded-data <dir> --daemon-data <dir>
 //!             [--task <id>]... [--browse <partial>] [--iters N] [--settle S]
@@ -164,7 +164,7 @@ fn main() {
     }
 
     println!(
-        "\n{} itérations alternées par cas, en ms, jusqu'aux octets remis à Tauri\n",
+        "\n{} itérations alternées par cas, en ms, jusqu'aux octets remis au client\n",
         args.iters
     );
     for (label, method, params) in &cases {

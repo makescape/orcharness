@@ -340,54 +340,18 @@ impl Harness {
     #[cfg(feature = "orchestration")]
     pub(super) fn take_back_place(&self, task: &Task, engine: Option<String>) {
         let Some(engine) = engine else { return };
-        // A mail-enabled coordinator interrupted through TurnControl alone must
-        // not re-enter an unbounded queue. Preserve wait's existing interrupted
-        // coordinator exception; workers never use it for question hand-back.
-        if self.mail_enabled() && task.turn_control.interrupted() {
-            self.places.force_take(&engine, &task.id);
-            return;
-        }
-        let stopped =
-            || task.agents_stop.load(Ordering::SeqCst) || task.turn_control.stopped().is_some();
+        // `turn_control` too: an interruption that came while `wait` cleared `agents_stop`
+        // ends the wait, and must not leave this line waiting without limit.
+        let stopped = || {
+            task.agents_stop.load(Ordering::SeqCst)
+                || task.turn_control.interrupted()
+                || task.turn_control.stopped().is_some()
+        };
         if !self
             .places
             .wait_take_until(&engine, &task.id, None, stopped)
         {
             self.places.force_take(&engine, &task.id);
-        }
-    }
-
-    /// A mail wait cannot resume its engine without a place. On timeout the turn
-    /// fails explicitly; its RAII guard still releases any place it actually owns.
-    #[cfg(feature = "orchestration")]
-    pub(super) fn take_back_mail_place(
-        &self,
-        task: &Task,
-        engine: Option<String>,
-        deadline: Instant,
-    ) -> Result<(), HarnessError> {
-        let stopped = || {
-            task.turn_control.interrupted()
-                || task.turn_control.stopped().is_some()
-                || task.agents_stop.load(Ordering::SeqCst)
-        };
-        if stopped() {
-            return Err(HarnessError::Stopped(
-                "attente de messagerie interrompue".into(),
-            ));
-        }
-        let Some(engine) = engine else { return Ok(()) };
-        if self
-            .places
-            .wait_take_until(&engine, &task.id, Some(deadline), stopped)
-        {
-            Ok(())
-        } else if stopped() {
-            Err(HarnessError::Stopped(
-                "attente de messagerie interrompue".into(),
-            ))
-        } else {
-            Err(HarnessError::MailPlaceTimeout(engine))
         }
     }
 }
@@ -401,8 +365,74 @@ mod tests {
         Arc::new(Places::new(BTreeMap::from([("codex".into(), limit)])))
     }
 
+    /// The user interrupts `wait` after it cleared `agents_stop`: the interruption reaches
+    /// only the turn control. Taking the lent place back must not queue behind a task
+    /// that holds it: the turn takes it over the limit and ends.
+    #[cfg(feature = "orchestration")]
     #[test]
-    fn mail_handback_times_out_and_removes_its_fifo_entry() {
+    fn an_interrupted_wait_takes_its_lent_place_back_at_once() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("README"), "x\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        let mut config = crate::harness::HarnessConfig::new(dir.path().join("data"));
+        config.max_agents = BTreeMap::from([("codex".into(), 1)]);
+        let harness = Harness::open(
+            config,
+            Arc::new(crate::permissions::StaticApprover(
+                crate::permissions::Decision::Allow,
+            )),
+            Arc::new(crate::harness::NullSink),
+        )
+        .unwrap();
+        let task = harness.create_task(&repo, "co", "HEAD").unwrap();
+        harness.places.try_take("codex", "co").unwrap();
+        let lent = harness.lend_place(&task);
+        assert_eq!(lent.as_deref(), Some("codex"));
+        harness.places.try_take("codex", "other").unwrap();
+        task.turn_control.interrupt();
+        let (done, back) = std::sync::mpsc::channel::<()>();
+        let places = &harness.places;
+        let queued = std::thread::scope(|scope| {
+            // Frees the place after a while if the turn queued for it, so the test ends.
+            let rescue = scope.spawn(move || {
+                let queued = back.recv_timeout(Duration::from_secs(5)).is_err();
+                if queued {
+                    places.give_back("other");
+                }
+                queued
+            });
+            harness.take_back_place(&task, lent);
+            let _ = done.send(());
+            rescue.join().unwrap()
+        });
+        assert!(!queued, "the interrupted turn queued for its place");
+        harness.close_task(task).unwrap();
+    }
+
+    #[test]
+    fn a_deadline_wait_times_out_and_removes_its_fifo_entry() {
         let places = places(1);
         places.try_take("codex", "busy").unwrap();
         let deadline = Instant::now() + Duration::from_millis(30);

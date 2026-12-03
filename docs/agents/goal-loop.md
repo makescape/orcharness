@@ -105,8 +105,7 @@ Order of the rules:
    the host timer resumes it. Without a reset time → `paused`.
 9. Otherwise → `Continue(GOAL_CONTINUE)`.
 
-`runtime.self_check` is skipped in goal turns: the continuation asks the same audit. `runtime.verify` still runs on
-the claimed turn when on, before the checks.
+`runtime.verify` runs on the claimed turn when on, before the checks.
 
 ## Prompts (English, sent to the model)
 

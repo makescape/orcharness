@@ -95,6 +95,7 @@ impl AgentProcess {
     }
 
     /// The agent's process, for what holds its tree (`native::tree`).
+    #[cfg(feature = "agy")]
     pub fn child(&self) -> &Child {
         &self.child
     }
@@ -194,6 +195,24 @@ impl AgentProcess {
             }
             self.queued.push_back(Incoming::Line(message));
         }
+    }
+
+    /// Takes out of the queue the `session/update`s of `session` that came while a request
+    /// was waited for (what `session/load` replays), and returns their updates in order.
+    pub fn drain_updates(&mut self, session: &str) -> Vec<Value> {
+        let mut drained = Vec::new();
+        self.queued.retain(|incoming| match incoming {
+            Incoming::Line(message)
+                if message["method"] == "session/update"
+                    && message.get("id").is_none()
+                    && message["params"]["sessionId"] == session =>
+            {
+                drained.push(message["params"]["update"].clone());
+                false
+            }
+            _ => true,
+        });
+        drained
     }
 
     /// Next message or MCP call; `Ok(None)` on timeout.

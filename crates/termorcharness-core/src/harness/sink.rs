@@ -2,7 +2,7 @@
 use crate::engine::DeltaKind;
 use termorcharness_store::journal::Event;
 
-/// Receives events after they are committed to the journal (Tauri, CLI…).
+/// Receives events after they are committed to the journal (a client, the CLI…).
 pub trait EventSink: Send + Sync {
     fn publish(&self, event: &Event);
 

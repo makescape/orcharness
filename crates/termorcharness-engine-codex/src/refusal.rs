@@ -27,14 +27,19 @@ pub(crate) fn classify(error: &Value, limits: Option<&Value>) -> Option<Refusal>
         "rateLimitExceeded" => Refusal::RateLimited {
             retry_after_ms: None,
         },
-        "serverOverloaded" | "flexUnavailable" | "policyCapacityUnavailable" => Refusal::Overloaded,
+        "serverOverloaded"
+        | "internalServerError"
+        | "flexUnavailable"
+        | "policyCapacityUnavailable" => Refusal::Overloaded,
+        // `responseTooManyFailedAttempts`: Codex's own retries spent, on the status they met.
         "httpConnectionFailed"
         | "responseStreamConnectionFailed"
-        | "responseStreamDisconnected" => match http_status(info, name) {
+        | "responseStreamDisconnected"
+        | "responseTooManyFailedAttempts" => match http_status(info, name) {
             Some(429) => Refusal::RateLimited {
                 retry_after_ms: None,
             },
-            Some(503 | 529) => Refusal::Overloaded,
+            Some(500..=599) => Refusal::Overloaded,
             _ => Refusal::Connection,
         },
         _ => return None,
@@ -121,6 +126,22 @@ mod tests {
             Some(Refusal::RateLimited {
                 retry_after_ms: None
             })
+        );
+        assert_eq!(
+            kind(json!("internalServerError")),
+            Some(Refusal::Overloaded)
+        );
+        assert_eq!(
+            kind(json!({ "responseStreamDisconnected": { "httpStatusCode": 500 } })),
+            Some(Refusal::Overloaded)
+        );
+        assert_eq!(
+            kind(json!({ "responseTooManyFailedAttempts": { "httpStatusCode": 502 } })),
+            Some(Refusal::Overloaded)
+        );
+        assert_eq!(
+            kind(json!({ "responseTooManyFailedAttempts": { "httpStatusCode": null } })),
+            Some(Refusal::Connection)
         );
         assert_eq!(kind(json!("contextWindowExceeded")), None);
         assert_eq!(kind(json!("unauthorized")), None);

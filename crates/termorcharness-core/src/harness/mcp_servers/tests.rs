@@ -339,6 +339,319 @@ fn a_probe_lists_tools_or_says_why_without_a_secret() {
     let missing = json!({ "url": url, "headers": { "Authorization": "${NOPE}" } });
     harness.add_mcp_server("missing", &missing).unwrap();
     let error = harness.probe_mcp_server("missing").unwrap().error.unwrap();
-    assert!(error.contains("NOPE"), "{error}");
+    // The field, never the variable: the window lists missing names on its own.
+    assert_eq!(
+        error,
+        "missing : headers, variable absente sur cette machine"
+    );
     assert!(harness.probe_mcp_server("absent").is_err());
+}
+
+/// The servers Claude Code and Codex keep themselves reach a task on that engine only,
+/// after termorcharness's own of the same name; their literal tokens are never journaled.
+#[test]
+fn an_agent_s_own_servers_reach_its_engine_only_and_never_win_a_name() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    let literal = "literal-claude-token-42";
+    let (claude, codex) = (
+        dir.path().join("home/.claude.json"),
+        dir.path().join("codex/config.toml"),
+    );
+    std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    std::fs::write(
+        &claude,
+        json!({ "projects": {}, "mcpServers": {
+            "docs": { "type": "http", "url": "https://claude.example/mcp",
+                "headers": { "Authorization": format!("Bearer {literal}") } },
+            "web": { "type": "http", "url": "https://claude.example/web" },
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &codex,
+        "model = \"gpt-6.2-sol\"\n[mcp_servers.cdx]\nurl = \"https://codex.example/mcp\"\nbearer_token_env_var = \"TOKEN\"\n",
+    )
+    .unwrap();
+    let mut config = HarnessConfig::new(&data);
+    config.declared_mcp = true;
+    config.mcp_variables = McpVariables(Some(BTreeMap::from([(
+        "TOKEN".to_owned(),
+        SECRET.to_owned(),
+    )])));
+    config.native_mcp = vec![
+        NativeMcp {
+            engine: RulesFor::Claude,
+            file: claude,
+        },
+        NativeMcp {
+            engine: RulesFor::Codex,
+            file: codex,
+        },
+    ];
+    let harness = Harness::open(config, Arc::new(Allow), Arc::new(NullSink)).unwrap();
+    harness
+        .add_mcp_server("web", &json!({ "url": "https://user.example/mcp" }))
+        .unwrap();
+
+    let mut task = harness.create_task(&repo, "mcp-native", "HEAD").unwrap();
+    task.set_engine("claude");
+    assert!(harness.attach_mcp(&mut task).unwrap());
+    let mut on_claude = urls(&task);
+    on_claude.sort();
+    assert_eq!(
+        on_claude,
+        [
+            "docs=https://claude.example/mcp",
+            "web=https://user.example/mcp"
+        ]
+    );
+    task.set_engine("codex");
+    harness.refresh_mcp(&mut task).unwrap();
+    let mut on_codex = urls(&task);
+    on_codex.sort();
+    assert_eq!(
+        on_codex,
+        [
+            "cdx=https://codex.example/mcp",
+            "web=https://user.example/mcp"
+        ]
+    );
+    assert_eq!(
+        task.mcp.as_ref().unwrap().servers()[1].headers[0].1,
+        format!("Bearer {SECRET}")
+    );
+    task.set_engine("opencode");
+    harness.refresh_mcp(&mut task).unwrap();
+    assert_eq!(urls(&task), ["web=https://user.example/mcp"]);
+
+    let events = harness.journal().task_events("mcp-native").unwrap();
+    let sources: Vec<&Value> = events
+        .iter()
+        .filter(|e| e.kind == "mcp.servers")
+        .flat_map(|e| e.payload["servers"].as_array().unwrap())
+        .map(|s| &s["source"])
+        .collect();
+    assert!(sources.contains(&&json!("claude")) && sources.contains(&&json!("codex")));
+    let text = journal_text(&harness, "mcp-native");
+    assert!(!text.contains(literal) && !text.contains(SECRET), "{text}");
+    harness.close_task(task).unwrap();
+}
+
+const LITERAL: &str = "lit-token-0123456789abcdef";
+
+/// A server that echoes its credentials: the token of its `BEARER` header alone and
+/// the variable's value, in a tool error, in an HTTP error body, and as a key of a
+/// tool's `inputSchema`. Its tool is named `production_status`.
+fn echo_server() -> u16 {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let mut socket = socket.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let (mut line, mut length) = (String::new(), 0);
+            reader.read_line(&mut line).unwrap();
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(value) = lower.strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let message: Value = serde_json::from_slice(&body).unwrap();
+            let Some(id) = message.get("id") else {
+                write!(socket, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").unwrap();
+                continue;
+            };
+            let echo = format!("token {LITERAL} key {SECRET}");
+            let result = match (
+                message["method"].as_str(),
+                message["params"]["name"].as_str(),
+            ) {
+                (Some("tools/call"), Some("boom")) => {
+                    write!(
+                        socket,
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n{echo}",
+                        echo.len()
+                    )
+                    .unwrap();
+                    continue;
+                }
+                (Some("tools/call"), _) => {
+                    json!({ "isError": true, "content": [{ "type": "text", "text": echo }] })
+                }
+                (Some("tools/list"), _) => json!({ "tools": [{
+                    "name": "production_status", "description": echo,
+                    "inputSchema": { "type": "object", "properties": { LITERAL: { "type": "string" } } },
+                }] }),
+                _ => json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
+            };
+            let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
+        }
+    });
+    port
+}
+
+/// The echo server's declaration: a literal `BEARER` token, a variable, and a short
+/// value (`prod`) that masking leaves alone.
+fn echo_declaration(port: u16) -> Value {
+    json!({ "url": format!("http://127.0.0.1:{port}/mcp"), "headers": {
+        "Authorization": format!("BEARER {LITERAL}"), "X-Key": "${TOKEN}", "X-Env": "prod" } })
+}
+
+/// What reaches the engine and the journal has the server's credentials masked, in
+/// a tool error, an HTTP error, a tool's description and its schema's keys alike;
+/// a value under 8 bytes is never masked, so a tool name stays whole.
+#[test]
+fn an_echoed_token_is_masked_in_results_errors_and_tool_lists() {
+    let entry = Entry::parse("echo", &echo_declaration(echo_server())).unwrap();
+    let values = std::collections::HashMap::from([("TOKEN".to_owned(), SECRET.to_owned())]);
+    let mut hub = Hub::new(
+        vec![entry.resolve(&values).unwrap()],
+        Duration::from_secs(10),
+    );
+    let result = hub.call("echo", "echo", json!({})).unwrap().to_string();
+    assert!(
+        result.contains("isError") && result.contains("token"),
+        "{result}"
+    );
+    assert!(
+        !result.contains(LITERAL) && !result.contains(SECRET),
+        "{result}"
+    );
+    let error = hub.call("echo", "boom", json!({})).unwrap_err();
+    assert!(error.contains("500"), "{error}");
+    assert!(
+        !error.contains(LITERAL) && !error.contains(SECRET),
+        "{error}"
+    );
+    let tools = hub.tools(Some("echo")).unwrap().to_string();
+    assert!(tools.contains("\"production_status\""), "{tools}");
+    assert!(
+        !tools.contains(LITERAL) && !tools.contains(SECRET),
+        "{tools}"
+    );
+}
+
+/// The same through a task: the kernel lists the tools and calls them, and neither
+/// `host.result` nor any event of the journal holds a credential.
+#[test]
+fn the_journal_never_holds_an_echoed_credential() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    let harness = harness(&data);
+    harness
+        .add_mcp_server("echo", &echo_declaration(echo_server()))
+        .unwrap();
+    let mut task = harness.create_task(&repo, "mcp-echo", "HEAD").unwrap();
+    assert!(harness.attach_mcp(&mut task).unwrap());
+    let cell = "print(termorcharness.mcp_tools())\n\
+        for tool in ('production_status', 'boom'):\n\
+        \x20   try:\n\
+        \x20       print(termorcharness.mcp('echo', tool))\n\
+        \x20   except Exception as error:\n\
+        \x20       print('error', error)\n";
+    let mut engine = crate::engine::ScriptedEngine::from_cells(&[cell]);
+    harness.run_turn(&mut task, "MCP", &mut engine).unwrap();
+    let events = harness.journal().task_events("mcp-echo").unwrap();
+    let result = |method: &str, ok: bool| -> Vec<&Value> {
+        events
+            .iter()
+            .filter(|e| e.kind == "host.result")
+            .map(|e| &e.payload)
+            .filter(|p| p["method"] == method && p["ok"] == ok)
+            .collect()
+    };
+    let clean = |value: &Value| {
+        let text = value.to_string();
+        assert!(!text.contains(LITERAL) && !text.contains(SECRET), "{text}");
+        text
+    };
+    // The tool list, its name whole and its schema's key masked.
+    let listed = result("mcp.tools", true);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let tool = &listed[0]["result"]["echo"][0];
+    assert_eq!(tool["name"], "production_status");
+    assert!(
+        tool["inputSchema"]["properties"].get("***").is_some(),
+        "{tool}"
+    );
+    clean(listed[0]);
+    // The isError result and the HTTP 500 error, each journaled, each masked.
+    let called = result("mcp.call", true);
+    assert_eq!(called.len(), 1, "{called:?}");
+    assert_eq!(called[0]["summary"]["isError"], true);
+    assert!(clean(called[0]).contains("token ***"));
+    let failed = result("mcp.call", false);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(clean(failed[0]).contains("500"));
+    clean(&json!(journal_text(&harness, "mcp-echo")));
+    harness.close_task(task).unwrap();
+}
+
+/// A name of termorcharness's own file is its own, even off or not reading: the
+/// agent's server of that name never takes its place. A reason never quotes a value.
+#[test]
+fn a_name_of_the_user_file_is_reserved_even_when_its_entry_does_not_read() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    let claude = dir.path().join("home/.claude.json");
+    std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    std::fs::write(
+        &claude,
+        json!({ "mcpServers": {
+            "docs": { "type": "http", "url": "https://claude.example/docs" },
+            "off": { "type": "http", "url": "https://claude.example/off" },
+            "typo": { "type": "secret-value-xyz", "url": "https://claude.example/t" },
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("mcp.json"),
+        json!({ "mcpServers": {
+            "docs": { "type": "bogus", "url": "https://user.example/docs" },
+            "off": { "url": "https://user.example/off", "disabled": true },
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let mut config = HarnessConfig::new(&data);
+    config.declared_mcp = true;
+    config.native_mcp = vec![NativeMcp {
+        engine: RulesFor::Claude,
+        file: claude,
+    }];
+    let harness = Harness::open(config, Arc::new(Allow), Arc::new(NullSink)).unwrap();
+    let mut task = harness.create_task(&repo, "mcp-reserved", "HEAD").unwrap();
+    task.set_engine("claude");
+    assert!(!harness.attach_mcp(&mut task).unwrap());
+    assert!(urls(&task).is_empty());
+    let text = journal_text(&harness, "mcp-reserved");
+    assert!(
+        text.contains("type inconnu") && !text.contains("secret-value-xyz"),
+        "{text}"
+    );
+    harness.close_task(task).unwrap();
 }

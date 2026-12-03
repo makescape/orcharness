@@ -104,14 +104,9 @@ Not when the model or the permission mode changes: both come with the first mess
 | Claude Code (bridge or `claude -p`) | task, the process and its `initialize`, the sign-in check (read from that answer, else `claude auth status`) | the user message |
 | ACP agents | task, the agent's process, `initialize`, `session/new` | model and mode of the session, `session/prompt` |
 | OpenRouter and OpenAI-compatible instances (API) | task, the key read from the vault, the model catalog | the HTTPS request: there is no process and no session to start, and no request is made with the key before the message |
-| OpenCode (native driver) | **nothing: `harness_prepare` is refused** | everything, as before |
 
-OpenCode's native driver is the one engine not prepared. Connecting it creates a session on OpenCode's own server
-(the user's, possibly on another machine) and records it for the task (`native-opencode/sessions`); a prepared task
-that got no message would leave that session there, which the harness has no tested way to remove, and its tools run
-outside the kernel and the sandbox. The refusal says so (« ne se prépare pas d’avance »); `harness_start` then starts
-it cold as before. Preparing it would take removing the remote session and its record when a prepared task is
-released, verified against a real OpenCode, which this machine does not have.
+OpenCode is prepared as an ACP agent since 01/12/2026. Its former native driver, which opened its session on
+OpenCode's own server and was refused here (« ne se prépare pas d’avance »), is removed.
 
 ## The call
 
@@ -135,7 +130,7 @@ Then `harness_start` with the same `taskId` and its message, exactly as before. 
 A new method, not an optional message on `harness_start`: an older harness would read a `harness_start` without
 `consigne` as an invalid call or, worse, a newer client could not tell a prepared task from a started one in the
 answer. With a method of its own, an older harness answers « méthode inconnue » and the client goes on as before;
-`harness_status` announces it (`prepareProtocol: 1`), `server_methods` lists it. `PROTOCOL_VERSION` stays 1: an
+`harness_status` announces it (`prepareProtocol: 1`), `server_methods` lists it. No `PROTOCOL_VERSION` bump: an
 addition. It starts work (`STARTS_WORK`): refused while a shutdown is reserved.
 
 When to call it: when a session opens, and again when the folder, the engine or the instance changes, each time with a

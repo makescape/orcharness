@@ -1,6 +1,6 @@
 //! A session on a provider instance: which one, checked ready, and what its engine
 //! runs as (`engines::EngineIdentity`). The window names the instance (`instance` of
-//! `harness_start` and `harness_resume`), or an older window its account, which maps to
+//! `harness_start` and `harness_resume`), or a client its account, which maps to
 //! its instance ([`super::instance_of`]). An instance that is not ready is refused with
 //! its reason, never replaced by another identity.
 use super::model::{AuthMethod, Availability, Home, Instance, InstanceId};
@@ -25,6 +25,9 @@ pub struct Bound {
     pub entry: Instance,
     /// Its own home, for an instance that is not an account of the engine's book.
     pub home: Option<PathBuf>,
+    /// Bound by default, nothing named: its default account may run on the CLI's login
+    /// while it has none of its own (`EngineIdentity::cli_fallback`).
+    pub cli_fallback: bool,
 }
 
 impl Bound {
@@ -79,6 +82,7 @@ impl Bound {
             home: self.home.clone(),
             secret_env: SecretEnv::new(secret_env),
             endpoint: api.map(|api| api.endpoint),
+            cli_fallback: self.cli_fallback,
         };
         Ok((identity, resolved))
     }
@@ -179,6 +183,7 @@ pub(super) fn bind_entry(
         account,
         entry,
         home,
+        cli_fallback: false,
     })
 }
 
@@ -189,7 +194,11 @@ pub fn bind_default(data_dir: &Path, engine: EngineChoice) -> Result<Bound, Stri
     let book = store::load(data_dir)?;
     let id = InstanceId::default_of(engine.id());
     let entry = entry_of(&book, engine, &id)?;
-    bind_entry(data_dir, engine, id, entry)
+    let bound = bind_entry(data_dir, engine, id, entry)?;
+    Ok(Bound {
+        cli_fallback: bound.account.is_default() && bound.home.is_none(),
+        ..bound
+    })
 }
 
 impl HarnessHost {
@@ -329,6 +338,28 @@ mod tests {
         EngineChoice::parse("claude").unwrap()
     }
 
+    /// Only a binding where nothing was named may run the default account on the CLI's
+    /// login; an instance or an account named, the default one included, never does.
+    #[test]
+    fn only_an_unnamed_default_binding_falls_back_on_the_cli_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().to_path_buf());
+        let named = host
+            .bind_instance(
+                claude(),
+                Some(&InstanceId::default_of("claude")),
+                &AccountId::default(),
+            )
+            .unwrap();
+        let by_account = host
+            .bind_instance(claude(), None, &AccountId::default())
+            .unwrap();
+        let unnamed = bind_default(dir.path(), claude()).unwrap();
+        let fallback = |bound: &Bound| bound.identity(dir.path()).unwrap().0.cli_fallback;
+        assert!(!fallback(&named) && !fallback(&by_account));
+        assert!(fallback(&unnamed));
+    }
+
     #[test]
     fn an_api_key_instance_runs_in_its_own_home_with_its_key() {
         let (dir, host, id) = host_with_key();
@@ -445,6 +476,7 @@ mod tests {
                         request_review: false,
                         consigne: "x".into(),
                         attachments: Vec::new(),
+                        images: Vec::new(),
                         model: None,
                         permission_mode: None,
                     },
@@ -456,7 +488,7 @@ mod tests {
         }
     }
 
-    /// An older window names an account: its instance, as before.
+    /// A client that names an account gets its instance.
     #[test]
     fn an_account_binds_to_its_own_instance() {
         let (_dir, host, _) = host_with_key();

@@ -57,6 +57,7 @@ impl Harness {
             Ok(None) => {}
         }
         self.delete_runtime(task_id)?;
+        self.delete_native_sessions(task_id, &events)?;
         self.forget_secrets(task_id);
         let data = &self.config.data_dir;
         let worktree = data.join("worktrees").join(task_id);
@@ -91,6 +92,7 @@ impl Harness {
             data.join("scratch").join(task_id),
             data.join("index").join("cookies").join(task_id),
             data.join("runtime-context").join(task_id),
+            self.kernel_state_dir(task_id),
         ] {
             remove_dir(&dir)?;
         }
@@ -174,6 +176,7 @@ mod tests {
             data.join("worktrees").join(task),
             data.join("repos").join(task),
             data.join("scratch").join(task),
+            data.join("kernel-state").join(task),
             data.join("transcripts").join(format!("{task}.jsonl")),
         ]
         .into_iter()
@@ -192,9 +195,14 @@ mod tests {
         let repo = repo(dir.path());
         let harness = harness(dir.path());
         let mut task = harness.create_task(&repo, "gone-1", "HEAD").unwrap();
-        let mut engine = ScriptedEngine::from_cells(&["open('b.txt', 'w').write('b')"]);
+        // A variable: the kernel's snapshot is one of the task's traces.
+        let mut engine = ScriptedEngine::from_cells(&["kept = open('b.txt', 'w').write('b')"]);
         harness.run_turn(&mut task, "First", &mut engine).unwrap();
         harness.close_task(task).unwrap();
+        assert!(dir
+            .path()
+            .join("data/kernel-state/gone-1/snapshot")
+            .is_file());
         let reference = "refs/termorcharness/checkpoints/gone-1";
         assert!(git(&repo, &["for-each-ref", reference]).contains(reference));
 

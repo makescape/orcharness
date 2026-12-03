@@ -12,6 +12,10 @@ mod config;
 mod refusal;
 mod release;
 
+#[cfg(all(test, unix))]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
+
 pub use catalog::MODEL_CATALOG_FILE;
 pub use config::{
     CodexConfig, Gateway, Mode, API_KEY_ENV, DISABLED_FEATURES, OPENROUTER_BASE_URL,

@@ -1,12 +1,12 @@
 //! The harness surface, one call by its method name (`termorcharness_rpc::METHODS`): for
-//! `termorcharness-server` and `termorcharnessd` as one line of JSON, and for the window's own harness
-//! through its one Tauri command `harness_call`. The console sends the same names and
-//! fields wherever the harness runs. `subscribe` belongs to the connection, not here.
+//! `termorcharness-server` and `termorcharnessd` as one line of JSON, and for a client that
+//! embeds the harness through its one call `harness_call`. A client sends the same names
+//! and fields wherever the harness runs. `subscribe` belongs to the connection, not here.
 use crate::api::{
     answer, checkpoint, digests, dir_path, file_path, folder, project_path, task_id, turn,
     JournalEventView,
 };
-use crate::attachments::{AttachmentInput, RequestIdentity, Turn};
+use crate::attachments::{AttachmentInput, ImageInput, RequestIdentity, Turn};
 use crate::engines::EngineChoice;
 use crate::logins::{account_id, email};
 use crate::workspace::Placement;
@@ -42,7 +42,11 @@ struct TurnFields {
     #[serde(default)]
     request_review: bool,
     consigne: String,
+    #[serde(deserialize_with = "attachment_list")]
     attachments: Vec<AttachmentInput>,
+    /// Optional: an older client sends none.
+    #[serde(default, deserialize_with = "image_list")]
+    images: Vec<ImageInput>,
     model: Option<String>,
     effort: Option<String>,
     fast: Option<String>,
@@ -55,6 +59,7 @@ impl TurnFields {
         turn(
             self.consigne,
             self.attachments,
+            self.images,
             self.model,
             self.effort,
             self.fast,
@@ -81,7 +86,122 @@ fn refuse_plan(mode: Option<PermissionMode>) -> Result<(), String> {
 const REMOTE: bool = termorcharness_sandbox::HOST_BUILD;
 
 fn args<T: DeserializeOwned>(params: Value) -> Result<T, String> {
-    serde_json::from_value(params).map_err(|e| format!("paramètres invalides : {e}"))
+    serde_json::from_value(params).map_err(invalid_params)
+}
+
+/// What a client is told of parameters that do not parse: the kind of error and what was
+/// expected, never what it sent. Serde quotes the value it could not read (a string, an
+/// unknown variant or field between backticks, a number); none of it is kept.
+pub(crate) fn invalid_params(error: serde_json::Error) -> String {
+    let text = error.to_string();
+    // What Serde expected comes last and names our types; the client's value comes before.
+    let expected = || {
+        text.rsplit_once(", expected ")
+            .map(|(_, expected)| expected.replace('`', ""))
+            .unwrap_or_default()
+    };
+    let detail = if let Some(rest) = text.strip_prefix("invalid type: ") {
+        // Serde's own word for what it got (`string`, `map`…), never the value.
+        let got = rest.split([' ', ',']).next().unwrap_or_default();
+        format!("type invalide ({got} au lieu de : {})", expected())
+    } else if text.starts_with("invalid value: ") {
+        format!("valeur invalide (attendu : {})", expected())
+    } else if text.starts_with("unknown variant ") {
+        format!("variante inconnue (attendu : {})", expected())
+    } else if text.starts_with("unknown field ") {
+        format!("champ inconnu (attendu : {})", expected())
+    } else if text.starts_with("invalid length ") {
+        format!("longueur invalide (attendu : {})", expected())
+    } else if let Some(field) = text.strip_prefix("missing field `") {
+        // A field of ours, by its name.
+        format!("champ manquant : {}", field.trim_end_matches('`'))
+    } else if text.contains(['`', '"']) {
+        "illisibles".to_owned()
+    } else {
+        // Our own messages (`image_list`, `attachment_list`), which quote nothing.
+        text
+    };
+    format!("paramètres invalides : {detail}")
+}
+
+/// The elements of a list of objects (`images`, `attachments`), each checked by itself so that
+/// an error names the element and the property, and never what the client sent.
+fn objects<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+    field: &str,
+) -> Result<Vec<serde_json::Map<String, Value>>, D::Error> {
+    use serde::de::Error;
+    let Value::Array(items) = Value::deserialize(deserializer)? else {
+        return Err(D::Error::custom(format!(
+            "{field} : une liste est attendue"
+        )));
+    };
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| match item {
+            Value::Object(object) => Ok(object),
+            _ => Err(D::Error::custom(format!(
+                "{field}[{index}] : un objet {{ name, content }} est attendu"
+            ))),
+        })
+        .collect()
+}
+
+/// A string property of an element of [`objects`]; `None` when absent or null.
+fn text<E: serde::de::Error>(
+    object: &mut serde_json::Map<String, Value>,
+    at: &str,
+    property: &str,
+) -> Result<Option<String>, E> {
+    match object.remove(property) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text)),
+        Some(_) => Err(E::custom(format!(
+            "{at}.{property} : une chaîne est attendue"
+        ))),
+    }
+}
+
+/// `attachments` as a list of `{ name, content }`, both strings.
+fn attachment_list<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<AttachmentInput>, D::Error> {
+    use serde::de::Error;
+    objects(deserializer, "attachments")?
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut object)| {
+            let at = format!("attachments[{index}]");
+            let missing = |property: &str| {
+                D::Error::custom(format!("{at}.{property} : une chaîne est attendue"))
+            };
+            Ok(AttachmentInput {
+                name: text(&mut object, &at, "name")?.ok_or_else(|| missing("name"))?,
+                content: text(&mut object, &at, "content")?.ok_or_else(|| missing("content"))?,
+            })
+        })
+        .collect()
+}
+
+/// `images` as a list of `{ name?, content }`, strings.
+fn image_list<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<ImageInput>, D::Error> {
+    use serde::de::Error;
+    objects(deserializer, "images")?
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut object)| {
+            let at = format!("images[{index}]");
+            Ok(ImageInput {
+                name: text(&mut object, &at, "name")?,
+                content: text(&mut object, &at, "content")?.ok_or_else(|| {
+                    D::Error::custom(format!("{at}.content : une chaîne est attendue"))
+                })?,
+            })
+        })
+        .collect()
 }
 
 fn json(value: impl Serialize) -> Result<Value, String> {
@@ -102,19 +222,48 @@ pub(crate) fn request_identity(
         .as_str()
         .filter(|key| !key.is_empty() && key.len() <= 256)
         .ok_or("clé d’idempotence invalide : 1 à 256 octets attendus")?;
-    let mut request = params.clone();
-    request
-        .as_object_mut()
-        .ok_or("paramètres invalides")?
-        .remove("idempotencyKey");
-    let mut request_hash = Sha256::new();
-    request_hash.update(method.as_bytes());
-    request_hash.update([0]);
-    request_hash.update(serde_json::to_vec(&request).map_err(|error| error.to_string())?);
+    let request = params.as_object().ok_or("paramètres invalides")?;
+    let mut request_hash = Hashing(Sha256::new());
+    request_hash.0.update(method.as_bytes());
+    request_hash.0.update([0]);
+    // The request without its key, serialized straight into the hash: the same bytes as
+    // `to_vec` of a copy without it, so earlier digests still match, and no copy of a
+    // message's files or images is made.
+    serde_json::to_writer(&mut request_hash, &WithoutKey(request))
+        .map_err(|error| error.to_string())?;
     Ok(Some(RequestIdentity {
         key_digest: format!("{:x}", Sha256::digest(key.as_bytes())),
-        request_digest: format!("{:x}", request_hash.finalize()),
+        request_digest: format!("{:x}", request_hash.0.finalize()),
     }))
+}
+
+/// A request's fields but `idempotencyKey`, in their order ([`request_identity`]).
+struct WithoutKey<'a>(&'a serde_json::Map<String, Value>);
+
+impl Serialize for WithoutKey<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let fields = self.0.iter().filter(|(name, _)| *name != "idempotencyKey");
+        let mut map = serializer.serialize_map(Some(fields.clone().count()))?;
+        for (name, value) in fields {
+            map.serialize_entry(name, value)?;
+        }
+        map.end()
+    }
+}
+
+/// Bytes written straight into a SHA-256.
+struct Hashing(Sha256);
+
+impl std::io::Write for Hashing {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn previous_resume(
@@ -167,15 +316,15 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 task_id: String,
                 repo: String,
                 engine: String,
-                /// Absent from an older window: the default account.
+                /// Absent (termorcli omits it): the default account.
                 #[serde(default)]
                 account: Option<String>,
-                /// The provider instance, which wins over `account`; absent from an older window.
+                /// The provider instance, which wins over `account`; termorcli omits it.
                 #[serde(default)]
                 instance: Option<String>,
                 placement: Placement,
                 permission_mode: PermissionMode,
-                /// Workers on (mode dev `workers`); absent from an older window.
+                /// Workers on (mode dev `workers`); termorcli omits it.
                 #[serde(default)]
                 workers: bool,
                 system: Option<String>,
@@ -208,14 +357,14 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
         "harness_prepare" => {
             let call: termorcharness_rpc::session::Prepare = args(params)?;
             let mode: PermissionMode = serde_json::from_value(Value::String(call.permission_mode))
-                .map_err(|e| format!("paramètres invalides : {e}"))?;
-            let placement: Placement = serde_json::from_value(Value::String(call.placement))
-                .map_err(|e| format!("paramètres invalides : {e}"))?;
+                .map_err(invalid_params)?;
+            let placement: Placement =
+                serde_json::from_value(Value::String(call.placement)).map_err(invalid_params)?;
             let runtime = call
                 .runtime
                 .map(serde_json::from_value)
                 .transpose()
-                .map_err(|e| format!("paramètres invalides : {e}"))?;
+                .map_err(invalid_params)?;
             refuse_plan(Some(mode))?;
             json(host.prepare(
                 task_id(&call.task_id)?,
@@ -235,17 +384,6 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
         "harness_apply_changes" => {
             let call: TaskCall = args(params)?;
             json(host.apply_changes(&task_id(&call.task_id)?)?)
-        }
-        "harness_plan_assembly" => {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Call {
-                task_id: String,
-                #[serde(flatten)]
-                action: crate::assembly::AssemblyAction,
-            }
-            let call: Call = args(params)?;
-            json(host.plan_assembly(&task_id(&call.task_id)?, call.action)?)
         }
         "harness_restore_checkpoint" => {
             let call: CheckpointCall = args(params)?;
@@ -286,6 +424,11 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             let identity = request_identity(method, &params)?;
             let call: Call = args(params)?;
             let task = task_id(&call.task_id)?;
+            // Before a replay: a stored success of an engine absent from this build is stale.
+            host.ready_ref()?
+                .harness
+                .refuse_standby(&task)
+                .map_err(|e| e.to_string())?;
             if let Some(identity) = &identity {
                 if let Some((response, true)) = previous_resume(host, &task, identity)? {
                     return Ok(response);
@@ -300,27 +443,20 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             let instance = instance_id(call.instance.as_deref())?;
             let turn = call.turn.into_turn()?;
             if let Some(identity) = identity {
-                host.resume_with_quota_fallback_keyed(
+                host.resume_keyed(
                     task.clone(),
                     engine,
                     account,
                     instance,
                     turn,
                     call.workers,
-                    &identity,
+                    Some(&identity),
                 )?;
                 let (response, _) = previous_resume(host, &task, &identity)?
                     .ok_or("admission de reprise absente du journal")?;
                 Ok(response)
             } else {
-                json(host.resume_with_quota_fallback(
-                    task,
-                    engine,
-                    account,
-                    instance,
-                    turn,
-                    call.workers,
-                )?)
+                json(host.resume(task, engine, account, instance, turn, call.workers)?)
             }
         }
         "harness_send" => {
@@ -346,10 +482,8 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             }
             let turn = call.turn.into_turn()?;
             match identity {
-                Some(identity) => {
-                    json(host.send_with_quota_fallback_keyed(&task, turn, &identity)?)
-                }
-                None => json(host.send_with_quota_fallback(&task, turn)?),
+                Some(identity) => json(host.send_keyed(&task, turn, &identity)?),
+                None => json(host.send(&task, turn)?),
             }
         }
         "harness_interrupt" => {
@@ -440,35 +574,6 @@ fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Strin
             }
             let call: Call = args(params)?;
             host.driver_enable(&call.driver, call.enabled)
-        }
-        "harness_opencode_questions" => {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Call {
-                task_id: String,
-            }
-            let call: Call = args(params)?;
-            json(host.opencode_questions(&call.task_id)?)
-        }
-        "harness_opencode_question_reply" => {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Call {
-                task_id: String,
-                form_id: String,
-                answer: Option<Value>,
-            }
-            let call: Call = args(params)?;
-            json(host.opencode_question_reply(&call.task_id, &call.form_id, call.answer)?)
-        }
-        "harness_opencode_settings" => json(host.opencode_settings()?),
-        "harness_opencode_settings_save" => {
-            #[derive(Deserialize)]
-            struct Call {
-                update: crate::opencode_native::settings::Update,
-            }
-            let call: Call = args(params)?;
-            json(host.opencode_settings_save(call.update)?)
         }
         "harness_model_catalog" => {
             #[derive(Deserialize)]
@@ -746,7 +851,8 @@ fn accounts(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
         "harness_install_codex" => json(host.install_codex(|_, _| {})?),
         "harness_install_cancel" => json(host.cancel_install()?),
         // The login stays on the machine: the window relays its link and its code.
-        // ChatGPT answers on the machine's localhost, out of the window's reach.
+        // ChatGPT answers on the machine's localhost, out of the window's reach, except
+        // by device code on Linux, whose URL and code the window reads.
         "harness_login" => {
             #[derive(Deserialize)]
             struct Call {
@@ -767,6 +873,10 @@ fn accounts(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
         "harness_login_url" => {
             let call: Provider = args(params)?;
             json(host.login_url(&call.provider, &call.account()?)?)
+        }
+        "harness_login_device_code" => {
+            let call: Provider = args(params)?;
+            json(host.login_device_code(&call.provider, &call.account()?)?)
         }
         "harness_login_code" => {
             #[derive(Deserialize)]
@@ -789,19 +899,6 @@ fn accounts(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
         }
         other => Err(format!("méthode inconnue : {other}")),
     }
-}
-
-/// A legacy account command, as the generic one with its engine in the parameters. The
-/// former names and their engine are in the method table (`termorcharness_rpc::methods`).
-fn legacy_accounts(method: &str, params: Value) -> Option<(&'static str, Value)> {
-    let (generic, legacy) = termorcharness_rpc::methods::by_legacy_name(method)?;
-    let (engine, generic) = (legacy.engine, generic.name);
-    let mut params = match params {
-        Value::Object(fields) => fields,
-        _ => serde_json::Map::new(),
-    };
-    params.insert("engine".into(), Value::from(engine));
-    Some((generic, Value::Object(params)))
 }
 
 /// The accounts of an engine that has several (`has_accounts`), named by its id.
@@ -918,69 +1015,6 @@ pub(crate) fn dispatch_client(
     }
 }
 
-fn worker_review(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
-    match method {
-        "harness_review_remark" => {
-            use termorcharness_core::harness::review_loop::Anchor;
-            use termorcharness_rpc::orchestration_review::{ReviewAnchor, ReviewRemark};
-            let call: ReviewRemark = args(params)?;
-            let anchor = match call.anchor {
-                ReviewAnchor::Message { seq } => Anchor::Message { seq },
-                ReviewAnchor::Diff {
-                    checkpoint,
-                    path,
-                    line,
-                } => Anchor::Diff {
-                    checkpoint,
-                    path,
-                    line,
-                },
-            };
-            host.ready_ref()?
-                .harness
-                .add_worker_remark(&task_id(&call.task_id)?, anchor, &call.text)
-                .map_err(|error| error.to_string())
-        }
-        _ => unreachable!("dispatch only passes worker review methods"),
-    }
-}
-
-fn budgets(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
-    let ready = host.ready_ref()?;
-    let pool = match method {
-        "harness_budget_pool" => {
-            let call: TaskCall = args(params)?;
-            ready.harness.coordinator_pool(&task_id(&call.task_id)?)
-        }
-        "harness_budget_set" => {
-            let call: termorcharness_rpc::budget::BudgetSet = args(params)?;
-            if !call.shared {
-                return Err("Choisis le budget partagé du coordinateur".into());
-            }
-            let task = task_id(&call.task_id)?;
-            let _sessions = host.sessions()?;
-            host.refuse_held(&task)?;
-            ready.harness.set_coordinator_pool(
-                &task,
-                termorcharness_core::harness::Budget {
-                    tokens: call.tokens,
-                    usd: call.usd,
-                },
-            )
-        }
-        _ => unreachable!("dispatch only passes budget methods"),
-    }
-    .map_err(|error| error.to_string())?;
-    json(termorcharness_rpc::budget::PoolView {
-        tokens: pool.budget.tokens,
-        usd: pool.budget.usd,
-        known_tokens: pool.known_tokens,
-        known_usd: pool.known_usd,
-        tokens_complete: pool.tokens_complete,
-        usd_complete: pool.usd_complete,
-    })
-}
-
 fn systems(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
     match method {
         "harness_system_import" => {
@@ -1000,44 +1034,6 @@ fn systems(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Str
     }
 }
 
-fn worker_projects(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
-    match method {
-        "harness_worker_projects" => json(
-            host.ready_ref()?
-                .harness
-                .worker_projects()
-                .map_err(|error| error.to_string())?,
-        ),
-        "harness_worker_project_allow" => {
-            #[derive(serde::Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Allow {
-                path: String,
-                mode: String,
-            }
-            let call: Allow = args(params)?;
-            let mode = termorcharness_core::permissions::PermissionMode::parse(&call.mode)
-                .ok_or_else(|| "Mode de permission inconnu".to_owned())?;
-            let path = dir_path(&call.path)?;
-            json(
-                host.ready_ref()?
-                    .harness
-                    .allow_worker_project(std::path::Path::new(&path), mode)
-                    .map_err(|error| error.to_string())?,
-            )
-        }
-        "harness_worker_project_revoke" => {
-            let call: termorcharness_rpc::systems::SystemRef = args(params)?;
-            host.ready_ref()?
-                .harness
-                .revoke_worker_project(&call.id)
-                .map_err(|error| error.to_string())?;
-            Ok(Value::Null)
-        }
-        _ => unreachable!("dispatch only passes worker project methods"),
-    }
-}
-
 pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
     // Reads may own SQLite statements or start account helpers too: drain them
     // before closing the journal. Reset alone reserves admission exclusively.
@@ -1051,23 +1047,14 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
     };
     match method {
         "harness_factory_reset" => factory_reset(host, method, params),
-        "harness_budget_pool" | "harness_budget_set" => budgets(host, method, params),
-        "harness_review_remark" => worker_review(host, method, params),
         "harness_system_import"
         | "harness_systems"
         | "harness_system_inspect"
         | "harness_system_revoke" => systems(host, method, params),
-        "harness_worker_projects"
-        | "harness_worker_project_allow"
-        | "harness_worker_project_revoke" => worker_projects(host, method, params),
         "harness_status"
         | "harness_kernels"
         | "harness_activity"
         | "harness_usage_summary"
-        | "harness_opencode_questions"
-        | "harness_opencode_question_reply"
-        | "harness_opencode_settings"
-        | "harness_opencode_settings_save"
         | "harness_engines"
         | "harness_driver_enable"
         | "harness_provider_instances"
@@ -1101,7 +1088,6 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_delete"
         | "harness_answer"
         | "harness_apply_changes"
-        | "harness_plan_assembly"
         | "harness_restore_checkpoint"
         | "harness_fork_task" => sessions(host, method, params),
         "harness_account"
@@ -1109,6 +1095,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_install_cancel"
         | "harness_login"
         | "harness_login_url"
+        | "harness_login_device_code"
         | "harness_login_code"
         | "harness_login_cancel"
         | "harness_logout" => accounts(host, method, params),
@@ -1141,10 +1128,6 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         // change published or replayed on its project (`modules`).
         "harness_flags"
         | "harness_flag_set"
-        | "harness_quota_fallbacks"
-        | "harness_quota_fallbacks_save"
-        | "harness_schedules"
-        | "harness_schedules_save"
         | "harness_secret_identities"
         | "harness_secret_identities_save"
         | "harness_secret_value_set"
@@ -1152,10 +1135,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_provider_endpoint_add"
         | "harness_publish_changes"
         | "harness_rebase_task" => crate::modules::rpc(host, method, params),
-        other => match legacy_accounts(other, params) {
-            Some((generic, params)) => engine_accounts(host, generic, params),
-            None => Err(format!("méthode inconnue : {other}")),
-        },
+        other => Err(format!("méthode inconnue : {other}")),
     }
 }
 
@@ -1192,6 +1172,70 @@ mod tests {
         assert!(request_identity("harness_send", &changed).is_err());
     }
 
+    /// A resume of an agy task replayed by its key in a build without agy is refused, never
+    /// answered with the success stored before the engine left this build.
+    #[cfg(not(feature = "agy"))]
+    #[test]
+    fn a_replayed_resume_of_an_agy_task_is_refused_without_the_feature() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::HarnessHost::open(dir.path().join("data"));
+        let params = json!({
+            "taskId": "desk-agy-1", "engine": "agy", "consigne": "suite", "attachments": [],
+            "idempotencyKey": "client-key",
+        });
+        let identity = request_identity("harness_resume", &params)
+            .unwrap()
+            .unwrap();
+        let journal = host.ready_ref().unwrap().harness.journal();
+        let task = "desk-agy-1";
+        let events = [
+            ("task.created", json!({ "repo": dir.path() })),
+            ("engine.agy.usage", json!({})),
+            (
+                "turn.queued_by_user",
+                json!({
+                    "idempotencyKeyDigest": identity.key_digest,
+                    "requestDigest": identity.request_digest,
+                    "admissionId": "a1",
+                    "idempotentResponse": { "taskId": task, "state": "starting" },
+                }),
+            ),
+            ("turn.started", json!({ "admissionId": "a1" })),
+        ];
+        for (kind, payload) in events {
+            journal.append(task, Some(1), kind, payload).unwrap();
+        }
+        let refused = dispatch(&host, "harness_resume", params).unwrap_err();
+        assert!(
+            refused.contains("Antigravity (agy), en veille"),
+            "{refused}"
+        );
+    }
+
+    /// The digest of a keyed request is the one earlier hosts journaled (the request without
+    /// its key, serialized as a whole): a retry across an update is still recognized.
+    #[test]
+    fn a_keyed_request_digest_is_unchanged_by_hashing_it_in_one_pass() {
+        let params = json!({
+            "taskId": "c", "consigne": "Regarde", "attachments": [{"name":"a","content":"data:"}],
+            "images": [{"content":"data:image/png;base64,AAAA"}], "model": null,
+            "idempotencyKey": "client-key", "runtime": {"z": 1, "a": [1, 2]},
+        });
+        let mut request = params.clone();
+        request.as_object_mut().unwrap().remove("idempotencyKey");
+        let mut earlier = Sha256::new();
+        earlier.update(b"harness_send");
+        earlier.update([0]);
+        earlier.update(serde_json::to_vec(&request).unwrap());
+        assert_eq!(
+            request_identity("harness_send", &params)
+                .unwrap()
+                .unwrap()
+                .request_digest,
+            format!("{:x}", earlier.finalize())
+        );
+    }
+
     #[test]
     fn turn_fields_read_the_names_of_the_console() {
         let fields: TurnFields = args(json!({
@@ -1200,6 +1244,159 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(fields.permission_mode, Some(PermissionMode::Auto));
+    }
+
+    /// `images` is optional (an older client sends none) and checked once, here: a type that
+    /// is not an image, bytes that are not one, an oversized one or too many refuse the
+    /// message, in French, before anything is admitted.
+    #[test]
+    fn images_of_a_message_are_checked_at_the_rpc_boundary() {
+        let png = crate::attachments::tests::png_url(64, 48);
+        let send = |images: Value| {
+            dispatch(
+                &HarnessHost::unavailable("harness indisponible"),
+                "harness_send",
+                json!({"taskId":"desk-img", "consigne":"Regarde", "attachments":[], "images": images}),
+            )
+        };
+        let refused = |images: Value| send(images).unwrap_err();
+        let text = refused(json!([{ "content": "data:text/plain;base64,aGk=" }]));
+        assert_eq!(
+            text,
+            "images[0] refusée : type non pris en charge (PNG, JPEG, GIF ou WebP attendu)"
+        );
+        let text =
+            refused(json!([{ "name": "faux.png", "content": "data:image/png;base64,aGk=" }]));
+        assert!(
+            text.starts_with("images[0] refusée : ce n’est pas une image"),
+            "{text}"
+        );
+        let wide = crate::attachments::tests::png_url(4000, 10);
+        let text = refused(json!([{ "content": wide }]));
+        assert!(text.contains("4000x10 px, au-delà de 3000 px"), "{text}");
+        let heavy = format!(
+            "data:image/png;base64,{}",
+            "A".repeat(termorcharness_core::image::MAX_USER_IMAGE_BYTES / 3 * 4 + 8)
+        );
+        let text = refused(json!([{ "content": heavy }]));
+        assert!(text.contains("refusée : plus de"), "{text}");
+        let many: Vec<Value> = (0..11).map(|_| json!({ "content": png })).collect();
+        assert_eq!(refused(json!(many)), "10 images au plus par message");
+
+        // Valid, and without `images` at all: the turn is built and only then the missing
+        // harness answers.
+        let fields: TurnFields = args(json!({
+            "consigne": "", "attachments": [], "images": [{ "name": "capture.png", "content": png }],
+        }))
+        .unwrap();
+        let turn = fields.into_turn().unwrap();
+        assert_eq!((turn.consigne.as_str(), turn.images.len()), ("", 1));
+        assert_eq!(turn.images[0].label, "capture.png");
+        let fields: TurnFields = args(json!({ "consigne": "Bonjour", "attachments": [] })).unwrap();
+        assert!(fields.into_turn().unwrap().images.is_empty());
+    }
+
+    /// An RPC error never sends back what the client sent: whatever the field and however
+    /// Serde would quote it, the error says what was expected and where, never the value.
+    /// `images` and `attachments` name the element and the property; a client's MIME type is
+    /// never repeated.
+    #[test]
+    fn an_rpc_error_never_echoes_client_data() {
+        let secret = "SECRETBYTES".repeat(100);
+        let payload = format!("data:image/png;base64,{secret}");
+        let send = |params: Value| {
+            dispatch(
+                &HarnessHost::unavailable("harness indisponible"),
+                "harness_send",
+                params,
+            )
+            .unwrap_err()
+        };
+        let base = || json!({"taskId":"desk-img", "consigne":"Regarde", "attachments":[]});
+        let with = |field: &str, value: Value| {
+            let mut params = base();
+            params[field] = value;
+            send(params)
+        };
+        for (field, value) in [
+            ("permissionMode", json!(payload)),
+            ("permissionMode", json!("x".repeat(5000))),
+            ("model", json!([payload])),
+            ("model", json!({ payload.as_str(): 1 })),
+            ("runtime", json!({ payload.as_str(): 1 })),
+            ("consigne", json!(7)),
+            ("images", json!(payload)),
+            ("images", json!([payload])),
+            ("images", json!([{ "content": 7, "name": payload }])),
+            (
+                "images",
+                json!([{ "content": format!("data:{secret};base64,AAAA") }]),
+            ),
+            (
+                "images",
+                json!([{ "content": "data:text/plain;base64,aGk=" }]),
+            ),
+            ("attachments", json!(payload)),
+            (
+                "attachments",
+                json!([{ "name": "a", "content": [payload] }]),
+            ),
+            // Swapped: both strings, so only decoding sees it.
+            (
+                "attachments",
+                json!([{ "name": payload, "content": "a.txt" }]),
+            ),
+            ("model", json!(payload)),
+            ("effort", json!(format!("{secret} high"))),
+        ] {
+            let error = with(field, value);
+            assert!(!error.contains("SECRET"), "{field}: {error}");
+            assert!(!error.contains("xxxxx"), "{field}: {error}");
+            assert!(!error.contains("text/plain"), "{field}: {error}");
+            assert!(!error.contains('`'), "{field}: {error}");
+            assert!(error.len() < 300, "{field}: {error}");
+        }
+        assert_eq!(
+            with("permissionMode", json!(payload)),
+            "paramètres invalides : variante inconnue (attendu : one of plan, ask, auto, full)"
+        );
+        assert_eq!(
+            with("consigne", json!(7)),
+            "paramètres invalides : type invalide (integer au lieu de : a string)"
+        );
+        assert_eq!(
+            with("images", json!("x")),
+            "paramètres invalides : images : une liste est attendue"
+        );
+        assert_eq!(
+            with(
+                "images",
+                json!([{ "content": "data:image/png;base64,iVBORw0KGgo=" }, { "content": 7 }])
+            ),
+            "paramètres invalides : images[1].content : une chaîne est attendue"
+        );
+        assert_eq!(
+            with(
+                "attachments",
+                json!([{ "name": payload, "content": "a.txt" }])
+            ),
+            "attachments[0].content : une URL data: en base64 est attendue"
+        );
+        assert_eq!(
+            with("model", json!(payload)),
+            "model : nom invalide (lettres, chiffres et ._:-[] seulement, 80 caractères au plus)"
+        );
+        assert_eq!(
+            with("attachments", json!([{ "content": "data:" }])),
+            "paramètres invalides : attachments[0].name : une chaîne est attendue"
+        );
+        assert_eq!(
+            with(
+                "images",
+                json!([{ "content": "data:text/plain;base64,aGk=" }])
+            ),
+            "images[0] refusée : type non pris en charge (PNG, JPEG, GIF ou WebP attendu)"
+        );
     }
 
     #[test]
@@ -1252,10 +1449,7 @@ mod tests {
         let host = HarnessHost::open(dir.path().join("data"));
         let out = json!({ "engine": "opencode", "provider": "--all", "credential": "x" });
         let refused = dispatch(&host, "harness_engine_sign_out", out).unwrap_err();
-        assert_eq!(
-            refused,
-            "OpenCode ne se règle pas ainsi depuis termorcharness"
-        );
+        assert_eq!(refused, "connexion inconnue");
         let claude = dispatch(
             &host,
             "harness_engine_install",
@@ -1444,27 +1638,27 @@ Body.
         assert!(relative.is_err());
     }
 
-    /// The generic commands name the engine; those of an older window, which named
-    /// Claude in the method, still reach the same accounts.
+    /// The commands name the engine; the former names that put Claude in the method are
+    /// unknown.
     #[test]
-    fn engine_accounts_answer_by_engine_and_by_their_former_names() {
+    fn engine_accounts_answer_by_engine() {
         let dir = tempfile::tempdir().unwrap();
         let host = HarnessHost::open(dir.path().join("data"));
         let add = json!({ "engine": "claude", "name": "Travail" });
         let created = dispatch(&host, "harness_engine_account_add", add).unwrap();
         let id = created["id"].as_str().unwrap().to_owned();
-        let rename = json!({ "account": id, "name": "Équipe" });
-        let renamed = dispatch(&host, "harness_claude_account_rename", rename).unwrap();
+        let rename = json!({ "engine": "claude", "account": id, "name": "Équipe" });
+        let renamed = dispatch(&host, "harness_engine_account_rename", rename).unwrap();
         assert_eq!(
             (renamed["id"].as_str(), &renamed["label"]),
             (Some(id.as_str()), &json!("Équipe"))
         );
-        let older = dispatch(
+        let former = dispatch(
             &host,
             "harness_claude_account_add",
             json!({ "name": "Perso" }),
         );
-        assert_eq!(older.unwrap()["label"], "Perso");
+        assert!(former.unwrap_err().contains("méthode inconnue"));
         // An engine with a single account, an unknown one, or none named.
         let opencode = dispatch(
             &host,
@@ -1507,21 +1701,62 @@ Body.
         assert_eq!(instances[0]["availability"]["state"], "ready");
     }
 
+    /// What termorcli calls: each method is in the table and reaches a handler, whatever
+    /// its parameters (a refusal of them is not « méthode inconnue »).
     #[test]
-    fn a_former_account_command_reads_as_the_generic_one_for_its_engine() {
-        let (method, params) = legacy_accounts("harness_claude_accounts", Value::Null).unwrap();
-        assert_eq!(
-            (method, params),
-            ("harness_engine_accounts", json!({ "engine": "claude" }))
-        );
-        let call = json!({ "account": "travail-1" });
-        let (method, params) = legacy_accounts("harness_claude_account_remove", call).unwrap();
-        assert_eq!(method, "harness_engine_account_remove");
-        assert_eq!(
-            params,
-            json!({ "engine": "claude", "account": "travail-1" })
-        );
-        assert!(legacy_accounts("harness_engine_accounts", json!({})).is_none());
+    fn every_method_termorcli_calls_is_served() {
+        const TERMORCLI: [&str; 26] = [
+            "harness_status",
+            "harness_engines",
+            "harness_provider_instances",
+            "harness_provider_instance_add",
+            "harness_account",
+            "harness_models",
+            "harness_folder_kind",
+            "harness_catalog",
+            "harness_start",
+            "harness_prepare",
+            "harness_resume",
+            "harness_send",
+            "harness_stop",
+            "harness_interrupt",
+            "harness_answer",
+            "harness_close",
+            "harness_delete",
+            "harness_apply_changes",
+            "harness_journal",
+            "harness_transcript",
+            "harness_changes",
+            "harness_login",
+            "harness_login_url",
+            "harness_login_code",
+            "harness_login_cancel",
+            "harness_engine_login_terminal",
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().to_path_buf());
+        for name in TERMORCLI {
+            assert!(
+                termorcharness_rpc::methods::find(name).is_some(),
+                "{name} absente de METHODS"
+            );
+            // Invalid parameters: refused before any work, never as an unknown method.
+            if let Err(error) = dispatch(&host, name, json!({ "taskId": 7 })) {
+                assert!(!error.contains("méthode inconnue"), "{name}: {error}");
+            }
+        }
+        for removed in [
+            "harness_claude_accounts",
+            "harness_review_remark",
+            "harness_budget_pool",
+            "harness_worker_projects",
+            "harness_plan_assembly",
+            "harness_schedules",
+            "harness_quota_fallbacks",
+        ] {
+            let error = dispatch(&host, removed, json!({})).unwrap_err();
+            assert!(error.contains("méthode inconnue"), "{removed}: {error}");
+        }
     }
 
     /// What the window's own commands checked before they all went through here.
@@ -1536,7 +1771,7 @@ Body.
         let task = journal(json!({ "limit": 5, "taskId": long })).unwrap_err();
         assert!(task.starts_with("identifiant de tâche invalide"), "{task}");
         assert!(journal(json!({ "limit": 5, "taskId": "cli-1" })).is_ok());
-        // `folders: null` reads as none, as `Option` did in the Tauri command.
+        // `folders: null` reads as none, as an absent `Option`.
         let mcp = dispatch(&host, "harness_mcp_servers", json!({ "folders": null }));
         assert_eq!(mcp.unwrap()["servers"], json!([]));
         // A bad account is refused even beside an instance.
@@ -1544,15 +1779,6 @@ Body.
         assert!(dispatch(&host, "harness_models", named).is_err());
         let named = json!({ "provider": "codex", "account": "../x", "instance": "codex" });
         assert!(dispatch(&host, "harness_account", named).is_err());
-        // OpenCode's questions and settings are served, not unknown.
-        for method in [
-            "harness_opencode_question_reply",
-            "harness_opencode_settings_save",
-        ] {
-            let refused = dispatch(&host, method, json!({})).unwrap_err();
-            assert!(refused.starts_with("paramètres invalides"), "{refused}");
-            assert!(crate::daemon::STARTS_WORK.contains(&method), "{method}");
-        }
     }
 
     #[test]
@@ -1709,13 +1935,6 @@ Body.
             let served = handlers.iter().any(|handler| handler.contains(&arm));
             assert!(served, "{name} routée, sans branche qui la serve");
         }
-        // A former name is never routed as such: it reaches its generic method.
-        for method in termorcharness_rpc::METHODS {
-            if let Some(legacy) = method.legacy {
-                assert!(!routed.contains(legacy.name), "{}", legacy.name);
-                assert!(legacy_accounts(legacy.name, Value::Null).is_some());
-            }
-        }
     }
 
     /// The window adds, changes and removes an instance by the same names over the RPC;
@@ -1784,6 +2003,52 @@ Body.
             assert!(crate::daemon::STARTS_WORK.contains(&method), "{method}");
         }
     }
+    /// A paused plan of a removed feature never advances: resuming it is refused rather
+    /// than announced, and its state says to declare a new plan, not to resume it.
+    #[cfg(feature = "orchestration")]
+    #[test]
+    fn a_retired_plan_is_not_announced_as_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().join("data"));
+        let journal = host.ready_ref().unwrap().harness.journal();
+        journal
+            .append("desk-old", None, "task.created", json!({}))
+            .unwrap();
+        journal
+            .append(
+                "desk-old",
+                Some(1),
+                "plan.declared",
+                json!({"plan":"p1","automatic":{},"nodes":[{"id":"a","title":"a","prompt":"work"}]}),
+            )
+            .unwrap();
+        journal
+            .append(
+                "desk-old",
+                Some(1),
+                "plan.held",
+                json!({"plan":"p1", "node":"a", "reason":"budget incomplet"}),
+            )
+            .unwrap();
+        journal
+            .append("desk-old", None, "plan.paused", json!({}))
+            .unwrap();
+        let error = dispatch(
+            &host,
+            "harness_plan_control",
+            json!({"taskId":"desk-old", "action":"resume"}),
+        )
+        .unwrap_err();
+        assert!(error.contains("retirée"), "{error}");
+        let state = dispatch(&host, "harness_plan_state", json!({"taskId":"desk-old"})).unwrap();
+        assert_eq!(state["paused"], true);
+        assert_eq!(state["holds"][0]["state"], "retired");
+        assert!(!state["holds"][0]["action"]
+            .as_str()
+            .unwrap()
+            .contains("reprendre"));
+    }
+
     #[cfg(feature = "orchestration")]
     #[test]
     fn plan_controls_are_durable_and_validate_actions() {
@@ -1879,36 +2144,6 @@ Body.
             .append(
                 "desk-plan",
                 Some(1),
-                "plan.revision_held",
-                json!({"proposalId":"r1", "plan":"p1", "node":"b", "reason":"budget incomplet"}),
-            )
-            .unwrap();
-        let held = call("harness_plan_state", json!({"taskId":"desk-plan"}));
-        assert!(held["holds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(
-                |entry| entry["state"] == "revision_held" && entry["reason"] == "budget incomplet"
-            ));
-        journal
-            .append(
-                "desk-plan",
-                Some(1),
-                "plan.revised",
-                json!({"proposalId":"r1", "plan":"p1"}),
-            )
-            .unwrap();
-        let resolved = call("harness_plan_state", json!({"taskId":"desk-plan"}));
-        assert!(!resolved["holds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| entry["state"] == "revision_held"));
-        journal
-            .append(
-                "desk-plan",
-                Some(1),
                 "plan.node",
                 json!({
                     "plan":"p1", "node":"b", "state":"failed", "error":"conflit : src/file.rs",
@@ -1971,5 +2206,157 @@ Body.
             .unwrap()
             .iter()
             .any(|event| event.kind == "worker.stopped"));
+    }
+
+    /// A ChatGPT sign-in by device code on the local daemon: the window reads its URL
+    /// and code while it waits, and `harness_login_url` keeps answering the bare URL.
+    #[cfg(not(feature = "server"))]
+    #[test]
+    fn a_device_code_sign_in_reaches_the_window_and_the_url_keeps_its_shape() {
+        use std::time::{Duration, Instant};
+        const URL: &str = "https://auth.openai.com/codex/device";
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().join("data"));
+        *host.ready_ref().unwrap().reset_login.lock().unwrap() = Some(|_, login| {
+            login.set_device_code(URL, "ABCD-1234");
+            login.set_url(URL);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !login.is_cancelled() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(crate::accounts::LoginEnd::Cancelled)
+        });
+        let chatgpt = json!({ "provider": "chatgpt" });
+        let read = |method| dispatch(&host, method, chatgpt.clone()).unwrap();
+        assert_eq!(read("harness_login_device_code"), Value::Null);
+        std::thread::scope(|scope| {
+            let login = scope.spawn(|| dispatch(&host, "harness_login", chatgpt.clone()));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            // The runner sets the code, then the link: both, before either is read.
+            while read("harness_login_device_code").is_null() || read("harness_login_url").is_null()
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "device code never reached the window"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(
+                read("harness_login_device_code"),
+                json!({ "url": URL, "code": "ABCD-1234" })
+            );
+            assert_eq!(read("harness_login_url"), json!(URL));
+            read("harness_login_cancel");
+            assert_eq!(login.join().unwrap().unwrap(), json!("cancelled"));
+        });
+        assert_eq!(read("harness_login_device_code"), Value::Null);
+        assert_eq!(read("harness_login_url"), Value::Null);
+    }
+
+    /// The SSH server never signs ChatGPT in (its localhost is not the window's): refused
+    /// before any sign-in starts, so no device code is ever there to read.
+    #[cfg(feature = "server")]
+    #[test]
+    fn the_ssh_server_refuses_a_chatgpt_sign_in_and_has_no_device_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().join("data"));
+        let chatgpt = json!({ "provider": "chatgpt" });
+        let error = dispatch(&host, "harness_login", chatgpt.clone()).unwrap_err();
+        assert!(error.contains("seul Claude"), "{error}");
+        assert_eq!(
+            dispatch(&host, "harness_login_device_code", chatgpt).unwrap(),
+            Value::Null
+        );
+    }
+
+    /// `harness_status.dataDir` is absolute, the daemon's own folder, even when it was
+    /// given relative (`TERMORCHARNESS_DATA=state/data`): another shell that follows it
+    /// reaches the same data, never a folder of its own current directory.
+    #[cfg(unix)]
+    #[test]
+    fn harness_status_publishes_the_absolute_data_dir() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // The same folder, spelled from this process's current directory.
+        let up: std::path::PathBuf = std::env::current_dir()
+            .unwrap()
+            .components()
+            .skip(1)
+            .map(|_| "..")
+            .collect();
+        let relative = up.join(dir.path().strip_prefix("/").unwrap()).join("data");
+        assert!(relative.is_relative());
+        let host = HarnessHost::open(relative.clone());
+        // The local API's address keeps the spelling given: the CLI's `--data <same
+        // relative path>` reaches that API.
+        let health = termorcharness_api::get_blocking(
+            &termorcharness_api::socket_path(&relative),
+            "/v1/health",
+        )
+        .unwrap();
+        assert_eq!(health.status, 200);
+        let status = dispatch(&host, "harness_status", Value::Null).unwrap();
+        let published = std::path::PathBuf::from(status["dataDir"].as_str().unwrap());
+        assert!(published.is_absolute(), "{published:?}");
+        assert_eq!(
+            termorcharness_platform::canonicalize(&published).unwrap(),
+            termorcharness_platform::canonicalize(dir.path().join("data")).unwrap()
+        );
+    }
+
+    /// A data folder given relative: Codex, confined and started in its own home, gets
+    /// that home and its model catalog as absolute paths, which it finds from there.
+    #[cfg(unix)]
+    #[test]
+    fn a_confined_codex_from_a_relative_data_dir_finds_its_home() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_sandbox::unwrapped()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let up: std::path::PathBuf = std::env::current_dir()
+            .unwrap()
+            .components()
+            .skip(1)
+            .map(|_| "..")
+            .collect();
+        // Deeper than this process's folder: read from Codex's home, its `..` do not all
+        // stop at the root and lead elsewhere.
+        let deep = (0..up.components().count()).fold(dir.path().to_path_buf(), |path, n| {
+            path.join(format!("d{n}"))
+        });
+        let relative = up.join(deep.strip_prefix("/").unwrap()).join("data");
+        let host = HarnessHost::open(relative);
+        let ready = host.ready_ref().unwrap();
+        // Standing in for Codex: each path it is handed, looked for from its own folder.
+        let fake = dir.path().join("bin/codex");
+        std::fs::create_dir_all(fake.parent().unwrap()).unwrap();
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\n\
+             test -d \"$CODEX_HOME\" || { echo \"CODEX_HOME $CODEX_HOME\" >&2; exit 3; }\n\
+             test \"$1\" = debug && { echo '{\"models\":[{\"slug\":\"m\"}]}'; exit 0; }\n\
+             for a in \"$@\"; do case \"$a\" in model_catalog_json=*)\n\
+             f=${a#model_catalog_json=}; f=${f#\\\"}; f=${f%\\\"}\n\
+             test -f \"$f\" || { echo \"catalog $f\" >&2; exit 4; };; esac; done\n\
+             echo ok\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let mut config = crate::engines::codex_config(&ready.data_dir, None).unwrap();
+        config.program = vec![fake.into_os_string()];
+        config.sandbox = Some(termorcharness_sandbox::EngineSandbox::default());
+        let output = config
+            .command()
+            .unwrap()
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
     }
 }

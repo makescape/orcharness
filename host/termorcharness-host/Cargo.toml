@@ -11,6 +11,9 @@ default = ["orchestration"]
 orchestration = ["termorcharness-core/orchestration"]
 # termorcharness-server: the sandbox backend of an SSH host.
 server = ["termorcharness-sandbox/host"]
+# Antigravity (`agy`), the native ACP agent on standby: its registry entry exists only in a
+# build with this feature (`docs/agents/acp-native-agents.md`). Off by default.
+agy = ["termorcharness-engine-acp/agy"]
 
 [[bin]]
 name = "termorcharness-server"

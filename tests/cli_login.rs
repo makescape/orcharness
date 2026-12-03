@@ -1,0 +1,401 @@
+//! `termorcharness login` on Linux, with fake Claude Code and Codex and a fake HOME: an
+//! existing CLI login is detected, as a start would use it, before any sign-in is offered;
+//! only Claude's own `auth login` runs outside the engine sandbox (inside it the
+//! launcher's process group is not the terminal's: it was stopped by SIGTTOU, silently),
+//! its status reads and Codex's app-server stay in it. No token here is real.
+#![cfg(target_os = "linux")]
+#[path = "support/executable.rs"]
+mod executable_fixture;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use termorcharness::sandbox::testing;
+
+/// Whether the CLI can start engines here (its `login` requires the sandbox).
+fn sandbox_or_skip() -> bool {
+    let launcher = Path::new(env!("CARGO_BIN_EXE_termorcharness"))
+        .with_file_name("termorcharness-sandbox-launch");
+    if !launcher.is_file() {
+        testing::skip("termorcharness-sandbox-launch absent à côté du binaire");
+        return false;
+    }
+    std::env::set_var("TERMORCHARNESS_SANDBOX_LAUNCHER", launcher);
+    testing::backend_or_skip().is_some()
+}
+
+struct Machine {
+    dir: tempfile::TempDir,
+}
+
+const FAKE_TOKEN: &str = "fake-access-cli";
+
+impl Machine {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("home/.codex")).unwrap();
+        std::fs::create_dir_all(dir.path().join("home/.claude")).unwrap();
+        Self { dir }
+    }
+
+    fn home(&self) -> PathBuf {
+        self.dir.path().join("home")
+    }
+
+    /// The CLI's Claude Code signed in, its access token expiring in `minutes`.
+    fn claude_cli_signed_in(&self, minutes: i64) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        std::fs::write(self.home().join("cli-signed-in"), "").unwrap();
+        std::fs::write(
+            self.home().join(".claude/.credentials.json"),
+            format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"{FAKE_TOKEN}","refreshToken":"fake-refresh","expiresAt":{}}}}}"#,
+                now + minutes * 60_000
+            ),
+        )
+        .unwrap();
+    }
+
+    /// Whether the fake wrote `name` into the fake HOME by its absolute path: out of the
+    /// engine sandbox's reach, so only a program run outside it could.
+    fn outside(&self, name: &str) -> bool {
+        self.home().join(name).exists()
+    }
+
+    /// A fake Claude Code: the CLI's configuration (no `CLAUDE_CONFIG_DIR`) is signed in
+    /// when `$HOME/cli-signed-in` exists, an isolated folder once its own sign-in ran. A
+    /// status read of an isolated folder notes `status-outside`, `auth login` notes
+    /// `login-ran`, both by absolute path; `auth status --text` (the CLI's renewal) fails.
+    fn claude(&self) -> PathBuf {
+        let path = self.dir.path().join("claude");
+        let script = format!(
+            r#"#!/bin/sh
+case "$1 $2 $3" in
+"auth status --text") exit 1 ;;
+"auth status --json")
+  [ -n "$CLAUDE_CONFIG_DIR" ] && echo x >> '{home}/status-outside' 2>/dev/null
+  if [ -z "$CLAUDE_CONFIG_DIR" ] && [ -e "$HOME/cli-signed-in" ] || [ -e "$CLAUDE_CONFIG_DIR/signed-in" ]; then
+    echo '{{"loggedIn": true, "authMethod": "claude.ai", "email": "cli@example.test", "subscriptionType": "max"}}'
+  else
+    echo '{{"loggedIn": false, "authMethod": "none"}}'; exit 1
+  fi ;;
+"auth login --claudeai")
+  echo outside > '{home}/login-ran'
+  echo "Opening browser to sign in..."
+  echo "https://claude.ai/oauth/authorize?fake"
+  : > "$CLAUDE_CONFIG_DIR/signed-in" ;;
+esac
+"#,
+            home = self.home().display()
+        );
+        executable_fixture::write(&path, script, 0o755);
+        path
+    }
+
+    fn run(&self, args: &[&str], env: &[(&str, &Path)]) -> Output {
+        let output = Command::new(env!("CARGO_BIN_EXE_termorcharness"))
+            .arg("--data")
+            .arg(self.dir.path().join("data"))
+            .args(args)
+            .env("HOME", self.home())
+            .env("CODEX_HOME", self.home().join(".codex"))
+            .env("NO_COLOR", "1")
+            .envs(env.iter().map(|(k, v)| (*k, *v)))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output
+    }
+
+    fn login_claude(&self, extra: &[&str]) -> String {
+        let claude = self.claude();
+        let mut args = vec!["login", "--engine", "claude"];
+        args.extend_from_slice(extra);
+        stdout(&self.run(&args, &[("TERMORCHARNESS_CLAUDE", &claude)]))
+    }
+}
+
+fn stdout(output: &Output) -> String {
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(!text.contains(FAKE_TOKEN), "{text}");
+    text
+}
+
+#[test]
+fn a_signed_in_claude_code_is_used_and_no_sign_in_is_offered() {
+    if !sandbox_or_skip() {
+        return;
+    }
+    let machine = Machine::new();
+    machine.claude_cli_signed_in(60);
+    let text = machine.login_claude(&[]);
+    assert!(
+        text.contains("Déjà connecté via Claude Code (cli@example.test · max)"),
+        "{text}"
+    );
+    assert!(!machine.outside("login-ran"));
+    assert!(
+        !machine.outside("status-outside"),
+        "status read in the sandbox"
+    );
+}
+
+#[test]
+fn an_expired_claude_code_login_is_not_announced_and_a_sign_in_follows() {
+    if !sandbox_or_skip() {
+        return;
+    }
+    let machine = Machine::new();
+    machine.claude_cli_signed_in(-10);
+    let text = machine.login_claude(&[]);
+    assert!(
+        text.contains("Le login de Claude Code ne sert pas"),
+        "{text}"
+    );
+    assert!(text.contains("ouvre Claude Code une fois"), "{text}");
+    assert!(!text.contains("Déjà connecté"), "{text}");
+    assert!(machine.outside("login-ran"));
+}
+
+#[test]
+fn a_named_default_account_never_runs_on_the_claude_code_login() {
+    if !sandbox_or_skip() {
+        return;
+    }
+    let machine = Machine::new();
+    machine.claude_cli_signed_in(60);
+    let text = machine.login_claude(&["--account", "default"]);
+    assert!(!text.contains("Déjà connecté via Claude Code"), "{text}");
+    assert!(text.contains("Connecté à Claude"), "{text}");
+    assert!(machine.outside("login-ran"));
+}
+
+#[test]
+fn claude_code_signs_in_outside_the_engine_sandbox_and_reads_its_status_inside() {
+    if !sandbox_or_skip() {
+        return;
+    }
+    let machine = Machine::new();
+    let text = machine.login_claude(&[]);
+    assert_eq!(
+        std::fs::read_to_string(machine.home().join("login-ran")).unwrap(),
+        "outside\n",
+        "{text}"
+    );
+    assert!(
+        text.contains("https://claude.ai/oauth/authorize?fake"),
+        "{text}"
+    );
+    assert!(text.contains("Connecté à Claude"), "{text}");
+    assert!(
+        !machine.outside("status-outside"),
+        "status read in the sandbox"
+    );
+}
+
+/// A fake Codex in one file, the program's own (the sandbox reads it, never the
+/// checkout): it answers `--version` (read on the host) and notes, by absolute path, any
+/// start outside the sandbox. `None` (test skipped) without Python.
+fn fake_codex(machine: &Machine) -> Option<PathBuf> {
+    let Some(python) = termorcharness::kernel::find_python() else {
+        testing::skip("le faux app-server est un script Python 3, introuvable ici");
+        return None;
+    };
+    let codex = machine.dir.path().join("codex");
+    let fake = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/crates/termorcharness-engine-codex/tests/fake_app_server.py"
+    ))
+    .unwrap();
+    executable_fixture::write(
+        &codex,
+        format!(
+            "#!{python}\nimport sys\nif sys.argv[1:2] == ['--version']:\n    print('codex-cli {version}')\n    sys.exit(0)\ntry:\n    open('{home}/codex-outside', 'a').close()\nexcept OSError:\n    pass\n{fake}",
+            python = python.display(),
+            version = termorcharness::codex::CODEX_VERSION,
+            home = machine.home().display(),
+        ),
+        0o755,
+    );
+    Some(codex)
+}
+
+const CLI_CHATGPT: &str = r#"{"auth_mode":"chatgpt","tokens":{"access_token":"fake-access","refresh_token":"fake-refresh","account_id":"acct-fake"}}"#;
+
+impl Machine {
+    /// `termorcharness login` on the fake Codex, `signed_in` as `FAKE_SIGNED_IN`; its
+    /// output and the fake's log.
+    fn login_codex(&self, codex: &Path, signed_in: &str, extra: &[&str]) -> (String, String) {
+        let log = self.dir.path().join("data/codex-home/fake.log");
+        let output = Command::new(env!("CARGO_BIN_EXE_termorcharness"))
+            .arg("--data")
+            .arg(self.dir.path().join("data"))
+            .arg("login")
+            .args(extra)
+            .env("HOME", self.home())
+            .env("CODEX_HOME", self.home().join(".codex"))
+            .env("NO_COLOR", "1")
+            .env("TERMORCHARNESS_CODEX", codex)
+            .env("FAKE_LOG", &log)
+            .env("FAKE_SIGNED_IN", signed_in)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        (
+            stdout(&output),
+            std::fs::read_to_string(&log).unwrap_or_default(),
+        )
+    }
+}
+
+#[test]
+fn a_chatgpt_login_of_the_codex_cli_is_used_from_a_sandboxed_app_server() {
+    if !sandbox_or_skip() {
+        return;
+    }
+    let machine = Machine::new();
+    let Some(codex) = fake_codex(&machine) else {
+        return;
+    };
+    std::fs::write(machine.home().join(".codex/auth.json"), CLI_CHATGPT).unwrap();
+    let (text, log) = machine.login_codex(&codex, "0", &[]);
+    assert!(
+        text.contains("Déjà connecté à ChatGPT via le CLI Codex"),
+        "{text}"
+    );
+    assert!(
+        !machine.outside("codex-outside"),
+        "app-server in the sandbox"
+    );
+    assert!(log.contains("account/read"), "the fake answered: {log}");
+    assert!(!log.contains("account/login/start"), "{log}");
+    // termorcharness's own home was asked, without the CLI's token.
+    assert!(!log.contains("fake-access"), "{log}");
+}
+
+/// The managed account named: signed in even while the CLI's login would serve (that
+/// login may be another identity, say after the keyring moved to a file on Linux).
+#[test]
+fn a_named_default_account_signs_chatgpt_in_beside_the_codex_cli_login() {
+    if !sandbox_or_skip() {
+        return;
+    }
+    let machine = Machine::new();
+    let Some(codex) = fake_codex(&machine) else {
+        return;
+    };
+    std::fs::write(machine.home().join(".codex/auth.json"), CLI_CHATGPT).unwrap();
+    let (text, log) = machine.login_codex(&codex, "0", &["--account", "default"]);
+    assert!(!text.contains("via le CLI Codex"), "{text}");
+    assert!(text.contains("Connecté à ChatGPT"), "{text}");
+    assert!(log.contains("account/login/start"), "{log}");
+    assert!(!log.contains("fake-access"), "{log}");
+}
+
+/// The managed account named with another home is refused: that home may be the CLI's,
+/// signed in as someone else, and would be reported instead of the managed account.
+#[test]
+fn a_named_account_never_goes_with_another_codex_home() {
+    if !sandbox_or_skip() {
+        return;
+    }
+    let machine = Machine::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_termorcharness"))
+        .arg("--data")
+        .arg(machine.dir.path().join("data"))
+        .args(["login", "--account", "default", "--codex-home"])
+        .arg(machine.home().join(".codex"))
+        .env("HOME", machine.home())
+        .env("CODEX_HOME", machine.home().join(".codex"))
+        // Never the machine's Codex, whatever happens.
+        .env(
+            "TERMORCHARNESS_CODEX",
+            machine.dir.path().join("absent-codex"),
+        )
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("--codex-home et --account s’excluent"),
+        "{error}"
+    );
+}
+
+/// `logout` checks the account named as `login` does, before any profile is chosen:
+/// naming the managed account with another home never signs that home out.
+#[test]
+fn logout_never_takes_a_named_account_to_another_codex_home() {
+    if !sandbox_or_skip() {
+        return;
+    }
+    let machine = Machine::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_termorcharness"))
+        .arg("--data")
+        .arg(machine.dir.path().join("data"))
+        .args(["logout", "--account", "default", "--codex-home"])
+        .arg(machine.home().join(".codex"))
+        .env("HOME", machine.home())
+        .env("CODEX_HOME", machine.home().join(".codex"))
+        // Never the machine's Codex, whatever happens.
+        .env(
+            "TERMORCHARNESS_CODEX",
+            machine.dir.path().join("absent-codex"),
+        )
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("--codex-home et --account s’excluent"),
+        "{error}"
+    );
+}
+
+/// A `codex-home` with an API key runs on it, as a start decides: the CLI's ChatGPT
+/// login is never announced nor borrowed, and ChatGPT's own sign-in is offered.
+#[test]
+fn a_codex_home_with_an_api_key_never_announces_the_cli_login() {
+    if !sandbox_or_skip() {
+        return;
+    }
+    let machine = Machine::new();
+    let Some(codex) = fake_codex(&machine) else {
+        return;
+    };
+    std::fs::write(machine.home().join(".codex/auth.json"), CLI_CHATGPT).unwrap();
+    let (text, log) = machine.login_codex(&codex, "apikey", &[]);
+    assert!(!text.contains("via le CLI Codex"), "{text}");
+    assert!(
+        !log.contains("chatgptAuthTokens") && !log.contains("fake-access"),
+        "{log}"
+    );
+}
+
+/// On Linux ChatGPT signs in by device code, app-server staying in the sandbox: the
+/// browser could never reach its localhost there.
+#[test]
+fn chatgpt_signs_in_by_device_code_from_a_sandboxed_app_server() {
+    if !sandbox_or_skip() {
+        return;
+    }
+    let machine = Machine::new();
+    let Some(codex) = fake_codex(&machine) else {
+        return;
+    };
+    let (text, log) = machine.login_codex(&codex, "0", &[]);
+    assert!(
+        text.contains("https://auth.openai.com/codex/device") && text.contains("FAKE-CODE"),
+        "{text}"
+    );
+    assert!(text.contains("Connecté à ChatGPT"), "{text}");
+    assert!(log.contains("chatgptDeviceCode"), "{log}");
+    assert!(
+        !machine.outside("codex-outside"),
+        "app-server in the sandbox"
+    );
+}

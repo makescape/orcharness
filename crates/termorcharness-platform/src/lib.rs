@@ -43,6 +43,13 @@ pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     dunce::canonicalize(path)
 }
 
+/// The form [`canonicalize`] gives a resolved path: on Windows without `\\?\` where it
+/// can do without (a short local path), kept otherwise (a share, a long path).
+/// Unchanged elsewhere.
+pub fn simplified(path: &Path) -> &Path {
+    dunce::simplified(path)
+}
+
 /// A local directory's identity survives ordinary edits and distinguishes a replacement at the same path.
 pub fn directory_identity(path: &Path) -> io::Result<String> {
     let metadata = std::fs::metadata(path)?;

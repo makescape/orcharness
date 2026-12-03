@@ -115,10 +115,8 @@ impl Manifest {
         if snapshot.contains("rules.md") {
             snapshot.text("rules.md")?;
         }
-        if snapshot.contains("schedules.json") {
-            let _: serde_json::Value = serde_json::from_str(snapshot.text("schedules.json")?)
-                .map_err(|error| format!("schedules.json : {error}"))?;
-        }
+        // A `schedules.json` of a digest-pinned package is accepted and ignored:
+        // schedules are retired, and refusing it would break the pinned digest.
         let mcp = if snapshot.contains("mcp.json") {
             crate::harness::mcp_servers::parse_system(snapshot.text("mcp.json")?)?
         } else {

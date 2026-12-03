@@ -34,7 +34,7 @@ OpenAI-compatible HTTPS endpoint, so adding a provider of that family is an entr
   instance listed unavailable with its reason; a session on it is refused, never moved elsewhere.
 - Flag off: `harness_engines`, `delegate`/`spawn_task` engine lists, Activity and every existing
   instance stay as before. `EngineChoice::parse` knows the registry only; `parse_on`/`engine_named`
-  (RPC start, resume, catalogs, models; instance update and removal; fallback; agents and workers) add
+  (RPC start, resume, catalogs, models; instance update and removal; agents and workers) add
   the driver only while the flag reads on now. Off, an `openai-compatible-*` entry is listed exactly as
   before the driver existed ("moteur « openai-compatible » inconnu de cette version d’escape"), its key
   cannot be stored or removed, and naming the driver is refused as an unknown engine.

@@ -1,7 +1,7 @@
 //! Where the model of a session acts ([`Isolation`]): the single owner of that answer.
 //!
 //! A registry entry is either kernel-isolated (the model acts only through `run_code`)
-//! or native (its own tools, outside the kernel: OpenCode's native driver). The task's
+//! or native (its own tools, outside the kernel: the native ACP agents, `agy`). The task's
 //! view, the window's engine list and the journal all read it here, and a connected
 //! engine whose tools are not where its entry says is refused before any turn: no
 //! session acting natively ever presents itself as kernel-isolated.
@@ -110,7 +110,7 @@ mod tests {
     fn only_the_native_drivers_act_outside_the_kernel() {
         for id in ENGINE_IDS.iter() {
             let engine = EngineChoice::parse(id).unwrap();
-            let expected = if ["opencode", "agy"].contains(id) {
+            let expected = if *id == "agy" {
                 Isolation::Native
             } else {
                 Isolation::Kernel
@@ -128,21 +128,23 @@ mod tests {
     #[test]
     fn an_engine_whose_tools_contradict_its_entry_is_refused() {
         let codex = EngineChoice::parse("codex").unwrap();
-        let opencode = EngineChoice::parse("opencode").unwrap();
         assert_eq!(codex.confirm_isolation(false), Ok(Isolation::Kernel));
-        assert_eq!(opencode.confirm_isolation(true), Ok(Isolation::Native));
         let refused = codex.confirm_isolation(true).unwrap_err();
         assert!(
             refused.contains("Codex") && refused.contains("Native"),
             "{refused}"
         );
-        assert!(opencode.confirm_isolation(false).is_err());
+        #[cfg(feature = "agy")]
+        {
+            let agy = EngineChoice::parse("agy").unwrap();
+            assert_eq!(agy.confirm_isolation(true), Ok(Isolation::Native));
+            assert!(agy.confirm_isolation(false).is_err());
+        }
     }
 
     /// A native tool that may carry data off the machine is a taint exit like
     /// `mcp.call`: in a tainted task its card is asked alone, never covered by a grant,
-    /// and a refusal stays one. A native action that stays on the machine is not one,
-    /// and an action this driver does not know counts as leaving.
+    /// and a refusal stays one. A native action that stays on the machine is not one.
     #[test]
     fn a_native_permission_that_may_leave_the_machine_is_a_taint_exit() {
         use termorcharness_core::permissions::{Evaluation, Rule};
@@ -158,38 +160,13 @@ mod tests {
             };
             guard(exit, granted, sources)
         };
-        for action in [
-            "shell",
-            "bash",
-            "execute",
-            "webfetch",
-            "websearch",
-            "browser",
-            "subagent",
-            "doom_loop",
-            "github_create_issue",
-            "unknown",
-        ] {
-            assert!(crate::opencode_native::can_leave(action), "{action}");
-            assert!(!asked(true, &tainted).groupable, "{action}");
-            assert!(asked(true, &[]).groupable, "untainted: {action}");
-        }
-        for action in [
-            "read",
-            "glob",
-            "grep",
-            "list",
-            "edit",
-            "write",
-            "external_directory",
-        ] {
-            assert!(!crate::opencode_native::can_leave(action), "{action}");
-            assert!(asked(false, &tainted).groupable, "{action}");
-        }
+        assert!(!asked(true, &tainted).groupable);
+        assert!(asked(true, &[]).groupable);
+        assert!(asked(false, &tainted).groupable);
         // A native tool is never one of the kernel's exits, which keep their own list.
         let shell = termorcharness_core::permissions::PermissionRequest {
             kind: termorcharness_core::permissions::RequestKind::Tool,
-            name: "opencode.shell".into(),
+            name: "agy.shell".into(),
             input: serde_json::json!({ "resources": ["*"] }),
         };
         assert!(!termorcharness_core::taint::is_exit(&shell));

@@ -36,43 +36,23 @@ impl Harness {
         let plans = self.plans_of(&task.id)?;
         let record =
             super::named::named("result", &read.task, &workers, &plans).map_err(Refusal::Model)?;
-        let mut events = self
+        let events = self
             .journal
             .task_events(&record.task)
             .map_err(HarnessError::from)?;
-        let accepted = if let Some((turn, evidence)) =
-            self.accepted_worker_evidence(&task.id, &record.task)?
-        {
-            let end = events.iter().position(|event| {
-                event.kind == "turn.finished"
-                    && event.turn == Some(turn)
-                    && event.payload["checkpoint"] == evidence["evidence"]["checkpoint"]
-            }).ok_or_else(|| Refusal::Model(format!(
-                "result: accepted evidence for worker {} is missing from its journal; reconcile the task before continuing",
-                record.task
-            )))?;
-            events.truncate(end + 1);
-            Some(evidence)
-        } else {
-            None
-        };
-        if accepted.is_none()
-            && events.iter().any(|event| {
-                event.kind == "task.created"
-                    && event.payload["worker"]["coordinator"] == task.id
-                    && !event.payload["worker"]["intentSeq"].is_null()
-            })
-        {
+        // Automatic plans are retired: a worker one of them started never has its
+        // result read, whatever an old journal holds (fail closed).
+        if events.iter().any(|event| {
+            event.kind == "task.created"
+                && event.payload["worker"]["coordinator"] == task.id
+                && !event.payload["worker"]["intentSeq"].is_null()
+        }) {
             return Err(Refusal::Model(format!(
-                "result: worker {} has no accepted automatic-plan checkpoint yet; use wait or inspect the worker session before continuing",
+                "result: worker {} belongs to an automatic plan, which this harness no longer runs; inspect the worker session instead",
                 record.task
             )));
         }
-        let worker_state = if accepted.is_some() {
-            super::WorkerState::Idle
-        } else {
-            self.worker_state_now(&events, source.state(&record.task))
-        };
+        let worker_state = source.state(&record.task);
         let status = worker_status(record, &events, &worker_state);
         let mut text = vec![format!(
             "Worker {} · {}: {}",
@@ -82,9 +62,6 @@ impl Harness {
                 .as_str()
                 .unwrap_or("?")
         )];
-        if let Some(evidence) = accepted {
-            text.push(format!("--- accepted plan evidence ---\n{evidence}"));
-        }
         text.push(format!("--- report ---\n{}", report(&events)));
         let checkpoints = checkpoints(&events);
         text.push(format!(
@@ -95,14 +72,8 @@ impl Harness {
             }
         ));
         text.push(format!("--- diff ---\n{}", diff(&events)));
-        text.extend(self.worker_remarks(&events));
         // What the worker may have seen reaches this model with its report.
-        let tainted = events.iter().any(|e| {
-            e.kind == "task.tainted"
-                || (self.review_loop_enabled()
-                    && e.kind == "review.remark"
-                    && e.payload["tainted"] == true)
-        });
+        let tainted = events.iter().any(|e| e.kind == "task.tainted");
         let mut sources = match tainted {
             true => vec![TaintSource::Worker {
                 task: record.task.clone(),
@@ -135,14 +106,7 @@ of it is shown: {e}",
         if sanitized.redacted {
             sources.push(TaintSource::redacted("worker", None));
         }
-        let (mail_sources, read) = self.read_finished_mail(&task.id, &record.task, status.turn)?;
-        sources.extend(mail_sources);
-        Ok(WorkerReply {
-            text,
-            sources,
-            read,
-            ..WorkerReply::default()
-        })
+        Ok(WorkerReply { text, sources })
     }
 
     /// The values to mask in what `result` shows of `worker`: its own while its task is

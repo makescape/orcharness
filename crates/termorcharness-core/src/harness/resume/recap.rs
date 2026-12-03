@@ -168,13 +168,19 @@ impl Part {
 const REOPENED: &str = "This task was reopened after the harness restarted. Your earlier \
     conversation is gone; below is what the journal kept of it. The worktree still holds every \
     change of the earlier turns. The Python kernel is new: variables, imports and files kept in \
-    memory by earlier cells are gone.";
+    memory by earlier cells are gone, except the variables the first cell's result says were \
+    restored.";
 
 const RESTARTED: &str =
     "Your engine process stopped and termorcharness started a new one: your earlier \
     conversation is gone; below is what the journal kept of it. The worktree still holds every \
     change of the earlier turns. The Python kernel was not restarted with the engine: what \
     earlier cells kept in memory is still there, unless a cell result says the kernel restarted.";
+
+const RENEWED: &str = "Your earlier conversation was ended because the task folder was \
+    restored to a checkpoint or rebased: it held turns whose files are gone or moved. Below is \
+    what the journal kept of it. The worktree holds the files as they are now. The Python \
+    kernel may be new: inspect its state before relying on earlier variables.";
 
 /// Share of a reopened fork's recap given to the recap it started with.
 const FORKED_MAX_CHARS: usize = RECAP_MAX_CHARS / 3;
@@ -194,6 +200,12 @@ pub fn restart_recap(events: &[Event]) -> String {
     recap_after(RESTARTED, events)
 }
 
+/// The recap a new engine reads after a checkpoint restore or a rebase of an open task
+/// ended the conversation of the one before.
+pub fn renewed_recap(events: &[Event]) -> String {
+    recap_after(RENEWED, events)
+}
+
 fn recap_after(head: &str, events: &[Event]) -> String {
     let forked = events
         .iter()
@@ -209,7 +221,7 @@ fn recap_after(head: &str, events: &[Event]) -> String {
             capped(recap, FORKED_MAX_CHARS)
         )
     });
-    let recap = compose(head, before.as_deref(), events);
+    let recap = compose(head, before.as_deref(), events, &left_behind(events));
     // A plan of workers it declared and that is not finished: carried on, not declared
     // again. Without the `orchestration` feature there is no `wait` to carry it on.
     #[cfg(feature = "orchestration")]
@@ -217,6 +229,32 @@ fn recap_after(head: &str, events: &[Event]) -> String {
         return format!("{recap}\n\n{plan}");
     }
     recap
+}
+
+/// What removed features left behind and will never come: said, so the model does not
+/// wait for it or rely on it. Counted in the recap's budget, never the messages' text.
+/// Also read by a session with `runtime.context`, whose engine gets no recap.
+pub fn left_behind(events: &[Event]) -> String {
+    let mut notes = String::new();
+    let mail = crate::harness::mail::undelivered_mail(events);
+    if !mail.is_empty() {
+        let list: Vec<String> = mail
+            .iter()
+            .map(|(kind, id, from)| format!("{kind} {id} from {from}"))
+            .collect();
+        notes.push_str(&format!(
+            "\n\nMessages sent to you through coordination mail, a removed feature, were never \
+             delivered and never will be: {}. Their text is not shown; tell the user.",
+            capped(&list.join(", "), PART_MAX_CHARS)
+        ));
+    }
+    if events.iter().any(|e| e.kind == "kernel.state_saved") {
+        notes.push_str(
+            "\n\nPython data saved by earlier cells (`rlm.state_save`, a removed feature) is \
+             unavailable too: compute it again, or tell the user if it cannot be.",
+        );
+    }
+    notes
 }
 
 /// The recap a fork starts with: the turns of task `source` up to the
@@ -228,10 +266,11 @@ pub fn fork_recap(events: &[Event], source: &str, at: &str) -> String {
          that checkpoint. The Python kernel is new: variables, imports and files kept in memory \
          by earlier cells are gone."
     );
-    compose(&head, None, events)
+    compose(&head, None, events, "")
 }
 
-fn compose(head: &str, before: Option<&str>, events: &[Event]) -> String {
+/// `after`: notes that end the recap, within its budget.
+fn compose(head: &str, before: Option<&str>, events: &[Event], after: &str) -> String {
     // Preserve the legacy selection for sessions that never used messaging.
     // Messaging histories use characters for every share of the recap budget.
     let messaging = events
@@ -324,8 +363,8 @@ fn compose(head: &str, before: Option<&str>, events: &[Event]) -> String {
     // Newest turns first when the budget is short; shown back in order.
     // The slack covers the "left out" line and the blank lines between parts.
     let before_len = before.map_or(0, |b| size(b) + 1);
-    let mut budget =
-        RECAP_MAX_CHARS.saturating_sub(size(head) + before_len + size(&files) + OMITTED_SLACK);
+    let mut budget = RECAP_MAX_CHARS
+        .saturating_sub(size(head) + before_len + size(&files) + size(after) + OMITTED_SLACK);
     let count = past.len();
     let mut kept: Vec<String> = Vec::new();
     for part in past.iter_mut().rev() {
@@ -359,6 +398,7 @@ fn compose(head: &str, before: Option<&str>, events: &[Event]) -> String {
         out.push('\n');
     }
     out.push_str(&files);
+    out.push_str(after);
     out
 }
 
@@ -367,6 +407,61 @@ mod tests {
     use super::*;
     use crate::harness::resume::tests::event;
     use serde_json::json;
+
+    /// Mail an earlier version left pending, and Python data it saved, will never come
+    /// back: the recap says so, without the text of the messages.
+    #[test]
+    fn a_reopened_recap_names_what_removed_features_left_pending() {
+        let mail = |seq: i64, id: &str, kind: &str, text: &str| {
+            event(
+                seq,
+                None,
+                "mail.sent",
+                json!({"id": id, "from": "w", "to": "t", "kind": kind, "text": text}),
+            )
+        };
+        let events = [
+            event(1, Some(1), "turn.started", json!({"consigne": "Go"})),
+            event(2, Some(1), "kernel.state_saved", json!({"name": "rows"})),
+            event(3, Some(1), "turn.finished", json!({})),
+            mail(4, "q-1", "question", "secret question text"),
+            mail(5, "m-2", "message", "read already"),
+            event(6, None, "mail.read", json!({"ids": ["m-2"]})),
+        ];
+        let text = recap(&events);
+        assert!(text.contains("question q-1 from w"), "{text}");
+        assert!(!text.contains("m-2"), "{text}");
+        assert!(!text.contains("secret question text"), "{text}");
+        assert!(text.contains("`rlm.state_save`"), "{text}");
+        let plain = recap(&events[..1]);
+        assert!(!plain.contains("coordination mail") && !plain.contains("rlm.state_save"));
+    }
+
+    /// An answer of the coordinator journaled for this worker but never acknowledged
+    /// before the stop is named like any other undelivered message; one it read is not.
+    #[test]
+    fn a_reopened_recap_names_an_answer_never_acknowledged() {
+        let answer = |seq: i64, id: &str| {
+            event(
+                seq,
+                None,
+                "mail.sent",
+                json!({"id": id, "from": "c", "to": "t", "kind": "answer",
+                    "replyTo": "q-0", "text": "answer text"}),
+            )
+        };
+        let events = [
+            event(1, Some(1), "turn.started", json!({"consigne": "Go"})),
+            event(2, Some(1), "turn.finished", json!({})),
+            answer(3, "a-1"),
+            answer(4, "a-2"),
+            event(5, None, "mail.done", json!({"ids": ["a-2"]})),
+        ];
+        let text = recap(&events);
+        assert!(text.contains("answer a-1 from c"), "{text}");
+        assert!(!text.contains("a-2"), "{text}");
+        assert!(!text.contains("answer text"), "{text}");
+    }
 
     #[test]
     fn recaps_without_messaging_preserve_legacy_unicode_selection() {

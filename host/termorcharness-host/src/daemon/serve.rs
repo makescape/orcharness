@@ -156,7 +156,6 @@ impl Daemon {
             .host
             .ready_ref()
             .and_then(|ready| ready.reset.client())?;
-        self.spawn_background();
         // A client that stops reading may leave a write blocked with nothing more queued: the
         // watchdog ends the process once one write has waited too long, so the data lock goes.
         let output = Watched::spawn(output, WRITE_TIMEOUT, || std::process::exit(1));
@@ -165,20 +164,9 @@ impl Daemon {
         Ok(())
     }
 
-    /// What a daemon runs beside its clients, on the socket and on the standard streams.
-    fn spawn_background(self: &Arc<Self>) {
-        // Flag `schedules` off: nothing starts, nothing is read.
-        crate::schedules::spawn(Arc::clone(self));
-        // Flag `quota.fallback` off: nothing starts, nothing is read.
-        crate::fallback::relay::spawn(Arc::clone(self));
-        // Flag `quota.wait` off: nothing starts, nothing is read.
-        crate::quota_wait::spawn(Arc::clone(self));
-    }
-
     /// Serves every client until the process ends.
     #[cfg(unix)]
     pub fn listen(self: &Arc<Self>, listener: UnixListener) {
-        self.spawn_background();
         for stream in listener.incoming().flatten() {
             let daemon = Arc::clone(self);
             // Register synchronously: a reset cannot miss an accepted connection.
@@ -265,8 +253,7 @@ impl Daemon {
         params: Value,
         client: &crate::reset::gate::Client,
     ) -> Result<(Value, super::gate::Reservation<'_>), String> {
-        let request =
-            serde_json::from_value(params).map_err(|e| format!("paramètres invalides : {e}"))?;
+        let request = serde_json::from_value(params).map_err(crate::rpc::invalid_params)?;
         let (report, reservation) = self.host.reset_from_daemon(request, client, |deadline| {
             // The host has admitted reset, persisted its manifest and cancelled
             // helpers. Both gates and host shutdown share the remaining 30 s.
@@ -281,7 +268,7 @@ impl Daemon {
     fn shutdown(&self, out: &Outbox, id: u64) -> Result<Value, String> {
         // Reserved before the check, so no start slips between it and the exit.
         let _reservation = self.gate.reserve(SHUTDOWN_WAIT)?;
-        // Mail and automatic plan wakeups enter the host directly, outside the RPC gate.
+        // Job wakes enter the host directly, outside the RPC gate.
         let _host_reservation = self.host.reserve_update()?;
         if self.host.has_running_tasks()? {
             return Err(BUSY.into());
@@ -294,23 +281,6 @@ impl Daemon {
         // Kernels see their pipe close and end their process group; engines see the
         // end of their stdin.
         std::process::exit(0);
-    }
-}
-
-/// A schedule starts its tasks through the gate, as a window's call does.
-impl crate::schedules::Place for Daemon {
-    fn host(&self) -> &HarnessHost {
-        &self.host
-    }
-
-    fn tick(&self, run: &mut dyn FnMut()) {
-        if let Ok(_work) = self.gate.enter() {
-            run();
-        }
-    }
-
-    fn start_task(&self, params: Value) -> Result<Value, String> {
-        dispatch(&self.host, "harness_start", params)
     }
 }
 

@@ -253,6 +253,7 @@ impl Harness {
         self.follow_base(task);
         let changes = task.worktree.diff(&head, &laid.commit)?;
         task.kernel.shutdown();
+        task.kernel.discard_state();
         task.last_tree = None;
         let rebased = Rebased {
             old_base: old,
@@ -274,10 +275,7 @@ impl Harness {
         payload["projectDirtyCount"] = json!(rebased.project_dirty.len());
         payload["kernelRestarted"] = json!(true);
         payload["note"] = json!(note);
-        let epoch = self.record(&task.id, None, "task.rebased", payload)?.seq;
-        self.invalidate_rlm_state(task, epoch)?;
-        // The kept variables describe files that went back: none in the new kernel.
-        task.rlm.variables.discard();
+        self.record(&task.id, None, "task.rebased", payload)?;
         task.add_note(note);
         Ok(rebased)
     }
@@ -290,6 +288,8 @@ impl Harness {
         with_conflicts: bool,
     ) -> Result<Rebased, HarnessError> {
         self.rebase_allowed()?;
+        // Before `worktree_task`, which journals its own refusal.
+        self.refuse_standby(task_id)?;
         let events = self.journal.task_events(task_id)?;
         super::apply::ensure_apply_resolved(&events)?;
         super::assembly_recovery::ensure_resolved(&events)?;

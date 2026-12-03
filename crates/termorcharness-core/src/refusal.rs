@@ -6,7 +6,7 @@
 //!   reopens; only another account (a relay) or a wait until `resetsAtMs` does.
 //! - [`Refusal::RateLimited`]: a temporary 429. A bounded number of retries after
 //!   `retryAfterMs` (or a short default) may succeed on the same account.
-//! - [`Refusal::Overloaded`]: the provider is overloaded (529); same account, later.
+//! - [`Refusal::Overloaded`]: the provider is overloaded or failed on its side (529, any 5xx); same account, later.
 //! - [`Refusal::Connection`]: the provider was not reached or the stream broke.
 //! - [`Refusal::SpendCap`]: a spending limit (API key, organization, extra usage).
 //!   Never retried and never relayed to a billed account without explicit consent.

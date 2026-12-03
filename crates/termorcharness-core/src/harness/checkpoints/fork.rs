@@ -67,6 +67,7 @@ impl Harness {
             identity: Identity {
                 account: (account != DEFAULT_ACCOUNT).then(|| account.to_owned()),
                 instance: journaled_instance(&events).map(str::to_owned),
+                engine: None,
             },
             forked_from: Some(json!({
                 "task": source, "checkpoint": known.commit, "turn": known.turn, "recap": recap,
@@ -127,9 +128,10 @@ impl Harness {
         };
         let (repo, created) = (field("repo")?, field("base")?);
         let base = base.unwrap_or(created);
-        let user = self.user_rules()?;
+        let user = self.user_rules(start.engine())?;
         let repo = termorcharness_platform::canonicalize(repo)?;
         let _placement = PLACEMENT.lock().unwrap_or_else(|p| p.into_inner());
+        self.check_worktree_start(&repo, task_id, &start)?;
         let (path, scratch) = self.worktree_slot(&repo, task_id)?;
         let worktree = Worktree::fork(&repo, &path, task_id, base, &known.commit)?;
         let dir = p["rules"]["dir"].as_str().unwrap_or_default();
@@ -166,6 +168,18 @@ impl Harness {
             .file_name()
             .map(|name| data.join("repos").join(name))
             .ok_or_else(|| HarnessError::Fork("task.created sans gitDir".into()))?;
+        // Before the session folder, the export and the index are made: where the fork and
+        // its history will be, judged where links lead (a `repos` moved by a link).
+        let confined = self.confined_start(start.mode, start.system.as_ref());
+        let dest = termorcharness_sandbox::resolve_existing(&data.join("sessions").join(task_id))
+            .map_err(termorcharness_kernel::KernelError::Sandbox)?;
+        // The source's history, then the fork's own (named after its folder), whose entry
+        // may lead elsewhere by itself.
+        self.check_grants(task_id, &dest, &history, confined)?;
+        // Named as `start_in_folder` will name it once the folder is made.
+        let own_history =
+            crate::harness::task::folder_history(data, &data.join("sessions").join(task_id))?;
+        self.check_grants(task_id, &dest, &own_history, confined)?;
         let index = self.scratch(task_id)?.join("fork.index");
         // Made here or not at all: a folder that was there is not ours to fill or remove.
         std::fs::create_dir_all(data.join("sessions"))?;
@@ -180,7 +194,7 @@ impl Harness {
             let _ = remove_session_folder(data, task_id);
             return Err(error.into());
         }
-        let user = self.user_rules()?;
+        let user = self.user_rules(start.engine())?;
         self.start_in_folder(&dest, task_id, python, user, start)
     }
 }

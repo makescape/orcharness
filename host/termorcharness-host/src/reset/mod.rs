@@ -218,7 +218,7 @@ impl HarnessHost {
         self.reset_with_client(request, &System, STOP_TIMEOUT, Some(caller), drain)
     }
 
-    #[cfg(all(test, not(windows)))]
+    #[cfg(all(test, not(windows), not(feature = "server")))]
     fn reset_with(
         &self,
         request: FactoryReset,
@@ -227,7 +227,7 @@ impl HarnessHost {
         self.reset_with_timeout(request, effects, STOP_TIMEOUT)
     }
 
-    #[cfg(all(test, not(windows)))]
+    #[cfg(all(test, not(windows), not(feature = "server")))]
     fn reset_with_timeout(
         &self,
         request: FactoryReset,
@@ -323,8 +323,6 @@ impl HarnessHost {
             manifest.mark("gate")?;
         }
         ready.reset.stop();
-        let native_errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        // Both are requested before either is awaited, under one 30 s deadline.
         {
             let sessions = self.sessions()?;
             for (id, session) in sessions.iter() {
@@ -332,23 +330,6 @@ impl HarnessHost {
                 session.stop_turn("réinitialisation de ce PC");
                 session.interrupt();
                 session.close();
-                let (data, task, errors) = (
-                    asked.clone(),
-                    id.clone(),
-                    std::sync::Arc::clone(&native_errors),
-                );
-                let thread = std::thread::Builder::new()
-                    .name(format!("native-stop-{id}"))
-                    .spawn(move || {
-                        if let Err(error) = crate::opencode_native::forms::interrupt(&data, &task) {
-                            errors
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .push(format!("{task} : {error}"));
-                        }
-                    })
-                    .map_err(|e| e.to_string())?;
-                ready.reset.track_stop(format!("native-stop-{id}"), thread);
             }
         }
         let sessions = self.join_reset_sessions(deadline);
@@ -360,15 +341,6 @@ impl HarnessHost {
         if !errors.is_empty() {
             return Err(errors.join(" ; "));
         }
-        let errors = native_errors.lock().unwrap_or_else(|p| p.into_inner());
-        if !errors.is_empty() {
-            return Err(format!(
-                "réinitialisation abandonnée : arrêt natif non confirmé : {} ; réessaie",
-                errors.join(", ")
-            ));
-        }
-        // Starting sessions may journal their task after RPC admission drained.
-        crate::opencode_native::pending::stop(&asked, deadline)?;
         // Nothing can create another task now: include that final durable state.
         let fresh = inventory(&asked, ready.harness.journal())?;
         merge_inventory(&mut manifest, fresh);
@@ -638,9 +610,6 @@ fn resume_with(data_dir: &Path, effects: &impl Effects) -> Result<ResetReport, S
     let deadline = Instant::now() + STOP_TIMEOUT;
     machine.stop();
     machine.join(deadline)?;
-    if !manifest.done("sessions") {
-        crate::opencode_native::pending::stop(&data, deadline)?;
-    }
     machine.close_journals()?;
     // A crash may precede the inventory refresh of an already admitted mutation.
     // Re-read the durable configuration while the original directory still exists.

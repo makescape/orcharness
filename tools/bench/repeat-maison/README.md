@@ -4,7 +4,7 @@ Since 09/11/2026, new Claude campaigns pin Opus at **medium** effort
 (`CLAUDE_MODEL`, `CLAUDE_EFFORT`). Earlier campaigns and estimates keep their historical settings; they do not prove a medium result.
 
 Replay the home cases with `--repeat 5` to measure the variance that the single run on 29/10/2026 does not provide
-(`BENCH.md`, “What the benchmark does not yet tell us”). Terminal-Bench is not included.
+(`BENCH.md` (historical report, out of the tree since 23/11/2026: `git show 0ec8fec^:BENCH.md`), “What the benchmark does not yet tell us”). Terminal-Bench is not included.
 
 ```
 bench/

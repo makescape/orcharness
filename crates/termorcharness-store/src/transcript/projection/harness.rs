@@ -66,6 +66,7 @@ impl Turn {
                 Some("succeeded") => "succès", Some("timed_out") => "délai dépassé", Some("interrupted") => "interruption", _ => "échec",
             }))],
             "kernel.state_unavailable" => vec![emit.notice("Les données Python sauvegardées sont indisponibles.".into())],
+            "kernel.started" if p["state"].is_object() => vec![emit.notice(kernel_state(&p["state"]))],
             "mail.wake" if p["rlmJobs"].is_array() => vec![emit.notice("Réveil : des commandes en arrière-plan ont terminé.".into())],
             "mail.wake" if p["reason"] == "question" => vec![emit.notice("Réveil : un travailleur attend une réponse de contenu.".into())],
             "mail.wake" => vec![emit.notice("Réveil : des travailleurs ont terminé.".into())],
@@ -297,6 +298,8 @@ impl Turn {
             "task.native_memory" => native_memory(p).map(|text| emit.notice(text)).into_iter().collect(),
             // The skills the engine got, and those left out with why.
             "skills.loaded" => vec![emit.notice(skills(p))],
+            // A request that sent its prompt again without the cache: tokens billed in full.
+            "cache.miss" => vec![emit.notice(cache_miss(p))],
             // The declared agents `delegate` may run, and those left out with why.
             "agents.loaded" => agents(p).map(|text| emit.notice(text)).into_iter().collect(),
             // The user's answer about the project's skills and MCP servers.
@@ -411,6 +414,28 @@ pub(super) fn engine_change(p: &Value) -> String {
 /// ` (cut at 32768 bytes)` when the model did not get them whole. `(user)` is the
 /// user's own file, whose path says nothing of the project; `(user, Claude)` and
 /// `(user, Codex)` the one that agent reads natively, for that engine only.
+/// `cache.miss`, in French: how many tokens went without the cache, and the likely cause.
+pub(super) fn cache_miss(p: &Value) -> String {
+    let missed = p["missedTokens"].as_u64().unwrap_or(0).to_string();
+    // Thousands apart, as French writes them.
+    let mut grouped = String::new();
+    for (index, digit) in missed.chars().enumerate() {
+        if index > 0 && (missed.len() - index).is_multiple_of(3) {
+            grouped.push('\u{202f}');
+        }
+        grouped.push(digit);
+    }
+    let cause = match p["reason"].as_str() {
+        Some("model_changed") => "changement de modèle".to_owned(),
+        Some("idle") => format!(
+            "{} min sans requête",
+            p["idleMs"].as_i64().unwrap_or(0) / 60_000
+        ),
+        _ => "début du contexte modifié".to_owned(),
+    };
+    format!("Cache du prompt manqué : {grouped} jetons renvoyés sans cache ({cause})")
+}
+
 pub(super) fn rules(p: &Value) -> String {
     let files: Vec<&str> = p["files"]
         .as_array()
@@ -543,6 +568,48 @@ pub(super) fn declarations(p: &Value) -> String {
     named.join(", ")
 }
 
+/// What came back of the variables kept for a reopening (`kernel.started.state`).
+fn kernel_state(state: &serde_json::Value) -> String {
+    let names = |list: &serde_json::Value, field: Option<&str>| {
+        let all: Vec<&str> = list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| field.map_or(item, |field| &item[field]).as_str())
+            .collect();
+        let mut text = all.iter().take(30).copied().collect::<Vec<_>>().join(", ");
+        if all.len() > 30 {
+            text += &format!(" et {} autres", all.len() - 30);
+        }
+        text
+    };
+    if let Some(refused) = state["refused"].as_str() {
+        let why = match refused {
+            "other_task" => "le fichier appartient à une autre tâche",
+            "python_changed" => "l’interpréteur Python a changé",
+            "mode_changed" => "le mode du bac à sable a changé",
+            "kernel_lost" => "leur chargement a arrêté le noyau",
+            _ => "le fichier est endommagé",
+        };
+        return format!("Variables Python sauvegardées non restaurées : {why}.");
+    }
+    let mut text = format!(
+        "Variables Python restaurées (fin du tour {}) : {}.",
+        state["turn"],
+        names(&state["restored"], None)
+    );
+    if state["missing"]
+        .as_array()
+        .is_some_and(|missing| !missing.is_empty())
+    {
+        text += &format!(
+            " Non restaurées : {}.",
+            names(&state["missing"], Some("name"))
+        );
+    }
+    text
+}
+
 fn goal_turn(goal: &serde_json::Value) -> String {
     let n = goal["n"].as_u64().unwrap_or(0);
     match goal["reason"].as_str() {
@@ -573,7 +640,34 @@ fn goal_status(p: &serde_json::Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{agents, declarations, engine_change, rules, skills};
+    use super::{agents, cache_miss, declarations, engine_change, kernel_state, rules, skills};
+
+    #[test]
+    fn a_cache_miss_notice_says_how_much_and_why() {
+        let p = json!({ "missedTokens": 23_000, "reason": "model_changed", "idleMs": 1000 });
+        assert_eq!(
+            cache_miss(&p),
+            "Cache du prompt manqué : 23\u{202f}000 jetons renvoyés sans cache (changement de modèle)"
+        );
+        let idle = json!({ "missedTokens": 1_500_000, "reason": "idle", "idleMs": 420_000 });
+        assert!(cache_miss(&idle)
+            .ends_with("1\u{202f}500\u{202f}000 jetons renvoyés sans cache (7 min sans requête)"));
+    }
+
+    #[test]
+    fn a_reopened_kernel_says_which_variables_came_back() {
+        assert_eq!(
+            kernel_state(&json!({ "turn": 3, "restored": ["df", "x"],
+                "missing": [{ "name": "f", "reason": "defined_in_cell" }] })),
+            "Variables Python restaurées (fin du tour 3) : df, x. Non restaurées : f."
+        );
+        assert_eq!(
+            kernel_state(
+                &json!({ "turn": 0, "restored": [], "missing": [], "refused": "damaged" })
+            ),
+            "Variables Python sauvegardées non restaurées : le fichier est endommagé."
+        );
+    }
 
     #[test]
     fn an_agents_notice_names_them_unless_only_termorcharness_s_are_there() {

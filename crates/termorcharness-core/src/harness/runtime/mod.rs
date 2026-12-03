@@ -21,6 +21,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
 
+/// Removes `session`'s own files under the folder where its engine keeps them (`path`,
+/// Claude Code's `projects`), with the checks the runtime's caches get.
+pub(super) fn delete_session_files(
+    data: &std::path::Path,
+    task_id: &str,
+    path: PathBuf,
+    session: String,
+) -> std::io::Result<()> {
+    context::delete_cache(data, task_id, &context::Cache { path, session })
+}
+
 pub fn runtime_session_key(task_id: &str) -> String {
     format!("termorcharness-task-{}", digest(task_id))
 }
@@ -139,24 +150,56 @@ impl Harness {
             .collect();
         let state = context::load(&self.runtime_path(task, engine))?;
         let current_boundary = boundary(&previous);
+        // An engine already on a session of its own (Claude Code's id is chosen ahead, and a
+        // refused load leaves it on a new one) does not hold the indexed one: rebuilt.
+        let own = engine.runtime_session();
         let coherent = state.as_ref().filter(|s| {
-            s.identity == digest(&engine.runtime_identity())
+            own.as_ref().is_none_or(|own| *own == s.session)
+                && s.identity == digest(&engine.runtime_identity())
                 && s.boundary == current_boundary
                 && previous
                     .iter()
                     .filter(|e| e.kind == "turn.started")
                     .all(|e| e.seq <= s.through)
         });
+        let mut coherent = coherent;
         if engine.supports_native_resume() && engine.runtime_session().is_none() {
+            // Only the session `native_session` chooses is ever loaded again, here as by the
+            // host: none after a restore, a rebase, a mode or engine change, nor for a task
+            // that saw a secret. Another one indexed here is rebuilt below instead.
+            let journaled = self.journal.task_events(&task.id)?;
+            let chosen = super::native_session(&journaled, engine.id());
+            if coherent.is_some_and(|state| chosen.as_ref().is_none_or(|c| c.id != state.session)) {
+                coherent = None;
+            }
             if let Some(state) = coherent {
-                engine.restore_session(&state.session)?;
-                self.record(
-                    &task.id,
-                    Some(task.turn),
-                    "runtime.resumed",
-                    json!({"through":state.through,"engine":engine.id()}),
-                )?;
-                return Ok(None);
+                // Its journaled cost is where the loaded session counts from.
+                if let Some(usd) = chosen.and_then(|found| found.cost) {
+                    engine.set_session_cost(usd);
+                }
+                match engine.restore_session(&state.session) {
+                    Ok(()) => {
+                        self.record(
+                            &task.id,
+                            Some(task.turn),
+                            "runtime.resumed",
+                            json!({"through":state.through,"engine":engine.id()}),
+                        )?;
+                        return Ok(None);
+                    }
+                    // The engine no longer has that session (an ACP agent refusing
+                    // `session/load`), or already tried it for the host: the context is
+                    // rebuilt below, as when it diverged.
+                    Err(error) => {
+                        self.record(
+                            &task.id,
+                            Some(task.turn),
+                            "runtime.resume_refused",
+                            json!({"engine":engine.id(),"error":error.0}),
+                        )?;
+                        coherent = None;
+                    }
+                }
             }
         }
         let context = context::checkpoint(&previous);

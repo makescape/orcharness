@@ -2,7 +2,10 @@
 //! directory, by a project in its `.mcp.json` (or `mcpServers` of
 //! `.claude/settings.json`), the latter only once the user trusted it as it is
 //! ([`Harness::trusted_declarations`], each file read again and its digest checked).
-//! A project's server replaces the user's of the same name.
+//! A project's server replaces the user's of the same name. The session's agent's own
+//! servers come too (Claude Code's `mcpServers` of `.claude.json`, Codex's
+//! `[mcp_servers]` of `config.toml`, [`user::native_servers`]), for that engine only,
+//! after termorcharness's own of the same name.
 //!
 //! - [`format`]: one server of the common `mcpServers` format, and its `${VAR}`
 //! - [`user`]: the user's file, changed one server at a time from the window
@@ -12,19 +15,21 @@
 //! servers, and the model calls them from the kernel by `termorcharness.mcp`, each call
 //! checked by the policy (a card by default) and journaled. Values of variables
 //! are secrets: neither the journal nor the window ever gets one.
+mod codex;
 mod format;
 mod user;
 mod view;
 
 use super::fs::read_beneath;
 use super::trust::{mcp_server_digest, DeclarationKind};
-use super::{Harness, HarnessError, Task};
+use super::{Harness, HarnessError, RulesFor, Task};
 use format::Entry;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 use termorcharness_mcp::{Hub, ServerSpec};
+pub use user::{native_mcp_files, NativeMcp};
 use view::{tool, variables_of, view};
 pub use view::{
     McpProbe, McpServerView, McpSettings, McpTool, McpVariables, ProjectMcpServer,
@@ -55,8 +60,8 @@ fn project_server(root: &Path, source: &str, name: &str) -> Result<Value, String
     if cut {
         return Err(format!("{source} : plus de {} Kio", PROJECT_LIMIT / 1024));
     }
-    let value: Value =
-        serde_json::from_slice(&data).map_err(|e| format!("{source} : JSON illisible : {e}"))?;
+    let value: Value = serde_json::from_slice(&data)
+        .map_err(|e| format!("{source} : {}", format::json_error(&e)))?;
     value
         .get("mcpServers")
         .and_then(|servers| servers.get(name))
@@ -64,11 +69,19 @@ fn project_server(root: &Path, source: &str, name: &str) -> Result<Value, String
         .ok_or_else(|| format!("{source} ne déclare plus {name}"))
 }
 
+/// The `source` of an agent's own servers in `mcp.servers`.
+fn native_source(engine: RulesFor) -> &'static str {
+    match engine {
+        RulesFor::Claude => "claude",
+        _ => "codex",
+    }
+}
+
 pub(super) fn parse_system(
     text: &str,
 ) -> Result<std::collections::BTreeMap<String, Entry>, String> {
-    let document: serde_json::Map<String, Value> =
-        serde_json::from_str(text).map_err(|error| format!("mcp.json : {error}"))?;
+    let document: serde_json::Map<String, Value> = serde_json::from_str(text)
+        .map_err(|error| format!("mcp.json : {}", format::json_error(&error)))?;
     let Some(servers) = document.get("mcpServers") else {
         return Ok(Default::default());
     };
@@ -280,11 +293,20 @@ impl Harness {
         let mut entries: Vec<(String, Entry)> = Vec::new();
         let mut skipped = Vec::new();
         let mut skip = |name: &str, source: &str, reason: String| {
+            // A name that is no server name may be any text of the file: never shown.
+            let name = match name.is_empty() || termorcharness_mcp::valid_name(name) {
+                true => name,
+                false => "?",
+            };
             skipped.push(json!({ "name": name, "source": source, "reason": reason }));
         };
+        // Every name of termorcharness's own file, even an entry off or that does not
+        // read: the agents' own servers never take its place.
+        let mut reserved: Vec<String> = Vec::new();
         match self.user_servers() {
             Ok(servers) => {
                 for (name, server) in servers {
+                    reserved.push(name.clone());
                     match Entry::parse(&name, &server) {
                         Ok(entry) => entries.push(("user".into(), entry)),
                         Err(reason) => skip(&name, "user", reason),
@@ -292,6 +314,27 @@ impl Harness {
                 }
             }
             Err(reason) => skip("", "user", reason),
+        }
+        // The servers the session's agent has itself, termorcharness's own winning on a name.
+        for native in &self.config.native_mcp {
+            if native.engine != task.engine {
+                continue;
+            }
+            let source = native_source(native.engine);
+            match user::native_servers(native) {
+                Ok(servers) => {
+                    for (name, entry) in servers {
+                        if reserved.contains(&name) {
+                            continue;
+                        }
+                        match entry {
+                            Ok(entry) => entries.push((source.into(), entry)),
+                            Err(reason) => skip(&name, source, reason),
+                        }
+                    }
+                }
+                Err(reason) => skip("", source, reason),
+            }
         }
         for declared in self.trusted_declarations(task)? {
             if declared.kind != DeclarationKind::Mcp {

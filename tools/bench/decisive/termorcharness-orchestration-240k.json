@@ -1,7 +1,7 @@
 {
   "format": "termorcharness-orchestration-campaign/1",
   "purpose": "exploratory matched live measurements",
-  "arms": ["solo", "delegation", "fixed", "revision"],
+  "arms": ["solo", "delegation"],
   "families": ["simple", "independent", "late"],
   "seeds": [31, 47, 59, 71],
   "orderSeed": 271828,

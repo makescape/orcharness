@@ -8,21 +8,18 @@
 //! path, so callers keep their imports.
 //!
 //! - [`envelope`]: `Request`, `Response` and the event frame
-//! - [`methods`]: each method, whether it starts work, its legacy alias
+//! - [`methods`]: each method and whether it starts work
 //! - the DTOs by domain: [`session`], [`files`], [`changes`], [`accounts`], [`programs`],
-//!   [`providers`], [`models`], [`activity`], [`usage`], [`opencode`], [`modules`]
+//!   [`providers`], [`models`], [`activity`], [`usage`], [`modules`]
 
 pub mod accounts;
 pub mod activity;
-pub mod budget;
 pub mod changes;
 pub mod envelope;
 pub mod files;
 pub mod methods;
 pub mod models;
 pub mod modules;
-pub mod opencode;
-pub mod orchestration_review;
 pub mod programs;
 pub mod providers;
 pub mod reset;
@@ -33,12 +30,22 @@ mod typescript;
 pub mod usage;
 
 pub use envelope::{Event, Request, Response};
-pub use methods::{Legacy, Method, METHODS, STARTS_WORK};
+pub use methods::{Method, METHODS, STARTS_WORK};
 
 /// The version of the wire this build speaks, read in `harness_status` (`rpcProtocol`).
 ///
 /// Raise it only for an incompatible change of the wire: a method or a field removed or
 /// renamed, a field whose meaning or type changes, a new required parameter, a change of
 /// the envelope or of the event frame. A new method, or a new field an older peer may
-/// ignore, keeps it. Nothing refuses a peer of another version yet: it is announced only.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// ignore, keeps it. termorcli refuses a package, and a daemon, of another version.
+///
+/// 2, 01/12/2026: the native OpenCode driver's four `harness_opencode_*` methods and their
+/// types were removed (OpenCode runs through ACP), the engine descriptor gained
+/// `terminalLogin`, and `harness_start`, `harness_resume` and `harness_send` an optional
+/// `images`. The removals alone are incompatible; a termorcli built on protocol 2 ships with it.
+/// The same day, the deletion of the orchestration experiments (`harness_review_remark`,
+/// `harness_budget_*`, `harness_worker_project*`, `harness_plan_assembly`,
+/// `harness_schedules*`, `harness_quota_fallbacks*`, the engine-named account aliases and
+/// the `legacy` key of `server_methods`) went in without a bump of its own: no client
+/// called them.
+pub const PROTOCOL_VERSION: u32 = 2;

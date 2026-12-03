@@ -10,6 +10,8 @@
 //! every test and hung every Claude turn, because none of them ran the packaged bridge behind
 //! the packaged daemon (see `docs/agents/release.md`).
 #![cfg(unix)]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -119,18 +121,13 @@ fn offline_data(dir: &Path) -> PathBuf {
     data
 }
 
-fn executable(path: &Path, script: String) {
-    std::fs::write(path, script).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-}
-
 /// `claude` for the daemon: the scripted CLI, signed in, with its settings in the script since
 /// the engine's environment is cleared. Each start records its parent's command line, which
 /// tells the SDK bridge that started it.
 fn claude(dir: &Path, python: &Path) -> PathBuf {
     let script = dir.join("claude");
     let version = termorcharness_engine_claude::CLAUDE_VERSION;
-    executable(
+    executable_fixture::write(
         &script,
         format!(
             "#!/bin/sh\n\
@@ -142,6 +139,7 @@ fn claude(dir: &Path, python: &Path) -> PathBuf {
             log = dir.join("claude.log").display(),
             python = python.display(),
         ),
+        0o700,
     );
     script
 }
@@ -149,7 +147,7 @@ fn claude(dir: &Path, python: &Path) -> PathBuf {
 /// `codex` for the daemon: the scripted app-server, its turn a `run_code` that writes a file.
 fn codex(dir: &Path, python: &Path) -> PathBuf {
     let script = dir.join("codex");
-    executable(
+    executable_fixture::write(
         &script,
         format!(
             "#!/bin/sh\nexec '{}' '{FAKE_CODEX}' FAKE_VERSION={} FAKE_TURN=tool 'FAKE_LOG={}' \"$@\"\n",
@@ -157,6 +155,7 @@ fn codex(dir: &Path, python: &Path) -> PathBuf {
             termorcharness_engine_codex::CODEX_VERSION,
             dir.join("codex.log").display()
         ),
+        0o700,
     );
     script
 }
@@ -282,6 +281,8 @@ impl Daemon {
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .process_group(0)
+            // Out of the test's group: it ends with the test process even when that is killed.
+            .env(local::WATCH_PID_ENV, std::process::id().to_string())
             // Only the bridge beside the packaged daemon may answer, never the checkout's.
             .env_remove("TERMORCHARNESS_CLAUDE_SDK");
         for (key, value) in agents {
@@ -512,6 +513,20 @@ fn claude_cycle(
         call(&daemon, &window, &deadline, "server_version", Value::Null),
         manifest["version"]
     );
+    // And it speaks the RPC protocol the manifest announces: termorcli refuses any other, and
+    // a package or a daemon that announces none.
+    let announced =
+        call(&daemon, &window, &deadline, "harness_status", Value::Null)["rpcProtocol"].clone();
+    assert!(
+        announced.is_u64(),
+        "harness_status: rpcProtocol {announced}"
+    );
+    assert!(
+        manifest["rpcProtocol"].is_u64(),
+        "harness.json: rpcProtocol {}",
+        manifest["rpcProtocol"]
+    );
+    assert_eq!(announced, manifest["rpcProtocol"]);
 
     let folder = work_folder(dir.path());
     let log = dir.path().join("claude.log");
@@ -567,14 +582,22 @@ fn a_bridge_that_hangs_fails_within_the_cycle_and_leaves_no_process() {
         claude_cycle(&package, &python, limit, &seen, |root| {
             let bridge = root.join(BRIDGE);
             std::fs::remove_file(&bridge).unwrap();
-            executable(
+            executable_fixture::write(
                 &bridge,
                 format!(
                     "#!/bin/sh\necho $$ > '{}'\nsleep 600 &\necho $! > '{}'\nwait\n",
                     bridge_pid.display(),
                     child_pid.display()
                 ),
+                0o700,
             );
+            // Its metadata names it, or the daemon would pass it over before it hangs.
+            let metadata = root.join("bin/bridge.json");
+            let mut described: Value =
+                serde_json::from_str(&std::fs::read_to_string(&metadata).unwrap()).unwrap();
+            described["sha256"] =
+                format!("{:x}", Sha256::digest(std::fs::read(&bridge).unwrap())).into();
+            std::fs::write(&metadata, described.to_string()).unwrap();
         })
     }));
     let elapsed = started.elapsed();

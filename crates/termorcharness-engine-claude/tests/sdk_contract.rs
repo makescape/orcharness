@@ -42,7 +42,7 @@ fn sdk_bridge_preserves_the_signed_out_control_contract() {
             },
         )
         .unwrap();
-    assert_eq!(init["bridgeVersion"], 1);
+    assert_eq!(init["bridgeVersion"], sdk::PROTOCOL_VERSION);
     assert_eq!(init["sdkVersion"], sdk::version().unwrap());
     assert_eq!(init["account"]["tokenSource"], "none");
 }

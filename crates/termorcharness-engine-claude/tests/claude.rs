@@ -1,6 +1,9 @@
 //! Claude engine and sign-in check against a fake Claude Code CLI
 //! (`tests/fake_claude.py`): no network, no subscription used.
 #![cfg(unix)]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
+
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -36,6 +39,7 @@ impl Fake {
         ];
         config.request_timeout = Duration::from_secs(10);
         std::env::set_var("FAKE_LOG", dir.path().join("fake.log"));
+        std::env::remove_var("FAKE_SIGNED_IN");
         std::env::remove_var("FAKE_TOOLS");
         std::env::remove_var("FAKE_CODE");
         std::env::remove_var("FAKE_CUT_FOLLOWUP");
@@ -43,7 +47,16 @@ impl Fake {
         std::env::remove_var("FAKE_CUTS");
         std::env::remove_var("FAKE_FOR");
         std::env::remove_var("FAKE_ABORT_DELAY");
+        std::env::remove_var("FAKE_ABORT_OUTPUT");
+        std::env::remove_var("FAKE_LATE");
+        std::env::remove_var("FAKE_RESUMED");
+        std::env::remove_var("FAKE_INIT_DELAY");
+        std::env::remove_var("FAKE_MODE_DELAY");
+        std::env::remove_var("FAKE_INTERRUPT_ERROR");
+        std::env::remove_var("FAKE_INTERRUPT_IGNORE");
         std::env::remove_var("FAKE_LIFETIME");
+        std::env::remove_var("FAKE_MODE_FAIL");
+        std::env::remove_var("FAKE_RESUME_FAIL");
         std::env::set_var(
             "FAKE_CLAUDE_VERSION",
             termorcharness_engine_claude::CLAUDE_VERSION,
@@ -54,10 +67,12 @@ impl Fake {
         Some(Self { dir, config })
     }
 
+    /// The entries the fake finished writing: a line still being written while
+    /// the test polls has no newline yet and is left for the next read.
     fn log(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.dir.path().join("fake.log"))
-            .unwrap_or_default()
-            .lines()
+        let text = std::fs::read_to_string(self.dir.path().join("fake.log")).unwrap_or_default();
+        text.split_inclusive('\n')
+            .filter(|l| l.ends_with('\n'))
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
     }
@@ -675,13 +690,11 @@ fn a_turn_that_never_ends_is_interrupted_and_a_signed_out_turn_says_how_to_log_i
     };
     assert!(error.to_string().contains("interrompu"), "{error}");
     assert!(fake.received("interrupt"));
-    // Answered as Claude Code does: the receipt, then the running turn ended.
+    // Answered as Claude Code does: the receipt, then the running turn ended. The session
+    // stays: the same process takes the next prompt.
     assert_eq!(fake.entry("interrupt"), "stopped");
-    let again = engine.start_turn("encore").err().unwrap();
-    assert!(again.to_string().contains("arrêtée"), "{again}");
-    // Stopped for the time limit, a cap: a restart of it is not a crash (DEV-ESC-100).
-    let exit = engine.exited().unwrap();
-    assert!(exit.cap && exit.code.is_none(), "{exit:?}");
+    assert_eq!(engine.exited(), None);
+    engine.start_turn("encore").unwrap();
 
     std::env::set_var("FAKE_TURN", "auth");
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(5)).unwrap();
@@ -813,7 +826,8 @@ fn a_prepared_connection_starts_claude_code_while_its_sign_in_is_checked() {
     assert_eq!(launches(&fake), 1, "the turn runs on that process");
     assert_eq!(prompts(&fake).len(), 1);
 
-    let Some(signed_out) = Fake::new(&[]) else {
+    // Named: the first fake left `FAKE_SIGNED_IN=1` in this process's environment.
+    let Some(signed_out) = Fake::new(&[("FAKE_SIGNED_IN", "0")]) else {
         return;
     };
     let plain = ClaudeEngine::connect(signed_out.config.clone(), Duration::from_secs(20))
@@ -863,16 +877,8 @@ fn through_the_bridge(fake: &mut Fake) -> bool {
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    std::fs::write(
-        &cli,
-        format!("#!/bin/sh\nexec '{}' '{}' \"$@\"\n", program[0], program[1]),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let script = format!("#!/bin/sh\nexec '{}' '{}' \"$@\"\n", program[0], program[1]);
+    executable_fixture::write(&cli, script, 0o755);
     fake.config.program = vec![cli.into_os_string()];
     fake.config.sdk_bridge = Some(bridge);
     true
@@ -1175,6 +1181,65 @@ fn interrupted_stream_usage_exhausts_the_budget_before_another_prompt() {
         .any(|k| k == "runtime.turn_continued"));
 }
 
+/// A Stop keeps Claude Code's session, so the stopped request's own result comes back: what
+/// it counts beyond what the requests announced is charged, and the budget it crosses
+/// refuses the next message.
+#[test]
+fn a_stopped_turn_is_charged_what_its_final_result_counts() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "started_hang"),
+        ("FAKE_ABORT_OUTPUT", "100000"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let id = "claude-stop-budget";
+    let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
+    harness
+        .set_budget(
+            &mut task,
+            Budget {
+                tokens: Some(1_000),
+                usd: None,
+            },
+        )
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let control = task.turn_control();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        control.stop("arrêté par l’utilisateur");
+    });
+    let error = harness
+        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .unwrap_err();
+    stopper.join().unwrap();
+    assert!(
+        matches!(error, termorcharness_core::HarnessError::Stopped(_)),
+        "{error}"
+    );
+    assert_eq!(engine.exited(), None);
+    // The aborted result counts 100 000 tokens of output for the request (the fake's
+    // announcement carries no model, so nothing else was reported): charged once, exactly.
+    assert_eq!(task.spend().tokens(), 100_000);
+    let refused = harness
+        .run_turn(&mut task, "Continue", &mut engine)
+        .unwrap_err();
+    assert!(
+        matches!(refused, termorcharness_core::HarnessError::Budget(_)),
+        "{refused}"
+    );
+    assert_eq!(prompts(&fake), ["Réfléchis"]);
+}
+
 #[test]
 fn a_natural_result_before_the_interrupt_receipt_keeps_its_outcome() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1208,6 +1273,41 @@ fn a_natural_result_before_the_interrupt_receipt_keeps_its_outcome() {
         assert!(fake.received("interrupt"));
         assert_eq!(prompts(&fake), ["Wait for the race"]);
     }
+}
+
+/// A 503 that ends the request while the turn timeout interrupts it belongs to the abandoned
+/// request: the turn fails on its timeout, never waits out that refusal to retry the turn.
+#[test]
+fn a_refusal_read_while_a_timed_out_turn_is_drained_is_not_retried() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "stall_503"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-drain-503", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(1)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let error = harness
+        .run_turn(&mut task, "Attends", &mut engine)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("tour Claude de plus de 1 s"),
+        "{error}"
+    );
+    assert_eq!(prompts(&fake).len(), 1, "no retry of the abandoned turn");
+    let failed = last_payload(&harness, "claude-drain-503", "turn.failed");
+    assert!(failed.get("refusal").is_none(), "{failed}");
+    assert!(!kinds(&harness, "claude-drain-503").contains(&"runtime.turn_continued".to_owned()));
 }
 
 #[test]
@@ -1285,6 +1385,53 @@ fn a_stalled_request_is_interrupted_and_the_turn_continues() {
     assert_eq!(continued[0]["cause"], "failure");
 }
 
+/// Claude Code's own retries of a failing API (`api_retry`) are journaled and are progress:
+/// the stall watchdog, shorter than the retries, never fires while they come.
+#[test]
+fn api_retries_are_journaled_and_keep_the_stall_watchdog_quiet() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "api_retry"),
+        ("FAKE_FOR", "2.5"),
+    ]) else {
+        return;
+    };
+    fake.config.stall_timeout = Duration::from_secs(1);
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "claude-retry", "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+    let summary = summary.unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
+    assert_eq!(summary.executed, 1);
+    assert!(!fake.received("interrupt"));
+    let events = harness.journal().events("claude-retry", 0, 1000).unwrap();
+    assert!(!events.iter().any(|e| e.kind == "runtime.turn_continued"));
+    let retries: Vec<&Value> = events
+        .iter()
+        .filter(|e| e.kind == "engine.claude.api_retry")
+        .map(|e| &e.payload)
+        .collect();
+    assert!(retries.len() >= 5, "{retries:?}");
+    assert_eq!(
+        (
+            &retries[0]["attempt"],
+            &retries[0]["errorStatus"],
+            &retries[0]["error"]
+        ),
+        (
+            &Value::from(1),
+            &Value::from(529),
+            &Value::from("overloaded")
+        )
+    );
+}
+
 #[test]
 fn the_hard_turn_deadline_takes_priority_over_the_stall_watchdog() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1359,7 +1506,7 @@ fn a_turn_that_keeps_producing_past_the_turn_timeout_is_not_cut() {
 }
 
 /// A turn that sends nothing is cut at the turn timeout, as before the activity window
-/// existed, with the same error and the same capped stop.
+/// existed, with the same error; the interrupt confirmed, Claude Code stays.
 #[test]
 fn a_silent_turn_is_cut_at_the_turn_timeout_as_before() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1383,8 +1530,7 @@ fn a_silent_turn_is_cut_at_the_turn_timeout_as_before() {
     // The interrupt, answered at once by the fake, is all that follows the deadline.
     assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
     assert_eq!(fake.entry("interrupt"), "stopped");
-    let exit = engine.exited().unwrap();
-    assert!(exit.cap && exit.code.is_none(), "{exit:?}");
+    assert_eq!(engine.exited(), None);
 }
 
 /// Frames that are not the model producing (API pings, `keep_alive`, a status, a sub-agent's
@@ -1416,7 +1562,7 @@ fn frames_that_are_not_the_model_producing_do_not_extend_the_turn() {
     );
     // Counted, the noise would have kept it until 4 s + 1 s.
     assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
-    assert!(engine.exited().unwrap().cap);
+    assert_eq!(engine.exited(), None);
 }
 
 /// A turn that wrote past the turn timeout, then fell silent, is cut the activity window after
@@ -1451,7 +1597,7 @@ fn a_turn_that_falls_silent_is_cut_the_activity_window_after_its_last_frame() {
     let silent = fake.entry("interrupt_at").as_f64().unwrap()
         - fake.entry("activity_ended_at").as_f64().unwrap();
     assert!((0.8..2.0).contains(&silent), "{silent}s");
-    assert!(engine.exited().unwrap().cap);
+    assert_eq!(engine.exited(), None);
 }
 
 /// Stops `control` one second after the fake logged `marker` (the end of its stream), and
@@ -1632,7 +1778,8 @@ fn a_turn_that_never_stops_producing_is_cut_at_four_turn_timeouts() {
     );
     assert!(elapsed >= Duration::from_millis(3900), "{elapsed:?}");
     assert!(elapsed < Duration::from_millis(5500), "{elapsed:?}");
-    assert!(engine.exited().unwrap().cap);
+    // Interrupted and confirmed: Claude Code and its session stay for the next message.
+    assert_eq!(engine.exited(), None);
 }
 
 /// A reasoning cut before the turn timeout whose aborted result comes after it fails the turn
@@ -2144,11 +2291,47 @@ fn last_payload(harness: &Harness, task: &str, kind: &str) -> Value {
         .payload
 }
 
-/// The call past `max_tool_calls` is never answered: Claude Code is interrupted and stopped
-/// (a cap, not a crash), the turn fails with its reason after its checkpoint, and the next
-/// message runs on a new Claude Code, as the host restarts it with a summary.
+/// The `mcp_response`s the fake read with an error result saying the call was aborted, once
+/// it checked that no request got two answers (`request_id`).
+fn aborted_answers(fake: &Fake) -> usize {
+    let log = fake.log();
+    let answers: Vec<&Value> = log
+        .iter()
+        .map(|e| &e["received"]["response"])
+        .filter(|response| !response["response"]["mcp_response"].is_null())
+        .collect();
+    let mut ids = std::collections::HashSet::new();
+    for response in &answers {
+        assert!(
+            ids.insert(response["request_id"].to_string()),
+            "{} answered twice",
+            response["request_id"]
+        );
+    }
+    answers
+        .iter()
+        .filter(|response| {
+            let result = &response["response"]["mcp_response"]["result"];
+            result["isError"] == true && result["content"][0]["text"] == "Operation aborted"
+        })
+        .count()
+}
+
+/// The `-p` processes the fake was started as.
+fn sessions(fake: &Fake) -> usize {
+    fake.log()
+        .into_iter()
+        .filter_map(|e| serde_json::from_value::<Vec<String>>(e["argv"].clone()).ok())
+        .filter(|argv| argv.first().map(String::as_str) == Some("-p"))
+        .count()
+}
+
+/// The call past `max_tool_calls` is never run: it is answered with an error, Claude Code is
+/// interrupted, and the turn fails with its reason after its checkpoint. The interrupt
+/// confirmed, the same Claude Code and session take the next message, its earlier tool
+/// results still in its conversation.
 #[test]
-fn the_tool_call_limit_stops_claude_code_and_the_next_message_runs_on_a_new_session() {
+fn the_tool_call_limit_interrupts_claude_code_and_the_next_message_keeps_its_session() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     if termorcharness_sandbox::testing::backend_or_skip().is_none() {
         return;
@@ -2177,6 +2360,7 @@ fn the_tool_call_limit_stops_claude_code_and_the_next_message_runs_on_a_new_sess
         .log()
         .into_iter()
         .filter_map(|e| serde_json::from_value(e["tool_answers"].clone()).ok())
+        .filter(|blocks: &Vec<String>| blocks[0] != "Operation aborted")
         .collect();
     assert_eq!(answers.len(), 6, "{answers:?}");
     for (n, blocks) in answers.iter().enumerate() {
@@ -2186,10 +2370,10 @@ fn the_tool_call_limit_stops_claude_code_and_the_next_message_runs_on_a_new_sess
     }
     assert!(answers[1][1].starts_with("--- turn limit ---\n[termorcharness] 4 tool calls left"));
     assert!(answers[5][1].contains("That was the last tool call of this turn"));
-    // The seventh call got no answer; Claude Code was interrupted, then stopped.
+    // The seventh call never ran: it got an error, then Claude Code was interrupted.
+    assert_eq!(aborted_answers(&fake), 1);
     assert!(fake.received("interrupt"));
-    let exit = engine.exited().expect("Claude Code stopped");
-    assert_eq!((exit.code, exit.signal, exit.cap), (None, None, true));
+    assert_eq!(engine.exited(), None);
     let kinds = kinds(&harness, "claude-limit");
     let at = |kind: &str| kinds.iter().rposition(|k| k == kind).unwrap();
     assert!(at("checkpoint.created") < at("turn.failed"), "{kinds:?}");
@@ -2197,47 +2381,17 @@ fn the_tool_call_limit_stops_claude_code_and_the_next_message_runs_on_a_new_sess
         last_payload(&harness, "claude-limit", "turn.failed")["reason"],
         "tool_call_limit"
     );
+    let session = engine.session_id().map(str::to_owned);
+    assert!(session.is_some());
 
-    // The same session refuses another prompt: the host starts a new one instead.
-    let refused = harness
+    // The same Claude Code takes the next message: its calls run again, up to the limit.
+    let again = harness
         .run_turn(&mut task, "Continue", &mut engine)
         .unwrap_err();
-    assert!(
-        refused.to_string().contains("session Claude arrêtée"),
-        "{refused}"
-    );
-    // The host's restart: the journal's summary goes to the new Claude Code's instructions,
-    // in the field `connect_claude` sets (`engine_restart.rs`, `engines.rs`).
-    let recap = harness.engine_restart_recap("claude-limit").unwrap();
-    assert!(recap.contains("Boucle"), "{recap}");
-    std::env::set_var("FAKE_CALLS", "2");
-    let mut config = fake.config.clone();
-    config.extra_instructions = Some(recap.clone());
-    let mut restarted = ClaudeEngine::connect(config, Duration::from_secs(20)).unwrap();
-    restarted.set_cwd(task.worktree.path.clone());
-    let summary = harness
-        .run_turn(&mut task, "Continue", &mut restarted)
-        .unwrap();
-    assert_eq!(summary.executed, 2);
-    assert_eq!(summary.messages, ["2 appels faits."]);
-    let sessions: Vec<Vec<String>> = fake
-        .log()
-        .into_iter()
-        .filter_map(|e| serde_json::from_value::<Vec<String>>(e["argv"].clone()).ok())
-        .filter(|argv| argv.first().map(String::as_str) == Some("-p"))
-        .collect();
-    assert_eq!(sessions.len(), 2);
-    let appended = |argv: &[String]| {
-        argv.windows(2)
-            .find(|w| w[0] == "--append-system-prompt")
-            .map(|w| w[1].clone())
-            .unwrap()
-    };
-    assert!(!appended(&sessions[0]).contains(&recap));
-    assert!(
-        appended(&sessions[1]).contains(&recap),
-        "the summary reached the new session"
-    );
+    assert!(again.to_string().contains("limite de 6 appels"), "{again}");
+    assert_eq!(engine.session_id().map(str::to_owned), session);
+    assert_eq!(sessions(&fake), 1);
+    assert_eq!(aborted_answers(&fake), 2);
 }
 
 /// A cell that prints what looks like the harness's turn-limit note.
@@ -2292,11 +2446,11 @@ fn a_tool_call_cut_in_its_arguments_never_runs_and_the_turn_continues() {
     assert!(sent[1].contains("A tool call that response was still writing never ran"));
 }
 
-/// Once the continuations are spent the turn fails with the engine's error. Its prompt was
-/// accepted, so the turn's stop ends Claude Code (a cap), as for any failed turn: the next
-/// message runs on a new session, which the host starts with a summary.
+/// Once the continuations are spent the turn fails with the engine's error. Claude Code had
+/// already ended that request, so nothing is interrupted: the next message goes on in the same
+/// session.
 #[test]
-fn after_the_continuations_are_spent_the_next_message_runs_on_a_new_session() {
+fn after_the_continuations_are_spent_the_next_message_goes_on_in_the_same_session() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     if termorcharness_sandbox::testing::backend_or_skip().is_none() {
         return;
@@ -2340,38 +2494,102 @@ fn after_the_continuations_are_spent_the_next_message_runs_on_a_new_session() {
         .unwrap()
         .iter()
         .any(|e| e.kind == "kernel.exec"));
-    let exit = engine
-        .exited()
-        .expect("Claude Code stopped after the failed turn");
-    assert_eq!((exit.code, exit.signal, exit.cap), (None, None, true));
-    assert!(harness
-        .run_turn(&mut task, "Continue", &mut engine)
-        .unwrap_err()
-        .to_string()
-        .contains("session Claude arrêtée"));
+    assert!(!fake.received("interrupt"));
+    assert_eq!(engine.exited(), None);
 
-    let mut restarted =
-        ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
-    restarted.set_cwd(task.worktree.path.clone());
     let summary = harness
-        .run_turn(&mut task, "Continue", &mut restarted)
+        .run_turn(&mut task, "Continue", &mut engine)
         .unwrap();
     assert_eq!(summary.executed, 1);
+    assert_eq!(sessions(&fake), 1);
 }
 
-/// The user's Stop (`harness_stop`, a stop of the admitted turn alone) once the model started
-/// answering: Claude Code is interrupted then stopped as a cap, as for any stop, and the same
-/// task, never closed, runs the next message on a new session, as the host's restart of an
-/// engine stopped as a cap does (`LiveEngine::ready`).
+/// The user's Stop (`harness_stop`, a stop of the admitted turn alone) while a tool call is
+/// open: the call is answered with an error, never with the cell's result, Claude Code is
+/// interrupted, and the same task runs the next message on the same Claude Code and session,
+/// as Pi and Claude Code's own Esc do.
 #[test]
-fn after_a_user_stop_the_same_task_runs_the_next_message_on_a_new_session() {
+fn a_user_stop_during_a_tool_call_keeps_claude_code_and_its_session_for_the_next_message() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tools"), LIFETIME]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-user-stop", "HEAD")
+        .unwrap();
+    // The first run of the cell says it started, then takes a while; later runs print at once.
+    let marker = task.worktree.path.join("cell-started");
+    std::env::set_var(
+        "FAKE_CODE",
+        format!(
+            "import os, time\nif not os.path.exists({m:?}):\n    open({m:?}, 'w').close()\n    time.sleep(3)\nprint('ok')",
+            m = marker.display().to_string()
+        ),
+    );
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let control = task.turn_control();
+    let admitted = control.admit();
+    let stopper = {
+        let control = control.clone();
+        std::thread::spawn(move || {
+            let waited = std::time::Instant::now();
+            while !marker.exists() {
+                assert!(
+                    waited.elapsed() < Duration::from_secs(20),
+                    "the cell never ran"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(control.stop_admitted("arrêté par l’utilisateur"));
+        })
+    };
+    let error = harness
+        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .unwrap_err();
+    stopper.join().unwrap();
+    assert!(
+        matches!(&error, termorcharness_core::HarnessError::Stopped(r) if r == "arrêté par l’utilisateur"),
+        "{error}"
+    );
+    drop(admitted);
+    assert_eq!(aborted_answers(&fake), 1, "the open call got an error");
+    assert!(fake.received("interrupt"));
+    assert_eq!(engine.exited(), None);
+    assert_eq!(
+        last_payload(&harness, "claude-user-stop", "turn.failed")["reason"],
+        "interrupted"
+    );
+    let session = engine.session_id().map(str::to_owned);
+    assert!(session.is_some());
+
+    let _admitted = control.admit();
+    let summary = harness
+        .run_turn(&mut task, "Continue", &mut engine)
+        .unwrap();
+    assert_eq!(summary.messages, ["1 appels faits."]);
+    assert_eq!(engine.session_id().map(str::to_owned), session);
+    assert_eq!(sessions(&fake), 1);
+    harness.close_task(task).unwrap();
+}
+
+/// A Stop before Claude Code sent anything of the model (a slow start, the API's own
+/// retries) is seen within `STOP_POLL`, not at the turn timeout: the request is interrupted,
+/// and the same Claude Code takes the next message.
+#[test]
+fn a_stop_before_the_first_frame_is_seen_at_once_and_keeps_the_session() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     if termorcharness_sandbox::testing::backend_or_skip().is_none() {
         return;
     }
     let Some(fake) = Fake::new(&[
         ("FAKE_SIGNED_IN", "1"),
-        ("FAKE_TURN", "started_hang"),
+        ("FAKE_TURN", "stall_once"),
         LIFETIME,
     ]) else {
         return;
@@ -2379,7 +2597,7 @@ fn after_a_user_stop_the_same_task_runs_the_next_message_on_a_new_session() {
     let repo = repo(fake.dir.path());
     let harness = harness(&fake);
     let mut task = harness
-        .create_task(&repo, "claude-user-stop", "HEAD")
+        .create_task(&repo, "claude-early-stop", "HEAD")
         .unwrap();
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
@@ -2399,27 +2617,775 @@ fn after_a_user_stop_the_same_task_runs_the_next_message_on_a_new_session() {
     let after = stopper.join().unwrap().elapsed();
     assert!(after < Duration::from_millis(2500), "{after:?}");
     assert!(
-        matches!(&error, termorcharness_core::HarnessError::Stopped(r) if r == "arrêté par l’utilisateur"),
+        matches!(&error, termorcharness_core::HarnessError::Stopped(_)),
         "{error}"
     );
     drop(admitted);
     assert!(fake.received("interrupt"));
-    let exit = engine.exited().expect("Claude Code stopped");
-    assert!(exit.cap && exit.code.is_none(), "{exit:?}");
-    assert_eq!(
-        last_payload(&harness, "claude-user-stop", "turn.failed")["reason"],
-        "interrupted"
-    );
+    assert_eq!(engine.exited(), None);
 
-    std::env::set_var("FAKE_TURN", "tools");
-    let mut config = fake.config.clone();
-    config.extra_instructions = Some(harness.engine_restart_recap("claude-user-stop").unwrap());
-    let mut restarted = ClaudeEngine::connect(config, Duration::from_secs(20)).unwrap();
-    restarted.set_cwd(task.worktree.path.clone());
     let _admitted = control.admit();
     let summary = harness
-        .run_turn(&mut task, "Continue", &mut restarted)
+        .run_turn(&mut task, "Additionne", &mut engine)
         .unwrap();
-    assert_eq!(summary.messages, ["1 appels faits."]);
+    assert_eq!(summary.executed, 1);
+    assert_eq!(sessions(&fake), 1);
     harness.close_task(task).unwrap();
+}
+
+/// The prompt sent after each `user` frame the fake read, in order (fake clock).
+fn prompt_times(fake: &Fake) -> Vec<f64> {
+    fake.log()
+        .iter()
+        .filter_map(|e| e["prompt_at"].as_f64())
+        .collect()
+}
+
+/// A stopped turn is drained until its own result, however late its last frames come: the
+/// next prompt is sent only after it, and every frame after it is the next prompt's, even a
+/// first answer without echo nor `system/init` (a resumed session's). That result's usage is
+/// charged once.
+fn a_stopped_turn_is_drained_until_its_own_result(bridge: bool) {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "stall_once"),
+        ("FAKE_LATE", "1.5"),
+        ("FAKE_RESUMED", "1"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    if bridge && !through_the_bridge(&mut fake) {
+        return;
+    }
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "claude-late", "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let control = task.turn_control();
+    let admitted = control.admit();
+    let stopper = {
+        let control = control.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(control.stop_admitted("arrêté par l’utilisateur"));
+        })
+    };
+    let error = harness
+        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .unwrap_err();
+    stopper.join().unwrap();
+    assert!(
+        matches!(&error, termorcharness_core::HarnessError::Stopped(_)),
+        "{error}"
+    );
+    drop(admitted);
+    let _admitted = control.admit();
+    let summary = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap();
+    assert_eq!(summary.executed, 1);
+    assert_eq!(
+        summary.messages[0], "Resumed answer.",
+        "{:?}",
+        summary.messages
+    );
+    assert!(
+        summary.messages.iter().all(|m| !m.contains("Late answer")),
+        "{:?}",
+        summary.messages
+    );
+    let aborted = fake.entry("aborted_result_at").as_f64().unwrap();
+    let sent = prompt_times(&fake);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(
+        sent[1] > aborted,
+        "the next prompt waited for the stopped turn's result"
+    );
+    assert_eq!(sessions(&fake), 1);
+    harness.close_task(task).unwrap();
+}
+
+#[test]
+fn a_stopped_turn_is_drained_until_its_own_result_and_the_next_prompt_follows() {
+    a_stopped_turn_is_drained_until_its_own_result(false);
+}
+
+#[test]
+fn a_stopped_turn_is_drained_until_its_own_result_through_the_sdk_bridge() {
+    a_stopped_turn_is_drained_until_its_own_result(true);
+}
+
+/// A stopped turn whose result never comes is not waited for past the request timeout:
+/// Claude Code is then stopped as a cap, as before sessions were kept, and the host starts
+/// a new one at the next message.
+#[test]
+fn a_stopped_turn_without_its_result_stops_claude_code_within_the_request_timeout() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "started_hang"),
+        ("FAKE_ABORT_DELAY", "60"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    fake.config.request_timeout = Duration::from_secs(2);
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-no-result", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let control = task.turn_control();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        control.stop("arrêté par l’utilisateur");
+        std::time::Instant::now()
+    });
+    let error = harness
+        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .unwrap_err();
+    let after = stopper.join().unwrap().elapsed();
+    assert!(
+        matches!(error, termorcharness_core::HarnessError::Stopped(_)),
+        "{error}"
+    );
+    // `STOP_POLL`, then the 2 s drain, then the stop.
+    assert!(after < Duration::from_millis(4500), "{after:?}");
+    let exit = engine.exited().expect("Claude Code stopped");
+    assert!(exit.cap && exit.code.is_none(), "{exit:?}");
+    assert!(engine
+        .start_turn("encore")
+        .unwrap_err()
+        .to_string()
+        .contains("arrêtée"));
+}
+
+/// A Stop while a cold Claude Code has not answered `initialize` yet ends the turn within
+/// `STOP_POLL`, before any prompt, as a turn stopped before it began; the next message starts
+/// Claude Code again.
+#[test]
+fn a_stop_during_a_cold_start_ends_the_turn_before_its_prompt() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "tool"),
+        ("FAKE_INIT_DELAY", "4"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-cold-stop", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let control = task.turn_control();
+    let admitted = control.admit();
+    let stopper = {
+        let control = control.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(control.stop_admitted("arrêté par l’utilisateur"));
+            std::time::Instant::now()
+        })
+    };
+    let error = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap_err();
+    let after = stopper.join().unwrap().elapsed();
+    assert!(after < Duration::from_millis(2000), "{after:?}");
+    assert!(
+        matches!(&error, termorcharness_core::HarnessError::Stopped(_)),
+        "{error}"
+    );
+    assert_eq!(
+        last_payload(&harness, "claude-cold-stop", "turn.failed")["reason"],
+        "interrupted"
+    );
+    assert!(prompts(&fake).is_empty(), "no prompt was sent");
+    drop(admitted);
+
+    let _admitted = control.admit();
+    let summary = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap();
+    assert_eq!(summary.executed, 1);
+    harness.close_task(task).unwrap();
+}
+
+/// A Stop that comes while Claude Code's start waits for its `initialize` answer (after the
+/// MCP handshake, so no other frame wakes the wait), which then arrives within the same
+/// `STOP_POLL` slice: the stop is looked at again before the prompt, which is never sent.
+#[test]
+fn a_stop_answered_by_a_late_initialize_still_sends_no_prompt() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "tool"),
+        ("FAKE_INIT_DELAY", "0.8"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-init-race", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let control = task.turn_control();
+    let admitted = control.admit();
+    let stopper = {
+        let control = control.clone();
+        let log = fake.dir.path().join("fake.log");
+        std::thread::spawn(move || {
+            let waited = std::time::Instant::now();
+            while !std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("mcp_initialize")
+            {
+                assert!(
+                    waited.elapsed() < Duration::from_secs(20),
+                    "no MCP handshake"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(control.stop_admitted("arrêté par l’utilisateur"));
+        })
+    };
+    let error = harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap_err();
+    stopper.join().unwrap();
+    assert!(
+        matches!(&error, termorcharness_core::HarnessError::Stopped(_)),
+        "{error}"
+    );
+    assert!(prompts(&fake).is_empty(), "{:?}", prompts(&fake));
+    drop(admitted);
+    harness.close_task(task).unwrap();
+}
+
+/// A Stop that cuts the wait for `set_permission_mode` leaves the mode Claude Code runs in
+/// unknown (it may have applied it): the next prompt sends its mode again, even the one the
+/// engine had applied before.
+#[test]
+fn a_stop_during_set_permission_mode_makes_the_next_turn_send_its_mode_again() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "hang"),
+        ("FAKE_MODE_DELAY", "3"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = stopped.clone();
+    engine.watch_stop(termorcharness_core::engine::StopProbe::new(move || {
+        flag.load(std::sync::atomic::Ordering::SeqCst)
+            .then(|| "arrêté par l’utilisateur".to_owned())
+    }));
+    let modes = |fake: &Fake| -> Vec<String> {
+        fake.log()
+            .iter()
+            .filter(|e| e["received"]["request"]["subtype"] == "set_permission_mode")
+            .map(|e| {
+                e["received"]["request"]["mode"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    };
+    let stopper = {
+        let log = fake.dir.path().join("fake.log");
+        std::thread::spawn(move || {
+            let waited = std::time::Instant::now();
+            while !std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("set_permission_mode")
+            {
+                assert!(waited.elapsed() < Duration::from_secs(20), "no mode sent");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+    };
+    engine.set_mode(PermissionMode::Plan).unwrap();
+    let error = engine.start_turn("Planifie").unwrap_err();
+    stopper.join().unwrap();
+    assert!(error.0.contains("arrêté par l’utilisateur"), "{error}");
+    assert!(prompts(&fake).is_empty());
+
+    // Back to the mode the engine had applied before: sent again, Claude Code may be in Plan.
+    engine.watch_stop(Default::default());
+    engine.set_mode(PermissionMode::Full).unwrap();
+    engine.start_turn("Écris").unwrap();
+    assert_eq!(modes(&fake), ["plan", "default"]);
+    // Sent: the fake logs it once it read it.
+    let waited = std::time::Instant::now();
+    while prompts(&fake).is_empty() && waited.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(prompts(&fake), ["Écris"]);
+}
+
+/// Stops `control` once the fake read the turn's prompt (its `prompt_at` line), so the Stop
+/// reaches a running request, never Claude Code's start; returns when it did. A fake that
+/// never reads it fails the test at 20 s.
+fn stop_once_prompted(
+    fake: &Fake,
+    control: termorcharness_core::harness::TurnControl,
+) -> std::thread::JoinHandle<std::time::Instant> {
+    let log = fake.dir.path().join("fake.log");
+    std::thread::spawn(move || {
+        let waited = std::time::Instant::now();
+        while !std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("prompt_at")
+        {
+            assert!(waited.elapsed() < Duration::from_secs(20), "no prompt read");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The model's first frame, so the request runs.
+        std::thread::sleep(Duration::from_millis(200));
+        control.stop("arrêté par l’utilisateur");
+        std::time::Instant::now()
+    })
+}
+
+/// An interrupt answered with an error (the bridge when `session.interrupt()` throws) does
+/// not end the drain: the stopped turn's result, which comes shortly after, is still read
+/// before the deadline, and Claude Code keeps its session.
+#[test]
+fn a_failed_interrupt_still_drains_the_stopped_turn_until_its_result() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "started_hang"),
+        ("FAKE_INTERRUPT_ERROR", "0.5"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-interrupt-error", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let stopper = stop_once_prompted(&fake, task.turn_control());
+    let error = harness
+        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .unwrap_err();
+    stopper.join().unwrap();
+    assert!(
+        matches!(error, termorcharness_core::HarnessError::Stopped(_)),
+        "{error}"
+    );
+    assert_eq!(fake.entry("interrupt"), "error");
+    assert_eq!(engine.exited(), None);
+    assert_eq!(sessions(&fake), 1);
+}
+
+/// A turn cut at its timeout before any frame of the model still has its drained result
+/// charged: that result's tokens prove the provider took the prompt.
+#[test]
+fn a_turn_cut_before_its_first_frame_is_charged_what_its_result_counts() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "hang"),
+        ("FAKE_ABORT_OUTPUT", "100000"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let id = "claude-cut-unaccepted";
+    let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(1)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let error = harness
+        .run_turn(&mut task, "Attends", &mut engine)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("tour Claude de plus de 1 s"),
+        "{error}"
+    );
+    assert_eq!(engine.exited(), None);
+    assert_eq!(task.spend().tokens(), 100_000);
+}
+
+/// A Claude Code that answers neither the interrupt nor ends its turn: everything after the
+/// Stop (the drain, the second interrupt, the close) comes out of one deadline, the request
+/// timeout, then Claude Code is stopped as a cap.
+#[test]
+fn the_wait_after_a_stop_is_bounded_by_the_request_timeout_when_claude_never_answers() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "started_hang"),
+        ("FAKE_INTERRUPT_IGNORE", "1"),
+        LIFETIME,
+    ]) else {
+        return;
+    };
+    fake.config.request_timeout = Duration::from_secs(2);
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "claude-mute", "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let stopper = stop_once_prompted(&fake, task.turn_control());
+    let error = harness
+        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .unwrap_err();
+    let after = stopper.join().unwrap().elapsed();
+    assert!(
+        matches!(error, termorcharness_core::HarnessError::Stopped(_)),
+        "{error}"
+    );
+    assert_eq!(fake.entry("interrupt"), "ignored");
+    // `STOP_POLL`, then the 2 s deadline for everything, then the checkpoint.
+    assert!(after < Duration::from_millis(4000), "{after:?}");
+    let exit = engine.exited().expect("Claude Code stopped");
+    assert!(exit.cap, "{exit:?}");
+}
+
+/// A complete PNG of `width` x `height` (structure only: no pixel is checked).
+fn png_of(width: u32, height: u32) -> Vec<u8> {
+    let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8], body: &[u8]| {
+        data.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        data.extend_from_slice(kind);
+        data.extend_from_slice(body);
+        data.extend_from_slice(&[0; 4]);
+    };
+    let mut header = width.to_be_bytes().to_vec();
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(b"IHDR", &header);
+    chunk(b"IDAT", &[0; 10]);
+    chunk(b"IEND", &[]);
+    data
+}
+
+/// An image the user joined to a message reaches Claude Code in the `user` frame, as a
+/// base64 `image` block before the text; the journal keeps its sha256, never its base64.
+#[test]
+fn a_user_image_reaches_claude_code_in_the_user_frame_and_the_journal_keeps_only_its_hash() {
+    use termorcharness_core::image::{encode_base64, ToolImage};
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-user-img", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let data = encode_base64(&png_of(64, 48));
+    let image =
+        ToolImage::from_data_url(&format!("data:image/png;base64,{data}"), "capture.png").unwrap();
+    engine.attach_images(vec![image.clone()]).unwrap();
+    harness
+        .run_turn(&mut task, "Regarde la capture", &mut engine)
+        .unwrap();
+
+    let frames: Vec<Value> = fake
+        .log()
+        .into_iter()
+        .filter_map(|e| e.get("received").filter(|m| m["type"] == "user").cloned())
+        .collect();
+    assert_eq!(
+        frames[0]["message"]["content"],
+        serde_json::json!([
+            { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": data } },
+            { "type": "text", "text": "Regarde la capture" },
+        ])
+    );
+    let events = harness
+        .journal()
+        .events("claude-user-img", 0, 1000)
+        .unwrap();
+    let attached = events
+        .iter()
+        .find(|e| e.kind == "engine.user_images")
+        .expect("engine.user_images");
+    assert_eq!(attached.turn, Some(1));
+    assert_eq!(
+        attached.payload["images"][0]["sha256"],
+        image.sha256.as_str()
+    );
+    let leaked: Vec<&str> = events
+        .iter()
+        .filter(|e| e.payload.to_string().contains(&data))
+        .map(|e| e.kind.as_str())
+        .collect();
+    assert!(leaked.is_empty(), "{leaked:?}");
+}
+
+/// The images of a prompt are taken by the call that sends it, before anything that can
+/// fail: a turn that failed before sending its frame never hands them to the next one.
+#[test]
+fn images_of_a_prompt_that_failed_before_its_frame_are_not_sent_by_the_next_one() {
+    use termorcharness_core::image::{encode_base64, ToolImage};
+    use termorcharness_core::permissions::PermissionMode;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "hang"),
+        ("FAKE_MODE_FAIL", "1"),
+        ("FAKE_LIFETIME", "30"),
+    ]) else {
+        return;
+    };
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    let data = encode_base64(&png_of(64, 48));
+    let image =
+        ToolImage::from_data_url(&format!("data:image/png;base64,{data}"), "capture.png").unwrap();
+    engine.attach_images(vec![image]).unwrap();
+    engine.set_mode(PermissionMode::Plan).unwrap();
+    assert!(engine.start_turn("Avec l’image").is_err());
+    engine.set_mode(PermissionMode::Plan).unwrap();
+    engine.start_turn("Sans image").unwrap();
+    // The fake logs a frame once it reads it.
+    let frames = (0..100)
+        .map(|_| {
+            let frames: Vec<Value> = fake
+                .log()
+                .into_iter()
+                .filter_map(|e| e.get("received").filter(|m| m["type"] == "user").cloned())
+                .collect();
+            if frames.is_empty() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            frames
+        })
+        .find(|frames| !frames.is_empty())
+        .unwrap_or_default();
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["message"]["content"], "Sans image");
+}
+
+/// argv of every `-p` process, in order.
+fn agent_argvs(fake: &Fake) -> Vec<Vec<String>> {
+    fake.log()
+        .into_iter()
+        .filter_map(|e| e.get("argv").cloned())
+        .map(|a| {
+            a.as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s.as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .filter(|a| a.first().map(String::as_str) == Some("-p"))
+        .collect()
+}
+
+fn flag(argv: &[String], name: &str) -> Option<String> {
+    argv.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+
+/// A kept session (`persist_session`) is opened with its own id (`--session-id`), journaled
+/// with the notes of its instructions and the folder of its transcript. A new engine loads
+/// it (`--resume`) with those notes, not the recap it was connected with, says so with its
+/// first prompt, and counts its cost from the journaled total: Claude Code's
+/// `total_cost_usd` goes on from the earlier turns.
+#[test]
+fn a_kept_session_is_resumed_by_a_new_engine_with_its_notes_and_from_its_cost() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "claude-kept", "HEAD").unwrap();
+    let mut config = fake.config.clone();
+    config.persist_session = true;
+    config.extra_instructions = Some("NOTES-OF-THE-SESSION".into());
+    let mut first = ClaudeEngine::connect(config.clone(), Duration::from_secs(20)).unwrap();
+    first.set_cwd(task.worktree.path.clone());
+    harness
+        .run_turn(&mut task, "Premier MARQUEUR-A", &mut first)
+        .unwrap();
+    let session = first.session_id().unwrap().to_owned();
+    assert_eq!(session.len(), 36, "{session}");
+    drop(first);
+    let argv = &agent_argvs(&fake)[0];
+    assert_eq!(
+        flag(argv, "--session-id").as_deref(),
+        Some(session.as_str())
+    );
+    assert!(
+        !argv.iter().any(|a| a == "--no-session-persistence"),
+        "{argv:?}"
+    );
+    let events = harness.journal().task_events("claude-kept").unwrap();
+    let opened = termorcharness_core::harness::native_session(&events, "claude").unwrap();
+    assert_eq!(opened.id, session);
+    assert_eq!(opened.notes.as_deref(), Some("NOTES-OF-THE-SESSION"));
+    assert_eq!(opened.cost, Some(0.01));
+    let recorded = events
+        .iter()
+        .find(|e| e.kind == "engine.claude.session")
+        .unwrap();
+    assert_eq!(
+        recorded.payload["caches"],
+        serde_json::json!([config.config_dir.join("projects")])
+    );
+
+    config.extra_instructions = Some("RECAP-NOT-WANTED".into());
+    let mut second = ClaudeEngine::connect(config, Duration::from_secs(20)).unwrap();
+    second.set_cwd(task.worktree.path.clone());
+    second.set_session_cost(0.01);
+    second.set_loaded_notes(opened.notes.clone());
+    second.restore_session(&session).unwrap();
+    harness.run_turn(&mut task, "Suite", &mut second).unwrap();
+
+    let argvs = agent_argvs(&fake);
+    assert_eq!(argvs.len(), 2, "{argvs:?}");
+    assert_eq!(
+        flag(&argvs[1], "--resume").as_deref(),
+        Some(session.as_str())
+    );
+    assert_eq!(flag(&argvs[1], "--session-id"), None);
+    let system = flag(&argvs[1], "--append-system-prompt").unwrap();
+    assert!(system.contains("NOTES-OF-THE-SESSION"), "{system}");
+    assert!(!system.contains("RECAP-NOT-WANTED"), "{system}");
+    assert_eq!(
+        fake.entry("history"),
+        serde_json::json!(["Premier MARQUEUR-A"])
+    );
+    let prompts = prompts(&fake);
+    assert!(
+        prompts[1].starts_with(termorcharness_core::engine::RESUMED_NOTE)
+            && prompts[1].ends_with("Suite"),
+        "{prompts:?}"
+    );
+    let costs: Vec<(Value, Value)> = harness
+        .journal()
+        .task_events("claude-kept")
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "engine.claude.usage")
+        .map(|e| {
+            (
+                e.payload["costUsd"].clone(),
+                e.payload["sessionCostUsd"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        costs,
+        [
+            (serde_json::json!(0.01), serde_json::json!(0.01)),
+            (serde_json::json!(0.01), serde_json::json!(0.02))
+        ]
+    );
+    let sessions = kinds(&harness, "claude-kept")
+        .into_iter()
+        .filter(|k| k == "engine.claude.session")
+        .count();
+    assert_eq!(sessions, 1, "the loaded session is the same");
+}
+
+/// A session Claude Code no longer has is refused once (it ends at once, as Claude Code
+/// does), never tried again by that engine, which goes on in a new session of its own with
+/// the notes it was connected with; the refusal is journaled with its first turn.
+#[test]
+fn a_session_claude_code_lost_is_refused_once_and_a_new_one_starts() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "claude-lost", "HEAD").unwrap();
+    let mut config = fake.config.clone();
+    config.persist_session = true;
+    config.extra_instructions = Some("THE-RECAP".into());
+    let mut engine = ClaudeEngine::connect(config, Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let lost = "00000000-0000-4000-a000-000000000000";
+    engine.set_loaded_notes(Some("OLD-NOTES".into()));
+    let refused = engine.restore_session(lost).unwrap_err().0;
+    assert!(refused.contains("No conversation found"), "{refused}");
+    assert!(engine.restore_session(lost).is_err(), "one attempt");
+    assert!(engine.exited().is_none(), "the engine itself did not end");
+    harness.run_turn(&mut task, "Suite", &mut engine).unwrap();
+    let argvs = agent_argvs(&fake);
+    assert_eq!(argvs.len(), 2, "{argvs:?}");
+    let fresh = flag(&argvs[1], "--session-id").unwrap();
+    assert_ne!(fresh, lost);
+    assert_eq!(engine.session_id(), Some(fresh.as_str()));
+    let system = flag(&argvs[1], "--append-system-prompt").unwrap();
+    assert!(
+        system.contains("THE-RECAP") && !system.contains("OLD-NOTES"),
+        "{system}"
+    );
+    assert!(!prompts(&fake)[0].contains(termorcharness_core::engine::RESUMED_NOTE));
+    let refusal = harness
+        .journal()
+        .task_events("claude-lost")
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "engine.claude.resume")
+        .expect("refusal journaled");
+    assert_eq!(refusal.payload["sessionId"], lost);
+    assert_eq!(refusal.payload["loaded"], false);
 }

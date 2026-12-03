@@ -1,4 +1,4 @@
-//! A single auxiliary inference with no kernel, using RLM's subcall budget path.
+//! A single auxiliary inference with no kernel, counted as a sub-agent of the turn.
 use crate::engine::{Engine, EngineError, EngineStep, TokenUsage};
 use crate::harness::budget::Spend;
 use crate::harness::host::TurnHandler;
@@ -15,7 +15,6 @@ impl TurnHandler<'_> {
         interrupted: &dyn Fn() -> bool,
     ) -> Result<String, String> {
         let name = engine.id().to_owned();
-        let owner = self.coordinator.unwrap_or(&self.task_id).to_owned();
         if !self.record(
             "runtime.auxiliary_started",
             json!({"role": "web_search", "engine": name, "version": engine.cli_version()}),
@@ -30,7 +29,7 @@ impl TurnHandler<'_> {
         let mut report_usage = |report: &[TokenUsage]| -> Result<(), HarnessError> {
             let delta = meter.report(report);
             let stop = self.harness.count_agents(
-                (&self.task_id, &owner),
+                &self.task_id,
                 self.spend,
                 self.turn,
                 &self.tool_id,
@@ -46,7 +45,6 @@ impl TurnHandler<'_> {
             if interrupted() {
                 return Err(EngineError("web search interrupted".into()).into());
             }
-            self.harness.pool_left(&owner)?;
             started = true;
             engine.start_turn(prompt)?;
             loop {
@@ -55,9 +53,7 @@ impl TurnHandler<'_> {
                     if interrupted() {
                         return Err(EngineError("web search interrupted".into()));
                     }
-                    self.harness
-                        .pool_running(&owner)
-                        .map_err(|error| EngineError(error.to_string()))
+                    Ok(())
                 })?;
                 match step {
                     EngineStep::Usage(report) => report_usage(&report)?,
@@ -98,7 +94,7 @@ impl TurnHandler<'_> {
         let metering = if started && !measured {
             self.harness
                 .count_agents(
-                    (&self.task_id, &owner),
+                    &self.task_id,
                     self.spend,
                     self.turn,
                     &self.tool_id,

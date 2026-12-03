@@ -5,7 +5,8 @@
 //! here: using its credentials or entitlements outside its runtime (termorcharness never reads its
 //! keyring or token files, not even for quotas), modifying or bypassing its runtime, using it
 //! as a raw model proxy, sharing one subscription across users.
-use crate::{no_env, program_on_path, AcpAgent};
+use crate::{program_on_path, AcpAgent, AgentEnv};
+use std::path::Path;
 use termorcharness_core::compat::validation::Contract;
 use termorcharness_core::contract_source;
 
@@ -15,7 +16,8 @@ use termorcharness_core::contract_source;
 pub const AGY_VERSION: &str = "1.5.16";
 
 /// The model-free suite that validates the native driver (`tests/acp_native.rs`), over every
-/// module of this crate: a change to any of them invalidates its results.
+/// module of this crate: a change to any of them invalidates its results. Built with the
+/// feature `agy`; its test of the candidate program reads `TERMORCHARNESS_AGY`.
 pub static CONTRACT: Contract = Contract::new(
     "termorcharness-engine-acp",
     "acp_native",
@@ -43,7 +45,36 @@ pub static CONTRACT: Contract = Contract::new(
         contract_source!("tests/fake_native_acp.py"),
         contract_source!("Cargo.toml"),
     ],
-);
+)
+.with_features(&["agy"]);
+
+/// The native CLI uses its existing profile and OS keyring.
+fn profile_env(_: &Path) -> std::io::Result<AgentEnv> {
+    Ok([
+        "HOME",
+        #[cfg(unix)]
+        "XDG_CONFIG_HOME",
+        #[cfg(unix)]
+        "XDG_DATA_HOME",
+        #[cfg(unix)]
+        "XDG_STATE_HOME",
+        #[cfg(unix)]
+        "XDG_CACHE_HOME",
+        #[cfg(target_os = "linux")]
+        "XDG_RUNTIME_DIR",
+        #[cfg(target_os = "linux")]
+        "DBUS_SESSION_BUS_ADDRESS",
+        #[cfg(windows)]
+        "USERPROFILE",
+        #[cfg(windows)]
+        "APPDATA",
+        #[cfg(windows)]
+        "LOCALAPPDATA",
+    ]
+    .into_iter()
+    .filter_map(|name| std::env::var_os(name).map(|value| (name.into(), value)))
+    .collect())
+}
 
 pub static AGY: AcpAgent = AcpAgent {
     id: "agy",
@@ -53,7 +84,7 @@ pub static AGY: AcpAgent = AcpAgent {
     args: &["acp"],
     agent_name: "Antigravity ACP Server",
     version: AGY_VERSION,
-    env: no_env,
+    env: profile_env,
     loopback: false,
     setup: None,
 };

@@ -5,35 +5,31 @@ worktree, uncommitted. Patches applied in order fallback, broker, providers, sch
 four) rebase, combine, publish; then two hardening deltas built on that seven-module state: A (publish, rebase,
 combine) and B (fallback, broker, providers, schedules).
 
+On 01/12/2026 three of them were deleted with their flags, RPC methods, code and documentation: `quota.fallback`,
+`schedules` and `plan.combine`. This record now describes the four that remain; counts of seven below are those of
+13/11/2026.
+
 ## Flags (all `Stage::Experimental`, default off)
 
 | Flag | Owner | Detail |
 |---|---|---|
-| `quota.fallback` | `host/termorcharness-host/src/fallback/` | `docs/quota-fallback.md` |
 | `secrets.broker` | `crates/termorcharness-core/src/harness/secret_broker/` | `docs/secret-broker.md` |
 | `providers.declarative` | `host/termorcharness-host/src/providers/declarative*` | `docs/declarative-providers.md` |
-| `schedules` | `host/termorcharness-host/src/schedules/` | `docs/schedules.md` |
 | `changes.rebase` | `crates/termorcharness-core/src/harness/rebase/`, `termorcharness-git/src/rebase.rs` | `docs/rebase-changes.md` |
-| `plan.combine` | `crates/termorcharness-core/src/harness/plan/combine/`, `termorcharness-git/src/combine.rs` | `docs/plan-combine.md` |
 | `changes.publish` | `crates/termorcharness-core/src/harness/publish/`, `termorcharness-git/src/publish.rs` | `docs/publish-changes.md` |
 
 ## Wiring outside the owner directories
 
-- All seven: `crates/termorcharness-core/src/flags.rs`: one `Flag` variant, one `FlagSpec`, one line in the snapshot test.
-- fallback: `termorcharness-host` `lib.rs`, `rpc.rs` (`harness_resume`/`harness_send` through the fallback wrappers, the old
-  call when off), `sessions.rs` (`resume_target`).
+- Each module: `crates/termorcharness-core/src/flags.rs`: one `Flag` variant, one `FlagSpec`, one line in the snapshot test.
 - broker: `termorcharness-core` `harness/mod.rs`, `config.rs` (`secret_store`), `host.rs`, `authorize.rs`, `permissions.rs`,
   `taint.rs` (`EXITS`), `cell.rs` and `secret_watch.rs` (echoed values kept), `engine.rs` (`Capabilities.service`);
   kernel `init` frame `helpers` (`termorcharness-protocol`, `termorcharness-kernel`, `termorcharness_kernel.py`); `termorcharness-mcp/src/tls.rs`;
   `termorcharness-host` `lib.rs` (`VaultStore`), `secret_identities.rs`; CLI `secret set|remove|list` (`secrets.rs`).
 - providers: `engines.rs` (`DECLARATIVE`, `parse_on`), `engines/openrouter*.rs`, `engines/isolation.rs`,
-  `opencode_native/mod.rs`, `providers/*`, `workers.rs` (delegate, workers, plans), `activity.rs`, `activity/cost.rs`.
-- schedules: `lib.rs`, `daemon/serve.rs` (`schedules::spawn`, returns at once when off), `Cargo.toml` (chrono).
+  `engines.rs` (`engine_descriptors`), `providers/*`, `workers.rs` (delegate, workers, plans), `activity.rs`, `activity/cost.rs`.
 - rebase: `harness/mod.rs`, `config.rs`; every base reader through `task_base`/`Bases` (`apply.rs`,
   `checkpoints/*`, `resume/reopen.rs`, `workers/*`, `plan/run.rs`, host `changes.rs`, `rebase.rs`, `session.rs`,
   `sessions.rs`); the open session's search index follows the base (`follow_base`); CLI `task rebase`.
-- combine: `engine.rs` (`Capabilities.combine`), `engine_tools.rs`, `plan/{graph,mod,run}.rs`, `task.rs`,
-  `workers/spawn.rs`, `termorcharness-git/src/worktree.rs` (`create_at`).
 - publish: `harness/mod.rs`, `config.rs`, `publish/guard.rs`, `permissions.rs` (`Policy::protected_prefix`),
   `secret_values/mod.rs` (`find_bytes`, `longest`), `termorcharness-git/src/publish.rs`, host `sessions.rs`, CLI `task publish`.
 - Git 2.38 fallback: `termorcharness-git/src/merge_tree.rs` (synthetic commits on the base, markers renamed; 2.40+ keeps
@@ -50,29 +46,24 @@ combine) and B (fallback, broker, providers, schedules).
 
 ## Interactions between modules
 
-- fallback × providers, broker × providers: API-key instances count as `NoQuota`; vault refs are disjoint. A
-  declarative instance as fallback is tested with both flags.
+- broker × providers: vault refs are disjoint.
 - publish × rebase: publish reads its base with `task_base` and refuses an unresolved rebase as apply does
   (`rebase::tests::a_rebased_task_publishes_one_commit_on_its_new_base`, `publish_refuses_an_unresolved_rebase_as_apply_does`).
-- combine × rebase: a dependency's part runs from its `task_base`; a rebased combining dependency is taken whole
-  from its new base (`plan_combine::a_rebased_dependency_is_combined_from_its_new_base`).
-- One merge-tree helper (`merge_tree.rs`) for rebase and combine: Git minimum, version parsing, driver overrides.
+- One merge-tree helper (`merge_tree.rs`) for rebase: Git minimum, version parsing, driver overrides.
 - publish × broker (secret values): one registry. `add_known_secrets` (`secrets.rs`) is the only writer of a task's
   provided values; the broker's echoed credentials go through it at the cell's end (`cell.rs`), and the publish
   guard reads the same registry (`secret_values(task_id)`). A credential echoed in a form the broker cannot mask,
   rebuilt by a cell and written into a plain file, is refused at publication, `allow_tainted` or not:
   `secret_broker::tests::a_broker_value_a_cell_wrote_into_the_change_is_never_published` (fails if the guard ignores
   the registry).
-- `Capabilities`: every full literal carries `combine` and `service` (claude `control.rs` `NONE`); the others use
+- `Capabilities`: every full literal carries `service` (claude `control.rs` `NONE`); the others use
   `..Capabilities::from_flags`. Both snapshot suites pass byte for byte with every flag off (their snapshots follow the base instructions when
-  those change on purpose, last on 28/11/2026 with the sentence on grouping steps):
-  `plan::combine::tests::flag_off_the_engines_get_the_tools_they_always_got` (`tools_off.json`,
-  `instructions_off.txt`) and `secret_broker::tests::flag_off_the_engines_read_what_they_always_read`
-  (`capabilities_off.json`).
-- Workers × declarative driver: a plan node, combining or not, is started through `spawn_of` → `start_worker` →
-  `launch`, then `WorkerSource::{engines, account, instance, start}`; `HostWorkers` resolves every engine name with
-  `EngineChoice::parse_on`. Combine only chooses the base, so a combining node on a declarative session resolves its
-  engine as any worker; no separate path, no extra test.
+  those change on purpose, last on 28/11/2026 with the sentence on grouping steps): the flag-off golden test of
+  `harness/plan/golden/` (`tools_off.json`, `instructions_off.txt`) and
+  `secret_broker::tests::flag_off_the_engines_read_what_they_always_read` (`capabilities_off.json`).
+- Workers × declarative driver: a plan node is started through `spawn_of`, `start_worker` and `launch`, then
+  `WorkerSource::{engines, account, instance, start}`; `HostWorkers` resolves every engine name with
+  `EngineChoice::parse_on`.
 - CLI: `task publish|rebase` and `secret set|remove|list` are in the help text and dispatched (checked on the built
   binary).
 
@@ -105,8 +96,8 @@ combine) and B (fallback, broker, providers, schedules).
   C toolchain because the Windows SDK headers were unavailable (`ring` reported `assert.h` missing).
   The AppContainer tests still need execution on Windows. The latest published run for `bbf973b` covered macOS only.
 - With `TERMORCHARNESS_GIT_MERGE_BASE=synthetic`: `cargo test -p termorcharness-git` (43 passed); `cargo test -p termorcharness-core --lib --
-  harness::rebase:: harness::plan:: harness::publish::` (47); `cargo test --test end_to_end -- plan_combine::
-  publish_rebase::` (12); `cargo test -p termorcharness-host -- rebase` (2).
+  harness::rebase:: harness::plan:: harness::publish::` (47); `cargo test --test end_to_end --
+  publish_rebase::`; `cargo test -p termorcharness-host -- rebase` (2).
 - Built binary, empty data dir, flags off: `task publish` and `task rebase` exit 1 naming their flag; so do
   `secret list|set|remove` since 13/11/2026 (before: `list` and `set` exit 1 for want of an identity, `remove` 0).
 
@@ -124,11 +115,9 @@ instructions and tools are the pinned ones. What remains:
   `task publish|rebase` exit 1 naming the flag and create the data dir's `journal.sqlite3` if missing; `secret
   set|remove|list` exit 1 naming `secrets.broker` and read neither the identities file nor the vault (13/11/2026).
   A user typing these commands notices; a model does not.
-- A plan carrying `combine` is refused whole, with a reason naming the flag instead of serde's "unknown field".
-  A model that sends it notices the different text; the outcome is the same.
 - The kernel script defines `ServiceResponse` and `_service` at module level without attaching them to `termorcharness`:
   only a cell introspecting the kernel's `__main__` module could see them.
-- Public Rust API: `Capabilities` (`combine`, `service`), `KernelConfig.helpers`, `ToKernel::Init.helpers` are new
+- Public Rust API: `Capabilities` (`service`), `KernelConfig.helpers`, `ToKernel::Init.helpers` are new
   fields; a full struct literal elsewhere must add them. No user or model sees it.
 
 ## Limits that still stand
@@ -141,11 +130,9 @@ instructions and tools are the pinned ones. What remains:
   modified file that already held a secret value in the base passes only when that base is on `origin`
   (13/11/2026); `gh`, hook and host session tests are Unix-only.
 - Git 2.38 path exercised only with the installed Git (2.54) forced to it, never on an old Git.
-- fallback: a session with workers enabled but none started loses the worker tools on a fallback triggered by `send`.
 - broker: the CLI `run` has no vault, so `termorcharness.service` is refused there; `secret set` writes to the vault of
   `--data`; no missing-secret card.
-- schedules: an interrupted start is journaled and never replayed; not wired into the desktop window's embedded host.
-- None of the seven modules has an RPC method or a screen.
+- None of the modules had an RPC method or a screen before phase 2.
 - End-to-end tests use the scripted engine with a real kernel, never a real engine session.
 
 ## In the main checkout (13/11/2026)
@@ -167,12 +154,10 @@ desktop's end-to-end suite:
 
 ## Phase 2, harness side (13/11/2026)
 
-- Contract: `termorcharness-rpc/src/modules.rs` (DTOs, generated into `packages/harness-client/src/contract.ts`), thirteen
+- Contract: `termorcharness-rpc/src/modules.rs` (DTOs, generated into `packages/harness-client/src/contract.ts`),
   methods in `METHODS`, routed by `rpc::dispatch` to `termorcharness-host/src/modules.rs`, which holds the arms, the check
   of the flag and the one way a settings file is replaced (`write_whole`, `replace`). Each module keeps its rule:
-  `fallback::policy::{view, save}`, `schedules::file::{view, save}`, `secret_identities` (`HarnessHost` methods),
-  `providers::manage::add_provider_endpoint`.
+  `secret_identities` (`HarnessHost` methods), `providers::manage::add_provider_endpoint`.
 - `harness_flags` lists every flag as applied and as the next start will apply it; `harness_flag_set` keeps one in
-  `flags.json`, for the seven module flags only (`SETTABLE`): `engine.sandbox` and the others are refused.
-- `plan.combine` needs no call: the `combine` field of a node is in `plan.declared`.
-- `Card.secretRequest` (above, `docs/secret-broker.md`). `PROTOCOL_VERSION` stays 1: additions only.
+  `flags.json`, for the module flags only (`SETTABLE`): `engine.sandbox` and the others are refused.
+- `Card.secretRequest` (above, `docs/secret-broker.md`). Additions only: no `PROTOCOL_VERSION` bump.

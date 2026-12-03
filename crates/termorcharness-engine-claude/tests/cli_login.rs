@@ -24,6 +24,7 @@ fn the_cli_login_runs_a_plan_turn_under_the_engine_sandbox() {
     config.sandbox = Some(EngineSandbox {
         writable: Vec::new(),
         readable: vec![data.join("worktrees")],
+        denied: Vec::new(),
     });
     config.model = Some("haiku".into());
 

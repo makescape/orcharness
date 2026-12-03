@@ -18,6 +18,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
     let account = auth::Status::default();
     Some(ClaudeEngine {
         config,
+        native: Default::default(),
         process: Some(process),
         cwd: None,
         web_search: None,
@@ -56,6 +57,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
         permission_mode: ClaudePermissionMode::Default,
         applied_permission_mode: Some(ClaudePermissionMode::Default),
         stop_probe: Default::default(),
+        input: Default::default(),
         account,
     })
 }
@@ -126,29 +128,33 @@ fn only_a_literal_true_marks_an_output_cut_as_resumable() {
 }
 
 /// A turn the harness stops before its result: the output each request announced is reported
-/// (its largest value, the blocks repeat it), and the receipt stays incomplete.
+/// (its largest value, the blocks repeat it). Incomplete when Claude Code is gone and its
+/// result never comes (`crash`); complete when the interrupt drains it (`hang`, whose aborted
+/// result counts nothing more).
 #[test]
 fn a_stopped_turn_reports_the_output_its_requests_announced() {
-    let dir = tempfile::tempdir().unwrap();
-    let Some(mut engine) = scripted(dir.path(), "hang") else {
-        return;
-    };
-    engine.start_turn("Review").unwrap();
     let block = |output: u64| {
         json!({"type":"assistant", "message":{"id":"msg-1", "model":"claude-opus-5-5",
             "usage":{"input_tokens":100, "output_tokens":output},
             "content":[{"type":"text","text":"checking"}]}})
     };
-    for output in [3, 40, 12] {
-        engine.handle(block(output), false).unwrap();
+    for (mode, complete) in [("crash", false), ("hang", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(mut engine) = scripted(dir.path(), mode) else {
+            return;
+        };
+        engine.start_turn("Review").unwrap();
+        for output in [3, 40, 12] {
+            engine.handle(block(output), false).unwrap();
+        }
+        let receipt = engine.stop_with_usage("cell limit");
+        assert_eq!(receipt.complete, complete, "{mode}");
+        let total: (u64, u64) = receipt
+            .report
+            .iter()
+            .fold((0, 0), |(i, o), u| (i + u.input, o + u.output));
+        assert_eq!(total, (100, 40), "{mode}");
     }
-    let receipt = engine.stop_with_usage("cell limit");
-    assert!(!receipt.complete);
-    let total: (u64, u64) = receipt
-        .report
-        .iter()
-        .fold((0, 0), |(i, o), u| (i + u.input, o + u.output));
-    assert_eq!(total, (100, 40));
     // A turn whose result came counts its output there: nothing is announced twice.
     let dir = tempfile::tempdir().unwrap();
     let Some(mut engine) = scripted(dir.path(), "hang") else {
@@ -236,8 +242,10 @@ fn web_search_only_advertises_websearch_and_reports_usage() {
     };
     // The fake transport is deliberately unsandboxed. Production builds a
     // fresh engine profile in connect_web_search.
-    engine.web_search =
-        Some(termorcharness_core::engine::WebSearchSandbox::new(dir.path()).unwrap());
+    engine.web_search = Some(
+        termorcharness_core::engine::WebSearchSandbox::new(dir.path(), &dir.path().join("data"))
+            .unwrap(),
+    );
     let search = engine.web_search.as_ref().unwrap();
     let command = engine
         .config
@@ -368,5 +376,169 @@ fn only_an_account_named_with_its_token_source_spares_the_sign_in_check() {
         json!({ "models": [] }),
     ] {
         assert!(account_signed_in(&unproven).is_none(), "{unproven}");
+    }
+}
+
+/// A bridge replaced after its check by an older build, which refuses an argument it does
+/// not know and ends before it answers `initialize`: the launch falls back once to the
+/// shipped bridge. Both are scripts here, the shipped one records that it ran.
+#[cfg(unix)]
+#[test]
+fn a_bridge_that_ends_before_initialize_falls_back_once_to_the_shipped_one() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("shipped-ran");
+    let bridge = |folder: &str, script: String| {
+        let folder = dir.path().join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("termorcharness-claude-sdk");
+        std::fs::write(&path, &script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let metadata = json!({ "executable": "termorcharness-claude-sdk",
+            "protocolVersion": crate::sdk::PROTOCOL_VERSION,
+            "sha256": format!("{:x}", Sha256::digest(script.as_bytes())) });
+        std::fs::write(folder.join(crate::sdk::METADATA), metadata.to_string()).unwrap();
+        path
+    };
+    // Each reads the `initialize` request, then ends: its output closes first, every time.
+    let chosen = bridge(
+        "data",
+        format!(
+            "#!/bin/sh\nread line\necho \"error: unknown option '--termorcharness-sdk-harness-compaction' {FAKE_KEY}\" >&2\nexit 2\n"
+        ),
+    );
+    let shipped = bridge(
+        "shipped",
+        format!(
+            "#!/bin/sh\nread line\necho ran >> '{}'\nexit 2\n",
+            ran.display()
+        ),
+    );
+    let mut config = ClaudeConfig::isolated(dir.path());
+    config.program = vec!["/bin/sh".into()];
+    config.sandbox = None;
+    config.harness_compaction = true;
+    config.request_timeout = Duration::from_secs(10);
+    config.sdk_bridge = Some(chosen);
+    let launched = launch_or_shipped(
+        &config,
+        dir.path(),
+        None,
+        Duration::from_secs(10),
+        &Default::default(),
+        || Some(shipped.clone()),
+    );
+    let error = launched.err().expect("both bridges end at once").0 .0;
+    assert!(error.starts_with(BRIDGE_ENDED), "{error}");
+    assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n");
+    // The refusal of the chosen bridge holds its stderr, the key in it masked already
+    // (`masked_tail`): the log line holds neither.
+    let refused = launch_with(
+        &config,
+        dir.path(),
+        None,
+        Duration::from_secs(10),
+        &Default::default(),
+    )
+    .err()
+    .unwrap()
+    .0
+     .0;
+    assert!(refused.contains("unknown option"), "{refused}");
+    assert!(!refused.contains(FAKE_KEY), "{refused}");
+    let note = fallback_note(config.sdk_bridge.as_ref().unwrap(), &refused, &shipped);
+    assert!(!note.contains(FAKE_KEY), "{note}");
+    assert!(!note.contains("unknown option"), "{note}");
+    assert!(note.contains(BRIDGE_ENDED), "{note}");
+}
+
+/// A provider key as a bridge might print it on stderr.
+#[cfg(unix)]
+const FAKE_KEY: &str = "sk-ant-api03-FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE";
+
+/// Both orders a bridge may end in before it answers `initialize`, each made certain: it
+/// closed its input before the request is written (`EPIPE`, the test waits for that), or it
+/// read the request and ended (its output closes). Both count as ended before the answer.
+#[cfg(unix)]
+#[test]
+fn a_bridge_ending_before_the_answer_is_seen_whichever_comes_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let initialize = |process: &mut ClaudeProcess| {
+        process
+            .control_watched(
+                json!({ "subtype": "initialize" }),
+                Duration::from_secs(10),
+                &mut |_, _| Ok(false),
+                &mut || Ok(()),
+            )
+            .unwrap_err()
+    };
+    let closed_input = dir.path().join("closed");
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg(format!(
+        "exec 0<&-; : > '{}'; exec sleep 10",
+        closed_input.display()
+    ));
+    let mut process = ClaudeProcess::spawn(command).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !closed_input.exists() {
+        assert!(Instant::now() < deadline, "entrée jamais fermée");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let error = initialize(&mut process);
+    assert!(
+        matches!(&error, StreamError::Write(e) if e.kind() == std::io::ErrorKind::BrokenPipe),
+        "{error:?}"
+    );
+    assert!(ended_before_answer(&error));
+
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg("read line; exit 2");
+    let mut process = ClaudeProcess::spawn(command).unwrap();
+    let error = initialize(&mut process);
+    assert!(matches!(&error, StreamError::Closed(_)), "{error:?}");
+    assert!(ended_before_answer(&error));
+}
+
+/// The search's profile denies the data directory whether its engine ran with no profile
+/// (`engine.sandbox` off) or with one, whose own denied folders it keeps: the one Claude
+/// Code is given, with a program installed elsewhere than the data.
+#[test]
+fn a_search_never_reads_the_data_directory_whatever_its_engine_had() {
+    if termorcharness_sandbox::testing::backend_or_skip().is_none()
+        || termorcharness_sandbox::unwrapped()
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let private = dir.path().join("private");
+    let search = termorcharness_core::engine::WebSearchSandbox::new(dir.path(), &data).unwrap();
+    // Its engine unconfined, then confined with a denied folder of its own.
+    let parents = [
+        None,
+        Some(termorcharness_sandbox::EngineSandbox {
+            denied: vec![private.clone()],
+            ..Default::default()
+        }),
+    ];
+    for parent in parents {
+        let kept = parent.is_some();
+        let mut config = ClaudeConfig::isolated(&data);
+        config.sandbox = parent;
+        let config = ClaudeEngine::web_search_config(config, &search).unwrap();
+        let profile = config
+            .sandbox
+            .unwrap()
+            .profile(&dir.path().join("install"), &[]);
+        assert!(profile.denied.contains(&data), "{:?}", profile.denied);
+        assert_eq!(
+            profile.denied.contains(&private),
+            kept,
+            "{:?}",
+            profile.denied
+        );
+        assert!(!profile.readable.contains(&data), "{:?}", profile.readable);
     }
 }

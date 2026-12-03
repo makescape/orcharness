@@ -348,10 +348,11 @@ fn a_declarative_session_offers_its_own_driver_to_its_agents() {
     let agents = crate::engines::Agents::new(dir.path().to_path_buf(), flags, identity, engine);
     assert_eq!(
         agents.engines(),
-        ["codex", "claude", "openrouter", DRIVER],
+        ["codex", "claude", "openrouter", "opencode", DRIVER],
         "its own driver, never a native engine"
     );
-    assert_eq!(agents.withheld(), ["opencode", "agy"]);
+    let withheld: &[&str] = if cfg!(feature = "agy") { &["agy"] } else { &[] };
+    assert_eq!(agents.withheld(), withheld);
     let models = agents.models(DRIVER).unwrap();
     let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(
@@ -435,6 +436,7 @@ fn connect_refuses_a_harness_opened_with_the_flag_off() {
         rules: None,
         program: None,
         ahead: false,
+        sessions: false,
     };
     let refused = connect(at(&off)).err().unwrap();
     assert!(refused.contains("providers.declarative"), "{refused}");

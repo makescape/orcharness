@@ -7,6 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// On Linux app-server signs in under the engine profile, which listens on no port: the
+/// browser could never hand the login back on localhost, so ChatGPT's sign-in there is
+/// by device code (a URL and a code to type), from the CLI as from the window.
+pub const DEVICE_CODE_ONLY: bool = cfg!(target_os = "linux");
 const SHORT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -120,15 +125,14 @@ impl CliLogin {
     }
 }
 
-/// Without a login of its own, app-server gets the CLI's for this connection:
-/// nothing is written, and it asks for a new token when this one expires.
+/// App-server without a login of its own gets the CLI's for this connection: nothing
+/// is written, and it asks for a new token when this one expires. The caller checks
+/// first that the home has no login ([`account`]), before the CLI's is read or renewed.
 pub fn borrow_cli_login(server: &mut AppServer, login: &CliLogin) -> Result<(), ClientError> {
-    if account(server)?.kind.is_none() {
-        let mut params = login.refreshed();
-        params["type"] = json!("chatgptAuthTokens");
-        server.request("account/login/start", params, SHORT)?;
-        server.borrowed_login = true;
-    }
+    let mut params = login.refreshed();
+    params["type"] = json!("chatgptAuthTokens");
+    server.request("account/login/start", params, SHORT)?;
+    server.borrowed_login = true;
     Ok(())
 }
 
@@ -163,16 +167,26 @@ pub fn login(
     timeout: Duration,
     show: impl FnOnce(&LoginPrompt),
 ) -> Result<Account, LoginError> {
-    login_cancellable(server, device_code, timeout, &AtomicBool::new(false), show)
+    login_cancellable(
+        server,
+        device_code,
+        timeout,
+        &AtomicBool::new(false),
+        show,
+        || {},
+    )
 }
 
-/// [`login`], stopped early when `cancelled` is set (the desktop window).
+/// [`login`], stopped early when `cancelled` is set (the desktop window). `authorized`
+/// runs once ChatGPT accepted the sign-in, before the account is read: its prompt is
+/// spent from then on.
 pub fn login_cancellable(
     server: &mut AppServer,
     device_code: bool,
     timeout: Duration,
     cancelled: &AtomicBool,
     show: impl FnOnce(&LoginPrompt),
+    authorized: impl FnOnce(),
 ) -> Result<Account, LoginError> {
     let kind = if device_code {
         "chatgptDeviceCode"
@@ -218,6 +232,7 @@ pub fn login_cancellable(
                     continue;
                 }
                 if params.get("success").and_then(Value::as_bool) == Some(true) {
+                    authorized();
                     return Ok(account(server)?);
                 }
                 let error = params

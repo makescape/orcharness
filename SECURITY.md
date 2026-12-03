@@ -9,7 +9,7 @@ is described in detail. When a detail page and this page disagree, the detail pa
 | --- | --- | --- |
 | The user, the machine host and its data directory | Yes | The host runs outside the sandbox with the user's rights. |
 | Code the model writes and runs in the kernel | No | The kernel sandbox and the host's permission policy on every HostCall ([permission modes](docs/agents/permission-modes.md)). |
-| The engine (Codex, Claude Code, ACP agents) | No | Its own sandbox profile, on by default ([engine sandbox](docs/agents/permission-modes.md#engine-sandbox-enginesandbox)). |
+| The engine (Codex, Claude Code, OpenCode) | No | Its own sandbox profile, on by default ([engine sandbox](docs/agents/permission-modes.md#engine-sandbox-enginesandbox)). OpenCode's local server gets a loopback of its own: a network namespace on Linux, the machine's loopback on macOS; it is refused on Windows. Not covered: `agy` (native ACP agent, on trial) runs outside any sandbox, with the user's rights; it is on standby, absent from the default build and compiled only with the cargo feature `agy` ([native ACP agents](docs/agents/acp-native-agents.md#standby-the-cargo-feature-agy)). |
 | Repository content: rules, skills, MCP servers, agents | Rules (`AGENTS.md`) are read regardless; the rest only after the user trusts the project | Declarations are fingerprinted; a changed one is dropped until trusted again ([project trust](docs/agents/project-trust.md)). |
 | MCP servers | No | Under a confining backend, a stdio server runs sandboxed, without network unless declared, and cannot read the worktree; on an SSH machine under `host` it runs unconfined. `mcp.call` has a card in Ask and Auto, none in Full access ([MCP servers](docs/agents/mcp-servers.md)). |
 | Web content | No | `termorcharness.fetch` connects only to addresses it has checked as public; search results are only checked to be HTTP(S) URLs with a host and may name any address, private ones included. Returned text and URLs are untrusted ([web access](docs/agents/web-access.md), `crates/termorcharness-core/src/harness/web.rs`). |
@@ -32,6 +32,34 @@ lifts a card of the host policy, never one of its refusals.
 
 Per platform, for the kernel:
 
+- **Every platform**: termorcharness's data directory, where the accounts keep their logins (`codex-home/auth.json`,
+  Claude Code's folders), is denied to kernels, engines, their web searches (which also keep what their engine
+  denied) and MCP servers wherever it lies (`TERMORCHARNESS_DATA` outside the home included), except the paths each
+  profile grants beneath it (the task's scratch, the engine's own account folder, the worktrees). A task's folder and
+  the `.git` git runs in are checked against it (`check_grants`), links resolved and a place to come judged where it
+  will be: beneath the data, only the task's own places (its worktree or session folder, the histories in `repos`),
+  never an account's folder, confined or not; when any part of the task runs confined (its kernel in the mode the
+  orchestration ceiling leaves, its engine under `engine.sandbox`), nothing that is or holds the data or a system
+  denied root (the homes, `/tmp`…, the user's profile on Windows). Checked before anything of a task is written
+  (creation, fork, reopening, a container's `--in-place` scratch and snapshot), whenever a kernel becomes confined
+  (`set_mode` from `Full`), and before a sub-agent's or a reviewer's kernel inherits the task's folder.
+- **Every confined launch** (`check_profile` in `sandbox::command`): each granted root, links resolved, that is a
+  denied root or holds one is refused, whatever built the profile (kernel, sub-agent, reviewer, engine, web search,
+  MCP server), a denied root not made yet included (judged where it will be; Landlock's plan keeps it too), and an
+  access error on the way fails closed. Paths compare in one form (Windows' `\\?\` prefix taken off). A Python
+  prefix or a skills folder around the data directory, or a task folder that is the home itself, fails closed with a
+  French message instead of handing the child what it holds. A native Codex is granted its whole package when it is one
+  (its root holds `codex-package.json`: termorcharness's copy in `runtime/codex/<version>`, the standalone
+  installer's releases, a `vendor/<target>` inside `node_modules`), else the one regular file its path resolves to,
+  never the folder above nor a file beside it: a lone binary gets no companion file (`codex-code-mode-host`), and a
+  package install is the supported way to have them. Linux keeps the system
+  denied roots not made yet (`/run/user`, `/run/media`), so that `/run` is never granted whole; a relative denied
+  root is judged from the current folder. On Windows the user's profile, as the system gives it for the
+  process token (`GetUserProfileDirectoryW`) and as `USERPROFILE` says, and every user's (`%SystemDrive%\Users`) are
+  denied roots; a launch is refused when the system cannot tell the profile, and a grant that is the profile or holds
+  it is refused whatever the caller denied: an AppContainer reads nothing that is not granted to it, but a grant is
+  inherited by all it holds.
+
 - **macOS** (Seatbelt): file reads are allowed in general and chosen roots are denied: `/Users`,
   `/private/var/folders`, `/private/tmp`, `/Volumes` and `$HOME`, except the task paths and the profile's own
   exceptions. Data elsewhere that the user can read (for example under `/opt/homebrew` or `/usr/local`) stays
@@ -47,15 +75,28 @@ Per platform, for the kernel:
   not reproduced ([kernel Python](docs/agents/kernel-python.md#what-the-macos-profile-allows-besides-files)).
 - **Linux** (Landlock and seccomp, in user, mount and PID namespaces): denied roots (`/home`, `/root`, `/tmp`,
   `/dev/shm`, `/run/user`, `/media`, `/mnt`, `$HOME`…) appear absent, and the rest of the file system the user can
-  read stays readable; no `socket(2)` (no TCP, UDP, Unix or netlink; `socketpair` stays allowed); no kernel keyring,
-  io_uring or terminal injection; nothing outside the namespace can be signalled or traced. Without Landlock ABI 4 and
-  unprivileged user namespaces there is no backend and nothing starts ([Linux](docs/agents/linux.md)).
+  read stays readable; no `socket(2)` (no TCP, UDP, Unix or netlink); `socketpair` allows only connected Unix pairs
+  (`SOCK_STREAM`, `SOCK_SEQPACKET`), a datagram or raw pair (`SOCK_DGRAM`, `SOCK_RAW`) is refused under every profile;
+  no kernel keyring, io_uring or terminal injection; nothing outside the namespace can be signalled or traced. Without Landlock ABI 4
+  there is no backend and nothing starts ([Linux](docs/agents/linux.md)).
+- **Linux without unprivileged user namespaces** (Ubuntu 23.10 and later with
+  `kernel.apparmor_restrict_unprivileged_userns=1`, a container's seccomp profile): partial confinement, Landlock and
+  seccomp alone, which needs Landlock ABI 6 (Linux 6.12); without it nothing starts. The harness reports it in
+  `harness_status` (`sandboxReason`: "confinement partiel", the cause, what is lost). Still held: the file and TCP rules
+  above, no socket for the kernel, no Unix socket for anything, signals and abstract sockets kept inside (Landlock
+  scopes), no new namespace, no capability, `no_new_privs`. Lost: denied roots are unreadable but not hidden (the
+  names, sizes, times and modes of their entries visible to `stat`; never their content nor their extended
+  attributes); other processes of the machine are visible (`ps`, command lines); `chmod`, `chown`, `utime` and
+  extended attributes, read or written, are refused everywhere; an engine with a local server (OpenCode) is refused
+  under `engine.sandbox`; no PID namespace: a keeper process kills every descendant when the program ends or its
+  launcher dies, `setsid` included, so only a keeper killed itself (nothing of termorcharness signals it) leaves them.
+  Protected paths and `.git`: below.
 - **Windows** (AppContainer, no administrator rights): reads what ACLs grant to the container (system locations open
   to every AppContainer included), not the user's profile under `C:\Users`; no network capability; protected paths are
   denied by ACL ([Windows](docs/agents/windows.md)).
 
 Known platform differences: on Linux and Windows a protected path absent when the kernel starts (a `.env` to be
-created) can still be created, and on Linux moving a parent folder of a nested protected path frees its name. On Linux the
+created) can still be created (on Linux without user namespaces, only beneath a folder writable whole), and on Linux moving a parent folder of a nested protected path frees its name. On Linux, a protected path beneath a writable root that cannot be resolved (`EACCES` on a folder of its way) refuses the kernel's launch, with or without user namespaces, and says to make the folder traversable or to remove the path from the protected ones. On Linux the
 experimental flag `sandbox.linux_absent_guard`, off by default, holds such a path with an empty placeholder file in
 the worktree, at known costs that keep it off ([Linux](docs/agents/linux.md)).
 
@@ -79,7 +120,20 @@ followed. The rest of a `.git` directory stays writable, so a cell commits in pl
   mount point. A bind holds the entry found at launch: when
   the host replaces it meanwhile (`git config` renames a lock file over `.git/config`), the new file is writable to
   the running kernel until the next launch, which binds it in turn. An entry absent at launch (a `commondir`, or a
-  `.git` in a folder that had none) can be created.
+  `.git` in a folder that had none) can be created. A protected path or worktree beneath a writable root that cannot
+  be resolved (`EACCES`) refuses the launch rather than being dropped.
+- **Linux without user namespaces** (partial confinement above): no mount can hold a path read-only, and Landlock
+  cannot take a right back. The worktree root, and each folder on the way to a protected path, is granted read only;
+  each of its other entries, as listed at launch, is granted whole, by descriptor opened without following links (a
+  link is never granted beyond itself, whatever is renamed meanwhile). Protected paths are recognized by name
+  (without case) and by inode, so an atomic save of one during the launch, or another name of one in those folders
+  (a hard link, `.ENV` in a case-insensitive folder), is held too; one that exists but cannot be resolved (`EACCES` on a folder of its way) refuses the launch. The protected
+  paths that exist, and the whole `.git`, therefore cannot be written, removed, renamed, replaced or linked elsewhere,
+  and nothing can be created at the root. The price, said in the status: no new file, removal or rename directly at
+  the worktree root, and no commit from the kernel (`git add`, `git commit` and `git checkout` need
+  `.git/index.lock`). An entry the host adds at the root while the kernel runs, or a top-level file it rewrites by
+  atomic rename (an editor's save), is not writable to the kernel until the next launch. Not held: a hard link to a
+  protected file that already exists in a folder writable whole.
 - **Windows**: nothing. An AppContainer's rule on a protected path also denies deleting the children of its folder,
   here `.git`, where git renames and removes its lock files, so no commit could run under it. An unverified version, written
   without a Windows machine and never run, exists behind the experimental flag `sandbox.windows_guard`, off by default
@@ -145,8 +199,8 @@ rights. Two recent cases:
   values](docs/agents/taint.md#known-values-dev-esc-84-08112026)). Discovery is bounded: 3 folder levels below the
   root, 20,000 entries, 32 files, 64 KiB per file, dependency and build folders skipped, links not followed. Short or
   ordinary-looking values (under 8 characters, numbers, paths, `localhost`…) are excluded on purpose. A value printed
-  before its file is discovered, or written by the model itself, can reach the journal in clear. Results of OpenCode's
-  native tools go to the model as the engine sends them, unmasked; only the journal's copy is masked, and the task is
+  before its file is discovered, or written by the model itself, can reach the journal in clear. Results of a native
+  agent's own tools (`agy`) go to the model as the engine sends them, unmasked; only the journal's copy is masked, and the task is
   tainted instead ([taint](docs/agents/taint.md), `crates/termorcharness-core/src/harness/turn/native.rs`).
 - **Taint**: a task that may have seen a secret, as far as the harness observes it, is tainted for its whole life. In
   Ask and Auto, each recognized exit (`mcp.call`, `secret.call`, web HostCalls, native exits) then needs its own

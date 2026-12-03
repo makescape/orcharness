@@ -1,4 +1,4 @@
-//! One admission path for human turns and automatic mailbox turns.
+//! Wakes an idle task when its own background commands finish (`kernel.jobs`).
 use crate::hub::TaskState;
 use crate::reset::gate::Machine;
 use crate::sessions::Hold;
@@ -14,8 +14,6 @@ pub(crate) struct Postman {
     machine: Weak<Machine>,
     held: Arc<Mutex<HashMap<String, Hold>>>,
     scheduled: Mutex<HashSet<String>>,
-    /// The tasks whose turn failed, for the quota relay to look at.
-    relays: crate::fallback::relay::Signals,
 }
 
 impl Postman {
@@ -25,73 +23,20 @@ impl Postman {
         machine: &Arc<Machine>,
         held: Arc<Mutex<HashMap<String, Hold>>>,
     ) -> Arc<Self> {
-        let postman = Arc::new(Self {
+        Arc::new(Self {
             harness: Arc::downgrade(harness),
             sessions: Arc::downgrade(sessions),
             machine: Arc::downgrade(machine),
             held,
             scheduled: Mutex::default(),
-            relays: crate::fallback::relay::Signals::default(),
-        });
-        let weak = Arc::downgrade(&postman);
-        harness.set_mail_notifier(move |task| {
-            if let Some(postman) = weak.upgrade() {
-                postman.notify(task);
-            }
-        });
-        postman
+        })
     }
 
-    pub(crate) fn relays(&self) -> &crate::fallback::relay::Signals {
-        &self.relays
-    }
-
-    pub(crate) fn turn_ended(
-        self: &Arc<Self>,
-        task: &str,
-        coordinator: Option<&str>,
-        failed: bool,
-    ) {
-        // A preparation failure may leave the same mail pending. Retrying it
-        // immediately would spin forever for an unavailable worker engine.
-        self.queue_plan(coordinator.unwrap_or(task), false);
-        if failed {
-            // A provider's refusal may call for a relay; the relay reads the journal.
-            self.relays.signal(task);
-        }
+    pub(crate) fn turn_ended(self: &Arc<Self>, task: &str, failed: bool) {
+        // A failed turn never starts another automatic attempt by itself: retrying it
+        // immediately could spin forever for an unavailable engine.
         if !failed {
             self.notify(task);
-        } else if let Some(harness) = self.harness.upgrade() {
-            // Still reconcile the inbox, without starting another automatic attempt.
-            if let Err(error) = harness.pending_mail(task) {
-                eprintln!("[termorcharness] messagerie de {task} après échec : {error}");
-            }
-        }
-        if let Some(coordinator) = coordinator {
-            self.notify(coordinator);
-        }
-    }
-
-    /// A user resumed a durably paused plan. Enqueue a harness command, never a turn.
-    #[cfg(feature = "orchestration")]
-    pub(crate) fn advance_plan(&self, task: &str) {
-        self.queue_plan(task, true);
-    }
-
-    pub(crate) fn queue_plan(&self, task: &str, resumed: bool) {
-        if !self
-            .harness
-            .upgrade()
-            .is_some_and(|harness| harness.plan_auto_advance_enabled())
-        {
-            return;
-        }
-        let Some(sessions) = self.sessions.upgrade() else {
-            return;
-        };
-        let sessions = sessions.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(session) = sessions.get(task) {
-            session.advance_plan(resumed);
         }
     }
 
@@ -121,53 +66,22 @@ impl Postman {
         }
     }
 
-    #[cfg(feature = "orchestration")]
-    pub(crate) fn defer_plan(self: &Arc<Self>, task: &str, resumed: bool) -> bool {
-        let Some(machine) = self.machine.upgrade() else {
-            return false;
-        };
-        let weak = Arc::downgrade(self);
-        let id = task.to_owned();
-        machine.defer_update(format!("plan:{task}:{resumed}"), move || {
-            if let Some(postman) = weak.upgrade() {
-                postman.queue_plan(&id, resumed);
-            }
-        })
-    }
-
     fn schedule(self: &Arc<Self>, task: &str) -> Result<(), String> {
         let Some(harness) = self.harness.upgrade() else {
             return Ok(());
         };
-        if !harness.mail_enabled()
-            && !harness.wake_enabled()
-            && !harness.rlm_enabled()
-            && !harness.jobs_enabled()
-        {
+        if !harness.jobs_enabled() {
             return Ok(());
         }
         let Some(machine) = self.machine.upgrade() else {
             return Ok(());
         };
         let _work = machine.enter()?;
-        let messages = harness.pending_mail(task).map_err(|e| e.to_string())?;
         // Finished commands of the task, which its own wake setting already allows.
         let jobs = harness
             .rlm_wake_pending(task)
             .map_err(|error| error.to_string())?;
-        if messages.is_empty() && !jobs {
-            return Ok(());
-        }
-        let worker = harness
-            .mail_coordinator(task)
-            .map_err(|e| e.to_string())?
-            .is_some();
-        let question = harness.wake_enabled() && messages.iter().any(|m| m.kind == "question");
-        if !worker
-            && !question
-            && !jobs
-            && !harness.wake_allowed(task).map_err(|e| e.to_string())?
-        {
+        if !jobs {
             return Ok(());
         }
         let Some(sessions) = self.sessions.upgrade() else {
@@ -182,11 +96,8 @@ impl Postman {
                 return Ok(());
             }
         }
-        if worker || question {
-            return self.submit(task);
-        }
         // One fixed debounce window groups concurrent completions; each callback
-        // reads pending mail again, never a snapshot taken two seconds earlier.
+        // reads the journal again, never a snapshot taken two seconds earlier.
         if !self
             .scheduled
             .lock()

@@ -73,7 +73,7 @@ work loop, but not the common final oracles run afterwards. It includes the
 additional checks and reviews for the `verified` arm.
 
 What it can and cannot conclude: equal acceptance at lower cost on these three in-house cases, or not; never a
-general quality result (`BENCH.md`, "What the benchmark does not yet tell us": short cases written by us).
+general quality result (`BENCH.md` (historical report, out of the tree since 23/11/2026: `git show 0ec8fec^:BENCH.md`), "What the benchmark does not yet tell us": short cases written by us).
 
 ```sh
 bun tools/bench/scripts/native-comparison.ts                 # preflight without inference (estimate, programs, first command)

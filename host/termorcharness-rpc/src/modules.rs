@@ -1,10 +1,9 @@
 //! The experimental modules as a window reads and writes them: the flags that turn
-//! them on, the quota fallback policy, the schedules, the secret broker's identities,
-//! a declarative provider instance and the publication of a task. Each is a settings
+//! them on, the secret broker's identities, a declarative provider instance and the
+//! publication of a task. Each is a settings
 //! file of the machine's data directory, validated whole by its module before it is
 //! written; what is sent here is that file's own shape.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 /// A settings file of the machine's data directory, as read now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -49,141 +48,6 @@ pub struct FlagSet {
     #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub on: Option<bool>,
-}
-
-/// `engine-fallbacks.json` (`harness_quota_fallbacks`): for an instance, the ordered
-/// instances it may fall back to. An empty list is an explicit refusal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
-pub struct QuotaFallbacks {
-    pub file: String,
-    pub state: FileState,
-    pub reason: Option<String>,
-    pub fallbacks: BTreeMap<String, Vec<String>>,
-    pub max_fallbacks: usize,
-}
-
-/// `harness_quota_fallbacks_save`: the whole policy, replacing the file.
-#[derive(Debug, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct QuotaFallbacksSave {
-    pub fallbacks: BTreeMap<String, Vec<String>>,
-}
-
-/// When a schedule fires: `times` (local `HH:MM`) or `everyMinutes`, on `days`
-/// (`mon`..`sun`, every day when absent).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ScheduleRule {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional = nullable))]
-    pub times: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional = nullable))]
-    pub every_minutes: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional = nullable))]
-    pub days: Option<Vec<String>>,
-}
-
-/// One schedule as `schedules.json` writes it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ScheduleEntry {
-    pub id: String,
-    pub enabled: bool,
-    pub rule: ScheduleRule,
-    /// Absolute path of the project's folder on the machine.
-    pub project: String,
-    pub prompt: String,
-    pub engine: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional = nullable))]
-    pub instance: Option<String>,
-    /// `plan`, `ask` or `auto`: never wider.
-    pub mode: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional = nullable))]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional = nullable))]
-    pub effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional = nullable))]
-    pub approval: Option<ScheduleApproval>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ScheduleApproval {
-    pub coordinator: String,
-    pub common_dir: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional = nullable))]
-    pub directory_identity: Option<String>,
-    pub system: Option<String>,
-    pub system_digest: Option<String>,
-}
-
-/// What the host kept of a schedule's runs (`schedules-state.json`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
-pub struct ScheduleRun {
-    /// When the host first saw the entry as it is: no slot before it fires.
-    pub since_ms: i64,
-    pub last_slot_ms: Option<i64>,
-    pub last_task: Option<String>,
-    /// Starts that failed in a row.
-    pub failures: u32,
-    /// Why the host stopped this schedule; changing its entry starts it again.
-    pub disabled: Option<String>,
-    /// A run still being admitted or requiring reconciliation.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub starting: Option<String>,
-    /// Why admission cannot be reconciled automatically.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub start_reason: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
-pub struct ScheduleView {
-    pub entry: ScheduleEntry,
-    /// `None` until the host has seen the entry (within a tick of 30 s), or after it changed.
-    pub run: Option<ScheduleRun>,
-}
-
-/// `schedules.json` and its runs (`harness_schedules`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
-pub struct Schedules {
-    pub file: String,
-    pub state: FileState,
-    pub reason: Option<String>,
-    pub schedules: Vec<ScheduleView>,
-    pub max_schedules: usize,
-    pub min_every_minutes: u32,
-    pub max_every_minutes: u32,
-    /// Failed starts in a row after which the host stops a schedule.
-    pub max_failures: u32,
-}
-
-/// `harness_schedules_save`: every schedule, replacing the file.
-#[derive(Debug, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SchedulesSave {
-    pub schedules: Vec<ScheduleEntry>,
 }
 
 /// One identity of the secret broker as `secret-identities.json` writes it: never a value.

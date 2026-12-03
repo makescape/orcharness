@@ -3,15 +3,55 @@
 # Native ACP agents
 
 Status: **accepted** 01/12/2026, with the isolation exception granted by the user that day; milestone 1 in progress.
-This driver stands on its own: it neither builds on nor changes the existing OpenCode integrations (OpenCode is
-another third-party harness, out of scope here).
+**On standby** since 01/12/2026: the owner has no Antigravity account yet, so agy is built only with the cargo
+feature `agy` ([below](#standby-the-cargo-feature-agy)).
+This driver stands on its own: it neither builds on nor changes OpenCode's integration. OpenCode is a kernel engine
+(01/12/2026: its ACP agent on termorcharness kernel tools only, `run_code` and `delegate` when the task delegates,
+under the engine sandbox, [acp-agents.md](acp-agents.md)); its former native
+driver is removed and was never this one.
+
+## Standby: the cargo feature `agy`
+
+The native driver and its only agent exist only in a build with the feature `agy`, off by default. The root
+package forwards it to `termorcharness-host`, which forwards it to `termorcharness-engine-acp`. Without it, the
+shipped binary has no native ACP module (`native/`), no registry entry, descriptor, contract, maintenance or update
+row, provider instance, place or activity row for agy. Every call that names `agy` gets the unknown engine refusal
+(`moteur agy non branché au harness`), and no `agy` program is ever run, not even for its version. There is no
+runtime flag: `flags.json` has nothing to turn on.
+
+A task that ran on agy (an `engine.agy.*` event, or an engine change from or to it) is not reopened by a build
+without the feature, whatever engine the window names, nor restored, rebased or answered from a stored idempotent
+resume: the refusal says Antigravity is on standby and asks for a new session. The host lists it in
+`engines::STANDBY`, given to the core as `HarnessConfig::standby_engines`, and every reopen path calls
+`Harness::refuse_standby` before it journals anything. A saved agy provider instance stays in `providers.json`,
+unlisted.
+
+To test it locally:
+
+- `cargo test --workspace --features agy --no-fail-fast` runs the native contract (`tests/acp_native.rs`, fake
+  agent) and the host's agy tests; `cargo clippy --workspace --all-targets --features agy -- -D warnings` checks it.
+  Both builds are needed: the default one skips `acp_native` (`required-features`), the feature one skips
+  `agy_unbuilt`.
+- The default build's guarantee is `host/termorcharness-host/tests/agy_unbuilt.rs` (a fake `agy` on `PATH` that
+  must never run, found on the login `PATH` and then named by `TERMORCHARNESS_AGY`, on every platform) and the
+  registry tests, run by the plain `cargo test --workspace`.
+- `validate-engine agy` (a build with the feature, Unix only: elsewhere it refuses at once, as for every engine,
+  `compat/validation/runner.rs`) runs `acp_native` with `--features agy` (`Contract::features`).
+  Its only test of the candidate program is `the_candidate_answers_initialize_as_agy`: `initialize` answers as
+  Antigravity in the version found, no account needed. The rest of the suite drives the fake agent: a recorded
+  result says the driver and that identity hold, not that a real turn ran.
+- With a signed-in `agy` (run it once in your own terminal), a daemon built with the feature runs it in dev mode:
+  `cargo run -p termorcharness-host --features agy --bin termorcharnessd -- --data <folder>`, with `TERMORCHARNESS_AGY`
+  naming the program when it is not on `PATH`. An application takes it by enabling the feature `agy` of
+  `termorcharness-host` in its own build.
 
 ## Goal
 
 One driver that runs any CLI agent speaking the Agent Client Protocol (v1, JSON-RPC over stdio) as a termorcharness
 engine **with its own tools**, the way T3 Code's `acpRegistry` driver does. Each agent is a descriptor plus a contract
-test, never driver code of its own. First agent: Google Antigravity CLI (`agy acp`). Candidates afterwards: Gemini
-CLI, Cursor agent, any other ACP agent whose terms allow it.
+test, never driver code of its own. First agent: Google Antigravity CLI (`agy acp`). Candidates afterwards: Cursor
+agent, any other ACP agent whose terms allow it. Gemini CLI is out of scope (01/12/2026): Google stopped serving
+consumer subscriptions on it on 18/06/2026 and points users to Antigravity CLI.
 
 Why native and not the kernel driver: the kernel driver needs the agent to (a) accept our `kernel` MCP server over
 stdio in `session/new` and (b) let us remove every built-in tool. Neither is documented for `agy`, and removing all of
@@ -20,7 +60,7 @@ driver is also refused on Windows (`bridge/mod.rs:106`), the main development ma
 
 ## Non-goals
 
-- OpenCode, in any form: it is not an agent of this driver, and its integrations are neither reused nor migrated.
+- OpenCode, in any form: it is not an agent of this driver; it stays a kernel engine of the ACP driver.
 - Replacing the kernel-mode ACP driver: an agent whose tools can be removed and replaced by `run_code` should keep
   using it.
 - Reading, copying or refreshing an agent's credentials (OS keyring, OAuth tokens, token files), for any purpose,
@@ -57,6 +97,9 @@ termorcharness-host
 
 A native agent is described by the same `AcpAgent` as a kernel one (id, program, arguments, `agentInfo.name`,
 validated version, environment), listed in `NATIVE_AGENTS`, never in `AGENTS`: the kernel driver never starts it.
+Native launches use the same environment allowlist as the [kernel driver](acp-agents.md#acp-agents).
+The `agy` descriptor adds the profile directory variables and, on Linux, the session bus and runtime directory
+for its existing login and OS keyring.
 `AcpEngine::connect` starts the FIFO bridge unconditionally (`engine/mod.rs:106`) and `client.rs` turns `fs/*` and
 `terminal/*` into `run_code` cells: the native engine shares neither.
 
@@ -103,6 +146,9 @@ but do not stop it.
 
 - The agent keeps its own login and profile; termorcharness has no account for it (`AuthMethod::AgentProviders`). It
   never reads the keyring or credential files.
+  Sessions add the profile variables explicitly to the [ACP environment allowlist](permission-modes.md#engine-sandbox-enginesandbox).
+  On Linux this includes `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR` when set, so agy can reach the user's keyring.
+  Host program discovery applies the same allowlist with a private home and XDG folders.
 - Milestone 1 login: the user signs in once by running `agy` in their own terminal; an agent that answers that it is
   not signed in fails the turn with that hint in French. An in-app login script (`agy acp --login`, 0700, no secret)
   comes later.
@@ -126,7 +172,7 @@ one at a time until `initialize`, as in the kernel driver.
 
 ## Sessions and resume
 
-Milestone 1: every engine opens a new ACP session (`supports_native_resume() == false`); reopening a task starts a
+Milestone 1: every engine opens a new ACP session (no `restore_session`); reopening a task starts a
 new one with the recap. Resume (`session/load`) comes later and binds session id, task, folder, agent version and
 profile; a mismatch starts a new session, never another task's.
 

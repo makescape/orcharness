@@ -81,6 +81,18 @@ impl EngineKind {
         self.name().replace('@', "-")
     }
 
+    /// The engine's registry id (`Engine::id`): whose user files the task reads.
+    pub fn registry_id(self) -> &'static str {
+        match self {
+            EngineKind::Termorcharness | EngineKind::Codex => "codex",
+            EngineKind::TermorcharnessClaude | EngineKind::Claude | EngineKind::ClaudeBypass => {
+                "claude"
+            }
+            EngineKind::Cursor => "cursor",
+            EngineKind::OpenCode => "opencode",
+        }
+    }
+
     pub fn is_claude(self) -> bool {
         matches!(
             self,
@@ -97,9 +109,6 @@ fn capabilities(
     task: Option<&Task>,
 ) -> Result<Capabilities, String> {
     let mut capabilities = Capabilities::from_flags(&options.flags()?);
-    capabilities.ask = cfg!(feature = "orchestration")
-        && capabilities.mail
-        && task.is_some_and(|t| t.coordinator().is_some());
     capabilities.mcp = !options.mcp.is_empty() || task.is_some_and(Task::has_mcp);
     if sandbox::backend() == Some(sandbox::CONTAINER) {
         capabilities.container = Some(options.cell_timeout().as_secs());

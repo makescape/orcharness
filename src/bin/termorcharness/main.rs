@@ -11,6 +11,9 @@ mod accounts;
 mod api;
 mod cli;
 mod engines;
+#[cfg(all(test, unix))]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
 mod flags;
 mod journal;
 mod programs;
@@ -170,9 +173,11 @@ Options
   --codex-home <dir>    Réutilise un CODEX_HOME existant (ex. ~/.codex) au lieu du compte isolé
   --user-rules          Lit les règles de l'utilisateur comme Codescape : ~/.config/termorcharness/AGENTS.md,
                         puis celles de l'agent natif (~/.claude/CLAUDE.md, ~/.codex/AGENTS.md)
-  --credentials <mode>  keyring (défaut) | file | auto : stockage des jetons par Codex
+  --credentials <mode>  keyring | file | auto : stockage des jetons par Codex
+                        (défaut : keyring sous macOS, file sous Linux et Windows)
   --claude-home <dir>   CLAUDE_CONFIG_DIR à utiliser au lieu du compte isolé
-  --account <id>        Compte Claude (login, logout, status, run) : default, cli ou un compte ajouté
+  --account <id>        Compte Claude (login, logout, status, run) : default, cli ou un compte ajouté ;
+                        login Codex : default seul, le compte géré même si le CLI Codex est connecté
   --console             login Claude : facturation Anthropic Console au lieu de l'abonnement
   --turn-timeout <s>    Délai d'un tour entre deux résultats d'outil, prolongé tant que le modèle
                         écrit encore, jusqu'à 4 fois (défaut 900)

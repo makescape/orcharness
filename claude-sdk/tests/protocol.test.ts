@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { PassThrough } from 'node:stream'
-import { argumentsFor, frameReader, InputQueue } from '../src/protocol'
+import { argumentsFor, frameReader, InputQueue, userMessage } from '../src/protocol'
 
 describe('SDK transport boundaries', () => {
   test('accepts the Termorcharness bridge arguments emitted by the Rust adapter', () => {
@@ -12,11 +12,36 @@ describe('SDK transport boundaries', () => {
     }
   })
 
+  test('keeps a session without turning off Claude Code compaction unless the harness compacts', () => {
+    const base = ['--termorcharness-sdk-cli', '/bin/claude', '--tools', '']
+    expect(argumentsFor(base)).toMatchObject({ persistent: true, harnessCompaction: false })
+    expect(argumentsFor([...base, '--no-session-persistence'])).toMatchObject({ persistent: false, harnessCompaction: false })
+    expect(argumentsFor([...base, '--termorcharness-sdk-harness-compaction'])).toMatchObject({ persistent: true, harnessCompaction: true })
+  })
+
   test('rejects native tools and unknown flags', () => {
     expect(() => argumentsFor(['--termorcharness-sdk-cli', '/bin/claude', '--tools', 'Bash'])).toThrow()
     expect(() => argumentsFor(['--termorcharness-sdk-cli', '/bin/claude', '--tools', '', '--settings', 'x'])).toThrow()
     expect(() => argumentsFor(['--termorcharness-sdk-cli', 'claude', '--tools', ''])).toThrow()
   })
+  test('passes the images of a user message as image blocks before its text', () => {
+    const sent: unknown = { role: 'user', content: [
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } },
+      { type: 'text', text: 'Regarde la capture' },
+    ] }
+    expect(userMessage.parse(sent) as unknown).toEqual(sent)
+    expect(userMessage.parse({ role: 'user', content: 'hello' })).toEqual({ role: 'user', content: 'hello' })
+  })
+
+  test('rejects a user message with another kind of block or image', () => {
+    const image = (source: Record<string, unknown>) =>
+      ({ role: 'user', content: [{ type: 'image', source }, { type: 'text', text: 'x' }] })
+    expect(() => userMessage.parse(image({ type: 'base64', media_type: 'image/svg+xml', data: 'PHN2Zz4=' }))).toThrow()
+    expect(() => userMessage.parse(image({ type: 'url', url: 'https://example.test/a.png' }))).toThrow()
+    expect(() => userMessage.parse({ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x' }] })).toThrow()
+    expect(() => userMessage.parse({ role: 'user', content: [] })).toThrow()
+  })
+
   test('preserves messages queued during a tool call and closes', async () => {
     const queue = new InputQueue<string>()
     queue.push('first'); queue.push('second'); queue.close()

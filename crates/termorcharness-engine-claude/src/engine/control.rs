@@ -210,13 +210,6 @@ mod tests {
         mcp: false,
         agents: false,
         workers: false,
-        combine: false,
-        plan_revision: false,
-        mail: false,
-        review_loop: false,
-        cross_project: false,
-        schedule_proposals: false,
-        ask: false,
         agent_engines: &[],
         service: false,
     };

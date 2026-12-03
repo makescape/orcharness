@@ -82,14 +82,6 @@ struct Launched {
 
 impl Kernel {
     pub fn spawn(config: &KernelConfig) -> Result<Self, KernelError> {
-        Self::spawn_with(config, serde_json::Map::new())
-    }
-
-    /// [`Self::spawn`], with JSON `variables` set in the namespace before the first cell.
-    pub fn spawn_with(
-        config: &KernelConfig,
-        variables: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<Self, KernelError> {
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut setup = Setup::prepare(config.limits);
         let launched = match Self::launch(config, &setup) {
@@ -192,11 +184,10 @@ impl Kernel {
                 .keep_outputs
                 .then(|| config.scratch_dir.join(OUTPUTS_DIR))
                 .and_then(|dir| dir.to_str().map(str::to_owned)),
-            variables,
         };
-        // Encoded here, written by a thread: a kernel that does not read its init (several
-        // MiB with variables, over a pipe's buffer) cannot block the start past its
-        // deadline. Killed then, the kernel closes the pipe and the write ends.
+        // Encoded here, written by a thread: a kernel that does not read its init cannot
+        // block the start past its deadline. Killed then, the kernel closes the pipe and the
+        // write ends.
         let mut frame = Vec::new();
         protocol::write_frame(&mut frame, &init)?;
         let writer = Arc::clone(&kernel.writer);
@@ -287,6 +278,7 @@ impl Kernel {
                 .collect(),
             denied: config.denied_roots.clone(),
             services: sandbox::Services::None,
+            loopback_ports: Vec::new(),
         };
         let script_arg = script.to_str().ok_or_else(|| {
             KernelError::Sandbox(SandboxError::InvalidPath(script.display().to_string()))

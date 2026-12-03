@@ -13,6 +13,7 @@ use termorcharness::{Harness, HarnessConfig, Task};
 pub fn harness(options: &Options) -> Result<Harness, String> {
     let mut config = HarnessConfig::new(options.data_dir());
     termorcharness_host::configure_web(&mut config);
+    config.standby_engines = termorcharness_host::engines::STANDBY;
     config.flags = options.flags()?;
     config.toolchains = options.toolchains.clone();
     config.mcp_servers = options.mcp.clone();
@@ -65,19 +66,25 @@ pub fn stamp() -> String {
     format!("{secs}")
 }
 
-/// A worktree of `repo` at HEAD, or `repo` itself with `--in-place`.
+/// A worktree of `repo` at HEAD, or `repo` itself with `--in-place`, on the selected
+/// engine: with `--user-rules`, its own user files are those read.
 fn create_task(options: &Options, harness: &Harness, repo: &str, id: &str) -> Result<Task, String> {
+    let kind = options.kind()?;
     // The Claude account is journaled as the window does it: only another than the default.
-    let account = match options.kind()?.is_claude() {
+    let account = match kind.is_claude() {
         true => Some(options.claude_account()?).filter(|a| !a.is_default()),
         false => None,
     };
     let task = if options.in_place {
-        harness.create_task_in_place(Path::new(repo), id)
+        harness.create_task_in_place_on(Path::new(repo), id, Some(kind.registry_id()))
     } else {
         let mode = termorcharness::permissions::PermissionMode::default();
-        let account = account.as_ref().map(|a| a.as_str());
-        harness.create_task_with(Path::new(repo), id, "HEAD", mode, account)
+        let identity = termorcharness::harness::Identity {
+            account: account.as_ref().map(|a| a.as_str().to_owned()),
+            instance: None,
+            engine: Some(kind.registry_id().to_owned()),
+        };
+        harness.create_task_as(Path::new(repo), id, "HEAD", mode, identity)
     };
     task.map_err(|e| e.to_string())
 }
@@ -365,6 +372,66 @@ mod tests {
     fn task(dir: &std::path::Path) -> Option<(Harness, termorcharness::Task)> {
         termorcharness::sandbox::testing::backend_or_skip()?;
         termorcharness::kernel::find_python()?;
+        let repo = repo(dir);
+        let harness = Harness::open(
+            HarnessConfig::new(dir.join("data")),
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(termorcharness::NullSink),
+        )
+        .unwrap();
+        let task = harness.create_task(&repo, "cli", "HEAD").unwrap();
+        Some((harness, task))
+    }
+
+    /// `run --user-rules` on Codex: termorcharness's own rules file does not read, Codex's
+    /// does, and the task starts, as Codex reads only its own.
+    #[test]
+    fn run_creates_its_task_on_the_selected_engine() {
+        if termorcharness::sandbox::testing::backend_or_skip().is_none()
+            || termorcharness::kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let own = dir.path().join("own/AGENTS.md");
+        std::fs::create_dir_all(&own).unwrap();
+        let codex = dir.path().join("codex/AGENTS.md");
+        std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+        std::fs::write(&codex, "Codex rule.").unwrap();
+        let mut config = HarnessConfig::new(dir.path().join("data"));
+        config.user_rules = Some(own);
+        config.native_user_rules = vec![termorcharness::harness::NativeUserRules {
+            audience: termorcharness::harness::Audience::Codex,
+            candidates: vec![codex],
+        }];
+        let harness = Harness::open(
+            config,
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(termorcharness::NullSink),
+        )
+        .unwrap();
+        let repo = repo.display().to_string();
+        let options = crate::cli::Options {
+            engine: Some("codex@termorcharness".into()),
+            ..Default::default()
+        };
+        let task = super::create_task(&options, &harness, &repo, "cli-codex").unwrap();
+        harness.close_task(task).unwrap();
+        let claude = crate::cli::Options {
+            engine: Some("claude@termorcharness".into()),
+            ..Default::default()
+        };
+        let Err(error) = super::create_task(&claude, &harness, &repo, "cli-claude") else {
+            panic!("Claude reads termorcharness's file here, which does not read");
+        };
+        assert!(
+            error.contains("règles de l'utilisateur illisibles"),
+            "{error}"
+        );
+    }
+
+    fn repo(dir: &std::path::Path) -> std::path::PathBuf {
         let repo = dir.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         for args in [
@@ -388,14 +455,7 @@ mod tests {
                 .unwrap()
                 .success());
         }
-        let harness = Harness::open(
-            HarnessConfig::new(dir.join("data")),
-            Arc::new(StaticApprover(Decision::Allow)),
-            Arc::new(termorcharness::NullSink),
-        )
-        .unwrap();
-        let task = harness.create_task(&repo, "cli", "HEAD").unwrap();
-        Some((harness, task))
+        repo
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

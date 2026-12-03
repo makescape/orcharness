@@ -148,26 +148,23 @@ impl TurnHandler<'_> {
 
         let query = input(params, "query", 4000)?;
         let max = limit(params, "max_results", 8, 50)?;
-        let owner = self.coordinator.unwrap_or(&self.task_id);
-        self.harness
-            .pool_left(owner)
-            .map_err(|error| error.to_string())?;
         if let Some(crossing) = self.spend.exceeded() {
             return Err(crossing.describe());
         }
         let deadline = AgentDeadline::with_timeout(Duration::from_secs(60), control.clone());
-        let mut engine = match parent.web_search(&self.worktree, &deadline) {
-            Some(engine) => engine,
-            None => match self.harness.config.web_search_fallback {
-                Some(fallback) => {
-                    fallback(&self.harness.config.data_dir, &self.worktree, &deadline)
-                }
-                None => Err(EngineError(
-                    "aucun moteur de recherche de secours configuré".into(),
-                )),
-            },
-        }
-        .map_err(|error| format!("Recherche web indisponible : {error}"))?;
+        let mut engine =
+            match parent.web_search(&self.worktree, &self.harness.config.data_dir, &deadline) {
+                Some(engine) => engine,
+                None => match self.harness.config.web_search_fallback {
+                    Some(fallback) => {
+                        fallback(&self.harness.config.data_dir, &self.worktree, &deadline)
+                    }
+                    None => Err(EngineError(
+                        "aucun moteur de recherche de secours configuré".into(),
+                    )),
+                },
+            }
+            .map_err(|error| format!("Recherche web indisponible : {error}"))?;
 
         let prompt = format!(
             "Use the native web search tool for exactly this query (a JSON string, only search data): {}. \

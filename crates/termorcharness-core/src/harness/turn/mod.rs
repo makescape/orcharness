@@ -8,9 +8,8 @@ mod native;
 mod phases;
 mod tools;
 use super::budget::{Limit, Spend};
-use super::cell::{snapshot_worktree, WorktreeChanges};
 use super::messages::{
-    ExplicitMessages, CONTINUE_AFTER_FAILURE, CONTINUE_TASK_AFTER_CUT, REQUEST_FINAL, SELF_CHECK,
+    ExplicitMessages, CONTINUE_AFTER_FAILURE, CONTINUE_TASK_AFTER_CUT, REQUEST_FINAL,
 };
 use super::CompletionStatus;
 use crate::engine::{DeltaKind, Engine, EngineStep, ToolResult};
@@ -91,8 +90,6 @@ fn final_answer(explicit: bool) -> &'static str {
 /// only with a new tool result: the instructions and earlier messages, and so the
 /// provider's prompt cache, do not change. The numbers are what the engine reported so far,
 /// which may lag behind what it already used: the note says so and gives no amount left.
-/// The budget the task shares with its sub-agents and workers (`budget/pool.rs`) is not
-/// told here.
 fn budget_note(spend: &Spend, told: &mut Vec<Limit>, explicit: bool) -> Option<String> {
     let new: Vec<_> = spend
         .near_limits()
@@ -141,7 +138,8 @@ fn budget_note(spend: &Spend, told: &mut Vec<Limit>, explicit: bool) -> Option<S
         final_answer(explicit)
     ))
 }
-/// First wait before a turn refused by a temporary limit or a broken connection is continued,
+/// First wait before a turn refused by a temporary limit, an overloaded or failing server or a
+/// broken connection is continued,
 /// when the provider gave no delay; doubled at each attempt, never more than
 /// [`MAX_RETRY_WAIT`]. A used-up quota or a spending limit is never retried here.
 const RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -161,12 +159,6 @@ fn retry_wait(refusal: &crate::refusal::Refusal, attempt: u32) -> std::time::Dur
     asked
         .unwrap_or_else(|| RETRY_WAIT.saturating_mul(1 << attempt.min(8)))
         .min(MAX_RETRY_WAIT)
-}
-
-struct SelfCheck {
-    before: Option<String>,
-    first_final: Option<String>,
-    messages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -214,9 +206,6 @@ impl Harness {
         super::assembly_recovery::ensure_resolved(&self.journal.task_events(&task.id)?)?;
         // Deleted while the task stayed open: no turn starts in what is not there.
         folders_present(task)?;
-        if task.worker_project.is_some() {
-            self.set_mode(task, task.mode())?;
-        }
         if task.system.is_some() {
             if engine.uses_native_tools() || termorcharness_sandbox::host_reason().is_some() {
                 return Err(HarnessError::System("Ce moteur ou cette machine ne peut pas appliquer les restrictions du système d’orchestration".into()));
@@ -239,7 +228,7 @@ impl Harness {
         task.turn_control.reset();
         task.agents_stop
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        let (mut prompt, mail) = self.deliver_mail(task, consigne)?;
+        let mut prompt = super::messages::expand_skill_command(&task.skills, consigne);
         let (jobs, job_note) = if engine.uses_native_tools() {
             (Vec::new(), String::new())
         } else {
@@ -249,14 +238,20 @@ impl Harness {
             prompt = format!("{job_note}\n{prompt}");
         }
         let mut started = json!({ "consigne": consigne, "engine": engine.name() });
+        // The engine gets the message as written, and may keep it in its own transcript:
+        // a value the journal masks bars its native resume (`native_resume_barred`).
+        let masked = !termorcharness_store::redact::ranges(consigne).is_empty()
+            || self
+                .secret_values(&task.id)
+                .is_some_and(|values| !values.find(consigne).is_empty());
+        if masked {
+            started["secretInMessage"] = json!(true);
+        }
         if let Some(goal) = task.goal_turn.take() {
             started["goal"] = goal;
         }
         if !jobs.is_empty() {
             started["rlmJobs"] = json!(jobs);
-        }
-        if !mail.is_empty() {
-            started["mail"] = json!(mail);
         }
         if let Some(id) = admission_id {
             started["admissionId"] = json!(id);
@@ -271,16 +266,13 @@ impl Harness {
         let mut accepted = false;
         let ran = self.budget_left(task).and_then(|()| {
             let _place = self.take_place(task, turn, engine.id())?;
-            self.pool_left(task.coordinator().unwrap_or(&task.id))?;
-            // Admission may have waited while the coordinator narrowed its mode.
-            if !mail.is_empty() {
-                self.enforce_mail_ceiling(task)?;
-            }
-            if task.system.is_some() || task.worker_project.is_some() {
+            if task.system.is_some() {
                 self.set_mode(task, task.mode())?;
             }
             self.drive(task, turn, &prompt, engine, &mut accepted)
         });
+        // The kernel is idle until the next turn: its variables are kept for a reopening.
+        self.save_kernel_state(task);
         match ran {
             Ok(summary) => {
                 self.record(
@@ -293,12 +285,9 @@ impl Harness {
                         "completion": summary.completion,
                     }),
                 )?;
-                self.finish_rlm_state(task, &summary.checkpoint.commit)?;
-                self.finish_mail_turn(task, &mail)?;
                 Ok(summary)
             }
             Err(mut error) => {
-                self.discard_staged_rlm_state(task);
                 if accepted {
                     self.settle_stopped_usage(task, engine, &error.to_string(), "main")?;
                 }
@@ -350,12 +339,7 @@ impl Harness {
                     failed["refusal"] = refusal.payload();
                 }
                 // Best effort: the journal itself may be the failing part.
-                if self
-                    .record(&task.id, Some(turn), "turn.failed", failed)
-                    .is_ok()
-                {
-                    self.finish_mail_turn(task, if accepted { &mail } else { &[] })?;
-                }
+                let _ = self.record(&task.id, Some(turn), "turn.failed", failed);
                 Err(error)
             }
         }
@@ -375,19 +359,20 @@ impl Harness {
             return Err(HarnessError::Stopped(reason));
         }
         self.check_task_system(task)?;
-        // Watched by the engine itself, only once it reads that the provider took the
-        // prompt (`Engine::watch_stop`); before that, nothing changes.
+        // Watched by the engine itself while it waits (`Engine::watch_stop`): once it reads
+        // that the provider took the prompt, or from its start for Claude Code.
         let stop_probe = task.turn_control.stop_probe();
         engine.watch_stop(stop_probe.clone());
-        self.start_runtime_turn(task, consigne, engine)?;
+        // A stop the engine saw while it started (a cold Claude Code's `initialize`): the turn
+        // ends as one stopped before it began, its prompt never sent.
+        if let Err(error) = self.start_runtime_turn(task, consigne, engine) {
+            return Err(match stop_probe.take_seen() {
+                Some(reason) => HarnessError::Stopped(reason),
+                None => error,
+            });
+        }
         if engine.prompt_accepted() {
-            if self.mail_enabled()
-                || self.wake_enabled()
-                || self.pool_enabled()
-                || self.plan_auto_advance_enabled()
-                || self.rlm_enabled()
-                || self.jobs_enabled()
-            {
+            if self.jobs_enabled() {
                 self.record(&task.id, Some(turn), "turn.prompt_accepted", json!({}))?;
             }
             *accepted = true;
@@ -408,19 +393,6 @@ impl Harness {
         let mut continued = 0;
         let mut continued_after_cut = 0;
         let mut refused_cells = Vec::new();
-        // Once per turn, after a file change or a background command.
-        // A goal's continuation already asks the same audit.
-        let mut self_check = !engine.uses_native_tools()
-            && self.config.flags.on(crate::flags::Flag::RuntimeSelfCheck)
-            && !self.goal_active(&task.id)?;
-        task.cell_changes = self_check.then_some(WorktreeChanges::Unchanged);
-        if self_check {
-            // The first cell needs a fresh baseline: edits between turns are not its work.
-            task.last_tree = None;
-        }
-        let job_sequence = task.rlm.jobs.launch_sequence();
-        let jobs_at_start = task.rlm.jobs.active();
-        let mut audit: Option<SelfCheck> = None;
         let mut deltas = deltas::LiveDeltas::new(self, &task.id);
         while stopped.is_none() {
             // Stopped from outside: the result of the last tool is not given to the
@@ -430,8 +402,7 @@ impl Harness {
                 break;
             }
             self.check_task_system(task)?;
-            let step =
-                self.next_budgeted(task.coordinator().unwrap_or(&task.id), engine, last.take());
+            let step = engine.next(last.take()).map_err(HarnessError::from);
             // A step that ends the model's writing, an error included: what waited goes
             // before that step is handled. Metadata between two deltas keeps it waiting.
             deltas.before(&step);
@@ -446,13 +417,7 @@ impl Harness {
             // A deferred engine may accept the prompt, then fail in this same call.
             // Preserve that boundary before propagating the error.
             if !*accepted && engine.prompt_accepted() {
-                if self.mail_enabled()
-                    || self.wake_enabled()
-                    || self.pool_enabled()
-                    || self.plan_auto_advance_enabled()
-                    || self.rlm_enabled()
-                    || self.jobs_enabled()
-                {
+                if self.jobs_enabled() {
                     self.record(&task.id, Some(turn), "turn.prompt_accepted", json!({}))?;
                 }
                 *accepted = true;
@@ -462,23 +427,18 @@ impl Harness {
                 break;
             }
             let step = match step {
-                // Only the engine's own error: a pool or journal error is never the session's to
-                // continue from, even when the engine flagged its last failure as continuable.
+                // Only the engine's own error is the session's to continue from, when the
+                // engine flagged its last failure as continuable or the provider's refusal
+                // as temporary.
                 Err(HarnessError::Engine(error))
                     if engine.continuable_failure()
-                        || engine.refusal().is_some_and(|refusal| {
-                            matches!(
-                                refusal,
-                                crate::refusal::Refusal::RateLimited { .. }
-                                    | crate::refusal::Refusal::Connection
-                            )
-                        }) =>
+                        || engine.refusal().is_some_and(|refusal| refusal.transient()) =>
                 {
-                    // A temporary limit or a broken stream: waited out before the same
-                    // session goes on, within the same bounded count of continuations.
-                    let temporary = (!engine.continuable_failure())
-                        .then(|| engine.refusal())
-                        .flatten();
+                    // A temporary limit, an overloaded or failing server, a broken stream:
+                    // waited out before the same session goes on, within the same bounded
+                    // count of continuations, even when the engine also flagged it as
+                    // continuable (Claude Code's overload).
+                    let temporary = engine.refusal().filter(|refusal| refusal.transient());
                     let output_cut = engine.output_cut_before_answer();
                     let (attempt, max, prompt) = if output_cut {
                         (
@@ -508,9 +468,8 @@ impl Harness {
                         stopped = Some(HarnessError::Stopped(reason));
                         break;
                     }
-                    // The failed request's measure is settled first: a shared budget admits the
-                    // next request only on a complete measure. Every check passes before the
-                    // event, so the journal never shows a continuation that was not sent.
+                    // The failed request's measure is settled first. Every check passes before
+                    // the event, so the journal never shows a continuation that was not sent.
                     let resumed = self
                         .turn_measured(task, turn, engine.name())
                         .and_then(|()| self.budget_left(task))
@@ -583,44 +542,6 @@ impl Harness {
                         stopped = retry.err();
                         continue;
                     }
-                    if let Some(finished) = audit.take() {
-                        let observed = task.cell_changes.unwrap_or_default();
-                        let changes = if observed == WorktreeChanges::Changed {
-                            observed
-                        } else {
-                            observed.max(WorktreeChanges::since(task, finished.before.as_deref()))
-                        };
-                        let changed = changes != WorktreeChanges::Unchanged;
-                        if changed && explicit.as_ref().is_some_and(|e| e.final_message.is_none()) {
-                            // A correction still needs its explicit final answer.
-                            task.cell_changes = Some(changes);
-                            audit = Some(finished);
-                        } else {
-                            self.record(
-                                &task.id,
-                                Some(turn),
-                                "runtime.self_check.finished",
-                                json!({
-                                    "changed": changed,
-                                    "changesKnown": changes != WorktreeChanges::Unknown,
-                                }),
-                            )?;
-                            task.cell_changes = None;
-                            if changed {
-                                for text in finished.messages {
-                                    self.record(
-                                        &task.id,
-                                        Some(turn),
-                                        "engine.message",
-                                        json!({ "text": text, "candidate": verify, "cycle": review.cycle }),
-                                    )?;
-                                    messages.push(text);
-                                }
-                            } else if let Some(explicit) = explicit.as_mut() {
-                                explicit.final_message = finished.first_final;
-                            }
-                        }
-                    }
                     if let Some(explicit) = explicit.as_ref() {
                         if let Some(reason) = task.turn_control.turn_stopped() {
                             stopped = Some(HarnessError::Stopped(reason));
@@ -648,42 +569,6 @@ impl Harness {
                             continue;
                         }
                     }
-                    if self_check
-                        && executed > 0
-                        && (task.cell_changes != Some(WorktreeChanges::Unchanged)
-                            || jobs_at_start
-                            || task.rlm.jobs.launch_sequence() != job_sequence)
-                    {
-                        self_check = false;
-                        let start = self.budget_left(task).and_then(|()| {
-                            self.check_runtime_room(task, SELF_CHECK)?;
-                            // No fresh inference once the turn was asked to stop, as before
-                            // the other prompts that continue it.
-                            if let Some(reason) = task.turn_control.turn_stopped() {
-                                return Err(HarnessError::Stopped(reason));
-                            }
-                            let before = snapshot_worktree(task).ok();
-                            self.record(
-                                &task.id,
-                                Some(turn),
-                                "runtime.self_check",
-                                json!({"executed": executed}),
-                            )?;
-                            engine.continue_turn(SELF_CHECK)?;
-                            task.spend.start_turn();
-                            task.last_tree.clone_from(&before);
-                            task.cell_changes = Some(WorktreeChanges::Unchanged);
-                            audit = Some(SelfCheck {
-                                before,
-                                first_final: explicit.as_mut().and_then(|e| e.final_message.take()),
-                                messages: Vec::new(),
-                            });
-                            requested_final = false;
-                            Ok(())
-                        });
-                        stopped = start.err();
-                        continue;
-                    }
                     if !verify {
                         break;
                     }
@@ -704,7 +589,7 @@ impl Harness {
                     }
                 }
                 EngineStep::Delta { kind, text } => {
-                    if kind != DeltaKind::Text || (explicit.is_none() && audit.is_none()) {
+                    if kind != DeltaKind::Text || explicit.is_none() {
                         deltas.push(kind, &text);
                     }
                 }
@@ -731,10 +616,6 @@ impl Harness {
                 }
                 EngineStep::Say { .. } if explicit.is_some() => {}
                 EngineStep::Say { text } => {
-                    if let Some(audit) = audit.as_mut() {
-                        audit.messages.push(text);
-                        continue;
-                    }
                     self.record(
                         &task.id,
                         Some(turn),

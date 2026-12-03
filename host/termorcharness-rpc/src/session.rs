@@ -1,33 +1,6 @@
 //! A task as the window lists it, a fork of one, and the files joined to a consigne.
 use serde::{Deserialize, Serialize};
 
-/// Request an assembly proposal, apply that exact proposal, or reconcile an
-/// interrupted operation. All three run between turns and reserve the task.
-#[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum PlanAssemblyAction {
-    Propose {
-        plan: String,
-    },
-    Materialize {
-        #[cfg_attr(test, ts(type = "unknown"))]
-        proposal: serde_json::Value,
-    },
-    Reconcile,
-}
-
-/// A proposal and its bounded diff for review before materialization.
-#[derive(Debug, Clone, Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
-pub struct PlanAssemblyProposalView {
-    #[cfg_attr(test, ts(type = "unknown"))]
-    pub proposal: serde_json::Value,
-    pub files: Vec<crate::changes::FileChange>,
-    pub truncated: bool,
-}
-
 /// Life of a desktop task, as the window shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -56,7 +29,7 @@ pub enum Isolation {
     /// mode's cards, the journal of each cell and the task's taint apply, and the engine
     /// process runs under `engine.sandbox` when the machine turns it on.
     Kernel,
-    /// Through the engine's own native tools (OpenCode's native driver, authorized by the
+    /// Through the engine's own native tools (a native ACP agent, `agy`, authorized by the
     /// user), in the CLI's usual profile: neither the kernel, its sandbox, the engine
     /// sandbox nor taint confine them. Only the engine's own permission requests become
     /// cards; Full access lets them run without one.
@@ -110,6 +83,21 @@ pub struct ForkView {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct AttachmentInput {
     pub name: String,
+    pub content: String,
+}
+
+/// An image joined to a message (`images` of `harness_start`, `harness_resume` and
+/// `harness_send`, optional): shown to the model with its text, never written to the task
+/// folder. `content` is a `data:image/png|jpeg|gif|webp;base64,` URL; the host checks the
+/// bytes (complete image, 3000 px on its longest side and 3,750,000 bytes at most, 10 per
+/// message) and refuses the message otherwise. An engine that cannot show images refuses its turn.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ImageInput {
+    /// What the journal and the model call it; absent: `image <n>`.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub name: Option<String>,
     pub content: String,
 }
 

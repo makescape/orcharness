@@ -274,7 +274,7 @@ impl Harness {
         let Some(checkpoint) = checkpoint else {
             return Err(refuse("aucun changement à publier".into(), &branch));
         };
-        self.validate_automatic_candidate(&events, p, task_id, &repo, &checkpoint)
+        self.validate_automatic_candidate(&events, p)
             .map_err(|reason| refuse(reason, &branch))?;
         let same_tree =
             tree_of(&repo, &checkpoint).and_then(|tree| Ok((tree_of(&repo, &base)? == tree, tree)));

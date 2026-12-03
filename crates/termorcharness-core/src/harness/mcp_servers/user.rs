@@ -2,6 +2,8 @@
 //! `mcpServers` format as a project's `.mcp.json`. The window changes one server at
 //! a time; anything else in the file (another key, an unknown field of a server)
 //! is kept as written. Private to the user, written whole or not at all.
+use super::format::Entry;
+use crate::harness::RulesFor;
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -35,7 +37,11 @@ pub fn read(data_dir: &Path) -> Result<Map<String, Value>, String> {
             )),
         },
         Ok(_) => Err(format!("{} : un objet JSON est attendu", file.display())),
-        Err(e) => Err(format!("{} : JSON illisible : {e}", file.display())),
+        Err(e) => Err(format!(
+            "{} : {}",
+            file.display(),
+            super::format::json_error(&e)
+        )),
     }
 }
 
@@ -86,4 +92,80 @@ fn write(data_dir: &Path, value: &Value) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&partial);
     }
     written
+}
+
+/// The user's MCP servers of an agent, read for its engine only
+/// (`HarnessConfig::native_mcp`): Claude Code's `mcpServers` of `.claude.json`,
+/// Codex's `[mcp_servers]` of `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeMcp {
+    pub engine: RulesFor,
+    pub file: PathBuf,
+}
+
+/// `.claude.json` holds more than servers (projects, history): read up to this.
+const NATIVE_LIMIT: u64 = 32 * 1024 * 1024;
+
+/// Where Claude Code and Codex keep their user's servers, from the variables they read
+/// too: `$CLAUDE_CONFIG_DIR/.claude.json`, else `~/.claude.json`; `$CODEX_HOME/config.toml`,
+/// else `~/.codex/config.toml`.
+pub fn native_mcp_files() -> Vec<NativeMcp> {
+    let variable = |name: &str| {
+        std::env::var_os(name)
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+    };
+    let home = termorcharness_platform::home_dir();
+    let claude = match variable("CLAUDE_CONFIG_DIR") {
+        Some(dir) => Some(dir.join(".claude.json")),
+        None => home.as_ref().map(|home| home.join(".claude.json")),
+    };
+    let codex = variable("CODEX_HOME")
+        .or_else(|| home.as_ref().map(|home| home.join(".codex")))
+        .map(|dir| dir.join("config.toml"));
+    [(RulesFor::Claude, claude), (RulesFor::Codex, codex)]
+        .into_iter()
+        .filter_map(|(engine, file)| {
+            Some(NativeMcp {
+                engine,
+                file: file?,
+            })
+        })
+        .collect()
+}
+
+/// The servers of an agent's own file, each checked as any declared server is
+/// ([`Entry::parse`]) or why not; an absent file has none. One that does not read is
+/// an error. A reason names the file, the server, the field or the position, never
+/// any text of a value.
+pub fn native_servers(native: &NativeMcp) -> Result<Vec<super::codex::Named>, String> {
+    let file = &native.file;
+    let shown = |e: &dyn std::fmt::Display| format!("{} : {e}", file.display());
+    let data = match std::fs::metadata(file) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(shown(&e)),
+        Ok(meta) if meta.len() > NATIVE_LIMIT => {
+            return Err(shown(&format!("plus de {} Mio", NATIVE_LIMIT >> 20)))
+        }
+        Ok(_) => std::fs::read(file).map_err(|e| shown(&e))?,
+    };
+    match native.engine {
+        RulesFor::Codex => {
+            let text = String::from_utf8(data).map_err(|_| shown(&"pas en UTF-8"))?;
+            super::codex::entries(&text).map_err(|e| shown(&e))
+        }
+        _ => match serde_json::from_slice::<Value>(&data) {
+            Ok(Value::Object(map)) => Ok(match map.get("mcpServers") {
+                Some(Value::Object(servers)) => servers
+                    .iter()
+                    .map(|(name, server)| (name.clone(), Entry::parse(name, server)))
+                    .collect(),
+                None => Vec::new(),
+                Some(_) => return Err(shown(&"mcpServers n'est pas un objet")),
+            }),
+            Ok(_) => Err(shown(&"un objet JSON est attendu")),
+            Err(e) => Err(shown(&super::format::json_error(&e))),
+        },
+    }
 }

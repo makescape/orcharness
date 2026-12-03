@@ -1,6 +1,6 @@
-//! The DTOs and input checks of the harness surface, shared by the Tauri commands
+//! The DTOs and input checks of the harness surface, shared by the embedded calls
 //! and the RPC of `termorcharness-server`. Inputs are checked here, at the border.
-use crate::attachments::{self, AttachmentInput, Turn};
+use crate::attachments::{self, AttachmentInput, ImageInput, Turn};
 use crate::session::TaskView;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -25,12 +25,6 @@ pub struct StatusView {
     pub plan_control_protocol: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub systems_protocol: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pool_protocol: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub worker_review_protocol: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub worker_projects_protocol: Option<u32>,
     /// `harness_goal_set`, `harness_goal_control`, `harness_goal_get` (`runtime.goal`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goal_protocol: Option<u32>,
@@ -39,13 +33,16 @@ pub struct StatusView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prepare_protocol: Option<u32>,
     /// The version of the wire this machine speaks (`termorcharness_rpc::PROTOCOL_VERSION`).
-    /// Absent from an older machine; announced only, nothing refuses another version.
+    /// Absent from an older machine. termorcli refuses a daemon that announces another version,
+    /// or none.
     pub rpc_protocol: u32,
     pub available: bool,
     pub reason: Option<String>,
     pub sandbox: Option<&'static str>,
     /// Why this machine runs without sandbox (`host`, termorcharness-server only): what Landlock
-    /// lacks there, or `TERMORCHARNESS_SANDBOX=host`. Absent from an older termorcharness-server.
+    /// lacks there, or `TERMORCHARNESS_SANDBOX=host`. Under `landlock` without user namespaces,
+    /// why the confinement is partial and what it loses (`partial_reason`). Absent from an
+    /// older termorcharness-server.
     pub sandbox_reason: Option<&'static str>,
     pub python: Option<String>,
     pub data_dir: Option<String>,
@@ -120,17 +117,19 @@ fn consigne(value: String) -> Result<String, String> {
     Ok(value)
 }
 
-/// A message may hold only files; the text is then left empty.
+/// A message may hold only files or images; the text is then left empty.
 pub fn turn(
     consigne: String,
     attachments: Vec<AttachmentInput>,
+    images: Vec<ImageInput>,
     model: Option<String>,
     effort: Option<String>,
     fast: Option<String>,
     permission_mode: Option<PermissionMode>,
 ) -> Result<Turn, String> {
     let attachments = attachments::decode(attachments)?;
-    let consigne = if attachments.is_empty() || !consigne.trim().is_empty() {
+    let images = attachments::decode_images(images)?;
+    let consigne = if (attachments.is_empty() && images.is_empty()) || !consigne.trim().is_empty() {
         self::consigne(consigne)?
     } else {
         String::new()
@@ -141,6 +140,7 @@ pub fn turn(
         request_review: false,
         consigne,
         attachments,
+        images,
         model: model_choice(model, effort, fast)?,
         permission_mode,
     })
@@ -152,7 +152,11 @@ pub(crate) fn model_choice(
     effort: Option<String>,
     fast: Option<String>,
 ) -> Result<Option<ModelChoice>, String> {
-    let name = |value: &String| {
+    // Named by its field, never by what the client sent.
+    let name = |(field, value): (&str, &Option<String>)| {
+        let Some(value) = value else {
+            return Ok(());
+        };
         let valid = !value.is_empty()
             && value.len() <= 80
             && !value.starts_with('-')
@@ -161,11 +165,15 @@ pub(crate) fn model_choice(
                 .all(|c| c.is_ascii_alphanumeric() || "._:-[]".contains(c));
         match valid {
             true => Ok(()),
-            false => Err(format!("nom de modèle ou d'effort invalide : {value}")),
+            false => Err(format!(
+                "{field} : nom invalide (lettres, chiffres et ._:-[] seulement, 80 caractères au plus)"
+            )),
         }
     };
+    [("model", &model), ("effort", &effort), ("fast", &fast)]
+        .into_iter()
+        .try_for_each(name)?;
     let names = [&model, &effort, &fast];
-    names.into_iter().flatten().try_for_each(name)?;
     let chosen = names.into_iter().any(Option::is_some);
     Ok(chosen.then_some(ModelChoice {
         model,

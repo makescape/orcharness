@@ -41,10 +41,14 @@ fn populated(data: &Path) -> HarnessHost {
     for folder in [
         "claude-home",
         "claude-accounts/work",
+        // Where Claude Code keeps a task's sessions: they go with the account's folder.
+        "claude-home/projects/-data-worktrees-task",
+        "claude-accounts/work/projects/-data-worktrees-task",
         "runtime/python-env/hash/lib",
         "transcripts",
         "worktrees",
         "codex-home",
+        "kernel-state/task-1",
     ] {
         std::fs::create_dir_all(data.join(folder)).unwrap();
         std::fs::write(data.join(folder).join("state"), "disposable").unwrap();
@@ -224,80 +228,6 @@ fn purge_preserves_external_symlink_and_hardlink_targets_and_removes_readonly_py
 }
 
 #[test]
-fn external_opencode_stop_survives_reset_retry_and_startup_recovery() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = std::thread::spawn(move || {
-        for recovered in [false, false, true] {
-            for (request, status, body) in [
-                ("GET /api/info ", "200 OK", r#"{"version":"2.0.0"}"#),
-                (
-                    "DELETE /api/session/ses_reset/inbox/msg_test ",
-                    "404 Not Found",
-                    "",
-                ),
-                (
-                    "POST /api/session/ses_reset/interrupt?resume=false ",
-                    if recovered {
-                        "200 OK"
-                    } else {
-                        "500 Internal Server Error"
-                    },
-                    r#"{"data":{"interrupted":true}}"#,
-                ),
-            ] {
-                let (mut socket, _) = listener.accept().unwrap();
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut reader = BufReader::new(&mut socket);
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                assert!(line.starts_with(request), "unexpected request: {line}");
-                while line != "\r\n" {
-                    line.clear();
-                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-                }
-                write!(
-                    socket,
-                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
-            }
-        }
-    });
-    let root = tempfile::tempdir().unwrap();
-    let data = termorcharness_platform::canonicalize(root.path())
-        .unwrap()
-        .join("data");
-    let host = populated(&data);
-    std::fs::write(
-        data.join("opencode-native.json"),
-        json!({"enabled":true,"serverUrl":url}).to_string(),
-    )
-    .unwrap();
-    crate::opencode_native::pending::record(&data, &url, "ses_reset", Some("msg_test")).unwrap();
-    let fake = Fake::default();
-    for _ in 0..2 {
-        let error = host.reset_with(request(&data), &fake).unwrap_err();
-        assert!(error.contains("arrêt OpenCode non confirmé"), "{error}");
-        assert!(data.join("journal.sqlite3").exists());
-        let manifest = manifest::read(&data).unwrap().unwrap();
-        assert!(!manifest.done("sessions"));
-        assert!(fake.calls().is_empty());
-    }
-    drop(host);
-    let report = resume_with(&data, &fake).unwrap();
-    assert!(report.phases_done.iter().any(|phase| phase == "purge"));
-    assert!(!data.exists());
-    server.join().unwrap();
-}
-
-#[test]
 fn failed_rename_preserves_all_data_and_resumes_without_repeating_completed_effects() {
     let root = tempfile::tempdir().unwrap();
     let data = termorcharness_platform::canonicalize(root.path())
@@ -444,6 +374,7 @@ fn concurrent_reset_and_every_rpc_mutation_are_refused_by_the_machine_gate() {
         request_review: false,
         consigne: "test".into(),
         attachments: Vec::new(),
+        images: Vec::new(),
         model: None,
         permission_mode: None,
     };
@@ -457,6 +388,7 @@ fn concurrent_reset_and_every_rpc_mutation_are_refused_by_the_machine_gate() {
         request_review: false,
         consigne: "test".into(),
         attachments: Vec::new(),
+        images: Vec::new(),
         model: None,
         permission_mode: None,
     };
@@ -750,45 +682,6 @@ fn protected_personal_directories_cannot_be_data_roots_or_children_of_them() {
     assert!(fs::protect_path(&protected, &protected).is_err());
     assert!(fs::protect_path(&protected.join("child"), &protected).is_err());
     assert!(fs::protect_path(&root.path().join("data"), &protected).is_ok());
-}
-
-#[test]
-fn the_real_schedules_runner_is_woken_and_joined_before_quarantine() {
-    let root = tempfile::tempdir().unwrap();
-    let data = termorcharness_platform::canonicalize(root.path())
-        .unwrap()
-        .join("data");
-    std::fs::create_dir(&data).unwrap();
-    ownership::opening(&data).unwrap();
-    std::fs::write(data.join("flags.json"), r#"{"schedules":true}"#).unwrap();
-    std::fs::write(data.join("schedules.json"), "invalid json").unwrap();
-    let host = Arc::new(HarnessHost::open(data.clone()));
-    assert!(crate::schedules::spawn(Arc::clone(&host)));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while host
-        .ready_ref()
-        .unwrap()
-        .harness
-        .journal()
-        .last_seq()
-        .unwrap()
-        .is_none()
-    {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let started = Instant::now();
-    host.reset_with(request(&data), &Fake::default()).unwrap();
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "scheduler waited for its 30 s tick"
-    );
-    assert!(!data.exists());
-    host.ready_ref()
-        .unwrap()
-        .reset
-        .join(Instant::now())
-        .unwrap();
 }
 
 #[test]
@@ -1346,4 +1239,31 @@ fn a_read_only_parent_still_opens_and_only_refuses_a_reset() {
     let error = refused.unwrap_err();
     assert!(error.contains("n’est pas modifiable"), "{error}");
     assert!(data.exists());
+}
+
+/// Plan declarations and plan commands leave their lock directories at the root: they
+/// are termorcharness's own, so a reset after using a plan goes through.
+#[cfg(feature = "orchestration")]
+#[test]
+fn a_reset_after_plan_commands_owns_their_lock_directories() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let host = HarnessHost::open(data.clone());
+    let journal = host.ready_ref().unwrap().harness.journal();
+    journal
+        .append("desk-plan", None, "task.created", serde_json::json!({}))
+        .unwrap();
+    journal
+        .append(
+            "desk-plan",
+            Some(1),
+            "plan.declared",
+            serde_json::json!({"plan":"p1","nodes":[{"id":"a","title":"a","prompt":"work"}]}),
+        )
+        .unwrap();
+    host.plan_control("desk-plan", termorcharness_rpc::session::PlanAction::Pause)
+        .unwrap();
+    assert!(data.join("plan-locks").is_dir() && data.join("plan-control-locks").is_dir());
+    host.reset_with(request(&data), &Fake::default()).unwrap();
+    assert!(!data.exists());
 }

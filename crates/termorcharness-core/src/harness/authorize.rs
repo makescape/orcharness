@@ -61,13 +61,7 @@ impl Harness {
             crate::taint::guard(exit, self.config.policy.evaluate(&request), taint)
         };
         let mut evaluation = mode.apply(&request, evaluation);
-        if evaluation.rule != Rule::Deny
-            && (engine_prompt
-                || (request.kind == RequestKind::Tool
-                    && (request.name == crate::engine_tools::PROPOSE_SCHEDULE_TOOL
-                        || (request.name == crate::engine::SPAWN_TASK_TOOL
-                            && request.input.get("project").is_some()))))
-        {
+        if evaluation.rule != Rule::Deny && engine_prompt {
             evaluation.rule = Rule::Ask;
             evaluation.groupable = false;
         }
@@ -220,13 +214,6 @@ fn marked(mut payload: Value, label: &Option<String>, native_exit: bool) -> Valu
 
 fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
     match (kind, name) {
-        (RequestKind::Tool, "propose_schedule") => "Approuver cette planification".into(),
-        (RequestKind::Tool, "plan_tasks") if input.get("proposalId").is_some() => {
-            "Approuver ce nœud supplémentaire du plan".into()
-        }
-        (RequestKind::Tool, "spawn_task") if input.get("target").is_some() => {
-            "Lancer un travailleur dans le projet indiqué".into()
-        }
         (RequestKind::Tool, "run_code") => {
             let code = input.get("code").and_then(Value::as_str).unwrap_or("");
             let lines = code.lines().count();
@@ -234,9 +221,6 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
                 "Exécuter {lines} ligne{} de Python dans le kernel",
                 if lines > 1 { "s" } else { "" }
             )
-        }
-        (RequestKind::Tool, "delegate") if input["rlm"] == true => {
-            "Envoyer les extraits sélectionnés à un sous-agent RLM en lecture seule".into()
         }
         (RequestKind::Tool, "delegate") => {
             // Each entry names a declared agent, an engine, or neither (the task's own engine).

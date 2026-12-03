@@ -37,6 +37,9 @@ pub enum StreamError {
     Control { what: String, message: String },
     #[error("écriture vers Claude Code : {0}")]
     Write(std::io::Error),
+    /// The wait was given up on: the running turn was stopped (`control_watched`).
+    #[error("{0}")]
+    Stopped(String),
 }
 
 fn bridge_loader_hint(error: &std::io::Error) -> &'static str {
@@ -65,10 +68,97 @@ pub struct ClaudeProcess {
     reaped: bool,
     closed: Option<String>,
     next_id: u64,
+    /// How long a bridge gets to exit after `shutdown` when this is dropped.
+    shutdown_grace: Duration,
+    /// The secrets its environment carries (the CLI's access token, a key): masked in
+    /// everything of its stderr that leaves this process.
+    secrets: Vec<termorcharness_core::engine_env::SecretValue>,
+}
+
+/// Masks known secret values in a stream read in pieces: a value cut between two reads
+/// is held back (at most its length less one byte) until the next one completes it.
+pub(crate) struct Masker {
+    secrets: Vec<termorcharness_core::engine_env::SecretValue>,
+    carry: Vec<u8>,
+}
+
+impl Masker {
+    pub(crate) fn new(secrets: Vec<termorcharness_core::engine_env::SecretValue>) -> Self {
+        let secrets = secrets
+            .into_iter()
+            .filter(|s| s.expose().len() >= 8)
+            .collect();
+        Self {
+            secrets,
+            carry: Vec::new(),
+        }
+    }
+
+    fn mask(&self, bytes: Vec<u8>) -> Vec<u8> {
+        let mut bytes = bytes;
+        for secret in &self.secrets {
+            let needle = secret.expose().as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut at = 0;
+            while at < bytes.len() {
+                if bytes[at..].starts_with(needle) {
+                    out.extend_from_slice(termorcharness_core::engine_exit::REDACTED.as_bytes());
+                    at += needle.len();
+                } else {
+                    out.push(bytes[at]);
+                    at += 1;
+                }
+            }
+            bytes = out;
+        }
+        bytes
+    }
+
+    /// What can be kept of `bytes`, masked: all but the bytes that may still begin a value,
+    /// cut at the start of a UTF-8 character so that each piece decodes on its own.
+    pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut joined = std::mem::take(&mut self.carry);
+        joined.extend_from_slice(bytes);
+        let mut masked = self.mask(joined);
+        let hold = self
+            .secrets
+            .iter()
+            .map(|s| s.expose().len() - 1)
+            .max()
+            .unwrap_or(0)
+            .min(masked.len());
+        let mut cut = masked.len() - hold;
+        // The character the cut would split is held back whole: the last byte before the
+        // cut that is not a continuation (0b10xxxxxx) announces its length. Invalid bytes
+        // (no such byte within reach, or a length that ends before the cut) stay as they are.
+        if let Some(start) = (cut.saturating_sub(3)..cut)
+            .rev()
+            .find(|&i| masked[i] & 0xC0 != 0x80)
+        {
+            let length = match masked[start] {
+                0xC0..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF7 => 4,
+                _ => 1,
+            };
+            if start + length > cut {
+                cut = start;
+            }
+        }
+        self.carry = masked.split_off(cut);
+        masked
+    }
+
+    /// What was held back, once the stream ended.
+    pub(crate) fn finish(&mut self) -> Vec<u8> {
+        let carry = std::mem::take(&mut self.carry);
+        self.mask(carry)
+    }
 }
 
 impl ClaudeProcess {
     pub fn spawn(mut command: Command) -> Result<Self, StreamError> {
+        let secrets = crate::secret_values(&command);
         let tree = command
             .get_envs()
             .any(|(k, v)| k == "TERMORCHARNESS_SDK_BRIDGE" && v == Some(std::ffi::OsStr::new("1")));
@@ -95,14 +185,11 @@ impl ClaudeProcess {
         let tail = Arc::clone(&stderr);
         let stderr_done = Arc::new(AtomicBool::new(false));
         let done = Arc::clone(&stderr_done);
+        let mut masker = Masker::new(secrets.clone());
         std::thread::spawn(move || {
-            let mut buffer = [0u8; 4096];
-            while let Ok(n) = stderr_pipe.read(&mut buffer) {
-                if n == 0 {
-                    break;
-                }
+            let push = |bytes: Vec<u8>| {
                 if let Ok(mut tail) = tail.lock() {
-                    tail.push_str(&String::from_utf8_lossy(&buffer[..n]));
+                    tail.push_str(&String::from_utf8_lossy(&bytes));
                     if tail.len() > STDERR_TAIL {
                         let cut = tail.len() - STDERR_TAIL;
                         let cut = (cut..tail.len())
@@ -111,7 +198,16 @@ impl ClaudeProcess {
                         tail.drain(..cut);
                     }
                 }
+            };
+            let mut buffer = [0u8; 4096];
+            while let Ok(n) = stderr_pipe.read(&mut buffer) {
+                if n == 0 {
+                    break;
+                }
+                // Masked before it is kept, and so before the tail is cut.
+                push(masker.feed(&buffer[..n]));
             }
+            push(masker.finish());
             done.store(true, Ordering::Release);
         });
 
@@ -158,6 +254,8 @@ impl ClaudeProcess {
             reaped: false,
             closed: None,
             next_id: 0,
+            shutdown_grace: SHUTDOWN_GRACE,
+            secrets,
         })
     }
 
@@ -172,15 +270,35 @@ impl ClaudeProcess {
         self.stderr_tail()
     }
 
+    /// What it wrote last on stderr, the secrets of its environment masked.
     pub fn stderr_tail(&self) -> String {
-        self.stderr
+        let mut tail = self
+            .stderr
             .lock()
             .map(|t| t.trim().to_owned())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        for secret in self
+            .secrets
+            .iter()
+            .map(|s| s.expose())
+            .filter(|s| s.len() >= 8)
+        {
+            tail = tail.replace(secret, termorcharness_core::engine_exit::REDACTED);
+        }
+        tail
     }
 
     /// How the process ended, `None` while it runs (DEV-ESC-100).
     pub fn exit(&mut self) -> Option<termorcharness_core::engine::EngineExit> {
+        self.exit_within(SHUTDOWN_GRACE)
+    }
+
+    /// [`Self::exit`], giving a bridge whose output closed at most `limit` to exit before it
+    /// is ended: what is left of a deadline.
+    pub fn exit_within(
+        &mut self,
+        limit: Duration,
+    ) -> Option<termorcharness_core::engine::EngineExit> {
         // Only the Unix branch below may learn more about the process.
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut ended = self.reaped || exited_unreaped(&mut self.child);
@@ -194,7 +312,7 @@ impl ClaudeProcess {
             // About to be collected below (or killed then collected, once its stream closed):
             // its group goes first, while that id is still its own, so no Claude Code outlives it.
             if !ended {
-                ended = wait_unreaped(&mut self.child, SHUTDOWN_GRACE);
+                ended = wait_unreaped(&mut self.child, limit.min(SHUTDOWN_GRACE));
             }
             kill_group(&self.child);
         }
@@ -213,9 +331,8 @@ impl ClaudeProcess {
     }
 
     fn closed_error(&self, reason: &str) -> StreamError {
-        let tail = self.settled_stderr_tail();
-        let lines: Vec<&str> = tail.lines().collect();
-        let tail = lines[lines.len().saturating_sub(5)..].join("\n");
+        // Short and redacted, as the exit's own tail.
+        let tail = termorcharness_core::engine_exit::masked_tail(&self.settled_stderr_tail(), &[]);
         StreamError::Closed(if tail.is_empty() {
             reason.to_owned()
         } else {
@@ -233,6 +350,62 @@ impl ClaudeProcess {
             .write_all(&line)
             .and_then(|_| self.stdin.flush())
             .map_err(StreamError::Write)
+    }
+
+    /// [`Self::send`] that never blocks past `deadline`: `false` when the child did not take
+    /// the whole line by then. A line left half written would corrupt the stream, so the
+    /// stream is then closed: every later send fails and the engine stops the process.
+    fn send_until(&mut self, message: &Value, deadline: Instant) -> Result<bool, StreamError> {
+        if let Some(reason) = &self.closed {
+            return Err(self.closed_error(&reason.clone()));
+        }
+        let mut line = json_line(message).into_bytes();
+        line.push(b'\n');
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = self.stdin.as_raw_fd();
+            // SAFETY: `fd` is this child's stdin, open for the life of `self`.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                return self.send(message).map(|()| true);
+            }
+            let mut written = 0;
+            let sent = loop {
+                // SAFETY: the slice is valid for its length.
+                let n = unsafe {
+                    libc::write(fd, line[written..].as_ptr().cast(), line.len() - written)
+                };
+                if n > 0 {
+                    written += n as usize;
+                    if written == line.len() {
+                        break Ok(true);
+                    }
+                    continue;
+                }
+                let error = std::io::Error::last_os_error();
+                if n < 0 && error.kind() != std::io::ErrorKind::WouldBlock {
+                    break Err(StreamError::Write(error));
+                }
+                if Instant::now() >= deadline {
+                    break Ok(false);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            // SAFETY: as above; the flags read before are put back.
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+            if !matches!(sent, Ok(true)) && written > 0 {
+                self.closed = Some("écriture vers Claude Code interrompue".into());
+            }
+            sent
+        }
+        #[cfg(not(unix))]
+        {
+            // No non-blocking pipe write on Windows here: the write may block, as before.
+            let _ = deadline;
+            self.send(message).map(|()| true)
+        }
     }
 
     pub fn respond(&mut self, request_id: &Value, response: Value) -> Result<(), StreamError> {
@@ -257,12 +430,33 @@ impl ClaudeProcess {
         timeout: Duration,
         on_request: &mut dyn FnMut(&mut Self, &Value) -> Result<bool, StreamError>,
     ) -> Result<Value, StreamError> {
+        self.control_watched(request, timeout, on_request, &mut || Ok(()))
+    }
+
+    /// [`Self::control`], whose wait also asks `watch` every
+    /// [`termorcharness_core::engine::STOP_POLL`] and gives up with [`StreamError::Stopped`]
+    /// on the reason it returns: a turn stopped while Claude Code starts. Its answer, if it
+    /// comes later, is read as any stray frame.
+    pub fn control_watched(
+        &mut self,
+        request: Value,
+        timeout: Duration,
+        on_request: &mut dyn FnMut(&mut Self, &Value) -> Result<bool, StreamError>,
+        watch: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<Value, StreamError> {
         self.next_id += 1;
         let id = format!("termorcharness-{}", self.next_id);
         let what = request["subtype"].as_str().unwrap_or("contrôle").to_owned();
-        self.send(&json!({ "type": "control_request", "request_id": id, "request": request }))?;
         let deadline = Instant::now() + timeout;
+        let message = json!({ "type": "control_request", "request_id": id, "request": request });
+        if !self.send_until(&message, deadline)? {
+            return Err(StreamError::Timeout {
+                what,
+                seconds: timeout.as_secs(),
+            });
+        }
         loop {
+            watch().map_err(StreamError::Stopped)?;
             let wait = deadline.saturating_duration_since(Instant::now());
             if wait.is_zero() {
                 return Err(StreamError::Timeout {
@@ -270,18 +464,14 @@ impl ClaudeProcess {
                     seconds: timeout.as_secs(),
                 });
             }
-            let message = match self.incoming.recv_timeout(wait) {
+            let slice = wait.min(termorcharness_core::engine::STOP_POLL);
+            let message = match self.incoming.recv_timeout(slice) {
                 Ok(Incoming::Line(message)) => message,
                 Ok(Incoming::Closed(reason)) => {
                     self.closed = Some(reason.clone());
                     return Err(self.closed_error(&reason));
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    return Err(StreamError::Timeout {
-                        what,
-                        seconds: timeout.as_secs(),
-                    })
-                }
+                Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err(self.closed_error("lecteur arrêté"))
                 }
@@ -329,6 +519,12 @@ impl ClaudeProcess {
     pub fn next_queued(&mut self) -> Option<Value> {
         self.queued.pop_front()
     }
+
+    /// Ends the process as dropping it does, giving a bridge at most `limit` to exit after
+    /// its `shutdown`: what is left of a deadline that also bounded what came before.
+    pub fn close_within(mut self, limit: Duration) {
+        self.shutdown_grace = limit.min(SHUTDOWN_GRACE);
+    }
 }
 
 impl Drop for ClaudeProcess {
@@ -339,7 +535,7 @@ impl Drop for ClaudeProcess {
             if self.closed.is_none()
                 && send_without_blocking(&mut self.stdin, &json!({"type":"shutdown"}))
             {
-                wait_unreaped(&mut self.child, SHUTDOWN_GRACE);
+                wait_unreaped(&mut self.child, self.shutdown_grace);
             }
             #[cfg(unix)]
             // Always, even once the bridge is gone: its Claude Code, in the same group, can
@@ -441,14 +637,64 @@ fn exited_unreaped(child: &mut Child) -> bool {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+
+    /// A child that never reads its input: a control request too large for the pipe cannot
+    /// block past its timeout, and the stream is then closed (its line half written).
+    #[test]
+    fn a_control_request_to_a_child_that_never_reads_ends_at_its_timeout() {
+        // `sleep` itself, no shell in between: dropping the process kills and reaps it.
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let mut process = ClaudeProcess::spawn(command).unwrap();
+        let (done, ended) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let big = "x".repeat(4 << 20);
+            let started = Instant::now();
+            let answer = process.control(
+                json!({ "subtype": "interrupt", "pad": big }),
+                Duration::from_millis(300),
+                &mut |_, _| Ok(false),
+            );
+            let _ = done.send((answer.is_err(), started.elapsed(), process.closed.is_some()));
+            drop(process);
+        });
+        let (failed, took, closed) = ended
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the write blocked past its timeout");
+        // The child is killed and reaped before the test returns.
+        writer.join().unwrap();
+        assert!(failed && closed);
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    /// A bridge that closed its output and keeps running: how it ended is read within the
+    /// time given, never the 2 s of its usual grace.
+    #[test]
+    fn a_bridge_that_closed_its_output_is_settled_within_the_time_left() {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "exec 1>&-; sleep 30"])
+            .env("TERMORCHARNESS_SDK_BRIDGE", "1");
+        let mut process = ClaudeProcess::spawn(command).unwrap();
+        assert!(
+            process.next(Duration::from_secs(5)).is_err(),
+            "its output closed"
+        );
+        let started = Instant::now();
+        let exit = process.exit_within(Duration::from_millis(200));
+        assert!(exit.is_some());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+    }
 
     #[test]
     fn a_missing_bridge_interpreter_includes_an_actionable_hint() {
         let dir = tempfile::tempdir().unwrap();
         let bridge = dir.path().join("bridge");
-        std::fs::write(&bridge, "#!/definitely-absent-interpreter\n").unwrap();
-        std::fs::set_permissions(&bridge, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::executable_fixture::write(&bridge, "#!/definitely-absent-interpreter\n", 0o755);
         let mut command = Command::new(&bridge);
         command.env("TERMORCHARNESS_SDK_BRIDGE", "1");
         let error = match ClaudeProcess::spawn(command) {
@@ -478,19 +724,17 @@ mod tests {
 #[cfg(all(test, unix))]
 mod shutdown_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     /// A fake bridge running `script`, with `$PID_FILE` where it writes its child's pid.
     fn bridge(script: &str) -> (tempfile::TempDir, ClaudeProcess, i32) {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("child.pid");
         let program = dir.path().join("bridge");
-        std::fs::write(
+        crate::executable_fixture::write(
             &program,
             format!("#!/bin/sh\nPID_FILE='{}'\n{script}", pid_file.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         let mut command = Command::new(&program);
         command.env("TERMORCHARNESS_SDK_BRIDGE", "1");
         let process = ClaudeProcess::spawn(command).unwrap();
@@ -604,5 +848,98 @@ mod json_line_tests {
         assert!(!line.contains('\u{2028}') && !line.contains('\u{2029}') && !line.contains('\n'));
         assert!(line.contains("\\u2028") && line.contains("\\u2029"));
         assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), message);
+    }
+}
+
+#[cfg(test)]
+mod masking_tests {
+    use super::{ClaudeProcess, Masker, STDERR_TAIL};
+    use termorcharness_core::engine_env::SecretValue;
+
+    const TOKEN: &str = "fake-token-0123456789-abcdef";
+
+    #[test]
+    fn a_secret_cut_between_two_reads_is_masked_whole() {
+        let mut masker = Masker::new(vec![SecretValue::new(TOKEN.into())]);
+        let mut out = masker.feed(format!("before {}", &TOKEN[..10]).as_bytes());
+        out.extend(masker.feed(format!("{} after", &TOKEN[10..]).as_bytes()));
+        out.extend(masker.finish());
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "before {} after",
+                termorcharness_core::engine_exit::REDACTED
+            )
+        );
+    }
+
+    /// The held-back bytes would split `é` in two: each piece must still decode whole.
+    #[test]
+    fn a_held_back_cut_never_splits_a_character() {
+        let mut masker = Masker::new(vec![SecretValue::new("12345678".into())]);
+        let first = masker.feed("éabcdef".as_bytes());
+        let rest = masker.finish();
+        let first = String::from_utf8(first).expect("first piece is whole UTF-8");
+        let rest = String::from_utf8(rest).expect("held-back piece is whole UTF-8");
+        assert_eq!(format!("{first}{rest}"), "éabcdef");
+    }
+
+    /// No secret to hold back for: a character cut between two reads still decodes whole.
+    #[test]
+    fn a_character_cut_between_two_reads_decodes_whole_without_secrets() {
+        let mut masker = Masker::new(Vec::new());
+        let bytes = "é".as_bytes();
+        let first = masker.feed(&bytes[..1]);
+        let second = masker.feed(&bytes[1..]);
+        assert!(first.is_empty());
+        assert_eq!(String::from_utf8(second).unwrap(), "é");
+        assert!(masker.finish().is_empty());
+    }
+
+    /// An invalid byte after a whole character: the character is not taken apart with it.
+    #[test]
+    fn an_invalid_byte_leaves_the_whole_character_before_it_intact() {
+        let mut masker = Masker::new(vec![SecretValue::new("12345678".into())]);
+        let mut input = "😀".as_bytes().to_vec();
+        input.push(0x80);
+        input.extend_from_slice(b"abcdef");
+        let mut out = masker.feed(&input);
+        assert_eq!(out, "😀".as_bytes());
+        out.extend(masker.finish());
+        assert_eq!(String::from_utf8_lossy(&out), "😀\u{FFFD}abcdef");
+    }
+
+    /// The token is written in two pieces (two reads), and the 8 KiB cut of the tail
+    /// falls inside it: no piece of it is left in what the process is said to have written.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_straddling_a_read_and_the_tail_cut_leaves_no_piece() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                r#"printf '%s' "$FILLER$P1" >&2; sleep 0.3; printf '%s' "$P2$SUFFIX" >&2; exit 3"#,
+            ])
+            .env("CLAUDE_CODE_OAUTH_TOKEN", TOKEN)
+            .env("FILLER", "x".repeat(100))
+            .env("P1", &TOKEN[..10])
+            .env("P2", &TOKEN[10..])
+            .env("SUFFIX", "z".repeat(STDERR_TAIL - 5));
+        let mut process = ClaudeProcess::spawn(command).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let exit = loop {
+            if let Some(exit) = process.exit() {
+                break exit;
+            }
+            assert!(std::time::Instant::now() < deadline, "never ended");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let tail = process.stderr_tail();
+        for piece in [&TOKEN[..10], &TOKEN[TOKEN.len() - 5..], "0123456789"] {
+            assert!(!tail.contains(piece), "{piece} left");
+            assert!(!exit.stderr.contains(piece), "{piece} left");
+        }
+        assert!(tail.ends_with('z'));
     }
 }

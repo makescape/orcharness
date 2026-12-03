@@ -60,8 +60,6 @@ pub enum HarnessError {
     Mail(String),
     #[error("objectif : {0}")]
     Goal(String),
-    #[error("mail_place_timeout : aucune place du moteur {0} reprise avant le délai ; le tour est arrêté")]
-    MailPlaceTimeout(String),
     #[error("publication refusée : {0}")]
     Publish(String),
     #[error("le tour {0} de cette tâche n'est pas fini (ou termorcharness s'est arrêté pendant ce tour : rouvre la session d'abord) : rien n'est fait pendant un tour")]
@@ -82,8 +80,6 @@ pub enum HarnessError {
     Mcp(String),
     #[error("système d’orchestration : {0}")]
     System(String),
-    #[error("remarque de revue : {0}")]
-    ReviewRemark(String),
     #[error("environnement Python du kernel : {0}")]
     PythonEnv(String),
     #[error(transparent)]
@@ -143,6 +139,9 @@ pub struct HarnessConfig {
     /// directory and a trusted project's `.mcp.json`, read for each task by
     /// [`super::Harness::attach_mcp`]. Off for the CLI and the bench, which take `--mcp`.
     pub declared_mcp: bool,
+    /// The user's MCP servers each agent keeps itself, read for its own engine when
+    /// `declared_mcp` is on ([`super::native_mcp_files`]); empty reads none.
+    pub native_mcp: Vec<super::NativeMcp>,
     /// Where `${VAR}` of a declared server is read: the machine, unless a test fixes it.
     pub mcp_variables: super::McpVariables,
     /// The user's rules file, read for every task besides the project's
@@ -151,13 +150,13 @@ pub struct HarnessConfig {
     /// The user's files Claude Code and Codex read natively, each given to its own engine
     /// only ([`super::native_user_rules`]); empty, as for the CLI and the bench, reads none.
     pub native_user_rules: Vec<super::NativeUserRules>,
-    /// Where Claude Code keeps its own memory, read for Claude only with the flag
-    /// `claude.native_memory` ([`super::native_memory_source`]); `None`, as for the CLI
-    /// and the bench, reads none.
-    pub native_memory: Option<super::NativeMemorySource>,
     /// The user's skills folder, for every task besides the project's trusted skills
     /// (`user_skills_path`); `None` loads only the project's, as the CLI and the bench do.
     pub user_skills: Option<PathBuf>,
+    /// The skills folders Claude Code and Codex read natively, each read for its own
+    /// engine in place of `user_skills` when it is there ([`super::native_user_skills`]);
+    /// empty, as for the CLI and the bench, reads none.
+    pub native_user_skills: Vec<super::NativeUserSkills>,
     /// The user's agents folder (`user_agents_path`), besides the project's trusted agents
     /// and those shipped with termorcharness; `None` for the CLI and the bench, which cannot delegate.
     pub user_agents: Option<PathBuf>,
@@ -179,6 +178,9 @@ pub struct HarnessConfig {
     pub secret_store: Option<std::sync::Arc<dyn super::SecretStore>>,
     pub web_fetch: Option<super::web::Fetch>,
     pub web_search_fallback: Option<super::web::SearchFallback>,
+    /// Engines on standby, absent from this build, as `(id, name)`: a task that ran on
+    /// one never reopens ([`super::Harness::refuse_standby`]). Empty: none.
+    pub standby_engines: &'static [(&'static str, &'static str)],
 }
 
 /// What became of the checkpoint of a turn stopped by the tool-call limit, for its message.
@@ -297,8 +299,9 @@ impl HarnessConfig {
             mcp_variables: super::McpVariables::default(),
             user_rules: None,
             native_user_rules: Vec::new(),
-            native_memory: None,
             user_skills: None,
+            native_mcp: Vec::new(),
+            native_user_skills: Vec::new(),
             user_agents: None,
             budget: super::Budget::default(),
             max_agents: BTreeMap::new(),
@@ -307,6 +310,7 @@ impl HarnessConfig {
             secret_store: None,
             web_fetch: None,
             web_search_fallback: None,
+            standby_engines: &[],
         }
     }
 }

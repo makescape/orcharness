@@ -11,8 +11,7 @@ pub use crate::engine_exit::EngineExit;
 pub use crate::usage::TokenUsage;
 
 pub use crate::engine_tools::{
-    ToolSpec, ANSWER_TOOL, ASK_COORDINATOR_TOOL, PLAN_TOOL, RESULT_TOOL, SEND_TASK_TOOL,
-    SPAWN_TASK_TOOL, WAIT_TOOL, WORKER_NOTE, WORKER_TOOLS,
+    ToolSpec, PLAN_TOOL, RESULT_TOOL, SPAWN_TASK_TOOL, WAIT_TOOL, WORKER_NOTE, WORKER_TOOLS,
 };
 
 const MODEL_OUTPUT_LIMIT: usize = 24 * 1024;
@@ -34,6 +33,8 @@ pub fn engine_sandboxed(flags: &crate::flags::Flags) -> bool {
 /// The sandbox of an engine, when [`engine_sandboxed`]: it reads the
 /// task worktrees and `folder`, a task without a worktree working in a folder
 /// of its own, and writes only its account directory (added by the engine crate).
+/// The rest of `data_dir` stays denied wherever it lies (the accounts' logins), and
+/// a `folder` that holds it is refused.
 pub fn engine_sandbox(
     data_dir: &std::path::Path,
     flags: &crate::flags::Flags,
@@ -44,25 +45,36 @@ pub fn engine_sandbox(
     }
     let worktrees = data_dir.join("worktrees");
     std::fs::create_dir_all(&worktrees)?;
+    if let Some(folder) = folder {
+        termorcharness_sandbox::refuse_enclosing(folder, data_dir)
+            .map_err(std::io::Error::other)?;
+    }
     let readable = std::iter::once(worktrees)
         .chain(folder.map(std::path::Path::to_path_buf))
         .collect();
     Ok(Some(termorcharness_sandbox::EngineSandbox {
         writable: Vec::new(),
         readable,
+        denied: vec![data_dir.to_path_buf()],
     }))
 }
 
 /// An empty working directory and the task path excluded from the one-shot
-/// search profile. The directory stays alive until the engine exits.
+/// search profile, which denies termorcharness's data directory (the accounts'
+/// logins) whatever its parent engine had. The directory stays alive until the
+/// engine exits.
 pub struct WebSearchSandbox {
     _dir: tempfile::TempDir,
     pub cwd: std::path::PathBuf,
     pub worktree: std::path::PathBuf,
+    data_dir: std::path::PathBuf,
 }
 
 impl WebSearchSandbox {
-    pub fn new(worktree: &std::path::Path) -> Result<Self, EngineError> {
+    pub fn new(
+        worktree: &std::path::Path,
+        data_dir: &std::path::Path,
+    ) -> Result<Self, EngineError> {
         termorcharness_sandbox::require().map_err(|error| EngineError(error.to_string()))?;
         if termorcharness_sandbox::unwrapped() {
             return Err(EngineError(
@@ -77,6 +89,7 @@ impl WebSearchSandbox {
         Ok(Self {
             cwd: canonical(dir.path())?,
             worktree: canonical(worktree)?,
+            data_dir: data_dir.to_path_buf(),
             _dir: dir,
         })
     }
@@ -85,6 +98,7 @@ impl WebSearchSandbox {
         termorcharness_sandbox::EngineSandbox {
             readable: vec![self.cwd.clone()],
             writable: Vec::new(),
+            denied: vec![self.data_dir.clone()],
         }
     }
 }
@@ -185,6 +199,12 @@ asking questions, and end with a report that stands on its own: what you found, 
 `file:line` references, then what you did not check. For a review of changes, start from `git status` and \
 `git diff` if the folder is a git repository.";
 
+/// Said with the first message of a session an engine loaded again ([`Engine::restore_session`]):
+/// after a reopened task or a restarted engine, its history is its own, never a recap.
+pub const RESUMED_NOTE: &str = "This conversation was resumed in a new engine process: the \
+    conversation above is restored, but the Python kernel may be new. Inspect its state before \
+    relying on earlier variables; never replay past actions to recreate them.";
+
 /// Native mode: only what both harnesses share, so the comparison is about the harness.
 pub const NATIVE_INSTRUCTIONS: &str =
     "Reply in the language of the user's request, concisely, and end with a \
@@ -223,18 +243,6 @@ pub struct Capabilities {
     /// The engine also gets `spawn_task`, `plan_tasks`, `wait` and `result`: workers
     /// that write, each a task of its own ([`crate::engine_tools`]).
     pub workers: bool,
-    /// With `workers`, a node of `plan_tasks` may ask for `combine` (flag `plan.combine`):
-    /// off, the tool's schema and description are those without it, byte for byte.
-    pub combine: bool,
-    /// The coordinator can propose an additive plan revision for human approval.
-    pub plan_revision: bool,
-    /// Coordinator messages, enabled only by `orchestration.mail`.
-    pub mail: bool,
-    pub review_loop: bool,
-    pub cross_project: bool,
-    pub schedule_proposals: bool,
-    /// A worker may ask its coordinator a content question (never a permission).
-    pub ask: bool,
     /// The engines a sub-agent may run on, as the driver's registry names them
     /// (`codex`, `claude`): termorcharness-core knows none.
     pub agent_engines: &'static [&'static str],
@@ -262,13 +270,6 @@ impl Capabilities {
             mcp: false,
             agents: false,
             workers: false,
-            combine: flags.on(Flag::PlanCombine),
-            plan_revision: flags.on(Flag::PlanAutoAdvance) && flags.on(Flag::PlanRevision),
-            mail: flags.on(Flag::OrchestrationMail),
-            review_loop: flags.on(Flag::ReviewLoop),
-            cross_project: flags.on(Flag::CrossProjectWorkers),
-            schedule_proposals: flags.on(Flag::Schedules) && flags.on(Flag::ScheduleProposals),
-            ask: false,
             agent_engines: &[],
             service: flags.on(Flag::SecretsBroker),
         }
@@ -308,15 +309,8 @@ impl Capabilities {
             ),
             false => base,
         };
-        let base = if self.agents || self.workers {
+        if self.agents || self.workers {
             format!("{base} {}", crate::engine_tools::ORCHESTRATION_MATRIX)
-        } else {
-            base
-        };
-        if self.mail && self.ask && !self.workers {
-            format!("{base} You may use `ask_coordinator` for a content question, at most three per turn. Only the user can answer permission cards.")
-        } else if self.mail && self.workers {
-            format!("{base} Workers may ask content questions: `wait` returns them immediately. Use `answer(task, text)` for the oldest open question; only the user can answer permission cards.")
         } else {
             base
         }
@@ -679,11 +673,13 @@ pub trait Engine: Send {
             "ce moteur ne prend pas en charge les sessions auxiliaires".into(),
         ))
     }
-    /// A fresh session for a single search, using this engine's account.
-    /// `None` only for engines without native web search.
+    /// A fresh session for a single search, using this engine's account, its profile
+    /// denying `data_dir` (`WebSearchSandbox`). `None` only for engines without native
+    /// web search.
     fn web_search(
         &self,
         _worktree: &std::path::Path,
+        _data_dir: &std::path::Path,
         _deadline: &crate::harness::AgentDeadline,
     ) -> Option<Result<Box<dyn Engine>, EngineError>> {
         None
@@ -712,6 +708,32 @@ pub trait Engine: Send {
     fn restore_session(&mut self, _session: &str) -> Result<(), EngineError> {
         Err(EngineError("reprise native indisponible".into()))
     }
+    /// The engine keeps its conversations and takes one back by its id
+    /// ([`Self::restore_session`]) whatever the runtime options: a reopened task, or an
+    /// engine started again after its process ended, goes on in it rather than from a recap
+    /// (an ACP agent that declares `loadSession`, Claude Code with its sessions kept). Its id
+    /// is [`Self::runtime_session`], journaled as `engine.<id>.session`.
+    fn loads_sessions(&self) -> bool {
+        false
+    }
+    /// The cost in US dollars of the session the engine loads again, as it last reported
+    /// it (journaled): its next cost counts from there, never from less.
+    fn set_session_cost(&mut self, _usd: f64) {}
+    /// The cost in US dollars of its open session so far, as it knows it (reported, or given
+    /// by [`Self::set_session_cost`]): journaled with the session id as its baseline.
+    fn session_cost(&self) -> Option<f64> {
+        None
+    }
+    /// The notes its open session's instructions were built with, for an engine that reads
+    /// its instructions again at each start (Claude Code takes its system prompt from its
+    /// command line): journaled with the session, so that loading it again rebuilds the same
+    /// prompt. `None` for an engine whose session keeps its instructions (an ACP agent).
+    fn session_notes(&self) -> Option<String> {
+        None
+    }
+    /// The notes ([`Self::session_notes`], journaled) of the session [`Self::restore_session`]
+    /// loads next, in place of the ones it was connected with: kept only once it is loaded.
+    fn set_loaded_notes(&mut self, _notes: Option<String>) {}
     fn reset_context(&mut self) -> Result<(), EngineError> {
         Err(EngineError(
             "reconstruction du contexte indisponible".into(),
@@ -773,6 +795,21 @@ pub trait Engine: Send {
     fn set_mode(&mut self, _mode: PermissionMode) -> Result<(), EngineError> {
         Ok(())
     }
+    /// The images the user joined to the next prompt, checked at the RPC boundary
+    /// ([`ToolImage::from_data_url`]). The next [`Engine::start_turn`] or
+    /// [`Engine::continue_turn`] sends them with its text, takes them, and journals their
+    /// references only ([`user_images`]); a later call replaces any not sent yet, so the host
+    /// calls it before each of its turns, with no image too. An engine that cannot show an
+    /// image to its model refuses any.
+    fn attach_images(&mut self, images: Vec<ToolImage>) -> Result<(), EngineError> {
+        if images.is_empty() {
+            Ok(())
+        } else {
+            Err(EngineError(
+                "ce moteur ne prend pas d’image jointe à un message".into(),
+            ))
+        }
+    }
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError>;
     /// Send a follow-up prompt within the current harness turn.
     fn continue_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
@@ -783,6 +820,12 @@ pub trait Engine: Send {
     /// when `next` subsequently fails. Reset for each new turn.
     fn prompt_accepted(&self) -> bool {
         true
+    }
+    /// Whether the last `start_turn` failed because the engine refused the model or effort
+    /// it was set to ([`Self::set_model`]), before sending the message. Reset by each
+    /// `start_turn`.
+    fn model_refused(&self) -> bool {
+        false
     }
     /// Whether the error `next` just returned left a session that a new turn continues
     /// from: a response cut by the model's output limit, an overloaded API. The harness then
@@ -804,10 +847,12 @@ pub trait Engine: Send {
     /// `last` answers the previous tool call or permission request, if any.
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError>;
     /// The stop of the turn about to run, given before its first request. The engine
-    /// looks at it in its receive loop, every [`STOP_POLL`], only once it read that the
-    /// provider took this prompt ([`Engine::prompt_accepted`]), through
-    /// [`StopProbe::check`], and then returns that error at once, its pending tool
-    /// unanswered and its turn left for `stop_with_usage`. Nothing by default: such an
+    /// looks at it in its receive loop, every [`STOP_POLL`], through [`StopProbe::check`],
+    /// usually once it read that the provider took this prompt
+    /// ([`Engine::prompt_accepted`]); Claude Code looks from its start (`initialize`
+    /// included: `start_turn` then fails with it, and the harness ends the turn as stopped)
+    /// and interrupts the request itself. It then returns that error at once, its turn left for
+    /// `stop_with_usage`. Nothing by default: such an
     /// engine sees a stop only between two steps.
     fn watch_stop(&mut self, _stop: StopProbe) {}
     /// Drivers with a bounded receive loop also check the guard while waiting.
@@ -840,6 +885,16 @@ pub trait Engine: Send {
     /// engine without a process of its own.
     fn exited(&mut self) -> Option<EngineExit> {
         None
+    }
+}
+
+/// What the journal keeps of the images the user joined to a prompt
+/// ([`Engine::attach_images`]): `engine.user_images`, each by its sha256, size and label,
+/// never its bytes.
+pub fn user_images(images: &[ToolImage]) -> EngineStep {
+    EngineStep::Event {
+        kind: "user_images".into(),
+        payload: json!({ "images": images }),
     }
 }
 
@@ -1055,6 +1110,31 @@ mod tests {
     use super::*;
     use crate::permissions::Confinement;
 
+    /// An engine's profile denies the data directory wherever it lies (outside the
+    /// home, `/var/lib/termorcharness`…, no default root holds it), and refuses a task
+    /// folder that holds it.
+    #[test]
+    fn an_engine_never_reads_the_data_directory_nor_a_folder_holding_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let flags = crate::flags::Flags::load(&data, None, &[]).unwrap();
+        let Some(sandbox) = engine_sandbox(&data, &flags, None).unwrap() else {
+            termorcharness_sandbox::testing::skip("aucun profil moteur sur cette machine");
+            return;
+        };
+        let profile = sandbox.profile(&data.join("codex"), &[data.join("codex-home")]);
+        assert!(profile.denied.contains(&data), "{:?}", profile.denied);
+        let error = engine_sandbox(&data, &flags, Some(dir.path())).unwrap_err();
+        assert!(
+            error.to_string().contains("données de termorcharness"),
+            "{error}"
+        );
+        let folder = dir.path().join("projet");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(engine_sandbox(&data, &flags, Some(&folder)).is_ok());
+    }
+
     /// The turn deadline only moves later, and only so far: no activity, an unaccepted prompt,
     /// activity before the turn timeout, a zero window and an unrepresentable instant all
     /// leave it where it was; activity moves it at most to four turn timeouts.
@@ -1132,13 +1212,6 @@ mod tests {
                 agents: bits & 4 != 0,
                 container: (bits & 8 != 0).then_some(60),
                 workers: bits & 4 != 0,
-                combine: bits & 4 != 0,
-                plan_revision: bits & 4 != 0,
-                mail: bits & 4 != 0,
-                review_loop: bits & 4 != 0,
-                cross_project: bits & 4 != 0,
-                schedule_proposals: bits & 4 != 0,
-                ask: bits & 4 != 0,
                 agent_engines: &["codex", "claude"],
                 service: bits & 2 != 0,
             };
@@ -1280,13 +1353,6 @@ mod tests {
             mcp: false,
             agents: false,
             workers: false,
-            combine: false,
-            plan_revision: false,
-            mail: false,
-            review_loop: false,
-            cross_project: false,
-            schedule_proposals: false,
-            ask: false,
             agent_engines: &[],
             service: false,
         };

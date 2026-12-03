@@ -1,0 +1,270 @@
+//! The CLI's login under the engine sandbox on Linux (`accounts::CLI_TOKEN_ONLY`): Claude
+//! Code runs in termorcharness's `claude-cli` with the CLI's current access token alone,
+//! renewed first by the CLI itself on the host when it is about to expire. A fake Claude
+//! Code records what it gets; the tokens are fakes.
+//!
+//! Its own binary: it points `HOME` at a temporary folder, once, for every test here.
+#![cfg(target_os = "linux")]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use termorcharness_engine_claude::accounts::{AccountId, CLI_RENEW_FAILED};
+use termorcharness_engine_claude::engine::ClaudeEngine;
+use termorcharness_engine_claude::{ClaudeConfig, EngineSandbox};
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+const REFRESH: &str = "fake-refresh-never-leaves";
+
+/// The fake HOME of this binary, with the CLI's `~/.claude`.
+fn home() -> &'static Path {
+    static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
+    HOME.get_or_init(|| {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+        std::env::set_var("HOME", home.path());
+        home
+    })
+    .path()
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+fn credentials(access: &str, expires_in: Duration, minus: bool) -> String {
+    let span = expires_in.as_millis() as i64;
+    let at = if minus {
+        now_ms() - span
+    } else {
+        now_ms() + span
+    };
+    format!(
+        r#"{{"claudeAiOauth":{{"accessToken":"{access}","refreshToken":"{REFRESH}","expiresAt":{at},"scopes":["user:inference"]}}}}"#
+    )
+}
+
+/// A fake Claude Code: `auth status --json` signed in on the CLI's configuration (no
+/// `CLAUDE_CONFIG_DIR`) or with a token, signed out in a folder without one; `auth status
+/// --text` renews the CLI's credentials as `$HOME/renew-mode` says (`none`: fails, the
+/// renewed token on its stderr; `loud`: renews, prints, yet exits 1; `silent`: renews and
+/// prints nothing), and says where it ran; `crash` writes its token on
+/// stderr and fails; anything else records its environment in its `CLAUDE_CONFIG_DIR`.
+fn fake(dir: &Path) -> PathBuf {
+    let renewed = credentials("fake-access-renewed", Duration::from_secs(8 * 3600), false);
+    let path = dir.join("claude");
+    let script = format!(
+        r#"#!/bin/sh
+case "$1 $2 $3" in
+"auth status --json")
+  if [ -n "$CLAUDE_CONFIG_DIR" ] && [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+    echo '{{"loggedIn": false, "authMethod": "none"}}'; exit 1
+  fi
+  echo '{{"loggedIn": true, "authMethod": "claude.ai", "email": "cli@example.test", "subscriptionType": "max"}}' ;;
+"auth status --text")
+  echo "HOME=$HOME CLAUDE_CONFIG_DIR=${{CLAUDE_CONFIG_DIR-unset}}" >> "$HOME/renewals"
+  mode=; [ -e "$HOME/renew-mode" ] && read -r mode < "$HOME/renew-mode"
+  if [ "$mode" = none ]; then echo "refused fake-access-renewed" >&2; exit 1; fi
+  echo '{renewed}' > "$HOME/.claude/.credentials.json"
+  [ "$mode" = silent ] && exit 0
+  echo "Login method: Claude Max"
+  [ "$mode" = loud ] && exit 1
+  exit 0 ;;
+"crash  ")
+  echo "boom $CLAUDE_CODE_OAUTH_TOKEN" >&2; exit 3 ;;
+*)
+  env > "$CLAUDE_CONFIG_DIR/engine-env" ;;
+esac
+"#
+    );
+    executable_fixture::write(&path, script, 0o755);
+    path
+}
+
+struct Setup {
+    _guard: std::sync::MutexGuard<'static, ()>,
+    dir: tempfile::TempDir,
+    config: ClaudeConfig,
+}
+
+impl Setup {
+    /// The CLI's account under the engine sandbox, its credentials expiring as given.
+    fn new(access: &str, expires_in: Duration, expired: bool) -> Option<Self> {
+        let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        termorcharness_sandbox::testing::backend_or_skip()?;
+        let home = home();
+        for leftover in ["renewals", "renew-mode"] {
+            let _ = std::fs::remove_file(home.join(leftover));
+        }
+        std::fs::write(
+            home.join(".claude/.credentials.json"),
+            credentials(access, expires_in, expired),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ClaudeConfig::for_account(&dir.path().join("data"), &AccountId::cli());
+        config.program = vec![fake(dir.path()).into()];
+        config.sandbox = Some(EngineSandbox::default());
+        config.request_timeout = Duration::from_secs(10);
+        Some(Self {
+            _guard: guard,
+            dir,
+            config,
+        })
+    }
+
+    fn claude_cli(&self) -> PathBuf {
+        self.dir.path().join("data/claude-cli")
+    }
+
+    /// Runs the engine's command once; what it recorded of its environment.
+    fn run(&self) -> Result<String, String> {
+        let output = self
+            .config
+            .base_command()
+            .map_err(|e| e.to_string())?
+            .arg("-p")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        Ok(std::fs::read_to_string(self.claude_cli().join("engine-env")).unwrap())
+    }
+}
+
+fn var<'a>(env: &'a str, name: &str) -> Option<&'a str> {
+    env.lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+}
+
+#[test]
+fn the_sandboxed_engine_gets_the_cli_access_token_alone_in_its_own_folder() {
+    let Some(setup) = Setup::new("fake-access-1", Duration::from_secs(3600), false) else {
+        return;
+    };
+    let env = setup.run().unwrap();
+    assert_eq!(var(&env, "CLAUDE_CODE_OAUTH_TOKEN"), Some("fake-access-1"));
+    let claude_cli = setup.claude_cli();
+    assert_eq!(
+        var(&env, "CLAUDE_CONFIG_DIR"),
+        Some(claude_cli.to_str().unwrap())
+    );
+    assert!(!env.contains(REFRESH), "the refresh token never leaves");
+    // Nothing of the CLI's login is copied, and nothing was renewed.
+    assert!(!claude_cli.join(".credentials.json").exists());
+    assert!(!home().join("renewals").exists());
+}
+
+#[test]
+fn an_expiring_token_is_renewed_by_the_cli_on_the_host_then_used() {
+    let Some(setup) = Setup::new("fake-access-old", Duration::from_secs(60), false) else {
+        return;
+    };
+    let env = setup.run().unwrap();
+    assert_eq!(
+        var(&env, "CLAUDE_CODE_OAUTH_TOKEN"),
+        Some("fake-access-renewed")
+    );
+    assert!(!env.contains(REFRESH));
+    // Once, by the CLI in its own configuration: the real HOME, no CLAUDE_CONFIG_DIR.
+    let renewals = std::fs::read_to_string(home().join("renewals")).unwrap();
+    assert_eq!(
+        renewals,
+        format!(
+            "HOME={} CLAUDE_CONFIG_DIR=unset\n",
+            home().to_str().unwrap()
+        )
+    );
+}
+
+#[test]
+fn a_token_the_cli_does_not_renew_is_refused_with_what_to_do() {
+    let Some(setup) = Setup::new("fake-access-old", Duration::from_secs(600), true) else {
+        return;
+    };
+    std::fs::write(home().join("renew-mode"), "none\n").unwrap();
+    let error = setup.run().unwrap_err();
+    assert!(error.contains(CLI_RENEW_FAILED), "{error}");
+    assert!(error.contains("ouvre Claude Code une fois"), "{error}");
+    // Not even what the CLI wrote while it failed.
+    assert!(!error.contains("fake-access") && !error.contains(REFRESH));
+    assert!(!setup.claude_cli().join("engine-env").exists());
+}
+
+/// The renewal is decided on its exit status alone: a failure that printed something
+/// and even rewrote the file is a failure; a silent success is a success.
+#[test]
+fn the_renewal_is_decided_on_its_exit_status_alone() {
+    let Some(setup) = Setup::new("fake-access-old", Duration::from_secs(60), false) else {
+        return;
+    };
+    std::fs::write(home().join("renew-mode"), "loud\n").unwrap();
+    let error = setup.run().unwrap_err();
+    assert!(error.contains(CLI_RENEW_FAILED), "{error}");
+    assert!(
+        !error.contains("Login method") && !error.contains("fake-access"),
+        "{error}"
+    );
+    drop(setup);
+
+    let Some(setup) = Setup::new("fake-access-old", Duration::from_secs(60), false) else {
+        return;
+    };
+    std::fs::write(home().join("renew-mode"), "silent\n").unwrap();
+    let env = setup.run().unwrap();
+    assert_eq!(
+        var(&env, "CLAUDE_CODE_OAUTH_TOKEN"),
+        Some("fake-access-renewed")
+    );
+}
+
+#[test]
+fn the_access_token_is_masked_in_what_the_engine_writes_on_stderr() {
+    let Some(setup) = Setup::new("fake-access-stderr", Duration::from_secs(3600), false) else {
+        return;
+    };
+    let mut command = setup.config.base_command().unwrap();
+    command.arg("crash");
+    let mut process = termorcharness_engine_claude::stream::ClaudeProcess::spawn(command).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let exit = loop {
+        if let Some(exit) = process.exit() {
+            break exit;
+        }
+        assert!(std::time::Instant::now() < deadline, "never ended");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let said = format!("{} {}", exit.stderr, process.stderr_tail());
+    assert!(said.contains("boom"), "{said}");
+    assert!(!said.contains("fake-access-stderr"), "{said}");
+}
+
+#[test]
+fn the_default_account_without_a_login_runs_on_the_signed_in_cli() {
+    let Some(setup) = Setup::new("fake-access-1", Duration::from_secs(3600), false) else {
+        return;
+    };
+    let data = setup.dir.path().join("data");
+    let mut config = ClaudeConfig::isolated(&data);
+    config.program = setup.config.program.clone();
+    config.sandbox = setup.config.sandbox.clone();
+    config.request_timeout = setup.config.request_timeout;
+    let engine = ClaudeEngine::connect(config.clone(), Duration::from_secs(5)).unwrap();
+    assert_eq!(engine.account.email.as_deref(), Some("cli@example.test"));
+    // The default account named by the user never falls back either.
+    let mut named = config.clone();
+    named.cli_fallback = None;
+    assert!(ClaudeEngine::connect(named, Duration::from_secs(5)).is_err());
+    // A chosen account never falls back: signed out, it is refused.
+    let work = termorcharness_engine_claude::accounts::create(&data, "Travail").unwrap();
+    let mut work = ClaudeConfig::for_account(&data, &AccountId::parse(&work.id).unwrap());
+    work.program = config.program.clone();
+    work.sandbox = config.sandbox.clone();
+    assert!(work.on_cli_login().is_none());
+    assert!(ClaudeEngine::connect(work, Duration::from_secs(5)).is_err());
+}

@@ -7,11 +7,10 @@ desktop also gates package controls behind its `systems` development feature.
 
 A schema version 1 directory has `system.json`, `orchestrator.md`, and may
 contain `agents/<name>.md`, `skills/<name>/SKILL.md` and its resources,
-`rules.md`, `mcp.json`, and `schedules.json`. The manifest lists agents and
+`rules.md` and `mcp.json`; a `schedules.json` in an older package is accepted and ignored. The manifest lists agents and
 skills by name. A delegation allowlist names agents listed in the manifest.
 `maxMode` accepts `plan`, `ask` or `auto`. `requires` names flags checked
-when binding a session. Schedule declarations are inert in this milestone
-until the human approval flow exists.
+when binding a session.
 
 Import reads one bounded snapshot of the selected directory without following
 links. It validates the captured bytes and hashes the sorted list of relative
@@ -68,14 +67,14 @@ stale selections. It advertises `systemsProtocol: 1` only when the capability
 is enabled. An older host therefore cannot silently start a system session
 with provider defaults.
 
-A system can disable completion-triggered wake, while questions still use
-the mailbox delivery path. The host rejects native engines and machines
+A system can disable the wake a finished background command brings (`kernel.jobs`).
+Coordination mail is removed: no question reaches a coordinator by mailbox. The host rejects native engines and machines
 without isolation for bound sessions. Package MCP uses the existing call policy.
 Package server declarations cannot reference machine variables in URLs, headers,
 commands, arguments, or environment values. Configure authenticated servers in
 the user's MCP settings, where the destination and credential binding are under
 the user's control. An existing server name keeps its configuration.
 
-Before a direct or mailbox turn, a bound worker also reads the coordinator’s
+Before each turn, a bound worker also reads the coordinator’s
 current journaled mode. A narrower coordinator mode applies even when the
 worker was reopened independently.

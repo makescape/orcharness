@@ -22,12 +22,35 @@ use std::time::{Duration, Instant};
 use termorcharness_core::engine::{
     Engine, EngineError, EngineExit, EngineStep, ModelChoice, ToolResult,
 };
+use termorcharness_core::image::ToolImage;
 use termorcharness_core::permissions::PermissionMode;
 
 pub(crate) mod turn;
 
 fn err(error: impl std::fmt::Display) -> EngineError {
     EngineError(error.to_string())
+}
+
+/// Refuses `images` unless the agent's answer to `initialize` announces image prompts
+/// (`agentCapabilities.promptCapabilities.image`; ACP's baseline is text only), before
+/// anything is sent. Kernel and native drivers alike.
+pub(crate) fn takes_images(
+    init: &Value,
+    agent: &str,
+    images: &[ToolImage],
+) -> Result<(), EngineError> {
+    if images.is_empty() || init["agentCapabilities"]["promptCapabilities"]["image"] == true {
+        return Ok(());
+    }
+    Err(EngineError(format!(
+        "{agent} ne prend pas d’image jointe à un message (son initialize n’annonce pas \
+         promptCapabilities.image)"
+    )))
+}
+
+/// An image the user joined, as an ACP `image` content block of `session/prompt`.
+pub(crate) fn image_block(image: &ToolImage) -> Value {
+    json!({ "type": "image", "mimeType": image.mime_type, "data": image.base64() })
 }
 
 /// The session of the task, once open.
@@ -50,6 +73,7 @@ enum Waiting {
 
 pub struct AcpEngine {
     config: AcpConfig,
+    withheld_env: Vec<String>,
     name: String,
     process: Option<AgentProcess>,
     bridge: Bridge,
@@ -57,6 +81,13 @@ pub struct AcpEngine {
     init: Value,
     cwd: Option<PathBuf>,
     session: Option<Session>,
+    /// What opening or loading the session said, journaled when the next turn starts.
+    opened: Vec<EngineStep>,
+    /// A session was loaded: its first prompt says the kernel may be new.
+    resumed: bool,
+    /// `session/load` was already sent, answered or not: one load per process, whoever
+    /// asks (the host reopening the task, the runtime loop), never a second.
+    load_tried: bool,
     turn_timeout: Duration,
     /// The turn timeout, counted from the prompt or the last tool result sent back.
     deadline: Option<Instant>,
@@ -67,6 +98,8 @@ pub struct AcpEngine {
     /// tool result: what extends the turn timeout.
     last_activity: Option<Instant>,
     prompt_accepted: bool,
+    /// The last `start_turn` failed on the model set ([`Engine::model_refused`]).
+    model_refused: bool,
     /// Id of the `session/prompt` of the running turn.
     prompt: Option<Value>,
     steps: VecDeque<EngineStep>,
@@ -80,6 +113,13 @@ pub struct AcpEngine {
     terminals: Terminals,
     /// Last `usage_update` of the turn.
     context: Option<Value>,
+    /// The session's cost in US dollars so far: the most its `usage_update`s gave in USD
+    /// (ACP's cost is the session's whole; one lower never lowers it), or the journaled one
+    /// of a session loaded again ([`Engine::set_session_cost`]); and what the running turn
+    /// added to the cost known when it started: the budget counts it.
+    session_cost: Option<f64>,
+    turn_cost: Option<f64>,
+    turn_cost_from: f64,
     plan: bool,
     instructions_sent: bool,
     next_tool: u64,
@@ -94,6 +134,9 @@ pub struct AcpEngine {
     /// The running turn's stop ([`Engine::watch_stop`]), watched once the agent showed
     /// its provider took the prompt.
     stop_probe: termorcharness_core::engine::StopProbe,
+    /// The images the user joined to the next prompt ([`Engine::attach_images`]), kept
+    /// only when the agent takes images in a prompt (`promptCapabilities.image`).
+    images: Vec<ToolImage>,
 }
 
 impl AcpEngine {
@@ -103,6 +146,7 @@ impl AcpEngine {
     pub fn connect(config: AcpConfig, turn_timeout: Duration) -> Result<Self, EngineError> {
         termorcharness_sandbox::require().map_err(err)?;
         let command = config.command().map_err(err)?;
+        let withheld_env = crate::withheld_env(&command);
         let (sender, receiver) = rpc::channel();
         let bridge =
             Bridge::start(&config.work_dir, config.capabilities, sender.clone()).map_err(err)?;
@@ -115,16 +159,21 @@ impl AcpEngine {
         Ok(Self {
             name: format!("termorcharness-{}", config.agent.id),
             config,
+            withheld_env,
             process: Some(process),
             bridge,
             init,
             cwd: None,
             session: None,
+            opened: Vec::new(),
+            resumed: false,
+            load_tried: false,
             turn_timeout,
             deadline: None,
             activity_window: termorcharness_core::engine::ACTIVITY_WINDOW,
             last_activity: None,
             prompt_accepted: false,
+            model_refused: false,
             prompt: None,
             steps: VecDeque::new(),
             waiting: None,
@@ -135,6 +184,9 @@ impl AcpEngine {
             tracker: Tracker::default(),
             terminals: Terminals::default(),
             context: None,
+            session_cost: None,
+            turn_cost: None,
+            turn_cost_from: 0.0,
             plan: false,
             instructions_sent: false,
             next_tool: 0,
@@ -143,6 +195,7 @@ impl AcpEngine {
             failed: None,
             refusal: None,
             stop_probe: Default::default(),
+            images: Vec::new(),
         })
     }
 
@@ -187,27 +240,55 @@ impl AcpEngine {
         if self.session.is_some() {
             return Ok(());
         }
+        let params = self.session_params()?;
+        let timeout = self.config.request_timeout;
+        let (id, answer) = self.new_session(params, timeout)?;
+        self.adopt(&id, &answer, false);
+        Ok(())
+    }
+
+    /// `cwd` and termorcharness's MCP server, what both `session/new` and `session/load` take.
+    fn session_params(&self) -> Result<Value, EngineError> {
         let cwd = self
             .cwd
             .clone()
             .ok_or_else(|| EngineError("dossier de travail non défini (set_cwd)".into()))?;
-        let mut params = json!({ "cwd": cwd, "mcpServers": [self.bridge.server()] });
-        // `append` keeps the agent's own prompt, termorcharness's instructions after it.
-        if self.init["agentCapabilities"]["sessionCapabilities"]["systemPrompt"].is_object() {
-            params["systemPrompt"] = json!({ "mode": "append", "content": [
-                { "type": "text", "text": self.config.instructions() },
-            ] });
-            self.instructions_sent = true;
-        }
+        Ok(json!({ "cwd": cwd, "mcpServers": [self.bridge.server()] }))
+    }
+
+    /// `session/load` of `id`, now: its history replays as updates before the answer,
+    /// drained, never journaled again; the instructions are in that history already. Gone
+    /// or refused, the journal says so and the next turn opens a new session with the
+    /// instructions (the recap they hold), its cost counted from nothing.
+    fn load_session(&mut self, id: &str) -> Result<(), EngineError> {
+        let mut params = self.session_params()?;
+        params["sessionId"] = json!(id);
         let timeout = self.config.request_timeout;
-        let answer = self
-            .process()?
-            .request("session/new", params, timeout)
-            .map_err(err)?;
-        let id = answer["sessionId"]
-            .as_str()
-            .ok_or_else(|| EngineError("session/new : sessionId absent".into()))?;
-        let (models, _) = catalog::session_models(&answer);
+        let answer = self.process()?.request("session/load", params, timeout);
+        self.process()?.drain_updates(id);
+        match answer {
+            Ok(answer) => {
+                self.instructions_sent = true;
+                self.resumed = true;
+                self.adopt(id, &answer, true);
+                Ok(())
+            }
+            Err(error) => {
+                self.opened.push(EngineStep::Event {
+                    kind: self.kind("resume"),
+                    payload: json!({ "sessionId": id, "loaded": false, "error": error.to_string() }),
+                });
+                self.session_cost = None;
+                Err(err(error))
+            }
+        }
+    }
+
+    /// The session `answer` opened (or loaded): its models and modes, and its `init`, kept
+    /// for the journal until the next turn starts, so that a session opened ahead
+    /// ([`Engine::warm`]) or loaded before any turn is journaled once, with its id.
+    fn adopt(&mut self, id: &str, answer: &Value, loaded: bool) {
+        let (models, _) = catalog::session_models(answer);
         let modes: Vec<&str> = answer["modes"]["availableModes"]
             .as_array()
             .into_iter()
@@ -223,16 +304,41 @@ impl AcpEngine {
             mode: first_mode.clone(),
             first_mode,
         });
-        self.steps.push_back(EngineStep::Event {
+        self.opened.push(EngineStep::Event {
             kind: self.kind("init"),
             payload: json!({
                 "agentInfo": self.init["agentInfo"],
                 "protocolVersion": self.init["protocolVersion"],
                 "agentCapabilities": self.init["agentCapabilities"],
                 "sessionId": id,
+                "loaded": loaded,
             }),
         });
-        Ok(())
+    }
+
+    /// `session/new` in the task folder, termorcharness's instructions in its system prompt
+    /// when the agent takes one.
+    fn new_session(
+        &mut self,
+        mut params: Value,
+        timeout: Duration,
+    ) -> Result<(String, Value), EngineError> {
+        // `append` keeps the agent's own prompt, termorcharness's instructions after it.
+        if self.init["agentCapabilities"]["sessionCapabilities"]["systemPrompt"].is_object() {
+            params["systemPrompt"] = json!({ "mode": "append", "content": [
+                { "type": "text", "text": self.config.instructions() },
+            ] });
+            self.instructions_sent = true;
+        }
+        let answer = self
+            .process()?
+            .request("session/new", params, timeout)
+            .map_err(err)?;
+        let id = answer["sessionId"]
+            .as_str()
+            .ok_or_else(|| EngineError("session/new : sessionId absent".into()))?
+            .to_owned();
+        Ok((id, answer))
     }
 
     /// The model of the composer, in the open session. Back to the agent's own choice,
@@ -348,7 +454,7 @@ impl Engine for AcpEngine {
     }
 
     fn withheld_env(&self) -> Vec<String> {
-        termorcharness_core::engine_env::withheld()
+        self.withheld_env.clone()
     }
 
     fn id(&self) -> &str {
@@ -383,26 +489,110 @@ impl Engine for AcpEngine {
         self.open_session()
     }
 
+    /// The agent keeps its sessions, and loads one again (`session/load`) when it says it
+    /// can (`loadSession`): a reopened task goes on with its history, not a recap.
+    fn supports_runtime(&self) -> bool {
+        self.loads_sessions()
+    }
+
+    fn loads_sessions(&self) -> bool {
+        self.init["agentCapabilities"]["loadSession"] == true
+    }
+
+    fn session_cost(&self) -> Option<f64> {
+        self.session_cost
+    }
+
+    fn set_session_cost(&mut self, usd: f64) {
+        if usd.is_finite() && usd >= 0.0 {
+            self.session_cost = Some(self.session_cost.map_or(usd, |known| known.max(usd)));
+        }
+    }
+
+    fn runtime_identity(&self) -> String {
+        format!(
+            "acp:{}:{:?}:{:?}",
+            self.config.agent.id, self.config.work_dir, self.config.program
+        )
+    }
+
+    fn runtime_session(&self) -> Option<String> {
+        self.session.as_ref().map(|s| s.id.clone())
+    }
+
+    /// Loaded now, in the task folder: a refusal comes back here, so that the caller
+    /// rebuilds what the session would have held (a recap, the runtime context).
+    fn restore_session(&mut self, session: &str) -> Result<(), EngineError> {
+        if self.session.is_some() {
+            return Err(EngineError(format!(
+                "{} a déjà une session ouverte",
+                self.config.agent.name
+            )));
+        }
+        if std::mem::replace(&mut self.load_tried, true) {
+            return Err(EngineError(format!(
+                "{} : chargement de session déjà tenté pour cette tâche",
+                self.config.agent.name
+            )));
+        }
+        self.load_session(session)
+    }
+
+    /// The next turn opens a new session, the history coming with its message.
+    fn reset_context(&mut self) -> Result<(), EngineError> {
+        if self.waiting.is_some() {
+            return Err(EngineError("appel d'outil encore en attente".into()));
+        }
+        self.session = None;
+        self.resumed = false;
+        self.session_cost = None;
+        self.instructions_sent = false;
+        Ok(())
+    }
+
     fn set_mode(&mut self, mode: PermissionMode) -> Result<(), EngineError> {
         self.plan = mode == PermissionMode::Plan;
         Ok(())
     }
 
+    /// Kept for the next prompt when the agent says it takes images
+    /// (`agentCapabilities.promptCapabilities.image`, ACP's baseline being text only);
+    /// otherwise refused before anything is sent, as by default.
+    fn attach_images(&mut self, images: Vec<ToolImage>) -> Result<(), EngineError> {
+        takes_images(&self.init, self.config.agent.name, &images)?;
+        self.images = images;
+        Ok(())
+    }
+
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+        // Taken before anything can fail: a prompt that never left keeps none for the next.
+        let images = std::mem::take(&mut self.images);
         self.prompt_accepted = false;
+        self.model_refused = false;
         if let Some(reason) = &self.stopped {
             return Err(EngineError(format!("agent ACP arrêté : {reason}")));
         }
         self.steps.clear();
         self.open_session()?;
-        self.apply_model()?;
+        self.steps.extend(std::mem::take(&mut self.opened));
+        if let Err(error) = self.apply_model() {
+            self.model_refused = true;
+            return Err(error);
+        }
         self.apply_mode()?;
         let mut prompt = Vec::new();
         // Without `systemPrompt`, the instructions come with the first message.
         if !std::mem::replace(&mut self.instructions_sent, true) {
             prompt.push(json!({ "type": "text", "text": self.config.instructions() }));
         }
+        // A session loaded again goes on with its history; only the kernel is new.
+        if std::mem::take(&mut self.resumed) {
+            prompt
+                .push(json!({ "type": "text", "text": termorcharness_core::engine::RESUMED_NOTE }));
+        }
         prompt.push(json!({ "type": "text", "text": consigne }));
+        // ACP `image` content blocks after the text, as Codex gets them.
+        prompt.extend(images.iter().map(image_block));
         let session = self.session.as_ref().expect("opened above").id.clone();
         let id = self
             .process()?
@@ -412,11 +602,17 @@ impl Engine for AcpEngine {
             )
             .map_err(err)?;
         self.prompt = Some(id);
+        if !images.is_empty() {
+            self.steps
+                .push_back(termorcharness_core::engine::user_images(&images));
+        }
         self.text.clear();
         self.thought.clear();
         self.message_id = None;
         self.tracker.clear();
         self.context = None;
+        self.turn_cost = None;
+        self.turn_cost_from = self.session_cost.unwrap_or(0.0);
         self.failed = None;
         self.refusal = None;
         self.last_activity = None;
@@ -430,6 +626,10 @@ impl Engine for AcpEngine {
 
     fn prompt_accepted(&self) -> bool {
         self.prompt_accepted
+    }
+
+    fn model_refused(&self) -> bool {
+        self.model_refused
     }
 
     fn watch_stop(&mut self, stop: termorcharness_core::engine::StopProbe) {

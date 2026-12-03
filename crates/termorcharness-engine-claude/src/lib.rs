@@ -1,7 +1,8 @@
 //! Claude subscription through the official Claude Code CLI, the way t3code
 //! does it: Claude Code keeps the login (`claude auth login`, OAuth in the
 //! browser, tokens in the macOS keychain) and termorcharness only drives it over
-//! stream-json. termorcharness never sees the tokens.
+//! stream-json. termorcharness never sees the tokens of its own accounts; of the CLI's
+//! login it passes only the current access token, on Linux and Windows ([`accounts`]).
 //!
 //! Two transports reach that binary. In termorcharness mode the default since 12/11/2026 is the
 //! public Agent SDK through the `termorcharness-claude-sdk` bridge ([`sdk`], flag `claude.sdk`),
@@ -10,7 +11,8 @@
 //!
 //! The account is isolated with `CLAUDE_CONFIG_DIR` under the termorcharness data dir
 //! (not `HOME`, which would hide the keychain entry), one folder per account
-//! ([`accounts`]); the CLI's own login is used without it, never read. The child environment
+//! ([`accounts`]); the CLI's own login is used without it on macOS, and under the engine
+//! sandbox on Linux and Windows by its current access token alone. The child environment
 //! drops every inherited `CLAUDE*`, `ANTHROPIC*` and `CMUX*` variable: an API
 //! key or the parent Claude Code session must not leak into the engine.
 //!
@@ -23,6 +25,10 @@ mod context;
 pub mod engine;
 pub mod sdk;
 pub mod stream;
+
+#[cfg(all(test, unix))]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
 
 pub use termorcharness_sandbox::EngineSandbox;
 
@@ -62,6 +68,7 @@ pub static CONTRACT: termorcharness_core::compat::validation::Contract =
             termorcharness_core::contract_source!("src/engine/catalog.rs"),
             termorcharness_core::contract_source!("src/engine/control.rs"),
             termorcharness_core::contract_source!("src/engine/events.rs"),
+            termorcharness_core::contract_source!("src/engine/input.rs"),
             termorcharness_core::contract_source!("src/engine/mcp.rs"),
             termorcharness_core::contract_source!("src/engine/mod.rs"),
             termorcharness_core::contract_source!("src/engine/refusal.rs"),
@@ -174,9 +181,16 @@ pub fn native_settings() -> serde_json::Value {
 pub struct ClaudeConfig {
     /// The public Agent SDK bridge; absent keeps the historical CLI transport.
     pub sdk_bridge: Option<PathBuf>,
+    /// Claude Code keeps the session in `config_dir` (without `--no-session-persistence`),
+    /// so that a reopened task or a restarted engine goes on in it (`--resume`).
     pub persist_session: bool,
+    /// The session to go on in (`--resume`, the SDK's `resume`).
     pub resume_session: Option<String>,
+    /// The id of the new session (`--session-id`, the SDK's `sessionId`).
     pub requested_session: Option<String>,
+    /// termorcharness compacts the context itself (`runtime.context`): Claude Code's own
+    /// automatic compaction is off. Never only because the session is kept.
+    pub harness_compaction: bool,
     /// Program and leading args; the Claude Code binary normally, a fake in tests.
     pub program: Vec<OsString>,
     /// Where Claude Code keeps this account: `CLAUDE_CONFIG_DIR`, or `~/.claude`
@@ -184,6 +198,9 @@ pub struct ClaudeConfig {
     pub config_dir: PathBuf,
     /// The account of `config_dir`; see [`accounts`].
     pub account: accounts::AccountId,
+    /// The default account's data directory, to fall back on the CLI's login while that
+    /// account has none of its own ([`ClaudeConfig::on_cli_login`]); `None` otherwise.
+    pub cli_fallback: Option<PathBuf>,
     /// Working and temporary folder of a sandboxed Claude Code: `config_dir`,
     /// except for the CLI's login, whose folder termorcharness does not write.
     pub work_dir: PathBuf,
@@ -308,10 +325,16 @@ pub const PUBLISHED_CATALOG_KEPT_ENV: &str = "TERMORCHARNESS_CLAUDE_PUBLISHED_CA
 /// an OAuth token of Claude Code (`CLAUDE_CODE_OAUTH_TOKEN`), never a base URL.
 pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 
+/// Where a sandboxed Claude Code on the CLI's login gets that login's current access
+/// token, on Linux and Windows ([`accounts::CLI_TOKEN_ONLY`]): read from the CLI's own
+/// file at each start, never from [`ClaudeConfig::secret_env`], never kept by termorcharness.
+pub const CLI_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+
 /// Bench binary only (feature `tbench`, `tools/bench/decisive/README.md`, G1): the Claude Code
 /// OAuth token the operator made with `claude setup-token` and handed to the benchmark,
-/// as Harbor's own `claude-code` agent takes it. The default build has neither this name
-/// nor any path that sets it: termorcharness never collects a Claude token.
+/// as Harbor's own `claude-code` agent takes it. The default build takes no such token
+/// from a user or a vault: termorcharness never collects a Claude token. Its only one is the
+/// CLI's own current access token, read from the CLI's file ([`CLI_TOKEN_ENV`]).
 #[cfg(feature = "tbench")]
 pub const OAUTH_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
@@ -404,6 +427,35 @@ fn is_shell_wrapper(path: &Path) -> bool {
         .any(|word| matches!(word, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"))
 }
 
+/// A variable of Claude Code's, of Anthropic's or of cmux, whatever its case.
+fn inherited_identity(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    ["CLAUDE", "ANTHROPIC", "CMUX"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// The secret values `command` carries in its environment (the CLI's access token, an
+/// API key or a gateway's), to mask them in whatever its program writes back.
+pub(crate) fn secret_values(
+    command: &Command,
+) -> Vec<termorcharness_core::engine_env::SecretValue> {
+    command
+        .get_envs()
+        // Whatever the case: on Windows a variable set over an inherited one of another
+        // case keeps the inherited name.
+        .filter(|(name, _)| {
+            let name = name.to_string_lossy();
+            [CLI_TOKEN_ENV, API_KEY_ENV, AUTH_TOKEN_ENV]
+                .iter()
+                .any(|secret| name.eq_ignore_ascii_case(secret))
+        })
+        .filter_map(|(_, value)| value?.to_str())
+        .filter(|value| !value.is_empty())
+        .map(|value| termorcharness_core::engine_env::SecretValue::new(value.to_owned()))
+        .collect()
+}
+
 impl ClaudeConfig {
     /// The default account: `claude-home` in the data directory.
     pub fn isolated(data_dir: &Path) -> Self {
@@ -413,10 +465,12 @@ impl ClaudeConfig {
             persist_session: false,
             resume_session: None,
             requested_session: None,
+            harness_compaction: false,
             program: vec![default_program()],
             work_dir: config_dir.clone(),
             config_dir,
             account: accounts::AccountId::default(),
+            cli_fallback: Some(data_dir.to_path_buf()),
             mode: Mode::Termorcharness,
             extra_instructions: None,
             rules: None,
@@ -435,6 +489,13 @@ impl ClaudeConfig {
         }
     }
 
+    /// Claude Code keeps its session on disk: asked for (`persist_session`, by the host or
+    /// `runtime.context`), and never on the CLI account, whose folder is the machine's
+    /// `~/.claude`, outside what termorcharness removes.
+    pub fn keeps_sessions(&self) -> bool {
+        self.persist_session && !self.account.is_cli()
+    }
+
     /// Auto always requests a sandboxed kernel. Only a sandbox backend can confine it.
     pub fn configure_auto_classifier(&mut self, flags: &Flags, confinement: Option<Confinement>) {
         self.auto_may_skip_classifier =
@@ -443,16 +504,24 @@ impl ClaudeConfig {
 
     /// Program with the isolated config dir and a cleaned environment. Claude
     /// Code reads and renews its own login there: termorcharness never hands it a token.
-    /// The CLI's login runs without `CLAUDE_CONFIG_DIR`, in a folder termorcharness leaves as it is.
+    /// The CLI's login runs without `CLAUDE_CONFIG_DIR`, in a folder termorcharness leaves as
+    /// it is, except under the engine sandbox on Linux and Windows
+    /// ([`accounts::CLI_TOKEN_ONLY`]): there it runs in `claude-cli` with the CLI's current
+    /// access token, renewed first by the CLI on the host when it is about to expire.
     pub fn base_command(&self) -> std::io::Result<Command> {
         self.base_command_excluding(None)
     }
 
     fn base_command_excluding(&self, excluded: Option<&Path>) -> std::io::Result<Command> {
         let cli = self.account.is_cli();
-        if !cli {
-            std::fs::create_dir_all(&self.config_dir)?;
-            termorcharness_platform::restrict_dir(&self.config_dir)?;
+        // Claude Code keeps its own files in a folder of termorcharness's: every account's,
+        // and the CLI's login when only its token reaches the sandbox.
+        let token_only = self.cli_token_only();
+        let own_dir = !cli || token_only;
+        let claude_dir = self.claude_dir();
+        if own_dir {
+            std::fs::create_dir_all(claude_dir)?;
+            termorcharness_platform::restrict_dir(claude_dir)?;
         }
         let (program, leading) = self
             .program
@@ -461,22 +530,19 @@ impl ClaudeConfig {
         let mut sandbox_tmp = None;
         let mut command = match (&self.sandbox, self.mode) {
             (Some(sandbox), Mode::Termorcharness) => {
-                if cli && !accounts::cli_runs_with(true) {
-                    return Err(std::io::Error::other(accounts::CLI_UNSANDBOXABLE));
-                }
                 let binary = termorcharness_sandbox::resolve_program(program).ok_or_else(|| {
                     std::io::Error::other(format!("claude introuvable : {program:?}"))
                 })?;
                 let tmp = self.work_dir.join("tmp");
                 std::fs::create_dir_all(&tmp)?;
                 termorcharness_platform::restrict_dir(&self.work_dir)?;
-                let mut writable = vec![self.config_dir.clone()];
-                if cli {
+                let mut writable = vec![claude_dir.to_path_buf()];
+                if !own_dir {
                     writable.push(self.work_dir.clone());
                 }
                 let mut profile = sandbox.profile(&binary, &writable);
                 profile.denied.extend(excluded.map(Path::to_path_buf));
-                if cli {
+                if !own_dir {
                     profile.writable_siblings = vec![accounts::cli_config_file()];
                 }
                 let mut command = termorcharness_sandbox::command(&binary, leading, &profile)
@@ -484,9 +550,9 @@ impl ClaudeConfig {
                 // The inherited directory is not readable here; agent sessions
                 // then move to the task worktree.
                 command.env("TMPDIR", &tmp).current_dir(&self.work_dir);
-                // The CLI's login is found from the real home.
-                if !cli {
-                    termorcharness_sandbox::set_home(&mut command, &self.config_dir, &tmp);
+                // The CLI's login on macOS is found from the real home.
+                if own_dir {
+                    termorcharness_sandbox::set_home(&mut command, claude_dir, &tmp);
                 }
                 sandbox_tmp = Some(tmp);
                 command
@@ -497,17 +563,17 @@ impl ClaudeConfig {
                 command
             }
         };
+        // Without regard to case: Windows reads `anthropic_api_key` as `ANTHROPIC_API_KEY`,
+        // and a second identity must never sit beside the one termorcharness sets.
         for (key, _) in std::env::vars_os() {
-            let key = key.to_string_lossy();
-            if key.starts_with("CLAUDE") || key.starts_with("ANTHROPIC") || key.starts_with("CMUX")
-            {
-                command.env_remove(key.as_ref());
+            if inherited_identity(&key.to_string_lossy()) {
+                command.env_remove(&key);
             }
         }
         // npm's and pnpm's `claude` may start through `node`.
         termorcharness_core::engine_env::withhold(&mut command);
-        if !cli {
-            command.env("CLAUDE_CONFIG_DIR", &self.config_dir);
+        if own_dir {
+            command.env("CLAUDE_CONFIG_DIR", claude_dir);
         }
         // npm's `claude` needs `node` from the login shell's PATH.
         command.env("PATH", termorcharness_platform::shell_path::login_path());
@@ -555,6 +621,14 @@ impl ClaudeConfig {
             self.secret_env
                 .apply(&mut command, CREDENTIAL_ENV)
                 .map_err(std::io::Error::other)?;
+        } else if token_only {
+            // The CLI's access token alone, read now: renewed by the CLI itself, on the
+            // host, when it is about to expire. Never its refresh token, never logged.
+            let token = accounts::cli_access_token(&accounts::cli_credentials_file(), || {
+                auth::renew_cli_login(self).map_err(|e| e.to_string())
+            })
+            .map_err(std::io::Error::other)?;
+            command.env(CLI_TOKEN_ENV, token.expose());
         }
         Ok(command)
     }
@@ -615,16 +689,31 @@ impl ClaudeConfig {
             "stream-json",
             "--disable-slash-commands",
         ]);
-        if !self.persist_session {
+        if !self.keeps_sessions() {
             command.arg("--no-session-persistence");
         }
-        if self.sdk_bridge.is_some() {
-            if let Some(session) = &self.requested_session {
-                command.arg("--termorcharness-sdk-session").arg(session);
-            }
-            if let Some(session) = &self.resume_session {
-                command.arg("--termorcharness-sdk-resume").arg(session);
-            }
+        let (session, resume) = match self.sdk_bridge {
+            Some(_) => (
+                "--termorcharness-sdk-session",
+                "--termorcharness-sdk-resume",
+            ),
+            None => ("--session-id", "--resume"),
+        };
+        if let Some(id) = self
+            .resume_session
+            .as_ref()
+            .filter(|_| self.keeps_sessions())
+        {
+            command.arg(resume).arg(id);
+        } else if let Some(id) = self
+            .requested_session
+            .as_ref()
+            .filter(|_| self.keeps_sessions())
+        {
+            command.arg(session).arg(id);
+        }
+        if self.sdk_bridge.is_some() && self.harness_compaction {
+            command.arg("--termorcharness-sdk-harness-compaction");
         }
         if self.mode == Mode::Termorcharness {
             // Text as it is written, for the window: `stream_event`.
@@ -899,6 +988,39 @@ mod tests {
         assert!(config.base_command().is_err());
     }
 
+    /// Windows reads environment names without regard to case: an inherited lowercase
+    /// identity is removed as its uppercase form is, on every platform.
+    #[test]
+    fn an_inherited_identity_is_removed_whatever_its_case() {
+        std::env::set_var("anthropic_api_key_termorcharness_test", "x");
+        std::env::set_var("Claude_Code_OAuth_Token_Termorcharness_Test", "x");
+        let dir = tempfile::tempdir().unwrap();
+        let command = ClaudeConfig::isolated(dir.path()).base_command().unwrap();
+        assert!(withheld(&command, "anthropic_api_key_termorcharness_test"));
+        assert!(withheld(
+            &command,
+            "Claude_Code_OAuth_Token_Termorcharness_Test"
+        ));
+        assert!(inherited_identity("cmux_hook") && !inherited_identity("PATH"));
+    }
+
+    /// A key set under another case of its name (what Windows keeps when it replaces an
+    /// inherited `anthropic_api_key`) is still one of the values to mask.
+    #[test]
+    fn secret_values_are_found_whatever_the_case_of_their_name() {
+        let mut command = std::process::Command::new("claude");
+        command
+            .env("anthropic_api_key", "fake-key-lowercase-0123")
+            .env("Claude_Code_OAuth_Token", "fake-token-mixedcase-0123")
+            .env("OTHER", "not-a-secret-0123");
+        let found: Vec<String> = secret_values(&command)
+            .iter()
+            .map(|v| v.expose().to_owned())
+            .collect();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(!found.iter().any(|v| v.starts_with("not-a-secret")));
+    }
+
     #[test]
     fn claude_code_never_gets_what_loads_code_into_node() {
         std::env::set_var("NODE_PATH", "/outside/node_modules");
@@ -972,6 +1094,37 @@ mod tests {
             "the real home stays"
         );
         assert!(envs.contains(&("ANTHROPIC_API_KEY_TERMORCHARNESS_TEST".into(), None)));
+    }
+
+    /// The CLI account never keeps a session in the user's `~/.claude`, whatever asks for
+    /// it: the host, or `runtime.context` through the SDK bridge (`enable_runtime`).
+    #[test]
+    fn the_cli_account_never_keeps_a_session_even_under_the_runtime_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ClaudeConfig::for_account(dir.path(), &accounts::AccountId::cli());
+        config.program = vec!["/bin/sh".into()];
+        config.sdk_bridge = Some(dir.path().join("termorcharness-claude-sdk"));
+        config.persist_session = true;
+        config.harness_compaction = true;
+        config.requested_session = Some("11111111-2222-4333-a444-555555555555".into());
+        config.resume_session = Some("66666666-2222-4333-a444-555555555555".into());
+        assert!(!config.keeps_sessions());
+        let args: Vec<String> = config
+            .agent_command(dir.path(), Duration::from_secs(1))
+            .unwrap()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.iter().any(|a| a == "--no-session-persistence"),
+            "{args:?}"
+        );
+        for flag in [
+            "--termorcharness-sdk-session",
+            "--termorcharness-sdk-resume",
+        ] {
+            assert!(!args.iter().any(|a| a == flag), "{flag} : {args:?}");
+        }
     }
 
     /// Native Claude Code on the CLI's login leaves the user's settings and MCP
@@ -1067,10 +1220,8 @@ mod tests {
 
     #[cfg(unix)]
     fn executable(path: &Path, text: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::executable_fixture::write(path, text, 0o755);
         path.to_path_buf()
     }
 

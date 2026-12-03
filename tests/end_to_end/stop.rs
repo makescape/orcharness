@@ -765,7 +765,7 @@ fn a_user_stop_during_a_cell_ends_the_turn_without_its_result() {
 
 /// A background command started in an earlier turn is not the stopped turn's: the user's Stop
 /// of a later turn leaves it running to its end. Where background commands exist, as the
-/// tests of `rlm.rs` are gated.
+/// tests of `jobs.rs` are gated.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn a_user_stop_leaves_a_background_command_of_an_earlier_turn_running() {

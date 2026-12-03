@@ -67,6 +67,10 @@ pub(super) fn answer_outside_turn(
     move |process, message| answer_mcp(process, message, capabilities)
 }
 
+/// What a tool call or a permission request still open when a turn is interrupted gets back:
+/// an error result, so Claude Code ends the call and its session goes on.
+pub(super) const ABORTED: &str = "Operation aborted";
+
 pub(super) fn answer_during_interrupt(
     capabilities: Capabilities,
 ) -> impl FnMut(&mut ClaudeProcess, &Value) -> Result<bool, StreamError> {
@@ -76,7 +80,7 @@ pub(super) fn answer_during_interrupt(
         }
         let request = &message["request"];
         let id = &message["request_id"];
-        let reason = "Le tour Claude a été interrompu.";
+        let reason = ABORTED;
         match request["subtype"].as_str() {
             Some("mcp_message") => process.respond(id, json!({
                 "mcp_response": { "jsonrpc": "2.0", "id": request["message"]["id"],
@@ -115,49 +119,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mail_is_listed_and_recognized_only_when_offered() {
-        for mail in [false, true] {
-            let caps = Capabilities {
-                workers: true,
-                mail,
-                ..Default::default()
-            };
-            let list = mcp_reply(&json!({"id":1,"method":"tools/list"}), caps);
-            assert_eq!(
-                list["result"]["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|t| t["name"] == "send_task"),
-                mail
-            );
-            assert_eq!(super::super::is_ours(caps, "mcp__kernel__send_task"), mail);
-            assert_eq!(super::super::is_ours(caps, "mcp__kernel__answer"), mail);
-            let worker = Capabilities {
-                workers: false,
-                ask: true,
-                ..caps
-            };
-            let worker_list = mcp_reply(&json!({"id":1,"method":"tools/list"}), worker);
-            assert_eq!(
-                worker_list["result"]["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|t| t["name"] == "ask_coordinator"),
-                mail
-            );
-            assert_eq!(
-                super::super::is_ours(worker, "mcp__kernel__ask_coordinator"),
-                mail
-            );
-            assert_eq!(
-                super::super::allowed_tools(worker).contains("mcp__kernel__ask_coordinator"),
-                mail
-            );
-            assert_eq!(
-                super::super::allowed_tools(caps).contains("mcp__kernel__send_task"),
-                mail
+    fn the_removed_coordination_tools_are_neither_listed_nor_recognized() {
+        let caps = Capabilities {
+            workers: true,
+            ..Default::default()
+        };
+        let list = mcp_reply(&json!({"id":1,"method":"tools/list"}), caps);
+        let listed = list["result"]["tools"].as_array().unwrap();
+        assert!(listed.iter().any(|t| t["name"] == "spawn_task"));
+        assert!(super::super::is_ours(caps, "mcp__kernel__spawn_task"));
+        for removed in ["send_task", "answer", "ask_coordinator"] {
+            assert!(!listed.iter().any(|t| t["name"] == removed), "{removed}");
+            let tool = format!("mcp__kernel__{removed}");
+            assert!(!super::super::is_ours(caps, &tool), "{removed}");
+            assert!(
+                !super::super::allowed_tools(caps).contains(&tool),
+                "{removed}"
             );
         }
     }

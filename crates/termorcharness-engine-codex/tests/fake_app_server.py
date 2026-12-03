@@ -2,19 +2,28 @@
 0.164.0 protocol, scripted turns. Every client message is logged to FAKE_LOG.
 
 FAKE_SIGNED_IN=1   account/read answers with a ChatGPT account
+FAKE_SIGNED_IN=apikey  account/read answers with an API key login
+                   (`account/login/start` with `chatgptDeviceCode` answers a verification URL and a code)
+A sign-in is kept where `cli_auth_credentials_store` says, as Codex keeps it: `file` writes
+`$CODEX_HOME/auth.json` (fake tokens), which account/read of a later start reads back;
+`keyring` on Linux first reaches the session bus (`/run/user/<uid>/bus`), which the engine
+profile refuses, and the sign-in then fails; elsewhere it stays in memory.
 FAKE_TURN=tool     turn: Codex approval request, one run_code call, a reply
 FAKE_TURN=hang     turn never completes (timeout test)
 FAKE_TURN=crash    the process dies during the turn (code 3, a secret on stderr)
 FAKE_TURN=usage-limit  the weekly window is used up: a rate-limit update, then the turn fails
+FAKE_TURN=quota-warning  the weekly window reaches 85 % early in its week (twice the same update,
+                   the five-hour one at 40 %), then a reply
 FAKE_TURN=compaction  Codex compacts the thread (item and deprecated notification), then as `tool`
 FAKE_TURN=tools    FAKE_CALLS run_code calls in a row (code FAKE_CODE, else a print), then a reply; FAKE_CALLS=7,2 makes 7 in the
                    first turn and 2 in the next ones (default 1). Each turn has its own id (`U<n>`)
                    and interruption. `turn/interrupt` stops the turn's worker, which records the
                    call still waiting (`pending_at_interrupt`) and leaves it pending; only then is
-                   `turn/completed` (interrupted) sent. An answer that comes for it later is
-                   logged as `late_answer`. That a real app-server drops such a call is an
-                   assumption: its schema (0.172.0) only has a `serverRequest/resolved`
-                   notification, never observed on an interrupt here.
+                   `turn/completed` (interrupted) sent. The engine's answer that comes for it
+                   later ("Operation aborted") is logged as `late_answer`. That a real
+                   app-server accepts such an answer is an assumption: its schema (0.172.0)
+                   only has a `serverRequest/resolved` notification, never observed on an
+                   interrupt here.
 FAKE_TURN=fail_once the first turn fails (`turn/completed` with `status: failed`), later ones as `tool`
 FAKE_TURN=hang_once the first turn never completes until interrupted, later ones as `tool`
 FAKE_TURN=stream   the model writes a text delta every 0.1 s for FAKE_FOR seconds (default 2.5),
@@ -24,6 +33,8 @@ FAKE_TURN=noise    for FAKE_FOR seconds, every 0.05 s, notifications that are no
                    model producing (another turn's and another thread's deltas, rate limits, a
                    retry announced, a command's output, a native command's item started and
                    completed, an empty delta of this turn, an unknown method), then nothing more
+FAKE_CALL_AT_INTERRUPT=1  with `tools`: a new `run_code` call (`late-call`) reaches the client
+                   between its `turn/interrupt` and the interrupted `turn/completed`
 FAKE_LIFETIME=s    the fake exits by itself after s seconds, whatever the client waits for
 FAKE_STRICT=1      every turn has its own id (`U<n>`) and request ids (`s-1-U<n>`, `s-2-U<n>`);
                    `turn/interrupt` drops the turn's pending request (`pending_at_interrupt`)
@@ -44,6 +55,7 @@ FAKE_WEB_INPUT=x  request user input via RPC (sync) or a raw tool call (async)
 """
 import json
 import os
+import socket
 import sys
 import threading
 import time
@@ -51,6 +63,7 @@ from pathlib import Path
 
 LOG = os.environ["FAKE_LOG"]
 signed_in = os.environ.get("FAKE_SIGNED_IN") == "1"
+api_key = os.environ.get("FAKE_SIGNED_IN") == "apikey"
 lock = threading.Lock()
 waiting = {}
 raw_events = False
@@ -100,9 +113,40 @@ def pending_requests():
     return [rid for rid, slot in list(waiting.items()) if slot[1] is None and rid not in abandoned]
 
 
+STORE = next((arg.split("=", 1)[1].strip('"') for arg in sys.argv
+              if arg.startswith("cli_auth_credentials_store=")), None)
+
+
+def stored_login():
+    if STORE != "file":
+        return False
+    try:
+        return json.loads(Path(os.environ["CODEX_HOME"], "auth.json").read_text()).get("auth_mode") == "chatgpt"
+    except (KeyError, OSError, ValueError):
+        return False
+
+
+def keep_login():
+    """Keeps a sign-in where Codex would; the reason it could not, else None."""
+    if STORE == "file":
+        Path(os.environ["CODEX_HOME"], "auth.json").write_text(json.dumps({
+            "auth_mode": "chatgpt",
+            "tokens": {"access_token": "fake-own-access", "refresh_token": "fake-own-refresh", "account_id": "acct-own"},
+        }))
+    elif STORE == "keyring" and sys.platform.startswith("linux"):
+        try:
+            with socket.socket(socket.AF_UNIX) as bus:
+                bus.connect(f"/run/user/{os.getuid()}/bus")
+        except OSError as error:
+            return f"failed to save CLI auth to keyring: {error}"
+    return None
+
+
 def account():
-    if signed_in:
+    if signed_in or stored_login():
         return {"account": {"type": "chatgpt", "email": "kevin@example.test", "planType": "pro"}, "requiresOpenaiAuth": True}
+    if api_key:
+        return {"account": {"type": "apiKey"}, "requiresOpenaiAuth": True}
     return {"account": None, "requiresOpenaiAuth": True}
 
 
@@ -224,6 +268,19 @@ def run_turn(thread_id, turn_id, prompt):
               "willRetry": False, "error": error}})
         send({"method": "turn/completed", "params": {"threadId": thread_id,
               "turn": {"id": turn_id, "status": "failed", "error": error, "items": []}}})
+        return
+    if mode == "quota-warning":
+        # A week that started a day ago: its first seventh.
+        reset = int(time.time()) + 6 * 86400
+        for _ in range(2):
+            send({"method": "account/rateLimits/updated", "params": {"rateLimits": {
+                "limitId": "codex",
+                "primary": {"usedPercent": 40, "windowDurationMins": 300, "resetsAt": reset},
+                "secondary": {"usedPercent": 85, "windowDurationMins": 10080, "resetsAt": reset}}}})
+        send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "completedAtMs": 1,
+              "item": {"type": "agentMessage", "id": "m1", "text": "Fait."}}})
+        send({"method": "turn/completed", "params": {"threadId": thread_id,
+              "turn": {"id": turn_id, "status": "completed", "items": []}}})
         return
     if mode == "fail_once" and turns_started == 1:
         error = {"message": "stream ended before the response completed", "codexErrorInfo": "other"}
@@ -347,11 +404,19 @@ def main():
             send({"id": request_id, "result": {"userAgent": f"fake/{version} (test)", "codexHome": os.environ.get("CODEX_HOME")}})
         elif method == "account/read":
             send({"id": request_id, "result": account()})
+        elif method == "account/login/start" and params.get("type") == "chatgptDeviceCode":
+            send({"id": request_id, "result": {"type": "chatgptDeviceCode", "loginId": "L1",
+                                               "verificationUrl": "https://auth.openai.com/codex/device",
+                                               "userCode": "FAKE-CODE"}})
+            kept = keep_login()
+            signed_in = kept is None
+            send({"method": "account/login/completed", "params": {"loginId": "L1", "success": kept is None, "error": kept}})
         elif method == "account/login/start":
             send({"id": request_id, "result": {"type": "chatgpt", "loginId": "L1",
                                                "authUrl": "https://auth.openai.com/oauth/authorize?state=x"}})
-            signed_in = True
-            send({"method": "account/login/completed", "params": {"loginId": "L1", "success": True, "error": None}})
+            kept = keep_login()
+            signed_in = kept is None
+            send({"method": "account/login/completed", "params": {"loginId": "L1", "success": kept is None, "error": kept}})
         elif method == "config/read" and web_search:
             servers = search_mcp_servers()
             log({"search_mcp_servers": servers})
@@ -390,6 +455,10 @@ def main():
             interrupts[turn_id].set()
             # The worker sees the interruption before the turn is said complete.
             log({"worker_stopped": turn_id, "seen": stopped_workers[turn_id].wait(5)})
+            if os.environ.get("FAKE_CALL_AT_INTERRUPT") == "1":
+                send({"id": "late-call", "method": "item/tool/call", "params": {
+                    "threadId": current_thread, "turnId": turn_id, "callId": "late-call",
+                    "tool": "run_code", "arguments": {"code": "print('late')"}}})
             send({"method": "turn/completed", "params": {"threadId": current_thread,
                   "turn": {"id": turn_id, "status": "interrupted", "items": []}}})
         elif method == "turn/interrupt" and os.environ.get("FAKE_TURN") == "hang_once":

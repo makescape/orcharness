@@ -3,9 +3,8 @@
 //! from its worker's own journal and session. Pure functions, so that a restart, the
 //! model and the window read the same state.
 use super::graph::PlanNode;
-use super::revision::{ApprovedRevision, RevisionJournal};
 use crate::harness::workers::{pending_card, WorkerState};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use termorcharness_store::journal::Event;
@@ -87,17 +86,6 @@ pub struct NodeView {
     pub state: NodeState,
 }
 
-/// The immutable result of the assigned worker attempt.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub(super) struct AcceptedCheckpoint {
-    pub attempt: u64,
-    #[serde(rename = "intentSeq")]
-    pub intent_seq: i64,
-    pub turn: u32,
-    pub base: String,
-    pub commit: String,
-}
-
 /// A plan of a coordinator, as its journal says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PlanView {
@@ -107,28 +95,21 @@ pub struct PlanView {
 
 pub(super) struct ReplayedPlan {
     pub view: PlanView,
-    pub declared_seq: i64,
-    pub revised_nodes: HashMap<String, ApprovedRevision>,
-    pub automatic: Option<Value>,
-    pub intents: HashMap<String, i64>,
-    pub accepted: HashMap<String, AcceptedCheckpoint>,
+    /// Declared as automatic, with a combining node, or revised by an earlier
+    /// version: read back, never advanced again.
+    pub retired: bool,
 }
 
 /// The plans of a coordinator, oldest first, from its own journal: each node with the
 /// last state journaled for it. A node is started once a `worker.spawned` or a
 /// `plan.node` names its task, and never again.
 pub fn replay(events: &[Event]) -> Vec<PlanView> {
-    replay_with_evidence(events)
-        .into_iter()
-        .map(|plan| plan.view)
-        .collect()
+    replayed(events).into_iter().map(|plan| plan.view).collect()
 }
 
-pub(super) fn replay_with_evidence(events: &[Event]) -> Vec<ReplayedPlan> {
+pub(super) fn replayed(events: &[Event]) -> Vec<ReplayedPlan> {
     let mut plans: Vec<ReplayedPlan> = Vec::new();
-    let mut revisions = RevisionJournal::default();
     for event in events {
-        revisions.observe(event);
         let p = &event.payload;
         match event.kind.as_str() {
             "plan.declared" => {
@@ -138,6 +119,7 @@ pub(super) fn replay_with_evidence(events: &[Event]) -> Vec<ReplayedPlan> {
                 ) else {
                     continue;
                 };
+                let retired = p.get("automatic").is_some() || nodes.iter().any(|node| node.combine);
                 plans.push(ReplayedPlan {
                     view: PlanView {
                         id: id.to_owned(),
@@ -150,16 +132,36 @@ pub(super) fn replay_with_evidence(events: &[Event]) -> Vec<ReplayedPlan> {
                             })
                             .collect(),
                     },
-                    declared_seq: event.seq,
-                    revised_nodes: HashMap::new(),
-                    automatic: p.get("automatic").cloned(),
-                    intents: HashMap::new(),
-                    accepted: HashMap::new(),
+                    retired,
                 });
             }
             "plan.revised" => {
-                if let Some(plan) = plans.last_mut().filter(|plan| p["plan"] == plan.view.id) {
-                    revisions.apply(plan, event);
+                let Some(plan) = plans.iter_mut().find(|plan| p["plan"] == plan.view.id) else {
+                    continue;
+                };
+                plan.retired = true;
+                // The step the human approved joined the plan: read back with it, so its
+                // events and its worker keep their node.
+                let proposed = events.iter().find(|e| {
+                    e.seq < event.seq
+                        && e.kind == "plan.revision_proposed"
+                        && e.payload["proposalId"] == p["proposalId"]
+                });
+                let revision = proposed.map(|e| &e.payload["proposal"]["revision"]);
+                let node = revision
+                    .filter(|revision| revision["plan"] == plan.view.id)
+                    .and_then(|revision| {
+                        serde_json::from_value::<PlanNode>(revision["task"].clone()).ok()
+                    });
+                if let Some(node) = node {
+                    let known = |id: &str| plan.view.nodes.iter().any(|n| n.node.id == id);
+                    if !known(&node.id) && node.after.iter().all(|after| known(after)) {
+                        plan.view.nodes.push(NodeView {
+                            node,
+                            task: None,
+                            state: NodeState::Pending,
+                        });
+                    }
                 }
             }
             "plan.attempt_intent" | "worker.spawned" | "plan.node" => {
@@ -167,40 +169,12 @@ pub(super) fn replay_with_evidence(events: &[Event]) -> Vec<ReplayedPlan> {
                     continue;
                 };
                 let view = &mut plan.view.nodes[node];
-                let automatic = plan.automatic.is_some();
-                let intent_seq = plan.intents.get(&view.node.id).copied();
-                if plan.accepted.contains_key(&view.node.id)
-                    || (automatic
-                        && event.kind == "worker.spawned"
-                        && (p["attempt"] != 1
-                            || intent_seq.is_none()
-                            || p["intentSeq"].as_i64() != intent_seq
-                            || view.state != NodeState::Uncertain
-                            || p["task"].as_str().is_none_or(str::is_empty)))
+                let completion = event.kind == "plan.node" && p["state"] == "done";
+                if completion && (view.task.is_none() || p["task"].as_str() != view.task.as_deref())
                 {
                     continue;
                 }
-                let completion = event.kind == "plan.node" && p["state"] == "done";
-                if completion {
-                    if view.task.is_none() || p["task"].as_str() != view.task.as_deref() {
-                        continue;
-                    }
-                    if automatic {
-                        let Ok(accepted) =
-                            serde_json::from_value::<AcceptedCheckpoint>(p["accepted"].clone())
-                        else {
-                            continue;
-                        };
-                        if accepted.attempt != 1 || Some(accepted.intent_seq) != intent_seq {
-                            continue;
-                        }
-                        plan.accepted.insert(view.node.id.clone(), accepted);
-                    }
-                }
                 if let Some(task) = p["task"].as_str() {
-                    if automatic && event.kind != "worker.spawned" && view.task.is_none() {
-                        continue;
-                    }
                     if view.task.as_deref().is_some_and(|known| known != task) {
                         // A late event from another attempt cannot change the
                         // state of the worker already assigned to this node.
@@ -210,11 +184,7 @@ pub(super) fn replay_with_evidence(events: &[Event]) -> Vec<ReplayedPlan> {
                 }
                 match (event.kind.as_str(), NodeState::read(p)) {
                     ("plan.node", Some(state)) => view.state = state,
-                    ("plan.attempt_intent", _)
-                        if view.state == NodeState::Pending
-                            && (!automatic || p["attempt"] == 1) =>
-                    {
-                        plan.intents.insert(view.node.id.clone(), event.seq);
+                    ("plan.attempt_intent", _) if view.state == NodeState::Pending => {
                         view.state = NodeState::Uncertain;
                     }
                     ("worker.spawned", _)
@@ -384,14 +354,14 @@ only the user can resume its session; tell them"
 
 /// For the recap of a reopened coordinator: its plan is not finished, as last journaled.
 pub fn recap_line(events: &[Event]) -> Option<String> {
-    let replayed = replay_with_evidence(events).into_iter().last()?;
+    let replayed = replayed(events).into_iter().last()?;
     let plan = replayed.view;
     if plan.finished() {
         return None;
     }
     let ids: Vec<&str> = plan.nodes.iter().map(|n| n.node.id.as_str()).collect();
-    let instructions = if replayed.automatic.is_some() {
-        "The harness advances it when ready. Use `wait` to inspect states and `result` to read each worker's result."
+    let instructions = if replayed.retired {
+        "It uses an orchestration feature that was removed, so it no longer advances: tell the user."
     } else {
         "Call `wait` to carry it on, then read each `result`."
     };
@@ -599,5 +569,130 @@ mod tests {
             }
         );
         assert_eq!(state(&[], WorkerState::Closed), NodeState::Interrupted);
+    }
+
+    /// Plans an earlier version declared automatic, combining or revised are read
+    /// back without failing, and marked so that nothing advances them.
+    #[test]
+    fn a_plan_of_a_removed_feature_is_read_back_and_retired() {
+        let declare = |seq: i64, plan: &str, extra: Value| {
+            let mut payload = json!({ "plan": plan, "nodes": [node("a", &[]), node("b", &["a"])] });
+            if let (Some(payload), Some(extra)) = (payload.as_object_mut(), extra.as_object()) {
+                payload.extend(extra.clone());
+            }
+            event(seq, "co", "plan.declared", payload)
+        };
+        let mut combining = node("b", &["a"]);
+        combining.combine = true;
+        let events = [
+            declare(1, "p1", json!({ "automatic": {} })),
+            declare(2, "p2", json!({ "nodes": [node("a", &[]), combining] })),
+            declare(3, "p3", json!({})),
+            event(4, "co", "plan.revised", json!({ "plan": "p3" })),
+            declare(5, "p4", json!({})),
+        ];
+        let retired: Vec<(String, bool)> = replayed(&events)
+            .into_iter()
+            .map(|plan| (plan.view.id, plan.retired))
+            .collect();
+        assert_eq!(
+            retired,
+            [
+                ("p1".to_owned(), true),
+                ("p2".to_owned(), true),
+                ("p3".to_owned(), true),
+                ("p4".to_owned(), false)
+            ]
+        );
+        assert!(recap_line(&events[..4])
+            .unwrap()
+            .contains("no longer advances"));
+        assert!(!recap_line(&events).unwrap().contains("no longer advances"));
+    }
+
+    /// The step an approved revision added is read back with its plan: its worker
+    /// keeps its node, so `wait` and `result` still find it by name. The journal is shaped
+    /// as an earlier version wrote it: a revision needed an automatic plan and the accepted
+    /// evidence of the step it follows.
+    #[test]
+    fn an_approved_revision_step_is_read_back_with_its_worker() {
+        let evidence = json!({ "node": "a", "checkpoint": "c1", "intentSeq": 2 });
+        let revision = json!({
+            "plan": "p1", "evidence": evidence, "task": node("fix", &["a"]),
+            "reason": "a missed a case", "scope": "fix it", "expectedEvidence": "tests pass"
+        });
+        let events = [
+            event(
+                1,
+                "co",
+                "plan.declared",
+                json!({ "toolId": "t1", "plan": "p1", "nodes": [node("a", &[])],
+                    "automatic": { "base": "b0", "mode": "auto", "authority": "x",
+                        "routes": { "a": "codex" } } }),
+            ),
+            event(
+                2,
+                "co",
+                "plan.attempt_intent",
+                json!({ "plan": "p1", "node": "a", "attempt": 1 }),
+            ),
+            event(
+                3,
+                "co",
+                "worker.spawned",
+                json!({ "plan": "p1", "node": "a", "task": "w-a", "attempt": 1,
+                    "intentSeq": 2 }),
+            ),
+            event(
+                4,
+                "co",
+                "plan.node",
+                json!({ "plan": "p1", "node": "a", "task": "w-a", "state": "done",
+                    "accepted": { "attempt": 1, "intentSeq": 2, "turn": 1, "base": "b0",
+                        "commit": "c1" } }),
+            ),
+            event(
+                5,
+                "co",
+                "plan.revision_proposed",
+                json!({ "proposalId": "r1", "proposal": { "declarationSeq": 1,
+                    "project": "/r", "revision": revision, "route": "codex" } }),
+            ),
+            event(
+                6,
+                "co",
+                "plan.revised",
+                json!({ "plan": "p1", "proposalId": "r1", "cardId": "card-1" }),
+            ),
+            event(
+                7,
+                "co",
+                "plan.attempt_intent",
+                json!({ "plan": "p1", "node": "fix", "attempt": 1 }),
+            ),
+            event(
+                8,
+                "co",
+                "worker.spawned",
+                json!({ "plan": "p1", "node": "fix", "task": "w-fix", "attempt": 1,
+                    "intentSeq": 7 }),
+            ),
+        ];
+        let plans = replayed(&events);
+        assert_eq!(plans.len(), 1);
+        assert!(plans[0].retired);
+        let a = &plans[0].view.nodes[0];
+        assert_eq!(
+            (a.node.id.as_str(), a.task.as_deref(), &a.state),
+            ("a", Some("w-a"), &NodeState::Done)
+        );
+        let fix = plans[0]
+            .view
+            .nodes
+            .iter()
+            .find(|n| n.node.id == "fix")
+            .expect("approved step lost");
+        assert_eq!(fix.task.as_deref(), Some("w-fix"));
+        assert_eq!(fix.state, NodeState::Working);
     }
 }
