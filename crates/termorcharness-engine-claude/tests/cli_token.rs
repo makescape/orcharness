@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use termorcharness_engine_claude::accounts::{AccountId, CLI_RENEW_FAILED};
 use termorcharness_engine_claude::engine::ClaudeEngine;
-use termorcharness_engine_claude::{ClaudeConfig, EngineSandbox};
+use termorcharness_engine_claude::{ClaudeConfig, EngineSandbox, Mode};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -267,4 +267,78 @@ fn the_default_account_without_a_login_runs_on_the_signed_in_cli() {
     work.sandbox = config.sandbox.clone();
     assert!(work.on_cli_login().is_none());
     assert!(ClaudeEngine::connect(work, Duration::from_secs(5)).is_err());
+}
+
+/// The CLI's credentials with the scopes given (`None`: an entry without the field).
+fn credentials_with_scopes(access: &str, scopes: Option<&str>) -> String {
+    let at = now_ms() + 3_600_000;
+    let scopes = scopes.map_or(String::new(), |s| format!(r#","scopes":{s}"#));
+    format!(
+        r#"{{"claudeAiOauth":{{"accessToken":"{access}","refreshToken":"{REFRESH}","expiresAt":{at}{scopes}}}}}"#
+    )
+}
+
+const SCOPES: &str = r#"["user:inference","user:profile"]"#;
+
+/// Refusal fallback on, the token alone also carries its login's real scopes, so that
+/// Claude Code arms the same fallback model as the CLI on its own login: through `claude
+/// -p`, and through the SDK bridge's command, which hands its environment on to Claude Code.
+#[test]
+fn with_the_refusal_fallback_the_token_carries_its_login_s_scopes_on_both_transports() {
+    for bridge in [false, true] {
+        let Some(mut setup) = Setup::new("fake-access-1", Duration::from_secs(3600), false) else {
+            return;
+        };
+        std::fs::write(
+            home().join(".claude/.credentials.json"),
+            credentials_with_scopes("fake-access-1", Some(SCOPES)),
+        )
+        .unwrap();
+        setup.config.refusal_fallback = true;
+        let env = if bridge {
+            // The fake stands for the bridge: it records what the bridge would pass on.
+            setup.config.mode = Mode::Termorcharness;
+            setup.config.sdk_bridge = Some(setup.config.program[0].clone().into());
+            let cwd = setup.dir.path().to_path_buf();
+            let output = setup
+                .config
+                .agent_command(&cwd, Duration::from_secs(10))
+                .unwrap()
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            std::fs::read_to_string(setup.claude_cli().join("engine-env")).unwrap()
+        } else {
+            setup.run().unwrap()
+        };
+        assert_eq!(
+            var(&env, "CLAUDE_CODE_OAUTH_SCOPES"),
+            Some("user:inference user:profile"),
+            "bridge: {bridge}"
+        );
+        assert_eq!(var(&env, "CLAUDE_CODE_OAUTH_TOKEN"), Some("fake-access-1"));
+    }
+}
+
+/// Fallback off, or a login entry without scopes: no scopes are passed, as before.
+#[test]
+fn without_the_fallback_or_without_scopes_no_scopes_are_passed() {
+    for (fallback, scopes) in [(false, Some(SCOPES)), (true, None)] {
+        let Some(mut setup) = Setup::new("fake-access-1", Duration::from_secs(3600), false) else {
+            return;
+        };
+        std::fs::write(
+            home().join(".claude/.credentials.json"),
+            credentials_with_scopes("fake-access-1", scopes),
+        )
+        .unwrap();
+        setup.config.refusal_fallback = fallback;
+        let env = setup.run().unwrap();
+        assert_eq!(
+            var(&env, "CLAUDE_CODE_OAUTH_SCOPES"),
+            None,
+            "{fallback} {scopes:?}"
+        );
+        assert_eq!(var(&env, "CLAUDE_CODE_OAUTH_TOKEN"), Some("fake-access-1"));
+    }
 }

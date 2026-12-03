@@ -207,6 +207,7 @@ pub fn bench(options: &Options, which: &[&str]) -> Result<Verdict, String> {
         path = dir.join(format!("{file_stamp}-{n}.md"));
         n += 1;
     }
+    let refusal_fallback = options.claude_refusal_fallback()?;
     let header = format!(
         "# Benchmark des harnais\n\nMoteurs : {} · modèle Codex : {} · modèle Claude : {} · modèle OpenCode : {} · compte Claude : {} · cache de claude@termorcharness : {} (claude@natif : le sien) · {} passage(s) par cas et par moteur · codex@natif : outils de Codex, sandbox `workspace-write`, sans approbation · claude@natif : outils de Claude Code, sandbox Bash, éditions acceptées, autres demandes refusées · claude@bypass : idem en `bypassPermissions`, aucune approbation · repli de Claude après refus : {} · codex@termorcharness et claude@termorcharness : `run_code` dans le kernel, cartes accordées par --yes ({}).\n\n",
         kinds.iter().map(|k| k.name()).collect::<Vec<_>>().join(", "),
@@ -218,7 +219,7 @@ pub fn bench(options: &Options, which: &[&str]) -> Result<Verdict, String> {
             .claude_cache_ttl()
             .map_or("défaut de Claude Code", |ttl| ttl.as_str()),
         repeat,
-        if options.claude_refusal_fallback {
+        if refusal_fallback {
             "activé"
         } else {
             "désactivé (modèle épinglé)"
@@ -243,7 +244,7 @@ pub fn bench(options: &Options, which: &[&str]) -> Result<Verdict, String> {
             "opencodeModel": options.opencode_model,
             // `cli` runs on the machine's Claude Code login: a campaign compares with another of the same account.
             "claudeAccount": claude_account,
-            "claudeRefusalFallback": options.claude_refusal_fallback,
+            "claudeRefusalFallback": refusal_fallback,
             "claudeCacheTtl": options.claude_cache_ttl().map(|ttl| ttl.as_str()),
             "userRules": options.user_rules,
             "grant": options.grant.unwrap_or_default(),

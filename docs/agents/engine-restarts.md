@@ -274,10 +274,25 @@ streams. Tests: `a_stalled_request_is_interrupted_and_the_turn_continues`, `the_
 A refusal ends the turn because termorcharness turns off Claude Code's own refusal fallback (`CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`,
 `ClaudeConfig::refusal_fallback`): a run is answered by the model under test. The flag `claude.refusal_fallback`
 (experimental, off) leaves Claude Code its fallback: a refused answer is retried on another model, kept for the session,
-and journaled as `engine.claude.refusal` with `fallback: true` and both models. Harbor's Claude Code agent leaves the
+and journaled as `engine.claude.refusal` with `fallback: true` and both models. Claude Code picks that model by refusal
+category, and for `claude-opus-5-5` only `bio`, `cyber` and `frontier_llm` have a route (Claude Code 2.1.336): any other
+category, such as the `reasoning_extraction` refusals of the harness v2 bench (03/12/2026), still ended in
+`model_refusal_no_fallback`. So the flag also sets `CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL=1`, Claude Code's catch-all
+route to the same fallback model, and the switch covers every category. Which model that route arms depends on the
+login: Claude Code arms `claude-opus-5`, but on a first-party login without the scope `user:profile` it walks the Opus
+line-up down to `claude-opus-4-8`. On Linux and Windows the CLI's login reaches a sandboxed Claude Code as its access
+token alone (`accounts::CLI_TOKEN_ONLY`), and with a token alone Claude Code assumes `user:inference` only. So, with the
+flag on, termorcharness also passes that login's real scopes in `CLAUDE_CODE_OAUTH_SCOPES`, read from the same entry as
+the token (none if the entry lists none), and the run falls back to the model the CLI itself would use. This is tied to
+the flag on purpose: Claude Code gates other behaviours on `user:profile`, and they are not inventoried yet. The CLI's `--claude-refusal-fallback` asks for
+the same thing, and the bench's report shows the value the engine got. Harbor's Claude Code agent leaves the
 fallback on, and Unharnessed's published Terminal-Bench run shows "Claude Opus 5.5 → Claude Opus 5" on tasks Opus 5.5
-refused (21/11/2026); a score measured with it on must say so. Test:
-`the_refusal_fallback_flag_leaves_claude_code_its_fallback`.
+refused (21/11/2026); a score measured with it on must say so. Tests:
+`the_refusal_fallback_flag_leaves_claude_code_its_fallback`,
+`the_refusal_fallback_flag_reaches_claude_code_through_the_sdk_bridge`,
+`the_engine_and_the_bench_record_agree_on_the_refusal_fallback`,
+`with_the_refusal_fallback_the_token_carries_its_login_s_scopes_on_both_transports`,
+`without_the_fallback_or_without_scopes_no_scopes_are_passed`.
 
 The host also sets the lifetime of Claude Code's prompt-cache writes (since 01/12/2026) from
 `TERMORCHARNESS_CLAUDE_CACHE_TTL` (`5m` or `1h`, read at each connection, `engines.rs`), as the CLI does from

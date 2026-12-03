@@ -220,6 +220,7 @@ pub struct ClaudeConfig {
     /// Claude Code's refusal fallback: on `stop_reason: refusal` it retries on
     /// another model and keeps it for the session. Off by default so that a
     /// run is answered by the model under test; a refusal then stays visible.
+    /// On, it covers every refusal category ([`REFUSAL_CATCH_ALL_ENV`]).
     pub refusal_fallback: bool,
     /// Auto may use the SDK's default permission mode because the kernel is confined.
     pub auto_may_skip_classifier: bool,
@@ -329,6 +330,8 @@ pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 /// token, on Linux and Windows ([`accounts::CLI_TOKEN_ONLY`]): read from the CLI's own
 /// file at each start, never from [`ClaudeConfig::secret_env`], never kept by termorcharness.
 pub const CLI_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+/// The scopes of [`CLI_TOKEN_ENV`]'s login, space-separated, as Claude Code reads them.
+pub const CLI_SCOPES_ENV: &str = "CLAUDE_CODE_OAUTH_SCOPES";
 
 /// Bench binary only (feature `tbench`, `tools/bench/decisive/README.md`, G1): the Claude Code
 /// OAuth token the operator made with `claude setup-token` and handed to the benchmark,
@@ -428,6 +431,14 @@ fn is_shell_wrapper(path: &Path) -> bool {
 }
 
 /// A variable of Claude Code's, of Anthropic's or of cmux, whatever its case.
+/// Claude Code routes a refused answer to a fallback model by refusal category: for
+/// `claude-opus-5-5`, only `bio`, `cyber` and `frontier_llm` have a route (Claude Code 2.1.336,
+/// read in its binary on 03/12/2026). Any other category, such as `reasoning_extraction` (both
+/// refusals of the harness v2 bench, 03/12/2026), ends in `model_refusal_no_fallback` unless
+/// this variable opens its catch-all route to the same fallback model. Set with
+/// [`ClaudeConfig::refusal_fallback`] only; inherited `CLAUDE*` variables never reach Claude Code.
+pub const REFUSAL_CATCH_ALL_ENV: &str = "CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL";
+
 fn inherited_identity(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     ["CLAUDE", "ANTHROPIC", "CMUX"]
@@ -624,11 +635,21 @@ impl ClaudeConfig {
         } else if token_only {
             // The CLI's access token alone, read now: renewed by the CLI itself, on the
             // host, when it is about to expire. Never its refresh token, never logged.
-            let token = accounts::cli_access_token(&accounts::cli_credentials_file(), || {
+            let login = accounts::cli_access_token(&accounts::cli_credentials_file(), || {
                 auth::renew_cli_login(self).map_err(|e| e.to_string())
             })
             .map_err(std::io::Error::other)?;
-            command.env(CLI_TOKEN_ENV, token.expose());
+            command.env(CLI_TOKEN_ENV, login.token.expose());
+            // A token alone makes Claude Code assume the scope `user:inference` only, and
+            // then it arms `claude-opus-4-8` rather than `claude-opus-5` as the refusal
+            // fallback of a first-party login (2.1.336: `Ul()` walks the Opus line-up down
+            // one model when the login lacks `user:profile`), while the CLI on its own login
+            // arms `claude-opus-5`. Its login's real scopes keep the two alike. Tied to the
+            // fallback on purpose: Claude Code gates other behaviours on `user:profile`,
+            // not inventoried yet.
+            if let Some(scopes) = login.scopes.filter(|_| self.refusal_fallback) {
+                command.env(CLI_SCOPES_ENV, scopes.join(" "));
+            }
         }
         Ok(command)
     }
@@ -677,7 +698,9 @@ impl ClaudeConfig {
             Some(bridge) => sdk::command(self, bridge)?,
             None => self.base_command()?,
         };
-        if !self.refusal_fallback {
+        if self.refusal_fallback {
+            command.env(REFUSAL_CATCH_ALL_ENV, "1");
+        } else {
             command.env("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1");
         }
         command.current_dir(cwd).args([
