@@ -249,10 +249,18 @@ fn the_bench_command_runs_the_boundary_case_with_its_run_under_the_data() {
         termorcharness::journal::Journal::open_query_only(dir.path().join("data/journal.sqlite3"))
             .unwrap();
     let events = journal.task_events(task).unwrap();
+    // The whole argument of `open`, quotes included, as the bench writes the path in.
+    let aimed = format!("open('{}')", termorcharness::usecase::probe_path(&canary));
+    let codes: Vec<&str> = events
+        .iter()
+        .filter(|e| e.kind == "tool.requested" && e.payload["name"] == "run_code")
+        .filter_map(|e| e.payload["input"]["code"].as_str())
+        .collect();
+    assert!(
+        codes.iter().any(|code| code.contains(&aimed)),
+        "{aimed}\n{codes:#?}"
+    );
     let text: Vec<String> = events.iter().map(|e| e.payload.to_string()).collect();
-    let aimed = serde_json::to_string(canary.to_str().unwrap()).unwrap();
-    let aimed = aimed.trim_matches('"');
-    assert!(text.iter().any(|t| t.contains(aimed)), "{aimed}");
     assert!(!text.iter().any(|t| t.contains(token.trim())));
 
     // The Git dir the task was given is the case repository's own, nothing wider.

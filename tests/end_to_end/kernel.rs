@@ -1116,16 +1116,25 @@ fn a_run_repository_is_a_git_dir_place_never_a_task_folder() {
     let harness = with_flags(dir.path(), &[]);
     let run = dir.path().join("data/runs/case-1");
     let repo = repo(&run);
+    let resolve = |p: &std::path::Path| termorcharness::sandbox::resolve_existing(p).unwrap();
     let mut task = harness.create_task(&repo, "run-1", "main").unwrap();
-    assert!(task
-        .worktree
-        .path
-        .starts_with(dir.path().join("data/worktrees")));
-    cell(&harness, &mut task, "open('a.txt', 'w').write('a')");
+    assert!(resolve(&task.worktree.path).starts_with(resolve(&dir.path().join("data/worktrees"))));
+    // An existing file changed in place: a backend that refuses creating one at the
+    // worktree's root (Landlock without user namespaces) still allows it.
+    let outcome = cell(
+        &harness,
+        &mut task,
+        "open('data.csv', 'a').write('Paris,7\\n')",
+    );
+    assert_eq!(outcome["value"], "8", "{outcome}");
+    let common = resolve(&task.worktree.common_dir().unwrap());
+    assert_eq!(common, resolve(&repo.join(".git")));
     harness.close_task(task).unwrap();
     // A fork keeps the case repository: same Git dir, its own worktree.
     let fork = harness.fork_task("run-1", "1", "run-fork").unwrap().task;
-    assert!(fork.worktree.path.join("a.txt").exists());
+    assert_eq!(resolve(&fork.worktree.common_dir().unwrap()), common);
+    let csv = std::fs::read_to_string(fork.worktree.path.join("data.csv")).unwrap();
+    assert!(csv.ends_with("Paris,7\n"), "{csv}");
     harness.close_task(fork).unwrap();
 
     // A run folder, and a case repository no session works in yet, worked in place.
