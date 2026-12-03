@@ -70,6 +70,8 @@ fn spawn_from(data: &Path, agent: &Path, blocked: bool) -> Daemon {
         .arg("--data")
         .arg(data)
         .env("TERMORCHARNESS_CODEX", agent)
+        // Ends with the test process on every Unix, also killed before `prctl` below.
+        .env(local::WATCH_PID_ENV, std::process::id().to_string())
         .stdin(Stdio::null());
     // Killed with the test process, even when it is killed itself (no `Drop` then).
     #[cfg(target_os = "linux")]
@@ -1003,6 +1005,26 @@ fn a_prepared_task_runs_its_first_message_and_an_unused_one_leaves_nothing() {
     let at = |kind: &str| kinds.iter().position(|k| k == kind);
     assert!(at("task.mode_changed") < at("turn.started"), "{kinds:?}");
     assert!(at("task.mode_changed").is_some(), "{kinds:?}");
+}
+
+/// A daemon the test starts itself ([`spawn_from`]) watches the test process, so that it
+/// ends with it where no parent death signal holds (macOS, the window between fork and
+/// `prctl`). Linux only: it reads the daemon's environment in `/proc`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_daemon_the_test_starts_watches_the_test_process() {
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    let daemon = spawn(&data, &dir.path().join("codex"));
+    let environ = std::fs::read(format!("/proc/{}/environ", daemon.0.id())).unwrap();
+    let watched = format!("{}={}", local::WATCH_PID_ENV, std::process::id());
+    assert!(
+        environ.split(|b| *b == 0).any(|v| v == watched.as_bytes()),
+        "{watched} absent"
+    );
 }
 
 /// A daemon a window started (`local::start`) ends with the process its environment

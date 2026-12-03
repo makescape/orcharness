@@ -281,6 +281,8 @@ impl Daemon {
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .process_group(0)
+            // Out of the test's group: it ends with the test process even when that is killed.
+            .env(local::WATCH_PID_ENV, std::process::id().to_string())
             // Only the bridge beside the packaged daemon may answer, never the checkout's.
             .env_remove("TERMORCHARNESS_CLAUDE_SDK");
         for (key, value) in agents {
