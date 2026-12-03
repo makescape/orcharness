@@ -2317,12 +2317,13 @@ fn aborted_answers(fake: &Fake) -> usize {
         .count()
 }
 
-/// The `-p` processes the fake was started as.
+/// The Claude Code sessions the fake was started as: `-p` from termorcharness, or stream-json
+/// input without `-p` from the Agent SDK (bridge), as the fake itself tells them apart.
 fn sessions(fake: &Fake) -> usize {
     fake.log()
         .into_iter()
         .filter_map(|e| serde_json::from_value::<Vec<String>>(e["argv"].clone()).ok())
-        .filter(|argv| argv.first().map(String::as_str) == Some("-p"))
+        .filter(|argv| argv.iter().any(|a| a == "-p" || a == "--input-format"))
         .count()
 }
 
@@ -2669,17 +2670,23 @@ fn a_stopped_turn_is_drained_until_its_own_result(bridge: bool) {
     engine.set_cwd(task.worktree.path.clone());
     let control = task.turn_control();
     let admitted = control.admit();
-    let stopper = {
-        let control = control.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
+    // Stopped once the prompt hangs in Claude Code, not after a fixed delay: a cold start
+    // through the bridge can outlast one, and a Stop before the prompt never sends it.
+    let error = std::thread::scope(|scope| {
+        let stopper = scope.spawn(|| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while fake.log().iter().all(|e| e.get("stalled_at").is_none()) {
+                assert!(std::time::Instant::now() < deadline, "{:?}", fake.log());
+                std::thread::sleep(Duration::from_millis(20));
+            }
             assert!(control.stop_admitted("arrêté par l’utilisateur"));
-        })
-    };
-    let error = harness
-        .run_turn(&mut task, "Réfléchis", &mut engine)
-        .unwrap_err();
-    stopper.join().unwrap();
+        });
+        let error = harness
+            .run_turn(&mut task, "Réfléchis", &mut engine)
+            .unwrap_err();
+        stopper.join().unwrap();
+        error
+    });
     assert!(
         matches!(&error, termorcharness_core::HarnessError::Stopped(_)),
         "{error}"

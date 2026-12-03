@@ -353,6 +353,7 @@ def run_mode(prompt, mode, web):
         return
     if mode in ("stall_once", "ping_once", "stall_success", "stall_auth", "stall_503") and not stall_done:
         stall_done = True
+        log({"stalled_at": time.monotonic()})
         if mode == "ping_once":
             log({"pings_started_at": time.monotonic()})
             while not interrupted.wait(0.04):
