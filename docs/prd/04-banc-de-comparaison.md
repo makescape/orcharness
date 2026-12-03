@@ -9,6 +9,9 @@
   Le critère « sans intervention » ne vaut donc que pour le bras leanharness tant que l'adaptateur de référence
   ne sait pas passer par un relais qui garde la clé sur l'hôte.
 - Rapport Markdown : réussite, tours, tokens, coût par tâche réussie, médiane et p90, et les 5 tâches où l'écart est le plus grand.
+- Troisième bras (décembre 2026) : termorcharness avec sa vérification (revue `always`) et sa boucle d'objectif,
+  face à termorcharness en réglages produit. Règle de sortie du propriétaire : ce bras n'est retenu que s'il gagne au
+  moins 5 points de taux de réussite ; le rapport l'applique et chiffre le surcoût (voir `bench/README.md`).
 
 ## Prompt /speckit.specify
 ```

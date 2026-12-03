@@ -4,6 +4,27 @@ Joue leanharness et termorcharness sur un sous-ensemble de Terminal-Bench, avec 
 même compte Claude (OAuth, abonnement) et la même version de Claude Code, écrit une ligne JSON par tâche au format
 commun du PRD 00, puis un rapport Markdown.
 
+Trois bras, l'un après l'autre :
+
+| Bras | Réglages (`contract.env`) |
+| --- | --- |
+| `leanharness` | Témoin minimal : `claude -p` sur l'hôte, un seul outil `bash` dans le conteneur |
+| `termorcharness` | Réglages produit : `TERMORCH_FLAGS=claude.sdk=on` (le transport par défaut du produit depuis le 12/11/2026 ; sans lui, l'adaptateur passerait à `claude -p`), tout autre flag à sa valeur produit |
+| `termorcharness-verify` | Le même, plus `runtime.verify=on` avec la revue `always` (`VERIFY_REVIEW`) et la boucle d'objectif (`GOAL_MINUTES`) |
+
+Pourquoi la revue `always` : `runtime.verify=on` seul ne fait rien sur Terminal-Bench. Sans vérification déclarée,
+la revue par défaut (`on_failure`) ne se déclenche jamais et aucune correction n'est demandée
+(`runtime/verification.rs` de termorcharness, `verify_candidate`). Avec `always`, un relecteur indépendant (même
+modèle, noyau en lecture seule) relit chaque réponse candidate et peut demander deux corrections. La boucle
+d'objectif (`run --goal`) relance le modèle tant qu'il n'a pas déclaré la tâche finie, avec un audit de chaque
+exigence ; aucune vérification n'étant déclarée, la déclaration du modèle clôt l'objectif. Sa limite de temps
+(`GOAL_MINUTES`, au plus `LIMIT_MIN`) est celle de l'essai : la relance de bilan qui suit cette limite ne prend pas de
+temps de travail avant l'arrêt de Harbor.
+
+Règle de sortie (décision du propriétaire) : `termorcharness-verify` n'est retenu que s'il dépasse `termorcharness`
+d'au moins `EXIT_POINTS` (5) points de taux de réussite. Le rapport l'applique sur les tâches jugées pour ces deux
+bras, avec le surcoût en jetons et en dollars.
+
 | Fichier | Rôle |
 | --- | --- |
 | [`contract.env`](contract.env) | Contrat commun : corpus, modèle, limite d'appels d'outil et de temps, cache, commit de termorcharness, authentification, version de Claude Code |
@@ -11,14 +32,14 @@ commun du PRD 00, puis un rapport Markdown.
 | [`leanharness_agent.py`](leanharness_agent.py) | Adaptateur Harbor externe : leanharness sur l'hôte, ses commandes bash dans le conteneur de la tâche |
 | [`termorch_oauth_agent.py`](termorch_oauth_agent.py) | Sous-classe de l'adaptateur épinglé de termorcharness : jeton factice, proxy et CA de session dans le conteneur |
 | [`oauth_relay.py`](oauth_relay.py) | Relais OAuth côté hôte : remplace le jeton factice par le vrai pour `api.anthropic.com` seulement |
-| [`compare.sh`](compare.sh) | Script unique : les deux bras, collecte, rapport |
+| [`compare.sh`](compare.sh) | Script unique : les trois bras, collecte, rapport |
 | [`bench_results.py`](bench_results.py) | Format commun (`collect`), rapport (`report`), reproductibilité à ±1 tâche (`repro`) |
 | [`test_bench.py`](test_bench.py) | Tests sans Harbor, sans Docker, sans modèle, sans Claude Code ni vrai jeton |
 
 ## Ce qui est réutilisé, sans y écrire
 
 - Le corpus Terminal-Bench 4.1.0 et ses images, préparés par `~/lab/sandbox/codeharness-tbench/run3h.sh prepare`.
-- Harbor (`harbor run`), avec les mêmes options communes pour les deux bras.
+- Harbor (`harbor run`), avec les mêmes options communes pour les trois bras.
 
 ## Prérequis d'un vrai lancement
 
@@ -31,12 +52,26 @@ commun du PRD 00, puis un rapport Markdown.
 
 3. Claude Code sur l'hôte, à la version `CLAUDE_VERSION` du contrat (`claude --version`, vérifiée par `compare.sh`).
 4. Un jeton `claude setup-token` (lancé par l'opérateur) dans `CLAUDE_CODE_OAUTH_TOKEN` : un seul compte pour les
-   deux bras.
-5. Le dossier `tbench/` de termorcharness au commit `fad3b739` (v0.2.4, `TERMORCH_TBENCH`), par exemple
-   `git worktree add /tmp/termorch-fad3b739 fad3b739` dans le dépôt termorcharness, et le binaire Linux
-   `termorcharness` de ce commit (`TERMORCH_BIN`, voir la docstring de son adaptateur). `compare.sh` vérifie que
+   trois bras.
+5. Le dossier `tbench/` de termorcharness au commit `TERMORCH_COMMIT` (`24def84`, `TERMORCH_TBENCH`), par exemple
+   `git worktree add ../termorch-24def84 24def84` dans le dépôt termorcharness. `compare.sh` vérifie que
    `TERMORCH_TBENCH` est une copie de travail git à ce commit, sans modification de `tbench/`.
-6. Étape 0, avant un premier passage complet : un essai manuel sur une tâche (`ONLY=<tâche>`) montre que Claude Code
+6. `TERMORCH_BIN`, un dossier avec, construits depuis cette copie de travail (voir la docstring de son
+   adaptateur) : le binaire Linux `termorcharness` (fonctionnalité `tbench` ; `orchestration`, que demande
+   `runtime.verify`, est dans les fonctionnalités par défaut) et le pont Agent SDK de chaque libc avec son
+   `bridge.json` (`claude.sdk=on`) :
+
+   ```sh
+   CARGO_TARGET_DIR=target/linux cargo zigbuild --release --target x86_64-unknown-linux-musl --features tbench
+   (cd claude-sdk && bun run build && bun run build --server)
+   bin=<TERMORCH_BIN> && mkdir -p "$bin" && sdk=termorcharness-claude-sdk-x86_64-unknown-linux
+   cp target/linux/x86_64-unknown-linux-musl/release/termorcharness "$bin/"
+   cp claude-sdk/dist/termorcharness-claude-sdk "$bin/$sdk-gnu"
+   cp claude-sdk/dist/bridge.json "$bin/$sdk-gnu.bridge.json"
+   cp claude-sdk/dist/x86_64-unknown-linux-musl/termorcharness-claude-sdk "$bin/$sdk-musl"
+   cp claude-sdk/dist/x86_64-unknown-linux-musl/bridge.json "$bin/$sdk-musl.bridge.json"
+   ```
+7. Étape 0, avant un premier passage complet : un essai manuel sur une tâche (`ONLY=<tâche>`) montre que Claude Code
    de la version du contrat accepte, dans le conteneur, le proxy et le jeton factice. En cas d'échec, le bras
    termorcharness est collecté à part comme au PRD 04 et le rapport le dit.
 
@@ -48,29 +83,31 @@ Vérifier sans rien lancer (aucun appel au modèle, aucun conteneur) :
 bench/compare.sh --dry-run
 ```
 
-Lancer les deux bras (consomme l'abonnement : un passage complet de chaque bras), puis le rapport :
+Lancer les trois bras (consomme l'abonnement : un passage complet de chaque bras), puis le rapport :
 
 ```sh
-CLAUDE_CODE_OAUTH_TOKEN=... LEAN_BIN="$PWD/.work/bin" TERMORCH_TBENCH=/tmp/termorch-fad3b739/tbench \
-  TERMORCH_BIN=<dossier du binaire termorcharness> bench/compare.sh lh-$(date +%Y%m%d-%H%M)
+CLAUDE_CODE_OAUTH_TOKEN=... LEAN_BIN="$PWD/.work/bin" TERMORCH_TBENCH=<copie de travail 24def84>/tbench \
+  TERMORCH_BIN=<dossier des binaires termorcharness> bench/compare.sh lh-$(date +%Y%m%d-%H%M)
 ```
 
 `N=<tâches en parallèle>` (4 par défaut), `ONLY="<tâche> <tâche>"` (une partie du sous-ensemble),
 `RELAY_PORT` (port du relais OAuth, 8788 par défaut, 0 pour un port libre) et `LEANHARNESS_CLAUDE` (le `claude` de
 l'hôte) sont facultatifs. Les jobs Harbor, journaux et résultats vont dans `.work/bench/` :
-`.work/bench/<job>/termorcharness.jsonl`, `leanharness.jsonl` et `rapport.md`. Relancer la même commande
+`.work/bench/<job>/termorcharness.jsonl`, `termorcharness-verify.jsonl`, `leanharness.jsonl` et `rapport.md`. Relancer la même commande
 avec le même nom de job reprend après un arrêt : un bras dont le job Harbor existe (`.work/bench/jobs/<job>-<bras>`)
 n'est pas rejoué, seulement collecté. Le premier lancement enregistre le contrat effectif du job
 (`.work/bench/<job>/contract.txt` : paramètres de `contract.env`, dont `AUTH`, `LEAN_BACKEND` et `CLAUDE_VERSION`,
-`SETUP`, empreintes SHA-256 des binaires leanharness et termorcharness, liste des tâches) ; une reprise qui en
+`SETUP`, empreintes SHA-256 des binaires leanharness et termorcharness et des ponts Agent SDK, liste des tâches) ; une reprise qui en
 change un terme (autre `ONLY`, autre binaire, autre version de Claude Code) est refusée avec la différence, tout comme un job (leanharness ou termorcharness importé) qui a des essais sans contrat : rien ne dirait quel binaire les a joués
-ou un bras qui a des essais hors de la liste des tâches. Le job termorcharness est vérifié essai par essai
+ou un bras qui a des essais hors de la liste des tâches. Chaque job termorcharness est vérifié essai par essai
 (`bench_results.py check`, sur la configuration que Harbor enregistre dans chaque `result.json`) : agent
 (`termorch_oauth_agent:TermorchOauthAgent`), modèle, `engine=claude`, `claude_auth=oauth`, `max_tool_calls`,
-`turn_timeout`, `claude_version`, multiplicateurs de temps, aucun autre réglage de l'adaptateur (`effort`,
-`flags`... ; seuls `bin_dir` et `relay` sont libres), un seul essai par
+`turn_timeout`, `claude_version`, multiplicateurs de temps, les réglages de son bras (`flags`, et pour
+`termorcharness-verify` `review` et `goal_minutes`) et aucun autre (`effort`... ; seuls `bin_dir` et `relay` sont
+libres), un seul essai par
 tâche et le même `task_checksum` que l'essai leanharness de la tâche ; un écart arrête le script. Le
-binaire termorcharness n'y figure pas : son empreinte est celle du contrat du job. Si ce job n'a pas un essai pour chaque tâche (Harbor interrompu), le script
+binaire termorcharness n'y figure pas : son empreinte est celle du contrat du job. Chaque bras termorcharness a sa
+sonde (plus bas). Si un job n'a pas un essai pour chaque tâche (Harbor interrompu), le script
 s'arrête en listant les tâches manquantes : supprimer ce dossier et relancer pour rejouer le bras.
 
 Reproductibilité (critère du PRD 04, ±1 tâche) entre deux lancements du même harness sur le même ensemble de
@@ -120,9 +157,10 @@ raison est dans `agent/leanharness.txt`). Un essai coupé par la limite de temps
 l'essai sur un code de sortie non nul (limite d'appels d'outil, erreur d'API) : le vérificateur juge, le journal dit
 pourquoi leanharness s'est arrêté (`stop`, repris dans la ligne commune).
 
-Le rapport compare les tâches jouées par les deux harness sans erreur d'infrastructure (aucune : il refuse de
+Le rapport compare les tâches jouées par tous les bras sans erreur d'infrastructure (aucune : il refuse de
 s'écrire et `compare.sh` échoue) : réussite, coût total et
-par tâche réussie, médiane et p90 (rang le plus proche) des tours, jetons, coût, durée et erreurs d'outil, puis les
+par tâche réussie, médiane et p90 (rang le plus proche) des tours, jetons, coût, durée et erreurs d'outil, la règle
+de sortie (`termorcharness-verify` face à `termorcharness`, sur les tâches jugées pour ces deux bras), puis les
 5 tâches au plus gros écart (verdict différent d'abord, puis écart de jetons totaux) avec le chemin de leurs journaux.
 
 ## Secrets
@@ -161,7 +199,7 @@ resté illisible est compté (`unreadable`) et la ligne porte alors un avertisse
 installe dans le conteneur, en root et s'ils manquent, les outils que l'adaptateur termorcharness épinglé demande à
 Harbor (`git`, certificats CA, `ripgrep`) : une recherche `rg` marche pareil des deux côtés.
 
-termorcharness : l'adaptateur épinglé (`fad3b739`) fait tourner Claude Code dans le conteneur et lui passe
+termorcharness : l'adaptateur épinglé (`24def84`) fait tourner Claude Code dans le conteneur et lui passe
 `CLAUDE_CODE_OAUTH_TOKEN` par l'environnement de l'exec. `termorch_oauth_agent.py` (sous-classe, sans modifier
 l'adaptateur) lui donne un jeton factice `sk-ant-oat01-<aléa>` (il passe la vérification de préfixe), plus
 `HTTPS_PROXY` vers `oauth_relay.py` (par la passerelle par défaut du conteneur, avec un identifiant de proxy tiré pour
@@ -184,13 +222,20 @@ relayé ; la négociation TLS doit finir sous 30 s, une requête arriver en enti
 connexions au plus. Chaque requête relayée laisse une ligne `relayed <méthode> <route> <statut>` dans
 `relay.log` ; aucune requête (paramètres), aucun en-tête ni corps n'est journalisé.
 
-Sonde : avant le corpus termorcharness, `compare.sh` joue un essai de la première tâche (job
-`<job>-termorcharness-sonde-<date>` dans `$WORK/sondes`, hors du job et du rapport) et
+Sonde : avant le corpus de chaque bras termorcharness, `compare.sh` joue un essai de la première tâche avec les
+réglages du bras (job `<job>-<bras>-sonde-<date>` dans `$WORK/sondes`, hors du job et du rapport) et
 exige dans `relay.log` une ligne `relayed POST /v1/messages 2xx` : la preuve que le Claude Code épinglé a obtenu une
-réponse du modèle par le proxy, la CA et le jeton factice. Sans elle, le bras n'est pas lancé : une panne
+réponse du modèle par le proxy, la CA et le jeton factice. Avec `claude.sdk=on`, Claude Code est lancé par le pont
+Agent SDK, qui lui passe son environnement (`claude-sdk/src/main.ts` de termorcharness), proxy et CA compris. Sans elle, le bras n'est pas lancé : une panne
 d'authentification ne peut pas être comptée comme un échec du modèle.
 
 ## Limites connues
+
+- Bras `termorcharness-verify` : termorcharness compte `max_tool_calls` par tour, et la boucle d'objectif ouvre un
+  tour par relance (40 au plus) ; la seule limite commune effective de ce bras est le temps (`LIMIT_MIN`). La revue
+  `always` et les relances dépensent davantage : le rapport chiffre ce surcoût à côté de la règle de sortie.
+- `claude.sdk=on` derrière le relais OAuth n'a jamais tourné sur un vrai Harbor : la sonde de chaque bras le prouve
+  ou arrête le bras avant le corpus.
 
 - Jeton factice : depuis un conteneur termorcharness, il permet des appels au modèle sur l'abonnement, à travers le
   relais, le temps du lancement ; le vrai jeton n'y entre jamais. Même limite que le relais de clé du PRD 04.

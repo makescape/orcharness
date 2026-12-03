@@ -1,7 +1,7 @@
 """Common result format (PRD 00) and comparison report (PRD 04).
 
-    python3 -I bench/bench_results.py collect <leanharness|termorcharness> <harbor job dir> > results.jsonl
-    python3 -I bench/bench_results.py report <a.jsonl> <b.jsonl> > rapport.md
+    python3 -I bench/bench_results.py collect <leanharness|termorcharness|termorcharness-verify> <harbor job dir> > results.jsonl
+    python3 -I bench/bench_results.py report [--exit-points <n>] <a.jsonl> <b.jsonl> [<c.jsonl>] > rapport.md
     python3 -I bench/bench_results.py repro <run1.jsonl> <run2.jsonl>
     python3 -I bench/bench_results.py check <harbor job dir> <other arm's job dir> <config.path>=<value>...
 
@@ -24,7 +24,10 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
-HARNESSES = ("leanharness", "termorcharness")
+# The bench's arms: the `harness` field of a line. Both termorcharness arms read its journal.
+HARNESSES = ("leanharness", "termorcharness", "termorcharness-verify")
+# The exit rule (owner's decision): the verify arm against the product-defaults arm.
+BASE_ARM, VERIFY_ARM = "termorcharness", "termorcharness-verify"
 FIELDS = ("harness", "task_id", "success", "turns", "input_tokens", "output_tokens",
           "cache_read_tokens", "cache_write_tokens", "cost_usd", "duration_s", "tool_errors")
 # $ per million tokens: (input, cache read, cache write 5 min, output, cache write 1 h). Same
@@ -233,7 +236,7 @@ def collect(harness: str, job: Path) -> list[dict]:
             # leanharness never started (usage error 2, no container found, binary not runnable):
             # not a model failure. Its reason is in agent/leanharness.txt.
             line["infra_error"] = line["infra_error"] or "NoJournal"
-        elif harness == "termorcharness" and (agent_dir / TERMORCH_JOURNAL).is_file():
+        elif (agent_dir / TERMORCH_JOURNAL).is_file():
             journal = agent_dir / TERMORCH_JOURNAL
             line.update(termorch_totals(journal), journal=str(journal))
         lines.append(line)
@@ -325,9 +328,9 @@ def tokens(line: dict) -> int:
     return sum(line[k] or 0 for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"))
 
 
-def gap(a: dict, b: dict) -> tuple:
+def gap(lines: list[dict]) -> tuple:
     """A different verdict first, then the largest difference of total tokens."""
-    return (a["success"] != b["success"], abs(tokens(a) - tokens(b)))
+    return (len({r["success"] for r in lines}) > 1, max(map(tokens, lines)) - min(map(tokens, lines)))
 
 
 def duplicates(lines: list[dict]) -> list[str]:
@@ -337,38 +340,74 @@ def duplicates(lines: list[dict]) -> list[str]:
     return sorted(k for k, n in counts.items() if n > 1)
 
 
-def report(runs: list[list[dict]]) -> str:
+def exit_rule(by: dict, points: int) -> list[str]:
+    """The owner's rule: the verify arm is kept only if its success rate beats the product-defaults
+    arm by `points` at least, on the tasks both judged (leanharness's exclusions do not enter it),
+    with what it spent more in tokens and in cost."""
+    base, verify = by[BASE_ARM], by[VERIFY_ARM]
+    common = sorted(t for t in base if t in verify and not base[t]["infra_error"] and not verify[t]["infra_error"])
+    if not common:
+        return ["", "## Règle de sortie", "", f"Aucune tâche jugée pour {BASE_ARM} et {VERIFY_ARM} : règle non applicable."]
+    stats = {arm: summary([by[arm][t] for t in common]) for arm in (BASE_ARM, VERIFY_ARM)}
+    delta = stats[VERIFY_ARM]["rate"] - stats[BASE_ARM]["rate"]
+    spent = {arm: sum(tokens(by[arm][t]) for t in common) for arm in (BASE_ARM, VERIFY_ARM)}
+    extra_tokens = 100 * (spent[VERIFY_ARM] / spent[BASE_ARM] - 1) if spent[BASE_ARM] else None
+    costs = [stats[arm]["total_cost"] for arm in (BASE_ARM, VERIFY_ARM)]
+    extra_cost = 100 * (costs[1] / costs[0] - 1) if None not in costs and costs[0] else None
+    kept = delta >= points
+    return [
+        "", "## Règle de sortie", "",
+        f"{VERIFY_ARM} est retenu s'il dépasse {BASE_ARM} d'au moins {points} points de taux de réussite, "
+        f"sur les {len(common)} tâches jugées pour les deux (un point vaut {fmt(100 / len(common), 1)} % "
+        "d'une tâche ; deux lancements d'un même bras peuvent différer d'une tâche).", "",
+        f"| Mesure | {BASE_ARM} | {VERIFY_ARM} |", "| --- | --- | --- |",
+        f"| Réussite | {stats[BASE_ARM]['passed']}/{len(common)} ({fmt(stats[BASE_ARM]['rate'], 1)} %) | "
+        f"{stats[VERIFY_ARM]['passed']}/{len(common)} ({fmt(stats[VERIFY_ARM]['rate'], 1)} %) |",
+        f"| Jetons totaux | {fmt(spent[BASE_ARM])} | {fmt(spent[VERIFY_ARM])} |",
+        f"| Coût total ($) | {fmt(costs[0], 2)} | {fmt(costs[1], 2)} |", "",
+        f"Écart : {delta:+.1f} points ; surcoût en jetons : "
+        f"{'n/d' if extra_tokens is None else f'{extra_tokens:+.1f} %'} ; surcoût en dollars : "
+        f"{'n/d' if extra_cost is None else f'{extra_cost:+.1f} %'}.",
+        f"Verdict : **{VERIFY_ARM} {'retenu' if kept else 'non retenu'}** "
+        f"({fmt(delta, 1)} points, seuil {points}).",
+    ]
+
+
+def report(runs: list[list[dict]], exit_points: int | None = None) -> str:
     if twice := duplicates([line for lines in runs for line in lines]):
         raise ValueError(f"report: several trials for {', '.join(twice)}")
     by = {}
     for lines in runs:
         for line in lines:
             by.setdefault(line["harness"], {})[line["task_id"]] = line
-    harnesses = [h for h in HARNESSES if h in by] + sorted(h for h in by if h not in HARNESSES)
-    if len(harnesses) != 2:
-        raise ValueError(f"report: two harnesses expected, found {harnesses}")
-    a, b = harnesses
-    # Same tasks, without an infrastructure error on either side: the fair comparison.
-    shared = sorted(t for t in by[a] if t in by[b] and not by[a][t]["infra_error"] and not by[b][t]["infra_error"])
-    excluded = sorted((set(by[a]) | set(by[b])) - set(shared))
+    arms = [h for h in HARNESSES if h in by] + sorted(h for h in by if h not in HARNESSES)
+    if len(arms) not in (2, 3):
+        raise ValueError(f"report: two or three arms expected, found {arms}")
+    # Same tasks, without an infrastructure error in any arm: the fair comparison.
+    shared = sorted(t for t in by[arms[0]] if all(t in by[h] and not by[h][t]["infra_error"] for h in arms))
+    excluded = sorted(set().union(*(by[h] for h in arms)) - set(shared))
     if not shared:
-        raise ValueError(f"report: no task judged for both harnesses ({len(excluded)} excluded: "
-                         "infrastructure error or played by one side only)")
-    stats = {h: summary([by[h][t] for t in shared]) for h in harnesses}
+        raise ValueError(f"report: no task judged for every arm ({len(excluded)} excluded: "
+                         "infrastructure error or not played by every arm)")
+    stats = {h: summary([by[h][t] for t in shared]) for h in arms}
     out = [
         "# Banc de comparaison leanharness / termorcharness",
         "",
-        f"Tâches comparées : {len(shared)} (jouées par les deux harness sans erreur d'infrastructure).",
+        f"Tâches comparées : {len(shared)} (jouées par tous les bras sans erreur d'infrastructure).",
         "Limite commune : appels d'outil (commande bash / cellule `run_code`) et temps ; le nombre de requêtes "
         "au modèle n'est pas plafonné à l'identique (termorcharness v0.2.4 n'a pas ce plafond).",
         "Pannes d'API ou de Claude Code (`ApiError`, `ClaudeError`) : détectées et exclues pour leanharness "
         "seulement ; côté termorcharness, "
         "elles comptent comme des échecs.",
     ]
+    if VERIFY_ARM in arms:
+        out.append(f"{VERIFY_ARM} : termorcharness compte la limite d'appels d'outil par tour et sa boucle "
+                   "d'objectif ouvre un tour par relance ; pour ce bras, la limite commune effective est le temps.")
     if excluded:
         out.append(f"Tâches exclues : {len(excluded)} ({', '.join(excluded)}).")
-    out += ["", "## Résultats agrégés", "", f"| Mesure | {a} | {b} |", "| --- | --- | --- |"]
-    row = lambda label, f: out.append(f"| {label} | {f(stats[a])} | {f(stats[b])} |")  # noqa: E731
+    out += ["", "## Résultats agrégés", "", "| Mesure | " + " | ".join(arms) + " |",
+            "| --- |" + " --- |" * len(arms)]
+    row = lambda label, f: out.append(f"| {label} | " + " | ".join(f(stats[h]) for h in arms) + " |")  # noqa: E731
     row("Réussite", lambda s: f"{s['passed']}/{s['tasks']} ({fmt(s['rate'], 1)} %)")
     row("Coût total ($)", lambda s: fmt(s["total_cost"], 2))
     row("Coût par tâche réussie ($)", lambda s: fmt(s["cost_per_success"], 2))
@@ -378,18 +417,23 @@ def report(runs: list[list[dict]]) -> str:
         ("cost_usd", "Coût par tâche ($)", 2), ("duration_s", "Durée (s)", 0), ("tool_errors", "Erreurs d'outil", 0),
     ):
         row(f"{label} : médiane / p90", lambda s: f"{fmt(s[key][0], digits)} / {fmt(s[key][1], digits)}")
+    if exit_points is not None and BASE_ARM in arms and VERIFY_ARM in arms:
+        out += exit_rule(by, exit_points)
+    names = " / ".join(arms)
     out += ["", "Erreurs d'outil : non comparables d'un harness à l'autre. leanharness compte chaque commande "
             "bash sortie en erreur ou coupée (un `grep` sans résultat compte) ; termorcharness, chaque cellule "
             "`run_code` dont le code Python a levé une exception.",
             "", "## Les 5 tâches au plus gros écart", "",
             "Ordre : verdict différent d'abord, puis plus grand écart de jetons totaux.", "",
-            f"| Tâche | Réussite {a} / {b} | Jetons {a} / {b} | Tours {a} / {b} | Journal {a} | Journal {b} |",
-            "| --- | --- | --- | --- | --- | --- |"]
+            f"| Tâche | Réussite {names} | Jetons {names} | Tours {names} | "
+            + " | ".join(f"Journal {h}" for h in arms) + " |",
+            "| --- |" + " --- |" * (3 + len(arms))]
     verdict = lambda r: "oui" if r["success"] else "non"  # noqa: E731
-    for task in sorted(shared, key=lambda t: gap(by[a][t], by[b][t]), reverse=True)[:5]:
-        x, y = by[a][task], by[b][task]
-        out.append(f"| {task} | {verdict(x)} / {verdict(y)} | {fmt(tokens(x))} / {fmt(tokens(y))} | "
-                   f"{fmt(x['turns'])} / {fmt(y['turns'])} | `{x['journal'] or 'absent'}` | `{y['journal'] or 'absent'}` |")
+    for task in sorted(shared, key=lambda t: gap([by[h][t] for h in arms]), reverse=True)[:5]:
+        lines = [by[h][task] for h in arms]
+        out.append(f"| {task} | {' / '.join(map(verdict, lines))} | {' / '.join(fmt(tokens(r)) for r in lines)} | "
+                   f"{' / '.join(fmt(r['turns']) for r in lines)} | "
+                   + " | ".join(f"`{r['journal'] or 'absent'}`" for r in lines) + " |")
     return "\n".join(out) + "\n"
 
 
@@ -433,9 +477,15 @@ def main(argv: list[str]) -> int:
         for line in collect(argv[1], Path(argv[2])):
             print(json.dumps(line, ensure_ascii=False))
         return 0
-    if len(argv) == 3 and argv[0] == "report":
+    if argv[:1] == ["report"]:
+        points, files = None, argv[1:]
+        if files[:1] == ["--exit-points"] and len(files) > 1 and files[1].isdigit():
+            points, files = int(files[1]), files[2:]
+        if len(files) not in (2, 3):
+            print(__doc__.split("\n\n")[1], file=sys.stderr)
+            return 2
         try:
-            text = report([read_jsonl(Path(p)) for p in argv[1:]])
+            text = report([read_jsonl(Path(p)) for p in files], points)
         except ValueError as e:
             print(e, file=sys.stderr)
             return 1

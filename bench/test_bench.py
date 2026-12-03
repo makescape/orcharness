@@ -273,7 +273,7 @@ class PureParts(unittest.TestCase):
             expected = {"agent.model_name": "anthropic/claude-opus-5-5", "agent.kwargs.max_tool_calls": "300",
                         "agent.kwargs.engine": "claude", "agent.kwargs.claude_auth": "oauth",
                         "agent.kwargs.turn_timeout": "9000", "agent.kwargs.claude_version": "2.1.319",
-                        "agent_timeout_multiplier": "0.3125"}
+                        "agent.kwargs.flags": "claude.sdk=on", "agent_timeout_multiplier": "0.3125"}
             # bin_dir and relay are free.
             self.assertEqual(bench_results.contract_gaps(job, expected), [])
             expected["agent.kwargs.max_tool_calls"] = "2000"
@@ -380,6 +380,9 @@ class PureParts(unittest.TestCase):
             job = Path(tmp)
             fake_termorch_trial(job, "task-a", reward=0.0)
             [row] = bench_results.collect("termorcharness", job)
+            # The verify arm is the same harness: same journal, its own name.
+            [verify] = bench_results.collect("termorcharness-verify", job)
+        self.assertEqual(verify | {"harness": "termorcharness"}, row)
         self.assertEqual(set(bench_results.FIELDS) - set(row), set())
         self.assertEqual((row["turns"], row["input_tokens"], row["cache_read_tokens"], row["cache_write_tokens"],
                           row["output_tokens"], row["tool_errors"], row["cost_usd"], row["success"]),
@@ -397,6 +400,32 @@ class PureParts(unittest.TestCase):
         # t2 first (different verdict), then the largest token gaps.
         self.assertEqual(rows, ["t2", "t5", "t4", "t3", "t0"])
         self.assertIn("| Réussite | 6/6 (100.0 %) | 5/6 (83.3 %) |", text)
+
+    def test_three_arms_and_the_exit_rule_on_the_tasks_both_termorcharness_arms_judged(self):
+        lean = [line("leanharness", f"t{i}", True, 100) for i in range(20)]
+        base = [line("termorcharness", f"t{i}", i < 10, 100) for i in range(20)]
+        verify = [line("termorcharness-verify", f"t{i}", i < 11, 125) for i in range(20)]
+        # A leanharness exclusion leaves the main table but not the rule; a termorcharness one leaves both.
+        lean[19]["infra_error"] = "ClaudeError"
+        base[18]["infra_error"] = "NonZeroAgentExitCodeError"
+        text = bench_results.report([verify, lean, base], exit_points=5)
+        self.assertIn("Tâches comparées : 18", text)
+        self.assertIn("| Mesure | leanharness | termorcharness | termorcharness-verify |", text)
+        self.assertIn("| Réussite | 18/18 (100.0 %) | 10/18 (55.6 %) | 11/18 (61.1 %) |", text)
+        rule = text.split("## Règle de sortie")[1].split("##")[0]
+        self.assertIn("sur les 19 tâches jugées pour les deux", rule)
+        self.assertIn("| Réussite | 10/19 (52.6 %) | 11/19 (57.9 %) |", rule)
+        self.assertIn("Écart : +5.3 points ; surcoût en jetons : +25.0 %", rule)
+        self.assertIn("**termorcharness-verify retenu** (5.3 points, seuil 5)", rule)
+        self.assertIn("**termorcharness-verify non retenu** (5.3 points, seuil 6)",
+                      bench_results.report([verify, lean, base], exit_points=6))
+        # The gap table has a column per arm.
+        self.assertIn("| t10 | oui / non / oui | 100 / 100 / 125 |", text)
+        # Without the rule's threshold, or without both termorcharness arms, no rule is printed.
+        self.assertNotIn("Règle de sortie", bench_results.report([verify, lean, base]))
+        self.assertNotIn("Règle de sortie", bench_results.report([lean, base], exit_points=5))
+        with self.assertRaisesRegex(ValueError, "two or three arms"):
+            bench_results.report([lean], exit_points=5)
 
     def test_a_time_limit_stays_in_the_comparison_and_a_cut_last_line_is_dropped(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -435,7 +464,13 @@ class PureParts(unittest.TestCase):
         self.assertFalse(bench_results.repro(run(5), run(7))[0])
 
 
-def fake_termorch_trial(job: Path, task: str, reward: float) -> None:
+# The adapter settings of each termorcharness arm, as contract.env gives them.
+ARM_SETTINGS = {"termorcharness": {"flags": "claude.sdk=on"},
+                "termorcharness-verify": {"flags": "claude.sdk=on,runtime.verify=on", "review": "always",
+                                          "goal_minutes": 150}}
+
+
+def fake_termorch_trial(job: Path, task: str, reward: float, arm: str = "termorcharness") -> None:
     trial = job / f"{task}__abc1234"
     (trial / "agent").mkdir(parents=True)
     with closing(sqlite3.connect(trial / "agent" / "journal.sqlite3")) as db:
@@ -455,7 +490,7 @@ def fake_termorch_trial(job: Path, task: str, reward: float) -> None:
               "agent": {"name": name, "model_name": "anthropic/claude-opus-5-5",
                         "kwargs": {"engine": "claude", "claude_auth": "oauth", "max_tool_calls": 300,
                                    "turn_timeout": 9000, "claude_version": "2.1.319", "bin_dir": "/opt/termorch",
-                                   "relay": 8788}}}
+                                   "relay": 8788} | ARM_SETTINGS[arm]}}
     write_result(trial, task, name, reward, config=config)
 
 
@@ -900,11 +935,16 @@ def stub_bin(tmp: Path) -> Path:
     for name, text in scripts.items():
         (bin_dir / name).write_text(text)
         (bin_dir / name).chmod(0o755)
+    # The Agent SDK bridges claude.sdk=on needs, with their metadata.
+    for libc in ("gnu", "musl"):
+        bridge = f"termorcharness-claude-sdk-x86_64-unknown-linux-{libc}"
+        (bin_dir / bridge).write_text(f"bridge {libc}")
+        (bin_dir / f"{bridge}.bridge.json").write_text("{}")
     return bin_dir
 
 
 class DryRun(unittest.TestCase):
-    def test_dry_run_prints_both_commands_with_the_same_contract_and_starts_nothing(self):
+    def test_dry_run_prints_the_three_commands_with_the_same_contract_and_starts_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = stub_bin(Path(tmp))
             env = {"PATH": os.environ["PATH"], "HOME": tmp, "CLAUDE_CODE_OAUTH_TOKEN": REAL_TOKEN,
@@ -916,20 +956,31 @@ class DryRun(unittest.TestCase):
             self.assertNotIn(REAL_TOKEN, done.stdout + done.stderr)
             self.assertFalse(Path(f"{tmp}/work").exists())
         commands = [c for c in done.stdout.splitlines() if c.startswith("PYTHONPATH=")]
-        self.assertEqual(len(commands), 2)
+        self.assertEqual(len(commands), 3)
         shared = [c.split(" -a ")[0].split(" harbor run ", 1)[1] for c in commands]
-        self.assertEqual(shared[0], shared[1])
+        self.assertEqual(len(set(shared)), 1)
         self.assertIn("-i terminal-bench/cad-model -i terminal-bench/formal-crypto", shared[0])
         self.assertIn("-m anthropic/claude-opus-5-5", shared[0])
         self.assertIn("--agent-timeout-multiplier 0.3125", shared[0])
         for command in commands:
             self.assertIn("--ak max_tool_calls=300", command)
-        self.assertIn("-a termorch_oauth_agent:TermorchOauthAgent", commands[0])
-        self.assertIn("--ak claude_auth=oauth --ak claude_version=2.1.319", commands[0])
-        self.assertIn("--ak relay=8788", commands[0])
-        self.assertIn("-a leanharness_agent:LeanharnessAgent", commands[1])
-        self.assertIn("auth      : oauth pour les deux bras, Claude Code 2.1.319 (hôte : 2.1.319) ; jeton défini",
+        lean, base, verify = commands
+        self.assertIn("-a leanharness_agent:LeanharnessAgent", lean)
+        for command in (base, verify):
+            self.assertIn("-a termorch_oauth_agent:TermorchOauthAgent", command)
+            self.assertIn("--ak claude_auth=oauth --ak claude_version=2.1.319", command)
+            self.assertIn("--ak relay=8788", command)
+        # The two termorcharness arms differ by their adapter settings only.
+        self.assertIn("--ak flags=claude.sdk=on --ak bin_dir=", base)
+        self.assertIn("--job-name essai-termorcharness", base)
+        self.assertIn("--ak flags=claude.sdk=on\\,runtime.verify=on --ak review=always --ak goal_minutes=150 "
+                      "--ak bin_dir=", verify)
+        self.assertIn("--job-name essai-termorcharness-verify", verify)
+        self.assertEqual(base.split(" --ak flags=")[0], verify.split(" --ak flags=")[0])
+        self.assertIn("auth      : oauth pour les trois bras, Claude Code 2.1.319 (hôte : 2.1.319) ; jeton défini",
                       done.stdout)
+        self.assertIn("au moins 5 points de réussite", done.stdout)
+        self.assertIn("TERMORCH_BIN : termorcharness-claude-sdk-x86_64-unknown-linux-musl.bridge.json", done.stdout)
         self.assertIn("tâche cad-model absente", done.stdout)
         self.assertIn("TERMORCH_TBENCH", done.stdout)
         # Sources outside a checkout of the pinned commit are not the reference.
@@ -968,6 +1019,8 @@ class JobContract(unittest.TestCase):
         contract = (tmp / "work/essai/contract.txt").read_text()
         self.assertIn("TASKS=cad-model formal-crypto\n", contract)
         self.assertIn("AUTH=oauth\nLEAN_BACKEND=claude\nCLAUDE_VERSION=2.1.319\n", contract)
+        self.assertIn("VERIFY_REVIEW=always\nGOAL_MINUTES=150\n", contract)
+        self.assertIn("SHA256 termorcharness-claude-sdk-x86_64-unknown-linux-musl=", contract)
         narrower = compare("essai", "cad-model")
         self.assertNotEqual(narrower.returncode, 0)
         self.assertIn("le contrat du job essai a changé", narrower.stderr)
@@ -1015,6 +1068,7 @@ class JobContract(unittest.TestCase):
         self.assertIn("TERMORCH_SHA256=", contract)
         self.assertRegex(term_call, r"--ak relay=[1-9][0-9]* ")
         self.assertIn("--ak claude_version=2.1.319 ", term_call)
+        self.assertIn("--ak flags=claude.sdk=on --ak bin_dir=", term_call)
         relay = tmp / "work/essai/relay"
         self.assertEqual(os.listdir(relay), ["ca.pem"])
         self.assertTrue((relay / "ca.pem").read_text().startswith("-----BEGIN CERTIFICATE-----"))
@@ -1033,9 +1087,29 @@ class JobContract(unittest.TestCase):
         self.assertIn("agent.kwargs.claude_auth = 'api-key', contrat 'oauth'", other.stderr)
         result["config"]["agent"]["kwargs"]["claude_auth"] = "oauth"
         played.write_text(json.dumps(result))
+        # The verify arm gets its own probe and its own settings, then the same checks.
+        verify_missing = compare("essai", "cad-model formal-crypto")
+        self.assertIn("termorcharness-verify : 2 tâche(s) sans essai", verify_missing.stderr)
+        calls = (tmp / "calls").read_text().splitlines()
+        self.assertTrue([c for c in calls if "--job-name essai-termorcharness-verify-sonde-" in c], calls)
+        verify_call = next(c for c in calls if "--job-name essai-termorcharness-verify " in c + " ")
+        self.assertTrue(verify_call.startswith("none fake none "), verify_call)
+        self.assertIn("--ak review=always --ak goal_minutes=150 ", verify_call)
+        verify_job = tmp / "work/jobs/essai-termorcharness-verify"
+        shutil.rmtree(verify_job, ignore_errors=True)
+        fake_termorch_trial(verify_job, "cad-model", reward=1.0, arm="termorcharness-verify")
+        # A trial of the product-defaults settings in the verify job is out of contract.
+        fake_termorch_trial(verify_job, "formal-crypto", reward=1.0, arm="termorcharness")
+        mixed = compare("essai", "cad-model formal-crypto")
+        self.assertIn("termorcharness-verify : le job", mixed.stderr)
+        self.assertIn("agent.kwargs.review = None, contrat 'always'", mixed.stderr)
+        shutil.rmtree(verify_job / "formal-crypto__abc1234")
+        fake_termorch_trial(verify_job, "formal-crypto", reward=1.0, arm="termorcharness-verify")
         done = compare("essai", "cad-model formal-crypto")
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("Tâches comparées : 2", (tmp / "work/essai/rapport.md").read_text())
+        rapport = (tmp / "work/essai/rapport.md").read_text()
+        self.assertIn("Tâches comparées : 2", rapport)
+        self.assertIn("**termorcharness-verify retenu** (50.0 points, seuil 5)", rapport)
 
 
 if __name__ == "__main__":
