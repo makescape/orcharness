@@ -15,11 +15,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { chmod, cp, mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
-import { codexQuota, judge, type BenchRecord } from './ladder-rules'
+import { judge, type BenchRecord } from './ladder-rules'
 import {
   admission, allowedEnv, auditAccepts, benchRun, CELL_RUNNER, charged, chatgptQuota, finals, hiddenMarkers, isFinal, jobs, journalSpend,
   abortMarker, admissionText, piEntry, probe, PROBE_MS, lateStop, realTarget, stopChild, accountHomes, deniedRoots, holdsAnswer, purgeAnswers, grantedRoots, piReadRoots, promptMarker, checkPlaces, piLogLine, piProfileProblem, finishRun, settleRun, killedCost, killSession, inSession, localModules, wipeAnswers, launchArgs, launches, mask, MAX_ATTEMPTS, parsePrices, piUsage, providerStuck, quotaStop, reportMarkdown,
-  spendBounds, startedActions, stopProblem, touchedHidden, type BenchArm, type Job, type Outcome, type PilotArm, type PilotProtocol, type PilotResult,
+  spendBounds, startedActions, stopProblem, touchedHidden, claudeProblem, codexAccount, homeFlags, type BenchArm, type Job, type Outcome, type PilotArm, type PilotProtocol, type PilotResult,
   type PilotRun,
 } from './pilot-rules'
 import { programChanges, programs, type Programs } from './runtime-rules'
@@ -118,8 +118,9 @@ type Fault = { env?: Record<string, string>; piFresh?: boolean; providerFails?: 
 /** Where the arms find their accounts and programs: the machine's in a campaign, fakes in a dry run. */
 type Setup = {
   dryRun: boolean
-  /** termorcharness's data directory: its own Claude (`claude-home`) and Codex (`codex-home`) accounts. */
-  accounts: string
+  /** The dry run's fake Claude and Codex accounts, in its own folder, named by every probe and bench run; null in a
+   * campaign, whose Claude and Codex arms run on the CLI logins (Claude Code's, the Codex CLI's) and name no home. */
+  homes: { claude: string; codex: string } | null
   /** Pi's own agent directory: its ChatGPT login, its settings, nothing of the user's default one. */
   piAgentDir: string
   piModel: string
@@ -170,23 +171,14 @@ const piCommand = () => [which('node'), PI!]
 /** That Pi's version, read once by the readiness (under the pilot's profile) and recorded by `start`. */
 let piVersion: string | null = null
 
-/** termorcharness's data directory, as `termorcharness status` prints it (`Données`). */
-function defaultData(env: Record<string, string>): string {
-  const status = probe([binary, 'status'], { cwd: root, env })
-  if (status.code !== 0) throw new Error(`termorcharness status failed: ${status.err}`)
-  const line = status.out.split('\n').find((l) => l.startsWith('Données'))
-  if (!line) throw new Error(`termorcharness status: no data directory\n${status.err}`)
-  return line.slice(line.indexOf(':') + 1).trim()
-}
-
-/** The highest quota share of termorcharness's Codex account, the one both Codex arms run on; its probe's data
- * directory in `scratch` (the campaign's folder when there is one). */
+/** The highest quota share of the Codex account both Codex arms run on (`codexAccount`), as the bench finds it: the
+ * Codex CLI's login, which the probe's own empty `codex-home` borrows when no home is named, or the dry run's fake
+ * home. Its probe's data directory in `scratch` (the campaign's folder when there is one). */
 function codexAccountQuota(setup: Setup, env: Record<string, string>, scratch: string): { percent: number } | { problem: string } {
   const dir = mkdtempSync(join(scratch, 'quota-probe-'))
   try {
-    const status = probe([binary, 'status', '--data', dir, '--codex-home', accountHomes(setup.accounts).codex], { cwd: scratch, env })
-    if (status.code !== 0) return { problem: status.code === null ? status.err : `termorcharness status failed: ${status.err.trim()}` }
-    return codexQuota(status.out)
+    const status = probe([binary, 'status', '--data', dir, ...(setup.homes ? ['--codex-home', setup.homes.codex] : [])], { cwd: scratch, env })
+    return codexAccount(status.code, status.out, status.err, !setup.homes)
   } finally { rmSync(dir, { recursive: true, force: true }) }
 }
 
@@ -223,13 +215,14 @@ function probeEnv(setup: Setup, data: string | null): Record<string, string> {
 
 /** Readiness of every arm, from status commands only: no model call, no credential file opened. */
 /** Readiness of every arm. The cases are checked against the vault only once a campaign folder `data` is locked,
- * one source case at a time in its `.preflight` folder (`checkCases`); without one, `pilot-vault.ts check` does it. */
-async function readiness(setup: Setup, found: Programs, data: string | null): Promise<Record<string, { ready: boolean; missing: string[] }>> {
+ * one source case at a time in its `.preflight` folder (`checkCases`); without one, `pilot-vault.ts check` does it.
+ * Only the providers of the arms the campaign plays (`played`) are probed. */
+async function readiness(setup: Setup, found: Programs, data: string | null, played: PilotArm[]): Promise<Record<string, { ready: boolean; missing: string[] }>> {
+  const plays = (provider: string) => played.some((arm) => arm.provider === provider)
   const env = probeEnv(setup, data)
   const run = (cmd: string[], extra: Record<string, string> = {}) => {
     return probe(cmd, { cwd: data ?? tmpdir(), env: { ...env, ...extra } })
   }
-  const claudeHome = accountHomes(setup.accounts).claude
   const common: string[] = []
   for (const program of [binary, launcher]) if (!existsSync(program)) common.push(`${program} absent: cargo build --bin termorcharness && cargo build -p termorcharness-sandbox --bin termorcharness-sandbox-launch`)
   // The vault is opened only under a locked campaign: a preparation without one decrypts nothing.
@@ -239,29 +232,33 @@ async function readiness(setup: Setup, found: Programs, data: string | null): Pr
     if (vault && !checkCases(vault.files, join(data, '.preflight'), env).ok) common.push('the pilot cases fail their own validation: <key> | bun tools/bench/scripts/pilot-vault.ts check')
   } else console.log('Vault not opened without a locked campaign (--run, --resume or --dry-run); the cases alone: <key> | bun tools/bench/scripts/pilot-vault.ts check')
   const claude: string[] = []
-  if (!found.claude.path) claude.push('Claude Code not found: install the official Claude Code')
+  if (!plays('claude')) claude.push('not probed: the campaign plays no Claude arm')
+  else if (!found.claude.path) claude.push('Claude Code not found: install the official Claude Code')
   else if (found.claude.status === 'refused') claude.push(`Claude Code ${found.claude.version} refused by termorcharness's manifest`)
   else {
-    // On Linux and Windows the CLI's own login cannot run in the engine's sandbox: termorcharness holds its own.
-    // In a dry run the probe is a fake, run with a scratch HOME: nothing of the user's profile loads.
-    const auth = run([found.claude.path, 'auth', 'status', '--json'], { CLAUDE_CONFIG_DIR: claudeHome, ...(setup.dryRun ? { HOME: setup.accounts } : {}) })
-    const own = auth.code === null ? null : json(auth.out)
-    if (auth.code === null) claude.push(auth.err)
-    else if (auth.code !== 0 || !own?.loggedIn || own.authMethod !== 'claude.ai') claude.push(`termorcharness's Claude account (${claudeHome}) is not signed in to the Claude subscription: ${binary} login --engine claude`)
+    // Claude Code's own login, read in its own configuration as the harness reads it on the host. In a dry run the
+    // probe is a fake on its fake home, run with a scratch HOME: nothing of the user's profile loads.
+    const homes = setup.homes
+    const auth = run([found.claude.path, 'auth', 'status', '--json'], homes ? { CLAUDE_CONFIG_DIR: homes.claude, HOME: dirname(homes.claude) } : {})
+    const problem = claudeProblem(auth.code, auth.out, auth.err)
+    if (problem) claude.push(homes ? `the dry run's fake Claude account is not signed in (${problem})` : `Claude Code's own login is not signed in to the Claude subscription (${problem}): claude auth login --claudeai`)
   }
   const codex: string[] = []
-  if (!found.codex.path) codex.push('Codex not found: install the official Codex CLI')
+  if (!plays('codex')) codex.push('not probed: the campaign plays no Codex arm')
+  else if (!found.codex.path) codex.push('Codex not found: install the official Codex CLI')
   else if (found.codex.status === 'refused') codex.push(`Codex ${found.codex.version} refused by termorcharness's manifest`)
   else {
     const quota = codexAccountQuota(setup, env, data ?? tmpdir())
-    if ('problem' in quota) codex.push(`termorcharness's Codex account (${accountHomes(setup.accounts).codex}): ${quota.problem}; sign in with: ${binary} login`)
+    if ('problem' in quota) codex.push(setup.homes ? `the dry run's fake Codex account: ${quota.problem}` : `the Codex CLI's own login: ${quota.problem}; sign in with: codex login`)
   }
   const pi: string[] = []
   const [provider] = setup.piModel.split('/')
-  // Under the pilot's profile: never the user's own (~/.pi/agent), even for its version.
-  const version = PI ? run([...piCommand(), '--agent-dir', setup.piAgentDir, '--version']) : null
+  // Under the pilot's profile: never the user's own (~/.pi/agent), even for its version. No probe of Pi at all when
+  // the campaign plays no Pi arm.
+  const version = PI && plays('pi') ? run([...piCommand(), '--agent-dir', setup.piAgentDir, '--version']) : null
   piVersion = version?.code === 0 ? version.out.trim() || null : null
-  if (PI_FOUND && !PI) pi.push(`${PI_FOUND} is not an installed Pi (its own entry in a node_modules, or a pnpm shim naming one) but a launcher or a checkout; the pilot runs Pi's entry with Node: bun add -g @earendil-works/pi-coding-agent, first on PATH`)
+  if (!plays('pi')) pi.push('not probed: the campaign plays no Pi arm')
+  else if (PI_FOUND && !PI) pi.push(`${PI_FOUND} is not an installed Pi (its own entry in a node_modules, or a pnpm shim naming one) but a launcher or a checkout; the pilot runs Pi's entry with Node: bun add -g @earendil-works/pi-coding-agent, first on PATH`)
   else if (version?.code === null) pi.push(version.err)
   else if (!version || version.code !== 0) pi.push('Pi is not installed: bun add -g @earendil-works/pi-coding-agent')
   else {
@@ -318,8 +315,8 @@ async function estimate(): Promise<string> {
 
 function benchCommand(setup: Setup, arm: BenchArm, name: string, cases: string, dir: string): string[] {
   const claude = arm.provider === 'claude'
-  // Both Claude arms keep Claude Code's default cache duration: `--claude-cache-ttl` reaches termorcharness's arm only.
-  const account = claude ? ['--claude-home', accountHomes(setup.accounts).claude] : ['--codex-home', accountHomes(setup.accounts).codex]
+  // `--yes` gives claude@termorcharness a 5-minute cache (`claude_cache_ttl`); claude@natif keeps Claude Code's own.
+  const account = homeFlags(setup.dryRun, setup.homes, claude ? 'claude' : 'codex')
   return [binary, 'bench', name, '--cases', cases, '--engines', arm.engine, '--data', dir, '--bench-dir', join(dir, 'reports'),
     '--yes', claude ? '--claude-model' : '--model', claude ? protocol.claude.model : protocol.openai.model,
     claude ? '--claude-effort' : '--effort', claude ? protocol.claude.effort : protocol.openai.effort,
@@ -342,7 +339,7 @@ async function playBench(setup: Setup, campaign: Campaign, arm: BenchArm, name: 
   const pinned: Record<string, string> = arm.provider === 'claude'
     ? { TERMORCHARNESS_CLAUDE: campaign.programs.claude.path!, ...(existsSync(sdk) ? { TERMORCHARNESS_CLAUDE_SDK: sdk } : {}) }
     : { TERMORCHARNESS_CODEX: campaign.programs.codex.path! }
-  if (setup.dryRun && !Object.values(pinned).every((path) => path === sdk || path.startsWith(join(setup.accounts, '..')))) {
+  if (setup.dryRun && !Object.values(pinned).every((path) => path === sdk || path.startsWith(dirname(dirname(setup.homes!.claude))))) {
     throw new Error(`Dry run about to start a real engine: ${JSON.stringify(pinned)}`)
   }
   // Its own session (`setsid`): every process it starts stays in it, whatever group it makes (the Claude Agent SDK
@@ -639,8 +636,8 @@ const append = appendLedger
 
 /** The campaign folder, held by this runner before anything of the campaign, or the vault, is read: checked
  * (`checkPlaces`), created when `fresh` (refusing an existing one: a campaign never mixes with another), locked. */
-async function claim(data: string, accounts: string, piAgentDir: string, engines: { claude: string | null; codex: string | null }, fresh: boolean) {
-  checkPlaces(data, grantedRoots({ root, accounts, piAgentDir, node: PI ? which('node') : null, pi: PI, ...engines, path: pinnedPath(), home }), home)
+async function claim(data: string, homes: string[], piAgentDir: string, engines: { claude: string | null; codex: string | null }, fresh: boolean) {
+  checkPlaces(data, grantedRoots({ root, homes, piAgentDir, node: PI ? which('node') : null, pi: PI, ...engines, path: pinnedPath(), home }), home)
   if (fresh) await mkdir(data, { mode: 0o700 })
   // A resume locked its folder first of all (beginResume).
   if (!unlock) lock(data)
@@ -778,11 +775,15 @@ async function finish(data: string, campaign: Campaign) {
 
 /** What every campaign's report says of the arms' conditions, which the protocol cannot make equal. */
 const CONDITIONS = [
-  'Cache : les deux bras Claude gardent la durée de cache par défaut de Claude Code (aucun `--claude-cache-ttl`).',
+  'Cache : `claude-harness` écrit son cache pour 5 minutes (`--yes` du banc, ce que l’application livre sans humain qui répond) ; `claude-native` garde la durée par défaut de Claude Code. Chaque écriture est comptée au tarif de sa durée.',
   'Redémarrage : les bras du banc rouvrent un moteur neuf, qui reçoit un récapitulatif du journal (`runtime.context` coupé) ou reprend sa session native selon le moteur ; Pi rouvre sa propre session (`--continue`). Les deux reprises ne sont pas identiques.',
   'Pannes passagères : termorcharness peut renvoyer une consigne après une panne de son moteur, Pi suit ses propres reprises.',
   'Pi : son processus et ses outils tournent dans le bac à sable de termorcharness (système, worktree, session et profil Pi lisibles, rien d’autre du dossier personnel), avec la sortie HTTPS dont Pi a besoin pour joindre ChatGPT ; le lanceur ne s’imbrique pas, ses outils gardent donc cette sortie que le kernel des autres bras n’a pas, et peuvent lire le profil Pi (son identifiant ChatGPT).',
 ]
+
+/** The report's note on the accounts of the arms a campaign plays (`played`): the CLI logins, Pi's own profile. */
+const accountsNote = (played: PilotArm[]) => `Comptes : ${([['claude', 'les bras Claude sur le login de Claude Code'], ['codex', 'les bras Codex sur le login du CLI Codex'], ['pi', 'Pi sur son propre profil']] as const)
+  .filter(([provider]) => played.some((arm) => arm.provider === provider)).map(([, text]) => text).join(' ; ')}.`
 
 /** The fakes the repository's tests use, made standalone: the engine sandbox exposes the admitted executable,
  * not the source tree, so each fixture is embedded in its own program (as tools/bench/decisive does). */
@@ -890,7 +891,7 @@ async function dryRunSetup(staging: string, references: string): Promise<{ setup
   const bridge = existsSync(sdk)
   const setup: Setup = {
     dryRun: true,
-    accounts: join(staging, 'accounts'),
+    homes: accountHomes(join(staging, 'accounts')),
     piAgentDir: agent,
     piModel: `fake/${protocol.openai.model}`,
     piToken: ['print-api-key'],
@@ -943,8 +944,9 @@ async function dryRunSetup(staging: string, references: string): Promise<{ setup
 const armIds = option('--arms')?.split(',') ?? protocol.arms.map((a) => a.id)
 for (const id of armIds) if (!protocol.arms.some((a) => a.id === id)) throw new Error(`Unknown arm ${id}`)
 const arms = protocol.arms.filter((a) => armIds.includes(a.id))
-const report = (ready: Record<string, { ready: boolean; missing: string[] }>) => {
-  for (const arm of arms) console.log(`${arm.id}: ${ready[arm.id]!.ready ? 'ready' : `NOT READY\n  - ${ready[arm.id]!.missing.join('\n  - ')}`}`)
+/** The readiness of the arms the campaign plays (`played`: a resume's are its campaign's, whatever --arms says). */
+const report = (ready: Record<string, { ready: boolean; missing: string[] }>, played: PilotArm[]) => {
+  for (const arm of played) console.log(`${arm.id}: ${ready[arm.id]!.ready ? 'ready' : `NOT READY\n  - ${ready[arm.id]!.missing.join('\n  - ')}`}`)
 }
 if (dryRun) {
   if (option('--data')) throw new Error(`Un dry run écrit dans un dossier neuf à lui (${DRY_PREFIX}…) : retirer --data.`)
@@ -955,7 +957,7 @@ if (dryRun) {
   console.log(`Dossier du dry run : ${folder}`)
   const data = join(folder, 'campaign')
   const staging = join(folder, 'fakes')
-  await claim(data, join(staging, 'accounts'), join(staging, 'pi-agent'), { claude: join(staging, 'fakes', 'claude'), codex: join(staging, 'fakes', 'codex') }, true)
+  await claim(data, Object.values(accountHomes(join(staging, 'accounts'))), join(staging, 'pi-agent'), { claude: join(staging, 'fakes', 'claude'), codex: join(staging, 'fakes', 'codex') }, true)
   await mkdir(staging, { mode: 0o700 })
   // The references the fake provider reads live under the campaign folder, and its runs hold what the fakes wrote from
   // them: both removed however the runner ends.
@@ -966,8 +968,8 @@ if (dryRun) {
   try {
     dryAnswers = dryRunAnswers()
     const { setup } = await dryRunSetup(staging, references)
-    const ready = await readiness(setup, setup.programs(staging), data)
-    report(ready)
+    const ready = await readiness(setup, setup.programs(staging), data, arms)
+    report(ready, arms)
     if (arms.some((a) => !ready[a.id]!.ready)) throw new Error('The dry run itself is not ready')
     const campaign = await start(setup, data, arms, Object.fromEntries(arms.map((a) => [a.id, setup.armLabel(a)])))
     campaign.notes = [...setup.notes, ...CONDITIONS]
@@ -989,12 +991,9 @@ if (dryRun) {
     console.log(`Dossier du dry run : ${folder} (à effacer à la main une fois lu)`)
   }
 } else {
-  const env = benchEnv()
-  // Absolute from here: the probes run in the campaign folder and the bench from the repository, both read this path.
-  const accounts = resolve(option('--accounts') ?? defaultData(env))
   const piAgentDir = resolve(option('--pi-agent-dir') ?? join(home, '.pi', 'termorcharness-pilot'))
   const piArm = protocol.arms.find((a) => a.kind === 'pi') as { piProvider: string }
-  const setup: Setup = { dryRun: false, accounts, piAgentDir, piModel: `${piArm.piProvider}/${protocol.openai.model}`,
+  const setup: Setup = { dryRun: false, homes: null, piAgentDir, piModel: `${piArm.piProvider}/${protocol.openai.model}`,
     piToken: ['print-bearer-token', '--min-expiry', '10m'], quotaUrl: 'https://chatgpt.com/backend-api/wham/usage', piServices: 'engine',
     env: {}, armEnv: () => ({}), fault: () => ({}), flags: (arm) => arm.flags, programs: (probe) => programs(binary, probe, benchEnv()),
     piEndpoint: async () => () => {}, armLabel: () => 'prêt', notes: [] }
@@ -1003,12 +1002,15 @@ if (dryRun) {
   try { found = setup.programs(probe) } finally { rmSync(probe, { recursive: true, force: true }) }
   // The campaign folder is locked before the readiness unseals the vault: a second runner stops at the lock.
   const data = resume ? resolve(resume) : runArg ? resolve(option('--data') ?? join(home, `termorcharness-pilot-${new Date().toISOString().replaceAll(':', '-')}`)) : null
-  if (data) await claim(data, accounts, piAgentDir, { claude: found.claude.path, codex: found.codex.path }, !resume)
-  const ready = await readiness(setup, found, data)
-  console.log(`Pilot v${protocol.version}: ${protocol.cases.length} cases × ${arms.length} arms × ${protocol.repeat} repeats. Accounts: ${accounts}; Pi profile: ${piAgentDir}`)
+  // No account home: the campaign's engines keep theirs in each run's own data.
+  if (data) await claim(data, [], piAgentDir, { claude: found.claude.path, codex: found.codex.path }, !resume)
+  // A resume plays its campaign's arms, whatever --arms says: read under its lock (beginResume).
+  const played: PilotArm[] = resume ? (JSON.parse(readFileSync(join(resolve(resume), 'campaign.json'), 'utf8')) as Campaign).protocol.arms : arms
+  const ready = await readiness(setup, found, data, played)
+  console.log(`Pilot v${protocol.version}: ${protocol.cases.length} cases × ${played.length} arms × ${protocol.repeat} repeats. Accounts: the CLI logins (Claude Code's, the Codex CLI's); Pi profile: ${piAgentDir}`)
   console.log(`Programs: Claude Code ${found.claude.version ?? 'not found'} (${found.claude.path}), Codex ${found.codex.version ?? 'not found'} (${found.codex.path})`)
   console.log(await estimate())
-  report(ready)
+  report(ready, played)
   if (resume && data) {
     // The lock is held: campaign.json and the ledger are read by the one runner that plays them.
     try {
@@ -1034,7 +1036,7 @@ if (dryRun) {
     }
     try {
       const campaign = await start(setup, data, arms, Object.fromEntries(arms.map((a) => [a.id, setup.armLabel(a)])))
-      campaign.notes = CONDITIONS
+      campaign.notes = [...CONDITIONS, accountsNote(arms)]
       await play(setup, data, campaign)
     } finally { unlock?.() }
   }

@@ -6,7 +6,7 @@ import { readFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import {
-  abortMarker, admission, admissionText, PROBE_MS, probe, piEntry, finishRun, lateStop, piCount, settleRun, spendLine, piLogLine, piProfileProblem, promptMarker, allowedEnv, auditAccepts, benchRun, charged, chatgptQuota, accountHomes, answersLeft, deniedRoots, programSupport, stopChild, holdsAnswer, purgeAnswers, checkPlaces, grantedRoots, hiddenMarkers, piReadRoots, jobs, journalSpend, killedCost, killSession, inSession, localModules, readSessions, startTime, wipeAnswers, launches, mask, parsePrices, piLogEvent, piUsage,
+  abortMarker, admission, admissionText, PROBE_MS, probe, piEntry, finishRun, lateStop, piCount, settleRun, spendLine, piLogLine, piProfileProblem, promptMarker, allowedEnv, auditAccepts, benchRun, charged, chatgptQuota, accountHomes, claudeProblem, codexAccount, homeFlags, answersLeft, deniedRoots, programSupport, stopChild, holdsAnswer, purgeAnswers, checkPlaces, grantedRoots, hiddenMarkers, piReadRoots, jobs, journalSpend, killedCost, killSession, inSession, localModules, readSessions, startTime, wipeAnswers, launches, mask, parsePrices, piLogEvent, piUsage,
   priceRequest, priciestRequestUsd, quotaStop, readLedger, reportMarkdown, sessionPids, spendBounds, startedActions, stat, stopProblem, summarize,
   touchedHidden,
   type PilotProtocol, type PilotResult, type PilotRun,
@@ -213,12 +213,45 @@ test('--data is refused under any folder an arm is granted, once its links are r
   } finally { rmSync(base, { recursive: true, force: true }) }
 })
 
+test('a campaign’s bench runs name no home, a dry run’s exactly its own, and neither the other’s', () => {
+  const homes = { claude: '/dry/accounts/claude-home', codex: '/dry/accounts/codex-home' }
+  for (const provider of ['claude', 'codex'] as const) expect(homeFlags(false, null, provider)).toEqual([])
+  expect(homeFlags(true, homes, 'claude')).toEqual(['--claude-home', homes.claude])
+  expect(homeFlags(true, homes, 'codex')).toEqual(['--codex-home', homes.codex])
+  expect(() => homeFlags(true, null, 'claude')).toThrow(/never the other/)
+  expect(() => homeFlags(false, homes, 'codex')).toThrow(/never the other/)
+})
+
+test('the Claude arms are ready only on a Claude subscription login whose status exits 0', () => {
+  expect(claudeProblem(0, '{"loggedIn": true, "authMethod": "claude.ai"}', '')).toBeNull()
+  // Anything else holds them back: signed out, another method, a missing field, an odd exit code, a timeout.
+  expect(claudeProblem(1, '{"loggedIn": false}', '')).toContain('loggedIn false')
+  expect(claudeProblem(0, '{"loggedIn": true, "authMethod": "console"}', '')).toContain('authMethod console')
+  expect(claudeProblem(0, '{"loggedIn": true}', '')).toContain('authMethod undefined')
+  expect(claudeProblem(2, '{"loggedIn": true, "authMethod": "claude.ai"}', '')).toContain('exit 2')
+  expect(claudeProblem(null, '', 'no answer within 10 s')).toBe('no answer within 10 s')
+})
+
+test('the Codex arms are ready only on the Codex CLI login with a quota that reads', () => {
+  const cli = 'ChatGPT  : someone · offre plus · via le CLI Codex\nQuotas   : codex · 23 % sur 5 h, 71 % sur 7 j\n'
+  expect(codexAccount(0, cli, '', true)).toEqual({ percent: 71 })
+  // Signed out, a home's own login instead of the CLI's, an unreadable quota, a failure or a timeout: not ready.
+  expect(codexAccount(0, 'ChatGPT  : non connecté (lancer `termorcharness login`)\n', '', true)).toHaveProperty('problem')
+  expect(codexAccount(0, 'ChatGPT  : someone · offre pro\nQuotas   : codex · 10 % sur 5 h\n', '', true)).toHaveProperty('problem')
+  expect(codexAccount(0, 'ChatGPT  : someone · offre plus · via le CLI Codex\nQuotas   : indisponible\n', '', true)).toHaveProperty('problem')
+  expect(codexAccount(1, cli, 'boom', true)).toHaveProperty('problem')
+  expect(codexAccount(null, '', 'no answer within 10 s', true)).toEqual({ problem: 'no answer within 10 s' })
+  // A dry run's fake home has its own login, never the CLI's.
+  expect(codexAccount(0, 'ChatGPT  : someone · offre pro\nQuotas   : codex · 10 % sur 5 h\n', '', false)).toEqual({ percent: 10 })
+})
+
 test('--data is refused under an engine account folder, from the roots the runner launches the arms with', () => {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'pilot-places-')))
   try {
     const home = join(base, 'home')
     const accounts = join(home, '.local/share/termorcharness')
-    const at = { root: join(home, 'code/repo'), accounts, piAgentDir: join(home, '.pi/pilot'), node: Bun.which('node')!, pi: join(home, '.bun/install/global/node_modules/@earendil-works/pi-coding-agent/cli.js'),
+    // A dry run's fake account homes: the only ones an arm is given.
+    const at = { root: join(home, 'code/repo'), homes: Object.values(accountHomes(accounts)), piAgentDir: join(home, '.pi/pilot'), node: Bun.which('node')!, pi: join(home, '.bun/install/global/node_modules/@earendil-works/pi-coding-agent/cli.js'),
       claude: join(home, '.local/bin/claude'), codex: join(home, 'codex/0.171.0/bin/codex'), path: process.env.PATH!, home }
     // A native Codex release, as termorcharness installs it, and the Claude CLI.
     mkdirSync(join(home, 'codex/0.171.0/bin'), { recursive: true })
@@ -557,17 +590,6 @@ function testPi(dir: string, source: string, bin?: string) {
   return join(dir, 'cli.js')
 }
 
-test('pilot.ts reads a relative --accounts as an absolute path, the same for its probes and its runs', () => {
-  const base = mkdtempSync(join(tmpdir(), 'pilot-accounts-'))
-  try {
-    mkdirSync(join(base, 'home'))
-    // A preparation only, on a PATH without Claude, Codex or Pi: no account is asked anything.
-    const ran = Bun.spawnSync([...withTest, process.execPath, join(import.meta.dir, 'pilot.ts'), '--accounts', 'auth'], { cwd: base, env: { ...process.env, HOME: join(base, 'home'), PATH: `${privateBin(base, ['node'])}:/usr/bin:/bin` }, stdout: 'pipe', stderr: 'pipe' })
-    // Round 15's case: `auth` meant the campaign folder for the Codex probe and the repository for the bench.
-    expect(ran.stdout.toString()).toContain(`Accounts: ${join(realpathSync(base), 'auth')};`)
-  } finally { rmSync(base, { recursive: true, force: true }) }
-})
-
 test('pilot.ts without Pi says so, and a campaign without its Pi arm starts without it', () => {
   const base = mkdtempSync(join(tmpdir(), 'pilot-nopi-'))
   try {
@@ -575,12 +597,12 @@ test('pilot.ts without Pi says so, and a campaign without its Pi arm starts with
     // Round 16's case: Pi absent from the PATH threw ENOENT in the preparation, and `--run` required it.
     const env = { ...process.env, HOME: join(base, 'home'), PATH: `${privateBin(base, ['node'])}:/usr/bin:/bin` }
     const pilot = (...args: string[]) => Bun.spawnSync([...withTest, process.execPath, join(import.meta.dir, 'pilot.ts'), ...args], { cwd: base, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
-    const prepared = pilot('--accounts', join(base, 'auth'))
+    const prepared = pilot()
     expect(prepared.stderr.toString()).not.toContain('ENOENT')
     expect(prepared.stdout.toString()).toContain('Pi is not installed')
     // A Codex-only campaign gets past its folder's claim to its readiness, which opens the vault only under a locked
     // campaign (no key on its standard input), and is held back by its own arm's needs alone.
-    const ran = pilot('--run', '--arms', 'codex-native', '--data', join(base, 'home', 'campagne'), '--accounts', join(base, 'auth'))
+    const ran = pilot('--run', '--arms', 'codex-native', '--data', join(base, 'home', 'campagne'))
     expect(ran.stderr.toString()).not.toContain('pi not found')
     expect(ran.stderr.toString()).toContain('Not ready: codex-native (or choose --arms)')
     // Round 17's case: its reasons are its own (no key, no Codex), none of Pi's.
@@ -596,7 +618,7 @@ test('pilot.ts grants a refused Pi nothing, its profile and Node included: a lau
     expect(base.length).toBe(12)
     mkdirSync(join(base, 'home'))
     const node = privateBin(base, ['node'])
-    const pilot = (pathFirst: string, ...args: string[]) => Bun.spawnSync([...withTest, process.execPath, join(import.meta.dir, 'pilot.ts'), ...args, '--accounts', join(base, 'auth')], {
+    const pilot = (pathFirst: string, ...args: string[]) => Bun.spawnSync([...withTest, process.execPath, join(import.meta.dir, 'pilot.ts'), ...args], {
       cwd: base, env: { ...process.env, HOME: join(base, 'home'), PATH: `${pathFirst}:/usr/bin:/bin` }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', timeout: 30_000, killSignal: 'SIGKILL' })
     // A launcher in ~/.local/bin, refused: it is granted nothing, and a Codex-only campaign is held back by its own arm
     // alone. Round 19's case: Pi's profile was granted all the same (here the home), and Node required (none on PATH).
@@ -717,7 +739,7 @@ test('pilot.ts runs a pnpm-installed Pi through the entry its shim names, never 
       return bin
     }
     const node = privateBin(base, ['node'])
-    const pilot = (bin: string, ...args: string[]) => Bun.spawnSync([...withTest, process.execPath, join(import.meta.dir, 'pilot.ts'), ...args, '--accounts', join(base, 'auth')], {
+    const pilot = (bin: string, ...args: string[]) => Bun.spawnSync([...withTest, process.execPath, join(import.meta.dir, 'pilot.ts'), ...args], {
       cwd: base, env: { ...process.env, HOME: home, PATH: `${bin}:${node}:/usr/bin:/bin` }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
     const good = shim(join(pnpm, 'bin'), join(linked, 'cli.js'))
     const ready = pilot(good)
@@ -820,7 +842,7 @@ test('a Pi probe that hangs is killed at its deadline and counts as a refusal', 
     // Round 18's case: a synchronous probe without a deadline held the runner, its SIGTERM handler included.
     const entry = testPi(join(base, 'node_modules', '@earendil-works', 'pi-coding-agent'), 'setInterval(() => {}, 1000)\n', join(base, 'node_modules', '.bin'))
     const started = Date.now()
-    const ran = Bun.spawnSync([...withTest, process.execPath, join(import.meta.dir, 'pilot.ts'), '--accounts', join(base, 'auth')], {
+    const ran = Bun.spawnSync([...withTest, process.execPath, join(import.meta.dir, 'pilot.ts')], {
       cwd: base, env: { ...process.env, HOME: join(base, 'home'), PATH: `${join(base, 'node_modules', '.bin')}:${privateBin(base, ['node'])}:/usr/bin:/bin` }, stdout: 'pipe', stderr: 'pipe' })
     expect(Date.now() - started).toBeLessThan(PROBE_MS + 8000)
     expect(ran.stdout.toString()).toContain(`node --agent-dir --version gave no answer within ${PROBE_MS / 1000} s`)
@@ -863,7 +885,8 @@ test('pilot.ts --dry-run keeps its reports in its own folder and writes nothing 
     testPi(join(base, 'wrap', 'node_modules', '@earendil-works', 'pi-coding-agent'), `const { appendFileSync, realpathSync } = require('node:fs')
 const { spawnSync } = require('node:child_process')
 const e = process.env
-appendFileSync(${JSON.stringify(log)}, [process.argv0, realpathSync(process.cwd()), e.TMPDIR ?? '', e.NODE_COMPILE_CACHE ?? '', e.PI_MANAGED_INSTALL_ROOT ?? '', process.argv.slice(2).join(' ')].join('\\t') + '\\n')
+// A Pi run, confined, may not reach the log: only the probes are checked.
+try { appendFileSync(${JSON.stringify(log)}, [process.argv0, realpathSync(process.cwd()), e.TMPDIR ?? '', e.NODE_COMPILE_CACHE ?? '', e.PI_MANAGED_INSTALL_ROOT ?? '', process.argv.slice(2).join(' ')].join('\\t') + '\\n') } catch {}
 process.exit(spawnSync(process.execPath, [${JSON.stringify(piEntry(realpathSync(Bun.which('pi')!), deniedRoots(homedir())))}, ...process.argv.slice(2)], { stdio: 'inherit' }).status ?? 1)
 `, dirname(wrapper))
     // A PATH with that pi and Node (the dry run's Claude and Codex are its fakes), and in Node's folder another pi that
@@ -893,26 +916,37 @@ process.exit(spawnSync(process.execPath, [${JSON.stringify(piEntry(realpathSync(
     const outside = Bun.spawnSync(['find', join(base, 'home'), '-mindepth', '1']).stdout.toString().trim().split('\n')
       .filter((path) => path !== join(base, 'home', '.cache') && !within(path, folder) && !within(bunCache, path) && !within(path, bunCache))
     expect(outside).toEqual([])
-    const calls = readFileSync(log, 'utf8').trim().split('\n').map((line) => line.split('\t'))
-    // Round 16's case: exactly the probes of a dry run without its Pi arm, in order, all under the pilot's Pi profile
-    // (its version included: never ~/.pi/agent), and the version read once; a probe that skips this pi is missing here.
-    const agent = join(folder, 'fakes', 'pi-agent')
-    expect(calls.map((c) => c[5])).toEqual([
+    // Round 16's case, and the selection's: a dry run without its Pi arm runs none of Pi's probes, through any pi.
+    expect(existsSync(log)).toBe(false)
+    expect(existsSync(other)).toBe(false)
+    expect(readdirSync(join(base, 'home', '.cache'))).toEqual([basename(folder)])
+    expect(existsSync(join(base, 'no-tmp'))).toBe(false)
+    expect(answersLeft(folder, [REFERENCE])).toEqual([])
+    // With its Pi arm: exactly Pi's probes, in order, all under the pilot's Pi profile (its version included: never
+    // ~/.pi/agent), the version read once; then only the quota's, before each Pi run.
+    const withPi = Bun.spawnSync([...withTest, process.execPath, script, '--dry-run', '--arms', 'pi'], { env, stdin: Buffer.from(key), stdout: 'pipe', stderr: 'pipe' })
+    expect(withPi.exitCode).toBe(0)
+    const piFolder = dryFolder(withPi.stdout.toString())!
+    const calls = readFileSync(log, 'utf8').trim().split('\n').map((line) => line.split('\t')).filter((c) => !c[5]!.includes('--mode rpc'))
+    const agent = join(piFolder, 'fakes', 'pi-agent')
+    expect(calls.slice(0, 4).map((c) => c[5])).toEqual([
       `--agent-dir ${agent} --version`,
       `--agent-dir ${agent} auth check --provider fake --json --no-refresh`,
       `--agent-dir ${agent} --list-models gpt-6.2-sol`,
       `--agent-dir ${agent} auth print-api-key --provider fake`,
     ])
+    // At least one quota probe, before the Pi run, and nothing else.
+    expect(calls.length).toBeGreaterThan(4)
+    for (const c of calls.slice(4)) expect(c[5]).toBe(`--agent-dir ${agent} auth print-api-key --provider fake`)
     expect(existsSync(other)).toBe(false)
     // Each runs in the campaign folder itself, its temporary and cache folders in the dry run's folder.
     // Round 17's case: started as the runs start Pi, by Node itself (`node <entry>`), never by the entry's own line.
     const node = realpathSync(Bun.which('node')!)
-    for (const [argv0, cwd, tmp, cache, managed, args] of calls) expect({ args, argv0, cwd, tmp: within(tmp!, folder), cache: within(cache!, folder), managed }).toEqual({ args, argv0: node, cwd: join(folder, 'campaign'), tmp: true, cache: true, managed: '' })
-    expect(readdirSync(join(base, 'home', '.cache'))).toEqual([basename(folder)])
+    for (const [argv0, cwd, tmp, cache, managed, args] of calls) expect({ args, argv0, cwd, tmp: within(tmp!, piFolder), cache: within(cache!, piFolder), managed }).toEqual({ args, argv0: node, cwd: join(piFolder, 'campaign'), tmp: true, cache: true, managed: '' })
     // Round 14's case: Pi turns Node's compile cache on; its probes keep it, and their temporary files, in the folder.
-    expect(existsSync(join(folder, 'campaign', 'probe-tmp', 'node-compile-cache'))).toBe(true)
+    expect(existsSync(join(piFolder, 'campaign', 'probe-tmp', 'node-compile-cache'))).toBe(true)
     expect(existsSync(join(base, 'no-tmp'))).toBe(false)
-    expect(answersLeft(folder, [REFERENCE])).toEqual([])
+    expect(answersLeft(piFolder, [REFERENCE])).toEqual([])
   } finally { rmSync(base, { recursive: true, force: true }) }
 }, 120_000)
 

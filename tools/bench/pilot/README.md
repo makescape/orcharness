@@ -17,13 +17,19 @@ The four Claude and Codex arms are `termorcharness bench` runs, played as the [l
 subscription only: Anthropic does not allow a third-party harness on a Claude subscription. Claude runs Opus 5.5 and
 the ChatGPT arms gpt-6.2-sol, both at `medium`: Pi compares with the Codex arms, not with Claude.
 
-On Linux the engine sandbox cannot use the Claude Code CLI's own login (`CLI_UNSANDBOXABLE`), so both Claude arms
-run on termorcharness's Claude account (`--claude-home <data>/claude-home`) and both Codex arms on its Codex account
-(`--codex-home <data>/codex-home`), as the ladder does: the same subscriptions, signed in once more for termorcharness.
-The CLI and the bench never borrow the Codex CLI's login: `docs/agents/engine-accounts.md` describes the app, whose
-accounts (`CodexConfig::on_account`) fall back on `~/.codex`; `termorcharness bench` and `status` build theirs with
-`CodexConfig::on_machine` (`src/bin/termorcharness/cli.rs`, `codex_program`), which never does. Pi runs on a profile
-of its own (`--pi-agent-dir`, default `~/.pi/termorcharness-pilot`), signed in once to ChatGPT. API keys are never used.
+A campaign runs the Claude arms on Claude Code's own login and the Codex arms on the Codex CLI's own login, and on
+nothing else: no bench run or probe names a home, so each run's own fresh `--data` has empty homes and the harness
+borrows the CLI's login, as `docs/agents/engine-accounts.md` describes (decision of 02/12/2026; on Linux under the
+engine sandbox, Claude Code gets the CLI's access token only and Codex the CLI's login over app-server, read on the
+host; neither engine is granted `~/.claude` or `~/.codex`). The readiness holds a provider back unless its login is
+certain: Claude only when `claude auth status --json` exits 0 with `loggedIn: true` and `authMethod: claude.ai`
+(`claudeProblem`), Codex only when `termorcharness status` with no home exits 0, shows a ChatGPT account `via le CLI
+Codex` and a quota that reads (`codexAccount`, also before each Codex run). Anything else, a timeout included, is not
+ready, with the reason and the CLI's own sign-in command. The report's notes name the logins of the arms played. Pi
+runs on a profile of its own (`--pi-agent-dir`, default `~/.pi/termorcharness-pilot`), signed in once to ChatGPT. API
+keys are never used. The CLI login path itself is covered by the Rust tests (`tests/cli_login.rs`,
+`crates/termorcharness-engine-claude/tests/cli_token.rs`, `crates/termorcharness-engine-codex/tests/cli_login.rs`) and
+by the readiness.
 
 Every program the runner starts gets an allowed environment only (`ENV_ALLOWED` in `pilot-rules.ts`): no API key,
 no cloud credential, no `BASH_ENV` or `ENV`. The bench runs, `termorcharness programs` and `termorcharness status`
@@ -56,7 +62,9 @@ packages it depends on beside it, as the sandbox's own rules find them (`piReadR
 profile included, needs no Node, and holds back the `pi` arm alone.
 
 Pi's version is read once, by the preflight, under the pilot's profile (`pi --agent-dir <profile> --version`, never
-`~/.pi/agent`), and the campaign records that reading. Without Pi, the preflight says so (`Pi is not installed`) and
+`~/.pi/agent`), and the campaign records that reading. A campaign that plays no Pi arm (`--arms`) runs none of Pi's probes, as
+it probes no Claude or Codex login without an arm of theirs; a resume lists and probes its campaign's arms, whatever
+`--arms` says. Without Pi, the preflight says so (`Pi is not installed`) and
 only the `pi` arm is held back: a campaign of other arms (`--arms codex-native`) starts without it.
 
 Every probe (a status command: `termorcharness status`, `termorcharness programs`, the Pi checks, the quotas,
@@ -82,8 +90,8 @@ machine: the native arms read the whole home, so a key file there would open the
 a password manager and pipes it to the runner's standard input (`<key>` in the commands below, such as `pass show
 termorcharness-pilot/vault-key`), which holds it in memory only: never an argument, a variable of a child's
 environment, a log or a result. A campaign copies only `case.json` without its oracle cells and `repo/`, in a folder
-under the home, outside every folder a confined arm is granted (the repository, termorcharness's data directory and
-its account homes `claude-home` and `codex-home`, Pi's profile, the Node install and the modules Pi reads, and what
+under the home, outside every folder a confined arm is granted (the repository, a dry run's fake account homes `claude-home` and
+`codex-home` (a campaign has none), Pi's profile, the Node install and the modules Pi reads, and what
 the engine profiles grant the Claude and Codex programs, such as a native Codex's whole release folder, and what
 termorcharness-sandbox's `program_support` adds: a pnpm shim's target, its dependencies and the links on the way
 (`engineRoots`, `programSupport`, the same rule line for line); `grantedRoots` builds them from the values the arms
@@ -169,8 +177,11 @@ namespace is refused), so its tools keep that HTTPS access, which the kernel has
 
 Per case and arm, success and cost share one population, the jobs played: an invalid or failed job counts as not
 passed and every paid attempt counts in the cost, per job and per success. Time, tool calls and tokens give the mean,
-sample deviation and range over the runs that measured them. Both Claude arms keep Claude Code's default cache
-duration.
+sample deviation and range over the runs that measured them. The two Claude arms do not get the same cache duration:
+the bench runs with `--yes`, which gives `claude-harness` a 5-minute cache (`claude_cache_ttl` in
+`src/bin/termorcharness/cli.rs`, `CLAUDE_CODE_PROMPT_CACHE_TTL`, what the app ships with no human answering), while
+`claude-native` keeps Claude Code's own default. Each cache write is priced at its own duration's rate (a write whose
+duration Claude Code does not report counts at the one-hour rate, the dearer one).
 
 ## Budget
 
@@ -253,7 +264,7 @@ The cost is the API equivalent computed from token counts, not a bill: subscript
   to refuse a dry run (anything but `dryRun: false`), and reads it again under the lock. A runner finding it refuses
   to start; a lock left by a runner that died is the operator's to remove once no runner plays the campaign, never the
   runner's.
-- **ChatGPT quota**: before each Codex run, the quota of termorcharness's Codex account (`termorcharness status`, its
+- **ChatGPT quota**: before each Codex run, the quota of the Codex CLI's login (`termorcharness status` with no home, its
   data, working folder, temporary files and compile caches in the campaign folder, as every probe's: `probeEnv`);
   before each Pi run, the quota of Pi's own account, read from the ChatGPT usage endpoint with the credential `pi auth
   print-bearer-token` gives this process only (never written). At 90 % or unreadable, that arm stops.
@@ -276,11 +287,11 @@ bun test tools/bench/scripts/pilot-rules.test.ts
 <key> | bun tools/bench/scripts/pilot-vault.ts unseal <dir>   # the hidden files to edit; seal <dir> after
 ```
 
-Before the first campaign, once, by the owner (interactive sign-ins):
+Before the first campaign, once, by the owner (interactive sign-ins, with the CLIs' own commands):
 
 ```sh
-target/debug/termorcharness login --engine claude        # termorcharness's Claude account (Claude subscription)
-target/debug/termorcharness login                        # termorcharness's Codex account (ChatGPT subscription)
+claude auth login --claudeai                             # Claude Code's own login (Claude subscription)
+codex login                                              # the Codex CLI's own login (ChatGPT subscription)
 pi --agent-dir ~/.pi/termorcharness-pilot auth login openai-codex   # Pi's pilot profile, ChatGPT subscription
 bun --cwd claude-sdk run build                           # the Claude Agent SDK bridge of claude-harness
 ```
@@ -288,11 +299,12 @@ bun --cwd claude-sdk run build                           # the Claude Agent SDK 
 A campaign's results go to `results/<date>-pilot.json` and `.md` (`--name` to choose a file name, never a path), a dry
 run's to `results/` in its own folder (`<date>-dry-run.json` and `.md`), the run folders to `--data` (default
 `~/termorcharness-pilot-<time>`; the dry run always uses a fresh `~/.cache/termorcharness-pilot-dry-XXXXXX/campaign`
-and refuses `--data`; with the ledger, `campaign.json` and one folder per run under `runs/`). `--accounts <dir>` names
-termorcharness's data directory holding the two accounts (default: the one `termorcharness status` prints). The dry
+and refuses `--data`; with the ledger, `campaign.json` and one folder per run under `runs/`). The dry
 run plays the whole pipeline against the fakes the tests use: `fake_claude.py`, `fake_app_server.py`, and
 `fake_openai.py` behind the real, confined Pi; it pins the fakes as the engine programs and refuses to start any
-other. Every arm reaches its planned Stop, the quotas are read, and planned failures play one invalid run, one error,
+other. It plays fake accounts of its own instead of the CLI logins (`homes` in its `Setup`, null in a campaign): every
+probe and bench run names `--claude-home` or `--codex-home` in its folder, so no termorcharness process reads the real
+`~/.claude` or `~/.codex`. Every arm reaches its planned Stop, the quotas are read, and planned failures play one invalid run, one error,
 one restart that loses its context and one run that looks for the oracle (caught by the detector). Pi's fake quota
 rises to 95 % before its third repetition, so the quota stop runs and is reported. Without the Claude Agent SDK
 bridge, `claude-harness` runs with `claude.sdk=off`, and both the arm table and the notes say so; the other four arms
