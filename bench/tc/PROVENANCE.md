@@ -19,3 +19,9 @@ Les checks de chaque `case.json` sont rejoués par `bench/tc/tcverify.py` (types
 `stop-continue` et `resume-restart` rejouent le dépôt et l'oracle de `multifile` (`sharedRepo` du protocole). Les
 fichiers cachés (oracles, références, mutants de `tool-heavy`) ne sont jamais copiés en clair : ils restent dans
 `hidden.enc` (AES-256-GCM).
+
+Les tâches générées (`gen_tasks.py`) sont `bench/local/tasks/t24..t28`. Leur `verify.sh` et `ref.sh` descellent la
+partie utile du cas (`pilotcase.py`, puis `pilot_unseal.ts` qui appelle le `pilot-vault.ts` de termorcharness par
+`bun`) dans un dossier privé supprimé après usage ; deux variables : `LH_TERMORCH_DIR` (checkout termorcharness) et
+`LH_PILOT_KEY_FILE` (clé du coffre, défaut `~/.config/termorcharness-pilot/vault.key`, passée sur l'entrée standard de
+`bun` seulement). Voir `bench/local/README.md`, section « Cas du pilote ».
