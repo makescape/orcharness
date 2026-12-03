@@ -109,7 +109,7 @@ Erreurs d'infrastructure (`infra_error`) : `AgentSetupTimeoutError`, `Environmen
 vérificateur (panne Docker, job annulé), `ClaudeError` : un essai leanharness où Claude Code a fini sur une panne
 du login, du compte, du réseau ou du service (déconnecté, API injoignable ou surchargée, quota ; la ligne `result`
 ou `error` du journal dit laquelle ; un échec du modèle, `model_error`, une limite de sortie dépassée par exemple,
-reste un essai jugé), `ToolCheck` : un essai
+ou son refus, `refusal`, reste un essai jugé), `ToolCheck` : un essai
 leanharness arrêté parce que `system/init` montrait un autre outil que `bash`, ou n'est jamais venu (une autre
 version de Claude Code),
 `ApiError` : la même panne avec le backend `api` (erreur de connexion, clé refusée 401/403, modèle inconnu 404, 429

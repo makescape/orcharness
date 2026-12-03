@@ -33,6 +33,12 @@ Session (claude seulement, PRD 05, 03/12/2026) : `--session-id <uuid>` (session 
 interrompu, une ligne `stop` avec son délai journalisée et le fichier supprimé ; avec lui, une ligne `tool_start`
 précède chaque appel bash), `--then <texte>` (second message dans le même processus, après le premier tour).
 La transcription est celle de Claude Code (`~/.claude/projects/`) : leanharness ne garde aucune mémoire.
+Bascule sur refus (claude seulement, PRD 05, décision du 03/12/2026) : `--refusal-fallback` (inactif par défaut)
+laisse Claude Code reprendre une réponse refusée sur un autre modèle, gardé pour la session. Le journal dit chaque
+refus (`{"role":"refusal","turn":6,"model":"claude-opus-5-5","message_id":"msg_..."}`) et chaque changement de
+modèle (`{"role":"model_switch","turn":7,"from":"claude-opus-5-5","to":"claude-opus-5","trigger":"refusal",...}`,
+`trigger: observed` quand aucun avis de Claude Code ne l'a annoncé) ; le `summary` porte `models`, les tokens de
+chaque modèle qui a répondu. Sans l'option, un refus arrête l'exécution sur `refusal` (code 1).
 `cargo run -- run` sans argument affiche l'aide complète.
 
 Préfixe stable (PRD 06) : le prompt système (consignes, `AGENTS.md`, index des skills avec des chemins
@@ -65,7 +71,8 @@ défaut `5m`), `--effort` `claude --effort`. Authentification : le login de l'h�
   le jeton de `claude setup-token` dans `CLAUDE_CODE_OAUTH_TOKEN`, passé à `claude` seulement (jamais en argv ni au
   journal, masqué partout). L'environnement de `claude` est vidé puis limité à `PATH HOME LANG TERM TMPDIR`,
   `DISABLE_AUTOUPDATER=1`, `CLAUDE_CODE_PROMPT_CACHE_TTL` et `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` (pas de bascule sur un autre modèle après un
-  refus : l'exécution reste sur `--model`, comme le moteur Claude de termorcharness par défaut) : aucune variable
+  refus : l'exécution reste sur `--model`, comme le moteur Claude de termorcharness par défaut ; sauf avec
+  `--refusal-fallback`, qui ne pose pas cette variable) : aucune variable
   `CLAUDE*` ou `ANTHROPIC*` héritée. `--sandbox none` est refusé avec ce
   backend (bash lirait `~/.claude`). Si `claude` ne démarre pas, ou ne progresse plus pendant 120 s avant
   `system/init` puis 30 min entre deux messages (un `keep_alive` n'est pas un progrès ; le délai repart après
@@ -172,7 +179,7 @@ Le contrôle porte sur `$HOME` et sur le répertoire du compte (`getent passwd <
   entre-temps) ; après la fin de l'exécution, le proxy n'accepte plus aucune requête (503), seuls les tunnels déjà
   ouverts vers un hôte `--allow-host` continuent jusqu'à l'arrêt du processus. Une ligne `summary` finale (avec `proxy_denied`),
   aussi imprimée sur stdout.
-- Codes de sortie : 0 fin normale, 3 limite de tours ou d'appels d'outil atteinte, 2 usage invalide, 1 autre arrêt (erreur API ou de Claude Code, échec du modèle `model_error`, `tool_check`, `max_tokens`, erreur d'E/S).
+- Codes de sortie : 0 fin normale, 3 limite de tours ou d'appels d'outil atteinte, 2 usage invalide, 1 autre arrêt (erreur API ou de Claude Code, échec du modèle `model_error`, refus du modèle sans bascule `refusal`, `tool_check`, `max_tokens`, erreur d'E/S).
 
 Vérifications :
 
