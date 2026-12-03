@@ -210,7 +210,8 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
     heard.sort();
     // Only the kernel differs: theirs is read-only (DEV-ESC-101), and has neither background
     // commands nor web access, so no paragraph about `termorcharness.run` (`kernel.jobs`) or about
-    // `termorcharness.fetch` and `termorcharness.web_search` (`web.access`).
+    // `termorcharness.fetch` and `termorcharness.web_search` (`web.access`), nor about the git
+    // commands a writable kernel would expect to work.
     let jobs = context
         .split("\n\n")
         .find(|paragraph| paragraph.starts_with("Run builds, test suites"));
@@ -221,6 +222,17 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
         "The kernel is isolated: the network is off and the home directory is unreadable.",
         "The kernel is isolated and read-only: the network is off, the home directory is \
              unreadable and no file of the working directory can change.",
+        1,
+    );
+    let shown = shown.replacen(
+        &format!(
+            "{}\n\n",
+            context
+                .split("\n\n")
+                .find(|paragraph| paragraph.contains("git directory is read-only"))
+                .expect("the task's own kernel works in a linked worktree")
+        ),
+        "",
         1,
     );
     let shown = match jobs {

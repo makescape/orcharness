@@ -224,6 +224,12 @@ fn runaway_cells_are_interrupted_then_killed_and_state_loss_is_reported() {
     kernel.exec("kept = 'oui'", &mut out).unwrap();
     let interrupted = kernel.exec("while True:\n    pass", &mut out).unwrap();
     assert_eq!(interrupted.status, Outcome::Interrupted);
+    // The model reads which limit, its value, and that nothing was lost.
+    let said = interrupted.error.unwrap_or_default();
+    assert!(
+        said.contains("ran past the 1 s") && said.contains("kept its state"),
+        "{said}"
+    );
     // Interrupting a cell that floods stdout must not cut a frame in half.
     let mut flood = Recorder::default();
     let noisy = kernel
@@ -240,6 +246,15 @@ fn runaway_cells_are_interrupted_then_killed_and_state_loss_is_reported() {
     let stubborn = "import time\nwhile True:\n    try:\n        time.sleep(5)\n    except KeyboardInterrupt:\n        pass";
     let killed = kernel.exec(stubborn, &mut out).unwrap();
     assert_eq!(killed.status, Outcome::TimedOut);
+    // What was lost, what survived, and how to run longer work.
+    let said = killed.error.unwrap_or_default();
+    assert!(
+        said.contains("exceeded 1 s")
+            && said.contains("imports of earlier cells are gone")
+            && said.contains("files on disk, including those this cell already wrote, are kept")
+            && said.contains("Split longer work"),
+        "{said}"
+    );
     let restart = kernel.ensure_started().unwrap().unwrap();
     assert!(restart.state_lost);
     let gone = kernel.exec("kept", &mut out).unwrap();

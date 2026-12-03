@@ -21,7 +21,8 @@ which creates it.
 
 - Memory: half the machine's RAM, at least 2 GiB and at most 32 GiB (4 GiB if the system reports nothing;
   `default_memory`). On the measurement machine (48 GiB), 24 GiB.
-- Cell CPU: 4 × `exec_timeout`, or 240 s for 60 s (four cores busy for the entire timeout).
+- Cell CPU: 4 × `exec_timeout`, or 240 s for 60 s (four cores busy for the entire timeout). A background command
+  ([background commands](kernel-jobs.md)) gets the same ratio to its own timeout, and the kernel's memory cap.
 - In a container made for the run (`TERMORCHARNESS_SANDBOX=container`, Terminal-Bench bench): no default limit, the container
   holds the run's resources and the bench does not change. An explicitly supplied value still applies there.
 - Configuration: `HarnessConfig::kernel_memory` and `cell_cpu` (`Cap::Default`, `Cap::Off`, `Cap::Set`); CLI
