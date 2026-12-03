@@ -33,7 +33,8 @@ script.json:
   deaf          answer `initialize` (no MCP handshake), then never read stdin again
   no_init       never send `system/init`
   ignore_max_turns  make requests past --max-turns (default: stop before, error_max_turns)
-  steps2        the steps of every later user message of the process (default: none)
+  steps2        the steps of every later user message of the process, and of every message of a
+                resumed one (--resume) (default: none)
 
 system/init and the result carry the --session-id or --resume value as session_id (default S1).
 
@@ -173,7 +174,8 @@ def play(prompt):
     log({"prompt": prompt})
     prompts[0] += 1
     interrupted.clear()
-    steps = SCRIPT["steps"] if prompts[0] == 1 else SCRIPT.get("steps2", [])
+    first = prompts[0] == 1 and "--resume" not in ARGV
+    steps = SCRIPT["steps"] if first else SCRIPT.get("steps2", [])
     if not SCRIPT.get("no_init"):
         send({"type": "system", "subtype": "init", "session_id": SESSION, "model": MODEL,
               "tools": SCRIPT.get("tools", ["mcp__lean__bash"]), "apiKeySource": "none",

@@ -138,3 +138,69 @@ class TwoTurnNative(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+REPO = os.path.dirname(os.path.dirname(HERE))
+LEAN = os.path.join(REPO, "target", "debug", "leanharness")
+
+
+@unittest.skipUnless(os.path.exists(LEAN), "cargo build first (target/debug/leanharness)")
+class TwoTurnLean(unittest.TestCase):
+    """The real debug leanharness, its bash in bwrap, with tests/fake_claude.py as `claude`."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="lh-test-run-")
+        self.fake = os.path.join(self.root, "fake")
+        self.work = os.path.join(self.root, "work")
+        self.rd = os.path.join(self.root, "run")
+        for d in (self.fake, self.work, self.rd, os.path.join(self.root, "home")):
+            os.makedirs(d)
+        shutil.copy(os.path.join(REPO, "tests", "fake_claude.py"), os.path.join(self.fake, "claude"))
+        self.env = dict(os.environ, HOME=os.path.join(self.root, "home"), LEANHARNESS_CLAUDE=os.path.join(self.fake, "claude"))
+        for k in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"):
+            self.env.pop(k, None)
+
+    def tearDown(self):
+        shutil.rmtree(self.root)
+
+    def play(self, actions, steps):
+        with open(os.path.join(self.fake, "script.json"), "w") as f:
+            json.dump({"steps": steps, "steps2": [{"command": "echo resumed > resumed.txt"}, {"text": "Done."}]}, f)
+        cmd = lambda text, journal, extra: [LEAN, "run", "--task", text, "--workdir", self.work, "--journal", journal] + extra
+        stop = os.path.join(self.root, "stop")
+        rc, wall, timed_out, info, journals = run.play_lean(cmd, [TASK, "continue"], actions, self.work, self.env, 60,
+                                                             self.rd, stop)
+        self.assertFalse(timed_out)
+        self.assertFalse(os.path.exists(stop))
+        with open(os.path.join(self.fake, "log.jsonl")) as f:
+            log = [json.loads(l) for l in f]
+        m = run.parse_lean(os.path.join(self.rd, "stdout.txt"), journals)
+        return info, m, log
+
+    STEPS = [{"command": "echo a > a.txt"}, {"command": "sleep 20 && touch late"}, {"wait_interrupt": True},
+             {"text": "not reached"}]
+
+    def test_stop_at_the_second_tool_then_continue_in_the_same_process(self):
+        info, m, log = self.play(STOP, self.STEPS)
+        self.assertEqual((info["stops_fired"], info["late_stops"], info["restarts"]), (1, 0, 0))
+        self.assertIsNotNone(info["stop_lag_ms"])
+        self.assertFalse(os.path.exists(os.path.join(self.work, "late")))  # the running command was stopped
+        self.assertTrue(os.path.exists(os.path.join(self.work, "resumed.txt")))
+        self.assertEqual([l["prompt"] for l in log if "prompt" in l][1], "continue")
+        self.assertEqual(len([l for l in log if "argv" in l]), 1)
+        self.assertEqual((m["stop"], m["tool_calls"]), ("end_turn", 3))
+
+    def test_stop_then_restart_resumes_the_same_session_in_a_new_process(self):
+        info, m, log = self.play(RESTART, self.STEPS)
+        self.assertEqual((info["stops_fired"], info["restarts"]), (1, 1))
+        argv = [l["argv"] for l in log if "argv" in l]
+        sid = argv[0][argv[0].index("--session-id") + 1]
+        self.assertEqual(argv[1][argv[1].index("--resume") + 1], sid)
+        self.assertTrue([l["prompt"] for l in log if "prompt" in l][1].endswith("continue"))
+        self.assertTrue(os.path.exists(os.path.join(self.work, "resumed.txt")))
+        self.assertEqual(m["tool_calls"], 3)  # summed over both processes
+
+    def test_a_turn_that_ends_before_its_second_tool_never_fires_the_stop(self):
+        info, m, log = self.play(RESTART, [{"command": "echo a > a.txt"}, {"text": "Done."}])
+        self.assertEqual((info["stops_planned"], info["stops_fired"]), (1, 0))
+        self.assertEqual(len([l for l in log if "argv" in l]), 1)

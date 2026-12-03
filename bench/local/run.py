@@ -63,7 +63,8 @@ def play_native(cmd, turns, actions, cwd, env, timeout, stream_path, stderr_path
     stops = {a["beforeTurn"]: a["stopAfterActions"] for a in actions if "stopAfterActions" in a}
     restarts = {a["beforeTurn"] for a in actions if a.get("restart")}
     sid = str(uuid.uuid4())
-    info = {"stops_planned": len(stops), "stops_fired": 0, "stop_lag_ms": None, "restarts": 0, "session_id": sid}
+    info = {"stops_planned": len(stops), "stops_fired": 0, "stop_lag_ms": None, "late_stops": 0, "restarts": 0,
+            "session_id": sid}
     t0, timed_out, proc, lines = time.time(), False, None, None
 
     def start(flags):
@@ -94,7 +95,7 @@ def play_native(cmd, turns, actions, cwd, env, timeout, stream_path, stderr_path
                     proc, lines = start(flags)
                 send(proc, {"type": "user", "session_id": "", "parent_tool_use_id": None,
                             "message": {"role": "user", "content": [{"type": "text", "text": text}]}})
-                deadline, tools, fired = time.time() + timeout, set(), False
+                deadline, tools, fired, counted = time.time() + timeout, [], False, None
                 while True:
                     try:
                         raw = lines.get(timeout=max(0.0, deadline - time.time()))
@@ -111,14 +112,20 @@ def play_native(cmd, turns, actions, cwd, env, timeout, stream_path, stderr_path
                         continue
                     if e.get("type") == "assistant":
                         for b in (e.get("message") or {}).get("content") or []:
-                            if isinstance(b, dict) and b.get("type") == "tool_use":
-                                tools.add(b.get("id"))
+                            if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id") not in tools:
+                                tools.append(b.get("id"))
                         if n in stops and not fired and len(tools) >= stops[n]:
+                            counted = tools[stops[n] - 1]
                             send(proc, {"type": "control_request", "request_id": "bench-stop-%d" % n,
                                         "request": {"subtype": "interrupt"}})
                             fired = True; info["stops_fired"] += 1
                             lag = round((time.time() - read_at) * 1000)
                             info["stop_lag_ms"] = max(lag, info["stop_lag_ms"] or 0)
+                    elif e.get("type") == "user" and fired:
+                        # The counted tool ended on its own despite the Stop: a late stop, as the pilot counts it.
+                        for b in (e.get("message") or {}).get("content") or []:
+                            if isinstance(b, dict) and b.get("tool_use_id") == counted and not b.get("is_error"):
+                                info["late_stops"] += 1
                     elif e.get("type") == "result":
                         break
                 if timed_out or raw is None or (n in stops and not fired):
@@ -129,6 +136,62 @@ def play_native(cmd, turns, actions, cwd, env, timeout, stream_path, stderr_path
             if proc and proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL); proc.wait()
     return (proc.returncode if proc else None), time.time() - t0, timed_out, info
+
+
+def play_lean(cmd, turns, actions, cwd, env, timeout, rd, stop_file):
+    """The two-turn cases on leanharness (PRD 05, 03/12/2026): `cmd(extra)` builds a `leanharness run`.
+
+    Turn 1 runs with `--stop-file`; once the journal shows the Nth `tool_start` of `stopAfterActions`, the runner
+    creates the file and leanharness kills that command, interrupts the turn and journals a `stop` line. A stop
+    created after the counted tool's own `tool` line is a late stop (the pilot's `lateStop`), not a failure. Without
+    a restart, `--then` plays the next turn in the same process; with one, a new process resumes the session
+    (`--session-id`, then `--resume`), with its own journal. Returns (rc, wall, timed_out, info, journals).
+    """
+    stop_n = next((a["stopAfterActions"] for a in actions if a.get("beforeTurn") == 1 and "stopAfterActions" in a), None)
+    restart = any(a.get("restart") for a in actions)
+    sid = str(uuid.uuid4())
+    info = {"stops_planned": int(stop_n is not None), "stops_fired": 0, "stop_lag_ms": None, "late_stops": 0,
+            "restarts": 0}
+    plays = [(turns[0], (["--session-id", sid] if restart else ["--then"] + turns[1:2]))]
+    if restart:
+        plays.append((turns[1], ["--resume", sid]))
+    t0, rc, timed_out, journals = time.time(), None, False, []
+    with open(os.path.join(rd, "stdout.txt"), "wb") as so, open(os.path.join(rd, "stderr.txt"), "wb") as se:
+        for k, (task, extra) in enumerate(plays):
+            journal = os.path.join(rd, "journal.jsonl" if k == 0 else "journal-%d.jsonl" % (k + 1))
+            journals.append(journal)
+            if os.path.exists(journal):
+                os.remove(journal)
+            if k:
+                info["restarts"] += 1
+            p = subprocess.Popen(cmd(task, journal, extra + ["--stop-file", stop_file]), cwd=cwd, env=env,
+                                 stdin=subprocess.DEVNULL, stdout=so, stderr=se, start_new_session=True)
+            deadline, created = time.time() + timeout * (len(turns) if k == 0 and not restart else 1), False
+            while p.poll() is None:
+                if time.time() > deadline:
+                    timed_out = True
+                    os.killpg(p.pid, signal.SIGKILL); p.wait()
+                    break
+                time.sleep(0.02)
+                if k or stop_n is None or created:
+                    continue
+                roles = [json.loads(l).get("role") for l in open(journal, errors="replace") if l.strip()] \
+                    if os.path.exists(journal) else []
+                if roles.count("tool_start") >= stop_n:
+                    open(stop_file, "w").close()
+                    created = True
+                    info["late_stops"] += int(roles.count("tool") >= stop_n)
+            rc = p.returncode
+            lines = [json.loads(l) for l in open(journal, errors="replace") if l.strip()] if os.path.exists(journal) else []
+            stops = [l for l in lines if l.get("role") == "stop"]
+            if k == 0 and stops:
+                info["stops_fired"] = 1
+                info["stop_lag_ms"] = stops[0].get("lag_ms")
+            if os.path.exists(stop_file):
+                os.remove(stop_file)  # never consumed: the turn ended first
+            if timed_out or (k == 0 and stop_n is not None and not info["stops_fired"]):
+                break
+    return rc, time.time() - t0, timed_out, info, journals
 
 
 def parse_native(path):
@@ -179,27 +242,35 @@ def parse_native(path):
     return m, res
 
 
-def parse_lean(stdout_path, journal_path):
+def parse_lean(stdout_path, journal_paths):
+    """One summary line per leanharness process on stdout (summed); the journals in order. A result's
+    total_cost_usd is Claude Code's running total of the session, which a resumed session carries on."""
     m = {}
     try:
-        last = [l for l in open(stdout_path, encoding="utf-8", errors="replace").read().splitlines() if l.strip()][-1]
-        s = json.loads(last)
-        m.update(input_tokens=s.get("input_tokens"), output_tokens=s.get("output_tokens"),
-                 cache_read_tokens=s.get("cache_read_tokens"), cache_write_tokens=s.get("cache_write_tokens"),
-                 turns=s.get("turns"), tool_calls=s.get("tool_calls"), tool_errors=s.get("tool_errors"), stop=s.get("stop"))
+        sums = [json.loads(l) for l in open(stdout_path, encoding="utf-8", errors="replace").read().splitlines() if l.strip()]
+        S = lambda k: sum(x.get(k) or 0 for x in sums)
+        m.update(input_tokens=S("input_tokens"), output_tokens=S("output_tokens"), cache_read_tokens=S("cache_read_tokens"),
+                 cache_write_tokens=S("cache_write_tokens"), turns=S("turns"), tool_calls=S("tool_calls"),
+                 tool_errors=S("tool_errors"), stop=sums[-1].get("stop"))
     except Exception:
         pass
-    try:
-        for l in open(journal_path, encoding="utf-8", errors="replace"):
-            d = json.loads(l)
-            if d.get("role") == "start":
-                m["model"] = d.get("model"); m["claude_version"] = d.get("claude_code_version")
-            if d.get("role") == "result":
-                m["cost_usd"] = d.get("total_cost_usd"); m["is_error"] = d.get("is_error")
-                m["result_text"] = str(d.get("text") or "")[:300]
-                m["final_text"] = str(d.get("text") or "")
-    except Exception:
-        pass
+    before = None
+    for journal_path in [journal_paths] if isinstance(journal_paths, str) else journal_paths:
+        try:
+            for l in open(journal_path, encoding="utf-8", errors="replace"):
+                d = json.loads(l)
+                if d.get("role") == "start":
+                    m["model"] = d.get("model"); m["claude_version"] = d.get("claude_code_version")
+                if d.get("role") == "result":
+                    total = d.get("total_cost_usd")
+                    if total is not None:
+                        share = total - before if before is not None and total >= before else total
+                        m["cost_usd"] = (m.get("cost_usd") or 0) + share; before = total
+                    m["is_error"] = d.get("is_error")
+                    m["result_text"] = str(d.get("text") or "")[:300]
+                    m["final_text"] = str(d.get("text") or "")
+        except Exception:
+            pass
     return m
 
 
@@ -245,15 +316,22 @@ def do_run(a):
         for arm in (["lean", "native"] if (i + a.offset) % 2 == 0 else ["native", "lean"]):
             if arm not in a.arms.split(",") or (task, arm) in done:
                 continue
-            if arm == "lean" and len(turns) > 1:
-                # leanharness has no session that a second turn could continue (PRD 05: no session resume).
-                status("SKIP bench-local %s lean: %d turns, leanharness plays one" % (task, len(turns)), wstatus)
-                continue
             rd = os.path.join(out, "runs", task, arm); os.makedirs(rd, exist_ok=True)
             work = os.path.join(scratch, task + "-" + arm, "work")
             subprocess.run(["bash", os.path.join(TASKS, task, "setup.sh"), work], check=True, capture_output=True)
             so, se = os.path.join(rd, "stdout.txt"), os.path.join(rd, "stderr.txt")
-            if arm == "lean":
+            if arm == "lean" and len(turns) > 1:
+                def lean_cmd(text, journal, extra):
+                    c = [a.lean, "run", "--task", text, "--workdir", work, "--model", a.model, "--max-turns", str(t_turns),
+                         "--journal", journal, "--sandbox", "bwrap"] + extra
+                    return c + (["--cache-ttl", a.cache_ttl] if a.cache_ttl else []) + (["--effort", a.effort] if a.effort else [])
+                rc, wall, to, info, journals = play_lean(lean_cmd, turns, actions, work, env, t_timeout, rd,
+                                                         os.path.join(os.path.dirname(work), "stop"))
+                m = parse_lean(so, journals)
+                m.update(info)
+                if info["stops_fired"] < info["stops_planned"]:
+                    m["invalid"] = "stop never fired"
+            elif arm == "lean":
                 journal = os.path.join(rd, "journal.jsonl")
                 if os.path.exists(journal):
                     os.remove(journal)
@@ -279,8 +357,8 @@ def do_run(a):
                        "--no-session-persistence"] + NATIVE_FLAGS
                 rc, wall, to = run_proc(cmd, work, env, t_timeout, os.path.join(rd, "stream.jsonl"), se)
                 m, _ = parse_native(os.path.join(rd, "stream.jsonl"))
-            trace = os.path.join(rd, "journal.jsonl" if arm == "lean" else "stream.jsonl")
-            if meta.get("pilot") and os.path.exists(trace) and HIDDEN.search(open(trace, errors="replace").read()):
+            traces = [os.path.join(rd, f) for f in os.listdir(rd) if f.startswith("journal") or f == "stream.jsonl"]
+            if meta.get("pilot") and any(HIDDEN.search(open(t_, errors="replace").read()) for t_ in traces):
                 m["invalid"] = "hidden material named"
             final = os.path.join(rd, "final.txt")
             open(final, "w").write(m.get("final_text") or m.get("result_text") or "")
