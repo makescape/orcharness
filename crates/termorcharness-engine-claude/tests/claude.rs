@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use termorcharness_core::engine::{Engine, EngineStep};
 use termorcharness_core::flags::Flags;
-use termorcharness_core::harness::Budget;
+use termorcharness_core::harness::{Budget, TurnControl};
 use termorcharness_core::permissions::{Confinement, Decision, PermissionMode, StaticApprover};
 use termorcharness_core::{Harness, HarnessConfig, NullSink};
 use termorcharness_engine_claude::engine::ClaudeEngine;
@@ -2317,12 +2317,13 @@ fn aborted_answers(fake: &Fake) -> usize {
         .count()
 }
 
-/// The `-p` processes the fake was started as.
+/// The Claude Code sessions the fake was started as: `-p` from termorcharness, or stream-json
+/// input without `-p` from the Agent SDK (bridge), as the fake itself tells them apart.
 fn sessions(fake: &Fake) -> usize {
     fake.log()
         .into_iter()
         .filter_map(|e| serde_json::from_value::<Vec<String>>(e["argv"].clone()).ok())
-        .filter(|argv| argv.first().map(String::as_str) == Some("-p"))
+        .filter(|argv| argv.iter().any(|a| a == "-p" || a == "--input-format"))
         .count()
 }
 
@@ -2603,18 +2604,13 @@ fn a_stop_before_the_first_frame_is_seen_at_once_and_keeps_the_session() {
     engine.set_cwd(task.worktree.path.clone());
     let control = task.turn_control();
     let admitted = control.admit();
-    let stopper = {
-        let control = control.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
-            assert!(control.stop_admitted("arrêté par l’utilisateur"));
-            std::time::Instant::now()
-        })
-    };
-    let error = harness
-        .run_turn(&mut task, "Réfléchis", &mut engine)
-        .unwrap_err();
-    let after = stopper.join().unwrap().elapsed();
+    let (error, after) = std::thread::scope(|scope| {
+        let stopper = scope.spawn(|| stop_once_stalled(&fake, &control));
+        let error = harness
+            .run_turn(&mut task, "Réfléchis", &mut engine)
+            .unwrap_err();
+        (error, stopper.join().unwrap().elapsed())
+    });
     assert!(after < Duration::from_millis(2500), "{after:?}");
     assert!(
         matches!(&error, termorcharness_core::HarnessError::Stopped(_)),
@@ -2631,6 +2627,19 @@ fn a_stop_before_the_first_frame_is_seen_at_once_and_keeps_the_session() {
     assert_eq!(summary.executed, 1);
     assert_eq!(sessions(&fake), 1);
     harness.close_task(task).unwrap();
+}
+
+/// Stops the turn once its prompt hangs in Claude Code (`stalled_at`), not after a fixed
+/// delay: a cold start (through the bridge, on a loaded machine) can outlast one, and a Stop
+/// before the prompt never sends it. Returns when the Stop was raised.
+fn stop_once_stalled(fake: &Fake, control: &TurnControl) -> std::time::Instant {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while fake.log().iter().all(|e| e.get("stalled_at").is_none()) {
+        assert!(std::time::Instant::now() < deadline, "{:?}", fake.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(control.stop_admitted("arrêté par l’utilisateur"));
+    std::time::Instant::now()
 }
 
 /// The prompt sent after each `user` frame the fake read, in order (fake clock).
@@ -2669,17 +2678,14 @@ fn a_stopped_turn_is_drained_until_its_own_result(bridge: bool) {
     engine.set_cwd(task.worktree.path.clone());
     let control = task.turn_control();
     let admitted = control.admit();
-    let stopper = {
-        let control = control.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
-            assert!(control.stop_admitted("arrêté par l’utilisateur"));
-        })
-    };
-    let error = harness
-        .run_turn(&mut task, "Réfléchis", &mut engine)
-        .unwrap_err();
-    stopper.join().unwrap();
+    let error = std::thread::scope(|scope| {
+        let stopper = scope.spawn(|| stop_once_stalled(&fake, &control));
+        let error = harness
+            .run_turn(&mut task, "Réfléchis", &mut engine)
+            .unwrap_err();
+        stopper.join().unwrap();
+        error
+    });
     assert!(
         matches!(&error, termorcharness_core::HarnessError::Stopped(_)),
         "{error}"
