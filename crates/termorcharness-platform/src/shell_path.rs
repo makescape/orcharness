@@ -17,6 +17,15 @@ use std::time::{Duration, Instant};
 const START: &str = "__TERMORCHARNESS_ENV_PATH_START__";
 const END: &str = "__TERMORCHARNESS_ENV_PATH_END__";
 const SHELL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Set to `1`, no login shell is started to read the PATH or the environment: the
+/// inherited ones stand. For a bench run or a probe that must not run the user's
+/// profile (which may call anything with the user's credentials).
+pub const NO_LOGIN_SHELL: &str = "TERMORCHARNESS_NO_LOGIN_SHELL";
+
+/// Whether [`NO_LOGIN_SHELL`]'s value lets a login shell start.
+fn login_shell_allowed(value: Option<&OsStr>) -> bool {
+    value != Some(OsStr::new("1"))
+}
 #[cfg(target_os = "macos")]
 const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -291,6 +300,9 @@ fn shell_candidates() -> Vec<PathBuf> {
 
 #[cfg(unix)]
 fn probe() -> Option<OsString> {
+    if !login_shell_allowed(std::env::var_os(NO_LOGIN_SHELL).as_deref()) {
+        return None;
+    }
     let script = format!("printf '%s\\n' '{START}'; printenv PATH || true; printf '%s\\n' '{END}'");
     for shell in shell_candidates() {
         if !shell.is_file() {
@@ -368,6 +380,9 @@ static LOGIN_ENV: Mutex<Option<std::collections::HashMap<String, String>>> = Mut
 
 #[cfg(unix)]
 fn probe_environment() -> std::collections::HashMap<String, String> {
+    if !login_shell_allowed(std::env::var_os(NO_LOGIN_SHELL).as_deref()) {
+        return std::collections::HashMap::new();
+    }
     let script = format!("printf '%s\\n' '{START}'; /usr/bin/env -0; printf '%s\\n' '{END}'");
     for shell in shell_candidates() {
         if !shell.is_file() {
@@ -486,6 +501,13 @@ pub fn shim_target(text: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_login_shell_is_skipped_only_when_asked() {
+        assert!(login_shell_allowed(None));
+        assert!(login_shell_allowed(Some(OsStr::new("0"))));
+        assert!(!login_shell_allowed(Some(OsStr::new("1"))));
+    }
 
     /// A per-session wrapper directory under the temporary directory (cmux's
     /// `cmux-cli-shims/<id>`) is dropped, written as is or through a link to it;

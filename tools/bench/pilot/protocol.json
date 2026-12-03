@@ -1,0 +1,58 @@
+{
+  "format": "termorcharness-pilot-protocol/1",
+  "version": 3,
+  "comment": "Pilot bench: Claude Code and Codex, native and through termorcharness, against Pi on a ChatGPT subscription. README.md says what each field means and what the pilot can conclude.",
+  "repeat": 3,
+  "cases": [
+    "multifile",
+    "stop-continue",
+    "resume-restart",
+    "tool-heavy",
+    "long-context"
+  ],
+  "sharedRepo": {
+    "stop-continue": "multifile",
+    "resume-restart": "multifile"
+  },
+  "stopCases": [
+    "stop-continue",
+    "resume-restart"
+  ],
+  "maxCampaignUsd": 180,
+  "admitCeilingUsd": 130,
+  "admitCeilingSource": "Owner decision after round 5, raised to 130 and 180 USD once the 100 USD ceiling stopped the dry run after 60 of 75 jobs: runs are admitted while the counted total plus their reservation stays at 130 USD; the 50 USD up to the cap absorb the requests no reservation sees (sub-agents, transport and provider retries), whose worst case found in review is about 22 USD.",
+  "runLimitUsd": 2,
+  "maxRequest": {
+    "claude": { "contextTokens": 1000000, "outputTokens": 128000, "source": "Pi 1.7.0 model catalog, anthropic/claude-opus-5-5: contextWindow 1e6, maxTokens 128e3 (the model Claude Code runs)" },
+    "codex": { "contextTokens": 872000, "outputTokens": 128000, "source": "Codex 0.171.0 models cache, gpt-6.2-sol: max_context_window 872000; output from the Pi 1.7.0 catalog, maxTokens 128e3" },
+    "pi": { "contextTokens": 500000, "outputTokens": 128000, "source": "Pi 1.7.0 model catalog, openai-codex/gpt-6.2-sol: contextWindow 5e5, maxTokens 128e3" }
+  },
+  "unseenRequests": {
+    "claude-native": { "count": 2, "source": "Claude Code native keeps its Agent tool, whose agent can run in the background (sdk-tools.d.ts, Agent run_in_background) while the main loop's request is under way" },
+    "claude-harness": { "count": 1, "source": "termorcharness's Claude arm allows its own tools only (--allowedTools, engine-claude lib.rs): one request at a time" },
+    "codex-native": { "count": 1, "source": "one turn of the Codex app server at a time, its usage reported per turn" },
+    "codex-harness": { "count": 1, "source": "one turn of the Codex app server at a time, its usage reported per turn" },
+    "pi": { "count": 4, "source": "Pi 1.7.0 settings defaults, retry.maxRetries 3, plus the first attempt (a lost answer is tried again unseen); a compaction's two calls fit inside" }
+  },
+  "piRetries": { "maxRetries": 3, "providerMaxRetries": 0, "source": "Pi 1.7.0 settings defaults: retry.maxRetries 3, retry.provider.maxRetries unset (the transport's own); a profile may not raise either" },
+  "turnTimeout": 1200,
+  "piAbortGraceSeconds": 30,
+  "budgetTokens": 4000000,
+  "claude": {
+    "model": "claude-opus-5-5",
+    "effort": "medium"
+  },
+  "openai": {
+    "model": "gpt-6.2-sol",
+    "effort": "medium"
+  },
+  "quotaStopPercent": 90,
+  "providerErrorStreak": 3,
+  "arms": [
+    {"id": "claude-native", "kind": "bench", "provider": "claude", "engine": "claude@natif", "flags": ["claude.sdk=off", "runtime.context=off", "runtime.verify=off"]},
+    {"id": "claude-harness", "kind": "bench", "provider": "claude", "engine": "claude@termorcharness", "flags": ["claude.sdk=on", "runtime.context=off", "runtime.verify=off"]},
+    {"id": "codex-native", "kind": "bench", "provider": "codex", "engine": "codex@natif", "flags": ["runtime.context=off", "runtime.verify=off"]},
+    {"id": "codex-harness", "kind": "bench", "provider": "codex", "engine": "codex@termorcharness", "flags": ["runtime.context=off", "runtime.verify=off"]},
+    {"id": "pi", "kind": "pi", "provider": "pi", "piProvider": "openai-codex"}
+  ]
+}
