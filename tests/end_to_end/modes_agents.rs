@@ -315,3 +315,39 @@ fn a_sub_agent_is_never_confined_around_the_data_directory() {
     );
     harness.close_task(task).unwrap();
 }
+
+/// A task's linked worktree keeps its git directory in the project's, read-only to a
+/// confined kernel on purpose (a cell could otherwise plant settings the host's git runs).
+/// `git checkout` then failed with no word of why; the model is now told, with what works.
+#[test]
+fn a_confined_kernel_cannot_write_the_worktrees_git_directory_and_the_model_is_told() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let harness = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::default(),
+    );
+    let mut task = harness
+        .create_task_with(&repo, "git-ro", "HEAD", PermissionMode::Auto, None)
+        .unwrap();
+    let code = "import subprocess\nopen('data.csv', 'w').write('changed\\n')\n\
+        r = subprocess.run(['git', 'checkout', '--', 'data.csv'], capture_output=True, text=True)\n\
+        s = subprocess.run(['git', 'show', 'HEAD:data.csv'], capture_output=True, text=True)\n\
+        (r.returncode != 0, 'index.lock' in r.stderr, s.stdout.startswith('ville'))";
+    assert_eq!(
+        cell(&harness, &mut task, code)["value"],
+        "(True, True, True)"
+    );
+    let context = task
+        .project_context(termorcharness::harness::RulesFor::Codex)
+        .unwrap();
+    assert!(
+        context.contains("git directory is read-only") && context.contains("git show HEAD:<path>"),
+        "{context}"
+    );
+    harness.close_task(task).unwrap();
+}

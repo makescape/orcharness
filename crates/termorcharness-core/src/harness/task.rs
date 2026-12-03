@@ -379,6 +379,13 @@ pub struct Task {
     pub(super) goal_turn: Option<Value>,
 }
 
+/// What the model is told in a linked worktree under the sandbox: its git directory sits in
+/// the project's, read-only to the kernel on purpose (`permission-modes.md`).
+const GIT_READ_ONLY_NOTE: &str = "While the kernel is isolated, this worktree's git directory is read-only to it, on \
+purpose: git commands that write it (`git checkout`, `git restore`, `git switch`, `git reset`, `git add`, `git commit`, \
+`git stash`) fail with \"Permission denied\" on `index.lock`. Reading works: `git status`, `git diff`, `git log`, \
+`git show`. To bring back a file's committed content, write the output of `git show HEAD:<path>` to it.";
+
 /// What the model is told of background commands (`kernel.jobs`).
 const JOBS_NOTE: &str = "Run builds, test suites, servers and any program that may take more than a few seconds \
 with `termorcharness.run(command, timeout=600)`: a shell command line or a list of arguments, run in the worktree with the \
@@ -448,10 +455,15 @@ impl Task {
     pub fn project_context(&self, engine: rules::RulesFor) -> Option<String> {
         let agents = self.declared_agents.block();
         let kernel = Confinement::current().map(|c| self.mode.kernel_note(c));
+        let git_read_only = (Confinement::current() == Some(Confinement::Sandbox)
+            && self.mode.sandboxed()
+            && self.worktree.repo != self.worktree.path)
+            .then_some(GIT_READ_ONLY_NOTE);
         let python = self.python_note.as_deref();
         let helpers = &self.kernel.config.helpers;
         Self::context(&[
             kernel,
+            git_read_only,
             python,
             helpers.iter().any(|helper| helper == "say").then_some(super::messages::INSTRUCTIONS),
             helpers.iter().any(|helper| helper == "rlm_jobs").then_some(JOBS_NOTE),

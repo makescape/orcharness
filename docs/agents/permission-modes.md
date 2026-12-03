@@ -38,7 +38,9 @@ read-only; Full access, outside the sandbox, changes nothing here. With `.git` i
 `Policy::protects_git`), the kernel's profile also guards the worktree's `.git` by fixed names (`git_protected`,
 29/11/2026, revised after two reviews); nothing is read from the checkout to make the rule, and objects, refs and the
 index stay writable (a cell commits in place as before; it never could in a task's linked worktree, whose index is in
-the project's read-only git directory). Commands that write `.git/config` are refused by design: `git config <key> <value>`, `git remote add`, `git branch -u`, `git push -u`, and `git switch` to a branch that exists only on a remote (it creates the branch, prints "could not write config file .git/config" and exits 0 without the upstream); commits, branches, tags, stash, rebase, gc and fetch work. macOS (Seatbelt) holds it whatever exists while the kernel runs: the entry
+the project's read-only git directory; granting that directory is refused on purpose, as a cell could then plant
+settings or move `HEAD` behind the host's git, and since 03/12/2026 the model is told so in its context with what works
+instead, `git show HEAD:<path>` to restore a file: `GIT_READ_ONLY_NOTE` of `harness/task.rs`). Commands that write `.git/config` are refused by design: `git config <key> <value>`, `git remote add`, `git branch -u`, `git push -u`, and `git switch` to a branch that exists only on a remote (it creates the branch, prints "could not write config file .git/config" and exits 0 without the upstream); commits, branches, tags, stash, rebase, gc and fetch work. macOS (Seatbelt) holds it whatever exists while the kernel runs: the entry
 cannot be created, replaced, renamed or removed, `config`, `config.worktree`, `commondir` and `hooks` beneath it are
 never written, and the worktree root and its writable parents are pinned in place; `git init` at the worktree root is
 therefore refused in a confined cell (a sub-folder works). Linux holds what exists at launch, while it stays in place:
