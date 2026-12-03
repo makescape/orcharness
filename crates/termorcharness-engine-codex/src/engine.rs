@@ -695,6 +695,7 @@ impl CodexEngine {
                         }),
                     }
                 }
+                "item/started" => started_action(&params),
                 "thread/tokenUsage/updated" => {
                     if !self.usage_for_turn(&params) {
                         return Ok(None);
@@ -860,6 +861,25 @@ fn quota_threshold(window: &Value, now: f64) -> Option<i64> {
         .iter()
         .find(|(at, share)| used >= *at as f64 && passed.is_none_or(|p| p <= *share))
         .map(|(at, _)| *at)
+}
+
+/// A native command or patch as Codex starts it, journaled apart from its completion
+/// (`codex.item`): a Stop after the n-th action counts it at the same point as the other
+/// engines' tool calls. Its command line, or the paths its patch touches, are journaled with
+/// it: a command a Stop interrupts never reaches `codex.item`, and what it ran must still be
+/// readable. Codex's other items start silently.
+fn started_action(params: &Value) -> Option<EngineStep> {
+    let item = params.get("item")?;
+    let kind = item.get("type").and_then(Value::as_str)?;
+    let paths: Vec<&Value> = item["changes"]
+        .as_array()
+        .map(|changes| changes.iter().map(|c| &c["path"]).collect())
+        .unwrap_or_default();
+    matches!(kind, "commandExecution" | "fileChange").then(|| EngineStep::Event {
+        kind: "codex.item_started".into(),
+        payload: json!({ "type": kind, "id": item["id"], "turnId": params["turnId"],
+            "command": item["command"], "paths": paths }),
+    })
 }
 
 /// Already journaled in another form, or pure progress.
@@ -1390,6 +1410,31 @@ mod tests {
             );
             assert!(!profile.readable.contains(&data), "{:?}", profile.readable);
         }
+    }
+
+    #[test]
+    fn a_native_command_or_patch_is_journaled_as_it_starts() {
+        let started = |kind: &str| {
+            started_action(&json!({ "turnId": "U1", "item": { "type": kind, "id": "c1",
+                "command": "cat ../oracle.py", "changes": [{ "path": "a/b.py", "kind": "update" }] } }))
+        };
+        for kind in ["commandExecution", "fileChange"] {
+            match started(kind) {
+                Some(EngineStep::Event {
+                    kind: event,
+                    payload,
+                }) => {
+                    assert_eq!(event, "codex.item_started");
+                    assert_eq!(payload["type"], kind);
+                    // What it runs is journaled before a Stop can cut it short.
+                    assert_eq!(payload["command"], "cat ../oracle.py");
+                    assert_eq!(payload["paths"], json!(["a/b.py"]));
+                }
+                other => panic!("{kind}: {other:?}"),
+            }
+        }
+        assert!(started("agentMessage").is_none());
+        assert!(started_action(&json!({})).is_none());
     }
 
     #[cfg(unix)]

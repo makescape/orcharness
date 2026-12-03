@@ -1,6 +1,9 @@
 // Rules shared by the home runners of the task loop (runtime.ts, native-comparison.ts): which configurations a
 // campaign plays, the termorcharness options of a configuration, what makes a run of a review configuration invalid,
-// and which engine programs termorcharness would run. Pure functions except `programs`; tested in runtime-rules.test.ts.
+// and which engine programs termorcharness would run. Pure functions except the probes; tested in runtime-rules.test.ts.
+
+import { readdirSync, readFileSync } from 'node:fs'
+import { basename } from 'node:path'
 
 export type Arm = {
   id: string
@@ -84,11 +87,60 @@ export type Programs = {
   claudeSdk?: { path: string | null }
 }
 
-/** What termorcharness says it would run (`termorcharness programs --json`), never looked up again here. */
-export function programs(binary: string, data: string): Programs {
-  const probe = Bun.spawnSync([binary, 'programs', '--json', '--data', data])
-  if (probe.exitCode !== 0) throw new Error(`termorcharness programs failed: ${new TextDecoder().decode(probe.stderr)}`)
-  const parsed = JSON.parse(new TextDecoder().decode(probe.stdout))
+/** How long a probe (a status command) may take before it is killed: a synchronous spawn holds back even a runner's
+ * SIGTERM handler, so a probe that hangs would keep a stopped runner alive. */
+export const PROBE_MS = 10_000
+
+/** Every live process of a session (`/proc/<pid>/stat`, field 6), the bench's own process groups and the engines'
+ * alike. */
+export function sessionPids(sid: number): number[] {
+  const out: number[] = []
+  for (const entry of readdirSync('/proc')) {
+    if (!/^\d+$/.test(entry)) continue
+    try {
+      const stat = readFileSync(`/proc/${entry}/stat`, 'utf8')
+      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
+      // A zombie has ended: it runs and spends nothing, only its parent has yet to read its status.
+      if (Number(fields[3]) === sid && fields[0] !== 'Z') out.push(Number(entry))
+    } catch { /* gone */ }
+  }
+  return out
+}
+
+/** Kills every process of a session: no group of it (a bridge's, an engine's) outlives the run. */
+export function killSession(sid: number, signal: NodeJS.Signals = 'SIGKILL') {
+  for (const pid of sessionPids(sid)) try { process.kill(pid, signal) } catch { /* gone */ }
+}
+
+/** A probe: `cmd` run with `PROBE_MS` as its deadline, in a session of its own (`setsid` runs it in place: its pid is
+ * the session's). That session is killed whole when the probe returns, whatever its end: nothing it started outlives
+ * it. Past its deadline it answers nothing: `code` null, no output, `err` saying so (a refusal for its caller, which
+ * reads `out` only after a zero `code`). */
+export function probe(cmd: string[], options: { cwd?: string; env?: Record<string, string> }): { code: number | null; out: string; err: string } {
+  const r = Bun.spawnSync(['setsid', ...cmd], { ...options, timeout: PROBE_MS, killSignal: 'SIGKILL' })
+  for (let i = 0; i < 20 && sessionPids(r.pid).length; i++) killSession(r.pid)
+  const decode = (b: Uint8Array | undefined) => new TextDecoder().decode(b ?? new Uint8Array())
+  if (r.exitedDueToTimeout || r.exitCode === null) {
+    return { code: null, out: '', err: `${basename(cmd[0]!)} ${cmd.slice(1).filter((a) => !a.startsWith('/')).join(' ')} gave no answer within ${PROBE_MS / 1000} s` }
+  }
+  return { code: r.exitCode, out: decode(r.stdout), err: decode(r.stderr) }
+}
+
+/** What termorcharness says it would run (`termorcharness programs --json`), never looked up again here; `env`
+ * replaces this process's environment for the probe (the pilot's allowed one). Past `PROBE_MS` it is refused. On
+ * Linux it is a `probe` (its session killed with it); elsewhere (`platform`: macOS, where the home runners also
+ * measure) a direct timed call, since a probe needs setsid and /proc. */
+export function programs(binary: string, data: string, env?: Record<string, string>, platform: string = process.platform): Programs {
+  const cmd = [binary, 'programs', '--json', '--data', data]
+  const options = env ? { env } : {}
+  const direct = () => {
+    const d = Bun.spawnSync(cmd, { ...options, timeout: PROBE_MS, killSignal: 'SIGKILL' })
+    return { code: d.exitedDueToTimeout ? null : d.exitCode, out: d.stdout.toString(), err: d.stderr.toString() }
+  }
+  const r = platform === 'linux' ? probe(cmd, options) : direct()
+  if (r.code === null) throw new Error(`termorcharness programs gave no answer within ${PROBE_MS / 1000} s`)
+  if (r.code !== 0) throw new Error(`termorcharness programs failed: ${r.err}`)
+  const parsed = JSON.parse(r.out)
   if (parsed.format !== 'termorcharness-programs/1') throw new Error('termorcharness programs: unknown format')
   return parsed
 }

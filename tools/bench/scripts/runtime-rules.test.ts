@@ -1,7 +1,10 @@
 import { expect, test } from 'bun:test'
 import runtime from '../runtime/protocol.json'
 import native from '../native-comparison/protocol.json'
-import { armArgs, armProblems, programChanges, reviewPolicy, runProblem, selectArms, type Arm, type Programs } from './runtime-rules'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { armArgs, armProblems, programChanges, probe, programs, PROBE_MS, reviewPolicy, runProblem, selectArms, type Arm, type Programs } from './runtime-rules'
 
 const review: Arm = { id: 'claude-D', engine: 'claude@termorcharness', sdk: true, context: true, verify: true, review: 'always' }
 const run = (runtime?: object) => ({ invalid: false, turnErrors: [], runtime })
@@ -53,3 +56,52 @@ test('a program that changed during the campaign is named', () => {
   expect(programChanges(at('2.1.322'), at('2.1.323'), ['claude'])[0]).toContain('2.1.322 (/c) at the start, 2.1.323 (/c) now')
   expect(programChanges(at('2.1.322'), at('2.1.323'), ['codex'])).toEqual([])
 })
+
+// A session is listed through /proc and started with setsid: the session test runs on Linux only (skipped elsewhere).
+test.skipIf(process.platform !== 'linux')('termorcharness programs runs as a probe (Linux only: setsid and /proc): its session goes with it, at its deadline or after a clean exit', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'runtime-programs-'))
+  const mark = `${30 + Math.random()}`
+  const gone = () => Bun.spawnSync(['pgrep', '-f', `sleep ${mark}`]).exitCode === 1
+  try {
+    // Round 19's case: `termorcharness programs --json` had no deadline; a hung one held the runner before its preflight.
+    // Round 20's: programs() ran it outside a session of its own, so the child it forked outlived the kill.
+    writeFileSync(join(dir, 'termorcharness'), `#!/bin/sh\nsleep ${mark} &\nexec sleep ${mark}\n`, { mode: 0o755 })
+    const started = Date.now()
+    expect(() => programs(join(dir, 'termorcharness'), dir)).toThrow(`termorcharness programs gave no answer within ${PROBE_MS / 1000} s`)
+    expect(Date.now() - started).toBeLessThan(PROBE_MS + 5000)
+    expect(gone()).toBe(true)
+    // A probe that answers and exits 0 after forking a child that closed its outputs: that child goes too.
+    const answer = JSON.stringify({ format: 'termorcharness-programs/1', claude: { path: null, version: null }, codex: { path: null, version: null } })
+    writeFileSync(join(dir, 'termorcharness'), `#!/bin/sh\nsleep ${mark} </dev/null >/dev/null 2>&1 &\necho '${answer}'\n`, { mode: 0o755 })
+    expect(programs(join(dir, 'termorcharness'), dir)).toEqual(JSON.parse(answer))
+    expect(gone()).toBe(true)
+    writeFileSync(join(dir, 'probe'), `#!/bin/sh\nsleep ${mark} </dev/null >/dev/null 2>&1 &\necho ok\n`, { mode: 0o755 })
+    expect(probe([join(dir, 'probe')], { cwd: dir })).toEqual({ code: 0, out: 'ok\n', err: '' })
+    expect(gone()).toBe(true)
+  } finally {
+    Bun.spawnSync(['pkill', '-f', `sleep ${mark}`])
+    rmSync(dir, { recursive: true, force: true })
+  }
+}, 30_000)
+
+test('termorcharness programs outside Linux is a direct timed call, without setsid', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'runtime-programs-'))
+  const mark = `${30 + Math.random()}`
+  try {
+    // Round 21's case: macOS has neither setsid nor /proc, and the home runners measure there too. A PATH without
+    // setsid stands for it: the Linux probe cannot start, the direct call answers.
+    const answer = { format: 'termorcharness-programs/1', claude: { path: null, version: null }, codex: { path: null, version: null } }
+    writeFileSync(join(dir, 'termorcharness'), `#!/bin/sh\necho '${JSON.stringify(answer)}'\n`, { mode: 0o755 })
+    const env = { PATH: join(dir, 'empty') }
+    expect(programs(join(dir, 'termorcharness'), dir, env, 'darwin')).toEqual(answer)
+    expect(() => programs(join(dir, 'termorcharness'), dir, env, 'linux')).toThrow()
+    // Round 22's case: an answer at once stayed green without the deadline. A witness that hangs is refused at it.
+    writeFileSync(join(dir, 'termorcharness'), `#!/bin/sh\nexec /bin/sleep ${mark}\n`, { mode: 0o755 })
+    const started = Date.now()
+    expect(() => programs(join(dir, 'termorcharness'), dir, env, 'darwin')).toThrow(`termorcharness programs gave no answer within ${PROBE_MS / 1000} s`)
+    expect(Date.now() - started).toBeLessThan(PROBE_MS + 5000)
+  } finally {
+    Bun.spawnSync(['pkill', '-f', `sleep ${mark}`])
+    rmSync(dir, { recursive: true, force: true })
+  }
+}, 40_000)

@@ -29,6 +29,14 @@ pub struct Metrics {
     /// cache writes and cache reads).
     pub input_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
+    /// The same usage by type, from the harness' normalized usage (`budget.usage`):
+    /// prompt tokens billed at the input price, output tokens (reasoning included),
+    /// cache writes of 5 minutes and of one hour (or of a duration not said).
+    /// `None` when the engine reported no normalized usage.
+    pub uncached_input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub cache_write_long_tokens: Option<u64>,
     /// Prompt tokens a request sends again after the previous request of the
     /// same conversation, and how many of them were read from the cache. A
     /// token sent for the first time cannot be cached; these can.
@@ -59,6 +67,9 @@ pub struct Metrics {
     pub refusals: Vec<Value>,
     /// Claude: list price reported by Claude Code.
     pub cost_usd: Option<f64>,
+    /// What the journal priced, when [`Self::cost_usd`] is unknown only because an inference
+    /// was settled incomplete or an engine reported no usage: a floor, never the cost.
+    pub cost_floor_usd: Option<f64>,
     /// Whether termorcharness marked [`Self::cost_usd`] estimated (`budget.usage`): an
     /// upper bound, as when a long-context tier priced a report of several requests.
     pub cost_estimated: bool,
@@ -136,10 +147,6 @@ pub(super) fn metrics(events: &[Event], seconds: f64) -> Metrics {
             .and_then(|e| e.payload.pointer(&format!("/tokenUsage/total/{key}")))
             .and_then(Value::as_u64)
     };
-    let claude_tools = events
-        .iter()
-        .filter(|e| e.kind == "engine.claude.tool")
-        .count();
     let claude_failed = events
         .iter()
         .filter(|e| e.kind == "engine.claude.tool_result" && e.payload["isError"] == true)
@@ -214,6 +221,23 @@ pub(super) fn metrics(events: &[Event], seconds: f64) -> Metrics {
             .sum()
     });
     let cached = (!usages.is_empty()).then(|| usages.iter().map(|u| u.cache_read).sum());
+    let by_type = |field: fn(&termorcharness_core::usage::TokenUsage) -> u64| {
+        (!usages.is_empty()).then(|| usages.iter().map(field).sum())
+    };
+    let priced = measured.map_or_else(
+        || cost.total(),
+        |e| {
+            if e.payload["priced"] == true {
+                e.payload["usd"].as_f64()
+            } else {
+                None
+            }
+        },
+    );
+    let unsettled = events.iter().any(|e| {
+        e.kind == "budget.unmeasured"
+            || (e.kind == "budget.inference_settled" && e.payload["complete"] == false)
+    });
     let mut metrics = Metrics {
         seconds,
         compactions: events
@@ -253,16 +277,11 @@ pub(super) fn metrics(events: &[Event], seconds: f64) -> Metrics {
             .find(|e| e.kind == "turn.finished")
             .and_then(|e| e.payload["completion"].as_str())
             .map(str::to_owned),
-        cost_usd: measured.map_or_else(
-            || cost.total(),
-            |e| {
-                if e.payload["priced"] == true {
-                    e.payload["usd"].as_f64()
-                } else {
-                    None
-                }
-            },
-        ),
+        // A turn whose inference was stopped before its usage was complete, or an engine
+        // that reported none, spent what no event says: the cost is unknown, never the
+        // last priced total, which stays as a floor.
+        cost_usd: if unsettled { None } else { priced },
+        cost_floor_usd: if unsettled { priced } else { None },
         cost_estimated: measured.is_some_and(|e| e.payload["estimated"] == true),
         changed_files: 0,
         traced_files: 0,
@@ -279,15 +298,17 @@ pub(super) fn metrics(events: &[Event], seconds: f64) -> Metrics {
             .or_else(|| total("totalTokens")),
         input_tokens: input.or_else(|| total("inputTokens")).filter(|n| *n > 0),
         cached_tokens: cached.or_else(|| total("cachedInputTokens")),
+        uncached_input_tokens: by_type(|u| u.input),
+        output_tokens: by_type(|u| u.output),
+        cache_write_tokens: by_type(|u| u.cache_write),
+        cache_write_long_tokens: by_type(|u| u.cache_write_long),
         resent_tokens: trace.as_ref().map(|t| t.resent),
         reused_tokens: trace.as_ref().map(|t| t.reused),
         carried_tokens: trace.as_ref().map(CacheTrace::carried_total),
         cache_breaks: trace.as_ref().map(|t| t.breaks),
         first_request_tokens: trace.as_ref().and_then(|t| t.first_request),
         cold_cost_usd: None,
-        actions: events.iter().filter(|e| e.kind == "tool.requested").count()
-            + native.len()
-            + claude_tools
+        actions: events.iter().filter(|e| is_action(e)).count()
             + events
                 .iter()
                 .filter(|e| e.kind == "runtime.auxiliary_cell")
@@ -306,6 +327,46 @@ pub(super) fn metrics(events: &[Event], seconds: f64) -> Metrics {
         .filter(|_| compiled_standard)
         .and_then(|t| cold_cost(metrics.cost_usd, t, &usages, &metrics.models));
     metrics
+}
+
+/// An action of the task's own session: a harness `run_code` request, a native Codex
+/// command or patch, a native Claude tool call.
+pub(super) fn is_action(e: &Event) -> bool {
+    match e.kind.as_str() {
+        "tool.requested" | "engine.claude.tool" => true,
+        "engine.codex.item" => matches!(
+            e.payload["type"].as_str(),
+            Some("commandExecution" | "fileChange")
+        ),
+        _ => false,
+    }
+}
+
+/// An action of the task's own session as it starts, the point where the bench's planned
+/// Stop counts it for every engine: a harness `run_code` request, a native Claude tool call
+/// (journaled when the model asks for it), a native Codex command or patch as it starts.
+pub(super) fn is_action_start(e: &Event) -> bool {
+    match e.kind.as_str() {
+        "tool.requested" | "engine.claude.tool" => true,
+        "engine.codex.item_started" => matches!(
+            e.payload["type"].as_str(),
+            Some("commandExecution" | "fileChange")
+        ),
+        _ => false,
+    }
+}
+
+/// The end of an action [`is_action_start`] counts: its result, or a native command or
+/// patch completed.
+pub(super) fn is_action_end(e: &Event) -> bool {
+    match e.kind.as_str() {
+        "tool.result" | "engine.claude.tool_result" => true,
+        "engine.codex.item" => matches!(
+            e.payload["type"].as_str(),
+            Some("commandExecution" | "fileChange")
+        ),
+        _ => false,
+    }
 }
 
 pub(super) fn tokens(n: Option<u64>) -> String {
@@ -360,6 +421,13 @@ impl Metrics {
                 (None, Some(_)) => None,
             }
         }
+        // A floor once either side's cost is only a floor: what each side priced.
+        self.cost_floor_usd = match (self.cost_floor_usd, worker.cost_floor_usd) {
+            (None, None) => None,
+            (own, other) => Some(
+                own.or(self.cost_usd).unwrap_or(0.0) + other.or(worker.cost_usd).unwrap_or(0.0),
+            ),
+        };
         let unpriced = worker.tokens.is_some_and(|t| t > 0) && worker.cost_usd.is_none();
         self.cost_usd = if unpriced {
             None
@@ -370,6 +438,11 @@ impl Metrics {
         self.tokens = sum(self.tokens, worker.tokens);
         self.input_tokens = sum(self.input_tokens, worker.input_tokens);
         self.cached_tokens = sum(self.cached_tokens, worker.cached_tokens);
+        self.uncached_input_tokens = sum(self.uncached_input_tokens, worker.uncached_input_tokens);
+        self.output_tokens = sum(self.output_tokens, worker.output_tokens);
+        self.cache_write_tokens = sum(self.cache_write_tokens, worker.cache_write_tokens);
+        self.cache_write_long_tokens =
+            sum(self.cache_write_long_tokens, worker.cache_write_long_tokens);
         self.carried_tokens = sum(self.carried_tokens, worker.carried_tokens);
         self.cache_breaks = sum(self.cache_breaks, worker.cache_breaks);
         // A worker's cold cost is known only when its cost is: summed like the cost.

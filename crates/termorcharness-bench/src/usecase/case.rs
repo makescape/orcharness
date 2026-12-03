@@ -49,6 +49,13 @@ pub struct RuntimeAction {
     pub restart: bool,
     #[serde(default)]
     pub compact: bool,
+    /// The user's Stop, as the app sends it (`harness_stop`), during the turn numbered
+    /// `before_turn`, once that turn has journaled this many actions (see
+    /// [`super::metrics::is_action`]). That turn then ends stopped, which is expected and
+    /// never a turn error, and the next turn runs. A turn that ends before that many
+    /// actions is not stopped.
+    #[serde(default)]
+    pub stop_after_actions: Option<usize>,
 }
 
 /// A commit of a local repository, fetched alone (`--depth 1`) for the run.
@@ -221,7 +228,10 @@ pub fn load(cases_dir: &Path, name: &str) -> Result<Case, UseCaseError> {
         return Err(UseCaseError::Load(name.into(), "aucun tour".into()));
     }
     if case.runtime_actions.iter().any(|a| {
-        a.before_turn == 0 || a.before_turn > case.turns.len() || (!a.restart && !a.compact)
+        a.before_turn == 0
+            || a.before_turn > case.turns.len()
+            || (!a.restart && !a.compact && a.stop_after_actions.is_none())
+            || a.stop_after_actions == Some(0)
     }) {
         return Err(UseCaseError::Load(
             name.into(),
