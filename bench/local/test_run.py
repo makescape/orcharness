@@ -136,6 +136,23 @@ class TwoTurnNative(unittest.TestCase):
         self.assertEqual(m["turns"], 2)
 
 
+class ResumedTokens(unittest.TestCase):
+    def test_a_resumed_process_counts_only_the_tokens_it_adds(self):
+        # Claude Code reports the session's running totals: the second process repeats the first one's tokens.
+        root = tempfile.mkdtemp(prefix="lh-test-run-")
+        try:
+            out = os.path.join(root, "stdout.txt")
+            first = {"input_tokens": 4, "output_tokens": 1900, "cache_read_tokens": 2400, "cache_write_tokens": 2000, "turns": 2, "tool_calls": 2}
+            second = {"input_tokens": 14, "output_tokens": 2700, "cache_read_tokens": 20800, "cache_write_tokens": 5000, "turns": 4, "tool_calls": 3}
+            with open(out, "w") as f:
+                f.write(json.dumps(first) + "\n" + json.dumps(second) + "\n")
+            m = run.parse_lean(out, [])
+            self.assertEqual((m["input_tokens"], m["output_tokens"], m["cache_read_tokens"], m["cache_write_tokens"]), (14, 2700, 20800, 5000))
+            self.assertEqual((m["turns"], m["tool_calls"]), (6, 5))  # leanharness's own counts, per process
+        finally:
+            shutil.rmtree(root)
+
+
 if __name__ == "__main__":
     unittest.main()
 

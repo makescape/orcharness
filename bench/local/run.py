@@ -249,8 +249,16 @@ def parse_lean(stdout_path, journal_paths):
     try:
         sums = [json.loads(l) for l in open(stdout_path, encoding="utf-8", errors="replace").read().splitlines() if l.strip()]
         S = lambda k: sum(x.get(k) or 0 for x in sums)
-        m.update(input_tokens=S("input_tokens"), output_tokens=S("output_tokens"), cache_read_tokens=S("cache_read_tokens"),
-                 cache_write_tokens=S("cache_write_tokens"), turns=S("turns"), tool_calls=S("tool_calls"),
+        # Tokens come from Claude Code's modelUsage, a running total of the session that a resumed process
+        # carries on (like total_cost_usd below): each process counts for what it adds to the one before.
+        def T(k):
+            total, before = 0, None
+            for v in (x.get(k) or 0 for x in sums):
+                total += v - before if before is not None and v >= before else v
+                before = v
+            return total
+        m.update(input_tokens=T("input_tokens"), output_tokens=T("output_tokens"), cache_read_tokens=T("cache_read_tokens"),
+                 cache_write_tokens=T("cache_write_tokens"), turns=S("turns"), tool_calls=S("tool_calls"),
                  tool_errors=S("tool_errors"), stop=sums[-1].get("stop"))
     except Exception:
         pass
