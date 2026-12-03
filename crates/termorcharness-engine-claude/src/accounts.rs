@@ -179,6 +179,16 @@ struct CliOauth {
     access_token: Option<Token>,
     /// Milliseconds since the epoch; absent counts as valid, as Claude Code does.
     expires_at: Option<i64>,
+    /// The login's OAuth scopes (`user:inference`, `user:profile`...): not secret.
+    scopes: Option<Vec<String>>,
+}
+
+/// The CLI's current access token, and the scopes its login was granted when its entry
+/// lists them. `Debug` shows the token's length only ([`SecretValue`]).
+#[derive(Debug)]
+pub struct CliLogin {
+    pub token: SecretValue,
+    pub scopes: Option<Vec<String>>,
 }
 
 /// The access token, in a [`SecretValue`] from its first allocation: if the parse fails
@@ -233,7 +243,7 @@ impl Drop for Wiped {
     }
 }
 
-fn read_access_token(file: &Path) -> Result<Option<(SecretValue, Option<i64>)>, String> {
+fn read_access_token(file: &Path) -> Result<Option<(CliLogin, Option<i64>)>, String> {
     let bytes = match std::fs::read(file) {
         Ok(bytes) => Wiped(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -243,7 +253,11 @@ fn read_access_token(file: &Path) -> Result<Option<(SecretValue, Option<i64>)>, 
         serde_json::from_slice(&bytes.0).map_err(|e| unreadable(file, &e))?;
     Ok(credentials.oauth.and_then(|oauth| {
         let Token(token) = oauth.access_token?;
-        (!token.expose().is_empty()).then_some((token, oauth.expires_at))
+        let login = CliLogin {
+            token,
+            scopes: oauth.scopes,
+        };
+        (!login.token.expose().is_empty()).then_some((login, oauth.expires_at))
     }))
 }
 
@@ -261,13 +275,14 @@ pub fn cli_login_usable(config: &ClaudeConfig) -> Result<(), String> {
     .map(drop)
 }
 
-/// The CLI's current access token, read from `file`. Within [`RENEW_MARGIN`] of its
-/// expiry, `renew` asks the official CLI, outside the sandbox, to renew it first; still
-/// expiring after that, it is refused with what to do. Never the refresh token.
+/// The CLI's current access token and its scopes, read from `file`. Within
+/// [`RENEW_MARGIN`] of its expiry, `renew` asks the official CLI, outside the sandbox, to
+/// renew it first; still expiring after that, it is refused with what to do. Never the
+/// refresh token.
 pub fn cli_access_token(
     file: &Path,
     renew: impl FnOnce() -> Result<(), String>,
-) -> Result<SecretValue, String> {
+) -> Result<CliLogin, String> {
     let fresh = |expires_at: Option<i64>| {
         expires_at.is_none_or(|at| at > now_ms() + RENEW_MARGIN.as_millis() as i64)
     };

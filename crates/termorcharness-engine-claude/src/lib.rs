@@ -330,6 +330,8 @@ pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 /// token, on Linux and Windows ([`accounts::CLI_TOKEN_ONLY`]): read from the CLI's own
 /// file at each start, never from [`ClaudeConfig::secret_env`], never kept by termorcharness.
 pub const CLI_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+/// The scopes of [`CLI_TOKEN_ENV`]'s login, space-separated, as Claude Code reads them.
+pub const CLI_SCOPES_ENV: &str = "CLAUDE_CODE_OAUTH_SCOPES";
 
 /// Bench binary only (feature `tbench`, `tools/bench/decisive/README.md`, G1): the Claude Code
 /// OAuth token the operator made with `claude setup-token` and handed to the benchmark,
@@ -633,11 +635,21 @@ impl ClaudeConfig {
         } else if token_only {
             // The CLI's access token alone, read now: renewed by the CLI itself, on the
             // host, when it is about to expire. Never its refresh token, never logged.
-            let token = accounts::cli_access_token(&accounts::cli_credentials_file(), || {
+            let login = accounts::cli_access_token(&accounts::cli_credentials_file(), || {
                 auth::renew_cli_login(self).map_err(|e| e.to_string())
             })
             .map_err(std::io::Error::other)?;
-            command.env(CLI_TOKEN_ENV, token.expose());
+            command.env(CLI_TOKEN_ENV, login.token.expose());
+            // A token alone makes Claude Code assume the scope `user:inference` only, and
+            // then it arms `claude-opus-4-8` rather than `claude-opus-5` as the refusal
+            // fallback of a first-party login (2.1.336: `Ul()` walks the Opus line-up down
+            // one model when the login lacks `user:profile`), while the CLI on its own login
+            // arms `claude-opus-5`. Its login's real scopes keep the two alike. Tied to the
+            // fallback on purpose: Claude Code gates other behaviours on `user:profile`,
+            // not inventoried yet.
+            if let Some(scopes) = login.scopes.filter(|_| self.refusal_fallback) {
+                command.env(CLI_SCOPES_ENV, scopes.join(" "));
+            }
         }
         Ok(command)
     }
