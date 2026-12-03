@@ -321,9 +321,11 @@ impl Claude {
             }
         }
         cmd.env("DISABLE_AUTOUPDATER", "1");
-        // A refused answer is not retried on another model: the run stays on
-        // `--model`, as termorcharness's Claude engine does by default.
-        cmd.env("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1");
+        // By default a refused answer is not retried on another model: the run
+        // stays on `--model`, as termorcharness's Claude engine does by default.
+        if !cfg.refusal_fallback {
+            cmd.env("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1");
+        }
         if !self.token.is_empty() {
             cmd.env(TOKEN_VAR, &self.token);
         }
@@ -461,6 +463,26 @@ fn reconcile(h: &mut Harness, result: &Value, done: &[Request]) -> Result<(), St
             sums[i] = sums[i].max(usage[key].as_u64().unwrap_or(0));
         }
     }
+    if per.len() == 1
+        && let Some(n) = per.values_mut().next()
+    {
+        *n = sums;
+    }
+    // The models that answered, with the summary's token fields.
+    let fields = [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+    ];
+    h.totals.models = Value::Object(
+        per.iter()
+            .map(|(model, n)| {
+                let tokens = fields.iter().zip(n).map(|(f, v)| (f.to_string(), json!(v)));
+                (model.clone(), Value::Object(tokens.collect()))
+            })
+            .collect(),
+    );
     let t = &mut h.totals;
     let seen = [
         &mut t.input_tokens,
@@ -524,6 +546,10 @@ impl Backend for Claude {
         let mut last_sent = Instant::now();
         let mut progress = Instant::now();
         let mut assistant_error: Option<String> = None;
+        // The model of the last request, the last switch and refusal journaled.
+        let mut answering: Option<Value> = None;
+        let mut switched: Option<(Value, Value)> = None;
+        let mut refused: Option<u32> = None;
         let cfg = h.cfg;
         let mut then = cfg.then.clone();
         // Stop for `why`: Claude Code ends its turn and sends its result.
@@ -623,6 +649,40 @@ impl Backend for Claude {
                     }
                     checked = true;
                 }
+                // Claude Code's refusal notices (SDK schema; no recording yet): the
+                // switch to another model, or a refusal it did not retry.
+                "system"
+                    if matches!(
+                        msg["subtype"].as_str(),
+                        Some("model_refusal_fallback" | "model_fallback")
+                    ) =>
+                {
+                    let pair = (msg["original_model"].clone(), msg["fallback_model"].clone());
+                    // A notice after the switch it announces was seen: already journaled.
+                    if switched.take() == Some(pair) {
+                        continue;
+                    }
+                    h.write(json!({
+                        "role": "model_switch",
+                        "turn": h.totals.turns,
+                        "from": msg["original_model"],
+                        "to": msg["fallback_model"],
+                        "trigger": msg["trigger"],
+                        "direction": msg["direction"],
+                        "scope": msg["scope"],
+                        "request_id": msg["request_id"],
+                        "category": msg["api_refusal_category"],
+                    }))?;
+                    answering = Some(msg["fallback_model"].clone());
+                }
+                "system" if msg["subtype"] == "model_refusal_no_fallback" => {
+                    if refused != Some(h.totals.turns) {
+                        refused = Some(h.totals.turns);
+                        h.write(json!({"role": "refusal", "turn": h.totals.turns,
+                            "model": msg["original_model"], "request_id": msg["request_id"],
+                            "category": msg["api_refusal_category"]}))?;
+                    }
+                }
                 "assistant" | "stream_event" => {
                     if let Some(e) = msg["error"].as_str() {
                         assistant_error = Some(e.to_string());
@@ -648,9 +708,18 @@ impl Backend for Claude {
                     if current.as_ref().is_none_or(|r| r.id != id) && !seen.contains(&id) {
                         flush(h, &mut current, &mut done)?;
                         seen.push(id.clone());
+                        let turn = h.next_turn();
+                        // Another model answers, no notice said so: journaled as seen.
+                        if let Some(from) = answering.replace(m["model"].clone())
+                            && from != m["model"]
+                        {
+                            switched = Some((from.clone(), m["model"].clone()));
+                            h.write(json!({"role": "model_switch", "turn": turn,
+                                "from": from, "to": m["model"], "trigger": "observed"}))?;
+                        }
                         current = Some(Request {
                             id,
-                            turn: h.next_turn(),
+                            turn,
                             usage: json!({}),
                             text: String::new(),
                             stop_reason: Value::Null,
@@ -671,6 +740,11 @@ impl Backend for Claude {
                         }
                         if !m["stop_reason"].is_null() {
                             r.stop_reason = m["stop_reason"].clone();
+                        }
+                        if r.stop_reason == "refusal" && refused != Some(r.turn) {
+                            refused = Some(r.turn);
+                            h.write(json!({"role": "refusal", "turn": r.turn,
+                                "model": r.model, "message_id": r.id}))?;
                         }
                         // A run killed before the next event keeps the tokens seen.
                         if r.logged.0 != r.usage {
@@ -760,7 +834,11 @@ impl Backend for Claude {
                     reconcile(h, &msg, &done)?;
                     // An error result: its line says which.
                     if stop.is_none() {
-                        let why = result_stop(&msg, assistant_error.as_deref(), checked);
+                        let mut why = result_stop(&msg, assistant_error.as_deref(), checked);
+                        // The model's failure was a refusal no other model took over.
+                        if why == "model_error" && refused == Some(h.totals.turns) {
+                            why = "refusal";
+                        }
                         if why == "tool_check" {
                             let error = "a success without system/init: tools never checked";
                             h.write(json!({"role": "error", "error": error}))?;
@@ -774,7 +852,7 @@ impl Backend for Claude {
                     {
                         s.send(&json!({"type": "user", "session_id": "", "parent_tool_use_id": null,
                             "message": {"role": "user", "content": [{"type": "text", "text": text}]}}));
-                        (stop, interrupted, assistant_error) = (None, None, None);
+                        (stop, interrupted, assistant_error, refused) = (None, None, None, None);
                         last_sent = Instant::now();
                         progress = last_sent;
                         continue;

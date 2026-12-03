@@ -27,6 +27,10 @@ script.json:
                 {"fail": {...}}      a failed request: a synthetic assistant message (with
                                      `error` if given), then an error result with `text` and
                                      `status` (api_error_status)
+                {"refuse": "M2"}     a request the model refuses (`stop_reason: refusal`, as
+                                     recorded); without CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK, the
+                                     next requests come from model M2 and a `model_refusal_fallback`
+                                     notice precedes the result; with it, the error result recorded
   result_usage  usage of the `result` event (default: the sum of the requests)
   model_usage   modelUsage of the `result` event (default: the model, with the result's input)
   hang_init     never answer `initialize`
@@ -59,6 +63,10 @@ requests = [0]
 ARGV = sys.argv[1:]
 # The model asked for: what Claude Code reports when it does not fall back.
 MODEL = ARGV[ARGV.index("--model") + 1] if "--model" in ARGV else "claude-fake"
+# The model answering now, and the tokens of each model that answered (modelUsage keys).
+model = [MODEL]
+per_model = {}
+notices = []
 MAX_TURNS = int(ARGV[ARGV.index("--max-turns") + 1]) if "--max-turns" in ARGV else None
 SESSION = next((ARGV[i + 1] for i, a in enumerate(ARGV) if a in ("--session-id", "--resume")), "S1")
 prompts = [0]
@@ -106,7 +114,7 @@ def message_start(n):
     """With --include-partial-messages: the request as the API opens it, before any block."""
     if PARTIAL:
         stream({"type": "message_start", "message": {
-            "id": f"msg{n}", "model": MODEL, "role": "assistant", "content": [], "stop_reason": None,
+            "id": f"msg{n}", "model": model[0], "role": "assistant", "content": [], "stop_reason": None,
             "usage": {**request_usage(n), "output_tokens": 1}}})
 
 
@@ -119,7 +127,7 @@ def assistant(content, output):
     usage = request_usage(n)
     message_start(n)
     for i, out in enumerate((1, output)):
-        frame = {"id": f"msg{n}", "model": MODEL, "role": "assistant",
+        frame = {"id": f"msg{n}", "model": model[0], "role": "assistant",
                  "content": content if i else [{"type": "thinking", "thinking": "..."}],
                  "stop_reason": None if i == 0 else "tool_use", "usage": {**usage, "output_tokens": out}}
         send({"type": "assistant", "parent_tool_use_id": None, "session_id": "S1", "message": frame})
@@ -127,9 +135,38 @@ def assistant(content, output):
         stream({"type": "message_delta", "delta": {"stop_reason": frame["stop_reason"]},
                 "usage": {"output_tokens": output}})
         stream({"type": "message_stop"})
-    for key in totals:
-        totals[key] += usage.get(key, output if key == "output_tokens" else 0)
+    count(usage, output)
     return frame
+
+
+def count(usage, output):
+    mine = per_model.setdefault(model[0], {})
+    for key in totals:
+        n = usage.get(key, output if key == "output_tokens" else 0)
+        totals[key] += n
+        camel = "".join(w.capitalize() for w in key.split("_"))
+        camel = camel[0].lower() + camel[1:]
+        mine[camel] = mine.get(camel, 0) + n
+
+
+def refuse(fallback):
+    """The refused request, as recorded with the fallback off: `message_start`, then a
+    `message_delta` with `stop_reason: refusal` and no block. True when Claude Code falls back."""
+    requests[0] += 1
+    n = requests[0]
+    message_start(n)
+    stream({"type": "message_delta", "delta": {"stop_reason": "refusal"}, "usage": {"output_tokens": 30}})
+    count(request_usage(n), 30)
+    if "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK" in os.environ:
+        result("success", is_error=True,
+               result="API Error: the model's safeguards flagged this message. Details: [fake]")
+        return False
+    notices.append({"type": "system", "subtype": "model_refusal_fallback", "trigger": "refusal",
+                    "direction": "retry", "scope": "session", "original_model": model[0],
+                    "fallback_model": fallback, "request_id": "req_fake", "api_refusal_category": None,
+                    "session_id": SESSION, "uuid": str(uuid.uuid4())})
+    model[0] = fallback
+    return True
 
 
 def late(frame, text, output):
@@ -156,7 +193,8 @@ def result(subtype="success", **extra):
     usage = SCRIPT.get("result_usage", totals)
     send({"type": "result", "subtype": subtype, "is_error": subtype != "success", "session_id": SESSION,
           "num_turns": requests[0], "total_cost_usd": 0.01, "usage": usage,
-          "modelUsage": SCRIPT.get("model_usage", {MODEL: {"inputTokens": usage["input_tokens"]}}),
+          "modelUsage": SCRIPT.get("model_usage", per_model if len(per_model) > 1
+                                   else {MODEL: {"inputTokens": usage["input_tokens"]}}),
           "permission_denials": [],
           **extra})
 
@@ -222,6 +260,9 @@ def play(prompt):
             extra = {"api_error_status": fail["status"]} if "status" in fail else {}
             result("success", is_error=True, result=fail.get("text", ""), **extra)
             return
+        elif "refuse" in step:
+            if not refuse(step["refuse"]):
+                return
         elif "permission" in step:
             answer = ask({"subtype": "can_use_tool", "tool_name": step["permission"], "input": {},
                           "tool_use_id": "tx"})
@@ -230,6 +271,8 @@ def play(prompt):
             call(step["call"], {"command": "touch other-tool-ran"})
         elif "text" in step:
             assistant([{"type": "text", "text": step["text"]}], 5)
+    for notice in notices:
+        send(notice)
     result("error_during_execution" if interrupted.is_set() else "success")
 
 

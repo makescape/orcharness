@@ -210,7 +210,7 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
     assert_eq!(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "4000");
     assert_eq!(env["DISABLE_PROMPT_CACHING"], "1");
     assert_eq!(env["DISABLE_AUTOUPDATER"], "1");
-    // Same model policy as termorcharness: no switch to another model after a refusal.
+    // Same model policy as termorcharness by default: no switch to another model after a refusal.
     assert_eq!(env["CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK"], "1");
     assert_eq!(t.find("cwd")[0], json!(t.work.to_str().unwrap()));
 
@@ -649,6 +649,64 @@ fn the_docker_executor_runs_commands_and_reads_the_context_in_the_container() {
     assert!(system.contains("Always write tests.") && system.contains("- deploy: How to deploy."));
     // claude starts outside the container path.
     assert_ne!(t.find("cwd")[0], json!(t.work.to_str().unwrap()));
+}
+
+#[test]
+fn a_refusal_ends_the_run_as_a_refusal_by_default() {
+    let t = Trial::new(
+        "refusal-off",
+        json!({"steps": [{"command": "true"}, {"refuse": "claude-other"}, {"text": "Done."}]}),
+    );
+    let out = t.run(&["--model", "claude-first"], &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let journal = t.journal();
+    let refusal: Vec<_> = journal.iter().filter(|l| l["role"] == "refusal").collect();
+    assert_eq!(refusal.len(), 1, "{journal:?}");
+    assert_eq!(
+        (&refusal[0]["model"], &refusal[0]["turn"]),
+        (&json!("claude-first"), &json!(2))
+    );
+    assert!(!journal.iter().any(|l| l["role"] == "model_switch"));
+    assert_eq!(journal.last().unwrap()["stop"], "refusal");
+}
+
+#[test]
+fn with_refusal_fallback_another_model_answers_and_the_run_names_both() {
+    let t = Trial::new(
+        "refusal-on",
+        json!({"steps": [{"command": "true"}, {"refuse": "claude-other"},
+                         {"command": "echo ok > out.txt"}, {"text": "Done."}]}),
+    );
+    let out = t.run(&["--model", "claude-first", "--refusal-fallback"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        t.find("env")[0]
+            .get("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK")
+            .is_none()
+    );
+    let journal = t.journal();
+    // One line per switch: the end-of-turn notice repeats the one already seen.
+    let switch: Vec<_> = journal
+        .iter()
+        .filter(|l| l["role"] == "model_switch")
+        .collect();
+    assert_eq!(switch.len(), 1, "{journal:?}");
+    assert_eq!(
+        (&switch[0]["from"], &switch[0]["to"], &switch[0]["turn"]),
+        (&json!("claude-first"), &json!("claude-other"), &json!(3))
+    );
+    assert_eq!(journal.iter().filter(|l| l["role"] == "refusal").count(), 1);
+    let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["stop"], "end_turn");
+    let models = summary["models"].as_object().unwrap();
+    assert_eq!(
+        models.keys().collect::<Vec<_>>(),
+        ["claude-first", "claude-other"]
+    );
+    // msg1 and the refused msg2 on the first model, msg3 and msg4 on the other.
+    assert_eq!(models["claude-first"]["cache_read_tokens"], 300);
+    assert_eq!(models["claude-other"]["cache_read_tokens"], 700);
+    assert_eq!(summary["cache_read_tokens"], 1000);
 }
 
 #[test]
