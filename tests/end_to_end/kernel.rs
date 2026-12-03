@@ -1124,7 +1124,7 @@ fn a_run_repository_is_a_git_dir_place_never_a_task_folder() {
     let outcome = cell(
         &harness,
         &mut task,
-        "open('data.csv', 'a').write('Paris,7\\n')",
+        "open('data.csv', 'a', newline='').write('Paris,7\\n')",
     );
     assert_eq!(outcome["value"], "8", "{outcome}");
     let common = resolve(&task.worktree.common_dir().unwrap());
