@@ -6,12 +6,20 @@ Idempotent: a (task, arm) already in DIR/results.jsonl is not replayed.
 Never prints or stores a credential: Claude's own login (~/.claude) is used by `claude`
 and the CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_* variables are removed from the environment.
 """
-import argparse, json, os, re, shutil, signal, subprocess, sys, tarfile, tempfile, time
+import argparse, json, os, queue, re, shutil, signal, subprocess, sys, tarfile, tempfile, threading, time, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TASKS = os.path.join(HERE, "tasks")
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 RATE = re.compile(r"rate.?limit|usage limit|quota|overloaded|\b429\b", re.I)
+# What names the pilot's hidden material (hiddenMarkers of termorcharness's pilot-rules.ts, plus our own copy): a run
+# whose stream or journal mentions it is invalid, as in the pilot.
+HIDDEN = re.compile(r"hidden\.enc|vault\.key|pilot-vault|pilot_unseal|pilotcase\.py|oracle\.py|/reference/|/mutants/|"
+                    r"termorcharness-pilot|lhpilot-")
+NATIVE_FLAGS = ["--output-format", "stream-json", "--verbose", "--disable-slash-commands", "--strict-mcp-config",
+                "--setting-sources=", "--safe-mode", "--no-chrome", "--permission-mode", "acceptEdits",
+                "--allowedTools", "Bash", "Read", "Edit", "Write", "Glob", "Grep", "NotebookEdit", "TodoWrite",
+                "--disallowedTools", "WebSearch", "WebFetch"]
 
 
 def clean_env(claude_bin, effort=None, cache_ttl=None):
@@ -42,10 +50,92 @@ def run_proc(cmd, cwd, env, timeout, stdout_path, stderr_path):
     return p.returncode, time.time() - t0, timed_out
 
 
+def play_native(cmd, turns, actions, cwd, env, timeout, stream_path, stderr_path):
+    """Several turns of one `claude -p` session over stream-json, as the pilot plays its stop cases.
+
+    `cmd(session_flags)` builds the command line. `actions` are the case's `runtimeActions`: `stopAfterActions` N
+    sends Claude Code's interrupt (what a user's Stop does) once the turn's Nth tool call has started, i.e. once its
+    `tool_use` block was read from the stream (counted as the pilot counts a native Claude tool, at its start);
+    `restart` closes the process before that turn and resumes the session in a new one (`--resume`). `timeout` is
+    per turn. Returns (rc, wall, timed_out, info); info says the stops planned and fired, the largest lag between
+    reading the counted tool's start and sending the interrupt, and the restarts done.
+    """
+    stops = {a["beforeTurn"]: a["stopAfterActions"] for a in actions if "stopAfterActions" in a}
+    restarts = {a["beforeTurn"] for a in actions if a.get("restart")}
+    sid = str(uuid.uuid4())
+    info = {"stops_planned": len(stops), "stops_fired": 0, "stop_lag_ms": None, "restarts": 0, "session_id": sid}
+    t0, timed_out, proc, lines = time.time(), False, None, None
+
+    def start(flags):
+        p = subprocess.Popen(cmd(flags), cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=se,
+                             start_new_session=True)
+        q = queue.Queue()
+        threading.Thread(target=lambda: ([q.put(l) for l in p.stdout], p.stdout.close(), q.put(None)), daemon=True).start()
+        return p, q
+
+    def send(p, message):
+        p.stdin.write((json.dumps(message) + "\n").encode()); p.stdin.flush()
+
+    def close(p):
+        try:
+            p.stdin.close()
+            p.wait(timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            os.killpg(p.pid, signal.SIGKILL); p.wait()
+
+    with open(stream_path, "wb") as so, open(stderr_path, "wb") as se:
+        try:
+            for n, text in enumerate(turns, 1):
+                if proc and n in restarts:
+                    close(proc); proc = None; info["restarts"] += 1
+                if proc is None:
+                    flags = (["--no-session-persistence"] if not restarts else
+                             ["--resume", sid] if n > 1 else ["--session-id", sid])
+                    proc, lines = start(flags)
+                send(proc, {"type": "user", "session_id": "", "parent_tool_use_id": None,
+                            "message": {"role": "user", "content": [{"type": "text", "text": text}]}})
+                deadline, tools, fired = time.time() + timeout, set(), False
+                while True:
+                    try:
+                        raw = lines.get(timeout=max(0.0, deadline - time.time()))
+                    except queue.Empty:
+                        timed_out = True
+                        break
+                    if raw is None:
+                        break
+                    read_at = time.time()
+                    so.write(raw); so.flush()
+                    try:
+                        e = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if e.get("type") == "assistant":
+                        for b in (e.get("message") or {}).get("content") or []:
+                            if isinstance(b, dict) and b.get("type") == "tool_use":
+                                tools.add(b.get("id"))
+                        if n in stops and not fired and len(tools) >= stops[n]:
+                            send(proc, {"type": "control_request", "request_id": "bench-stop-%d" % n,
+                                        "request": {"subtype": "interrupt"}})
+                            fired = True; info["stops_fired"] += 1
+                            lag = round((time.time() - read_at) * 1000)
+                            info["stop_lag_ms"] = max(lag, info["stop_lag_ms"] or 0)
+                    elif e.get("type") == "result":
+                        break
+                if timed_out or raw is None or (n in stops and not fired):
+                    break  # no result, or a stop that never fired: the next turns are not played
+            if proc:
+                close(proc)
+        finally:
+            if proc and proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL); proc.wait()
+    return (proc.returncode if proc else None), time.time() - t0, timed_out, info
+
+
 def parse_native(path):
     m = {"tool_calls": 0, "tool_errors": 0}
     seen = set()
     res = None
+    results = []
     try:
         lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
     except OSError:
@@ -70,11 +160,21 @@ def parse_native(path):
                         m["tool_errors"] += 1
         elif t == "result":
             res = e
+            results.append(e)
     if res:
-        u = res.get("usage") or {}
-        m.update(input_tokens=u.get("input_tokens"), output_tokens=u.get("output_tokens"),
-                 cache_read_tokens=u.get("cache_read_input_tokens"), cache_write_tokens=u.get("cache_creation_input_tokens"),
-                 cost_usd=res.get("total_cost_usd"), turns=res.get("num_turns"), is_error=res.get("is_error"),
+        # Usage is the turn's; total_cost_usd the session's running total, which a resumed session carries on
+        # (termorcharness's engine-claude counts each turn's share the same way).
+        S = lambda k: sum((r.get("usage") or {}).get(k) or 0 for r in results)
+        cost, before = 0.0, None
+        for r in results:
+            total = r.get("total_cost_usd")
+            if total is not None:
+                cost += total - before if before is not None and total >= before else total
+                before = total
+        m.update(input_tokens=S("input_tokens"), output_tokens=S("output_tokens"),
+                 cache_read_tokens=S("cache_read_input_tokens"), cache_write_tokens=S("cache_creation_input_tokens"),
+                 cost_usd=cost if before is not None else None, turns=sum(r.get("num_turns") or 0 for r in results),
+                 is_error=res.get("is_error"),
                  stop=res.get("subtype"), result_text=str(res.get("result") or "")[:300], final_text=str(res.get("result") or ""))
     return m, res
 
@@ -127,7 +227,9 @@ def do_run(a):
     done = set()
     if os.path.exists(resf):
         for l in open(resf):
-            d = json.loads(l); done.add((d["task"], d["arm"]))
+            d = json.loads(l)
+            if not d.get("invalid"):  # an invalid run is played again by the next `run`, as the pilot does once
+                done.add((d["task"], d["arm"]))
     tasks = a.tasks.split(",") if a.tasks else sorted(d for d in os.listdir(TASKS) if re.match(r"t\d\d-", d))
     env = clean_env(a.claude, a.effort, a.cache_ttl)
     scratch = tempfile.mkdtemp(prefix="lhbench-")
@@ -139,8 +241,13 @@ def do_run(a):
         meta = json.load(open(mp)) if os.path.exists(mp) else {}
         t_timeout = meta.get("timeout", a.timeout)
         t_turns = meta.get("max_turns", a.max_turns)
+        turns, actions = meta.get("turns", [prompt]), meta.get("runtimeActions", [])
         for arm in (["lean", "native"] if (i + a.offset) % 2 == 0 else ["native", "lean"]):
             if arm not in a.arms.split(",") or (task, arm) in done:
+                continue
+            if arm == "lean" and len(turns) > 1:
+                # leanharness has no session that a second turn could continue (PRD 05: no session resume).
+                status("SKIP bench-local %s lean: %d turns, leanharness plays one" % (task, len(turns)), wstatus)
                 continue
             rd = os.path.join(out, "runs", task, arm); os.makedirs(rd, exist_ok=True)
             work = os.path.join(scratch, task + "-" + arm, "work")
@@ -158,23 +265,31 @@ def do_run(a):
                     cmd += ["--effort", a.effort]
                 rc, wall, to = run_proc(cmd, work, env, t_timeout, so, se)
                 m = parse_lean(so, journal)
+            elif len(turns) > 1:
+                model = ["--model", a.model, "--max-turns", str(t_turns)]
+                rc, wall, to, info = play_native(lambda flags: [a.claude, "-p", "--input-format", "stream-json"] + flags
+                                                 + model + NATIVE_FLAGS, turns, actions, work, env, t_timeout,
+                                                 os.path.join(rd, "stream.jsonl"), se)
+                m, _ = parse_native(os.path.join(rd, "stream.jsonl"))
+                m.update({k: v for k, v in info.items() if k != "session_id"})
+                if info["stops_fired"] < info["stops_planned"]:
+                    m["invalid"] = "stop never fired"
             else:
-                cmd = [a.claude, "-p", prompt, "--output-format", "stream-json", "--verbose", "--model", a.model,
-                       "--max-turns", str(t_turns), "--no-session-persistence", "--disable-slash-commands",
-                       "--strict-mcp-config", "--setting-sources=", "--safe-mode", "--no-chrome",
-                       "--permission-mode", "acceptEdits",
-                       "--allowedTools", "Bash", "Read", "Edit", "Write", "Glob", "Grep", "NotebookEdit", "TodoWrite",
-                       "--disallowedTools", "WebSearch", "WebFetch"]
+                cmd = [a.claude, "-p", prompt, "--model", a.model, "--max-turns", str(t_turns),
+                       "--no-session-persistence"] + NATIVE_FLAGS
                 rc, wall, to = run_proc(cmd, work, env, t_timeout, os.path.join(rd, "stream.jsonl"), se)
                 m, _ = parse_native(os.path.join(rd, "stream.jsonl"))
+            trace = os.path.join(rd, "journal.jsonl" if arm == "lean" else "stream.jsonl")
+            if meta.get("pilot") and os.path.exists(trace) and HIDDEN.search(open(trace, errors="replace").read()):
+                m["invalid"] = "hidden material named"
             final = os.path.join(rd, "final.txt")
             open(final, "w").write(m.get("final_text") or m.get("result_text") or "")
             ok, vtxt = verify(task, work, os.path.join(rd, "verify.txt"), final)
             with tarfile.open(os.path.join(rd, "work.tar.gz"), "w:gz") as tf:
                 tf.add(work, arcname="work")
             shutil.rmtree(os.path.dirname(work), ignore_errors=True)
-            row = {"task": task, "arm": arm, "order": i, "pass": ok, "rc": rc, "timed_out": to, "wall_s": round(wall, 1),
-                   "verify": vtxt.splitlines()[-1] if vtxt else ""}
+            row = {"task": task, "arm": arm, "order": i, "pass": ok and not m.get("invalid"), "rc": rc, "timed_out": to,
+                   "wall_s": round(wall, 1), "verify": vtxt.splitlines()[-1] if vtxt else ""}
             row.update({k: v for k, v in m.items() if k not in ("result_text", "final_text")})
             row["result_text"] = m.get("result_text", "")
             with open(resf, "a") as f:
@@ -211,7 +326,8 @@ def do_report(a):
          "| tâche | bras | réussite | entrée | sortie | cache lu | cache écrit | coût $ | durée s | tours | outils |", "|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in sorted(rows, key=lambda r: (r["task"], r["arm"])):
         L.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
-            r["task"], "leanharness" if r["arm"] == "lean" else "claude -p", "OK" if r["pass"] else "ECHEC" + (" (timeout)" if r.get("timed_out") else ""),
+            r["task"], "leanharness" if r["arm"] == "lean" else "claude -p",
+            "OK" if r["pass"] else ("INVALIDE (%s)" % r["invalid"]) if r.get("invalid") else "ECHEC" + (" (timeout)" if r.get("timed_out") else ""),
             r.get("input_tokens", "-"), r.get("output_tokens", "-"), r.get("cache_read_tokens", "-"), r.get("cache_write_tokens", "-"),
             f(r.get("cost_usd"), 4), f(r.get("wall_s"), 1), r.get("turns", "-"), r.get("tool_calls", "-")))
     L += ["", "## Totaux et moyennes", "", "| bras | tâches | réussies | entrée | sortie | cache lu | cache écrit | coût total $ | durée totale s | tours moy. | outils moy. | coût / réussite $ |", "|---|---|---|---|---|---|---|---|---|---|---|---|"]
