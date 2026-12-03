@@ -43,8 +43,6 @@ Per platform, for the kernel:
   denied root (the homes, `/tmp`…, the user's profile on Windows). Checked before anything of a task is written
   (creation, fork, reopening, a container's `--in-place` scratch and snapshot), whenever a kernel becomes confined
   (`set_mode` from `Full`), and before a sub-agent's or a reviewer's kernel inherits the task's folder.
-  So `usecase` and `bench` keep each run (the case's repository, the task folder, and its `report.md`) beside the
-  data, in `<data>-runs/<case>-<engine>-<stamp>`, never under it; the journal and worktrees stay in `<data>`.
 - **Every confined launch** (`check_profile` in `sandbox::command`): each granted root, links resolved, that is a
   denied root or holds one is refused, whatever built the profile (kernel, sub-agent, reviewer, engine, web search,
   MCP server), a denied root not made yet included (judged where it will be; Landlock's plan keeps it too), and an
