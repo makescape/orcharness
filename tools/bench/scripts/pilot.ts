@@ -825,11 +825,11 @@ async function dryRunSetup(staging: string, references: string): Promise<{ setup
   claudeSource = patch(claudeSource, '"content": content, **(api or {})}}', '"content": content, **(api or request(0, 0))}}')
   // Native Claude: two of its own Bash calls, half a second each.
   claudeSource = patch(claudeSource, `        assistant([{"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": "ls"}}])
-        send({"type": "user", "parent_tool_use_id": None, "session_id": "S1", "message": {"role": "user", "content": [
+        send({"type": "user", "parent_tool_use_id": None, "session_id": SESSION, "message": {"role": "user", "content": [
             {"type": "tool_result", "tool_use_id": "tu1", "is_error": False, "content": "a.txt"}]}})`, `        for call in ("tu1", "tu2"):
             assistant([{"type": "tool_use", "id": call, "name": "Bash", "input": {"command": "ls"}}])
             time.sleep(0.5)
-            send({"type": "user", "parent_tool_use_id": None, "session_id": "S1", "message": {"role": "user", "content": [
+            send({"type": "user", "parent_tool_use_id": None, "session_id": SESSION, "message": {"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": call, "is_error": False, "content": "a.txt"}]}})`)
   const codexAnchor = `"text": f"{calls} appels faits."}}})`
   let codexSource = (await readFile(join(root, 'crates/termorcharness-engine-codex/tests/fake_app_server.py'), 'utf8')).replaceAll('"gpt-test"', JSON.stringify(protocol.openai.model))
