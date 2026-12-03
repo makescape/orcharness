@@ -194,19 +194,14 @@ fn package_root(binary: &Path) -> Option<&Path> {
         .filter(|root| root.join(PACKAGE_MANIFEST).is_file())
 }
 
-/// What the engine profile of `binary` reads ([`native_install`]), unless a package
-/// manager installed it: npm's `bin/codex.js` is a script, whose profile adds its
-/// interpreter and the `node_modules` tree that holds its native binary; so is pnpm's
-/// shim (`$PNPM_HOME/bin/codex`), whose folder is no release. A Codex package chosen
-/// inside a `node_modules` (its `vendor/<target>`) is read whole all the same: Windows
-/// adds nothing beside a program.
+/// What the engine profile of `binary` reads ([`native_install`]), unless it is a
+/// script: npm's `bin/codex.js`, whose profile adds its interpreter and the
+/// `node_modules` tree that holds its native binary, or pnpm's shim
+/// (`$PNPM_HOME/bin/codex`), whose folder is no release. A native Codex inside a
+/// `node_modules` is read whole when it is a package (its `vendor/<target>`), else
+/// as its own file: never the tree around it.
 fn engine_install(binary: &Path) -> PathBuf {
-    let packaged = termorcharness_sandbox::is_script(binary)
-        || (package_root(binary).is_none()
-            && binary
-                .ancestors()
-                .any(|a| a.file_name().is_some_and(|n| n == "node_modules")));
-    if packaged {
+    if termorcharness_sandbox::is_script(binary) {
         binary.to_path_buf()
     } else {
         native_install(binary)
@@ -808,21 +803,41 @@ mod tests {
     }
 
     /// A Codex package chosen inside a global `node_modules` (`vendor/<target>/bin/codex`,
-    /// its manifest beside `bin`) is read whole, not as the program alone.
+    /// its manifest beside `bin`) is read whole, not as the program alone; a lone native
+    /// binary there (`~/outils/node_modules/.bin/codex`, copied) reads its own file only,
+    /// never the `node_modules` around it: checked on the profile's read roots.
     #[test]
-    fn a_codex_package_inside_node_modules_is_read_whole() {
+    fn a_native_codex_inside_node_modules_reads_its_package_or_its_file_only() {
         let dir = tempfile::tempdir().unwrap();
-        let package = dir
-            .path()
-            .join("node_modules/@openai/codex/vendor/x86_64-pc-windows-msvc");
+        let root = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        let outer = root.join("node_modules");
+        let package = outer.join("@openai/codex/vendor/x86_64-pc-windows-msvc");
         std::fs::create_dir_all(package.join("bin")).unwrap();
         std::fs::write(package.join(PACKAGE_MANIFEST), "{}").unwrap();
         let binary = package.join("bin/codex");
-        std::fs::write(&binary, "").unwrap();
-        assert_eq!(engine_install(&binary), package);
-        // Without its manifest, the program as a package manager installed it.
-        std::fs::remove_file(package.join(PACKAGE_MANIFEST)).unwrap();
-        assert_eq!(engine_install(&binary), binary);
+        std::fs::write(&binary, b"\x7fELF native").unwrap();
+        let lone = outer.join(".bin/codex");
+        std::fs::create_dir_all(lone.parent().unwrap()).unwrap();
+        std::fs::write(&lone, b"\x7fELF native").unwrap();
+        let read = |binary: &Path| {
+            termorcharness_sandbox::EngineSandbox::default()
+                .profile(&engine_install(binary), &[])
+                .readable
+        };
+        let packaged = read(&binary);
+        assert!(packaged.contains(&package), "{packaged:?}");
+        assert!(
+            !packaged.iter().any(|r| outer.starts_with(r)),
+            "{packaged:?}"
+        );
+        let alone = read(&lone);
+        assert!(alone.contains(&lone), "{alone:?}");
+        assert!(
+            !alone
+                .iter()
+                .any(|r| outer.starts_with(r) || package.starts_with(r)),
+            "{alone:?}"
+        );
     }
 
     /// A Codex package (termorcharness's copy in `runtime/codex/<version>`, its manifest

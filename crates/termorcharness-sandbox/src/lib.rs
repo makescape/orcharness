@@ -179,7 +179,7 @@ impl EngineSandbox {
     }
 }
 
-/// What a program installed by a package manager reads beside its own file, so
+/// What a script installed by a package manager reads beside its own file, so
 /// that it starts under an engine profile wherever the user installed it (a
 /// `node_modules` under the home is denied otherwise):
 /// - the outermost `node_modules` folder it lies in (npm, bun, pnpm and yarn put
@@ -193,10 +193,11 @@ impl EngineSandbox {
 /// - for a pnpm shim (a shell script in `PNPM_HOME` that runs the package's bin
 ///   with `node`, or execs it), the same for the program it runs.
 ///
-/// Nothing on Windows: an AppContainer is granted folders by ACL, and the engines
-/// there start an `.exe`.
+/// Nothing for a native program, even inside a `node_modules` (a copied binary reads
+/// its own file only), and nothing on Windows: an AppContainer is granted folders by
+/// ACL, and the engines there start an `.exe`.
 pub fn program_support(program: &Path) -> Vec<PathBuf> {
-    if cfg!(windows) {
+    if cfg!(windows) || !is_script(program) {
         return Vec::new();
     }
     let mut found = Vec::new();
