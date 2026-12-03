@@ -600,3 +600,36 @@ fn a_command_gets_cpu_time_for_its_own_timeout_and_a_cap_that_stops_it_is_named(
     assert_eq!(finished[1]["limit"]["limitMs"], 1000, "{finished:?}");
     h.close_task(t).unwrap();
 }
+
+/// A cell stopped by the time limit tells the model the limit, what was lost and kept,
+/// and the background command that runs longer work: after a kill without that, an agent
+/// worked in tiny cautious steps for the rest of its run.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_cell_past_the_time_limit_names_what_was_lost_and_how_to_run_longer() {
+    let Some(_) = python() else { return };
+    let directory = tempdir();
+    let h = harness_with_short_cells(directory.path());
+    let root = repo(directory.path());
+    let mut t = h.create_task(&root, "slow-cell", "HEAD").unwrap();
+    let kept = cell(
+        &h,
+        &mut t,
+        "open('written.txt', 'w').write('x')\nwhile True:\n    pass",
+    );
+    assert_eq!(kept["status"], "interrupted", "{kept}");
+    let stubborn = "import time\nwhile True:\n    try:\n        time.sleep(5)\n    except KeyboardInterrupt:\n        pass";
+    let killed = cell(&h, &mut t, stubborn);
+    assert_eq!(killed["status"], "timed_out", "{killed}");
+    for (result, said) in [(&kept, "kept its state"), (&killed, "are gone")] {
+        let error = result["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains(said)
+                && error.contains("1 s")
+                && error.contains("termorcharness.run(command, timeout=600)"),
+            "{result}"
+        );
+    }
+    assert!(t.worktree.path.join("written.txt").exists());
+    h.close_task(t).unwrap();
+}
