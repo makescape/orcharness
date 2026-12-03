@@ -9,6 +9,13 @@ use std::path::{Path, PathBuf};
 
 /// Folders of the sessions without a project, in the data directory.
 pub(super) const SESSIONS: &str = "sessions";
+/// Run folders of `usecase` and `bench`, in the data directory: each holds the case's
+/// prepared repository ([`RUN_REPO`]), whose `.git` its task's worktree shares, beside
+/// the run's canary and report.
+pub const RUNS: &str = "runs";
+/// The case repository's folder in a run folder: `<data>/runs/<run>/repo`, whose `.git`
+/// is the only Git dir `check_grants` accepts under `runs`.
+pub const RUN_REPO: &str = "repo";
 /// Where the harness keeps the worktrees of its tasks.
 #[cfg(test)]
 const WORKTREES: &str = "worktrees";

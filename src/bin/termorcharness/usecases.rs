@@ -36,11 +36,10 @@ pub fn play(
     name: &str,
     kind: EngineKind,
 ) -> Result<usecase::RunReport, String> {
-    let run_dir =
-        options
-            .data_dir()
-            .join("runs")
-            .join(format!("{name}-{}-{}", kind.slug(), stamp()));
+    let run_dir = options
+        .data_dir()
+        .join(termorcharness::harness::placement::RUNS)
+        .join(format!("{name}-{}-{}", kind.slug(), stamp()));
     std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
     println!(
         "\n{}",

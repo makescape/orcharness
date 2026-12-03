@@ -94,6 +94,9 @@ async function control(frame: Message) {
   if (req.subtype === 'initialize') result = await initialize()
   else {
     if (!session) throw new Error('SDK bridge not initialized')
+    // Frames reach Claude Code in the host's order: the SDK writes a control at once but a prompt
+    // a few ticks later, so an interrupt read with the prompt before it would overtake it.
+    await input.forwarded()
     switch (req.subtype) {
       case 'set_model': await session.setModel(z.string().parse(req.model)); result = {}; break
       case 'set_permission_mode': {
