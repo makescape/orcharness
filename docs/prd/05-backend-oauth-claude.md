@@ -39,6 +39,17 @@ pas les transports. Le coût rapporté reste un équivalent API calculé depuis 
   envoyé, une ligne `stop` (avec son délai) est journalisée et le fichier est supprimé ; avec ce
   fichier, une ligne `tool_start` précède chaque appel bash pour qu'un banc voie une action commencer. `--then <texte>` envoie un second message
   utilisateur dans le même processus une fois le premier tour terminé.
+- Modèle unique par défaut : `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` est posé, un refus du modèle ne
+  bascule pas sur un autre modèle et l'exécution reste sur `--model` ; elle s'arrête sur `refusal` (code 1).
+  Bascule sur refus optionnelle, décision du 03/12/2026 (un essai réel sur `claude-opus-5-5` arrêté par un
+  refus après 119 s, sans rien livrer) : `--refusal-fallback` (backend `claude` seulement, inactif par
+  défaut) ne pose pas cette variable et pose `CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL=1` ; Claude Code reprend
+  alors la réponse refusée sur un autre modèle et le garde pour la session. Sans cette route par défaut,
+  Claude Code 2.1.336 ne bascule que pour les catégories de refus de sa table (`claude-opus-5-5` : `bio` et
+  `frontier_llm` vers `claude-opus-5`, `cyber` vers `claude-opus-4-8`) : le refus `reasoning_extraction` de
+  l'essai finissait sur `model_refusal_no_fallback` (essai `lean-4`). Avec elle, l'essai `lean-11` a basculé
+  sur `claude-opus-5` après le second refus (Claude Code réessaie une fois sur le même modèle). Un banc doit dire quel modèle a produit le résultat : le journal porte une
+  ligne `refusal` et une ligne `model_switch`, le `summary` la liste `models` (voir Journal).
 - Un seul outil, sans processus MCP séparé (approche de termorcharness, `engine/mcp.rs`) : la requête de
   contrôle `initialize` déclare `sdkMcpServers: ["lean"]` ; leanharness répond lui-même aux messages MCP
   relayés en `control_request` de sous-type `mcp_message` (`initialize`, `tools/list` avec le seul outil
@@ -67,7 +78,8 @@ pas les transports. Le coût rapporté reste un équivalent API calculé depuis 
   par le re-exec existant (`read_secrets`) et passé à `claude` seulement. Jamais en argv, jamais au
   journal, masqué par le `Redactor`.
 - Environnement de `claude` : vidé puis liste blanche (`PATH`, `HOME`, `LANG`, `TERM`, `TMPDIR`) plus
-  `DISABLE_AUTOUPDATER=1` ; toute variable héritée `CLAUDE*` ou `ANTHROPIC*` est retirée (une seule
+  `DISABLE_AUTOUPDATER=1` et `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` (avec `--refusal-fallback` :
+  `CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL=1` à sa place) ; toute variable héritée `CLAUDE*` ou `ANTHROPIC*` est retirée (une seule
   identité, comme `inherited_identity` de termorcharness).
 - Sandbox : rien ne change pour `bash` (env en liste blanche, `$HOME` en tmpfs). `--sandbox none` est
   refusé avec le backend `claude` sur l'hôte : `bash` lirait `~/.claude`. Seul l'exécuteur `docker`
@@ -82,6 +94,12 @@ pas les transports. Le coût rapporté reste un équivalent API calculé depuis 
   puis fusionnée avec ses trames et son `message_delta` sous le même identifiant.
 - Réconciliation avec l'événement `result` (`usage`, `modelUsage`, `num_turns`, `total_cost_usd`) : un
   écart est journalisé, le total du `result` fait foi (par modèle pour `modelUsage`, comme le coût du banc).
+- Refus et bascule : une ligne `refusal` (tour, modèle qui refuse, `message_id`, `category`) quand une requête finit sur
+  `stop_reason: refusal`, ou sur l'avis `system/model_refusal_no_fallback` ; une ligne `model_switch` (tour,
+  `from`, `to`, `trigger`) sur l'avis `system/model_refusal_fallback` ou `system/model_fallback`, ou quand une
+  requête vient d'un autre modèle que la précédente sans avis (`trigger: observed`) ; un avis qui répète la
+  bascule déjà vue n'ajoute pas de ligne. Le `summary` porte `models` : par modèle qui a répondu, ses tokens
+  (entrée, sortie, cache lu et écrit), du `modelUsage` du `result` ou des requêtes vues s'il compte plus.
 - Ligne de départ : backend, version de Claude Code (`claude_code_version` de `system/init`), modèle,
   type d'identité (`apiKeySource`, jamais une valeur), liste des outils vue dans `system/init`.
 

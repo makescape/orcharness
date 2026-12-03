@@ -53,6 +53,8 @@ options:
   --stop-file <path>      the Stop: once the file exists, the running bash command is killed (bwrap), the
                           turn interrupted, a `stop` line journaled and the file removed
   --then <text>           claude only: a second user message, sent once the first turn has ended
+  --refusal-fallback      claude only: when the model refuses, Claude Code retries on another model and
+                          keeps it (default off: a refusal ends the run as `refusal`)
 
 The credential (ANTHROPIC_API_KEY for api, the optional CLAUDE_CODE_OAUTH_TOKEN
 for claude) and the secrets are read from their variables; the harness then
@@ -224,6 +226,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         resume: false,
         stop_file: None,
         then: None,
+        refusal_fallback: false,
     };
     let (mut secrets, mut allow_hosts) = (Vec::new(), Vec::new());
     let mut base_url = None;
@@ -233,6 +236,10 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     while let Some(flag) = it.next() {
         if flag == "--no-cache" {
             cfg.cache = false;
+            continue;
+        }
+        if flag == "--refusal-fallback" {
+            cfg.refusal_fallback = true;
             continue;
         }
         let value = it.next().ok_or(format!("missing value for {flag}"))?;
@@ -369,8 +376,15 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         if cfg.temperature.is_some() || base_url.is_some() {
             return Err("--temperature and --base-url need --backend api".into());
         }
-    } else if cfg.session.is_some() || cfg.then.is_some() || cfg.stop_file.is_some() {
-        return Err("--session-id, --resume, --then and --stop-file need --backend claude".into());
+    } else if cfg.session.is_some()
+        || cfg.then.is_some()
+        || cfg.stop_file.is_some()
+        || cfg.refusal_fallback
+    {
+        return Err(
+            "--session-id, --resume, --then, --stop-file and --refusal-fallback need --backend claude"
+                .into(),
+        );
     }
     if docker && (!secrets.is_empty() || !allow_hosts.is_empty()) {
         return Err(
@@ -765,6 +779,31 @@ mod tests {
         let both = parse(&args(&["--session-id", id, "--resume", id]));
         assert!(both.err().unwrap().contains("exclude"));
         assert!(parse(&args(&["--session-id", "../x"])).is_err());
+    }
+
+    #[test]
+    fn refusal_fallback_is_off_by_default_and_claude_only() {
+        assert!(!parse(&args(&[])).unwrap().0.refusal_fallback);
+        assert!(
+            parse(&args(&["--refusal-fallback"]))
+                .unwrap()
+                .0
+                .refusal_fallback
+        );
+        let api = [
+            "--backend",
+            "api",
+            "--sandbox",
+            "none",
+            "--refusal-fallback",
+        ];
+        let err = parse(&args(&api)).err().unwrap();
+        let expected = if cfg!(feature = "api") {
+            "--refusal-fallback need"
+        } else {
+            "api"
+        };
+        assert!(err.contains(expected), "{err}");
     }
 
     #[test]

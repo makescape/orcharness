@@ -27,6 +27,13 @@ script.json:
                 {"fail": {...}}      a failed request: a synthetic assistant message (with
                                      `error` if given), then an error result with `text` and
                                      `status` (api_error_status)
+                {"refuse": "M2"}     as recorded with Claude Code 2.1.336 (category
+                                     reasoning_extraction): a refused request, Claude Code's retry
+                                     on the same model refused too; with CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK
+                                     or without CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL, then
+                                     `model_refusal_no_fallback` and the error result; otherwise a
+                                     `model_refusal_fallback` notice to M2 inside the retry, before its
+                                     `message_delta`, and the next requests come from M2
   result_usage  usage of the `result` event (default: the sum of the requests)
   model_usage   modelUsage of the `result` event (default: the model, with the result's input)
   hang_init     never answer `initialize`
@@ -59,6 +66,9 @@ requests = [0]
 ARGV = sys.argv[1:]
 # The model asked for: what Claude Code reports when it does not fall back.
 MODEL = ARGV[ARGV.index("--model") + 1] if "--model" in ARGV else "claude-fake"
+# The model answering now, and the tokens of each model that answered (modelUsage keys).
+model = [MODEL]
+per_model = {}
 MAX_TURNS = int(ARGV[ARGV.index("--max-turns") + 1]) if "--max-turns" in ARGV else None
 SESSION = next((ARGV[i + 1] for i, a in enumerate(ARGV) if a in ("--session-id", "--resume")), "S1")
 prompts = [0]
@@ -106,7 +116,7 @@ def message_start(n):
     """With --include-partial-messages: the request as the API opens it, before any block."""
     if PARTIAL:
         stream({"type": "message_start", "message": {
-            "id": f"msg{n}", "model": MODEL, "role": "assistant", "content": [], "stop_reason": None,
+            "id": f"msg{n}", "model": model[0], "role": "assistant", "content": [], "stop_reason": None,
             "usage": {**request_usage(n), "output_tokens": 1}}})
 
 
@@ -119,7 +129,7 @@ def assistant(content, output):
     usage = request_usage(n)
     message_start(n)
     for i, out in enumerate((1, output)):
-        frame = {"id": f"msg{n}", "model": MODEL, "role": "assistant",
+        frame = {"id": f"msg{n}", "model": model[0], "role": "assistant",
                  "content": content if i else [{"type": "thinking", "thinking": "..."}],
                  "stop_reason": None if i == 0 else "tool_use", "usage": {**usage, "output_tokens": out}}
         send({"type": "assistant", "parent_tool_use_id": None, "session_id": "S1", "message": frame})
@@ -127,9 +137,48 @@ def assistant(content, output):
         stream({"type": "message_delta", "delta": {"stop_reason": frame["stop_reason"]},
                 "usage": {"output_tokens": output}})
         stream({"type": "message_stop"})
-    for key in totals:
-        totals[key] += usage.get(key, output if key == "output_tokens" else 0)
+    count(usage, output)
     return frame
+
+
+def count(usage, output):
+    mine = per_model.setdefault(model[0], {})
+    for key in totals:
+        n = usage.get(key, output if key == "output_tokens" else 0)
+        totals[key] += n
+        camel = "".join(w.capitalize() for w in key.split("_"))
+        camel = camel[0].lower() + camel[1:]
+        mine[camel] = mine.get(camel, 0) + n
+
+
+def refuse(fallback):
+    """The refused request and Claude Code's retry. True when Claude Code falls back."""
+    falls_back = ("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK" not in os.environ
+                  and os.environ.get("CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL") == "1")
+    details = {"type": "refusal", "category": "reasoning_extraction", "explanation": "blocked"}
+    for attempt in (1, 2):
+        requests[0] += 1
+        n = requests[0]
+        message_start(n)
+        if attempt == 2 and falls_back:
+            send({"type": "system", "subtype": "model_refusal_fallback", "trigger": "refusal",
+                  "direction": "retry", "scope": "session", "original_model": model[0],
+                  "fallback_model": fallback, "request_id": f"req{n}",
+                  "api_refusal_category": "reasoning_extraction", "session_id": SESSION,
+                  "uuid": str(uuid.uuid4())})
+        stream({"type": "message_delta", "usage": {"output_tokens": 30},
+                "delta": {"stop_reason": "refusal", "stop_sequence": None, "stop_details": details}})
+        stream({"type": "message_stop"})
+        count(request_usage(n), 30)
+    if falls_back:
+        model[0] = fallback
+        return True
+    send({"type": "system", "subtype": "model_refusal_no_fallback", "original_model": model[0],
+          "request_id": f"req{requests[0]}", "api_refusal_category": "reasoning_extraction",
+          "session_id": SESSION, "uuid": str(uuid.uuid4())})
+    result("success", is_error=True,
+           result="API Error: the model's safeguards flagged this message. Details: [reasoning_extraction]")
+    return False
 
 
 def late(frame, text, output):
@@ -156,7 +205,8 @@ def result(subtype="success", **extra):
     usage = SCRIPT.get("result_usage", totals)
     send({"type": "result", "subtype": subtype, "is_error": subtype != "success", "session_id": SESSION,
           "num_turns": requests[0], "total_cost_usd": 0.01, "usage": usage,
-          "modelUsage": SCRIPT.get("model_usage", {MODEL: {"inputTokens": usage["input_tokens"]}}),
+          "modelUsage": SCRIPT.get("model_usage", per_model if len(per_model) > 1
+                                   else {MODEL: {"inputTokens": usage["input_tokens"]}}),
           "permission_denials": [],
           **extra})
 
@@ -222,6 +272,9 @@ def play(prompt):
             extra = {"api_error_status": fail["status"]} if "status" in fail else {}
             result("success", is_error=True, result=fail.get("text", ""), **extra)
             return
+        elif "refuse" in step:
+            if not refuse(step["refuse"]):
+                return
         elif "permission" in step:
             answer = ask({"subtype": "can_use_tool", "tool_name": step["permission"], "input": {},
                           "tool_use_id": "tx"})

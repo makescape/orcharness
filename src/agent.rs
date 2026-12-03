@@ -50,6 +50,8 @@ pub struct Config {
     pub stop_file: Option<PathBuf>,
     /// A second user message, sent in the same process once the first turn has ended.
     pub then: Option<String>,
+    /// claude only: Claude Code's refusal fallback left active (another model takes over).
+    pub refusal_fallback: bool,
 }
 
 /// A model provider. It gets the task (`h.cfg.task`) and the system prompt,
@@ -70,6 +72,8 @@ pub struct Totals {
     pub tool_calls: u32,
     pub tool_errors: u32,
     proxy_denied: u32,
+    /// claude only: tokens per model that answered, from the `result` event.
+    pub models: Value,
 }
 
 /// Replaces every known secret value with a marker before text reaches the
@@ -395,7 +399,7 @@ pub fn run(
     // From here the proxy forwards nothing; every request it let out is already journaled.
     events.lock().unwrap().take();
     totals.proxy_denied = journal.lock().unwrap().proxy_denied;
-    let summary = json!({
+    let mut summary = json!({
             "role": "summary",
             "stop": stop,
             "turns": totals.turns,
@@ -408,6 +412,9 @@ pub fn run(
             "proxy_denied": totals.proxy_denied,
             "duration_s": started.elapsed().as_secs_f64(),
     });
+    if !totals.models.is_null() {
+        summary["models"] = totals.models;
+    }
     let written = journal.lock().unwrap().write(summary.clone());
     written.map_err(|e| format!("journal write failed: {e}"))?;
     Ok((stop, summary))
@@ -441,6 +448,7 @@ pub mod tests {
             resume: false,
             stop_file: None,
             then: None,
+            refusal_fallback: false,
         }
     }
 
