@@ -2,6 +2,7 @@
 //! creation (which fails closed without a sandbox) to closing.
 use super::agents::AgentSource;
 use super::declared_agents::DeclaredAgents;
+use super::placement::SESSIONS;
 use super::python::KernelPython;
 use super::rules::{self, Rules, UserRules};
 use super::skills::Skills;
@@ -28,10 +29,35 @@ use termorcharness_search::{IndexConfig, IndexOptions, WorktreeSearch, DEFAULT_M
 /// Taken to open a folder's shared history or to remove it: a deletion must not
 /// remove the history of a task being created.
 /// Where termorcharness keeps the history of the tasks that work in `dir` itself. It
-/// exists as long as one of them does.
+/// exists as long as one of them does. Named after `dir` resolved as far as it exists,
+/// in the form a resolution of the whole path gives ([`termorcharness_platform::canonicalize`]):
+/// a folder not made yet (a fork's, checked before its export) gets the name it will
+/// have once made, even when its own name makes a Windows path long, and a history
+/// made before keeps its name.
 pub fn folder_history(data_dir: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+    let dir = std::path::absolute(dir)?;
+    let mut resolved = dir.clone();
+    for folder in dir.ancestors() {
+        // The full form here, the short one judged below on the whole path.
+        match std::fs::canonicalize(folder) {
+            Ok(found) => {
+                resolved = match dir.strip_prefix(folder) {
+                    Ok(rest) if !rest.as_os_str().is_empty() => found.join(rest),
+                    _ => found,
+                };
+                break;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let resolved = termorcharness_platform::simplified(&resolved);
     let mut hasher = DefaultHasher::new();
-    termorcharness_platform::canonicalize(dir)?.hash(&mut hasher);
+    resolved.hash(&mut hasher);
     Ok(data_dir
         .join("repos")
         .join(format!("folder-{:016x}", hasher.finish())))
@@ -628,12 +654,39 @@ impl Harness {
         // Resolved once: what is checked here is what git is then run in.
         let repo = &termorcharness_platform::canonicalize(repo)?;
         let _placement = PLACEMENT.lock().unwrap_or_else(|p| p.into_inner());
+        self.check_worktree_start(repo, task_id, &start)?;
         let (worktree_path, scratch) = self.worktree_slot(repo, task_id)?;
         let worktree = Worktree::create_at(repo, &worktree_path, task_id, base, checkout)?;
         // The folder the session was opened on, inside the repository: its rules count too.
         let dir = rules::relative_dir(&worktree.repo, repo);
         let rules = (dir.as_str(), user);
         self.start_task(worktree, scratch, task_id, python, None, start, rules)
+    }
+
+    /// Whether anything of a task starting in `mode` under `system` runs confined: its
+    /// kernel, in the mode the system's ceiling leaves, or its engine (`engine.sandbox`).
+    /// A sub-agent's or a reviewer's kernel is confined whatever the mode: the profile
+    /// check at their launch holds them (`sandbox::check_profile`).
+    pub(super) fn confined_start(
+        &self,
+        mode: PermissionMode,
+        system: Option<&BoundSystem>,
+    ) -> bool {
+        system.map_or(mode, |system| system.mode(mode)).sandboxed()
+            || crate::engine::engine_sandboxed(&self.config.flags)
+    }
+
+    /// [`Self::check_grants`] of a worktree task about to be made in `repo` (resolved):
+    /// its worktree's place and the `.git` git runs in, before anything is written.
+    pub(super) fn check_worktree_start(
+        &self,
+        repo: &Path,
+        task_id: &str,
+        start: &Start,
+    ) -> Result<(), HarnessError> {
+        let confined = self.confined_start(start.mode, start.system.as_ref());
+        let slot = self.config.data_dir.join("worktrees").join(task_id);
+        self.check_grants(task_id, &slot, &git::common_dir(repo)?, confined)
     }
 
     /// Where the worktree of `task_id` goes, and its scratch directory, once
@@ -725,9 +778,20 @@ impl Harness {
         start: Start,
     ) -> Result<Task, HarnessError> {
         let _placement = PLACEMENT.lock().unwrap_or_else(|p| p.into_inner());
+        // Made already, a fork's included: a folder gone leaves nothing of the task.
+        if !dir.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("dossier introuvable : {}", dir.display()),
+            )
+            .into());
+        }
         self.check_folder(dir)?;
-        let scratch = self.scratch(task_id)?;
         let git_dir = folder_history(&self.config.data_dir, dir)?;
+        // Before its history, snapshot or journal: a refused folder leaves nothing behind.
+        let confined = self.confined_start(start.mode, start.system.as_ref());
+        self.check_grants(task_id, dir, &git_dir, confined)?;
+        let scratch = self.scratch(task_id)?;
         // Journaled before the lock is released: a deletion sees this task as a user.
         let _history = FOLDER_HISTORY.lock().unwrap_or_else(|p| p.into_inner());
         let worktree = Worktree::in_place(dir, &git_dir, task_id)?;
@@ -798,12 +862,14 @@ impl Harness {
             ..Identity::default()
         };
         let user = self.user_rules(rules::RulesFor::of(engine.unwrap_or_default()))?;
-        let scratch = self.scratch(task_id)?;
         // termorcharness's repository for the task lives in its data, never in the task directory.
         let git_dir = self.config.data_dir.join("repos").join(task_id);
         if git_dir.exists() {
             return Err(HarnessError::TaskExists(task_id.into()));
         }
+        // Before its scratch and snapshot: a reviewer's read-only kernel is confined even here.
+        self.check_grants(task_id, repo, &git_dir, true)?;
+        let scratch = self.scratch(task_id)?;
         let worktree = Worktree::in_place(repo, &git_dir, task_id)?;
         let start = Start::new(PermissionMode::default(), identity);
         self.start_task(worktree, scratch, task_id, python, None, start, ("", user))
@@ -933,6 +999,11 @@ impl Harness {
         if mode == task.mode {
             return Ok(());
         }
+        // A kernel becoming confined is granted its folder: checked as at a confined start.
+        if mode.sandboxed() && !task.mode.sandboxed() {
+            let git = task.worktree.common_dir()?;
+            self.check_grants(&task.id, &task.worktree.path, &git, true)?;
+        }
         let restarted =
             mode.sandboxed() != task.mode.sandboxed() || mode.read_only() != task.mode.read_only();
         let mut note = mode.change_note(Confinement::current());
@@ -961,6 +1032,55 @@ impl Harness {
         Ok(())
     }
 
+    /// What a kernel or engine of `task_id` is granted of the user's choosing (its folder,
+    /// the `.git` git runs in), both ways against termorcharness's data directory, links
+    /// resolved and a place to come judged where it will be:
+    /// - beneath the data, only the task's own places, always (its worktree or session
+    ///   folder, the histories in `repos` and the session folders git may run in): never
+    ///   an account's folder and its login, confined or not;
+    /// - when anything of it runs `confined`, nothing that is or holds the data or one of
+    ///   the system's denied roots (the homes, `/tmp`…, the user's profile on Windows),
+    ///   which its profile would grant whole.
+    ///
+    /// Checked before anything of a task is written, whenever a kernel becomes confined,
+    /// and before a sub-agent's or a reviewer's kernel inherits the task's folder.
+    pub(super) fn check_grants(
+        &self,
+        task_id: &str,
+        folder: &Path,
+        git_dir: &Path,
+        confined: bool,
+    ) -> Result<(), HarnessError> {
+        let refused =
+            |error: sandbox::SandboxError| HarnessError::from(KernelError::Sandbox(error));
+        let data = sandbox::resolve_existing(&self.config.data_dir).map_err(refused)?;
+        let own = [
+            data.join("worktrees").join(task_id),
+            data.join(SESSIONS).join(task_id),
+        ];
+        let shared = [data.join("repos"), data.join(SESSIONS)];
+        let mut system = sandbox::default_denied_roots();
+        if confined {
+            // Failing here when Windows cannot tell the profile: before anything is written.
+            system.extend(sandbox::required_roots().map_err(refused)?);
+        }
+        for (root, planned) in [(folder, &own), (git_dir, &shared)] {
+            let root = sandbox::resolve_existing(root).map_err(refused)?;
+            if root.starts_with(&data) && !planned.iter().any(|place| root.starts_with(place)) {
+                return Err(refused(sandbox::SandboxError::InvalidPath(format!(
+                    "{} est dans les données de termorcharness ({}), hors des dossiers de cette session : jamais le dossier d’une tâche",
+                    root.display(),
+                    data.display()
+                ))));
+            }
+            if confined {
+                sandbox::refuse_enclosing(&root, &data).map_err(refused)?;
+                sandbox::refuse_around(&root, &system).map_err(refused)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The caps of every kernel of this harness: tasks, workers and sub-agents alike.
     pub fn kernel_limits(&self) -> kernel::KernelLimits {
         kernel::KernelLimits::resolve(
@@ -982,8 +1102,11 @@ impl Harness {
         turn: u32,
         mode: PermissionMode,
     ) -> Result<Task, HarnessError> {
-        let denied_roots = kernel::default_denied_roots();
+        // termorcharness's data, the accounts' logins among them, wherever it lies.
+        let mut denied_roots = kernel::default_denied_roots();
+        denied_roots.push(self.config.data_dir.clone());
         let common_dir = worktree.common_dir()?;
+        self.check_grants(task_id, &worktree.path, &common_dir, mode.sandboxed())?;
         let readable_roots = vec![common_dir.clone()];
         let python_note = python.note();
         // Its own environment over termorcharness's, for a kernel in full access, lives
@@ -1173,6 +1296,47 @@ impl Harness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fork checks its history before its folder is made, and opens it once made: one
+    /// name for both, its folder's way through a link resolved.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_not_made_yet_has_the_history_it_will_have_once_made() {
+        let data = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let real = elsewhere.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = elsewhere.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let fork = link.join("sessions/desk-f");
+        let before = folder_history(data.path(), &fork).unwrap();
+        std::fs::create_dir_all(&fork).unwrap();
+        assert_eq!(before, folder_history(data.path(), &fork).unwrap());
+        assert_eq!(
+            before,
+            folder_history(data.path(), &real.join("sessions/desk-f")).unwrap()
+        );
+    }
+
+    /// On Windows a fork's folder may make a long path where its `sessions` is short: the
+    /// history it checks before export is the one it opens once made. Not run on Linux.
+    #[cfg(windows)]
+    #[test]
+    fn a_long_windows_folder_not_made_yet_has_the_history_it_will_have_once_made() {
+        let data = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let base = elsewhere.path().to_string_lossy().len();
+        // `sessions` under 260 characters, the fork's folder beyond.
+        let sessions = elsewhere
+            .path()
+            .join("s".repeat(250usize.saturating_sub(base)));
+        std::fs::create_dir_all(&sessions).unwrap();
+        let fork = sessions.join("desk-fork-with-a-long-enough-name");
+        assert!(fork.to_string_lossy().len() > 260);
+        let before = folder_history(data.path(), &fork).unwrap();
+        std::fs::create_dir(&fork).unwrap();
+        assert_eq!(before, folder_history(data.path(), &fork).unwrap());
+    }
 
     #[test]
     fn a_folder_a_task_could_write_is_known_whatever_it_holds() {

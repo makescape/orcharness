@@ -213,6 +213,14 @@ impl Harness {
                         .map_err(|error| format!("delegate: {error}"))?;
                 }
             }
+            // Confined read-only whatever the task's mode, they inherit its folder: checked
+            // as a confined kernel's, before any of them starts.
+            let git = task
+                .worktree
+                .common_dir()
+                .map_err(|e| format!("delegate: {e}"))?;
+            self.check_grants(&task.id, &task.worktree.path, &git, true)
+                .map_err(|e| format!("delegate: {e}"))?;
             if let Some(system) = &task.system {
                 for spec in &specs {
                     if !system.allows_agent(spec.agent.as_deref()) {
@@ -579,22 +587,8 @@ impl Run<'_> {
         Ok(report)
     }
 
-    /// Whatever the mode of the task, inside the sandbox and read-only.
     fn kernel_config(&self, id: &str) -> KernelConfig {
-        let mut config = self.kernel.clone();
-        config.task_id = id.to_owned();
-        config.scratch_dir = self
-            .scratch
-            .join("agents")
-            .join(home_segment(id))
-            .join("home");
-        config.sandboxed = true;
-        config.read_only = true;
-        // Only the task's own cells keep a long output (`kernel-python.md`).
-        config.keep_outputs = false;
-        // A sub-agent sends nothing out: no service call.
-        config.helpers.clear();
-        config
+        sub_agent_kernel(self.kernel, self.scratch, id)
     }
 
     /// A separate watermark per engine deduplicates intermediate and final reports.
@@ -891,9 +885,60 @@ fn home_segment(id: &str) -> String {
     format!("{}-{digest}", kept.trim_start_matches('.'))
 }
 
+/// A sub-agent's kernel from the task's: whatever the mode of the task, inside the
+/// sandbox and read-only, in the bench's container too.
+fn sub_agent_kernel(kernel: &KernelConfig, scratch: &Path, id: &str) -> KernelConfig {
+    let mut config = kernel.clone();
+    config.task_id = id.to_owned();
+    config.scratch_dir = scratch.join("agents").join(home_segment(id)).join("home");
+    config.sandboxed = true;
+    config.read_only = true;
+    // In the bench's container too, as the reviewer's: confined there, or refused.
+    config.confined_in_container = true;
+    // Only the task's own cells keep a long output (`kernel-python.md`).
+    config.keep_outputs = false;
+    // A sub-agent sends nothing out: no service call.
+    config.helpers.clear();
+    config
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sub-agent's kernel is confined read-only whatever the task's mode, and takes
+    /// the confined path in the bench's container as the reviewer's does, never the
+    /// unconfined one.
+    #[test]
+    fn a_sub_agent_kernel_is_confined_even_in_the_container() {
+        let kernel = KernelConfig {
+            python: "/usr/bin/python3".into(),
+            python_env: None,
+            task_id: "t".into(),
+            worktree: "/work".into(),
+            runtime_dir: "/runtime".into(),
+            scratch_dir: "/scratch/home".into(),
+            denied_roots: Vec::new(),
+            readable_roots: Vec::new(),
+            write_denied: Vec::new(),
+            git_protected: false,
+            windows_guard: false,
+            linux_absent_guard: None,
+            tool_dirs: Vec::new(),
+            // A task in full access.
+            sandboxed: false,
+            read_only: false,
+            confined_in_container: false,
+            exec_timeout: std::time::Duration::from_secs(1),
+            interrupt_grace: std::time::Duration::from_secs(1),
+            startup_timeout: std::time::Duration::from_secs(1),
+            limits: Default::default(),
+            helpers: Vec::new(),
+            keep_outputs: false,
+        };
+        let config = sub_agent_kernel(&kernel, Path::new("/scratch"), "a1");
+        assert!(config.sandboxed && config.read_only && config.confined_in_container);
+    }
 
     #[test]
     fn a_sub_agent_home_is_named_by_plain_characters_only() {

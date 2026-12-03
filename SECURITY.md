@@ -32,6 +32,34 @@ lifts a card of the host policy, never one of its refusals.
 
 Per platform, for the kernel:
 
+- **Every platform**: termorcharness's data directory, where the accounts keep their logins (`codex-home/auth.json`,
+  Claude Code's folders), is denied to kernels, engines, their web searches (which also keep what their engine
+  denied) and MCP servers wherever it lies (`TERMORCHARNESS_DATA` outside the home included), except the paths each
+  profile grants beneath it (the task's scratch, the engine's own account folder, the worktrees). A task's folder and
+  the `.git` git runs in are checked against it (`check_grants`), links resolved and a place to come judged where it
+  will be: beneath the data, only the task's own places (its worktree or session folder, the histories in `repos`),
+  never an account's folder, confined or not; when any part of the task runs confined (its kernel in the mode the
+  orchestration ceiling leaves, its engine under `engine.sandbox`), nothing that is or holds the data or a system
+  denied root (the homes, `/tmp`…, the user's profile on Windows). Checked before anything of a task is written
+  (creation, fork, reopening, a container's `--in-place` scratch and snapshot), whenever a kernel becomes confined
+  (`set_mode` from `Full`), and before a sub-agent's or a reviewer's kernel inherits the task's folder.
+- **Every confined launch** (`check_profile` in `sandbox::command`): each granted root, links resolved, that is a
+  denied root or holds one is refused, whatever built the profile (kernel, sub-agent, reviewer, engine, web search,
+  MCP server), a denied root not made yet included (judged where it will be; Landlock's plan keeps it too), and an
+  access error on the way fails closed. Paths compare in one form (Windows' `\\?\` prefix taken off). A Python
+  prefix or a skills folder around the data directory, or a task folder that is the home itself, fails closed with a
+  French message instead of handing the child what it holds. A native Codex is granted its whole package when it is one
+  (its root holds `codex-package.json`: termorcharness's copy in `runtime/codex/<version>`, the standalone
+  installer's releases, a `vendor/<target>` inside `node_modules`), else the one regular file its path resolves to,
+  never the folder above nor a file beside it: a lone binary gets no companion file (`codex-code-mode-host`), and a
+  package install is the supported way to have them. Linux keeps the system
+  denied roots not made yet (`/run/user`, `/run/media`), so that `/run` is never granted whole; a relative denied
+  root is judged from the current folder. On Windows the user's profile, as the system gives it for the
+  process token (`GetUserProfileDirectoryW`) and as `USERPROFILE` says, and every user's (`%SystemDrive%\Users`) are
+  denied roots; a launch is refused when the system cannot tell the profile, and a grant that is the profile or holds
+  it is refused whatever the caller denied: an AppContainer reads nothing that is not granted to it, but a grant is
+  inherited by all it holds.
+
 - **macOS** (Seatbelt): file reads are allowed in general and chosen roots are denied: `/Users`,
   `/private/var/folders`, `/private/tmp`, `/Volumes` and `$HOME`, except the task paths and the profile's own
   exceptions. Data elsewhere that the user can read (for example under `/opt/homebrew` or `/usr/local`) stays

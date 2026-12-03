@@ -4,6 +4,10 @@
 FAKE_SIGNED_IN=1   account/read answers with a ChatGPT account
 FAKE_SIGNED_IN=apikey  account/read answers with an API key login
                    (`account/login/start` with `chatgptDeviceCode` answers a verification URL and a code)
+A sign-in is kept where `cli_auth_credentials_store` says, as Codex keeps it: `file` writes
+`$CODEX_HOME/auth.json` (fake tokens), which account/read of a later start reads back;
+`keyring` on Linux first reaches the session bus (`/run/user/<uid>/bus`), which the engine
+profile refuses, and the sign-in then fails; elsewhere it stays in memory.
 FAKE_TURN=tool     turn: Codex approval request, one run_code call, a reply
 FAKE_TURN=hang     turn never completes (timeout test)
 FAKE_TURN=crash    the process dies during the turn (code 3, a secret on stderr)
@@ -51,6 +55,7 @@ FAKE_WEB_INPUT=x  request user input via RPC (sync) or a raw tool call (async)
 """
 import json
 import os
+import socket
 import sys
 import threading
 import time
@@ -108,8 +113,37 @@ def pending_requests():
     return [rid for rid, slot in list(waiting.items()) if slot[1] is None and rid not in abandoned]
 
 
+STORE = next((arg.split("=", 1)[1].strip('"') for arg in sys.argv
+              if arg.startswith("cli_auth_credentials_store=")), None)
+
+
+def stored_login():
+    if STORE != "file":
+        return False
+    try:
+        return json.loads(Path(os.environ["CODEX_HOME"], "auth.json").read_text()).get("auth_mode") == "chatgpt"
+    except (KeyError, OSError, ValueError):
+        return False
+
+
+def keep_login():
+    """Keeps a sign-in where Codex would; the reason it could not, else None."""
+    if STORE == "file":
+        Path(os.environ["CODEX_HOME"], "auth.json").write_text(json.dumps({
+            "auth_mode": "chatgpt",
+            "tokens": {"access_token": "fake-own-access", "refresh_token": "fake-own-refresh", "account_id": "acct-own"},
+        }))
+    elif STORE == "keyring" and sys.platform.startswith("linux"):
+        try:
+            with socket.socket(socket.AF_UNIX) as bus:
+                bus.connect(f"/run/user/{os.getuid()}/bus")
+        except OSError as error:
+            return f"failed to save CLI auth to keyring: {error}"
+    return None
+
+
 def account():
-    if signed_in:
+    if signed_in or stored_login():
         return {"account": {"type": "chatgpt", "email": "kevin@example.test", "planType": "pro"}, "requiresOpenaiAuth": True}
     if api_key:
         return {"account": {"type": "apiKey"}, "requiresOpenaiAuth": True}
@@ -374,13 +408,15 @@ def main():
             send({"id": request_id, "result": {"type": "chatgptDeviceCode", "loginId": "L1",
                                                "verificationUrl": "https://auth.openai.com/codex/device",
                                                "userCode": "FAKE-CODE"}})
-            signed_in = True
-            send({"method": "account/login/completed", "params": {"loginId": "L1", "success": True, "error": None}})
+            kept = keep_login()
+            signed_in = kept is None
+            send({"method": "account/login/completed", "params": {"loginId": "L1", "success": kept is None, "error": kept}})
         elif method == "account/login/start":
             send({"id": request_id, "result": {"type": "chatgpt", "loginId": "L1",
                                                "authUrl": "https://auth.openai.com/oauth/authorize?state=x"}})
-            signed_in = True
-            send({"method": "account/login/completed", "params": {"loginId": "L1", "success": True, "error": None}})
+            kept = keep_login()
+            signed_in = kept is None
+            send({"method": "account/login/completed", "params": {"loginId": "L1", "success": kept is None, "error": kept}})
         elif method == "config/read" and web_search:
             servers = search_mcp_servers()
             log({"search_mcp_servers": servers})

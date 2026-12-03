@@ -103,6 +103,7 @@ impl HarnessHost {
                     sandbox_reason: termorcharness_sandbox::host_reason()
                         .or_else(termorcharness_sandbox::partial_reason),
                     python: status.python,
+                    // Absolute (`HarnessHost::open`), for another shell to follow.
                     data_dir: Some(status.data_dir),
                     engine_sandbox: termorcharness_core::engine::engine_sandboxed(&ready.flags),
                     engine_sandbox_source: Some(ready.flags.source(Flag::EngineSandbox)),

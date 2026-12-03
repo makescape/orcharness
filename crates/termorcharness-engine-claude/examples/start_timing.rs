@@ -101,6 +101,7 @@ fn main() {
         config.sandbox = Some(termorcharness_sandbox::EngineSandbox {
             writable: Vec::new(),
             readable: vec![data.join("worktrees")],
+            denied: Vec::new(),
         });
     }
     if bridge {

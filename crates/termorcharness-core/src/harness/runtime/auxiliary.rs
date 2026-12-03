@@ -94,6 +94,11 @@ impl Harness {
             }
         }
         self.budget_left(task)?;
+        // Confined read-only whatever the task's mode, its kernel inherits the task's
+        // folder: checked before any engine of it connects (a second app-server, its
+        // catalog written), never after.
+        let git = task.worktree.common_dir()?;
+        self.check_grants(&task.id, &task.worktree.path, &git, true)?;
         let instructions = "You are an independent read-only verifier. Use only the kernel tools. \
             Do not delegate, write files, contact services or request permissions. Report only evidence you observed.";
         let (mut engine, reviewer, skills) = match review {

@@ -851,7 +851,8 @@ fn accounts(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
         "harness_install_codex" => json(host.install_codex(|_, _| {})?),
         "harness_install_cancel" => json(host.cancel_install()?),
         // The login stays on the machine: the window relays its link and its code.
-        // ChatGPT answers on the machine's localhost, out of the window's reach.
+        // ChatGPT answers on the machine's localhost, out of the window's reach, except
+        // by device code on Linux, whose URL and code the window reads.
         "harness_login" => {
             #[derive(Deserialize)]
             struct Call {
@@ -872,6 +873,10 @@ fn accounts(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
         "harness_login_url" => {
             let call: Provider = args(params)?;
             json(host.login_url(&call.provider, &call.account()?)?)
+        }
+        "harness_login_device_code" => {
+            let call: Provider = args(params)?;
+            json(host.login_device_code(&call.provider, &call.account()?)?)
         }
         "harness_login_code" => {
             #[derive(Deserialize)]
@@ -1090,6 +1095,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_install_cancel"
         | "harness_login"
         | "harness_login_url"
+        | "harness_login_device_code"
         | "harness_login_code"
         | "harness_login_cancel"
         | "harness_logout" => accounts(host, method, params),
@@ -2200,5 +2206,157 @@ Body.
             .unwrap()
             .iter()
             .any(|event| event.kind == "worker.stopped"));
+    }
+
+    /// A ChatGPT sign-in by device code on the local daemon: the window reads its URL
+    /// and code while it waits, and `harness_login_url` keeps answering the bare URL.
+    #[cfg(not(feature = "server"))]
+    #[test]
+    fn a_device_code_sign_in_reaches_the_window_and_the_url_keeps_its_shape() {
+        use std::time::{Duration, Instant};
+        const URL: &str = "https://auth.openai.com/codex/device";
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().join("data"));
+        *host.ready_ref().unwrap().reset_login.lock().unwrap() = Some(|_, login| {
+            login.set_device_code(URL, "ABCD-1234");
+            login.set_url(URL);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !login.is_cancelled() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(crate::accounts::LoginEnd::Cancelled)
+        });
+        let chatgpt = json!({ "provider": "chatgpt" });
+        let read = |method| dispatch(&host, method, chatgpt.clone()).unwrap();
+        assert_eq!(read("harness_login_device_code"), Value::Null);
+        std::thread::scope(|scope| {
+            let login = scope.spawn(|| dispatch(&host, "harness_login", chatgpt.clone()));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            // The runner sets the code, then the link: both, before either is read.
+            while read("harness_login_device_code").is_null() || read("harness_login_url").is_null()
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "device code never reached the window"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(
+                read("harness_login_device_code"),
+                json!({ "url": URL, "code": "ABCD-1234" })
+            );
+            assert_eq!(read("harness_login_url"), json!(URL));
+            read("harness_login_cancel");
+            assert_eq!(login.join().unwrap().unwrap(), json!("cancelled"));
+        });
+        assert_eq!(read("harness_login_device_code"), Value::Null);
+        assert_eq!(read("harness_login_url"), Value::Null);
+    }
+
+    /// The SSH server never signs ChatGPT in (its localhost is not the window's): refused
+    /// before any sign-in starts, so no device code is ever there to read.
+    #[cfg(feature = "server")]
+    #[test]
+    fn the_ssh_server_refuses_a_chatgpt_sign_in_and_has_no_device_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().join("data"));
+        let chatgpt = json!({ "provider": "chatgpt" });
+        let error = dispatch(&host, "harness_login", chatgpt.clone()).unwrap_err();
+        assert!(error.contains("seul Claude"), "{error}");
+        assert_eq!(
+            dispatch(&host, "harness_login_device_code", chatgpt).unwrap(),
+            Value::Null
+        );
+    }
+
+    /// `harness_status.dataDir` is absolute, the daemon's own folder, even when it was
+    /// given relative (`TERMORCHARNESS_DATA=state/data`): another shell that follows it
+    /// reaches the same data, never a folder of its own current directory.
+    #[cfg(unix)]
+    #[test]
+    fn harness_status_publishes_the_absolute_data_dir() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // The same folder, spelled from this process's current directory.
+        let up: std::path::PathBuf = std::env::current_dir()
+            .unwrap()
+            .components()
+            .skip(1)
+            .map(|_| "..")
+            .collect();
+        let relative = up.join(dir.path().strip_prefix("/").unwrap()).join("data");
+        assert!(relative.is_relative());
+        let host = HarnessHost::open(relative.clone());
+        // The local API's address keeps the spelling given: the CLI's `--data <same
+        // relative path>` reaches that API.
+        let health = termorcharness_api::get_blocking(
+            &termorcharness_api::socket_path(&relative),
+            "/v1/health",
+        )
+        .unwrap();
+        assert_eq!(health.status, 200);
+        let status = dispatch(&host, "harness_status", Value::Null).unwrap();
+        let published = std::path::PathBuf::from(status["dataDir"].as_str().unwrap());
+        assert!(published.is_absolute(), "{published:?}");
+        assert_eq!(
+            termorcharness_platform::canonicalize(&published).unwrap(),
+            termorcharness_platform::canonicalize(dir.path().join("data")).unwrap()
+        );
+    }
+
+    /// A data folder given relative: Codex, confined and started in its own home, gets
+    /// that home and its model catalog as absolute paths, which it finds from there.
+    #[cfg(unix)]
+    #[test]
+    fn a_confined_codex_from_a_relative_data_dir_finds_its_home() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_sandbox::unwrapped()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let up: std::path::PathBuf = std::env::current_dir()
+            .unwrap()
+            .components()
+            .skip(1)
+            .map(|_| "..")
+            .collect();
+        // Deeper than this process's folder: read from Codex's home, its `..` do not all
+        // stop at the root and lead elsewhere.
+        let deep = (0..up.components().count()).fold(dir.path().to_path_buf(), |path, n| {
+            path.join(format!("d{n}"))
+        });
+        let relative = up.join(deep.strip_prefix("/").unwrap()).join("data");
+        let host = HarnessHost::open(relative);
+        let ready = host.ready_ref().unwrap();
+        // Standing in for Codex: each path it is handed, looked for from its own folder.
+        let fake = dir.path().join("bin/codex");
+        std::fs::create_dir_all(fake.parent().unwrap()).unwrap();
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\n\
+             test -d \"$CODEX_HOME\" || { echo \"CODEX_HOME $CODEX_HOME\" >&2; exit 3; }\n\
+             test \"$1\" = debug && { echo '{\"models\":[{\"slug\":\"m\"}]}'; exit 0; }\n\
+             for a in \"$@\"; do case \"$a\" in model_catalog_json=*)\n\
+             f=${a#model_catalog_json=}; f=${f#\\\"}; f=${f%\\\"}\n\
+             test -f \"$f\" || { echo \"catalog $f\" >&2; exit 4; };; esac; done\n\
+             echo ok\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let mut config = crate::engines::codex_config(&ready.data_dir, None).unwrap();
+        config.program = vec![fake.into_os_string()];
+        config.sandbox = Some(termorcharness_sandbox::EngineSandbox::default());
+        let output = config
+            .command()
+            .unwrap()
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
     }
 }

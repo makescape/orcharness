@@ -179,6 +179,26 @@ struct WebSearchSession {
     mcp_names: Vec<String>,
 }
 
+/// Codex as a one-shot search runs it: on the search's own profile, which denies the
+/// data directory whatever profile `config` had (none when its engine ran unconfined).
+pub(crate) fn web_search_config(
+    mut config: CodexConfig,
+    search: &WebSearchSandbox,
+) -> Result<CodexConfig, EngineError> {
+    if config.gateway.is_some() {
+        return Err(EngineError(
+            "ce fournisseur Codex n’offre pas de recherche native".into(),
+        ));
+    }
+    // The parent's denied roots stay (a private folder it was kept out of), the data's added.
+    let parent = config.sandbox.take().map(|s| s.denied).unwrap_or_default();
+    let mut sandbox = search.profile_paths();
+    sandbox.denied.extend(parent);
+    config.sandbox = Some(sandbox);
+    config.mode = Mode::Termorcharness;
+    Ok(config)
+}
+
 pub struct CodexEngine {
     runtime: bool,
     runtime_path: Option<PathBuf>,
@@ -362,18 +382,13 @@ impl CodexEngine {
     }
 
     pub fn connect_web_search(
-        mut config: CodexConfig,
+        config: CodexConfig,
         worktree: &Path,
+        data_dir: &Path,
         deadline: &AgentDeadline,
     ) -> Result<Self, EngineError> {
-        if config.gateway.is_some() {
-            return Err(EngineError(
-                "ce fournisseur Codex n’offre pas de recherche native".into(),
-            ));
-        }
-        let search = WebSearchSandbox::new(worktree)?;
-        config.sandbox = Some(search.profile_paths());
-        config.mode = Mode::Termorcharness;
+        let search = WebSearchSandbox::new(worktree, data_dir)?;
+        let config = web_search_config(config, &search)?;
         Self::connect_session(
             config,
             deadline.remaining().map_err(err)?,
@@ -940,12 +955,13 @@ impl Engine for CodexEngine {
     fn web_search(
         &self,
         worktree: &Path,
+        data_dir: &Path,
         deadline: &termorcharness_core::harness::AgentDeadline,
     ) -> Option<Result<Box<dyn Engine>, EngineError>> {
         (self.config.mode == Mode::Termorcharness).then(|| {
             let mut config = self.config.clone();
             config.model = self.turn_model.model.clone().or(config.model);
-            let mut engine = Self::connect_web_search(config, worktree, deadline)?;
+            let mut engine = Self::connect_web_search(config, worktree, data_dir, deadline)?;
             engine.set_model(&self.turn_model)?;
             Ok(Box::new(engine) as Box<dyn Engine>)
         })
@@ -1334,6 +1350,48 @@ impl Drop for CodexEngine {
 mod tests {
     use super::*;
 
+    /// The search's profile denies the data directory whether its engine ran with no
+    /// profile (`engine.sandbox` off) or with one, whose own denied folders it keeps: the
+    /// one Codex is given, with a program installed elsewhere than the data.
+    #[test]
+    fn a_search_never_reads_the_data_directory_whatever_its_engine_had() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_sandbox::unwrapped()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let private = dir.path().join("private");
+        let search = WebSearchSandbox::new(dir.path(), &data).unwrap();
+        // Its engine unconfined, then confined with a denied folder of its own.
+        let parents = [
+            None,
+            Some(termorcharness_sandbox::EngineSandbox {
+                denied: vec![private.clone()],
+                ..Default::default()
+            }),
+        ];
+        for parent in parents {
+            let kept = parent.is_some();
+            let mut config = CodexConfig::isolated(&data);
+            config.sandbox = parent;
+            let config = web_search_config(config, &search).unwrap();
+            let profile = config
+                .sandbox
+                .unwrap()
+                .profile(&dir.path().join("install"), &[]);
+            assert!(profile.denied.contains(&data), "{:?}", profile.denied);
+            assert_eq!(
+                profile.denied.contains(&private),
+                kept,
+                "{:?}",
+                profile.denied
+            );
+            assert!(!profile.readable.contains(&data), "{:?}", profile.readable);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn web_search_falls_back_to_fake_codex_and_validates_the_result() {
@@ -1370,7 +1428,7 @@ mod tests {
                     .into(),
                 concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_app_server.py").into(),
             ];
-            let search = WebSearchSandbox::new(worktree)?;
+            let search = WebSearchSandbox::new(worktree, data)?;
             // The fake is deliberately unsandboxed. The production constructor
             // sets the engine profile before using this transport.
             let mut engine = CodexEngine::connect_session(
@@ -1545,7 +1603,7 @@ mod tests {
         std::fs::write(&config_file, original).unwrap();
         let timeout = Duration::from_secs(5);
         let deadline = AgentDeadline::with_timeout(timeout, Default::default());
-        let search = WebSearchSandbox::new(dir.path()).unwrap();
+        let search = WebSearchSandbox::new(dir.path(), &dir.path().join("data")).unwrap();
         let mut engine =
             CodexEngine::connect_session(config, timeout, Some(deadline), Some(search)).unwrap();
         let result = engine.start_turn("test search").and_then(|()| {

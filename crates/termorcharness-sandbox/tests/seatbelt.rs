@@ -512,6 +512,7 @@ fn files_given_to_reads_cannot_change_through_fcntl() {
             .into_iter()
             .chain([task.worktree.clone(), outside.path().to_path_buf()])
             .collect(),
+        ..Default::default()
     }
     .profile(&python, &[]);
     for profile in [&profile, &engine] {

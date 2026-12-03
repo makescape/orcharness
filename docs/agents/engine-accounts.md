@@ -106,10 +106,50 @@ on their own login, by design, as Codex's renewal always was:
   `codex login status` renews nothing (measured with 0.171.0 on 02/12/2026, `last_refresh` moved past Codex's 8-day
   window), the only lighter command measured.
 - `claude auth login` itself, into termorcharness's isolated account folder, on Linux and Windows (`linux.md`), and
-  Codex's sign-in on Windows (an AppContainer receives no localhost callback).
+  the CLI binary's Codex sign-in on Windows (an AppContainer receives no localhost callback).
+- `codex app-server` on a termorcharness account's own home in the machine host (`termorcharness-host`, so
+  `termorcharnessd` and the app), on every platform: the window's sign-in and sign-out (`harness_login`,
+  `harness_logout`) and its account reads (`harness_account`). `codex_config` builds it from `CodexConfig::isolated`,
+  which sets no engine profile (`sandbox: None`).
 - `<program> --version`, to choose and show the installed programs.
-Everything else stays in the sandbox: the status reads of termorcharness's own accounts, Codex's app-server for its
-own home (its sign-in by device code on Linux), and every engine.
+Everything else stays in the sandbox: from the CLI binary, the status reads of termorcharness's own accounts and Codex's
+app-server for its own home, its sign-in included (Linux and macOS); and every engine.
+
+**ChatGPT's sign-in, by entry point** (02/12/2026):
+- `termorcharness login --engine codex` (CLI binary): app-server under the engine profile on Linux and macOS (flag
+  `engine.sandbox`, on by default), without one on Windows. By device code on Linux (`auth::DEVICE_CODE_ONLY`), where the profile listens on no port so the
+  browser's localhost callback never comes back, and wherever `--device` is given; elsewhere the browser and its
+  localhost callback. The URL and code are printed.
+- `harness_login` (RPC, `accounts::login_chatgpt` in `termorcharness-host`): app-server without an engine profile on every
+  platform (above). By device code on Linux too, the same rule (before 02/12/2026 it used the browser and its localhost
+  callback there); elsewhere the browser and its localhost callback. The URL and the code to type are read with
+  `harness_login_device_code` (same params as `harness_login_url`: `provider`, optional `account`), which answers `null`
+  until app-server gave them, then `{ "url": "...", "code": "..." }` until ChatGPT authorizes the sign-in
+  (`account/login/completed`): the code and the link are spent then and both reads answer `null`, while the account
+  stays reserved for the checks that follow. `harness_login_url` keeps answering the bare URL, the device code's one
+  included. Outside Linux `harness_login_device_code` stays `null`. **Client prerequisite**: a client must call
+  `harness_login_device_code` and show the code; one that reads only `harness_login_url` (any protocol 2 client
+  written before 02/12/2026) shows the verification page without its code and cannot finish a Linux sign-in. No client
+  in this repository calls it; termorcli and the desktop app have to.
+
+**Where Codex keeps a termorcharness account's login** (`cli_auth_credentials_store`, `CodexConfig::isolated`): `file`
+on Linux and Windows, `auth.json` in the account's `CODEX_HOME` (a folder private to the user); `keyring` on macOS. The
+sandboxed app-server that runs the turns reaches no system keyring on Linux (the engine profile grants neither the D-Bus
+session bus nor `/run/user`; measured by a review with Codex 0.171.0 under `--landlock-only`: `login status` failed
+with `failed to load CLI auth from keyring … Operation not permitted`, and reached `Not logged in` with `file`) nor on
+Windows (AppContainer). Linux uses `file` since 02/12/2026: a login an earlier build left in the keyring is not
+migrated, since the sandbox could never use it; sign that account in again.
+Two identities: with the managed `default` account signed in as A in the keyring and the Codex CLI signed in as B,
+the account's home now looks signed out, so its runs fall back on the CLI's login (`with_cli_login`) and use B, and
+`termorcharness login` alone says "Déjà connecté à ChatGPT via le CLI Codex". To get A back, sign the managed account
+in from a window (`harness_login` on that account), or from the CLI on the daemon's own data:
+`termorcharness --data <dataDir> login --account default`, `<dataDir>` as `harness_status` answers it, the absolute folder the
+daemon opened (its `TERMORCHARNESS_DATA`, relative or set by a service where this terminal does not see it); when the daemon runs on the default
+folder of the same user, leave `--data` out. The CLI reads only `--data` (else its default folder): with another one
+it would sign in another folder's account and leave the daemon's on B, and it refuses an empty `--data` (an unset
+variable), which would put the data in the current folder. Codex accepts `default` alone there, and refuses it with `--codex-home`, which could be the CLI's home
+signed in as B. Both sign in the account's own home, never the CLI's, and a home with a login of its own never
+borrows the CLI's.
 
 The `claude@natif` bench engine (`bench --account cli`)
 does not have these flags, since it measures Claude Code as-is: it receives `--setting-sources=project,local` and
@@ -152,6 +192,9 @@ termorcharness runs (`accepted_versions`). These verbs depend on versions: reche
 `CODEX_VERSION` is the Codex version validated by the contract test: the one termorcharness downloads (changing it requires
 updating the `PACKAGES` sha256 values and the compatibility manifest), and the only one the CLI and bench run. The app
 also accepts the machine's Codex at another version that the manifest says is `supported` ("Engine programs" below).
+Under the engine profile a native Codex reads its whole package when it is one (`codex-package.json` beside its `bin`,
+`node_modules` included), else only the one file its path resolves to: a lone binary (`~/.local/bin/codex`) gets no
+companion file such as `codex-code-mode-host`, and a package install is the supported way to have them.
 Claude Code's version is not required (decision of 06/11/2026): termorcharness neither bundles nor installs Claude Code, and
 uses the machine's version. `CLAUDE_VERSION` (2.1.319 on 07/11/2026) is the version validated by the contract test,
 which also tries every control protocol verb termorcharness sends, without an account; `can_use_tool` is checked only by an

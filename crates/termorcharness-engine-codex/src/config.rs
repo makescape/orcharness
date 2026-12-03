@@ -71,7 +71,7 @@ pub struct CodexConfig {
     /// Program and leading args; `["codex"]` normally, a fake server in tests.
     pub program: Vec<OsString>,
     pub codex_home: PathBuf,
-    /// `keyring` (default), `file`, `auto` or `ephemeral`; `None` keeps Codex's setting.
+    /// `keyring` (default on macOS), `file` (Linux, Windows), `auto` or `ephemeral`; `None` keeps Codex's setting.
     pub credentials_store: Option<String>,
     /// `Termorcharness` also applies DISABLED_FEATURES. Web search is off in both modes.
     pub mode: Mode,
@@ -167,6 +167,65 @@ pub(crate) fn withhold_inherited_identity(command: &mut Command) {
     }
 }
 
+/// The file a Codex package carries at its root, beside `bin/codex` and the folders it
+/// runs from (`codex-path`, `codex-resources` with its `bwrap`): termorcharness's copy
+/// (`runtime/codex/<version>`) and the standalone installer's releases alike.
+const PACKAGE_MANIFEST: &str = "codex-package.json";
+
+/// What of a native Codex its profile reads, two cases only: its whole package when it
+/// is one (its root holds [`PACKAGE_MANIFEST`]), else the one regular file its path
+/// resolves to (`~/.local/bin/codex`, `C:\Tools\codex.exe`). A lone binary gets nothing
+/// beside it, a companion file included, and never the folder above, which may hold
+/// anything (the data, a home, a drive): a package install is the way to have its
+/// companions.
+fn native_install(binary: &Path) -> PathBuf {
+    match package_root(binary) {
+        Some(root) => root.to_path_buf(),
+        None => termorcharness_platform::canonicalize(binary).unwrap_or_else(|_| binary.into()),
+    }
+}
+
+/// The root of the Codex package whose `bin/codex` is `binary`: it holds [`PACKAGE_MANIFEST`].
+fn package_root(binary: &Path) -> Option<&Path> {
+    binary
+        .parent()
+        .filter(|bin| bin.file_name().is_some_and(|name| name == "bin"))
+        .and_then(Path::parent)
+        .filter(|root| root.join(PACKAGE_MANIFEST).is_file())
+}
+
+/// What the engine profile of `binary` reads ([`native_install`]), unless it is a
+/// script: npm's `bin/codex.js`, whose profile adds its interpreter and the
+/// `node_modules` tree that holds its native binary, or pnpm's shim
+/// (`$PNPM_HOME/bin/codex`), whose folder is no release. A native Codex inside a
+/// `node_modules` is read whole when it is a package (its `vendor/<target>`), else
+/// as its own file: never the tree around it.
+fn engine_install(binary: &Path) -> PathBuf {
+    if termorcharness_sandbox::is_script(binary) {
+        binary.to_path_buf()
+    } else {
+        native_install(binary)
+    }
+}
+
+/// The engine profile of `binary`, on its [`engine_install`] (`releases/<version>`: the
+/// release holds codex-code-mode-host too): a native Codex reads its install and
+/// nothing a package manager put around it (`program_support`'s `node_modules`), which
+/// only a launcher script needs.
+fn engine_profile(
+    sandbox: &termorcharness_sandbox::EngineSandbox,
+    binary: &Path,
+    writable: &[PathBuf],
+) -> termorcharness_sandbox::SandboxProfile {
+    let install = engine_install(binary);
+    let mut profile = sandbox.profile(&install, writable);
+    if !termorcharness_sandbox::is_script(binary) {
+        let support = termorcharness_sandbox::program_support(&install);
+        profile.readable.retain(|root| !support.contains(root));
+    }
+    profile
+}
+
 impl CodexConfig {
     /// [`Self::isolated`] on the Codex [`choose_program`] chooses with `manifest` (the one
     /// the app would use, read offline), at its version only: the CLI and the bench, which
@@ -188,9 +247,17 @@ impl CodexConfig {
         Self {
             program: vec![program],
             codex_home: data_dir.join("codex-home"),
-            // An AppContainer does not reach the Credential Manager: on Windows
+            // Neither an AppContainer (Credential Manager) nor the Linux engine profile
+            // (no D-Bus session bus, no Secret Service) reaches the system keyring: there
             // the login stays in the account directory, private to the user.
-            credentials_store: Some(if cfg!(windows) { "file" } else { "keyring" }.into()),
+            credentials_store: Some(
+                if cfg!(any(windows, target_os = "linux")) {
+                    "file"
+                } else {
+                    "keyring"
+                }
+                .into(),
+            ),
             mode: Mode::Termorcharness,
             trace: false,
             extra_instructions: None,
@@ -301,27 +368,10 @@ impl CodexConfig {
                 let binary = termorcharness_sandbox::resolve_program(program).ok_or_else(|| {
                     std::io::Error::other(format!("codex introuvable : {program:?}"))
                 })?;
-                // `releases/<version>/bin/codex`: the release holds codex-code-mode-host too.
-                // npm's `bin/codex.js` is a script: the profile adds its interpreter and
-                // the `node_modules` tree that holds its native binary. So is pnpm's shim
-                // (`$PNPM_HOME/bin/codex`), whose folder is no release: the profile adds
-                // what it runs, never the folders above it.
-                let packaged = termorcharness_sandbox::is_script(&binary)
-                    || binary
-                        .ancestors()
-                        .any(|a| a.file_name().is_some_and(|n| n == "node_modules"));
-                let install = if packaged {
-                    binary.clone()
-                } else {
-                    binary
-                        .parent()
-                        .and_then(Path::parent)
-                        .unwrap_or(&binary)
-                        .to_path_buf()
-                };
                 let tmp = self.codex_home.join("tmp");
                 std::fs::create_dir_all(&tmp)?;
-                let mut profile = sandbox.profile(&install, std::slice::from_ref(&self.codex_home));
+                let mut profile =
+                    engine_profile(sandbox, &binary, std::slice::from_ref(&self.codex_home));
                 profile.denied.extend(excluded.map(Path::to_path_buf));
                 let mut command = termorcharness_sandbox::command(&binary, &args, &profile)
                     .map_err(std::io::Error::other)?;
@@ -718,6 +768,128 @@ mod tests {
             .is_err());
     }
 
+    /// A native Codex straight in `~/.local/bin`, the data in `~/.local/share`: its
+    /// profile reads that one file, never `~/.local` around the data (so it launches),
+    /// nor a file beside it, a companion's name included, nor where a link there leads.
+    #[cfg(unix)]
+    #[test]
+    fn a_lone_native_codex_reads_its_own_file_only() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_sandbox::unwrapped()
+        {
+            return;
+        }
+        // A native program that prints the file it is given, standing in for Codex.
+        if !Path::new("/usr/bin/grep").is_file() {
+            termorcharness_sandbox::testing::skip("pas de /usr/bin/grep pour lire sous le profil");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let home = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        let bin = home.join(".local/bin");
+        let data = home.join(".local/share/termorcharness");
+        for folder in [&bin, &data] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::copy("/usr/bin/grep", bin.join("codex")).unwrap();
+        std::fs::write(bin.join("real-host"), "host-ok").unwrap();
+        std::os::unix::fs::symlink("real-host", bin.join("codex-code-mode-host")).unwrap();
+        assert_eq!(native_install(&bin.join("codex")), bin.join("codex"));
+        let mut config = CodexConfig::isolated(&data);
+        config.program = vec![bin.join("codex").into_os_string()];
+        // The temporary home stands for the user's: denied around what is granted.
+        config.sandbox = Some(termorcharness_sandbox::EngineSandbox {
+            denied: vec![home.clone(), data.clone()],
+            ..Default::default()
+        });
+        let read = |file: &Path| {
+            config
+                .base_command(&["-e", "", file.to_str().unwrap()])
+                .unwrap()
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap()
+        };
+        // It launches and reads its own file; the companion, by any name, is not granted.
+        assert!(read(&bin.join("codex")).status.success());
+        for beside in ["codex-code-mode-host", "real-host"] {
+            let output = read(&bin.join(beside));
+            assert!(!output.status.success(), "{beside} : {output:?}");
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("host-ok"));
+        }
+    }
+
+    /// A Codex package chosen inside a global `node_modules` (`vendor/<target>/bin/codex`,
+    /// its manifest beside `bin`) is read whole, not as the program alone; a lone native
+    /// binary there (`~/outils/node_modules/.bin/codex`, copied) reads its own file only,
+    /// never the `node_modules` around it: checked on the profile's read roots.
+    #[test]
+    fn a_native_codex_inside_node_modules_reads_its_package_or_its_file_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        let outer = root.join("node_modules");
+        let package = outer.join("@openai/codex/vendor/x86_64-pc-windows-msvc");
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::write(package.join(PACKAGE_MANIFEST), "{}").unwrap();
+        let binary = package.join("bin/codex");
+        std::fs::write(&binary, b"\x7fELF native").unwrap();
+        let lone = outer.join(".bin/codex");
+        std::fs::create_dir_all(lone.parent().unwrap()).unwrap();
+        std::fs::write(&lone, b"\x7fELF native").unwrap();
+        // Exactly what the profile grants on top of the engine's home paths.
+        let added = |binary: &Path| {
+            let home = termorcharness_sandbox::engine_home_paths();
+            let sandbox = termorcharness_sandbox::EngineSandbox::default();
+            let mut readable = engine_profile(&sandbox, binary, &[]).readable;
+            readable.retain(|root| !home.contains(root));
+            readable
+        };
+        assert_eq!(added(&binary), [package]);
+        assert_eq!(added(&lone), [lone]);
+    }
+
+    /// A Codex package (termorcharness's copy in `runtime/codex/<version>`, its manifest
+    /// at the root) is read whole: launched under the engine profile, it reads a file of
+    /// its `codex-resources`, outside `bin`.
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_package_reads_its_resources_under_the_engine_profile() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_sandbox::unwrapped()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data = termorcharness_platform::canonicalize(dir.path())
+            .unwrap()
+            .join("data");
+        let package = data.join("runtime/codex/0.164.0-x");
+        for folder in [package.join("bin"), package.join("codex-resources")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(package.join(PACKAGE_MANIFEST), "{}").unwrap();
+        std::fs::write(package.join("codex-resources/bwrap"), "bwrap-ok").unwrap();
+        // A native program that prints the file it is given, standing in for Codex (`cat`
+        // may be a multi-call binary that goes by its name).
+        if !Path::new("/usr/bin/grep").is_file() {
+            termorcharness_sandbox::testing::skip("pas de /usr/bin/grep pour lire sous le profil");
+            return;
+        }
+        std::fs::copy("/usr/bin/grep", package.join("bin/codex")).unwrap();
+        let mut config = CodexConfig::isolated(&data);
+        config.program = vec![package.join("bin/codex").into_os_string()];
+        config.sandbox = Some(termorcharness_sandbox::EngineSandbox::default());
+        let resource = package.join("codex-resources/bwrap");
+        let output = config
+            .base_command(&["-e", "", resource.to_str().unwrap()])
+            .unwrap()
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "bwrap-ok");
+    }
+
     #[test]
     fn a_missing_codex_is_told_apart() {
         let dir = tempfile::tempdir().unwrap();
@@ -727,6 +899,29 @@ mod tests {
             config.installed_version(),
             Err(ClientError::Spawn(_))
         ));
+    }
+
+    /// The sandboxed app-server reaches no system keyring on Linux (no D-Bus session bus)
+    /// nor on Windows (AppContainer): its login is a file of the account's home there.
+    #[test]
+    fn the_login_is_stored_where_the_sandboxed_app_server_reaches_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = CodexConfig::isolated(dir.path());
+        config.mode = Mode::Native;
+        let expected = if cfg!(any(windows, target_os = "linux")) {
+            "cli_auth_credentials_store=\"file\""
+        } else {
+            "cli_auth_credentials_store=\"keyring\""
+        };
+        assert!(
+            config
+                .overrides()
+                .unwrap()
+                .iter()
+                .any(|arg| arg == expected),
+            "{:?}",
+            config.overrides()
+        );
     }
 
     /// The CLI and the bench drive the validated version alone; the app sets the one it

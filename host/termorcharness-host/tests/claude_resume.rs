@@ -125,6 +125,34 @@ impl Daemon {
             assert!(Instant::now() < deadline, "tour {count} jamais fini");
             std::thread::sleep(Duration::from_millis(200));
         }
+        // The journal says the turn ended before its session lets go of it (`end_turn`):
+        // the next message waits for the task to be idle, as a window does (seen under
+        // load: "la tâche travaille déjà"). Missing, failed or closed, it never will be.
+        loop {
+            let state = self.state();
+            match state.as_deref() {
+                Some("idle") => return,
+                None | Some("failed" | "closed") => {
+                    panic!("tâche jamais revenue au repos : état {state:?}")
+                }
+                _ => {}
+            }
+            assert!(
+                Instant::now() < deadline,
+                "tâche jamais revenue au repos : état {state:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The task's state as the daemon shows it to a window.
+    fn state(&self) -> Option<String> {
+        let snapshot = self.call("subscribe", Value::Null);
+        snapshot["tasks"]
+            .as_array()?
+            .iter()
+            .find(|task| task["taskId"] == TASK)
+            .map(|task| task["state"].as_str().unwrap_or_default().to_owned())
     }
 
     /// Until `count` turns of the task finished; a failed one fails the test.

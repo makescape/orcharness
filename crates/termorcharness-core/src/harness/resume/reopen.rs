@@ -101,6 +101,17 @@ impl Harness {
         if git_dir.is_some() {
             self.check_folder(&PathBuf::from(field("worktree")?))?;
         }
+        // Before git or the journal is touched: what a confined kernel or engine of this
+        // task is granted, checked as at its start (a task made before the check existed).
+        let mode = journaled_mode(&events);
+        let mode = system.as_ref().map_or(mode, |system| system.mode(mode));
+        let confined = mode.sandboxed() || crate::engine::engine_sandboxed(&self.config.flags);
+        let folder = PathBuf::from(field("worktree")?);
+        let git = match git_dir {
+            Some(git_dir) => PathBuf::from(git_dir),
+            None => termorcharness_git::common_dir(&PathBuf::from(field("repo")?))?,
+        };
+        self.check_grants(task_id, &folder, &git, confined)?;
         // `task.created.base`, unless a rebase moved it since.
         field("base")?;
         let base = crate::harness::rebase::task_base(&events).unwrap_or_default();
@@ -144,8 +155,6 @@ impl Harness {
         if !rules.same_as(journaled_rules(&events)) {
             self.record(task_id, None, "task.rules_changed", rules.journal())?;
         }
-        let mode = journaled_mode(&events);
-        let mode = system.as_ref().map_or(mode, |system| system.mode(mode));
         let mut task = self.build_task(worktree, scratch, task_id, python, turn, mode)?;
         task.rules = rules;
         task.system = system;

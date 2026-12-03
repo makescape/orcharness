@@ -44,6 +44,7 @@ fn claude_code_installed_by_each_package_manager_starts_under_the_engine_sandbox
             config.sandbox = Some(EngineSandbox {
                 writable: Vec::new(),
                 readable: vec![cwd.clone()],
+                denied: Vec::new(),
             });
             let what = format!("{installer}, NODE_OPTIONS {options:?}");
             let command = config.agent_command(&cwd, Duration::from_secs(30)).unwrap();

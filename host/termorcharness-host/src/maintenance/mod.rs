@@ -255,7 +255,7 @@ impl HarnessHost {
         self.ready_ref()?
             .reset
             .spawn(
-                &format!("termorcharness-update-{}", engine.id()),
+                &format!("{}{}", crate::reset::gate::ENGINE_UPDATE_JOB, engine.id()),
                 move |_| {
                     job.run(timeout);
                 },

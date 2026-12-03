@@ -1068,7 +1068,7 @@ pub(crate) fn web_search_fallback(
                 deadline.remaining().map_err(EngineError)?;
                 let mut config = ClaudeConfig::for_account(data_dir, &id);
                 config.program = vec![path.clone().into_os_string()];
-                match ClaudeEngine::connect_web_search(config, worktree, deadline) {
+                match ClaudeEngine::connect_web_search(config, worktree, data_dir, deadline) {
                     Ok(engine) => return Ok(Box::new(engine)),
                     Err(error) => reason = error.to_string(),
                 }
@@ -1089,7 +1089,7 @@ pub(crate) fn web_search_fallback(
             for account in codex_accounts::cli_account().into_iter().chain(accounts) {
                 deadline.remaining().map_err(EngineError)?;
                 let config = config.clone().on_account(data_dir, &account.id);
-                match CodexEngine::connect_web_search(config, worktree, deadline) {
+                match CodexEngine::connect_web_search(config, worktree, data_dir, deadline) {
                     Ok(engine) if engine.account.kind.is_some() => return Ok(Box::new(engine)),
                     Ok(_) => {}
                     Err(error) => reason = error.to_string(),

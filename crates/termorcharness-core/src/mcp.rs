@@ -40,7 +40,11 @@ pub fn stdio_server_sandbox(
         windows_guard: false,
         linux_absent_guard: None,
         readable: install_dirs(program, data_dir),
-        denied: sandbox::default_denied_roots(),
+        // termorcharness's data, the accounts' logins among them, wherever it lies.
+        denied: sandbox::default_denied_roots()
+            .into_iter()
+            .chain([data_dir.to_path_buf()])
+            .collect(),
         services: if spec.network {
             Services::Network
         } else {

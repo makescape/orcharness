@@ -11,11 +11,6 @@ use termorcharness::codex::auth::{self, LoginPrompt};
 /// outside it, in the same isolated account directory, and runs no model.
 const BROWSER_CALLBACK_NEEDS_THE_HOST: bool = cfg!(windows);
 
-/// On Linux app-server signs in under the engine profile, which listens on no port: the
-/// browser could never hand the login back on localhost, so ChatGPT's sign-in there is
-/// by device code (a URL and a code to type), and app-server stays in the sandbox.
-const DEVICE_CODE_ONLY: bool = cfg!(target_os = "linux");
-
 /// The same for `claude auth login` alone on Linux: the engine profile listens on no port
 /// and opens no Unix socket (no browser through D-Bus), and the launcher runs the program
 /// in a process group of its own, never the terminal's foreground one, so `claude auth
@@ -92,12 +87,31 @@ pub fn login_claude(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `--account` names Codex's managed account, checked before any profile is
+/// chosen, for `login` and `logout` alike: `default` alone, and never with
+/// `--codex-home`, a home that could be the CLI's, signed in as someone else.
+fn codex_account_named(options: &Options) -> Result<bool, String> {
+    match options.account.as_deref() {
+        None => Ok(false),
+        Some(_) if options.codex_home.is_some() => {
+            Err("--codex-home et --account s’excluent".into())
+        }
+        Some(termorcharness::codex::accounts::DEFAULT_ACCOUNT) => Ok(true),
+        Some(other) => Err(format!(
+            "--account avec Codex : seul « default », le compte géré par termorcharness (pas {other})"
+        )),
+    }
+}
+
 /// `login` and `logout` start app-server or Claude Code: not without the sandbox.
 pub fn login(options: &Options) -> Result<(), String> {
     require_sandbox()?;
     if options.kind()?.is_claude() {
         return login_claude(options);
     }
+    // Named, the managed account is signed in even while the CLI's login would serve,
+    // never the CLI's reported instead (its own login may be another identity).
+    let named = codex_account_named(options)?;
     let mut config = options.codex()?;
     if BROWSER_CALLBACK_NEEDS_THE_HOST {
         config.sandbox = None;
@@ -116,7 +130,7 @@ pub fn login(options: &Options) -> Result<(), String> {
     }
     // As a start decides: a home with any login of its own (an API key included) runs on
     // it, and the CLI's login is not even read.
-    let cli_home = cli_home.filter(|_| current.kind.is_none());
+    let cli_home = cli_home.filter(|_| current.kind.is_none() && !named);
     if let Some(home) = cli_home.filter(|home| auth::read_cli_login(home).is_some()) {
         // As a start would find it: renewed by the CLI first when about to expire.
         let cli = termorcharness::codex::CodexConfig {
@@ -135,7 +149,7 @@ pub fn login(options: &Options) -> Result<(), String> {
             paint(AMBER, "Le login du CLI Codex ne sert pas")
         );
     }
-    let account = auth::login(&mut server, options.device || DEVICE_CODE_ONLY, auth::LOGIN_TIMEOUT, |prompt| match prompt {
+    let account = auth::login(&mut server, options.device || auth::DEVICE_CODE_ONLY, auth::LOGIN_TIMEOUT, |prompt| match prompt {
         LoginPrompt::Browser { url } => {
             println!("Ouverture du navigateur pour se connecter à ChatGPT…\nSi rien ne s'ouvre : {url}");
             let _ = termorcharness_platform::open_https(url);
@@ -163,6 +177,7 @@ pub fn logout(options: &Options) -> Result<(), String> {
         println!("Déconnecté de Claude.");
         return Ok(());
     }
+    codex_account_named(options)?;
     let mut config = options.codex()?;
     // Only termorcharness's own home: the CLI's login belongs to the CLI.
     config.cli_home = None;

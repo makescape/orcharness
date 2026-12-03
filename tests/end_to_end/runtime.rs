@@ -27,6 +27,8 @@ struct Runtime {
     review_output_cut: bool,
     /// The session it is asked to restore is gone (an ACP agent refusing `session/load`).
     refuse_restore: bool,
+    /// How many auxiliary engines it was asked for.
+    auxiliaries: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl Runtime {
     fn new(review: &str, cells: &[&str]) -> Self {
@@ -42,6 +44,7 @@ impl Runtime {
             review_cuts: 0,
             review_output_cut: false,
             refuse_restore: false,
+            auxiliaries: Arc::default(),
         }
     }
 }
@@ -83,6 +86,8 @@ impl Engine for Runtime {
         self.actor.next(last)
     }
     fn auxiliary(&self, instructions: &str) -> Result<Box<dyn Engine>, EngineError> {
+        self.auxiliaries
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let report = if instructions.contains("verifier") {
             self.review.clone()
         } else {
@@ -897,6 +902,61 @@ fn the_reviewer_cannot_write_even_when_the_task_approver_allows_tools() {
     assert!(events
         .iter()
         .any(|e| e.kind == "runtime.auxiliary_result" && e.payload["output"]["status"] != "ok"));
+    h.close_task(t).unwrap();
+}
+
+/// A task in full access with `engine.sandbox` off in a folder holding the data: its
+/// reviewer would inherit that folder confined, so the review is refused before any
+/// engine of it connects (no second app-server, no catalog written for it).
+#[test]
+fn a_reviewer_around_the_data_is_refused_before_its_engine_connects() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    // The data the task's history never takes: its journal changes during the turn.
+    std::fs::write(dir.path().join(".gitignore"), "data/\n").unwrap();
+    let h = crate::support::harness_with_flags(
+        dir.path(),
+        &["engine.sandbox=off"],
+        Arc::new(Collect::default()),
+    );
+    let mut t = h
+        .create_task_in_folder_with(
+            dir.path(),
+            "runtime-around",
+            termorcharness::permissions::PermissionMode::Full,
+            None,
+        )
+        .unwrap();
+    h.configure_runtime(
+        &mut t,
+        RuntimeOptions {
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    review_always(&h, &t);
+    let mut engine = Runtime::new(r#"{"status":"ready","summary":"no change"}"#, &[]);
+    let auxiliaries = Arc::clone(&engine.auxiliaries);
+    let error = h
+        .run_turn(&mut t, "Review", &mut engine)
+        .expect_err("le relecteur autour des données doit être refusé")
+        .to_string();
+    let events = h.journal().task_events(&t.id).unwrap();
+    // Reached the reviewer: its verification started, then the folder was refused.
+    assert!(
+        events.iter().any(|e| e.kind == "verification.started"),
+        "{error}"
+    );
+    let folder = termorcharness_platform::canonicalize(dir.path()).unwrap();
+    assert!(
+        error.contains("données de termorcharness") && error.contains(folder.to_str().unwrap()),
+        "{error}"
+    );
+    assert!(!events.iter().any(|e| e.kind == "runtime.auxiliary_started"));
+    assert_eq!(auxiliaries.load(std::sync::atomic::Ordering::SeqCst), 0);
     h.close_task(t).unwrap();
 }
 

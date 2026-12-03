@@ -32,6 +32,14 @@ pub enum LoginEnd {
     Cancelled,
 }
 
+/// A ChatGPT sign-in by device code (Linux): open `url` on any device and type `code`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct DeviceCode {
+    pub url: String,
+    pub code: String,
+}
+
 /// A login opened in a terminal, or the command to run it by hand.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]

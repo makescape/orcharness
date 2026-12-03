@@ -3,8 +3,8 @@ use crate::cli::Options;
 use crate::term::{paint, DIM};
 
 pub fn serve(options: &Options) -> Result<bool, String> {
-    let socket = options.socket.clone();
-    termorcharness_api::serve_blocking(&options.data_dir(), socket.as_deref(), |path| {
+    let socket = options.socket();
+    termorcharness_api::serve_blocking(&options.data_dir(), Some(&socket), |path| {
         eprintln!(
             "API en lecture seule sur {} · ex. curl --unix-socket {} http://termorcharness/v1/tasks · Ctrl-C pour arrêter",
             path.display(),

@@ -70,7 +70,21 @@ fn spawn_from(data: &Path, agent: &Path, blocked: bool) -> Daemon {
         .arg("--data")
         .arg(data)
         .env("TERMORCHARNESS_CODEX", agent)
+        // Ends with the test process on every Unix, also killed before `prctl` below.
+        .env(local::WATCH_PID_ENV, std::process::id().to_string())
         .stdin(Stdio::null());
+    // Killed with the test process, even when it is killed itself (no `Drop` then).
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: between fork and exec, prctl alone.
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+    }
     if blocked {
         use std::os::unix::process::CommandExt;
         // SAFETY: between fork and exec, only async-signal-safe calls on a local set.
@@ -98,10 +112,30 @@ fn spawn_from(data: &Path, agent: &Path, blocked: bool) -> Daemon {
     Daemon(child)
 }
 
+/// `termorcharnessd` as a window starts it (`local::start`), ended with the process named
+/// by `watched`: never left behind by a test that is killed, its data folder kept or not.
+fn bounded(data: &Path, watched: u32) -> PathBuf {
+    let exe = data
+        .parent()
+        .unwrap()
+        .join(format!("termorcharnessd-watching-{watched}"));
+    if !exe.exists() {
+        executable_fixture::write(
+            &exe,
+            format!(
+                "#!/bin/sh\n{}={watched} exec '{TERMORCHARNESSD}' \"$@\"\n",
+                local::WATCH_PID_ENV
+            ),
+            0o700,
+        );
+    }
+    exe
+}
+
 /// A window: its connection and the updates it receives.
 fn window(data: &Path) -> (Connection, Receiver<Value>) {
     let (sender, updates) = channel();
-    let stream = local::reach(Path::new(TERMORCHARNESSD), data).unwrap();
+    let stream = local::reach(&bounded(data, std::process::id()), data).unwrap();
     let connection = Connection::open(
         stream,
         move |update| {
@@ -335,7 +369,7 @@ fn killing_termorcharnessd_ends_its_kernels_and_engines_and_it_listens_on_no_por
     // Sessions work: neither a shutdown nor another build replaces it.
     let refused = window.call("server_shutdown_for_update", Value::Null);
     assert!(refused.is_err(), "{refused:?}");
-    let (other, build) = local::reach_current(Path::new(TERMORCHARNESSD), &data).unwrap();
+    let (other, build) = local::reach_current(&bounded(&data, std::process::id()), &data).unwrap();
     assert_eq!(build, Build::Older);
     drop(other);
 
@@ -353,7 +387,7 @@ fn the_window_starts_termorcharnessd_once_and_replaces_an_idle_one_of_another_bu
     }
     let dir = tempfile::tempdir().unwrap();
     let data = offline_data(dir.path());
-    let exe = Path::new(TERMORCHARNESSD);
+    let exe = &bounded(&data, std::process::id());
 
     let first = local::reach(exe, &data).unwrap();
     // Its harness holds the data: a window cannot open one beside it.
@@ -371,13 +405,15 @@ fn the_window_starts_termorcharnessd_once_and_replaces_an_idle_one_of_another_bu
     // This test is another build than the binary: an idle daemon is replaced.
     let (stream, build) = local::reach_current(exe, &data).unwrap();
     assert_eq!(build, Build::Current);
-    let log = std::fs::read_to_string(data.join(local::LOG)).unwrap();
-    let starts = log.lines().filter(|l| l.contains("(sandbox :")).count();
-    assert_eq!(starts, 2, "{log}");
 
     let window = Connection::open(stream, |_| {}, || {}).unwrap();
     let status = window.call("harness_status", Value::Null).unwrap();
     assert_eq!(status["available"], true, "{status}");
+    // Read once it answered: it binds its socket, logs its start, then serves, so a
+    // connection may come between the first two (seen under load: 1 start read).
+    let log = std::fs::read_to_string(data.join(local::LOG)).unwrap();
+    let starts = log.lines().filter(|l| l.contains("(sandbox :")).count();
+    assert_eq!(starts, 2, "{log}");
     assert_ne!(status["sandbox"], "host");
     // A window back without the mode dev stops the idle daemon and takes the data back.
     let lock = local::take_back(&data).unwrap();
@@ -427,6 +463,8 @@ fn a_card_left_by_a_closed_window_waits_for_the_next_one() {
         state_of(&snapshot, task).as_deref() == Some("idle")
     });
     assert!(folder.join("hello.txt").exists());
+    // Right after `idle`: the host's wake check of that turn may still run, and the
+    // shutdown waits for it (`reserve_update`), never refused for it.
     second.call("server_shutdown", Value::Null).unwrap();
     assert!(daemon.0.wait().unwrap().success());
 }
@@ -967,4 +1005,45 @@ fn a_prepared_task_runs_its_first_message_and_an_unused_one_leaves_nothing() {
     let at = |kind: &str| kinds.iter().position(|k| k == kind);
     assert!(at("task.mode_changed") < at("turn.started"), "{kinds:?}");
     assert!(at("task.mode_changed").is_some(), "{kinds:?}");
+}
+
+/// A daemon the test starts itself ([`spawn_from`]) watches the test process, so that it
+/// ends with it where no parent death signal holds (macOS, the window between fork and
+/// `prctl`). Linux only: it reads the daemon's environment in `/proc`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_daemon_the_test_starts_watches_the_test_process() {
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    let daemon = spawn(&data, &dir.path().join("codex"));
+    let environ = std::fs::read(format!("/proc/{}/environ", daemon.0.id())).unwrap();
+    let watched = format!("{}={}", local::WATCH_PID_ENV, std::process::id());
+    assert!(
+        environ.split(|b| *b == 0).any(|v| v == watched.as_bytes()),
+        "{watched} absent"
+    );
+}
+
+/// A daemon a window started (`local::start`) ends with the process its environment
+/// names, its socket and data folder still there: a killed test leaves none behind.
+#[test]
+fn a_daemon_ends_with_the_process_it_watches() {
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    let mut watched = Command::new("sleep").arg("60").spawn().unwrap();
+    let stream = local::reach(&bounded(&data, watched.id()), &data).unwrap();
+    let window = Connection::open(stream, |_| {}, || {}).unwrap();
+    assert!(window.call("server_version", Value::Null).is_ok());
+    watched.kill().unwrap();
+    watched.wait().unwrap();
+    until("le daemon survit au processus qu’il surveille", || {
+        std::os::unix::net::UnixStream::connect(local::socket(&data)).is_err()
+    });
+    assert!(data.exists());
 }

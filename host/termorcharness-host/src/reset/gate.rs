@@ -8,6 +8,10 @@ use std::time::{Duration, Instant};
 pub(crate) const CLOSED: &str =
     "réinitialisation en cours : attends sa fin puis redémarre termorcharness";
 pub(crate) const UPDATING: &str = "mise à jour en cours : admission momentanément suspendue";
+/// How long an update waits for the host's own short work before it is refused.
+const UPDATE_DRAIN: Duration = Duration::from_secs(5);
+/// The background job of an engine's update, followed by the engine's id.
+pub(crate) const ENGINE_UPDATE_JOB: &str = "termorcharness-update-";
 static MACHINES: LazyLock<Mutex<HashMap<PathBuf, Weak<Machine>>>> = LazyLock::new(Mutex::default);
 
 #[derive(Default)]
@@ -206,8 +210,25 @@ impl Machine {
         })
     }
 
+    /// The reservation of an update or a shutdown: refused while an engine installer or
+    /// the Python environment works in the background, whose result would be lost.
     pub(crate) fn reserve_update(self: &Arc<Self>) -> Result<UpdateReservation, String> {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        self.reserve_update_within(UPDATE_DRAIN)
+    }
+
+    /// [`Self::reserve_update`], waiting at most `wait` for the host's own short work to
+    /// let go: a turn that just ended still checks its wakes (`mail::Postman`, after its
+    /// task went idle), and an update asked then is not refused for it. A call still
+    /// running after `wait` refuses it, as before.
+    pub(crate) fn reserve_update_within(
+        self: &Arc<Self>,
+        wait: Duration,
+    ) -> Result<UpdateReservation, String> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut state, _) = self
+            .wake
+            .wait_timeout_while(state, wait, |s| s.calls > 0 && !s.closed && !s.updating)
+            .unwrap_or_else(|p| p.into_inner());
         if state.closed || state.updating || state.calls > 0 {
             return Err("des opérations sont encore en cours : réessaie la mise à jour".into());
         }
@@ -217,6 +238,13 @@ impl Machine {
             .any(|(name, job)| name == "python-env" && !job.is_finished())
         {
             return Err("l’environnement Python se prépare : la mise à jour attend sa fin".into());
+        }
+        if state
+            .jobs
+            .iter()
+            .any(|(name, job)| name.starts_with(ENGINE_UPDATE_JOB) && !job.is_finished())
+        {
+            return Err("un moteur se met à jour : réessaie une fois sa mise à jour finie".into());
         }
         state.updating = true;
         Ok(UpdateReservation(Arc::clone(self)))
@@ -426,7 +454,7 @@ mod update_tests {
     fn update_reservation_refuses_active_calls_and_replays_deferred_wake_once() {
         let machine = Arc::new(Machine::default());
         let active = machine.enter().unwrap();
-        assert!(machine.reserve_update().is_err());
+        assert!(machine.reserve_update_within(Duration::ZERO).is_err());
         drop(active);
         let reservation = machine.reserve_update().unwrap();
         assert_eq!(machine.enter().err().as_deref(), Some(UPDATING));
@@ -488,5 +516,45 @@ mod update_tests {
             std::thread::yield_now();
         }
         panic!("finished Python preparation did not release the update");
+    }
+
+    /// An engine's installer running in the background holds an update or a shutdown
+    /// off until it ends: the host would lose its result.
+    #[test]
+    fn update_reservation_waits_for_an_engine_update() {
+        let machine = Arc::new(Machine::default());
+        let (entered, running) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        machine
+            .spawn(&format!("{ENGINE_UPDATE_JOB}codex"), move |_| {
+                entered.send(()).unwrap();
+                wait.recv().unwrap();
+            })
+            .unwrap();
+        running.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(machine.reserve_update().err().unwrap().contains("moteur"));
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if machine.reserve_update().is_ok() {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        panic!("finished engine update did not release the update");
+    }
+
+    /// An update asked while the host's own short work runs (a turn that just ended
+    /// checking its wakes) waits for it to let go instead of being refused.
+    #[test]
+    fn an_update_waits_for_short_work_to_let_go() {
+        let machine = Arc::new(Machine::default());
+        let work = machine.enter().unwrap();
+        let ending = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(work);
+        });
+        assert!(machine.reserve_update().is_ok());
+        ending.join().unwrap();
     }
 }

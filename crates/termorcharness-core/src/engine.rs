@@ -33,6 +33,8 @@ pub fn engine_sandboxed(flags: &crate::flags::Flags) -> bool {
 /// The sandbox of an engine, when [`engine_sandboxed`]: it reads the
 /// task worktrees and `folder`, a task without a worktree working in a folder
 /// of its own, and writes only its account directory (added by the engine crate).
+/// The rest of `data_dir` stays denied wherever it lies (the accounts' logins), and
+/// a `folder` that holds it is refused.
 pub fn engine_sandbox(
     data_dir: &std::path::Path,
     flags: &crate::flags::Flags,
@@ -43,25 +45,36 @@ pub fn engine_sandbox(
     }
     let worktrees = data_dir.join("worktrees");
     std::fs::create_dir_all(&worktrees)?;
+    if let Some(folder) = folder {
+        termorcharness_sandbox::refuse_enclosing(folder, data_dir)
+            .map_err(std::io::Error::other)?;
+    }
     let readable = std::iter::once(worktrees)
         .chain(folder.map(std::path::Path::to_path_buf))
         .collect();
     Ok(Some(termorcharness_sandbox::EngineSandbox {
         writable: Vec::new(),
         readable,
+        denied: vec![data_dir.to_path_buf()],
     }))
 }
 
 /// An empty working directory and the task path excluded from the one-shot
-/// search profile. The directory stays alive until the engine exits.
+/// search profile, which denies termorcharness's data directory (the accounts'
+/// logins) whatever its parent engine had. The directory stays alive until the
+/// engine exits.
 pub struct WebSearchSandbox {
     _dir: tempfile::TempDir,
     pub cwd: std::path::PathBuf,
     pub worktree: std::path::PathBuf,
+    data_dir: std::path::PathBuf,
 }
 
 impl WebSearchSandbox {
-    pub fn new(worktree: &std::path::Path) -> Result<Self, EngineError> {
+    pub fn new(
+        worktree: &std::path::Path,
+        data_dir: &std::path::Path,
+    ) -> Result<Self, EngineError> {
         termorcharness_sandbox::require().map_err(|error| EngineError(error.to_string()))?;
         if termorcharness_sandbox::unwrapped() {
             return Err(EngineError(
@@ -76,6 +89,7 @@ impl WebSearchSandbox {
         Ok(Self {
             cwd: canonical(dir.path())?,
             worktree: canonical(worktree)?,
+            data_dir: data_dir.to_path_buf(),
             _dir: dir,
         })
     }
@@ -84,6 +98,7 @@ impl WebSearchSandbox {
         termorcharness_sandbox::EngineSandbox {
             readable: vec![self.cwd.clone()],
             writable: Vec::new(),
+            denied: vec![self.data_dir.clone()],
         }
     }
 }
@@ -658,11 +673,13 @@ pub trait Engine: Send {
             "ce moteur ne prend pas en charge les sessions auxiliaires".into(),
         ))
     }
-    /// A fresh session for a single search, using this engine's account.
-    /// `None` only for engines without native web search.
+    /// A fresh session for a single search, using this engine's account, its profile
+    /// denying `data_dir` (`WebSearchSandbox`). `None` only for engines without native
+    /// web search.
     fn web_search(
         &self,
         _worktree: &std::path::Path,
+        _data_dir: &std::path::Path,
         _deadline: &crate::harness::AgentDeadline,
     ) -> Option<Result<Box<dyn Engine>, EngineError>> {
         None
@@ -1092,6 +1109,31 @@ pub(crate) fn termorcharness_beside_sandbox(text: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::permissions::Confinement;
+
+    /// An engine's profile denies the data directory wherever it lies (outside the
+    /// home, `/var/lib/termorcharness`…, no default root holds it), and refuses a task
+    /// folder that holds it.
+    #[test]
+    fn an_engine_never_reads_the_data_directory_nor_a_folder_holding_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let flags = crate::flags::Flags::load(&data, None, &[]).unwrap();
+        let Some(sandbox) = engine_sandbox(&data, &flags, None).unwrap() else {
+            termorcharness_sandbox::testing::skip("aucun profil moteur sur cette machine");
+            return;
+        };
+        let profile = sandbox.profile(&data.join("codex"), &[data.join("codex-home")]);
+        assert!(profile.denied.contains(&data), "{:?}", profile.denied);
+        let error = engine_sandbox(&data, &flags, Some(dir.path())).unwrap_err();
+        assert!(
+            error.to_string().contains("données de termorcharness"),
+            "{error}"
+        );
+        let folder = dir.path().join("projet");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(engine_sandbox(&data, &flags, Some(&folder)).is_ok());
+    }
 
     /// The turn deadline only moves later, and only so far: no activity, an unaccepted prompt,
     /// activity before the turn timeout, a zero window and an unrepresentable instant all

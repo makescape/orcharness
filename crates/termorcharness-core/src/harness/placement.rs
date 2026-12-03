@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Folders of the sessions without a project, in the data directory.
-const SESSIONS: &str = "sessions";
+pub(super) const SESSIONS: &str = "sessions";
 /// Where the harness keeps the worktrees of its tasks.
 #[cfg(test)]
 const WORKTREES: &str = "worktrees";

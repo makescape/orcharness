@@ -689,6 +689,7 @@ fn the_agent_runs_under_the_engine_sandbox_and_reaches_termorcharness_through_it
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests"),
             prefix,
         ],
+        denied: Vec::new(),
     });
     let mut engine = fake.engine(&task.worktree.path);
     let home = fake

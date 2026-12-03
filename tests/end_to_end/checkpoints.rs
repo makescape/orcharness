@@ -372,3 +372,23 @@ fn a_session_without_a_project_forks_into_its_own_folder_and_a_user_folder_does_
     );
     harness.close_task(reopened.task).unwrap();
 }
+
+/// A folder gone before its task opens: refused, and nothing of the task is left.
+#[test]
+fn a_task_in_a_folder_gone_leaves_nothing() {
+    // `preflight` checks Python and the sandbox before the folder.
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let harness = open(dir.path());
+    let gone = dir.path().join("gone");
+    let error = harness
+        .create_task_in_folder(&gone, "gone-1")
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    // Refused for its folder, not for anything checked before it.
+    assert!(error.contains("dossier introuvable"), "{error}");
+    assert!(!dir.path().join("data/scratch/gone-1").exists());
+}

@@ -163,9 +163,19 @@ impl HarnessHost {
         let reset = reset::gate::machine(&reset_data_dir);
         let _opening = reset.enter()?;
         reset.attach(&reset_data_dir)?;
-        // Provider homes retain the spelling supplied by the caller. Reset alone
-        // uses canonical identity, so existing bindings and public paths stay stable.
-        let data_dir = opened_data_dir;
+        // The local API keeps the spelling supplied by the caller: the CLI derives its
+        // address from the same `--data` (a pipe name on Windows, a socket path on Unix).
+        // Everything else is absolute: a relative path handed to a child (CODEX_HOME, a
+        // catalog) would be read from the child's own folder. Given absolute, it keeps
+        // its spelling (bindings and public paths stay stable); given relative, it is
+        // resolved, since a `..` it keeps may cross a folder the sandbox hides. Reset
+        // alone uses canonical identity.
+        let api_data_dir = opened_data_dir;
+        let data_dir = match api_data_dir.is_relative() {
+            true => termorcharness_sandbox::resolve_existing(&api_data_dir)
+                .map_err(|e| e.to_string())?,
+            false => api_data_dir.clone(),
+        };
         let env = std::env::var(FLAGS_ENV).ok();
         let flags = Flags::load(&data_dir, env.as_deref(), &[]).map_err(|e| e.to_string())?;
         let hub = Arc::new(Hub::default());
@@ -202,7 +212,7 @@ impl HarnessHost {
         reset::ownership::opening(&reset_data_dir)?;
         // The back office reads the journal through it. Without it the app works the same;
         // another launch, or `termorcharness api serve`, may already hold the socket.
-        if let Err(error) = Self::start_api(&data_dir, &reset) {
+        if let Err(error) = Self::start_api(&api_data_dir, &reset) {
             eprintln!("[termorcharness] API locale non démarrée : {error}");
         }
         // The compatibility manifest online, when an address is set: nothing waits for it.
