@@ -37,8 +37,9 @@ Per platform, for the kernel:
   denied) and MCP servers wherever it lies (`TERMORCHARNESS_DATA` outside the home included), except the paths each
   profile grants beneath it (the task's scratch, the engine's own account folder, the worktrees). A task's folder and
   the `.git` git runs in are checked against it (`check_grants`), links resolved and a place to come judged where it
-  will be: beneath the data, only the task's own places (its worktree or session folder, the histories in `repos`),
-  never an account's folder, confined or not; when any part of the task runs confined (its kernel in the mode the
+  will be: beneath the data, only the task's own places (its worktree or session folder, the histories in `repos`,
+  and as a `.git` only, the case repositories `usecase` and `bench` prepare in `runs/<run>/repo`, never a task folder
+  there, so the run's canary and report beside it stay denied), never an account's folder, confined or not; when any part of the task runs confined (its kernel in the mode the
   orchestration ceiling leaves, its engine under `engine.sandbox`), nothing that is or holds the data or a system
   denied root (the homes, `/tmp`…, the user's profile on Windows). Checked before anything of a task is written
   (creation, fork, reopening, a container's `--in-place` scratch and snapshot), whenever a kernel becomes confined

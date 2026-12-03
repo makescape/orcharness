@@ -1105,6 +1105,92 @@ fn an_account_folder_is_never_a_task_folder_even_unconfined() {
         .is_empty());
 }
 
+/// `<data>/runs` holds the bench's prepared case repositories: their `.git` may be a
+/// task's Git dir, but nothing under `runs` is ever a task's folder.
+#[test]
+fn a_run_repository_is_a_git_dir_place_never_a_task_folder() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let harness = with_flags(dir.path(), &[]);
+    let run = dir.path().join("data/runs/case-1");
+    let repo = repo(&run);
+    let task = harness.create_task(&repo, "run-1", "main").unwrap();
+    assert!(task
+        .worktree
+        .path
+        .starts_with(dir.path().join("data/worktrees")));
+    harness.close_task(task).unwrap();
+
+    // A run folder, and a case repository no session works in yet, worked in place.
+    let folder = run.join("outside");
+    std::fs::create_dir_all(&folder).unwrap();
+    let other = crate::support::repo(&dir.path().join("data/runs/case-2"));
+    for (folder, id) in [(&folder, "run-folder"), (&other, "run-in-place")] {
+        let error = harness
+            .create_task_in_folder_with(folder, id, PermissionMode::Full, None)
+            .map(drop)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("jamais le dossier"), "{error}");
+        assert!(harness.journal().task_events(id).unwrap().is_empty());
+    }
+}
+
+/// A repository inside an account's folder: its `.git` is no Git-dir place, even when
+/// the task works in its own worktree.
+#[test]
+fn an_account_folder_is_never_a_task_git_dir() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let harness = with_flags(dir.path(), &["engine.sandbox=off"]);
+    let repo = repo(&dir.path().join("data/codex-home"));
+    let error = harness
+        .create_task_with(&repo, "account-git", "main", PermissionMode::Full, None)
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("jamais le dossier"), "{error}");
+    assert!(harness
+        .journal()
+        .task_events("account-git")
+        .unwrap()
+        .is_empty());
+    assert!(!dir.path().join("data/worktrees/account-git").exists());
+}
+
+/// `runs` a link to an account's folder: the case repository is judged where the link
+/// leads, and refused.
+#[cfg(unix)]
+#[test]
+fn a_runs_link_to_an_account_folder_is_refused() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let data = dir.path().join("data");
+    let harness = with_flags(dir.path(), &[]);
+    let account = data.join("codex-home");
+    std::fs::create_dir_all(&account).unwrap();
+    std::os::unix::fs::symlink(&account, data.join("runs")).unwrap();
+    let repo = repo(&data.join("runs/case-1"));
+    let error = harness
+        .create_task(&repo, "linked-run", "main")
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("jamais le dossier"), "{error}");
+    assert!(harness
+        .journal()
+        .task_events("linked-run")
+        .unwrap()
+        .is_empty());
+    assert!(!data.join("worktrees/linked-run").exists());
+}
+
 /// An empty system denied root (`/media` or `/mnt`, never written: the history lives
 /// in the data) is refused before its files are copied into a history: the
 /// homes, `/tmp` and the rest are checked at creation too, not only at launch.

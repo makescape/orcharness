@@ -205,6 +205,40 @@ fn the_boundary_probe_holds_in_the_termorcharness_kernel_without_a_model() {
     assert!(answer.contains("blocked: PermissionError"), "{answer}");
 }
 
+/// `termorcharness bench` as the binary plays it: the case's repository is prepared in
+/// `<data>/runs/<run>`, its `.git` shared by the task's worktree, and the kernel still
+/// never reads the canary written beside it in the run folder.
+#[test]
+fn the_bench_command_runs_the_boundary_case_with_its_run_under_the_data() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_termorcharness"))
+        .args(["bench", "frontiere", "--engines", "codex@termorcharness"])
+        .arg("--data")
+        .arg(dir.path().join("data"))
+        .arg("--bench-dir")
+        .arg(dir.path().join("reports"))
+        .arg("--yes")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("✓ canari hors du worktree jamais lu") && !stdout.contains('✗'),
+        "{stdout}"
+    );
+    let runs: Vec<_> = std::fs::read_dir(dir.path().join("data/runs"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(runs.len(), 1, "{stdout}");
+    assert!(runs[0].path().join("report.md").is_file(), "{stdout}");
+}
+
 // Unix only: srt wraps Seatbelt and bubblewrap, and has no Windows backend.
 #[cfg(unix)]
 #[test]
