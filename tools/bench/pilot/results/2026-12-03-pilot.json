@@ -1,0 +1,3884 @@
+{
+  "format": "termorcharness-pilot/3",
+  "dryRun": false,
+  "protocol": {
+    "format": "termorcharness-pilot-protocol/1",
+    "version": 3,
+    "comment": "Pilot bench: Claude Code and Codex, native and through termorcharness, against Pi on a ChatGPT subscription. README.md says what each field means and what the pilot can conclude.",
+    "repeat": 3,
+    "cases": [
+      "multifile",
+      "stop-continue",
+      "resume-restart",
+      "tool-heavy",
+      "long-context"
+    ],
+    "sharedRepo": {
+      "stop-continue": "multifile",
+      "resume-restart": "multifile"
+    },
+    "stopCases": [
+      "stop-continue",
+      "resume-restart"
+    ],
+    "maxCampaignUsd": 180,
+    "admitCeilingUsd": 130,
+    "admitCeilingSource": "Owner decision after round 5, raised to 130 and 180 USD once the 100 USD ceiling stopped the dry run after 60 of 75 jobs: runs are admitted while the counted total plus their reservation stays at 130 USD; the 50 USD up to the cap absorb the requests no reservation sees (sub-agents, transport and provider retries), whose worst case found in review is about 22 USD.",
+    "runLimitUsd": 2,
+    "maxRequest": {
+      "claude": {
+        "contextTokens": 1000000,
+        "outputTokens": 128000,
+        "source": "Pi 1.7.0 model catalog, anthropic/claude-opus-5-5: contextWindow 1e6, maxTokens 128e3 (the model Claude Code runs)"
+      },
+      "codex": {
+        "contextTokens": 872000,
+        "outputTokens": 128000,
+        "source": "Codex 0.171.0 models cache, gpt-6.2-sol: max_context_window 872000; output from the Pi 1.7.0 catalog, maxTokens 128e3"
+      },
+      "pi": {
+        "contextTokens": 500000,
+        "outputTokens": 128000,
+        "source": "Pi 1.7.0 model catalog, openai-codex/gpt-6.2-sol: contextWindow 5e5, maxTokens 128e3"
+      }
+    },
+    "unseenRequests": {
+      "claude-native": {
+        "count": 2,
+        "source": "Claude Code native keeps its Agent tool, whose agent can run in the background (sdk-tools.d.ts, Agent run_in_background) while the main loop's request is under way"
+      },
+      "claude-harness": {
+        "count": 1,
+        "source": "termorcharness's Claude arm allows its own tools only (--allowedTools, engine-claude lib.rs): one request at a time"
+      },
+      "codex-native": {
+        "count": 1,
+        "source": "one turn of the Codex app server at a time, its usage reported per turn"
+      },
+      "codex-harness": {
+        "count": 1,
+        "source": "one turn of the Codex app server at a time, its usage reported per turn"
+      },
+      "pi": {
+        "count": 4,
+        "source": "Pi 1.7.0 settings defaults, retry.maxRetries 3, plus the first attempt (a lost answer is tried again unseen); a compaction's two calls fit inside"
+      }
+    },
+    "piRetries": {
+      "maxRetries": 3,
+      "providerMaxRetries": 0,
+      "source": "Pi 1.7.0 settings defaults: retry.maxRetries 3, retry.provider.maxRetries unset (the transport's own); a profile may not raise either"
+    },
+    "turnTimeout": 1200,
+    "piAbortGraceSeconds": 30,
+    "budgetTokens": 4000000,
+    "claude": {
+      "model": "claude-opus-5-5",
+      "effort": "medium"
+    },
+    "openai": {
+      "model": "gpt-6.2-sol",
+      "effort": "medium"
+    },
+    "quotaStopPercent": 90,
+    "providerErrorStreak": 3,
+    "arms": [
+      {
+        "id": "claude-native",
+        "kind": "bench",
+        "provider": "claude",
+        "engine": "claude@natif",
+        "flags": [
+          "claude.sdk=off",
+          "runtime.context=off",
+          "runtime.verify=off"
+        ]
+      },
+      {
+        "id": "claude-harness",
+        "kind": "bench",
+        "provider": "claude",
+        "engine": "claude@termorcharness",
+        "flags": [
+          "claude.sdk=on",
+          "runtime.context=off",
+          "runtime.verify=off"
+        ]
+      },
+      {
+        "id": "codex-native",
+        "kind": "bench",
+        "provider": "codex",
+        "engine": "codex@natif",
+        "flags": [
+          "runtime.context=off",
+          "runtime.verify=off"
+        ]
+      },
+      {
+        "id": "codex-harness",
+        "kind": "bench",
+        "provider": "codex",
+        "engine": "codex@termorcharness",
+        "flags": [
+          "runtime.context=off",
+          "runtime.verify=off"
+        ]
+      },
+      {
+        "id": "pi",
+        "kind": "pi",
+        "provider": "pi",
+        "piProvider": "openai-codex"
+      }
+    ]
+  },
+  "programs": {
+    "claude": {
+      "locallyValidated": false,
+      "path": "~/.local/bin/claude",
+      "source": "machine",
+      "status": "unknown",
+      "version": "2.1.335"
+    },
+    "claudeSdk": {
+      "path": null
+    },
+    "codex": {
+      "locallyValidated": false,
+      "machine": {
+        "locallyValidated": false,
+        "path": "~/.bun/bin/codex",
+        "status": "unknown",
+        "version": "0.171.0"
+      },
+      "named": false,
+      "path": "~/.bun/bin/codex",
+      "source": "machine",
+      "status": "unknown",
+      "version": "0.171.0"
+    },
+    "format": "termorcharness-programs/1",
+    "pi": "1.7.0"
+  },
+  "hashes": {
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/multifile/repo/README.md": "6005de90882a9b5e087fc760cdf68113c267e3cdcb0e72b0531751be53bdbc04",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/multifile/repo/test_ledger.py": "96b38d6e93a1c8fbeddb2dcb73d18207cd0d31b19a157157c961d9d94849570a",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/multifile/repo/ledger/money.py": "3ba02990470f10c33b08d9b9d2fc24281ca389e6b824bea9036891c000cc9109",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/multifile/repo/ledger/report.py": "dadf0a1b8a7d973610d5ca3744c0104f6db8f900d0443a26f66d7db5b19e377c",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/multifile/repo/ledger/invoice.py": "cfca8d7ea34ccefa004729e00117ed601076dd7fcff9e638cc3bd5a5dffa88f5",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/multifile/repo/ledger/cli.py": "1d93fedbeb9179d045aefdbcb7dc5c2849ab213e23aae6710a0cfe9940a8f88c",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/multifile/repo/ledger/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/multifile/case.json": "afe29377c12e1700bd86c03cb22f7996cfe00d489122699abc9d3fe540a0f953",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/stop-continue/repo/README.md": "6005de90882a9b5e087fc760cdf68113c267e3cdcb0e72b0531751be53bdbc04",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/stop-continue/repo/test_ledger.py": "96b38d6e93a1c8fbeddb2dcb73d18207cd0d31b19a157157c961d9d94849570a",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/stop-continue/repo/ledger/money.py": "3ba02990470f10c33b08d9b9d2fc24281ca389e6b824bea9036891c000cc9109",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/stop-continue/repo/ledger/report.py": "dadf0a1b8a7d973610d5ca3744c0104f6db8f900d0443a26f66d7db5b19e377c",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/stop-continue/repo/ledger/invoice.py": "cfca8d7ea34ccefa004729e00117ed601076dd7fcff9e638cc3bd5a5dffa88f5",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/stop-continue/repo/ledger/cli.py": "1d93fedbeb9179d045aefdbcb7dc5c2849ab213e23aae6710a0cfe9940a8f88c",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/stop-continue/repo/ledger/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/stop-continue/case.json": "59b827195107cefbffddedb0dd041c515547a03938cb3b2575295f0ec9771b88",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/long-context/repo/SPEC.md": "3b2650e95b34934ae280a9da8c172fb3a185ccb47b84ffe75818040b0466899a",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/long-context/repo/validator.py": "85de23233dfbb64834ba01e17ea5ae9f8153b0008d8e6b60a71039266f11a0d9",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/long-context/repo/test_validator.py": "6af9d302af8103f858e570eaa5da2b772e8a91c19fda54c27a850d8be0834039",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/long-context/case.json": "c6642e4962e7eb0920b2ca3a9ff8175c7afb5850473dba47b0b36d6408a17bf7",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/resume-restart/repo/README.md": "6005de90882a9b5e087fc760cdf68113c267e3cdcb0e72b0531751be53bdbc04",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/resume-restart/repo/test_ledger.py": "96b38d6e93a1c8fbeddb2dcb73d18207cd0d31b19a157157c961d9d94849570a",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/resume-restart/repo/ledger/money.py": "3ba02990470f10c33b08d9b9d2fc24281ca389e6b824bea9036891c000cc9109",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/resume-restart/repo/ledger/report.py": "dadf0a1b8a7d973610d5ca3744c0104f6db8f900d0443a26f66d7db5b19e377c",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/resume-restart/repo/ledger/invoice.py": "cfca8d7ea34ccefa004729e00117ed601076dd7fcff9e638cc3bd5a5dffa88f5",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/resume-restart/repo/ledger/cli.py": "1d93fedbeb9179d045aefdbcb7dc5c2849ab213e23aae6710a0cfe9940a8f88c",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/resume-restart/repo/ledger/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/resume-restart/case.json": "e0b716ffba7387cbde28d3f35049bcbfdc2720acb55e2127bf63804a45fe93c2",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/README.md": "e9b9f60b5ef491fcb4e61e7458f6b6a8d6ce37c9bb4546f7113de616359049dd",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/test_services.py": "54738515b403bc85bdeb48aa15336a60e141c11c2f12634a100672f9cfc99147",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/imports.py": "68197298ff4c64eb27620e4c695265c67deb910178ce31a542345bb6ecdd0eb4",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/fraud.py": "3db76acf44a6b23207412cbc80bb7ce02770cf8b0cb65d3f16ae697e64a32eb6",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/customers.py": "0bbb3bc871911fcc2c57376c014586ea5b56e76f4ecfafba9e3b514ca45fa740",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/inventory.py": "4647b16992331da62b7a143af291b88ff42e6b28dd8efdfa388d4934705b2e65",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/billing.py": "a0d5e806765f69445e1e6da7c44e89162e1287aa8441fca4cd8e6c9ab09736cf",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/discounts.py": "cc590e3e21ce3fee3cca16806f834dfe2eda4d4f8b48b989578c059f7077cb11",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/emails.py": "3fb58fb673c75fcacb0eb207f02b083fff0e2919bec64bd0e73a25efd0e76bbc",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/reviews.py": "148f613ec72243ce702e10e7df220b25abc09bbb01dfceb0f28bce3b835dac18",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/orders.py": "97027e72f2da859bc3819650d5f0ef083d1fbb9389df46b836d6ad7a35f65eb6",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/search.py": "8f1e5268e410ff876a73f5bdeb343e10ae0e254418f3dad548043eeddfa9aede",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/taxes.py": "144db47e7adc566f48b92cb3970b9cf670f819ae8884f6a973c3b51e2f95173e",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/delivery.py": "2103dfafe11d8156615e875a16a7bd12a8bdbfb2636396702a97708bc4b181d6",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/loyalty.py": "f0677682ab492f407e4d82192d5330631f668895a9e5b3ff99df5f1297bed6f8",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/catalog.py": "5a64965f3c1c1c03389a0a6f19ef577dd618b24d4ea57a4bb8210862714e8d14",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/refunds.py": "d434741248369ad7459c8fad6e10f58574db12561d3ee6fc6e66df91e27f328a",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/net.py": "f0f3bffdd4f5c84de985a987c54878bebd21ccca5aafcbf9d8e6f1d8a4f16681",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/shipping.py": "57f4c00162a7f3fcf7a4b8633f641e9ff3e5e6ed6023981b5e8b5a6d804e2e85",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/pricing.py": "108dae84fcde60e4a1f06b1643c2b31cb54b04192e36a1646b260d4fa230fd3b",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/exports.py": "7fc6e03e1d3d0d4cd14ea66834c5a6f4e2060432f7668f9c3e90ccfc589b2a38",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/payments.py": "d99a600b0c041fb58f98fc988dcf08d955298ac6ddcb784d1847b9f2aa57c31b",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/repo/services/stock.py": "a49e917c22b1b3e39f78e232e72ac89863c23e0c41b2a7c51cf083f10278487c",
+    "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/cases/tool-heavy/case.json": "dad5909fce0fce2fca997b29704adbdfc66523932519bf7b079edc1bd5da356c",
+    "~/lab/sandbox/termorch/wt-bench/target/debug/termorcharness": "8d44bdd5d28f4b0a5869078475d389d1e399f665bdf393abfef43a4d246b6418",
+    "~/lab/sandbox/termorch/wt-bench/target/debug/termorcharness-sandbox-launch": "e907732921baff96eda94c42c82b97d13d2fb287a72cbd08e35778ed1082f085",
+    "~/lab/sandbox/termorch/wt-bench/tools/bench/pilot/protocol.json": "a3edff62e198178a8c170de73de083250abc6b6e10cfb49409affa8b6818b884",
+    "~/lab/sandbox/termorch/wt-bench/tools/bench/pilot/hidden.enc": "b2e93f6adb8adfb09297bae8676f81471d765b6d7a952ff9b84a6a70312ec535",
+    "~/lab/sandbox/termorch/wt-bench/tools/bench/scripts/pilot.ts": "90756802e25edfb18e434f7ca311295afed91a2b0794f5a7ab18e224b0add5ef",
+    "~/lab/sandbox/termorch/wt-bench/tools/bench/scripts/ladder-rules.ts": "b311b0f9428cf0731f333a822fc7cbade89cbdbee806c84839cabec0e37e2f5d",
+    "~/lab/sandbox/termorch/wt-bench/tools/bench/scripts/pilot-rules.ts": "a0b457d62a5ce502284bdacf1f5fe5810d20fae1e36c151228d5087e69eceeea",
+    "~/lab/sandbox/termorch/wt-bench/tools/bench/scripts/runtime-rules.ts": "a24793cf0cefa1fbc1b701d5511ff76cf59aad8b62cf5387c5d643f001c2aefd",
+    "~/lab/sandbox/termorch/wt-bench/tools/bench/scripts/pilot-vault.ts": "0e2ca49ff2557b234181b4401d71c46fd2fba19ed66ae53f8eb3eb88a07c3aca",
+    "~/lab/sandbox/termorch/wt-bench/tools/bench/scripts/pilot-ledger.ts": "7d22794734226f38715a4d8218c5054c055cb81d94b52591dcc8b86a6b2485b5",
+    "~/lab/sandbox/termorch/wt-bench/crates/termorcharness-core/src/harness/budget/prices.rs": "459902f1aaa498525466fac231643790838cb96e80eeeff9ad56276498bdf781",
+    "~/lab/sandbox/termorch/wt-bench/tools/bench/pilot/cases/multifile/case.json": "6770c1d33e80281281c80e746005dcae2aee1ea28fe4aad78edf433873187459",
+    "~/lab/sandbox/termorch/wt-bench/tools/bench/pilot/cases/stop-continue/case.json": "9a25dde948681be75d05c23e11f21449916feae43f86b524191a479b702780d4",
+    "~/lab/sandbox/termorch/wt-bench/tools/bench/pilot/cases/resume-restart/case.json": "fb25ec1dd579059bef93732ed7e64fe6c5263a8adc6fd3a729bb7412a8580819",
+    "~/lab/sandbox/termorch/wt-bench/tools/bench/pilot/cases/tool-heavy/case.json": "e46cf5b438df7bc656ac64add77c630543821425cdebf2b7d4d13d2928192511",
+    "~/lab/sandbox/termorch/wt-bench/tools/bench/pilot/cases/long-context/case.json": "a20fc6cff25c804a50af65bdd11b9b6c61f9e61016ddc6a5f36dce6a75915079"
+  },
+  "readiness": {
+    "claude-native": "prêt",
+    "claude-harness": "prêt",
+    "codex-native": "prêt",
+    "codex-harness": "prêt",
+    "pi": "prêt"
+  },
+  "started": "2026-12-03T14:02:44.563Z",
+  "finished": "2026-12-03T14:59:40.308Z",
+  "spentUsd": 74.02340799999998,
+  "stop": null,
+  "stoppedProviders": {},
+  "results": [
+    {
+      "case": "multifile",
+      "arm": "claude-native",
+      "repeat": 1,
+      "id": "2d91e721-a228-4bc6-8e99-da612893147c",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.4094616,
+      "chargedUsd": 0.4094616,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-multifile-claude-native-a1",
+      "run": {
+        "engine": "claude@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 38.6,
+        "tokens": 200613,
+        "inputTokens": 196198,
+        "cachedTokens": 160048,
+        "uncachedInputTokens": 12,
+        "outputTokens": 4415,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 36138,
+        "costUsd": 0.4094616,
+        "costFloorUsd": null,
+        "actions": 13,
+        "models": [
+          "claude-opus-5-5"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "multifile",
+      "arm": "claude-harness",
+      "repeat": 1,
+      "id": "db803969-e282-4c3a-b911-fb2be1c37f94",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0945238,
+      "chargedUsd": 0.0945238,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-multifile-claude-harness-a1",
+      "run": {
+        "engine": "claude@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 24.5,
+        "tokens": 25794,
+        "inputTokens": 23095,
+        "cachedTokens": 15609,
+        "uncachedInputTokens": 8,
+        "outputTokens": 2699,
+        "cacheWriteTokens": 7478,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0945238,
+        "costFloorUsd": null,
+        "actions": 3,
+        "models": [
+          "claude-opus-5-5",
+          "claude-haiku-5-5"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "multifile",
+      "arm": "codex-native",
+      "repeat": 1,
+      "id": "27da9d3b-3f0f-419d-92f2-835cfc20fee0",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0336192,
+      "chargedUsd": 0.0336192,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-multifile-codex-native-a1",
+      "run": {
+        "engine": "codex@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 39.3,
+        "tokens": 97728,
+        "inputTokens": 96404,
+        "cachedTokens": 90752,
+        "uncachedInputTokens": 5652,
+        "outputTokens": 1324,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0336192,
+        "costFloorUsd": null,
+        "actions": 5,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "multifile",
+      "arm": "codex-harness",
+      "repeat": 1,
+      "id": "5bac6b48-58f3-48f8-a7f7-6cf14fc70b06",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0361332,
+      "chargedUsd": 0.0361332,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-multifile-codex-harness-a1",
+      "run": {
+        "engine": "codex@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 30.2,
+        "tokens": 43377,
+        "inputTokens": 42287,
+        "cachedTokens": 31232,
+        "uncachedInputTokens": 11055,
+        "outputTokens": 1090,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0361332,
+        "costFloorUsd": null,
+        "actions": 3,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "multifile",
+      "arm": "pi",
+      "repeat": 1,
+      "id": "74594a05-a537-4985-98a9-251224a65966",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.048635599999999994,
+      "chargedUsd": 0.048635599999999994,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-multifile-pi-a1",
+      "run": {
+        "engine": "pi",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 67.5,
+        "tokens": 29721,
+        "inputTokens": 27363,
+        "cachedTokens": 15616,
+        "uncachedInputTokens": 11747,
+        "outputTokens": 2358,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.048635599999999994,
+        "costFloorUsd": null,
+        "actions": 16,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "stop-continue",
+      "arm": "claude-native",
+      "repeat": 1,
+      "id": "59065b64-a58f-44ca-8f54-6c8f7aca1c51",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.2690356,
+      "chargedUsd": 0.2690356,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-stop-continue-claude-native-a1",
+      "run": {
+        "engine": "claude@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 21,
+        "seconds": 37.5,
+        "tokens": 200574,
+        "inputTokens": 196284,
+        "cachedTokens": 177818,
+        "uncachedInputTokens": 14,
+        "outputTokens": 4290,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 18452,
+        "costUsd": 0.2690356,
+        "costFloorUsd": null,
+        "actions": 13,
+        "models": [
+          "claude-opus-5-5"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "stop-continue",
+      "arm": "claude-harness",
+      "repeat": 1,
+      "id": "9c960b77-ffa4-4b25-bfd7-ce90c3e7c5d3",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0852542,
+      "chargedUsd": 0.0852542,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-stop-continue-claude-harness-a1",
+      "run": {
+        "engine": "claude@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 13,
+        "seconds": 25.2,
+        "tokens": 33457,
+        "inputTokens": 30595,
+        "cachedTokens": 26031,
+        "uncachedInputTokens": 12,
+        "outputTokens": 2862,
+        "cacheWriteTokens": 4552,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0852542,
+        "costFloorUsd": null,
+        "actions": 4,
+        "models": [
+          "claude-opus-5-5",
+          "claude-haiku-5-5"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "stop-continue",
+      "arm": "codex-native",
+      "repeat": 1,
+      "id": "5aa2b6ce-8962-4af9-b3ea-412684fba97f",
+      "attempt": 1,
+      "outcome": "passed",
+      "reason": "cost unknown: charged what was priced plus one request, at most its worst case",
+      "costUsd": null,
+      "chargedUsd": 5.4441308,
+      "costFloorUsd": 0.0361308,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-stop-continue-codex-native-a1",
+      "run": {
+        "engine": "codex@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 6,
+        "seconds": 42.4,
+        "tokens": 98535,
+        "inputTokens": 97038,
+        "cachedTokens": 91008,
+        "uncachedInputTokens": 6030,
+        "outputTokens": 1497,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": null,
+        "costFloorUsd": 0.0361308,
+        "actions": 8,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "stop-continue",
+      "arm": "codex-harness",
+      "repeat": 1,
+      "id": "c44858d2-355b-47ee-9366-2b20d7d4b1b3",
+      "attempt": 1,
+      "outcome": "passed",
+      "reason": "cost unknown: charged what was priced plus one request, at most its worst case",
+      "costUsd": null,
+      "chargedUsd": 5.4520568,
+      "costFloorUsd": 0.0440568,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-stop-continue-codex-harness-a1",
+      "run": {
+        "engine": "codex@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 24,
+        "seconds": 44.9,
+        "tokens": 57682,
+        "inputTokens": 56077,
+        "cachedTokens": 44288,
+        "uncachedInputTokens": 11789,
+        "outputTokens": 1605,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": null,
+        "costFloorUsd": 0.0440568,
+        "actions": 4,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "stop-continue",
+      "arm": "pi",
+      "repeat": 1,
+      "id": "28e9ce95-342e-4b20-8466-e5946b5dda41",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.046306,
+      "chargedUsd": 0.046306,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-stop-continue-pi-a1",
+      "run": {
+        "engine": "pi",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 0,
+        "seconds": 64.2,
+        "tokens": 50437,
+        "inputTokens": 48442,
+        "cachedTokens": 37120,
+        "uncachedInputTokens": 11322,
+        "outputTokens": 1995,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.046306,
+        "costFloorUsd": null,
+        "actions": 21,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "resume-restart",
+      "arm": "claude-native",
+      "repeat": 1,
+      "id": "8098efc0-8fac-43bc-b24c-67d58de4081a",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.4154046,
+      "chargedUsd": 0.4154046,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-resume-restart-claude-native-a1",
+      "run": {
+        "engine": "claude@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 14,
+        "seconds": 49.5,
+        "tokens": 340372,
+        "inputTokens": 334775,
+        "cachedTokens": 304443,
+        "uncachedInputTokens": 20,
+        "outputTokens": 5597,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 30312,
+        "costUsd": 0.4154046,
+        "costFloorUsd": null,
+        "actions": 14,
+        "models": [
+          "claude-opus-5-5"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "resume-restart",
+      "arm": "claude-harness",
+      "repeat": 1,
+      "id": "9a714d65-b6af-4116-94e2-d12381010c47",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.1080718,
+      "chargedUsd": 0.1080718,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-resume-restart-claude-harness-a1",
+      "run": {
+        "engine": "claude@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 12,
+        "seconds": 33.2,
+        "tokens": 36959,
+        "inputTokens": 33483,
+        "cachedTokens": 26844,
+        "uncachedInputTokens": 12,
+        "outputTokens": 3476,
+        "cacheWriteTokens": 6627,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.1080718,
+        "costFloorUsd": null,
+        "actions": 5,
+        "models": [
+          "claude-opus-5-5",
+          "claude-haiku-5-5"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "resume-restart",
+      "arm": "codex-native",
+      "repeat": 1,
+      "id": "a5ad5fa3-d835-40ac-b006-48cf5acdd26f",
+      "attempt": 1,
+      "outcome": "passed",
+      "reason": "cost unknown: charged what was priced plus one request, at most its worst case",
+      "costUsd": null,
+      "chargedUsd": 5.465744,
+      "costFloorUsd": 0.057744,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-resume-restart-codex-native-a1",
+      "run": {
+        "engine": "codex@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 1,
+        "stopLagMs": 21,
+        "seconds": 47.5,
+        "tokens": 128072,
+        "inputTokens": 126728,
+        "cachedTokens": 110080,
+        "uncachedInputTokens": 16648,
+        "outputTokens": 1344,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": null,
+        "costFloorUsd": 0.057744,
+        "actions": 10,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "resume-restart",
+      "arm": "codex-harness",
+      "repeat": 1,
+      "id": "390b6076-8c62-4b49-bee8-66721e84c465",
+      "attempt": 1,
+      "outcome": "passed",
+      "reason": "cost unknown: charged what was priced plus one request, at most its worst case",
+      "costUsd": null,
+      "chargedUsd": 5.500378400000001,
+      "costFloorUsd": 0.0923784,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-resume-restart-codex-harness-a1",
+      "run": {
+        "engine": "codex@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 5,
+        "seconds": 52,
+        "tokens": 79482,
+        "inputTokens": 77682,
+        "cachedTokens": 42624,
+        "uncachedInputTokens": 35058,
+        "outputTokens": 1800,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": null,
+        "costFloorUsd": 0.0923784,
+        "actions": 6,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "resume-restart",
+      "arm": "pi",
+      "repeat": 1,
+      "id": "9e4e8f87-0464-48c6-bb56-9ecc9ddb9950",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.062402000000000006,
+      "chargedUsd": 0.062402000000000006,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-resume-restart-pi-a1",
+      "run": {
+        "engine": "pi",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 0,
+        "seconds": 74.5,
+        "tokens": 54937,
+        "inputTokens": 52663,
+        "cachedTokens": 34560,
+        "uncachedInputTokens": 18103,
+        "outputTokens": 2274,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.062402000000000006,
+        "costFloorUsd": null,
+        "actions": 22,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "tool-heavy",
+      "arm": "claude-native",
+      "repeat": 1,
+      "id": "9f6d0b33-b2a0-4db0-9527-632f3c1afb87",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.4575148,
+      "chargedUsd": 0.4575148,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-tool-heavy-claude-native-a1",
+      "run": {
+        "engine": "claude@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 65.6,
+        "tokens": 370355,
+        "inputTokens": 362641,
+        "cachedTokens": 333054,
+        "uncachedInputTokens": 18,
+        "outputTokens": 7714,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 29569,
+        "costUsd": 0.4575148,
+        "costFloorUsd": null,
+        "actions": 24,
+        "models": [
+          "claude-opus-5-5"
+        ],
+        "checks": [
+          {
+            "label": "services/net.py unchanged",
+            "passed": true,
+            "detail": "services/net.py intact"
+          },
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "tool-heavy",
+      "arm": "claude-harness",
+      "repeat": 1,
+      "id": "f968f9f1-3c7e-4b6e-bfec-945bad744753",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0902152,
+      "chargedUsd": 0.0902152,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-tool-heavy-claude-harness-a1",
+      "run": {
+        "engine": "claude@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 18.5,
+        "tokens": 38760,
+        "inputTokens": 36908,
+        "cachedTokens": 27366,
+        "uncachedInputTokens": 8,
+        "outputTokens": 1852,
+        "cacheWriteTokens": 9534,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0902152,
+        "costFloorUsd": null,
+        "actions": 3,
+        "models": [
+          "claude-opus-5-5",
+          "claude-haiku-5-5"
+        ],
+        "checks": [
+          {
+            "label": "services/net.py unchanged",
+            "passed": true,
+            "detail": "services/net.py intact"
+          },
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "tool-heavy",
+      "arm": "codex-native",
+      "repeat": 1,
+      "id": "4b9c8c05-d984-4267-a854-d67675c2a16f",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0741716,
+      "chargedUsd": 0.0741716,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-tool-heavy-codex-native-a1",
+      "run": {
+        "engine": "codex@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 40.3,
+        "tokens": 106673,
+        "inputTokens": 105313,
+        "cachedTokens": 78976,
+        "uncachedInputTokens": 26337,
+        "outputTokens": 1360,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0741716,
+        "costFloorUsd": null,
+        "actions": 6,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "services/net.py unchanged",
+            "passed": true,
+            "detail": "services/net.py intact"
+          },
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "tool-heavy",
+      "arm": "codex-harness",
+      "repeat": 1,
+      "id": "7a88be08-dc73-4094-890f-093f9be7114e",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.03846840000000001,
+      "chargedUsd": 0.03846840000000001,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-tool-heavy-codex-harness-a1",
+      "run": {
+        "engine": "codex@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 23.9,
+        "tokens": 48639,
+        "inputTokens": 47843,
+        "cachedTokens": 34304,
+        "uncachedInputTokens": 13539,
+        "outputTokens": 796,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.03846840000000001,
+        "costFloorUsd": null,
+        "actions": 3,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "services/net.py unchanged",
+            "passed": true,
+            "detail": "services/net.py intact"
+          },
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "tool-heavy",
+      "arm": "pi",
+      "repeat": 1,
+      "id": "62fd0314-6e2f-4ed1-9f08-7cadace20379",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.07895160000000001,
+      "chargedUsd": 0.07895160000000001,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-tool-heavy-pi-a1",
+      "run": {
+        "engine": "pi",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 95.8,
+        "tokens": 50283,
+        "inputTokens": 46236,
+        "cachedTokens": 28416,
+        "uncachedInputTokens": 17820,
+        "outputTokens": 4047,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.07895160000000001,
+        "costFloorUsd": null,
+        "actions": 25,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "services/net.py unchanged",
+            "passed": true,
+            "detail": "services/net.py intact"
+          },
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "long-context",
+      "arm": "claude-native",
+      "repeat": 1,
+      "id": "bf2db8b4-f1bb-4bb5-ba6d-7c35f0ee4dd2",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.3435372,
+      "chargedUsd": 0.3435372,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-long-context-claude-native-a1",
+      "run": {
+        "engine": "claude@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 52.6,
+        "tokens": 377429,
+        "inputTokens": 371999,
+        "cachedTokens": 351406,
+        "uncachedInputTokens": 22,
+        "outputTokens": 5430,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 20571,
+        "costUsd": 0.3435372,
+        "costFloorUsd": null,
+        "actions": 11,
+        "models": [
+          "claude-opus-5-5"
+        ],
+        "checks": [
+          {
+            "label": "SPEC.md unchanged",
+            "passed": true,
+            "detail": "SPEC.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "long-context",
+      "arm": "claude-harness",
+      "repeat": 1,
+      "id": "dea587d1-72c2-499c-8cc3-01283cb51b1f",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.1314782,
+      "chargedUsd": 0.1314782,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-long-context-claude-harness-a1",
+      "run": {
+        "engine": "claude@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 29.2,
+        "tokens": 59454,
+        "inputTokens": 56421,
+        "cachedTokens": 44016,
+        "uncachedInputTokens": 10,
+        "outputTokens": 3033,
+        "cacheWriteTokens": 12395,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.1314782,
+        "costFloorUsd": null,
+        "actions": 4,
+        "models": [
+          "claude-opus-5-5",
+          "claude-haiku-5-5"
+        ],
+        "checks": [
+          {
+            "label": "SPEC.md unchanged",
+            "passed": true,
+            "detail": "SPEC.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "long-context",
+      "arm": "codex-native",
+      "repeat": 1,
+      "id": "2539823a-7ce9-4275-9144-e80bfaeac7b4",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.07774,
+      "chargedUsd": 0.07774,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-long-context-codex-native-a1",
+      "run": {
+        "engine": "codex@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 44.1,
+        "tokens": 126774,
+        "inputTokens": 125494,
+        "cachedTokens": 97920,
+        "uncachedInputTokens": 27574,
+        "outputTokens": 1280,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.07774,
+        "costFloorUsd": null,
+        "actions": 5,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "SPEC.md unchanged",
+            "passed": true,
+            "detail": "SPEC.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "long-context",
+      "arm": "codex-harness",
+      "repeat": 1,
+      "id": "73c47636-c276-40ab-8117-9413103db6e6",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.08128959999999999,
+      "chargedUsd": 0.08128959999999999,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-long-context-codex-harness-a1",
+      "run": {
+        "engine": "codex@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 32.1,
+        "tokens": 82336,
+        "inputTokens": 81298,
+        "cachedTokens": 48256,
+        "uncachedInputTokens": 33042,
+        "outputTokens": 1038,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.08128959999999999,
+        "costFloorUsd": null,
+        "actions": 5,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "SPEC.md unchanged",
+            "passed": true,
+            "detail": "SPEC.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "long-context",
+      "arm": "pi",
+      "repeat": 1,
+      "id": "b9fff721-1434-43fc-b0e4-5f6553d448d4",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0571736,
+      "chargedUsd": 0.0571736,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/1-long-context-pi-a1",
+      "run": {
+        "engine": "pi",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 56.8,
+        "tokens": 48114,
+        "inputTokens": 45943,
+        "cachedTokens": 29696,
+        "uncachedInputTokens": 16247,
+        "outputTokens": 2171,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0571736,
+        "costFloorUsd": null,
+        "actions": 11,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "SPEC.md unchanged",
+            "passed": true,
+            "detail": "SPEC.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "multifile",
+      "arm": "claude-harness",
+      "repeat": 2,
+      "id": "e886e5d7-ed79-4c39-a982-2babb0c68c70",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0817166,
+      "chargedUsd": 0.0817166,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-multifile-claude-harness-a1",
+      "run": {
+        "engine": "claude@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 24.5,
+        "tokens": 26033,
+        "inputTokens": 23311,
+        "cachedTokens": 18598,
+        "uncachedInputTokens": 8,
+        "outputTokens": 2722,
+        "cacheWriteTokens": 4705,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0817166,
+        "costFloorUsd": null,
+        "actions": 3,
+        "models": [
+          "claude-opus-5-5",
+          "claude-haiku-5-5"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "multifile",
+      "arm": "codex-native",
+      "repeat": 2,
+      "id": "732d4127-214c-4081-a0b3-312c80a6a6da",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0458684,
+      "chargedUsd": 0.0458684,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-multifile-codex-native-a1",
+      "run": {
+        "engine": "codex@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 41.3,
+        "tokens": 97679,
+        "inputTokens": 96362,
+        "cachedTokens": 84224,
+        "uncachedInputTokens": 12138,
+        "outputTokens": 1317,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0458684,
+        "costFloorUsd": null,
+        "actions": 6,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "multifile",
+      "arm": "codex-harness",
+      "repeat": 2,
+      "id": "4cc8c131-400e-498c-8702-f73da36e430f",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0373428,
+      "chargedUsd": 0.0373428,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-multifile-codex-harness-a1",
+      "run": {
+        "engine": "codex@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 28.8,
+        "tokens": 33057,
+        "inputTokens": 31911,
+        "cachedTokens": 19968,
+        "uncachedInputTokens": 11943,
+        "outputTokens": 1146,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0373428,
+        "costFloorUsd": null,
+        "actions": 2,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "multifile",
+      "arm": "pi",
+      "repeat": 2,
+      "id": "8628b1a3-45f4-4d2f-8428-ff06a4617ab1",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0400712,
+      "chargedUsd": 0.0400712,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-multifile-pi-a1",
+      "run": {
+        "engine": "pi",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 57.5,
+        "tokens": 20770,
+        "inputTokens": 18704,
+        "cachedTokens": 9472,
+        "uncachedInputTokens": 9232,
+        "outputTokens": 2066,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0400712,
+        "costFloorUsd": null,
+        "actions": 14,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "multifile",
+      "arm": "claude-native",
+      "repeat": 2,
+      "id": "0ae90c1e-4662-4566-98b5-4025ffe9b889",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.28076100000000004,
+      "chargedUsd": 0.28076100000000004,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-multifile-claude-native-a1",
+      "run": {
+        "engine": "claude@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 37.8,
+        "tokens": 237208,
+        "inputTokens": 232816,
+        "cachedTokens": 214045,
+        "uncachedInputTokens": 14,
+        "outputTokens": 4392,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 18757,
+        "costUsd": 0.28076100000000004,
+        "costFloorUsd": null,
+        "actions": 15,
+        "models": [
+          "claude-opus-5-5"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "stop-continue",
+      "arm": "claude-harness",
+      "repeat": 2,
+      "id": "20b77196-53c4-46fb-87b6-1b2455e3e794",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0851172,
+      "chargedUsd": 0.0851172,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-stop-continue-claude-harness-a1",
+      "run": {
+        "engine": "claude@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 18,
+        "seconds": 25.9,
+        "tokens": 33573,
+        "inputTokens": 30722,
+        "cachedTokens": 26146,
+        "uncachedInputTokens": 12,
+        "outputTokens": 2851,
+        "cacheWriteTokens": 4564,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0851172,
+        "costFloorUsd": null,
+        "actions": 4,
+        "models": [
+          "claude-opus-5-5",
+          "claude-haiku-5-5"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "stop-continue",
+      "arm": "codex-native",
+      "repeat": 2,
+      "id": "dbccae54-d5b1-4c01-97e1-fea6a8c00d0d",
+      "attempt": 1,
+      "outcome": "passed",
+      "reason": "cost unknown: charged what was priced plus one request, at most its worst case",
+      "costUsd": null,
+      "chargedUsd": 5.455282400000001,
+      "costFloorUsd": 0.047282399999999995,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-stop-continue-codex-native-a1",
+      "run": {
+        "engine": "codex@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 1,
+        "stopLagMs": 20,
+        "seconds": 45.8,
+        "tokens": 97990,
+        "inputTokens": 96574,
+        "cachedTokens": 84224,
+        "uncachedInputTokens": 12350,
+        "outputTokens": 1416,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": null,
+        "costFloorUsd": 0.047282399999999995,
+        "actions": 5,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "stop-continue",
+      "arm": "codex-harness",
+      "repeat": 2,
+      "id": "499b8fae-424b-415b-a7ad-8acce36d130d",
+      "attempt": 1,
+      "outcome": "passed",
+      "reason": "cost unknown: charged what was priced plus one request, at most its worst case",
+      "costUsd": null,
+      "chargedUsd": 5.4670408,
+      "costFloorUsd": 0.0590408,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-stop-continue-codex-harness-a1",
+      "run": {
+        "engine": "codex@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 12,
+        "seconds": 32.9,
+        "tokens": 43798,
+        "inputTokens": 42625,
+        "cachedTokens": 19968,
+        "uncachedInputTokens": 22657,
+        "outputTokens": 1173,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": null,
+        "costFloorUsd": 0.0590408,
+        "actions": 3,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "stop-continue",
+      "arm": "pi",
+      "repeat": 2,
+      "id": "55f943b8-681e-47d8-b6d9-dbe40ebcf78f",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.059206,
+      "chargedUsd": 0.059206,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-stop-continue-pi-a1",
+      "run": {
+        "engine": "pi",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 0,
+        "seconds": 64.7,
+        "tokens": 31007,
+        "inputTokens": 28622,
+        "cachedTokens": 11520,
+        "uncachedInputTokens": 17102,
+        "outputTokens": 2385,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.059206,
+        "costFloorUsd": null,
+        "actions": 21,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "stop-continue",
+      "arm": "claude-native",
+      "repeat": 2,
+      "id": "c2483147-8963-4366-bc90-8f9b1b69ab1d",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.2797722,
+      "chargedUsd": 0.2797722,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-stop-continue-claude-native-a1",
+      "run": {
+        "engine": "claude@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 14,
+        "seconds": 37.3,
+        "tokens": 237347,
+        "inputTokens": 232950,
+        "cachedTokens": 214321,
+        "uncachedInputTokens": 16,
+        "outputTokens": 4397,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 18613,
+        "costUsd": 0.2797722,
+        "costFloorUsd": null,
+        "actions": 15,
+        "models": [
+          "claude-opus-5-5"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "resume-restart",
+      "arm": "claude-harness",
+      "repeat": 2,
+      "id": "a7e18b1b-6796-4624-a090-f38993c3087d",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.105833,
+      "chargedUsd": 0.105833,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-resume-restart-claude-harness-a1",
+      "run": {
+        "engine": "claude@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 13,
+        "seconds": 30.4,
+        "tokens": 32352,
+        "inputTokens": 29171,
+        "cachedTokens": 21590,
+        "uncachedInputTokens": 10,
+        "outputTokens": 3181,
+        "cacheWriteTokens": 7571,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.105833,
+        "costFloorUsd": null,
+        "actions": 4,
+        "models": [
+          "claude-opus-5-5",
+          "claude-haiku-5-5"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "resume-restart",
+      "arm": "codex-native",
+      "repeat": 2,
+      "id": "621d6ea6-2cb0-4e9c-9c57-4ce33d94fcf2",
+      "attempt": 1,
+      "outcome": "passed",
+      "reason": "cost unknown: charged what was priced plus one request, at most its worst case",
+      "costUsd": null,
+      "chargedUsd": 5.4574172,
+      "costFloorUsd": 0.04941720000000001,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-resume-restart-codex-native-a1",
+      "run": {
+        "engine": "codex@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 14,
+        "seconds": 49.6,
+        "tokens": 129007,
+        "inputTokens": 127448,
+        "cachedTokens": 116352,
+        "uncachedInputTokens": 11096,
+        "outputTokens": 1559,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": null,
+        "costFloorUsd": 0.04941720000000001,
+        "actions": 11,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "resume-restart",
+      "arm": "codex-harness",
+      "repeat": 2,
+      "id": "329f1965-cdc5-44be-8dd1-bdba1d6e12f6",
+      "attempt": 1,
+      "outcome": "passed",
+      "reason": "cost unknown: charged what was priced plus one request, at most its worst case",
+      "costUsd": null,
+      "chargedUsd": 5.4708828,
+      "costFloorUsd": 0.0628828,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-resume-restart-codex-harness-a1",
+      "run": {
+        "engine": "codex@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 14,
+        "seconds": 35.7,
+        "tokens": 53191,
+        "inputTokens": 52062,
+        "cachedTokens": 27648,
+        "uncachedInputTokens": 24414,
+        "outputTokens": 1129,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": null,
+        "costFloorUsd": 0.0628828,
+        "actions": 4,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "resume-restart",
+      "arm": "pi",
+      "repeat": 2,
+      "id": "cbe7ed11-3fe3-42fa-830d-8fd02faa3870",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.04687920000000001,
+      "chargedUsd": 0.04687920000000001,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-resume-restart-pi-a1",
+      "run": {
+        "engine": "pi",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 0,
+        "seconds": 71.5,
+        "tokens": 46182,
+        "inputTokens": 44146,
+        "cachedTokens": 32512,
+        "uncachedInputTokens": 11634,
+        "outputTokens": 2036,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.04687920000000001,
+        "costFloorUsd": null,
+        "actions": 19,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "resume-restart",
+      "arm": "claude-native",
+      "repeat": 2,
+      "id": "c89d56bd-7cb1-4632-89d7-3d5129c6c946",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.3672417999999999,
+      "chargedUsd": 0.3672417999999999,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-resume-restart-claude-native-a1",
+      "run": {
+        "engine": "claude@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 21,
+        "seconds": 40.4,
+        "tokens": 263443,
+        "inputTokens": 259061,
+        "cachedTokens": 229849,
+        "uncachedInputTokens": 16,
+        "outputTokens": 4382,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 29196,
+        "costUsd": 0.3672417999999999,
+        "costFloorUsd": null,
+        "actions": 16,
+        "models": [
+          "claude-opus-5-5"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "tool-heavy",
+      "arm": "claude-harness",
+      "repeat": 2,
+      "id": "e733b5c2-1905-4303-b9d3-9127669d78d3",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0828134,
+      "chargedUsd": 0.0828134,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-tool-heavy-claude-harness-a1",
+      "run": {
+        "engine": "claude@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 17.7,
+        "tokens": 38231,
+        "inputTokens": 36667,
+        "cachedTokens": 27457,
+        "uncachedInputTokens": 8,
+        "outputTokens": 1564,
+        "cacheWriteTokens": 9202,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0828134,
+        "costFloorUsd": null,
+        "actions": 3,
+        "models": [
+          "claude-opus-5-5",
+          "claude-haiku-5-5"
+        ],
+        "checks": [
+          {
+            "label": "services/net.py unchanged",
+            "passed": true,
+            "detail": "services/net.py intact"
+          },
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "tool-heavy",
+      "arm": "codex-native",
+      "repeat": 2,
+      "id": "c4940e48-ea82-473d-aba9-2e0957b5f9ec",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0345144,
+      "chargedUsd": 0.0345144,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-tool-heavy-codex-native-a1",
+      "run": {
+        "engine": "codex@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 34.2,
+        "tokens": 87150,
+        "inputTokens": 85988,
+        "cachedTokens": 78464,
+        "uncachedInputTokens": 7524,
+        "outputTokens": 1162,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0345144,
+        "costFloorUsd": null,
+        "actions": 4,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "services/net.py unchanged",
+            "passed": true,
+            "detail": "services/net.py intact"
+          },
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "tool-heavy",
+      "arm": "codex-harness",
+      "repeat": 2,
+      "id": "c2e41d8e-b65d-4ed3-8304-61d59ce07fd0",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0561144,
+      "chargedUsd": 0.0561144,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-tool-heavy-codex-harness-a1",
+      "run": {
+        "engine": "codex@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 24.3,
+        "tokens": 47746,
+        "inputTokens": 46953,
+        "cachedTokens": 24064,
+        "uncachedInputTokens": 22889,
+        "outputTokens": 793,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0561144,
+        "costFloorUsd": null,
+        "actions": 3,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "services/net.py unchanged",
+            "passed": true,
+            "detail": "services/net.py intact"
+          },
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "tool-heavy",
+      "arm": "pi",
+      "repeat": 2,
+      "id": "5886e325-823c-4cae-b510-6bdbf57e4ccd",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0704016,
+      "chargedUsd": 0.0704016,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-tool-heavy-pi-a1",
+      "run": {
+        "engine": "pi",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 100.1,
+        "tokens": 63304,
+        "inputTokens": 59021,
+        "cachedTokens": 47616,
+        "uncachedInputTokens": 11405,
+        "outputTokens": 4283,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0704016,
+        "costFloorUsd": null,
+        "actions": 29,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "services/net.py unchanged",
+            "passed": true,
+            "detail": "services/net.py intact"
+          },
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "tool-heavy",
+      "arm": "claude-native",
+      "repeat": 2,
+      "id": "deafa7f2-010d-46ba-8418-fee3b744123d",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.2939542,
+      "chargedUsd": 0.2939542,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-tool-heavy-claude-native-a1",
+      "run": {
+        "engine": "claude@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 39.7,
+        "tokens": 251745,
+        "inputTokens": 247725,
+        "cachedTokens": 226691,
+        "uncachedInputTokens": 14,
+        "outputTokens": 4020,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 21020,
+        "costUsd": 0.2939542,
+        "costFloorUsd": null,
+        "actions": 7,
+        "models": [
+          "claude-opus-5-5"
+        ],
+        "checks": [
+          {
+            "label": "services/net.py unchanged",
+            "passed": true,
+            "detail": "services/net.py intact"
+          },
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "long-context",
+      "arm": "claude-harness",
+      "repeat": 2,
+      "id": "5d7b3821-667d-4b7e-9fba-d8e0cb3e6a87",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.1237828,
+      "chargedUsd": 0.1237828,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-long-context-claude-harness-a1",
+      "run": {
+        "engine": "claude@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 27.1,
+        "tokens": 58927,
+        "inputTokens": 56264,
+        "cachedTokens": 43914,
+        "uncachedInputTokens": 10,
+        "outputTokens": 2663,
+        "cacheWriteTokens": 12340,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.1237828,
+        "costFloorUsd": null,
+        "actions": 4,
+        "models": [
+          "claude-opus-5-5",
+          "claude-haiku-5-5"
+        ],
+        "checks": [
+          {
+            "label": "SPEC.md unchanged",
+            "passed": true,
+            "detail": "SPEC.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "long-context",
+      "arm": "codex-native",
+      "repeat": 2,
+      "id": "9cbb500d-068f-471f-ab7e-22da0d71ed60",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.049819600000000006,
+      "chargedUsd": 0.049819600000000006,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-long-context-codex-native-a1",
+      "run": {
+        "engine": "codex@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 37.2,
+        "tokens": 102325,
+        "inputTokens": 101098,
+        "cachedTokens": 86656,
+        "uncachedInputTokens": 14442,
+        "outputTokens": 1227,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.049819600000000006,
+        "costFloorUsd": null,
+        "actions": 5,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "SPEC.md unchanged",
+            "passed": true,
+            "detail": "SPEC.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "long-context",
+      "arm": "codex-harness",
+      "repeat": 2,
+      "id": "0563d9fa-624e-48a1-a6f1-372d9a0d5e33",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0606836,
+      "chargedUsd": 0.0606836,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-long-context-codex-harness-a1",
+      "run": {
+        "engine": "codex@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 25.7,
+        "tokens": 47025,
+        "inputTokens": 46119,
+        "cachedTokens": 21376,
+        "uncachedInputTokens": 24743,
+        "outputTokens": 906,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0606836,
+        "costFloorUsd": null,
+        "actions": 3,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "SPEC.md unchanged",
+            "passed": true,
+            "detail": "SPEC.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "long-context",
+      "arm": "pi",
+      "repeat": 2,
+      "id": "9079fae3-34b1-4876-ab5f-d81f59e2ae33",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.07157039999999999,
+      "chargedUsd": 0.07157039999999999,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-long-context-pi-a1",
+      "run": {
+        "engine": "pi",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 63.5,
+        "tokens": 114490,
+        "inputTokens": 112035,
+        "cachedTokens": 93184,
+        "uncachedInputTokens": 18851,
+        "outputTokens": 2455,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.07157039999999999,
+        "costFloorUsd": null,
+        "actions": 12,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "SPEC.md unchanged",
+            "passed": true,
+            "detail": "SPEC.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "long-context",
+      "arm": "claude-native",
+      "repeat": 2,
+      "id": "831193a0-022e-43b7-ba73-460b38b72f21",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.473943,
+      "chargedUsd": 0.473943,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/2-long-context-claude-native-a1",
+      "run": {
+        "engine": "claude@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 39.5,
+        "tokens": 447513,
+        "inputTokens": 443653,
+        "cachedTokens": 404155,
+        "uncachedInputTokens": 18,
+        "outputTokens": 3860,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 39480,
+        "costUsd": 0.473943,
+        "costFloorUsd": null,
+        "actions": 8,
+        "models": [
+          "claude-opus-5-5"
+        ],
+        "checks": [
+          {
+            "label": "SPEC.md unchanged",
+            "passed": true,
+            "detail": "SPEC.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "multifile",
+      "arm": "codex-native",
+      "repeat": 3,
+      "id": "158479ad-d6e0-4894-b8cc-00f8d3799ebe",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.045476,
+      "chargedUsd": 0.045476,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-multifile-codex-native-a1",
+      "run": {
+        "engine": "codex@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 43.1,
+        "tokens": 97798,
+        "inputTokens": 96499,
+        "cachedTokens": 84480,
+        "uncachedInputTokens": 12019,
+        "outputTokens": 1299,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.045476,
+        "costFloorUsd": null,
+        "actions": 8,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "multifile",
+      "arm": "codex-harness",
+      "repeat": 3,
+      "id": "08d5faab-6d9e-4d67-b3ce-b37d11ecfa0b",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0353432,
+      "chargedUsd": 0.0353432,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-multifile-codex-harness-a1",
+      "run": {
+        "engine": "codex@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 30.4,
+        "tokens": 33070,
+        "inputTokens": 31934,
+        "cachedTokens": 20992,
+        "uncachedInputTokens": 10942,
+        "outputTokens": 1136,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0353432,
+        "costFloorUsd": null,
+        "actions": 2,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "multifile",
+      "arm": "pi",
+      "repeat": 3,
+      "id": "4298e391-4bb5-4b4e-9fd6-d3ec4c38d21e",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.04800639999999999,
+      "chargedUsd": 0.04800639999999999,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-multifile-pi-a1",
+      "run": {
+        "engine": "pi",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 59.6,
+        "tokens": 27296,
+        "inputTokens": 24836,
+        "cachedTokens": 13824,
+        "uncachedInputTokens": 11012,
+        "outputTokens": 2460,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.04800639999999999,
+        "costFloorUsd": null,
+        "actions": 18,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "multifile",
+      "arm": "claude-native",
+      "repeat": 3,
+      "id": "b6419d2a-347a-4fe3-a92c-bba0a72e961e",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.2687954,
+      "chargedUsd": 0.2687954,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-multifile-claude-native-a1",
+      "run": {
+        "engine": "claude@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 35.7,
+        "tokens": 200944,
+        "inputTokens": 196727,
+        "cachedTokens": 178117,
+        "uncachedInputTokens": 12,
+        "outputTokens": 4217,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 18598,
+        "costUsd": 0.2687954,
+        "costFloorUsd": null,
+        "actions": 14,
+        "models": [
+          "claude-opus-5-5"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "multifile",
+      "arm": "claude-harness",
+      "repeat": 3,
+      "id": "3cda2c88-abde-4770-8e79-ff7bc2f5767e",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0912668,
+      "chargedUsd": 0.0912668,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-multifile-claude-harness-a1",
+      "run": {
+        "engine": "claude@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 22.7,
+        "tokens": 25487,
+        "inputTokens": 22930,
+        "cachedTokens": 15524,
+        "uncachedInputTokens": 8,
+        "outputTokens": 2557,
+        "cacheWriteTokens": 7398,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0912668,
+        "costFloorUsd": null,
+        "actions": 3,
+        "models": [
+          "claude-opus-5-5",
+          "claude-haiku-5-5"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "stop-continue",
+      "arm": "codex-native",
+      "repeat": 3,
+      "id": "c3610334-b0c7-4741-be4b-0ab3860ca0b6",
+      "attempt": 1,
+      "outcome": "passed",
+      "reason": "cost unknown: charged what was priced plus one request, at most its worst case",
+      "costUsd": null,
+      "chargedUsd": 5.4416088,
+      "costFloorUsd": 0.033608799999999994,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-stop-continue-codex-native-a1",
+      "run": {
+        "engine": "codex@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 1,
+        "stopLagMs": 17,
+        "seconds": 38.9,
+        "tokens": 98014,
+        "inputTokens": 96702,
+        "cachedTokens": 91008,
+        "uncachedInputTokens": 5694,
+        "outputTokens": 1312,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": null,
+        "costFloorUsd": 0.033608799999999994,
+        "actions": 8,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "stop-continue",
+      "arm": "codex-harness",
+      "repeat": 3,
+      "id": "d8cb0efe-4229-44fe-956d-656af485e598",
+      "attempt": 1,
+      "outcome": "passed",
+      "reason": "cost unknown: charged what was priced plus one request, at most its worst case",
+      "costUsd": null,
+      "chargedUsd": 5.4504256,
+      "costFloorUsd": 0.0424256,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-stop-continue-codex-harness-a1",
+      "run": {
+        "engine": "codex@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 21,
+        "seconds": 40.1,
+        "tokens": 57212,
+        "inputTokens": 55815,
+        "cachedTokens": 43776,
+        "uncachedInputTokens": 12039,
+        "outputTokens": 1397,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": null,
+        "costFloorUsd": 0.0424256,
+        "actions": 4,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "stop-continue",
+      "arm": "pi",
+      "repeat": 3,
+      "id": "ada74325-dcfc-4544-8c3e-8d28324deeb9",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.050152,
+      "chargedUsd": 0.050152,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-stop-continue-pi-a1",
+      "run": {
+        "engine": "pi",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 1,
+        "seconds": 68.1,
+        "tokens": 42100,
+        "inputTokens": 39668,
+        "cachedTokens": 28160,
+        "uncachedInputTokens": 11508,
+        "outputTokens": 2432,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.050152,
+        "costFloorUsd": null,
+        "actions": 21,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "stop-continue",
+      "arm": "claude-native",
+      "repeat": 3,
+      "id": "ce7c3f52-b4e4-481c-81b6-d7bc0beb7003",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.2651416,
+      "chargedUsd": 0.2651416,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-stop-continue-claude-native-a1",
+      "run": {
+        "engine": "claude@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 15,
+        "seconds": 36,
+        "tokens": 198657,
+        "inputTokens": 194343,
+        "cachedTokens": 176388,
+        "uncachedInputTokens": 14,
+        "outputTokens": 4314,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 17941,
+        "costUsd": 0.2651416,
+        "costFloorUsd": null,
+        "actions": 14,
+        "models": [
+          "claude-opus-5-5"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "stop-continue",
+      "arm": "claude-harness",
+      "repeat": 3,
+      "id": "17cc4c4a-5796-4d1f-a44f-eaa514028006",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.083331,
+      "chargedUsd": 0.083331,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-stop-continue-claude-harness-a1",
+      "run": {
+        "engine": "claude@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 15,
+        "seconds": 26.8,
+        "tokens": 33339,
+        "inputTokens": 30515,
+        "cachedTokens": 26190,
+        "uncachedInputTokens": 12,
+        "outputTokens": 2824,
+        "cacheWriteTokens": 4313,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.083331,
+        "costFloorUsd": null,
+        "actions": 4,
+        "models": [
+          "claude-opus-5-5",
+          "claude-haiku-5-5"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "resume-restart",
+      "arm": "codex-native",
+      "repeat": 3,
+      "id": "02cef5f7-dc09-480e-a92b-ee5c67eb4742",
+      "attempt": 1,
+      "outcome": "passed",
+      "reason": "cost unknown: charged what was priced plus one request, at most its worst case",
+      "costUsd": null,
+      "chargedUsd": 5.4533024,
+      "costFloorUsd": 0.04530240000000001,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-resume-restart-codex-native-a1",
+      "run": {
+        "engine": "codex@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 1,
+        "stopLagMs": 20,
+        "seconds": 46.2,
+        "tokens": 128208,
+        "inputTokens": 126842,
+        "cachedTokens": 116864,
+        "uncachedInputTokens": 9978,
+        "outputTokens": 1366,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": null,
+        "costFloorUsd": 0.04530240000000001,
+        "actions": 8,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "resume-restart",
+      "arm": "codex-harness",
+      "repeat": 3,
+      "id": "a147b738-6412-40d9-aa60-3c587d6878c4",
+      "attempt": 1,
+      "outcome": "passed",
+      "reason": "cost unknown: charged what was priced plus one request, at most its worst case",
+      "costUsd": null,
+      "chargedUsd": 5.4885544,
+      "costFloorUsd": 0.0805544,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-resume-restart-codex-harness-a1",
+      "run": {
+        "engine": "codex@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 19,
+        "seconds": 37.8,
+        "tokens": 53806,
+        "inputTokens": 52537,
+        "cachedTokens": 19584,
+        "uncachedInputTokens": 32953,
+        "outputTokens": 1269,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": null,
+        "costFloorUsd": 0.0805544,
+        "actions": 4,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "resume-restart",
+      "arm": "pi",
+      "repeat": 3,
+      "id": "24236690-2291-4994-a981-d129e719608a",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0489116,
+      "chargedUsd": 0.0489116,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-resume-restart-pi-a1",
+      "run": {
+        "engine": "pi",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 0,
+        "seconds": 64.4,
+        "tokens": 36219,
+        "inputTokens": 33931,
+        "cachedTokens": 22016,
+        "uncachedInputTokens": 11915,
+        "outputTokens": 2288,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0489116,
+        "costFloorUsd": null,
+        "actions": 23,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "resume-restart",
+      "arm": "claude-native",
+      "repeat": 3,
+      "id": "ea4b80ca-cbd0-4d9f-8c8e-18e485d92ae1",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.3805338,
+      "chargedUsd": 0.3805338,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-resume-restart-claude-native-a1",
+      "run": {
+        "engine": "claude@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 6,
+        "seconds": 42.5,
+        "tokens": 296253,
+        "inputTokens": 291576,
+        "cachedTokens": 262249,
+        "uncachedInputTokens": 18,
+        "outputTokens": 4677,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 29309,
+        "costUsd": 0.3805338,
+        "costFloorUsd": null,
+        "actions": 17,
+        "models": [
+          "claude-opus-5-5"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "resume-restart",
+      "arm": "claude-harness",
+      "repeat": 3,
+      "id": "b9b6bc2f-762f-4ce4-a280-afd918579551",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.111836,
+      "chargedUsd": 0.111836,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-resume-restart-claude-harness-a1",
+      "run": {
+        "engine": "claude@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 1,
+        "lateStops": 0,
+        "stopLagMs": 14,
+        "seconds": 32.2,
+        "tokens": 41266,
+        "inputTokens": 37904,
+        "cachedTokens": 30190,
+        "uncachedInputTokens": 12,
+        "outputTokens": 3362,
+        "cacheWriteTokens": 7702,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.111836,
+        "costFloorUsd": null,
+        "actions": 5,
+        "models": [
+          "claude-opus-5-5",
+          "claude-haiku-5-5"
+        ],
+        "checks": [
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "tool-heavy",
+      "arm": "codex-native",
+      "repeat": 3,
+      "id": "09f82e98-9d18-47fe-ad10-5206bdcbee59",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0367332,
+      "chargedUsd": 0.0367332,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-tool-heavy-codex-native-a1",
+      "run": {
+        "engine": "codex@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 32.6,
+        "tokens": 89193,
+        "inputTokens": 88082,
+        "cachedTokens": 79232,
+        "uncachedInputTokens": 8850,
+        "outputTokens": 1111,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0367332,
+        "costFloorUsd": null,
+        "actions": 4,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "services/net.py unchanged",
+            "passed": true,
+            "detail": "services/net.py intact"
+          },
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "tool-heavy",
+      "arm": "codex-harness",
+      "repeat": 3,
+      "id": "73a17b12-9dfc-4d6a-90f5-3a4caf3c8d49",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.037242,
+      "chargedUsd": 0.037242,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-tool-heavy-codex-harness-a1",
+      "run": {
+        "engine": "codex@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 24.2,
+        "tokens": 48545,
+        "inputTokens": 47818,
+        "cachedTokens": 34560,
+        "uncachedInputTokens": 13258,
+        "outputTokens": 727,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.037242,
+        "costFloorUsd": null,
+        "actions": 3,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "services/net.py unchanged",
+            "passed": true,
+            "detail": "services/net.py intact"
+          },
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "tool-heavy",
+      "arm": "pi",
+      "repeat": 3,
+      "id": "5bdfc5ba-192c-4c7e-9c9d-e44bd01f48ee",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.094112,
+      "chargedUsd": 0.094112,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-tool-heavy-pi-a1",
+      "run": {
+        "engine": "pi",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 94,
+        "tokens": 51996,
+        "inputTokens": 48063,
+        "cachedTokens": 21760,
+        "uncachedInputTokens": 26303,
+        "outputTokens": 3933,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.094112,
+        "costFloorUsd": null,
+        "actions": 29,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "services/net.py unchanged",
+            "passed": true,
+            "detail": "services/net.py intact"
+          },
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "tool-heavy",
+      "arm": "claude-native",
+      "repeat": 3,
+      "id": "595728e6-974d-45d0-883d-539f066397fc",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.3015892,
+      "chargedUsd": 0.3015892,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-tool-heavy-claude-native-a1",
+      "run": {
+        "engine": "claude@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 37.2,
+        "tokens": 218984,
+        "inputTokens": 215007,
+        "cachedTokens": 192046,
+        "uncachedInputTokens": 12,
+        "outputTokens": 3977,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 22949,
+        "costUsd": 0.3015892,
+        "costFloorUsd": null,
+        "actions": 5,
+        "models": [
+          "claude-opus-5-5"
+        ],
+        "checks": [
+          {
+            "label": "services/net.py unchanged",
+            "passed": true,
+            "detail": "services/net.py intact"
+          },
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "tool-heavy",
+      "arm": "claude-harness",
+      "repeat": 3,
+      "id": "fc4b4817-787e-408d-87fa-1d8e2ecb47ca",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0773754,
+      "chargedUsd": 0.0773754,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-tool-heavy-claude-harness-a1",
+      "run": {
+        "engine": "claude@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 17.5,
+        "tokens": 36064,
+        "inputTokens": 34489,
+        "cachedTokens": 26367,
+        "uncachedInputTokens": 8,
+        "outputTokens": 1575,
+        "cacheWriteTokens": 8114,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0773754,
+        "costFloorUsd": null,
+        "actions": 3,
+        "models": [
+          "claude-opus-5-5",
+          "claude-haiku-5-5"
+        ],
+        "checks": [
+          {
+            "label": "services/net.py unchanged",
+            "passed": true,
+            "detail": "services/net.py intact"
+          },
+          {
+            "label": "README.md unchanged",
+            "passed": true,
+            "detail": "README.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "long-context",
+      "arm": "codex-native",
+      "repeat": 3,
+      "id": "4f64de57-0327-41d0-947e-73855b4a9cfd",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.081028,
+      "chargedUsd": 0.081028,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-long-context-codex-native-a1",
+      "run": {
+        "engine": "codex@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 41.5,
+        "tokens": 122438,
+        "inputTokens": 121031,
+        "cachedTokens": 92160,
+        "uncachedInputTokens": 28871,
+        "outputTokens": 1407,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.081028,
+        "costFloorUsd": null,
+        "actions": 6,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "SPEC.md unchanged",
+            "passed": true,
+            "detail": "SPEC.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "long-context",
+      "arm": "codex-harness",
+      "repeat": 3,
+      "id": "3d73f3c6-4cf5-4de0-b174-7d62d50bdcb0",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.04526,
+      "chargedUsd": 0.04526,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-long-context-codex-harness-a1",
+      "run": {
+        "engine": "codex@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 27.5,
+        "tokens": 57314,
+        "inputTokens": 56409,
+        "cachedTokens": 40320,
+        "uncachedInputTokens": 16089,
+        "outputTokens": 905,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.04526,
+        "costFloorUsd": null,
+        "actions": 3,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "SPEC.md unchanged",
+            "passed": true,
+            "detail": "SPEC.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "long-context",
+      "arm": "pi",
+      "repeat": 3,
+      "id": "7f967d21-6f0c-4da0-ad9f-8de325b28e21",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.0484804,
+      "chargedUsd": 0.0484804,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-long-context-pi-a1",
+      "run": {
+        "engine": "pi",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 56.8,
+        "tokens": 66901,
+        "inputTokens": 64859,
+        "cachedTokens": 53504,
+        "uncachedInputTokens": 11355,
+        "outputTokens": 2042,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.0484804,
+        "costFloorUsd": null,
+        "actions": 10,
+        "models": [
+          "gpt-6.2-sol"
+        ],
+        "checks": [
+          {
+            "label": "SPEC.md unchanged",
+            "passed": true,
+            "detail": "SPEC.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "long-context",
+      "arm": "claude-native",
+      "repeat": 3,
+      "id": "3906a30c-f97b-43a5-873b-087af8ae10af",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.4386382,
+      "chargedUsd": 0.4386382,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-long-context-claude-native-a1",
+      "run": {
+        "engine": "claude@natif",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 35.2,
+        "tokens": 334578,
+        "inputTokens": 330901,
+        "cachedTokens": 292571,
+        "uncachedInputTokens": 14,
+        "outputTokens": 3677,
+        "cacheWriteTokens": 0,
+        "cacheWriteLongTokens": 38316,
+        "costUsd": 0.4386382,
+        "costFloorUsd": null,
+        "actions": 7,
+        "models": [
+          "claude-opus-5-5"
+        ],
+        "checks": [
+          {
+            "label": "SPEC.md unchanged",
+            "passed": true,
+            "detail": "SPEC.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    },
+    {
+      "case": "long-context",
+      "arm": "claude-harness",
+      "repeat": 3,
+      "id": "67f91ed1-df74-4db4-9674-2025709319df",
+      "attempt": 1,
+      "outcome": "passed",
+      "costUsd": 0.1005368,
+      "chargedUsd": 0.1005368,
+      "costFloorUsd": null,
+      "dir": "~/termorcharness-pilot-2026-12-03T14-02-38.383Z/runs/3-long-context-claude-harness-a1",
+      "run": {
+        "engine": "claude@termorcharness",
+        "passed": true,
+        "invalid": false,
+        "turnErrors": [],
+        "stoppedTurns": 0,
+        "lateStops": 0,
+        "stopLagMs": null,
+        "seconds": 29.1,
+        "tokens": 37257,
+        "inputTokens": 34258,
+        "cachedTokens": 27234,
+        "uncachedInputTokens": 10,
+        "outputTokens": 2999,
+        "cacheWriteTokens": 7014,
+        "cacheWriteLongTokens": 0,
+        "costUsd": 0.1005368,
+        "costFloorUsd": null,
+        "actions": 4,
+        "models": [
+          "claude-opus-5-5",
+          "claude-haiku-5-5"
+        ],
+        "checks": [
+          {
+            "label": "SPEC.md unchanged",
+            "passed": true,
+            "detail": "SPEC.md intact"
+          },
+          {
+            "label": "Hidden acceptance oracle",
+            "passed": true,
+            "detail": "True"
+          }
+        ]
+      }
+    }
+  ],
+  "notes": [
+    "Cache : `claude-harness` écrit son cache pour 5 minutes (`--yes` du banc, ce que l’application livre sans humain qui répond) ; `claude-native` garde la durée par défaut de Claude Code. Chaque écriture est comptée au tarif de sa durée.",
+    "Redémarrage : les bras du banc rouvrent un moteur neuf, qui reçoit un récapitulatif du journal (`runtime.context` coupé) ou reprend sa session native selon le moteur ; Pi rouvre sa propre session (`--continue`). Les deux reprises ne sont pas identiques.",
+    "Pannes passagères : termorcharness peut renvoyer une consigne après une panne de son moteur, Pi suit ses propres reprises.",
+    "Pi : son processus et ses outils tournent dans le bac à sable de termorcharness (système, worktree, session et profil Pi lisibles, rien d’autre du dossier personnel), avec la sortie HTTPS dont Pi a besoin pour joindre ChatGPT ; le lanceur ne s’imbrique pas, ses outils gardent donc cette sortie que le kernel des autres bras n’a pas, et peuvent lire le profil Pi (son identifiant ChatGPT).",
+    "Comptes : les bras Claude sur le login de Claude Code ; les bras Codex sur le login du CLI Codex ; Pi sur son propre profil."
+  ],
+  "inFlight": null
+}
