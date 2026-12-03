@@ -613,6 +613,46 @@ fn a_worker_needs_a_repository_a_writing_agent_and_a_known_name() {
     at.harness.close_task(task).unwrap();
 }
 
+/// A bench task's coordinator works on the case repository prepared in
+/// `<data>/runs/<run>/repo`: its worker keeps that repository's Git dir.
+#[test]
+fn a_worker_of_a_bench_case_keeps_its_repository() {
+    let Some(at) = setup() else { return };
+    let repo = repo(&at.data.join("runs/case-1"));
+    let mut task = at
+        .harness
+        .create_task_with(&repo, "case-1", "HEAD", PermissionMode::Auto, None)
+        .unwrap();
+    assert!(task.set_workers(at.workers.clone()));
+    let mut engine = ScriptedEngine::new(vec![
+        tool(
+            "spawn",
+            "spawn_task",
+            json!({ "title": "Partie", "prompt": write("w.txt", "w\n") }),
+        ),
+        tool("wait", "wait", json!({})),
+    ]);
+    at.harness
+        .run_turn(&mut task, "Répartis", &mut engine)
+        .unwrap();
+    let waited = answer(&at.harness, "case-1", "wait");
+    assert!(
+        waited.contains("case-1-w1 · Partie (turn 1): done"),
+        "{waited}"
+    );
+    let created = &kinds(&at.harness, "case-1-w1", "task.created")[0];
+    let common = Path::new(created["commonDir"].as_str().unwrap());
+    assert_eq!(
+        termorcharness::sandbox::resolve_existing(common).unwrap(),
+        termorcharness::sandbox::resolve_existing(&repo.join(".git")).unwrap()
+    );
+    at.workers.stop("case-1-w1");
+    eventually("worker closed", || {
+        at.workers.state("case-1-w1") == WorkerState::Closed
+    });
+    at.harness.close_task(task).unwrap();
+}
+
 /// The host of a kernel-isolated coordinator: its workers run on `scripted`, never on
 /// `native`, whose own tools would act outside the kernel.
 struct KernelWorkers(Arc<Workers>);

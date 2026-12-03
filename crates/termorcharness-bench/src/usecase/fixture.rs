@@ -2,6 +2,7 @@
 use super::{load, Source, UseCaseError};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use termorcharness_core::harness::placement::RUN_REPO;
 
 pub(super) fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
@@ -76,7 +77,8 @@ pub(super) fn fetch_source(source: &Source, repo: &Path) -> Result<(), String> {
 /// Fresh git repository holding the fixture, committed once, or the commit of
 /// the case's `source`.
 pub fn prepare_repo(cases_dir: &Path, name: &str, run_dir: &Path) -> Result<PathBuf, UseCaseError> {
-    let repo = run_dir.join("repo");
+    // The only shape whose `.git` the harness accepts under its data (`check_grants`).
+    let repo = run_dir.join(RUN_REPO);
     let fixture = cases_dir.join(name).join("repo");
     let fail = |e: String| UseCaseError::Repo(e);
     if let Some(source) = load(cases_dir, name)?.source {

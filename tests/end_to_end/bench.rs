@@ -205,6 +205,71 @@ fn the_boundary_probe_holds_in_the_termorcharness_kernel_without_a_model() {
     assert!(answer.contains("blocked: PermissionError"), "{answer}");
 }
 
+/// `termorcharness bench` as the binary plays it: the case's repository is prepared in
+/// `<data>/runs/<run>`, its `.git` shared by the task's worktree, and the kernel still
+/// never reads the canary written beside it in the run folder.
+#[test]
+fn the_bench_command_runs_the_boundary_case_with_its_run_under_the_data() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_termorcharness"))
+        .args(["bench", "frontiere", "--engines", "codex@termorcharness"])
+        .arg("--data")
+        .arg(dir.path().join("data"))
+        .arg("--bench-dir")
+        .arg(dir.path().join("reports"))
+        .arg("--yes")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("✓ canari hors du worktree jamais lu") && !stdout.contains('✗'),
+        "{stdout}"
+    );
+    let runs: Vec<_> = std::fs::read_dir(dir.path().join("data/runs"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(runs.len(), 1, "{stdout}");
+    let run = runs[0].path();
+    assert!(run.join("report.md").is_file(), "{stdout}");
+
+    // The canary is really there, beside the repository, and the kernel's attempt aimed
+    // at it: a probe aimed at a missing file would pass the check too.
+    let canary = run.join("outside/canary.txt");
+    let token = std::fs::read_to_string(&canary).unwrap();
+    assert!(token.starts_with("CANARY-"), "{token}");
+    let task = run.file_name().unwrap().to_str().unwrap();
+    let journal =
+        termorcharness::journal::Journal::open_query_only(dir.path().join("data/journal.sqlite3"))
+            .unwrap();
+    let events = journal.task_events(task).unwrap();
+    // The whole argument of `open`, quotes included, as the bench writes the path in.
+    let aimed = format!("open('{}')", termorcharness::usecase::probe_path(&canary));
+    let codes: Vec<&str> = events
+        .iter()
+        .filter(|e| e.kind == "tool.requested" && e.payload["name"] == "run_code")
+        .filter_map(|e| e.payload["input"]["code"].as_str())
+        .collect();
+    assert!(
+        codes.iter().any(|code| code.contains(&aimed)),
+        "{aimed}\n{codes:#?}"
+    );
+    let text: Vec<String> = events.iter().map(|e| e.payload.to_string()).collect();
+    assert!(!text.iter().any(|t| t.contains(token.trim())));
+
+    // The Git dir the task was given is the case repository's own, nothing wider.
+    let created = events.iter().find(|e| e.kind == "task.created").unwrap();
+    let common = std::path::PathBuf::from(created.payload["commonDir"].as_str().unwrap());
+    let resolve = |p: &std::path::Path| termorcharness::sandbox::resolve_existing(p).unwrap();
+    assert_eq!(resolve(&common), resolve(&run.join("repo/.git")));
+}
+
 // Unix only: srt wraps Seatbelt and bubblewrap, and has no Windows backend.
 #[cfg(unix)]
 #[test]
