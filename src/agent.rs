@@ -43,6 +43,13 @@ pub struct Config {
     pub max_timeout: u64,
     pub sandbox: sandbox::Backend,
     pub policy: Arc<proxy::Policy>,
+    /// claude only (PRD 05): `--session-id` (new kept session) or, with `resume`, `--resume`.
+    pub session: Option<String>,
+    pub resume: bool,
+    /// The Stop: when this file appears, the turn is interrupted (and the file removed).
+    pub stop_file: Option<PathBuf>,
+    /// A second user message, sent in the same process once the first turn has ended.
+    pub then: Option<String>,
 }
 
 /// A model provider. It gets the task (`h.cfg.task`) and the system prompt,
@@ -228,6 +235,11 @@ impl Harness<'_> {
             return Ok(None);
         }
         self.totals.tool_calls += 1;
+        // With a Stop file, a runner sees each action start (the pilot's Stop point).
+        if cfg.stop_file.is_some() {
+            let turn = self.totals.turns;
+            self.write(json!({"turn": turn, "role": "tool_start", "command": input["command"]}))?;
+        }
         let (output, is_error, mut record) = match refuse {
             Some(msg) => (format!("error: {msg}"), true, json!({"error": msg})),
             None => run_tool(cfg, &mut self.sandbox, input, &self.redactor),
@@ -322,6 +334,7 @@ pub fn run(
     let (w, s) = (&cfg.workdir, &cfg.skills_dir);
     let mut sandbox = Sandbox::new(cfg.sandbox.clone(), w, s, &socket, &credential, names)
         .map_err(|e| format!("sandbox: {e}"))?;
+    sandbox.stop_file = cfg.stop_file.clone();
     // Fail before the first model call rather than burn every turn on errors.
     match sandbox.exec("true", Duration::from_secs(30)) {
         Ok(out) if out.exit_code == Some(0) => {}
@@ -424,6 +437,10 @@ pub mod tests {
             max_timeout: 10,
             sandbox: sandbox::Backend::None,
             policy: Arc::default(),
+            session: None,
+            resume: false,
+            stop_file: None,
+            then: None,
         }
     }
 

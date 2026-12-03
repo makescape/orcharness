@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Génère bench/local/tasks/t13..t20 à partir de bench/tc/cases (cas du banc termorcharness)."""
+"""Génère bench/local/tasks/t13..t20 et t24..t28 à partir de bench/tc/cases, code-mode et pilot (cas du banc
+termorcharness)."""
 import json, os
 
 H = os.path.dirname(os.path.abspath(__file__))
@@ -74,4 +75,21 @@ import workload
 print("RESULT " + json.dumps(workload.expected(Path(sys.argv[2]))))
 PY
 ''', True)
-print("generated", len(CASES) + 1, "tasks")
+# Cas du pilote (t24..t28) : consigne du premier tour dans task.md, tous les tours et les actions prévues (Stop,
+# redémarrage) dans meta.json ; l'oracle reste scellé (hidden.enc), pilotcase.py le descelle le temps d'un verdict.
+PILOT = ["multifile", "tool-heavy", "long-context", "stop-continue", "resume-restart"]
+protocol = json.load(open(os.path.join(H, "pilot", "protocol.json")))
+PHEAD = '#!/usr/bin/env bash\nset -eu\nT="$(cd "$(dirname "$0")" && pwd)"\n'
+for i, name in enumerate(PILOT):
+    d = os.path.join(TASKS, "t%02d-pilot-%s" % (24 + i, name))
+    spec = json.load(open(os.path.join(H, "pilot", "cases", name, "case.json")))
+    source = protocol["sharedRepo"].get(name, name)
+    meta = {"timeout": protocol["turnTimeout"], "max_turns": 100, "pilot": name, "turns": spec["turns"]}
+    if spec.get("runtimeActions"):
+        meta["runtimeActions"] = spec["runtimeActions"]
+    w(d + "/task.md", spec["turns"][0] + "\n")
+    w(d + "/meta.json", json.dumps(meta, indent=2) + "\n")
+    w(d + "/setup.sh", PHEAD + 'mkdir -p "$1"\ncp -r "$T/../../../tc/pilot/cases/%s/repo/." "$1/"\n' % source, True)
+    for cmd in ("verify", "ref"):
+        w(d + "/%s.sh" % cmd, PHEAD + 'exec python3 -B "$T/../../../tc/pilotcase.py" %s %s "$1"\n' % (cmd, name), True)
+print("generated", len(CASES) + 1 + len(PILOT), "tasks")

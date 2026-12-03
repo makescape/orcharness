@@ -1,0 +1,1 @@
+Implement validate in validator.py so that it follows every rule of SPEC.md, its amendments included. Rules and amendments are spread through the whole document. Keep SPEC.md unchanged and run the tests. Use only the Python standard library. Keep the final answer concise.

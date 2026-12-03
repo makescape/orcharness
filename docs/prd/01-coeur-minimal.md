@@ -10,7 +10,8 @@
 - Journal JSONL par tour : rôle, tokens (entrée, sortie, cache lu/écrit), durée, commande, code de sortie.
 
 ## Hors périmètre
-Sous-agents, multi-moteur, UI, mémoire durable, compaction (sauf troncature des sorties).
+Sous-agents, multi-moteur, UI, mémoire durable, compaction (sauf troncature des sorties). La session optionnelle
+de Claude Code (PRD 05, 03/12/2026) n'est pas une mémoire de leanharness : la transcription reste à Claude Code.
 
 ## Prompt /speckit.specify
 ```

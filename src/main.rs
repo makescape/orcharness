@@ -47,6 +47,12 @@ options:
                           proxy swaps it for the value in credential headers of http:// requests to
                           h1, h2 (sent over HTTPS)
   --allow-host <h1,h2>    hosts reachable through the proxy without secrets (HTTPS tunnels allowed)
+  --session-id <uuid>     claude only: a session Claude Code keeps (its transcript, in ~/.claude/projects),
+                          instead of --no-session-persistence
+  --resume <uuid>         claude only: continue that session in this new process (excludes --session-id)
+  --stop-file <path>      the Stop: once the file exists, the running bash command is killed (bwrap), the
+                          turn interrupted, a `stop` line journaled and the file removed
+  --then <text>           claude only: a second user message, sent once the first turn has ended
 
 The credential (ANTHROPIC_API_KEY for api, the optional CLAUDE_CODE_OAUTH_TOKEN
 for claude) and the secrets are read from their variables; the harness then
@@ -214,6 +220,10 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         max_timeout: 600,
         sandbox: sandbox::Backend::Bwrap,
         policy: Arc::default(),
+        session: None,
+        resume: false,
+        stop_file: None,
+        then: None,
     };
     let (mut secrets, mut allow_hosts) = (Vec::new(), Vec::new());
     let mut base_url = None;
@@ -314,6 +324,20 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 secrets.push((name, hosts));
             }
             "--allow-host" => allow_hosts.extend(hosts_list(value, flag)?),
+            "--session-id" | "--resume" if cfg.session.is_some() => {
+                return Err("--session-id and --resume exclude each other".into());
+            }
+            // A UUID, as Claude Code requires: never an option nor a path.
+            "--session-id" | "--resume"
+                if value.len() == 36
+                    && value.chars().all(|c| c.is_ascii_hexdigit() || c == '-') =>
+            {
+                cfg.session = Some(value.clone());
+                cfg.resume = flag == "--resume";
+            }
+            "--session-id" | "--resume" => return Err(format!("{flag}: expected a UUID")),
+            "--stop-file" => cfg.stop_file = Some(PathBuf::from(value)),
+            "--then" => cfg.then = Some(value.clone()),
             _ => return Err(format!("unknown option {flag}")),
         }
     }
@@ -345,6 +369,8 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         if cfg.temperature.is_some() || base_url.is_some() {
             return Err("--temperature and --base-url need --backend api".into());
         }
+    } else if cfg.session.is_some() || cfg.then.is_some() || cfg.stop_file.is_some() {
+        return Err("--session-id, --resume, --then and --stop-file need --backend claude".into());
     }
     if docker && (!secrets.is_empty() || !allow_hosts.is_empty()) {
         return Err(
@@ -540,7 +566,7 @@ fn main() -> ExitCode {
         Ok((stop, summary)) => {
             println!("{summary}");
             match stop.as_str() {
-                "end_turn" | "stop_sequence" => ExitCode::SUCCESS,
+                "end_turn" | "stop_sequence" | "stopped" => ExitCode::SUCCESS,
                 "max_turns" | "max_tool_calls" => ExitCode::from(3),
                 _ => ExitCode::FAILURE,
             }
@@ -728,6 +754,17 @@ mod tests {
             "api"
         };
         assert!(err.contains(expected), "{err}");
+    }
+
+    #[test]
+    fn session_flags_take_a_uuid_and_exclude_each_other() {
+        let id = "0b5e2c1a-7f3d-4e8b-9a6c-2d1f0e9b8c7a";
+        assert_eq!(parse(&args(&[])).unwrap().0.session, None);
+        let (cfg, _, _) = parse(&args(&["--resume", id, "--then", "continue"])).unwrap();
+        assert_eq!((cfg.session.as_deref(), cfg.resume), (Some(id), true));
+        let both = parse(&args(&["--session-id", id, "--resume", id]));
+        assert!(both.err().unwrap().contains("exclude"));
+        assert!(parse(&args(&["--session-id", "../x"])).is_err());
     }
 
     #[test]

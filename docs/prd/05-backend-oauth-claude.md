@@ -30,6 +30,15 @@ pas les transports. Le coût rapporté reste un équivalent API calculé depuis 
   --setting-sources= --safe-mode --no-chrome --permission-mode default --permission-prompt-tool stdio
   --system-prompt <prompt leanharness> --model <id>`.
   `--bare` est exclu : il interdit l'OAuth.
+  `--no-session-persistence` reste le défaut ; seule exception, la session optionnelle ci-dessous.
+- Session optionnelle (décision du propriétaire, 03/12/2026, pour les cas à deux tours du banc pilote) :
+  `--session-id <uuid>` ouvre une session que Claude Code garde, `--resume <uuid>` la reprend dans un nouveau
+  processus (les deux s'excluent ; sans elles, rien ne change). La transcription est celle de Claude Code, dans
+  son propre dossier (`~/.claude/projects/`) : leanharness ne stocke aucune mémoire. `--stop-file <chemin>` est le
+  Stop : quand le fichier apparaît, la commande bash en cours est arrêtée (bwrap), l'`interrupt` existant est
+  envoyé, une ligne `stop` (avec son délai) est journalisée et le fichier est supprimé ; avec ce
+  fichier, une ligne `tool_start` précède chaque appel bash pour qu'un banc voie une action commencer. `--then <texte>` envoie un second message
+  utilisateur dans le même processus une fois le premier tour terminé.
 - Un seul outil, sans processus MCP séparé (approche de termorcharness, `engine/mcp.rs`) : la requête de
   contrôle `initialize` déclare `sdkMcpServers: ["lean"]` ; leanharness répond lui-même aux messages MCP
   relayés en `control_request` de sous-type `mcp_message` (`initialize`, `tools/list` avec le seul outil
@@ -120,7 +129,9 @@ pas les transports. Le coût rapporté reste un équivalent API calculé depuis 
 
 ## Hors périmètre
 Backend Codex, ACP, pont Agent SDK en TypeScript (termorcharness l'a, `claude -p` suffit ici), reprise de
-session, compaction, confinement du processus `claude` lui-même (il n'a aucun outil).
+session par leanharness lui-même (récapitulatif, mémoire propre ; seule la session optionnelle de Claude Code
+ci-dessus est admise, depuis le 03/12/2026), compaction, confinement du processus `claude` lui-même (il n'a aucun
+outil).
 
 ## Critères de succès
 - Sans `ANTHROPIC_API_KEY`, `leanharness run` résout une tâche simple sur le login de l'hôte ; le journal

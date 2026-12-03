@@ -46,7 +46,15 @@ pub struct Claude {
 
 /// The system prompt goes in a file: AGENTS.md and the skills index may
 /// exceed what one argument can hold (128 KiB on Linux).
-pub fn args(model: &str, system_file: &Path, max_turns: u32, effort: Option<&str>) -> Vec<String> {
+/// `session`: a kept session (`--session-id`), or with `true` its resume (`--resume`); `None`:
+/// `--no-session-persistence` (PRD 05).
+pub fn args(
+    model: &str,
+    system_file: &Path,
+    max_turns: u32,
+    effort: Option<&str>,
+    session: Option<(&str, bool)>,
+) -> Vec<String> {
     let mcp = json!({"mcpServers": {SERVER: {"type": "sdk", "name": SERVER}}});
     let mut args: Vec<String> = [
         "-p",
@@ -87,6 +95,11 @@ pub fn args(model: &str, system_file: &Path, max_turns: u32, effort: Option<&str
         model,
     ] {
         args.push(a.to_string());
+    }
+    if let Some((id, resume)) = session {
+        let flag = if resume { "--resume" } else { "--session-id" };
+        // In place of --no-session-persistence (index 7 of the fixed flags).
+        args.splice(7..8, [flag, id].map(String::from));
     }
     if let Some(level) = effort {
         args.extend(["--effort".to_string(), level.to_string()]);
@@ -299,6 +312,7 @@ impl Claude {
             system_file,
             cfg.max_turns,
             cfg.effort.as_deref(),
+            cfg.session.as_deref().map(|id| (id, cfg.resume)),
         );
         cmd.args(args).env_clear();
         for key in ENV_ALLOWLIST {
@@ -510,6 +524,8 @@ impl Backend for Claude {
         let mut last_sent = Instant::now();
         let mut progress = Instant::now();
         let mut assistant_error: Option<String> = None;
+        let cfg = h.cfg;
+        let mut then = cfg.then.clone();
         // Stop for `why`: Claude Code ends its turn and sends its result.
         let interrupt =
             |s: &mut Session, stop: &mut Option<String>, at: &mut Option<Instant>, why| {
@@ -520,11 +536,25 @@ impl Backend for Claude {
                 }
             };
         loop {
+            // The Stop: the file is consumed, the turn interrupted (`stopped`), its lag journaled.
+            if let Some(file) = cfg.stop_file.as_ref().filter(|f| f.exists()) {
+                let age = file.metadata().and_then(|m| m.modified()).ok();
+                let lag = age
+                    .and_then(|t| t.elapsed().ok())
+                    .map_or(0, |d| d.as_millis());
+                let _ = std::fs::remove_file(file);
+                h.write(json!({"role": "stop", "turn": h.totals.turns, "lag_ms": lag as u64}))?;
+                interrupt(&mut s, &mut stop, &mut interrupted, "stopped");
+            }
             let silence = stall.unwrap_or(if checked { TURN_STALL } else { INIT_STALL });
             let deadline = interrupted.map_or(progress + silence, |t| t + INTERRUPT_GRACE);
-            let wait = deadline.saturating_duration_since(Instant::now());
+            let mut wait = deadline.saturating_duration_since(Instant::now());
+            if cfg.stop_file.is_some() {
+                wait = wait.min(Duration::from_millis(20));
+            }
             let msg = match s.lines.recv_timeout(wait) {
                 Ok(msg) => msg,
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
                 Err(mpsc::RecvTimeoutError::Timeout) if interrupted.is_none() => {
                     let phase = if checked { "turn" } else { "initialize" };
                     let error =
@@ -580,6 +610,7 @@ impl Backend for Claude {
                         "claude_code_version": msg["claude_code_version"],
                         "model": msg["model"],
                         "api_key_source": msg["apiKeySource"],
+                        "session_id": msg["session_id"],
                         "tools": tools,
                         "cache_ttl": h.cfg.cache_ttl,
                         "effort": h.cfg.effort,
@@ -736,6 +767,18 @@ impl Backend for Claude {
                         }
                         stop = Some(why.into());
                     }
+                    // `--then`: the second message, in the same session, after a finished or stopped turn.
+                    if let Some(text) = then
+                        .take()
+                        .filter(|_| matches!(stop.as_deref(), Some("end_turn" | "stopped")))
+                    {
+                        s.send(&json!({"type": "user", "session_id": "", "parent_tool_use_id": null,
+                            "message": {"role": "user", "content": [{"type": "text", "text": text}]}}));
+                        (stop, interrupted, assistant_error) = (None, None, None);
+                        last_sent = Instant::now();
+                        progress = last_sent;
+                        continue;
+                    }
                     break;
                 }
                 _ => {}
@@ -814,8 +857,15 @@ mod tests {
 
     #[test]
     fn flags_never_include_bare_and_keep_one_tool() {
-        assert!(!args("m", Path::new("/s"), 1, None).contains(&"--effort".to_string()));
-        let a = args("m", Path::new("/run/sys.md"), 7, Some("low"));
+        let plain = args("m", Path::new("/s"), 1, None, None);
+        assert!(!plain.contains(&"--effort".to_string()));
+        assert!(plain.contains(&"--no-session-persistence".to_string()));
+        let kept = args("m", Path::new("/s"), 1, None, Some(("id", false)));
+        assert!(!kept.contains(&"--no-session-persistence".to_string()));
+        assert!(kept.windows(2).any(|w| w == ["--session-id", "id"]));
+        let resumed = args("m", Path::new("/s"), 1, None, Some(("id", true)));
+        assert!(resumed.windows(2).any(|w| w == ["--resume", "id"]));
+        let a = args("m", Path::new("/run/sys.md"), 7, Some("low"), None);
         assert!(!a.contains(&"--bare".to_string()));
         assert_eq!(a[a.len() - 2..], ["--effort", "low"]);
         let at = |flag: &str| a[a.iter().position(|x| x == flag).unwrap() + 1].clone();

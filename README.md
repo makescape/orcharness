@@ -27,6 +27,12 @@ Options : `--backend claude|api` (voir plus bas), `--task-file` (la consigne lue
 `--max-output-bytes` (sortie bash gardée, tête + queue), `--timeout` / `--max-timeout` (secondes),
 `--skills-dir` (défaut `<workdir>/skills`), `--base-url` (api seulement, défaut `$ANTHROPIC_BASE_URL`),
 `--sandbox bwrap|none|docker:<conteneur>`, `--secret NOM=hôte1,hôte2`, `--allow-host hôte1,hôte2` (voir plus bas).
+Session (claude seulement, PRD 05, 03/12/2026) : `--session-id <uuid>` (session que Claude Code garde, au lieu de
+`--no-session-persistence`), `--resume <uuid>` (la reprend dans un nouveau processus ; exclut `--session-id`),
+`--stop-file <chemin>` (le Stop : quand le fichier apparaît, la commande bash en cours est arrêtée en bwrap, le tour
+interrompu, une ligne `stop` avec son délai journalisée et le fichier supprimé ; avec lui, une ligne `tool_start`
+précède chaque appel bash), `--then <texte>` (second message dans le même processus, après le premier tour).
+La transcription est celle de Claude Code (`~/.claude/projects/`) : leanharness ne garde aucune mémoire.
 `cargo run -- run` sans argument affiche l'aide complète.
 
 Préfixe stable (PRD 06) : le prompt système (consignes, `AGENTS.md`, index des skills avec des chemins
