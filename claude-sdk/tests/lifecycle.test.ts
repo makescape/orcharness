@@ -181,3 +181,27 @@ test('output the host never read in time is a failure, not a clean exit', async 
   expect(result.whole).toBe(false)
   expect(result.code).toBe(1)
 }, 15_000)
+
+test('a prompt and the interrupt read with it reach Claude Code in their order', async () => {
+  const fake = fakeCli()
+  const { child, send, initialized, done } = await bridge(fake, { FAKE_TURN: 'stall_once' })
+  expect(initialized).toBe('success')
+  // One write: the host's prompt, then the Stop that followed it at once.
+  send({ type: 'user', uuid: crypto.randomUUID(), message: { role: 'user', content: 'hello' } },
+    { type: 'control_request', request_id: 'stop', request: { subtype: 'interrupt' } })
+  const reader = child.stdout.getReader()
+  let seen = ''
+  while (!seen.includes('"request_id":"stop"')) {
+    const { value, done: ended } = await reader.read()
+    if (ended) break
+    seen += new TextDecoder().decode(value)
+  }
+  reader.releaseLock()
+  send({ type: 'shutdown' })
+  await child.exited
+  done()
+  const received = readFileSync(fake.log, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+    .flatMap(entry => entry.received?.type === 'user' ? ['user']
+      : entry.received?.request?.subtype === 'interrupt' ? ['interrupt'] : [])
+  expect(received).toEqual(['user', 'interrupt'])
+}, 15_000)

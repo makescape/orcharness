@@ -59,17 +59,42 @@ export class InputQueue<T> implements AsyncIterable<T> {
   private values: T[] = []
   private wake?: () => void
   private closed = false
+  private pushed = 0
+  private taken = 0
+  private waiters: { until: number; resolve: () => void }[] = []
   push(value: T) {
     if (this.closed) throw new Error('Input closed')
     this.values.push(value)
+    this.pushed++
     this.wake?.()
   }
   close() { this.closed = true; this.wake?.() }
+  /** Resolves once the consumer took every value pushed so far: it asked for the one after, which the
+   * SDK does only once it wrote the previous one to Claude Code. A control sent after it then cannot
+   * overtake it. Also resolves when the consumer stops. */
+  forwarded(): Promise<void> {
+    if (this.taken >= this.pushed) return Promise.resolve()
+    return new Promise(resolve => { this.waiters.push({ until: this.pushed, resolve }) })
+  }
+  private settle() {
+    this.waiters = this.waiters.filter(waiter => waiter.until > this.taken || (waiter.resolve(), false))
+  }
   async *[Symbol.asyncIterator]() {
-    while (!this.closed || this.values.length) {
-      if (this.values.length) { yield this.values.shift()!; continue }
-      await new Promise<void>(resolve => { this.wake = resolve })
-      this.wake = undefined
+    try {
+      while (!this.closed || this.values.length) {
+        if (this.values.length) {
+          yield this.values.shift()!
+          this.taken++
+          this.settle()
+          continue
+        }
+        await new Promise<void>(resolve => { this.wake = resolve })
+        this.wake = undefined
+      }
+    } finally {
+      // The consumer stopped (or the input ended): nothing pushed will be written any more.
+      this.taken = Infinity
+      this.settle()
     }
   }
 }
