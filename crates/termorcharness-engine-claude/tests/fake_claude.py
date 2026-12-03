@@ -712,7 +712,8 @@ def main():
     args = sys.argv[1:]
     log({"argv": args, "config_dir": os.environ.get("CLAUDE_CONFIG_DIR"), "cwd": os.getcwd(),
          "inherited": sorted(k for k in os.environ if k.startswith(("CLAUDE", "ANTHROPIC", "CMUX"))),
-         "refusal_fallback_disabled": os.environ.get("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK")})
+         "refusal_fallback_disabled": os.environ.get("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK"),
+         "refusal_catch_all": os.environ.get("CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL")})
     if args[:2] == ["auth", "status"]:
         signed_in = os.environ.get("FAKE_SIGNED_IN") == "1"
         print(json.dumps({"loggedIn": signed_in, "authMethod": "claude.ai" if signed_in else "none",

@@ -220,6 +220,7 @@ pub struct ClaudeConfig {
     /// Claude Code's refusal fallback: on `stop_reason: refusal` it retries on
     /// another model and keeps it for the session. Off by default so that a
     /// run is answered by the model under test; a refusal then stays visible.
+    /// On, it covers every refusal category ([`REFUSAL_CATCH_ALL_ENV`]).
     pub refusal_fallback: bool,
     /// Auto may use the SDK's default permission mode because the kernel is confined.
     pub auto_may_skip_classifier: bool,
@@ -428,6 +429,14 @@ fn is_shell_wrapper(path: &Path) -> bool {
 }
 
 /// A variable of Claude Code's, of Anthropic's or of cmux, whatever its case.
+/// Claude Code routes a refused answer to a fallback model by refusal category: for
+/// `claude-opus-5-5`, only `bio`, `cyber` and `frontier_llm` have a route (Claude Code 2.1.336,
+/// read in its binary on 03/12/2026). Any other category, such as `reasoning_extraction` (both
+/// refusals of the harness v2 bench, 03/12/2026), ends in `model_refusal_no_fallback` unless
+/// this variable opens its catch-all route to the same fallback model. Set with
+/// [`ClaudeConfig::refusal_fallback`] only; inherited `CLAUDE*` variables never reach Claude Code.
+pub const REFUSAL_CATCH_ALL_ENV: &str = "CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL";
+
 fn inherited_identity(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     ["CLAUDE", "ANTHROPIC", "CMUX"]
@@ -677,7 +686,9 @@ impl ClaudeConfig {
             Some(bridge) => sdk::command(self, bridge)?,
             None => self.base_command()?,
         };
-        if !self.refusal_fallback {
+        if self.refusal_fallback {
+            command.env(REFUSAL_CATCH_ALL_ENV, "1");
+        } else {
             command.env("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1");
         }
         command.current_dir(cwd).args([
