@@ -76,6 +76,11 @@ Les cinq cas du banc pilote de termorcharness (`tools/bench/pilot/`, campagne du
 - `t27-pilot-stop-continue` : la tâche de `multifile`, Stop au deuxième outil du tour 1, puis le message `continue` ;
 - `t28-pilot-resume-restart` : idem, avec redémarrage du processus avant `continue`.
 
+**Aujourd'hui, le bras leanharness ne joue pas t27 (`stop-continue`) ni t28 (`resume-restart`)** : leanharness lance
+une session neuve par exécution (`claude -p --no-session-persistence`, PRD 05) et n'a ni Stop ni second tour ; la
+reprise de session est hors périmètre du PRD 05. Seul le bras `claude -p` joue ces deux cas, et `compare_pilot.py`
+affiche « non joué (pas de session à reprendre) » sur les lignes leanharness correspondantes.
+
 t27 et t28 rejouent le dépôt et l'oracle de t24. `meta.json` donne tous les tours (`turns`), les actions prévues
 (`runtimeActions`), le délai par tour du pilote (`timeout` 1200 s) et `max_turns` 100 ; `run.py` le lit.
 

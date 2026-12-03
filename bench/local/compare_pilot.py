@@ -11,6 +11,7 @@ import json, os, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CASES = ["multifile", "tool-heavy", "long-context", "stop-continue", "resume-restart"]
+STOP_CASES = ("stop-continue", "resume-restart")  # leanharness has no session a second turn could continue
 LOCAL = [("lean", "leanharness (local)"), ("native", "claude -p (local)")]
 PILOT = ["claude-native", "claude-harness", "codex-native", "codex-harness", "pi"]
 NOTES = [
@@ -75,11 +76,12 @@ def load_local(dirs):
 
 def line(case, label, rs):
     if not rs:
-        return "| %s | %s | non joué |%s" % (case, label, " - |" * 10)
+        why = " (pas de session à reprendre)" if label.startswith("leanharness") and case in STOP_CASES else ""
+        return "| %s | %s | non joué%s |%s" % (case, label, why, " - |" * 10)
     n, ok = len(rs), sum(r["ok"] for r in rs)
     M = lambda k: mean([r[k] for r in rs])
     costs = [r["cost"] for r in rs if r["cost"] is not None]
-    stop = "-" if case not in ("stop-continue", "resume-restart") else "%d/%d" % (sum(1 for r in rs if r["stops"]), n)
+    stop = "-" if case not in STOP_CASES else "%d/%d" % (sum(1 for r in rs if r["stops"]), n)
     lag = max([r["lag"] for r in rs if r["lag"] is not None], default=None)
     bound = " (au plus)" if any(r["bound"] for r in rs) else ""
     return "| %s | %s | %d/%d | %s%s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
