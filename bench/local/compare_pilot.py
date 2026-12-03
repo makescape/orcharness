@@ -11,7 +11,7 @@ import json, os, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CASES = ["multifile", "tool-heavy", "long-context", "stop-continue", "resume-restart"]
-STOP_CASES = ("stop-continue", "resume-restart")  # leanharness has no session a second turn could continue
+STOP_CASES = ("stop-continue", "resume-restart")
 LOCAL = [("lean", "leanharness (local)"), ("native", "claude -p (local)")]
 PILOT = ["claude-native", "claude-harness", "codex-native", "codex-harness", "pi"]
 NOTES = [
@@ -24,12 +24,14 @@ NOTES = [
     "équivalent API recalculé depuis les tokens avec la table de prix de termorcharness, un coût inconnu compté à sa "
     "borne haute (`chargedUsd`, marqué « au plus »). Les deux sources ne sont pas identiques.",
     "Stop : en local, `claude -p` reçoit l'interruption dès la lecture du bloc `tool_use` de son deuxième outil (délai "
-    "mesuré après lecture de l'événement, comme pour Pi) ; dans le pilote, les bras du banc la reçoivent au relevé de "
-    "journal suivant (toutes les 20 ms). leanharness ne joue pas les deux cas à deux tours : il n'a pas de session à "
-    "reprendre.",
-    "Redémarrage : en local, `claude -p` est relancé avec `--resume` sur sa session ; dans le pilote, les bras du banc "
-    "rouvrent un moteur qui reçoit un récapitulatif du journal ou reprend sa session native, et Pi rouvre la sienne "
-    "(`--continue`). Les reprises ne sont pas identiques.",
+    "mesuré après lecture de l'événement, comme pour Pi) ; leanharness reçoit son fichier de Stop au relevé de journal "
+    "suivant sa ligne `tool_start` (toutes les 20 ms, comme les bras du banc du pilote), arrête la commande bash en "
+    "cours et journalise le délai entre la création du fichier et l'interruption. Un Stop arrivé après la fin de "
+    "l'outil compté est tardif (« dont k tardifs »), pas un échec.",
+    "Redémarrage : en local, leanharness et `claude -p` reprennent tous deux la session de Claude Code elle-même "
+    "(`--resume`, transcription gardée par Claude Code) ; dans le pilote, les bras du banc de termorcharness rouvrent "
+    "un moteur qui repart d'un récapitulatif du journal (`runtime.context` coupé) ou reprend sa session native, et Pi "
+    "rouvre la sienne (`--continue`). Les reprises ne sont pas identiques.",
     "Appels d'outil : comptés à leur départ partout (blocs `tool_use` de `claude -p`, appels `bash` de leanharness, "
     "`startedActions` du pilote) ; un outil de Claude Code n'a pas le même grain qu'un appel `bash` ou `run_code`.",
 ]
@@ -52,7 +54,7 @@ def load_pilot(path):
             ok=r.get("outcome") == "passed" and not x.get("invalid"), cost=r.get("chargedUsd", r.get("costUsd")),
             sec=x.get("seconds"), tools=x.get("actions"), tin=x.get("uncachedInputTokens"), cr=x.get("cachedTokens"),
             cw=(x.get("cacheWriteTokens") or 0) + (x.get("cacheWriteLongTokens") or 0), tout=x.get("outputTokens"),
-            stops=x.get("stoppedTurns"), lag=x.get("stopLagMs"), bound=r.get("costUsd") is None))
+            stops=x.get("stoppedTurns"), lag=x.get("stopLagMs"), late=x.get("lateStops"), bound=r.get("costUsd") is None))
     return rows
 
 
@@ -70,18 +72,20 @@ def load_local(dirs):
                 rows.setdefault((task_case[r["task"]], r["arm"]), []).append(dict(
                     ok=bool(r["pass"]), cost=r.get("cost_usd"), sec=r.get("wall_s"), tools=r.get("tool_calls"),
                     tin=r.get("input_tokens"), cr=r.get("cache_read_tokens"), cw=r.get("cache_write_tokens"),
-                    tout=r.get("output_tokens"), stops=r.get("stops_fired"), lag=r.get("stop_lag_ms"), bound=False))
+                    tout=r.get("output_tokens"), stops=r.get("stops_fired"), lag=r.get("stop_lag_ms"),
+                    late=r.get("late_stops"), bound=False))
     return rows
 
 
 def line(case, label, rs):
     if not rs:
-        why = " (pas de session à reprendre)" if label.startswith("leanharness") and case in STOP_CASES else ""
-        return "| %s | %s | non joué%s |%s" % (case, label, why, " - |" * 10)
+        return "| %s | %s | non joué |%s" % (case, label, " - |" * 10)
     n, ok = len(rs), sum(r["ok"] for r in rs)
     M = lambda k: mean([r[k] for r in rs])
     costs = [r["cost"] for r in rs if r["cost"] is not None]
-    stop = "-" if case not in STOP_CASES else "%d/%d" % (sum(1 for r in rs if r["stops"]), n)
+    late = sum(r["late"] or 0 for r in rs)
+    stop = "-" if case not in STOP_CASES else "%d/%d" % (sum(1 for r in rs if r["stops"]), n) + (
+        ", dont %d tardifs" % late if late else "")
     lag = max([r["lag"] for r in rs if r["lag"] is not None], default=None)
     bound = " (au plus)" if any(r["bound"] for r in rs) else ""
     return "| %s | %s | %d/%d | %s%s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
