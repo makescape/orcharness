@@ -344,7 +344,7 @@ on the coordinator's engine only (`engines` at `:31`, so an arm never mixes prov
 effort and account (a different `model`, `effort` or fast tier is refused at `:134`); its cards go through the
 command's approver (`--yes`, or one question at a time in the terminal); at the end of the command
 `Harness::stop_workers` stops the open ones and the command waits until each worker's task is closed. Wired in
-`run` (`src/bin/termorcharness/runs.rs:85-109`) and `usecase`/`bench` (`src/bin/termorcharness/usecases.rs:64-85`).
+`run` (`src/bin/termorcharness/runs.rs:85-109`) and `usecase`/`bench` (`src/bin/termorcharness/usecases.rs:68-89`).
 Off by default; refused with `--in-place` (no worktree, `Task::can_run_workers`,
 `crates/termorcharness-core/src/harness/task.rs:306`), without the `orchestration` feature, and for native engines
 (`check_bench_options`, `check_workers`); journaled in `task.created` as `runOptions: {"workers": true}`. The `termorcharness-bench/1` record of

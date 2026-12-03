@@ -205,6 +205,36 @@ fn the_boundary_probe_holds_in_the_termorcharness_kernel_without_a_model() {
     assert!(answer.contains("blocked: PermissionError"), "{answer}");
 }
 
+/// `termorcharness bench` places each run where the binary does: the case's repository
+/// becomes the task folder, which the harness refuses under its data directory.
+#[test]
+fn the_bench_command_runs_a_case_with_its_run_folder_beside_the_data() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_termorcharness"))
+        .args(["bench", "frontiere", "--engines", "codex@termorcharness"])
+        .arg("--data")
+        .arg(dir.path().join("data"))
+        .arg("--bench-dir")
+        .arg(dir.path().join("reports"))
+        .args(["--yes"])
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    let runs: Vec<_> = std::fs::read_dir(dir.path().join("data-runs"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(runs.len(), 1, "{stdout}");
+    assert!(runs[0].path().join("report.md").is_file(), "{stdout}");
+    assert!(!dir.path().join("data/runs").exists());
+}
+
 // Unix only: srt wraps Seatbelt and bubblewrap, and has no Windows backend.
 #[cfg(unix)]
 #[test]

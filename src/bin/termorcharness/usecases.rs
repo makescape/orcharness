@@ -36,11 +36,15 @@ pub fn play(
     name: &str,
     kind: EngineKind,
 ) -> Result<usecase::RunReport, String> {
-    let run_dir =
-        options
-            .data_dir()
-            .join("runs")
-            .join(format!("{name}-{}-{}", kind.slug(), stamp()));
+    // Beside the data, never in it: the harness refuses a task folder under its data
+    // that is not one of the task's own places (`check_grants`), and the case's
+    // repository is the task folder.
+    let data = options.data_dir();
+    let mut runs = data.file_name().unwrap_or_default().to_os_string();
+    runs.push("-runs");
+    let run_dir = data
+        .with_file_name(runs)
+        .join(format!("{name}-{}-{}", kind.slug(), stamp()));
     std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
     println!(
         "\n{}",
