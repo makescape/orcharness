@@ -141,6 +141,19 @@ def mcp(message):
     return ask({"subtype": "mcp_message", "server_name": "kernel", "message": message})
 
 
+def mcp_initialize():
+    """Claude Code's MCP handshake with the kernel server. A refusal ends the fake at once, as a
+    Claude Code without its kernel tools could not work: no test passes on a failed handshake."""
+    reply = mcp({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": {"name": "fake-claude", "version": os.environ.get("FAKE_CLAUDE_VERSION", "0.0.0")}}})
+    if reply.get("subtype") != "success" or "error" in reply["response"]["mcp_response"]:
+        sys.stderr.write(f"fake claude: MCP initialize refused: {json.dumps(reply)}\n")
+        sys.stderr.flush()
+        os._exit(3)
+    return reply
+
+
 requests = [0]
 
 
@@ -613,8 +626,7 @@ def stream():
                     os.kill(int(os.environ["FAKE_KILL_PID"]), 9)
                     return
                 if request["subtype"] == "initialize" and request.get("sdkMcpServers"):
-                    log({"mcp_initialize": mcp({"jsonrpc": "2.0", "id": 0, "method": "initialize",
-                                                "params": {"protocolVersion": "2025-11-25"}})})
+                    log({"mcp_initialize": mcp_initialize()})
                 if request["subtype"] == "initialize" and os.environ.get("FAKE_INIT_DELAY"):
                     time.sleep(float(os.environ["FAKE_INIT_DELAY"]))
                 reply, stopped = {}, False
