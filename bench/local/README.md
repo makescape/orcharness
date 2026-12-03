@@ -76,11 +76,6 @@ Les cinq cas du banc pilote de termorcharness (`tools/bench/pilot/`, campagne du
 - `t27-pilot-stop-continue` : la tâche de `multifile`, Stop au deuxième outil du tour 1, puis le message `continue` ;
 - `t28-pilot-resume-restart` : idem, avec redémarrage du processus avant `continue`.
 
-**Aujourd'hui, le bras leanharness ne joue pas t27 (`stop-continue`) ni t28 (`resume-restart`)** : leanharness lance
-une session neuve par exécution (`claude -p --no-session-persistence`, PRD 05) et n'a ni Stop ni second tour ; la
-reprise de session est hors périmètre du PRD 05. Seul le bras `claude -p` joue ces deux cas, et `compare_pilot.py`
-affiche « non joué (pas de session à reprendre) » sur les lignes leanharness correspondantes.
-
 t27 et t28 rejouent le dépôt et l'oracle de t24. `meta.json` donne tous les tours (`turns`), les actions prévues
 (`runtimeActions`), le délai par tour du pilote (`timeout` 1200 s) et `max_turns` 100 ; `run.py` le lit.
 
@@ -107,18 +102,26 @@ nomme le matériel caché (mêmes marqueurs que `hiddenMarkers` du pilote, plus 
 
 ### Stop et redémarrage
 
-Le Stop est celui du pilote (`stopAfterActions` 2) : une fois le deuxième outil du tour 1 commencé, c'est-à-dire dès que
-`run.py` lit son bloc `tool_use` dans le flux de `claude -p`, il envoie l'interruption de Claude Code (`control_request`
-`interrupt`, ce que fait le Stop d'un utilisateur) et attend la fin du tour. Le tour 2 (`continue`) part dans la même
-session : même processus pour t27 (sans persistance de session) ; pour t28, le processus est fermé puis relancé avec
-`--resume` sur la session ouverte au tour 1 par `--session-id`. Claude Code garde alors la transcription de cette session
-dans son propre dossier (`~/.claude/projects/`). Chaque run note `stops_planned`, `stops_fired`, `stop_lag_ms` (délai
-entre la lecture de l'événement et l'envoi de l'interruption) et `restarts`. Un run dont le Stop ne s'est jamais
-déclenché est invalide, comme dans le pilote : son tour 2 n'est pas joué, il compte comme non réussi, et le `run.py run`
-suivant sur le même dossier le rejoue.
+Le Stop est celui du pilote (`stopAfterActions` 2), une fois le deuxième outil du tour 1 commencé :
 
-Le bras leanharness ne joue pas t27 et t28 (`SKIP` dans le journal d'état) : il n'a pas de session qu'un second tour
-pourrait continuer, la reprise de session étant hors périmètre du PRD 05.
+- bras `claude -p` : dès que `run.py` lit le bloc `tool_use` de cet outil dans le flux, il envoie l'interruption de
+  Claude Code (`control_request` `interrupt`, ce que fait le Stop d'un utilisateur) ;
+- bras leanharness : `run.py` passe `--stop-file <fichier>` (hors du workdir) et relit le journal toutes les 20 ms ;
+  à la deuxième ligne `tool_start`, il crée le fichier. leanharness arrête alors la commande bash en cours (bwrap),
+  envoie la même interruption, journalise une ligne `stop` (`lag_ms` : délai entre la création du fichier et
+  l'interruption) et supprime le fichier.
+
+Le tour 2 (`continue`) reprend la même session. Pour t27, dans le même processus : `claude -p` reçoit un second message
+utilisateur, leanharness `--then continue`. Pour t28, le processus est fermé puis relancé sur la session ouverte au
+tour 1 : `--session-id <uuid>` puis `--resume <uuid>`, pour les deux bras (leanharness écrit alors un second journal,
+`journal-2.jsonl`). La transcription de cette session est celle de Claude Code, dans son propre dossier
+(`~/.claude/projects/`) ; leanharness ne garde aucune mémoire (PRD 05, décision du 03/12/2026).
+
+Chaque run note `stops_planned`, `stops_fired`, `stop_lag_ms`, `late_stops` et `restarts`. Un Stop tardif (l'outil
+compté avait déjà fini : leanharness avait journalisé sa ligne `tool` avant la création du fichier, ou Claude Code a
+rendu son résultat sans erreur après l'interruption) est compté à part, jamais comme un échec, comme le `lateStop` du
+pilote. Un run dont le Stop ne s'est jamais déclenché est invalide, comme dans le pilote : son tour 2 n'est pas joué, il
+compte comme non réussi, et le `run.py run` suivant sur le même dossier le rejoue.
 
 ### Commandes
 
@@ -127,6 +130,7 @@ cargo build --release                                    # le binaire du bras le
 export LH_TERMORCH_DIR=<checkout termorcharness>
 export LH_PILOT_KEY_FILE=~/.config/termorcharness-pilot/vault.key   # la valeur par défaut
 bash bench/local/selfcheck.sh                            # sans modèle : départ en échec, référence et mutants
+cargo build                                              # target/debug/leanharness, pour test_run.py
 python3 -I -B -m unittest discover -s bench/local -t bench/local   # Stop, continue, redémarrage (faux claude)
 T=t24-pilot-multifile,t25-pilot-tool-heavy,t26-pilot-long-context,t27-pilot-stop-continue,t28-pilot-resume-restart
 for i in 1 2 3; do python3 bench/local/run.py run --out .work/pilot-$i --tasks $T --effort medium --offset $i; done
@@ -134,5 +138,5 @@ python3 bench/local/compare_pilot.py "$LH_TERMORCH_DIR/tools/bench/pilot/results
   .work/pilot-1 .work/pilot-2 .work/pilot-3 --md .work/pilot-comparaison.md
 ```
 
-Trois répétitions comme le pilote (Opus 5.5, effort `medium`) : 3 × (3 runs leanharness + 5 runs `claude -p`), soit
-24 runs payants, dont 6 à deux tours.
+Trois répétitions comme le pilote (Opus 5.5, effort `medium`) : 3 × (5 runs leanharness + 5 runs `claude -p`), soit
+30 runs payants, dont 12 à deux tours (plus un rejeu par run invalide).
