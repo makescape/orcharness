@@ -4,7 +4,7 @@
 import { Database } from 'bun:sqlite'
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
-import type { BenchRecord } from './ladder-rules'
+import { codexQuota, type BenchRecord } from './ladder-rules'
 import { PROBE_MS, probe, sessionPids, killSession } from './runtime-rules'
 
 export type BenchArm = { id: string; kind: 'bench'; provider: 'claude' | 'codex'; engine: string; flags: string[] }
@@ -734,9 +734,38 @@ export function realTarget(path: string): string {
   return join(realpathSync(head), ...rest)
 }
 
-/** termorcharness's own accounts in its data directory `accounts`: the homes the bench gives the Claude and Codex
- * arms (`--claude-home`, `--codex-home`), which their engines are granted. */
+/** The fake accounts of a dry run in its folder `accounts`: the homes it gives the Claude and Codex arms
+ * (`--claude-home`, `--codex-home`), which their engines are granted. A campaign names none: it runs on the CLI logins. */
 export const accountHomes = (accounts: string) => ({ claude: join(accounts, 'claude-home'), codex: join(accounts, 'codex-home') })
+
+/** The home flag of a `provider`'s bench run. A campaign names no home: each run's own fresh homes have no login, so
+ * the bench borrows the CLI's. Only a dry run names its fake ones (`homes`), and only a dry run has them. */
+export function homeFlags(dryRun: boolean, homes: { claude: string; codex: string } | null, provider: 'claude' | 'codex'): string[] {
+  if (dryRun !== (homes !== null)) throw new Error('A dry run plays its fake homes and a campaign the CLI logins, never the other')
+  return !homes ? [] : provider === 'claude' ? ['--claude-home', homes.claude] : ['--codex-home', homes.codex]
+}
+
+/** `claude auth status --json` (its exit `code`, `out`, `err`) as the pilot requires it: null when signed in to the
+ * Claude subscription (exit 0, `loggedIn: true`, `authMethod: 'claude.ai'`), otherwise why not. Anything else, a
+ * timeout, another exit code or a missing field included, holds the Claude arms back. */
+export function claudeProblem(code: number | null, out: string, err: string): string | null {
+  if (code === null) return err
+  let status: { loggedIn?: unknown; authMethod?: unknown } | null = null
+  try { status = JSON.parse(out) } catch { /* said below */ }
+  if (code === 0 && status?.loggedIn === true && status.authMethod === 'claude.ai') return null
+  return status ? `exit ${code}, loggedIn ${String(status.loggedIn)}, authMethod ${String(status.authMethod)}` : `exit ${code}, no answer it can read: ${err.trim().slice(-200)}`
+}
+
+/** `termorcharness status` (its exit `code`, `out`, `err`) as the pilot requires it for the Codex arms: exit 0, a
+ * ChatGPT account signed in through the Codex CLI's login (`via le CLI Codex`; through its own home in a dry run,
+ * `cli` false) and a quota that reads, whose highest share it returns; otherwise why not. */
+export function codexAccount(code: number | null, out: string, err: string, cli: boolean): { percent: number } | { problem: string } {
+  if (code === null) return { problem: err }
+  if (code !== 0) return { problem: `termorcharness status failed: ${err.trim().slice(-200)}` }
+  const line = out.split('\n').find((l) => /^ChatGPT\s*:/.test(l))
+  if (!line?.includes(' · offre ') || line.includes('via le CLI Codex') !== cli) return { problem: `not signed in to ChatGPT${cli ? ' through the Codex CLI' : ''}: ${line?.trim() ?? 'no ChatGPT line'}` }
+  return codexQuota(out)
+}
 
 /** The folder of Pi's installed package when `pi` (a real path) is its own entry: the `bin.pi` of the nearest
  * package.json above it, a regular file of at most 1 MiB, in a folder named as Pi's package is installed
@@ -951,15 +980,16 @@ export function engineRoots(binary: string, release: boolean, path: string, deni
 }
 
 /** Every folder a confined arm is granted, from the same values the runner launches the arms with: the repository,
- * termorcharness's data directory and the account homes in it, Pi's profile and what Pi's sandbox reads (`pi`: Pi's
+ * the account homes the arms are given (`homes`: a dry run's fake ones; none in a campaign, whose engines keep their
+ * homes in each run's own data and get the CLI logins from the host), Pi's profile and what Pi's sandbox reads (`pi`: Pi's
  * entry checked by `piEntry`, null for a Pi absent or refused, which is granted nothing, its profile included), and what the
  * engine profiles grant the Claude and Codex programs the arms run, when found, on the engines' PATH `path` with
  * `home` denied (`engineRoots`). */
 export function grantedRoots(at: {
-  root: string; accounts: string; piAgentDir: string; node: string | null; pi: string | null; claude: string | null; codex: string | null; path: string; home: string
+  root: string; homes: string[]; piAgentDir: string; node: string | null; pi: string | null; claude: string | null; codex: string | null; path: string; home: string
 }): string[] {
   const denied = deniedRoots(at.home)
-  return [at.root, at.accounts, ...Object.values(accountHomes(at.accounts)), ...(at.pi && at.node ? [at.piAgentDir, ...piReadRoots(at.node, at.pi, at.path, denied)] : []),
+  return [at.root, ...at.homes, ...(at.pi && at.node ? [at.piAgentDir, ...piReadRoots(at.node, at.pi, at.path, denied)] : []),
     ...(at.claude ? engineRoots(at.claude, false, at.path, denied) : []), ...(at.codex ? engineRoots(at.codex, true, at.path, denied) : [])]
 }
 
