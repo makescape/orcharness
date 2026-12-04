@@ -34,7 +34,9 @@ script.json:
                                      or without CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL, then
                                      `model_refusal_no_fallback` and the error result; otherwise a
                                      `model_refusal_fallback` notice to M2 inside the retry, before its
-                                     `message_delta`, and the next requests come from M2
+                                     `message_delta`, and the next requests come from M2;
+                                     with "final": no fallback whatever the variables (the
+                                     fallback model refusing too)
   result_usage  usage of the `result` event (default: the sum of the requests)
   result_extra  more fields of the `result` event (default: none)
   model_usage   modelUsage of the `result` event (default: the model, with the result's input)
@@ -44,6 +46,7 @@ script.json:
   ignore_max_turns  make requests past --max-turns (default: stop before, error_max_turns)
   steps2        the steps of every later user message of the process, and of every message of a
                 resumed one (--resume) (default: none)
+  steps_next    the steps of the first message of every later process of the trial (default: steps)
 
 system/init and the result carry the --session-id or --resume value as session_id (default S1).
 
@@ -74,6 +77,17 @@ per_model = {}
 MAX_TURNS = int(ARGV[ARGV.index("--max-turns") + 1]) if "--max-turns" in ARGV else None
 SESSION = next((ARGV[i + 1] for i, a in enumerate(ARGV) if a in ("--session-id", "--resume")), "S1")
 prompts = [0]
+
+
+def process_number():
+    """1 for the trial's first process, then 2, 3..."""
+    path = os.path.join(HERE, "processes")
+    n = int(open(path).read()) + 1 if os.path.exists(path) else 1
+    open(path, "w").write(str(n))
+    return n
+
+
+PROCESS = process_number()
 
 
 def log(entry):
@@ -155,9 +169,9 @@ def count(usage, output):
         mine[camel] = mine.get(camel, 0) + n
 
 
-def refuse(fallback):
+def refuse(fallback, final=False):
     """The refused request and Claude Code's retry. True when Claude Code falls back."""
-    falls_back = ("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK" not in os.environ
+    falls_back = (not final and "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK" not in os.environ
                   and os.environ.get("CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL") == "1")
     details = {"type": "refusal", "category": "reasoning_extraction", "explanation": "blocked"}
     for attempt in (1, 2):
@@ -230,6 +244,8 @@ def play(prompt):
     interrupted.clear()
     first = prompts[0] == 1 and "--resume" not in ARGV
     steps = SCRIPT["steps"] if first else SCRIPT.get("steps2", [])
+    if first and PROCESS > 1:
+        steps = SCRIPT.get("steps_next", steps)
     if not SCRIPT.get("no_init"):
         send({"type": "system", "subtype": "init", "session_id": SESSION, "model": MODEL,
               "tools": SCRIPT.get("tools", ["mcp__lean__bash"]), "apiKeySource": "none",
@@ -277,7 +293,7 @@ def play(prompt):
             result("success", is_error=True, result=fail.get("text", ""), **extra)
             return
         elif "refuse" in step:
-            if not refuse(step["refuse"]):
+            if not refuse(step["refuse"], step.get("final", False)):
                 return
         elif "permission" in step:
             answer = ask({"subtype": "can_use_tool", "tool_name": step["permission"], "input": {},

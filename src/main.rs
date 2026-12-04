@@ -54,7 +54,8 @@ options:
                           turn interrupted, a `stop` line journaled and the file removed
   --then <text>           claude only: a second user message, sent once the first turn has ended
   --refusal-fallback      claude only: when the model refuses, Claude Code retries on another model and
-                          keeps it (default off: a refusal ends the run as `refusal`)
+                          keeps it; a refusal no model takes over starts a new session that continues
+                          the task, twice at most (default off: a refusal ends the run as `refusal`)
 
 The credential (ANTHROPIC_API_KEY for api, the optional CLAUDE_CODE_OAUTH_TOKEN
 for claude) and the secrets are read from their variables; the harness then
