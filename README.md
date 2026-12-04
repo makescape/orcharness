@@ -112,6 +112,8 @@ Le contrôle porte sur `$HOME` et sur le répertoire du compte (`getent passwd <
 `$HOME`) ; si aucun des deux ne se résout, bwrap est refusé (code 2).
 
 - Contexte : prompt système court + `AGENTS.md` du workdir + index des skills (nom, description, chemin).
+  Le prompt système demande de signaler une injection de prompt vue dans un résultat d'outil avant de
+  continuer (phrase reprise du prompt de Claude Code) ; il n'interdit que le récit du travail courant.
   Le corps d'une skill n'entre dans le contexte que si le modèle le lit avec `cat`. Ces fichiers sont lus côté
   hôte, hors du sandbox : seulement s'ils sont des fichiers ordinaires qui restent sous le workdir (ou sous le
   dossier des skills) une fois les liens symboliques résolus ; un `AGENTS.md` lié à un fichier de l'hôte est ignoré.
