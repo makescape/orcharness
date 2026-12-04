@@ -438,6 +438,13 @@ pub(crate) fn userns_refusal(
                  `sudo apparmor_parser -r`)"
             ),
         ));
+        // The one Flatpak, Codex CLI and Claude Code ask for too (`bwrap`).
+        remedies.push(remedy(
+            Breadth::Program,
+            "kernel.apparmor_restrict_unprivileged_userns = 1 : ou un profil AppArmor qui accorde \
+             `userns,` à /usr/bin/bwrap sans confiner ce qu'il lance (`flags=(unconfined)`), \
+             par lequel le lanceur passe alors",
+        ));
         // Turns the restriction off for every program of the machine: last of all.
         remedies.push(remedy(
             Breadth::ProtectionOffMachine,
@@ -842,6 +849,7 @@ mod tests {
             &text,
             &[
                 "kernel.apparmor_restrict_unprivileged_userns = 1 : un profil AppArmor",
+                "kernel.apparmor_restrict_unprivileged_userns = 1 : ou un profil AppArmor qui accorde `userns,` à /usr/bin/bwrap",
                 "un filtre seccomp est actif (Seccomp: 2) : s'il refuse unshare (CLONE_NEWUSER, CLONE_NEWNS, CLONE_NEWPID) et mount",
                 "un filtre seccomp est actif dans ce conteneur : en dernier recours seulement",
                 "kernel.apparmor_restrict_unprivileged_userns = 1 : en dernier recours, ce sysctl à 0",
@@ -857,6 +865,7 @@ mod tests {
             &noble,
             &[
                 "kernel.apparmor_restrict_unprivileged_userns = 1 : un profil",
+                "kernel.apparmor_restrict_unprivileged_userns = 1 : ou un profil",
                 "kernel.apparmor_restrict_unprivileged_userns = 1 : en dernier recours",
             ],
         );
