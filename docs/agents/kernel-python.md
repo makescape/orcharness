@@ -408,3 +408,14 @@ kernel's folder could not be read safely. On Linux and macOS it is on, with no f
 - Not verified on Windows (venv through the `Scripts\python.exe` launcher in AppContainer, task venv, read-only attribute)
   or Linux (Landlock, `python3-venv`, `lib64`): `termorcharness-kernel` passes clippy for `x86_64-pc-windows-msvc`, the workspace
   passes clippy under Linux (Docker), no tests ran there.
+
+### Integers of more than 4300 digits
+
+Since 04/12/2026 the kernel instructions (`engine.rs`, `INSTRUCTIONS` and the container's) say that Python refuses to
+convert an integer of more than 4300 digits between text and `int` (`int(text)`, `str(n)`, f-strings; the default of
+`sys.int_info.default_max_str_digits` since Python 3.11), and that code meant for numbers of any size raises that limit
+(`sys.set_int_max_str_digits`) or avoids the conversion, tested with such a number. Measured on the harness v2 bench
+(runs 40 and 41, `tc-claude` and `lean`): the same four robustness cases failed every time, all on 5000-digit numbers
+(a version, a price, a refund, a regex repeat count), with `ValueError: Exceeds the limit (4300 digits)`; the two
+leaders, regraded on the same machine, pass them. It is a fact of Python, not of that bench: the code a model writes
+runs outside the kernel, under the default limit, so lifting it in the kernel would hide the failure instead.
