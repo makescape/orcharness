@@ -2,7 +2,7 @@
 
 ## Harness on Linux
 
-On Linux, the `landlock` backend (DEV-ESC-27, `termorcharness-sandbox/src/linux/`) is selected without an environment variable as soon as the kernel has Landlock ABI 4 (Linux 6.7: files and TCP ports). With unprivileged user namespaces (including `/proc` in the PID namespace), it confines fully, as described below. Where they are refused (Ubuntu 23.10 and later with `kernel.apparmor_restrict_unprivileged_userns=1`, a container's seccomp profile), it falls back to Landlock and seccomp alone, a partial confinement that needs Landlock ABI 6 (Linux 6.12) and says what it loses (section "Without user namespaces: partial confinement"). Without Landlock ABI 4, or without namespaces nor ABI 6, there is no backend, and the refusal names the situation and what to do (table under "When the sandbox cannot start"). A probe (`--probe` of the launcher) checks this once per process. `TERMORCHARNESS_SANDBOX=none` always refuses; `host` (`termorcharness-server`) and `container` (bench), when explicitly selected, take precedence over Landlock. `termorcharness-server` (SSH machine) also uses Landlock when available on the machine, and sets `TERMORCHARNESS_SANDBOX=host` only as a fallback, with the reason for that refusal (DEV-ESC-86, 08/11/2026, `remote-hosts.md`); the static musl binary compiles and applies Landlock and seccomp as they are (measured on 08/11/2026 in Docker, aarch64).
+On Linux, the `landlock` backend (DEV-ESC-27, `termorcharness-sandbox/src/linux/`) is selected without an environment variable as soon as the kernel has Landlock ABI 4 (Linux 6.7: files and TCP ports). With unprivileged user namespaces (including `/proc` in the PID namespace), it confines fully, as described below; where the launcher may not make them but `/usr/bin/bwrap` may, it confines fully the same way through bubblewrap (section "Through bubblewrap"). Where they are refused to both (Ubuntu 23.10 and later with `kernel.apparmor_restrict_unprivileged_userns=1`, a container's seccomp profile), it falls back to Landlock and seccomp alone, a partial confinement that needs Landlock ABI 6 (Linux 6.12) and says what it loses (section "Without user namespaces: partial confinement"). Without Landlock ABI 4, or without namespaces nor ABI 6, there is no backend, and the refusal names the situation and what to do (table under "When the sandbox cannot start"). A probe (`--probe` of the launcher) checks this once per process. `TERMORCHARNESS_SANDBOX=none` always refuses; `host` (`termorcharness-server`) and `container` (bench), when explicitly selected, take precedence over Landlock. `termorcharness-server` (SSH machine) also uses Landlock when available on the machine, and sets `TERMORCHARNESS_SANDBOX=host` only as a fallback, with the reason for that refusal (DEV-ESC-86, 08/11/2026, `remote-hosts.md`); the static musl binary compiles and applies Landlock and seccomp as they are (measured on 08/11/2026 in Docker, aarch64).
 Measured on Linux 7.2 (OrbStack, aarch64), ABI 10, in a `rust:1` container launched with `--security-opt seccomp=unconfined` (Docker's seccomp profile refuses `unshare`) and `--security-opt systempaths=unconfined` (a masked `/proc` cannot be remounted), never `--privileged`.
 
 Every child goes through a launcher, as on Windows: the executable itself (`--termorcharness-sandbox-launch`, `run_launcher_if_asked` at the start of `main`), or the `termorcharness-sandbox-launch` binary next to a test binary. No `pre_exec`: the harness has threads, and after a `fork` it could neither allocate nor enter a user namespace (`unshare(CLONE_NEWUSER)` is refused for a process with multiple threads). Three processes: the launcher, held by the caller, enters new user (same uid), mount and PID namespaces, prepares mounts and relays its signals; init, PID 1 in the namespace, mounts its `/proc`, reaps orphans and dies with the launcher (`PDEATHSIG`); the program is confined by Landlock then seccomp just before its `exec`. When init dies, the kernel kills the whole PID namespace: a `setsid` or double `fork` from a cell survives neither its kernel nor the harness. The launcher exits like the program (code or same signal). A cell sees the pids in its namespace, not those of the host.
@@ -57,6 +57,7 @@ and its remedies are what restores the full one.
 | Reading (and the failed step it must match) | Remedy it makes relevant | Breadth |
 |---|---|---|
 | `kernel.apparmor_restrict_unprivileged_userns = 1` (Ubuntu 23.10 and later), any namespace step | An AppArmor profile granting `userns,` to the launcher (path in the message), loaded with `apparmor_parser -r` | program |
+| `kernel.apparmor_restrict_unprivileged_userns = 1`, any namespace step | Or a profile granting `userns,` to `/usr/bin/bwrap` without confining what it runs (`flags=(unconfined)`): the launcher then runs through it (section "Through bubblewrap") | program |
 | `Seccomp: 2`, Landlock query failed | Allow `landlock_create_ruleset`, `landlock_add_rule`, `landlock_restrict_self`: in a container, a profile derived from its own; outside, the systemd unit's `SystemCallFilter=` | program |
 | `Seccomp: 2`, `unshare` or private-mount step | Allow `unshare` (`CLONE_NEWUSER`, `CLONE_NEWNS`, `CLONE_NEWPID`) and `mount` (the launcher uses no `clone` with namespace flags, no `pivot_root`): container profile, or the unit's `RestrictNamespaces=` and `SystemCallFilter=` | program |
 | `lsm` list read without `landlock`, Landlock query failed | Enable it (`lsm=` on the kernel command line; under WSL2 `kernelCommandLine` in `.wslconfig`) if built in (`CONFIG_SECURITY_LANDLOCK`, `/boot/config-<version>`), otherwise a kernel that has it | machine setting |
@@ -87,6 +88,34 @@ systemd filter outside a container, and a launcher failing at `uid_map` with `un
 real on 29/11/2026 on Linux 7.2 (OrbStack): under Docker's default seccomp profile (uid 1000), and with
 `user.max_user_namespaces = 0` in a nested user namespace. The AppArmor, Debian sysctl, WSL and old-kernel messages
 were not seen on a real machine.
+
+### Through bubblewrap
+
+Since 04/12/2026, when the namespace probe (`--probe`) fails, the parent runs the same probe inside `/usr/bin/bwrap`
+(`linux/bwrap.rs`) before the mode without namespaces. It is the case of Ubuntu 23.10 and later with
+`kernel.apparmor_restrict_unprivileged_userns = 1` and an AppArmor profile that grants `userns,` to `/usr/bin/bwrap`
+without confining what it runs (`flags=(unconfined)`), the profile Flatpak, Codex CLI and Claude Code ask for: the
+restriction holds for the launcher, not for bwrap and its children. Only that path is used, and only when it and every
+folder above it belong to root and nobody else may write them (`bwrap::trusted`). When the probe passes there, every
+launch and the loopback probe go through it; nothing else changes: bwrap makes only a user and a mount namespace that
+see the whole machine (`--dev-bind / / --die-with-parent`), and the launcher inside makes its own namespaces, nested,
+and the whole confinement above. `partial_reason()` stays `None`.
+
+Two launchers. The outer one (`--via-bwrap`, first argument of the plan) is the process the caller holds; it runs
+bwrap in a process group of its own (a terminal's ^C reaches the outer launcher only, which passes it on once), with
+the inner one (`--status-fd N`, then `--sigchld-ignored` when the caller ignored SIGCHLD, which the outer launcher
+reset before bwrap). bwrap passes no signal on and turns a death by a signal into the code 128 + n (measured with
+bwrap 0.11), so the inner launcher writes its pid, then its program's wait status, on that pipe: the outer one passes
+its signals to the inner one through a pidfd, opened once the pid is read and trusted only while the pipe shows the
+inner launcher has not ended, and ends the way the program ended. When the outer launcher dies, even by `SIGKILL`,
+bwrap kills the inner one, whose init dies with it (`PDEATHSIG`), and the kernel ends its PID namespace
+(`nothing_a_child_detaches_outlives_it` passes through bwrap). A launch that fails inside ends with the inner
+launcher's code (125).
+
+Not covered: Ubuntu's own `bwrap-userns-restrict` profile, which stacks `unpriv_bwrap` on what bwrap runs and denies
+it every capability, so the nested namespaces fail; the probe through bwrap fails there too, and the backend falls
+back to the mode below, its cause naming both refusals. Measured on Linux 7.0 (Ubuntu 26.04, sysctl at 1, bwrap's
+profile unconfined, no profile for the launcher, 04/12/2026): `tests/linux.rs` (24 tests) passes through bwrap.
 
 ### Without user namespaces: partial confinement
 

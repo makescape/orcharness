@@ -15,8 +15,10 @@
 //! - Processes: a PID namespace whose init dies with the launcher, so the
 //!   kernel kills whatever a cell left behind, `setsid` included.
 //!
-//! Needs Landlock ABI 4 (Linux 6.7) and unprivileged user namespaces. Where the
-//! namespaces are refused (Ubuntu 23.10 and later with
+//! Needs Landlock ABI 4 (Linux 6.7) and unprivileged user namespaces. Where only
+//! `/usr/bin/bwrap` may make them (Ubuntu's AppArmor restriction, with a profile
+//! for bwrap alone), the launcher runs inside bwrap and confines the same (`bwrap`).
+//! Where the namespaces are refused to both (Ubuntu 23.10 and later with
 //! `kernel.apparmor_restrict_unprivileged_userns=1`, a container's seccomp
 //! profile), the backend falls back to Landlock and seccomp alone
 //! (`landlock_only`, Landlock ABI 6, Linux 6.12): partial confinement, said with
@@ -40,6 +42,7 @@
 //! container's read-only kernel (feature `container`) uses the same mode.
 
 mod absent;
+mod bwrap;
 mod diagnose;
 mod egress;
 mod filter;
