@@ -277,11 +277,20 @@ fn run_tool(
         .clamp(1, cfg.max_timeout);
     match sandbox.exec(command, Duration::from_secs(secs)) {
         Ok(out) => {
-            let text = bash::truncate(
+            let mut text = bash::truncate(
                 &redactor.apply(&out.text),
                 out.dropped,
                 cfg.max_output_bytes,
             );
+            // Said after the cut, so never lost; how to get more time when there is any.
+            if out.timed_out {
+                text.push_str(&format!("\n[timed out after {secs}s"));
+                if secs < cfg.max_timeout {
+                    let max = cfg.max_timeout;
+                    text.push_str(&format!(": rerun with a larger `timeout`, up to {max}s"));
+                }
+                text.push(']');
+            }
             let code = out.exit_code.map_or("none".into(), |c| c.to_string());
             let record = json!({
                 "command": command,
@@ -496,6 +505,20 @@ pub mod tests {
         let mut sb = none_sandbox();
         let (out, is_error, _) = run_tool(&cfg(false), &mut sb, &json!({"command": "exit 4"}), &r);
         assert!(is_error && out.ends_with("[exit code: 4]"));
+    }
+
+    #[test]
+    fn a_timeout_says_how_much_longer_can_be_asked() {
+        let r = Redactor(vec![]);
+        let mut sb = none_sandbox();
+        let cmd = |t| json!({"command": "sleep 5", "timeout": t});
+        let (out, is_error, rec) = run_tool(&cfg(false), &mut sb, &cmd(1), &r);
+        assert!(is_error && rec["timed_out"] == true, "{out}");
+        let hint =
+            "[timed out after 1s: rerun with a larger `timeout`, up to 10s]\n[exit code: none]";
+        assert!(out.ends_with(hint), "{out}");
+        let schema = input_schema(&cfg(false)).to_string();
+        assert!(schema.contains("Timeout in seconds (default 5, max 10)."));
     }
 
     #[test]

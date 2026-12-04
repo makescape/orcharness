@@ -127,7 +127,10 @@ Le contrôle porte sur `$HOME` et sur le répertoire du compte (`getent passwd <
   dossier des skills) une fois les liens symboliques résolus ; un `AGENTS.md` lié à un fichier de l'hôte est ignoré.
 - Cache de prompt : points de cache sur le bloc système (outil + système) et sur le dernier message.
 - Exécution : `bash -c` dans le workdir, environnement vidé sauf `PATH HOME USER LANG LC_ALL TERM TMPDIR`,
-  groupe de processus tué au timeout, sortie bornée pendant l'exécution. Les processus lancés en arrière-plan
+  groupe de processus tué au timeout, sortie bornée pendant l'exécution. Une commande coupée par son délai
+  le dit au modèle après la sortie tronquée, avec le maximum qu'il peut demander
+  (``[timed out after 120s: rerun with a larger `timeout`, up to 600s]``, défauts de `--timeout` et
+  `--max-timeout`, que le schéma de l'outil annonce aussi). Les processus lancés en arrière-plan
   survivent à l'appel (un serveur reste disponible pour la suite de la tâche).
 - Sandbox (PRD 02, `--sandbox bwrap`, défaut) : une session bubblewrap par exécution, avec de nouveaux
   namespaces user, mount, pid, net, ipc et uts. La racine est un tmpfs vide : seuls `/usr /bin /sbin /lib*
