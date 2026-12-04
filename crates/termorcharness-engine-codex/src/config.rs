@@ -93,6 +93,10 @@ pub struct CodexConfig {
     pub sandbox: Option<EngineSandbox>,
     /// Home of the Codex CLI, whose login serves when `codex_home` has none.
     pub cli_home: Option<PathBuf>,
+    /// A ChatGPT access token handed over without its refresh token (the bench's
+    /// `--codex-login-file`): borrowed like the CLI's login, before it and in its
+    /// place, and never renewed. Once expired, the session fails ([`auth::GIVEN_LOGIN_EXPIRED`]).
+    pub given_login: Option<auth::CliLogin>,
     /// The versions termorcharness mode accepts from `initialize`: [`CODEX_VERSION`] alone in
     /// [`Self::isolated`]. The app (termorcharness-host, DEV-ESC-82), the CLI and the bench
     /// ([`Self::on_machine`]) set the version of the program they chose, the
@@ -268,6 +272,7 @@ impl CodexConfig {
             request_timeout: Duration::from_secs(30),
             sandbox: None,
             cli_home: None,
+            given_login: None,
             accepted_versions: vec![CODEX_VERSION.to_owned()],
             secret_env: Default::default(),
             gateway: None,
@@ -320,6 +325,9 @@ impl CodexConfig {
     /// its login: a single-use refresh token must have a single user.
     pub fn renew_cli_login(&self) -> Result<auth::CliLogin, ClientError> {
         let setup = |text: &str| ClientError::Setup(std::io::Error::other(text.to_owned()));
+        if self.given_login.is_some() {
+            return Err(setup(auth::GIVEN_LOGIN_EXPIRED));
+        }
         let home = self
             .cli_home
             .as_deref()
@@ -531,6 +539,14 @@ impl CodexConfig {
     /// The home's own login first: the CLI's is read, and renewed by the CLI, only when
     /// the home has none.
     pub(crate) fn borrow_cli_login(&self, server: &mut AppServer) -> Result<(), ClientError> {
+        if let Some(login) = &self.given_login {
+            if login.expires_within(Duration::ZERO) {
+                return Err(ClientError::Setup(std::io::Error::other(
+                    auth::GIVEN_LOGIN_EXPIRED,
+                )));
+            }
+            return auth::borrow_cli_login(server, login);
+        }
         if self.cli_home.is_none() || auth::account(server)?.kind.is_some() {
             return Ok(());
         }

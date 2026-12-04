@@ -82,7 +82,8 @@ class CommandConstruction(unittest.TestCase):
             str(agent.HARNESS), "run", "$dir", "--consigne-file", str(agent.CONSIGNE), "--in-place", "--yes", "--grant", "task",
             "--engine", "termorcharness", "--data", str(agent.DATA), "--codex-home", str(agent.CODEX_HOME),
             "--credentials", "file", "--turn-timeout", "10", "--cell-timeout", "5",
-            "--max-tool-calls", "7", "--model", "m", "--effort", "xhigh", "--flag", "search.grep",
+            "--max-tool-calls", "7", "--codex-login-file", str(agent.SECRETS / "codex-login.json"),
+            "--model", "m", "--effort", "xhigh", "--flag", "search.grep",
         ])
 
     def test_the_goal_loop_is_asked_with_its_time_limit(self):
@@ -97,10 +98,10 @@ class CommandConstruction(unittest.TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "goal_minutes must be a positive"):
                 agent.TermorcharnessAgent(goal_minutes=value, **settings)._args()
 
-    def test_claude_command_names_the_key_variable_never_its_value(self):
+    def test_claude_command_names_the_key_file_never_its_value(self):
         line = args("claude", model="claude-opus-5-5")
         self.assertEqual(line[line.index("--engine") + 1], "claude@termorcharness")
-        self.assertEqual(line[line.index("--claude-api-key-env") + 1], "ANTHROPIC_API_KEY")
+        self.assertEqual(line[line.index("--claude-api-key-file") + 1], str(agent.SECRETS / "claude-api-key"))
         self.assertEqual(line[line.index("--claude-model") + 1], "claude-opus-5-5")
         self.assertEqual(line[line.index("--claude-effort") + 1], "medium")
         for codex_only in ("--codex-home", "--credentials", "--model", "--effort"):
@@ -111,8 +112,8 @@ class CommandConstruction(unittest.TestCase):
 
     def test_claude_on_a_token_names_the_token_variable_never_its_value(self):
         line = args("claude", auth="oauth")
-        self.assertEqual(line[line.index("--claude-oauth-token-env") + 1], "CLAUDE_CODE_OAUTH_TOKEN")
-        self.assertNotIn("--claude-api-key-env", line)
+        self.assertEqual(line[line.index("--claude-oauth-token-file") + 1], str(agent.SECRETS / "claude-oauth-token"))
+        self.assertNotIn("--claude-api-key-file", line)
         self.assertNotIn(TOKEN, agent.shell_command(line))
         with self.assertRaises(RuntimeError):
             args("claude", auth="login")
@@ -336,16 +337,27 @@ class FakeEnvironment:
         self.calls = []
         self.root_calls = []
         self.uploads = {}
+        self.modes = {}
         self.stdout = stdout
         self.agent_stdout = agent_stdout
 
     async def exec(self, command, user=None, env=None, cwd=None, timeout_sec=None):
-        (self.root_calls if user == "root" else self.calls).append({"command": command, "env": env})
+        (self.root_calls if user == "root" else self.calls).append({"command": command, "env": env, "cwd": cwd})
         stdout = self.stdout if user == "root" else self.agent_stdout
         return types.SimpleNamespace(return_code=0, stdout=stdout, stderr="")
 
     async def upload_file(self, source_path, target_path):
         self.uploads[target_path] = Path(source_path).read_text()
+        self.modes[target_path] = Path(source_path).stat().st_mode & 0o777
+
+    def secret_uploads(self):
+        return {target: text for target, text in self.uploads.items() if target.startswith(str(agent.SECRETS))}
+
+    def assert_no_secret_in_calls(self, test, *secrets):
+        """No secret in any exec's command, env or cwd: Harbor turns env into argv."""
+        every_call = json.dumps(self.calls + self.root_calls)
+        for secret in secrets:
+            test.assertNotIn(secret, every_call)
 
 
 def as_agent_and_root(termorcharness):
@@ -360,29 +372,79 @@ def as_agent_and_root(termorcharness):
     termorcharness.exec_as_root = exec_as_root
 
 
+CODEX_ACCESS = "eyJhbGciOiJub25lIn0.eyJleHAiOjk5OTk5OTk5OTl9.FAKEFAKE"
+CODEX_EXPIRED = "eyJhbGciOiJub25lIn0.eyJleHAiOjF9.FAKEFAKE"
+CODEX_REFRESH = "rt-FAKE-REFRESH-0123456789"
+
+
 class CodexRun(unittest.TestCase):
-    def test_the_codex_login_is_removed_whatever_fails(self):
-        class FailingCopy(FakeEnvironment):
+    def run_codex(self, tmp, auth_text, environment=None):
+        auth = Path(tmp) / "auth.json"
+        auth.write_text(auth_text)
+        logs = Path(tmp) / "logs"
+        logs.mkdir(exist_ok=True)
+        termorcharness = agent.TermorcharnessAgent(logs_dir=logs, model_name="openai/m")
+        termorcharness._owner = "1000:1000"
+        environment = environment or FakeEnvironment()
+        as_agent_and_root(termorcharness)
+        with mock.patch.dict(agent.os.environ, {"CODEX_AUTH_JSON_PATH": str(auth)}):
+            asyncio.run(termorcharness.run("Fix it", environment, types.SimpleNamespace()))
+        return termorcharness, environment, logs
+
+    def test_only_the_access_token_reaches_the_trial_in_a_private_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            termorcharness, environment, logs = self.run_codex(tmp, json.dumps({"auth_mode": "chatgpt", "tokens": {
+                "access_token": CODEX_ACCESS, "refresh_token": CODEX_REFRESH, "account_id": "acct-fake"}}))
+            ((secret, text),) = environment.secret_uploads().items()
+            self.assertEqual(json.loads(text), {"access_token": CODEX_ACCESS, "account_id": "acct-fake"})
+            self.assertEqual(environment.modes[secret], 0o600)
+            self.assertIn(f"chown 1000:1000 {secret} && chmod 600 {secret}", [c["command"] for c in environment.root_calls])
+            self.assertNotIn("auth.json", json.dumps(environment.uploads))
+            self.assertNotIn(CODEX_REFRESH, json.dumps(environment.uploads))
+            environment.assert_no_secret_in_calls(self, CODEX_ACCESS, CODEX_REFRESH, "acct-fake")
+            (call,) = environment.calls
+            self.assertIsNone(call["env"])
+            self.assertIn(f"--codex-login-file {secret}", call["command"])
+            # Removed after the run, whatever termorcharness did with it.
+            self.assertEqual(environment.root_calls[-1]["command"], f"rm -f {secret}")
+            context = types.SimpleNamespace()
+            termorcharness.populate_context_post_run(context)
+            self.assertIs(context.metadata["credentialExpired"], False)
+
+    def test_a_token_expired_before_the_run_ended_marks_the_trial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            termorcharness, _, logs = self.run_codex(tmp, json.dumps({"auth_mode": "chatgpt", "tokens": {
+                "access_token": CODEX_EXPIRED, "refresh_token": CODEX_REFRESH, "account_id": "acct-fake"}}))
+            context = types.SimpleNamespace()
+            termorcharness.populate_context_post_run(context)
+            self.assertIs(context.metadata["credentialExpired"], True)
+
+    def test_the_secret_file_is_removed_whatever_fails(self):
+        class FailingRun(FakeEnvironment):
             async def exec(self, command, user=None, env=None, cwd=None, timeout_sec=None):
                 result = await super().exec(command, user, env, cwd, timeout_sec)
-                if user == "root" and command.startswith("chown"):
-                    raise RuntimeError("chown failed")
+                if user != "root" and "termorcharness.txt" in command:
+                    raise RuntimeError("run failed")
                 return result
 
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(RuntimeError):
+            environment = FailingRun()
+            try:
+                self.run_codex(tmp, json.dumps({"auth_mode": "chatgpt", "tokens": {
+                    "access_token": CODEX_ACCESS, "account_id": "acct-fake"}}), environment)
+            finally:
+                (secret,) = environment.secret_uploads()
+                self.assertEqual(environment.root_calls[-1]["command"], f"rm -f {secret}")
+
+    def test_an_auth_json_without_a_chatgpt_login_is_refused_without_its_content(self):
         with tempfile.TemporaryDirectory() as tmp:
             auth = Path(tmp) / "auth.json"
-            auth.write_text("{}")
-            termorcharness = agent.TermorcharnessAgent(logs_dir=tmp, model_name="openai/m")
-            environment = FailingCopy()
-            as_agent_and_root(termorcharness)
-            with mock.patch.dict(agent.os.environ, {"CODEX_AUTH_JSON_PATH": str(auth)}):
-                with self.assertRaises(RuntimeError):
-                    asyncio.run(termorcharness.run("Fix it", environment, types.SimpleNamespace()))
-            login = str(agent.CODEX_HOME / "auth.json")
-            self.assertIn(login, environment.uploads)
-            # The consigne went before the credential, and the credential is removed after the failure.
-            self.assertLess(list(environment.uploads).index(str(agent.CONSIGNE)), list(environment.uploads).index(login))
-            self.assertEqual(environment.root_calls[-1]["command"], f"rm -f {login}")
+            for text in ('{"auth_mode": "apikey", "OPENAI_API_KEY": "sk-FAKE"}', "not json",
+                         '{"auth_mode": "chatgpt", "tokens": {"access_token": "", "account_id": "a"}}'):
+                auth.write_text(text)
+                with self.subTest(text=text), self.assertRaisesRegex(RuntimeError, "ne contient pas de login ChatGPT") as caught:
+                    agent.codex_login(auth)
+                self.assertNotIn("FAKE", str(caught.exception))
 
 
 class JournalSnapshots(unittest.TestCase):
@@ -512,13 +574,17 @@ class ClaudeRun(unittest.TestCase):
             as_agent_and_root(termorcharness)
             asyncio.run(termorcharness.run("Fix it", environment, types.SimpleNamespace()))
             (call,) = environment.calls
-            self.assertNotIn(KEY, call["command"])
-            self.assertEqual(call["env"], {"ANTHROPIC_API_KEY": KEY})
+            # The key in a private file termorcharness deletes, never in an env or a command.
+            ((secret, text),) = environment.secret_uploads().items()
+            self.assertEqual((text, environment.modes[secret]), (KEY, 0o600))
+            self.assertIsNone(call["env"])
+            self.assertIn(f"--claude-api-key-file {secret}", call["command"])
+            environment.assert_no_secret_in_calls(self, KEY)
             self.assertIn("--engine claude@termorcharness", call["command"])
             self.assertIn('TERMORCHARNESS_CLAUDE="$(command -v claude)"', call["command"])
             self.assertNotIn("auth.json", call["command"])
             # The instruction is a file the harness reads, never part of a command line.
-            self.assertEqual(environment.uploads, {str(agent.CONSIGNE): "Fix it", str(agent.SKILLS): "\n"})
+            self.assertEqual(environment.uploads, {str(agent.CONSIGNE): "Fix it", str(agent.SKILLS): "\n", secret: KEY})
             self.assertIn(f"--consigne-file {agent.CONSIGNE}", call["command"])
             self.assertNotIn("Fix it", call["command"])
             self.assertEqual(environment.root_calls[0]["command"], f"chmod 644 {agent.CONSIGNE} {agent.SKILLS}")
@@ -545,11 +611,14 @@ class ClaudeRun(unittest.TestCase):
             as_agent_and_root(termorcharness)
             asyncio.run(termorcharness.run("Fix it", environment, types.SimpleNamespace()))
             (call,) = environment.calls
-            self.assertEqual(call["env"], {"CLAUDE_CODE_OAUTH_TOKEN": TOKEN})
-            self.assertIn("--claude-oauth-token-env CLAUDE_CODE_OAUTH_TOKEN", call["command"])
-            self.assertNotIn("--claude-api-key-env", call["command"])
-            self.assertNotIn(TOKEN, call["command"])
-            self.assertNotIn(KEY, call["command"])
+            # The token in a private file termorcharness deletes, never in an env or a command.
+            ((secret, text),) = environment.secret_uploads().items()
+            self.assertEqual((text, environment.modes[secret]), (TOKEN, 0o600))
+            self.assertIsNone(call["env"])
+            self.assertIn(f"--claude-oauth-token-file {secret}", call["command"])
+            self.assertNotIn("--claude-api-key-file", call["command"])
+            environment.assert_no_secret_in_calls(self, TOKEN, KEY)
+            self.assertEqual(environment.root_calls[-1]["command"], f"rm -f {secret}")
             (Path(tmp) / "termorcharness.txt").write_text(f"{TOKEN} {KEY}\n")
             (Path(tmp) / "exit-code.txt").write_text("0\n")
             journal(Path(tmp) / "journal.sqlite3", [usage(100, 900, 50, 20, 0.5),
@@ -602,8 +671,8 @@ class ReviewArm(unittest.TestCase):
         # claude@termorcharness keeps its one credential beside the review policy, never a value on the line.
         line = args("claude", review="always", auth="oauth")
         self.assertIn("--review-config", line)
-        self.assertEqual(line[line.index("--claude-oauth-token-env") + 1], agent.OAUTH_ENV)
-        self.assertNotIn("--claude-api-key-env", line)
+        self.assertIn("--claude-oauth-token-file", line)
+        self.assertNotIn("--claude-api-key-file", line)
         self.assertFalse(any(a.startswith("sk-ant") for a in line))
 
     def test_claude_keeps_the_cli_transport_unless_the_flags_name_one(self):

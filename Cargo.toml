@@ -86,7 +86,7 @@ default = ["orchestration"]
 orchestration = ["termorcharness-core/orchestration"]
 # Bench binary only (Terminal-Bench, Linux musl): compiles in the `container` sandbox
 # mode (TERMORCHARNESS_SANDBOX=container, `run --in-place`) and the operator's Claude Code OAuth
-# token (`--claude-oauth-token-env`). Never in a build for the user.
+# token (`--claude-oauth-token-file`). Never in a build for the user.
 tbench = ["termorcharness-sandbox/container", "termorcharness-engine-claude/tbench"]
 # Antigravity (`agy`), the native ACP agent on standby: built only on request
 # (`cargo build --features agy`, docs/agents/acp-native-agents.md). Never in a build for the user.

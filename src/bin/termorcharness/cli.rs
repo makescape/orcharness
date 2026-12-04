@@ -49,20 +49,26 @@ pub struct Options {
     /// `--workers`: the coordinating task of `run`, `usecase` and `bench` gets
     /// `spawn_task`, `plan_tasks`, `wait` and `result` (benchmark enablement, off by default).
     pub workers: bool,
-    /// `--claude-api-key-env`: the variable of this process holding the API key
-    /// claude@termorcharness runs on. Bench binary only (`tbench`): the default CLI never
-    /// takes a key from its environment.
-    pub claude_api_key_env: Option<String>,
-    /// Its value, taken once at start ([`Options::take_api_key`]).
+    /// `--claude-api-key-file`: a file holding the API key claude@termorcharness runs on,
+    /// deleted as soon as it is read. Bench binary only (`tbench`): the default CLI refuses it.
+    pub claude_api_key_file: Option<PathBuf>,
+    /// Its value, taken once at start ([`Options::take_bench_secrets`]).
     pub claude_api_key: Option<SecretValue>,
-    /// `--claude-oauth-token-env`: the variable of this process holding the Claude Code
-    /// OAuth token (the operator's `claude setup-token`) claude@termorcharness runs on instead
-    /// of an API key. Bench binary only (`tbench`): the default CLI refuses the option
-    /// and has no code that reads such a token.
-    pub claude_oauth_token_env: Option<String>,
-    /// Its value, taken once at start ([`Options::take_oauth_token`]).
+    /// `--claude-oauth-token-file`: a file holding the Claude Code OAuth token (the
+    /// operator's `claude setup-token`) claude@termorcharness runs on instead of an API key,
+    /// deleted as soon as it is read. Bench binary only (`tbench`): the default CLI refuses
+    /// the option and has no code that reads such a token.
+    pub claude_oauth_token_file: Option<PathBuf>,
+    /// Its value, taken once at start ([`Options::take_bench_secrets`]).
     #[cfg(feature = "tbench")]
     pub claude_oauth_token: Option<SecretValue>,
+    /// `--codex-login-file`: a JSON file `{"access_token", "account_id"}`, a ChatGPT login
+    /// without its refresh token for codex@termorcharness (the bench's trial container never
+    /// gets `auth.json`), deleted as soon as it is read. Bench binary only (`tbench`).
+    pub codex_login_file: Option<PathBuf>,
+    /// Its values, taken once at start ([`Options::take_bench_secrets`]).
+    #[cfg(feature = "tbench")]
+    pub codex_login: Option<termorcharness::codex::auth::CliLogin>,
     pub cases: Option<PathBuf>,
     pub engine: Option<String>,
     pub engines: Option<String>,
@@ -269,11 +275,14 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
             "--max-agents" => options.max_agents = max_agents(&value("--max-agents")?)?,
             "--in-place" => options.in_place = true,
             "--workers" => options.workers = true,
-            "--claude-api-key-env" => {
-                options.claude_api_key_env = Some(value("--claude-api-key-env")?)
+            "--claude-api-key-file" => {
+                options.claude_api_key_file = Some(value("--claude-api-key-file")?.into())
             }
-            "--claude-oauth-token-env" => {
-                options.claude_oauth_token_env = Some(value("--claude-oauth-token-env")?)
+            "--claude-oauth-token-file" => {
+                options.claude_oauth_token_file = Some(value("--claude-oauth-token-file")?.into())
+            }
+            "--codex-login-file" => {
+                options.codex_login_file = Some(value("--codex-login-file")?.into())
             }
             "--cases" => options.cases = Some(value("--cases")?.into()),
             "--engine" => options.engine = Some(value("--engine")?),
@@ -327,28 +336,31 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
         return Err("--grant ne sert qu'avec --yes (sinon, répondre t ou T à la carte)".into());
     }
     options.check_bench_options()?;
-    options.take_api_key()?;
     #[cfg(feature = "tbench")]
-    options.take_oauth_token()?;
+    options.take_bench_secrets()?;
     Ok(options)
 }
 
 /// What `claude setup-token` prints: a Claude Code OAuth token, never an API key.
+#[cfg(feature = "tbench")]
 const OAUTH_TOKEN_PREFIX: &str = "sk-ant-oat";
 
-/// A variable name for `--claude-api-key-env` and `--claude-oauth-token-env`.
-fn check_variable_name(option: &str, name: &str) -> Result<(), String> {
-    let valid = !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-    if valid {
-        Ok(())
-    } else {
-        Err(format!(
-            "{option} attend un nom de variable (A-Z, 0-9, _), pas {name}"
-        ))
-    }
+/// The trimmed content of a bench secret file, which is deleted whatever it holds: the
+/// command stops when it cannot be, the secret would stay readable in the trial.
+#[cfg(feature = "tbench")]
+fn take_secret_file(option: &str, path: &Path) -> Result<String, String> {
+    let text = std::fs::read_to_string(path);
+    let removed = std::fs::remove_file(path);
+    let text = text.map_err(|e| format!("{option} : {} illisible ({e})", path.display()))?;
+    removed.map_err(|e| {
+        format!(
+            "{option} : {} non supprimé ({e}) : le secret resterait lisible, arrêt",
+            path.display()
+        )
+    })?;
+    Some(text.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| format!("{option} : {} vide", path.display()))
 }
 
 /// Reasoning efforts Codex accepts for `model_reasoning_effort`.
@@ -504,6 +516,11 @@ impl Options {
         if let Some(store) = &self.credentials {
             config.credentials_store = Some(store.clone());
         }
+        #[cfg(feature = "tbench")]
+        if let Some(login) = &self.codex_login {
+            config.given_login = Some(login.clone());
+            config.cli_home = None;
+        }
         config.model = self.model.clone();
         config.reasoning_effort = self.effort.clone();
         config.sandbox = sandbox;
@@ -550,82 +567,116 @@ impl Options {
         config.refusal_fallback = self.claude_refusal_fallback()?;
         config.prompt_cache_ttl = self.claude_cache_ttl();
         config.sandbox = self.engine_sandbox(None)?;
-        if self.claude_api_key_env.is_some() || self.claude_oauth_token_env.is_some() {
+        if self.claude_api_key_file.is_some() || self.claude_oauth_token_file.is_some() {
             config.secret_env = self.claude_secret_env()?;
         }
         Ok(config)
     }
 
-    /// Reads the key of `--claude-api-key-env` once, before any thread, and removes its
-    /// variable from this process: a kernel in a bench container inherits the harness's
-    /// environment, and its cells must never read the key there.
-    pub fn take_api_key(&mut self) -> Result<(), String> {
-        let Some(name) = &self.claude_api_key_env else {
-            return Ok(());
-        };
-        let value = std::env::var(name)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .ok_or_else(|| format!("--claude-api-key-env : variable {name} absente ou vide"))?;
-        std::env::remove_var(name);
-        if value.trim().starts_with(OAUTH_TOKEN_PREFIX) {
-            return Err(format!(
-                "--claude-api-key-env : {name} contient un jeton OAuth, pas une clé d'API"
-            ));
-        }
-        self.claude_api_key = Some(SecretValue::new(value));
-        Ok(())
-    }
-
-    /// Reads the token of `--claude-oauth-token-env` once, before any thread, and removes
-    /// its variable from this process, exactly as [`Options::take_api_key`] does.
+    /// Reads the secret files of `--claude-api-key-file`, `--claude-oauth-token-file` and
+    /// `--codex-login-file` once,
+    /// before any thread, and deletes each at once: nothing a kernel or another process of
+    /// the trial starts later can read them, and no secret ever travels in an environment
+    /// or on a command line. A file that cannot be deleted stops the command. An expired
+    /// ChatGPT token is refused here: nothing can renew it.
     #[cfg(feature = "tbench")]
-    pub fn take_oauth_token(&mut self) -> Result<(), String> {
-        let Some(name) = &self.claude_oauth_token_env else {
-            return Ok(());
-        };
-        let value = std::env::var(name)
-            .ok()
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| {
-                format!("--claude-oauth-token-env : variable {name} absente ou vide (claude setup-token)")
-            })?;
-        std::env::remove_var(name);
-        if !value.starts_with(OAUTH_TOKEN_PREFIX) {
-            return Err(format!(
-                "--claude-oauth-token-env : {name} ne contient pas un jeton de claude setup-token ({OAUTH_TOKEN_PREFIX}…)"
-            ));
+    pub fn take_bench_secrets(&mut self) -> Result<(), String> {
+        if let Some(path) = &self.claude_api_key_file {
+            let value = take_secret_file("--claude-api-key-file", path)?;
+            if value.starts_with(OAUTH_TOKEN_PREFIX) {
+                return Err(
+                    "--claude-api-key-file : le fichier contient un jeton OAuth, pas une clé d'API"
+                        .into(),
+                );
+            }
+            self.claude_api_key = Some(SecretValue::new(value));
         }
-        self.claude_oauth_token = Some(SecretValue::new(value));
+        if let Some(path) = &self.claude_oauth_token_file {
+            let value = take_secret_file("--claude-oauth-token-file", path)?;
+            if !value.starts_with(OAUTH_TOKEN_PREFIX) {
+                return Err(format!(
+                    "--claude-oauth-token-file : le fichier ne contient pas un jeton de claude setup-token ({OAUTH_TOKEN_PREFIX}…)"
+                ));
+            }
+            self.claude_oauth_token = Some(SecretValue::new(value));
+        }
+        if let Some(path) = &self.codex_login_file {
+            let text = take_secret_file("--codex-login-file", path)?;
+            let login = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|login| {
+                    let field = |key: &str| {
+                        Some(login.get(key)?.as_str()?.trim().to_owned()).filter(|v| !v.is_empty())
+                    };
+                    Some(termorcharness::codex::auth::CliLogin {
+                        access_token: field("access_token")?,
+                        account_id: field("account_id")?,
+                    })
+                })
+                .ok_or(
+                    "--codex-login-file : JSON attendu avec access_token et account_id non vides",
+                )?;
+            if login.expires_within(Duration::ZERO) {
+                return Err(format!(
+                    "--codex-login-file : {}",
+                    termorcharness::codex::auth::GIVEN_LOGIN_EXPIRED
+                ));
+            }
+            self.codex_login = Some(login);
+        }
         Ok(())
     }
 
-    /// The key of `--claude-api-key-env`, kept in memory only: set last on Claude Code's
+    /// The access token of `--codex-login-file`, to be masked in the task like a key.
+    pub fn codex_secret(&self) -> Option<(String, SecretValue)> {
+        #[cfg(feature = "tbench")]
+        if let Some(login) = &self.codex_login {
+            return Some((
+                "--codex-login-file".into(),
+                SecretValue::new(login.access_token.clone()),
+            ));
+        }
+        None
+    }
+
+    /// Every bench secret this command holds, for [`crate::redact`].
+    #[cfg(feature = "tbench")]
+    pub fn bench_secrets(&self) -> Vec<String> {
+        let secrets = [&self.claude_api_key, &self.claude_oauth_token];
+        let mut secrets: Vec<String> = secrets
+            .into_iter()
+            .flatten()
+            .map(|secret| secret.expose().to_owned())
+            .collect();
+        secrets.extend(self.codex_login.iter().map(|l| l.access_token.clone()));
+        secrets
+    }
+
+    /// The key of `--claude-api-key-file`, kept in memory only: set last on Claude Code's
     /// cleaned environment as [`termorcharness::claude::API_KEY_ENV`] and masked in the
     /// task ([`crate::engines::mask_api_key`]). Never an OAuth token outside the bench
     /// binary: the engine crate of a default build refuses any other variable. In the
-    /// bench binary, the token of `--claude-oauth-token-env` goes the same way as
+    /// bench binary, the token of `--claude-oauth-token-file` goes the same way as
     /// `termorcharness::claude::OAUTH_TOKEN_ENV`.
     pub fn claude_secret_env(&self) -> Result<SecretEnv, String> {
         #[cfg(feature = "tbench")]
-        if self.claude_oauth_token_env.is_some() {
+        if self.claude_oauth_token_file.is_some() {
             let token = self
                 .claude_oauth_token
                 .clone()
-                .ok_or("--claude-oauth-token-env : jeton non lu")?;
+                .ok_or("--claude-oauth-token-file : jeton non lu")?;
             return Ok(SecretEnv::new(vec![(
                 termorcharness::claude::OAUTH_TOKEN_ENV.to_owned(),
                 token,
             )]));
         }
-        if self.claude_api_key_env.is_none() {
+        if self.claude_api_key_file.is_none() {
             return Ok(SecretEnv::default());
         }
         let key = self
             .claude_api_key
             .clone()
-            .ok_or("--claude-api-key-env : clé non lue")?;
+            .ok_or("--claude-api-key-file : clé non lue")?;
         Ok(SecretEnv::new(vec![(
             termorcharness::claude::API_KEY_ENV.to_owned(),
             key,
@@ -641,26 +692,30 @@ impl Options {
         if self.workers && self.in_place {
             return Err("--workers demande un worktree git, que --in-place n'a pas : un travailleur part d'une copie du dépôt".into());
         }
-        if let Some(name) = &self.claude_api_key_env {
+        if self.claude_api_key_file.is_some() {
             if !cfg!(feature = "tbench") {
-                return Err("--claude-api-key-env : binaire de banc seulement (compilé avec --features tbench)".into());
+                return Err("--claude-api-key-file : binaire de banc seulement (compilé avec --features tbench)".into());
             }
-            check_variable_name("--claude-api-key-env", name)?;
             if self.account.as_deref() == Some("cli") {
-                return Err("--claude-api-key-env ne va pas avec --account cli : une clé d'API remplace le login".into());
+                return Err("--claude-api-key-file ne va pas avec --account cli : une clé d'API remplace le login".into());
             }
         }
-        if let Some(name) = &self.claude_oauth_token_env {
+        if self.claude_oauth_token_file.is_some() {
             if !cfg!(feature = "tbench") {
-                return Err("--claude-oauth-token-env : binaire de banc seulement (compilé avec --features tbench) ; termorcharness ne prend jamais de jeton Claude".into());
+                return Err("--claude-oauth-token-file : binaire de banc seulement (compilé avec --features tbench) ; termorcharness ne prend jamais de jeton Claude".into());
             }
-            check_variable_name("--claude-oauth-token-env", name)?;
             if self.account.as_deref() == Some("cli") {
-                return Err("--claude-oauth-token-env ne va pas avec --account cli : le jeton remplace le login".into());
+                return Err("--claude-oauth-token-file ne va pas avec --account cli : le jeton remplace le login".into());
             }
-            if self.claude_api_key_env.is_some() {
-                return Err("--claude-api-key-env et --claude-oauth-token-env s'excluent : une seule identité pour Claude Code".into());
+            if self.claude_api_key_file.is_some() {
+                return Err("--claude-api-key-file et --claude-oauth-token-file s'excluent : une seule identité pour Claude Code".into());
             }
+        }
+        if self.codex_login_file.is_some() && !cfg!(feature = "tbench") {
+            return Err(
+                "--codex-login-file : binaire de banc seulement (compilé avec --features tbench)"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -688,11 +743,14 @@ impl Options {
         if self.workers {
             options.insert("workers".into(), true.into());
         }
-        if let Some(name) = &self.claude_api_key_env {
-            options.insert("claudeApiKeyEnv".into(), name.clone().into());
+        if self.claude_api_key_file.is_some() {
+            options.insert("claudeApiKeyFile".into(), true.into());
         }
-        if let Some(name) = &self.claude_oauth_token_env {
-            options.insert("claudeOauthTokenEnv".into(), name.clone().into());
+        if self.claude_oauth_token_file.is_some() {
+            options.insert("claudeOauthTokenFile".into(), true.into());
+        }
+        if self.codex_login_file.is_some() {
+            options.insert("codexLoginFile".into(), true.into());
         }
         options
     }
@@ -845,61 +903,28 @@ mod tests {
         assert!(Options::default().check_bench_options().is_ok());
     }
 
-    /// The default CLI never takes a key from its environment; the bench binary takes
-    /// one by the variable's name, journaled without its value.
+    /// Bench binary: the API key comes from a file deleted at once, kept in memory only, never
+    /// with the CLI's login; an OAuth token there is refused, never shown.
+    #[cfg(feature = "tbench")]
     #[test]
-    fn an_api_key_variable_is_for_the_bench_binary_only() {
-        let named = |name: &str| Options {
-            claude_api_key_env: Some(name.into()),
-            ..Options::default()
-        };
-        assert_eq!(
-            named("ANTHROPIC_API_KEY").check_bench_options().is_ok(),
-            cfg!(feature = "tbench")
-        );
-        assert!(named("anthropic key").check_bench_options().is_err());
-        let cli = Options {
-            account: Some("cli".into()),
-            ..named("ANTHROPIC_API_KEY")
-        };
-        assert!(cli.check_bench_options().is_err());
-        let mut options = named("TERMORCHARNESS_TEST_KEY_ABSENT_0");
-        assert_eq!(
-            options.run_options()["claudeApiKeyEnv"],
-            "TERMORCHARNESS_TEST_KEY_ABSENT_0"
-        );
-        let error = options.take_api_key().unwrap_err();
-        assert!(
-            error.contains("TERMORCHARNESS_TEST_KEY_ABSENT_0"),
-            "{error}"
-        );
-        assert!(options.claude_secret_env().is_err());
-        std::env::set_var(
-            "TERMORCHARNESS_TEST_KEY_SET_0",
-            "sk-ant-test-0123456789abcdef",
-        );
-        let mut options = named("TERMORCHARNESS_TEST_KEY_SET_0");
-        options.take_api_key().unwrap();
-        // Gone from the environment a kernel would inherit, kept in memory only.
-        assert!(std::env::var_os("TERMORCHARNESS_TEST_KEY_SET_0").is_none());
+    fn the_bench_cli_takes_an_api_key_from_a_file_once() {
+        let (_dir, path) = secret_file("sk-ant-test-0123456789abcdef\n");
+        let file = path.to_str().unwrap();
+        assert!(parse(&["run", "--claude-api-key-file", file, "--account", "cli"]).is_err());
+        assert!(path.exists(), "refused before it was read");
+        let options = parse(&["run", "--claude-api-key-file", file]).unwrap();
+        assert!(!path.exists());
+        assert_eq!(options.run_options()["claudeApiKeyFile"], true);
         let secret = options.claude_secret_env().unwrap();
         assert_eq!(secret.names(), ["ANTHROPIC_API_KEY"]);
         assert!(!format!("{secret:?} {:?}", options.claude_api_key).contains("sk-ant"));
         assert!(Options::default().claude_secret_env().unwrap().is_empty());
-        // An OAuth token in the key's variable is refused, its value never shown.
-        std::env::set_var("TERMORCHARNESS_TEST_KEY_SET_1", "sk-ant-oat01-FAKE");
-        let error = named("TERMORCHARNESS_TEST_KEY_SET_1")
-            .take_api_key()
-            .unwrap_err();
+        let (_dir, path) = secret_file("sk-ant-oat01-FAKE");
+        let error = parse(&["run", "--claude-api-key-file", path.to_str().unwrap()])
+            .err()
+            .unwrap();
         assert!(!error.contains("FAKE"), "{error}");
-        assert!(std::env::var_os("TERMORCHARNESS_TEST_KEY_SET_1").is_none());
-    }
-
-    fn token_named(name: &str) -> Options {
-        Options {
-            claude_oauth_token_env: Some(name.into()),
-            ..Options::default()
-        }
+        assert!(!path.exists());
     }
 
     /// `--data "$TERMORCHARNESS_DATA"` with the variable unset in this terminal: refused,
@@ -953,79 +978,132 @@ mod tests {
         assert!(parse(&["run", "/repo", "--consigne-file"]).is_err());
     }
 
-    /// The product rule holds in a build for the user: the option is refused before
-    /// anything reads the variable, and no Claude Code token can come out of the options.
-    #[cfg(not(feature = "tbench"))]
-    #[test]
-    fn the_default_cli_never_takes_an_oauth_token() {
-        let error = token_named("CLAUDE_CODE_OAUTH_TOKEN")
-            .check_bench_options()
-            .unwrap_err();
-        assert!(error.contains("binaire de banc seulement"), "{error}");
-        std::env::set_var("TERMORCHARNESS_TEST_OAUTH_DEFAULT_0", "sk-ant-oat01-FAKE");
-        let args = [
-            "run",
-            "--claude-oauth-token-env",
-            "TERMORCHARNESS_TEST_OAUTH_DEFAULT_0",
-        ];
-        assert!(parse_from(args.iter().map(|a| a.to_string())).is_err());
-        // Refused before it was read: the variable is still there, untouched.
-        assert_eq!(
-            std::env::var("TERMORCHARNESS_TEST_OAUTH_DEFAULT_0").as_deref(),
-            Ok("sk-ant-oat01-FAKE")
-        );
-        std::env::remove_var("TERMORCHARNESS_TEST_OAUTH_DEFAULT_0");
-        let options = token_named("TERMORCHARNESS_TEST_OAUTH_DEFAULT_0");
-        assert!(options.claude_secret_env().unwrap().is_empty());
+    fn parse(args: &[&str]) -> Result<Options, String> {
+        parse_from(args.iter().map(|a| a.to_string()))
     }
 
-    /// Bench binary: the token is read once, removed from the environment a kernel would
-    /// inherit, handed to Claude Code under its own name; never with a key or the CLI's login.
+    /// A bench secret file, in a directory of its own.
+    fn secret_file(text: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret");
+        std::fs::write(&path, text).unwrap();
+        (dir, path)
+    }
+
+    /// The product rule holds in a build for the user: the options are refused before
+    /// anything reads (or deletes) the file, and no token can come out of the options.
+    #[cfg(not(feature = "tbench"))]
+    #[test]
+    fn the_default_cli_never_takes_a_bench_secret_file() {
+        for (option, text) in [
+            ("--claude-api-key-file", "sk-ant-api03-FAKE"),
+            ("--claude-oauth-token-file", "sk-ant-oat01-FAKE"),
+            (
+                "--codex-login-file",
+                r#"{"access_token":"t","account_id":"a"}"#,
+            ),
+        ] {
+            let (_dir, path) = secret_file(text);
+            let error = parse(&["run", option, path.to_str().unwrap()])
+                .err()
+                .unwrap();
+            assert!(error.contains("binaire de banc seulement"), "{error}");
+            assert!(path.exists(), "{option}: the file was touched");
+        }
+        let options = Options {
+            claude_oauth_token_file: Some("/nowhere".into()),
+            ..Options::default()
+        };
+        assert!(options.claude_secret_env().unwrap().is_empty());
+        assert!(options.codex_secret().is_none());
+    }
+
+    /// Bench binary: the token is read once, its file deleted, handed to Claude Code under
+    /// its own name; never with a key or the CLI's login.
     #[cfg(feature = "tbench")]
     #[test]
-    fn the_bench_cli_takes_the_operators_oauth_token_once() {
-        assert!(token_named("CLAUDE_CODE_OAUTH_TOKEN")
-            .check_bench_options()
-            .is_ok());
-        assert!(token_named("oauth token").check_bench_options().is_err());
-        let both = Options {
-            claude_api_key_env: Some("ANTHROPIC_API_KEY".into()),
-            ..token_named("CLAUDE_CODE_OAUTH_TOKEN")
-        };
-        assert!(both.check_bench_options().is_err());
-        let cli = Options {
-            account: Some("cli".into()),
-            ..token_named("CLAUDE_CODE_OAUTH_TOKEN")
-        };
-        assert!(cli.check_bench_options().is_err());
-        let mut options = token_named("TERMORCHARNESS_TEST_OAUTH_ABSENT_0");
-        assert_eq!(
-            options.run_options()["claudeOauthTokenEnv"],
-            "TERMORCHARNESS_TEST_OAUTH_ABSENT_0"
-        );
-        assert!(options
-            .take_oauth_token()
-            .unwrap_err()
-            .contains("TERMORCHARNESS_TEST_OAUTH_ABSENT_0"));
-        assert!(options.claude_secret_env().is_err());
-        // An API key in the token's variable: refused, removed, never shown.
-        std::env::set_var("TERMORCHARNESS_TEST_OAUTH_SET_0", "sk-ant-api03-FAKE");
-        let error = token_named("TERMORCHARNESS_TEST_OAUTH_SET_0")
-            .take_oauth_token()
-            .unwrap_err();
-        assert!(!error.contains("FAKE"), "{error}");
-        assert!(std::env::var_os("TERMORCHARNESS_TEST_OAUTH_SET_0").is_none());
-        std::env::set_var("TERMORCHARNESS_TEST_OAUTH_SET_1", "sk-ant-oat01-FAKE");
-        let args = [
+    fn the_bench_cli_takes_the_operators_oauth_token_from_a_file_once() {
+        let (_dir, path) = secret_file("sk-ant-oat01-FAKE\n");
+        let file = path.to_str().unwrap();
+        assert!(parse(&["run", "--claude-oauth-token-file", file, "--account", "cli"]).is_err());
+        assert!(parse(&[
             "run",
-            "--claude-oauth-token-env",
-            "TERMORCHARNESS_TEST_OAUTH_SET_1",
-        ];
-        let options = parse_from(args.iter().map(|a| a.to_string())).unwrap();
-        assert!(std::env::var_os("TERMORCHARNESS_TEST_OAUTH_SET_1").is_none());
+            "--claude-oauth-token-file",
+            file,
+            "--claude-api-key-file",
+            file
+        ])
+        .is_err());
+        assert!(path.exists(), "refused before it was read");
+        let options = parse(&["run", "--claude-oauth-token-file", file]).unwrap();
+        assert!(!path.exists());
+        assert_eq!(options.run_options()["claudeOauthTokenFile"], true);
         let secret = options.claude_secret_env().unwrap();
         assert_eq!(secret.names(), ["CLAUDE_CODE_OAUTH_TOKEN"]);
         assert!(!format!("{secret:?} {:?}", options.claude_oauth_token).contains("FAKE"));
+        assert_eq!(options.bench_secrets(), ["sk-ant-oat01-FAKE"]);
+        // An API key in the token's file: refused, deleted, never shown.
+        let (_dir, path) = secret_file("sk-ant-api03-FAKE");
+        let error = parse(&["run", "--claude-oauth-token-file", path.to_str().unwrap()])
+            .err()
+            .unwrap();
+        assert!(!error.contains("FAKE"), "{error}");
+        assert!(!path.exists());
+        // A file that cannot be deleted stops the command.
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("secret");
+        std::fs::write(&locked, "sk-ant-oat01-FAKE").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let refused = parse(&["run", "--claude-oauth-token-file", locked.to_str().unwrap()]);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Root deletes anyway: the refusal is only observable as another user.
+        if locked.exists() {
+            let error = refused.err().unwrap();
+            assert!(error.contains("non supprimé"), "{error}");
+        }
+    }
+
+    /// Bench binary: the ChatGPT token and its account come from a file deleted at once, are
+    /// lent to Codex and masked; an expired token is refused with its reason, never shown.
+    #[cfg(feature = "tbench")]
+    #[test]
+    fn the_bench_cli_takes_a_codex_login_from_a_file_once() {
+        let token = "eyJhbGciOiJub25lIn0.eyJleHAiOjk5OTk5OTk5OTl9.FAKE";
+        let (_dir, path) = secret_file(&format!(
+            r#"{{"access_token":"{token}","account_id":"acct-fake"}}"#
+        ));
+        let options = parse(&["run", "--codex-login-file", path.to_str().unwrap()]).unwrap();
+        assert!(!path.exists());
+        assert_eq!(options.run_options()["codexLoginFile"], true);
+        let (source, secret) = options.codex_secret().unwrap();
+        assert_eq!(source, "--codex-login-file");
+        assert_eq!(secret.expose(), token);
+        assert!(!format!("{secret:?} {:?}", options.codex_login).contains("FAKE"));
+        assert_eq!(
+            options.codex_login.as_ref().unwrap().account_id,
+            "acct-fake"
+        );
+        assert_eq!(options.bench_secrets(), [token]);
+        for text in [
+            r#"{"access_token":"eyJhbGciOiJub25lIn0.eyJleHAiOjF9.FAKE","account_id":"a"}"#,
+            r#"{"access_token":"FAKE"}"#,
+            "FAKE",
+        ] {
+            let (_dir, path) = secret_file(text);
+            let error = parse(&["run", "--codex-login-file", path.to_str().unwrap()])
+                .err()
+                .unwrap();
+            assert!(!error.contains("FAKE"), "{error}");
+            assert!(!path.exists());
+        }
+        let (_dir, path) = secret_file(
+            r#"{"access_token":"eyJhbGciOiJub25lIn0.eyJleHAiOjF9.FAKE","account_id":"a"}"#,
+        );
+        let error = parse(&["run", "--codex-login-file", path.to_str().unwrap()])
+            .err()
+            .unwrap();
+        assert!(error.contains("jeton d'accès ChatGPT expiré"), "{error}");
     }
 
     /// The engine (`claude()`) and the bench's record (`claude_refusal_fallback()`) read the

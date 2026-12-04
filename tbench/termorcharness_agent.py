@@ -20,10 +20,27 @@ and a Codex release for Linux
 `codex-code-mode-host-x86_64-unknown-linux-musl`): termorcharness's validated
 `CODEX_VERSION` or a newer one, which termorcharness runs without guarantee (an older
 one is refused); tools/bench/decisive/run.sh records its version and has Harbor's
-codex agent install the same one (tbench/temoin.sh). The ChatGPT login is a
-copy of an `auth.json` (CODEX_AUTH_JSON_PATH, default ~/.codex/auth.json),
-uploaded with mode 600 and deleted after the run; it is never logged. This
-copy is a bench-only exception (see tools/bench/decisive/README.md#tooling-gaps).
+codex agent install the same one (tbench/temoin.sh). The ChatGPT login comes
+from the operator's `auth.json` (CODEX_AUTH_JSON_PATH, default
+~/.codex/auth.json), read on the operator's machine: only its access token and
+account id travel, never the refresh token nor the file, in the trial's secret
+file (below), read with `--codex-login-file`. termorcharness lends them to Codex
+for the session without writing them and fails in French when the token
+expires (nothing in the container can renew it: run `codex` once on the
+operator's machine for a fresh one); a trial whose token expired before its
+run ended is marked `credentialExpired`, and tools/bench/decisive counts it
+invalid. Bench-only exception (see tools/bench/decisive/README.md#tooling-gaps).
+
+Every credential (ChatGPT login, Claude API key or OAuth token) reaches the
+trial the same way, never in an exec's env (Harbor turns it into `docker
+compose exec -e NAME=value` arguments, and every process the run shell starts
+would inherit it) nor on a command line: Harbor's file upload into a fresh file
+of /installed-agent/termorcharness/secrets (the run user's own 0700 directory),
+mode 600, whose path alone is passed. termorcharness (bench binary only) reads
+it and deletes it before anything else starts, refuses to start if it cannot,
+masks the value in the journal and in everything the command prints, and this
+module removes the file after the run whatever happened and scrubs the values
+from every file of /logs/agent.
 
 `--ak engine=claude` runs claude@termorcharness instead (`--engine claude@termorcharness`):
 
@@ -40,21 +57,18 @@ from the operator's environment (or `--ae`), one credential kind per run
 (`claude_auth_kind`):
 
 - `api-key`: `ANTHROPIC_API_KEY` (or the variable named by `api_key_env`), an
-  Anthropic Console key; termorcharness reads it with `--claude-api-key-env`.
+  Anthropic Console key; termorcharness reads it with `--claude-api-key-file`.
 - `oauth`: `CLAUDE_CODE_OAUTH_TOKEN`, the token the operator made himself with
   `claude setup-token` (his subscription, his responsibility); termorcharness
-  reads it with `--claude-oauth-token-env`. This is a bench-only exception
+  reads it with `--claude-oauth-token-file`. This is a bench-only exception
   (see tools/bench/decisive/README.md#tooling-gaps, G1).
 
 `--ak claude_auth=api-key|oauth` chooses (tools/bench/decisive/run.sh always passes
 it); without it, Harbor's switch `CLAUDE_FORCE_OAUTH` (true: oauth, false:
 api-key), else the one credential that is set; both set is refused. The value
-travels in the run's process environment only; termorcharness (bench binary
-only) reads it once, removes it from its own environment so that no kernel cell
-inherits it, and hands it to Claude Code under the same name. This module never
-writes it to disk, never puts it on a command line, and scrubs every Claude
-credential of the operator's environment from every file of /logs/agent after
-the run.
+travels in the trial's secret file (above); termorcharness hands it to Claude
+Code under its own name. Every Claude credential of the operator's environment,
+used or not, is scrubbed from every file of /logs/agent after the run.
 
 Task skills (Harbor `skills_dir`, `capabilities.skills`): their name,
 description and SKILL.md path are listed in the instruction, as Codex lists
@@ -77,6 +91,7 @@ termorcharness's sandbox), and so is an https URL (no TLS in termorcharness's MC
 """
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -85,6 +100,7 @@ import re
 import shlex
 import sqlite3
 import tempfile
+import time
 from contextlib import closing
 from pathlib import Path, PurePosixPath
 
@@ -106,12 +122,18 @@ SNAPSHOT_PROGRAM = REMOTE / "journal_snapshot.py"
 ENGINES = {"codex": "termorcharness", "claude": "claude@termorcharness"}
 # Harbor's claude-code agent reads the same variable (ModelConnectionSpec, api_key_destination).
 API_KEY_ENV = "ANTHROPIC_API_KEY"
-# The operator's `claude setup-token` token: bench binary only (`--claude-oauth-token-env`).
+# The operator's `claude setup-token` token: bench binary only (`--claude-oauth-token-file`).
 OAUTH_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 OAUTH_PREFIX = "sk-ant-oat"
 # Harbor's switch for its claude-code agent (claude_code.py, `_should_force_oauth`).
 FORCE_OAUTH_ENV = "CLAUDE_FORCE_OAUTH"
 CLAUDE_AUTHS = ("api-key", "oauth")
+# The run user's own directory (0700) for the trial's secret file (`_upload_secret`): the ChatGPT
+# login (`--codex-login-file`) or the Claude OAuth token (`--claude-oauth-token-file`), bench binary
+# only, deleted by termorcharness as soon as it is read. Never in an exec's env nor on a command line:
+# Harbor turns `env` into `docker compose exec -e NAME=value` arguments, and every process the run
+# shell starts would inherit it.
+SECRETS = REMOTE / "secrets"
 # termorcharness's review policy for H3 (tools/bench/decisive/README.md, G2): one trigger, the rest default.
 REVIEW_TRIGGERS = ("always", "on_failure", "manual")
 REVIEW_CONFIG = REMOTE / "review.json"
@@ -208,8 +230,8 @@ def claude_version_of(output: str) -> str | None:
 
 
 def api_key_env(name: str, get_env) -> dict[str, str]:
-    """The run's environment for claude@termorcharness: the API key under its own name, as the
-    operator's environment (or Harbor's `--ae`) gives it. Refuses an OAuth token."""
+    """The API key under its own name, as the operator's environment (or Harbor's `--ae`) gives
+    it, for the trial's secret file. Refuses an OAuth token."""
     if not re.fullmatch(r"[A-Z][A-Z0-9_]*", name or "") or name == OAUTH_ENV:
         raise RuntimeError(f"termorcharness agent: api_key_env must name an API key variable, not {name!r}")
     value = (get_env(name) or "").strip()
@@ -227,8 +249,8 @@ def api_key_env(name: str, get_env) -> dict[str, str]:
 
 
 def oauth_token_env(get_env) -> dict[str, str]:
-    """The run's environment for claude@termorcharness on the operator's subscription: the token
-    of `claude setup-token` under its own name. Refuses anything else."""
+    """The token of `claude setup-token` under its own name (the operator's subscription), for
+    the trial's secret file. Refuses anything else."""
     value = (get_env(OAUTH_ENV) or "").strip()
     if not value:
         raise RuntimeError(
@@ -285,6 +307,30 @@ def claude_auth_kind(requested: str | None, key_env: str, get_env) -> str:
     )
 
 
+def codex_login(auth_json: Path) -> dict[str, str]:
+    """The access token and account id of a Codex ChatGPT `auth.json`, read on the operator's
+    machine: what the trial's secret file holds instead of the file, never the refresh token."""
+    try:
+        auth = json.loads(auth_json.read_text(encoding="utf-8-sig"))
+        tokens = auth["tokens"] if auth.get("auth_mode") == "chatgpt" else {}
+        login = {"access_token": tokens["access_token"].strip(), "account_id": tokens["account_id"].strip()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        login = {}
+    if not login or not all(login.values()):
+        raise RuntimeError(f"termorcharness agent : {auth_json} ne contient pas de login ChatGPT (lancer `codex login`)")
+    return login
+
+
+def jwt_expiry(token: str) -> int | None:
+    """`exp` of a JWT, in seconds; None when unreadable (its signature is the server's business)."""
+    try:
+        payload = token.split(".")[1]
+        exp = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["exp"]
+    except (IndexError, ValueError, KeyError, TypeError):
+        return None
+    return exp if isinstance(exp, int) else None
+
+
 def claude_secrets(key_env: str, get_env) -> list[str]:
     """Every Claude credential value of the operator's environment, used or not: what the
     logs are scrubbed of."""
@@ -303,12 +349,12 @@ def harness_args(
     cell_timeout: int,
     max_tool_calls: int,
     mcp: list[str],
-    key_env: str = API_KEY_ENV,
     auth: str = "api-key",
     review: str | None = None,
     worktree: bool = False,
     workers: bool = False,
     goal_minutes: int | None = None,
+    secret_file: PurePosixPath | None = None,
 ) -> list[str]:
     """`termorcharness run` in the task directory (`$dir`), for one engine."""
     if engine not in ENGINES:
@@ -326,16 +372,18 @@ def harness_args(
     args += ["--turn-timeout", str(turn_timeout), "--cell-timeout", str(cell_timeout),
              "--max-tool-calls", str(max_tool_calls)]
     if engine == "codex":
+        # The file's path only: termorcharness reads it and deletes it before anything starts.
+        args += ["--codex-login-file", str(secret_file or SECRETS / "codex-login.json")]
         if model:
             args += ["--model", model]
         if effort:
             args += ["--effort", effort]
     else:
-        # The variable's name only: termorcharness reads its value from the environment.
+        # The file's path only: termorcharness reads it and deletes it before anything starts.
         if auth == "oauth":
-            args += ["--claude-oauth-token-env", OAUTH_ENV]
+            args += ["--claude-oauth-token-file", str(secret_file or SECRETS / "claude-oauth-token")]
         elif auth == "api-key":
-            args += ["--claude-api-key-env", key_env]
+            args += ["--claude-api-key-file", str(secret_file or SECRETS / "claude-api-key")]
         else:
             raise RuntimeError(f"termorcharness agent: claude_auth must be one of {list(CLAUDE_AUTHS)}, not {auth!r}")
         if model:
@@ -607,8 +655,8 @@ class TermorcharnessAgent(BaseInstalledAgent):
         binaries = f"{HARNESS} {CODEX} {CODE_MODE_HOST}" if self.engine == "codex" else str(HARNESS)
         await self.exec_as_root(
             environment,
-            command=f"chmod 755 {binaries} && mkdir -p {DATA} {CODEX_HOME} "
-            f"&& chown -R {owner} {DATA} {CODEX_HOME} && chmod 700 {DATA} {CODEX_HOME}",
+            command=f"chmod 755 {binaries} && mkdir -p {DATA} {CODEX_HOME} {SECRETS} "
+            f"&& chown -R {owner} {DATA} {CODEX_HOME} {SECRETS} && chmod 700 {DATA} {CODEX_HOME} {SECRETS}",
         )
         self._owner = owner
         if self._review_config:
@@ -683,8 +731,12 @@ class TermorcharnessAgent(BaseInstalledAgent):
             return
         skills_note = await self._skills_note(environment)
         instruction += skills_note
+        # The token and its account only, in a file termorcharness deletes as soon as it reads it.
+        login = codex_login(self._auth_json())
+        self._secrets = list(login.values())
+        self._codex_expiry = jwt_expiry(login["access_token"])
         await self._upload_consigne(environment, instruction, skills_note)
-        auth = CODEX_HOME / "auth.json"
+        secret = await self._upload_secret(environment, json.dumps(login))
         command = shell_command(self._args())
         launch = f"TERMORCHARNESS_SANDBOX=container TERMORCHARNESS_CODEX={CODEX} {command}"
         if self.worktree:
@@ -711,17 +763,9 @@ cp {SKILLS} {LOGS}/skills.txt
 echo "$?" > {LOGS}/exit-code.txt
 stop_journal_snapshots
 {FINAL_JOURNAL_SNAPSHOT} || true
-rm -f {auth}
 exit 0
 """
-        # From its upload on, the credential is removed whatever fails.
-        try:
-            await environment.upload_file(self._auth_json(), str(auth))
-            owner = getattr(self, "_owner", "0:0")
-            await self.exec_as_root(environment, command=f"chown {owner} {auth} && chmod 600 {auth}")
-            await self._exec_trial(environment, script)
-        finally:
-            await self.exec_as_root(environment, command=f"rm -f {auth}")
+        await self._run_with_secret(environment, script, secret)
 
     async def _upload_consigne(self, environment: BaseEnvironment, instruction: str, skills_note: str) -> None:
         """The instruction (`CONSIGNE`) and the skills list (`SKILLS`, copied to the logs) as files
@@ -739,23 +783,52 @@ exit 0
             model=(self.model_name or "").split("/", 1)[-1],
             effort=self.effort, flags=self.flags, turn_timeout=self.turn_timeout,
             cell_timeout=self.cell_timeout, max_tool_calls=self.max_tool_calls,
-            mcp=self._mcp_args(), key_env=self.api_key_env, review=self.review,
+            mcp=self._mcp_args(), review=self.review,
             auth=getattr(self, "_claude_auth", "api-key"),
             worktree=self.worktree, workers=self.workers, goal_minutes=self.goal_minutes,
+            secret_file=getattr(self, "_secret_file", None),
         )
 
+    async def _upload_secret(self, environment: BaseEnvironment, text: str) -> PurePosixPath:
+        """`text` as a fresh file of `SECRETS` (the run user's own 0700 directory), mode 600, owned
+        by that user: termorcharness reads it and deletes it before anything else starts."""
+        target = SECRETS / f"{os.urandom(8).hex()}.secret"
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp) / target.name
+            local.touch(mode=0o600)
+            local.chmod(0o600)
+            local.write_text(text, encoding="utf-8")
+            await environment.upload_file(local, str(target))
+        owner = getattr(self, "_owner", "0:0")
+        await self.exec_as_root(environment, command=f"chown {owner} {target} && chmod 600 {target}")
+        self._secret_file = target
+        return target
+
+    async def _run_with_secret(self, environment, script, secret):
+        """The trial; then its secret file is removed whatever happened (termorcharness deleted
+        it already unless it never started), and the end time kept for `credentialExpired`."""
+        try:
+            await self._exec_trial(environment, script)
+        finally:
+            self._run_ended = time.time()
+            await self.exec_as_root(environment, command=f"rm -f {secret}")
+
     async def _run_claude(self, instruction: str, environment: BaseEnvironment) -> None:
-        """claude@termorcharness: the key or the token travels in the run's environment only
-        (Harbor's per-exec env, as for its claude-code agent), never in a file or on a
-        command line."""
+        """claude@termorcharness: the key or the token, read from the operator's environment as
+        Harbor's claude-code agent reads it, travels in a file termorcharness deletes as soon as
+        it reads it (`_upload_secret`), never in an exec's env nor on a command line."""
         # Scrubbed whatever happens next, even when the credential is refused below.
         self._secrets = claude_secrets(self.api_key_env, self._get_env)
         kind = claude_auth_kind(self.claude_auth, self.api_key_env, self._get_env)
-        env = oauth_token_env(self._get_env) if kind == "oauth" else api_key_env(self.api_key_env, self._get_env)
+        if kind == "oauth":
+            credential = oauth_token_env(self._get_env)[OAUTH_ENV]
+        else:
+            credential = api_key_env(self.api_key_env, self._get_env)[self.api_key_env]
         self._claude_auth = kind
         skills_note = await self._skills_note(environment)
         instruction += skills_note
         await self._upload_consigne(environment, instruction, skills_note)
+        secret = await self._upload_secret(environment, credential)
         command = shell_command(self._args())
         script = f"""
 dir="$PWD"
@@ -769,7 +842,7 @@ stop_journal_snapshots
 {FINAL_JOURNAL_SNAPSHOT} || true
 exit 0
 """
-        await self._exec_trial(environment, script, env=env)
+        await self._run_with_secret(environment, script, secret)
 
     async def _exec_trial(self, environment, script, env=None):
         try:
@@ -844,7 +917,8 @@ exit 0
     def populate_context_post_run(self, context: AgentContext) -> None:
         """Codex reports the thread total after every request (the last one
         counts) and that request alone (`last`, priced one by one); claude@termorcharness is
-        read from termorcharness's own `budget.usage`. Claude credentials are scrubbed first."""
+        read from termorcharness's own `budget.usage`. Claude credentials and the ChatGPT token are
+        scrubbed first."""
         scrubbed = scrub(Path(self.logs_dir), getattr(self, "_secrets", []))
         journal = self.logs_dir / "journal.sqlite3"
         status = self.logs_dir / "worktree-status.txt"
@@ -854,6 +928,11 @@ exit 0
                 "worktreeStatus": status.read_text().strip() if status.is_file() else "missing",
                 "workersEnabled": None,
             }
+        # The ChatGPT token expired before the run ended: nothing could renew it, so the trial
+        # measured the credential, not the arm (decisive.py counts it invalid).
+        expiry = getattr(self, "_codex_expiry", None)
+        if expiry is not None:
+            worktree_meta["credentialExpired"] = expiry <= getattr(self, "_run_ended", time.time())
         if not journal.is_file():
             if worktree_meta:
                 context.metadata = worktree_meta

@@ -74,6 +74,7 @@ const FAKE_VARS: &[&str] = &[
     "FAKE_LIFETIME",
     "FAKE_FOR",
     "FAKE_CALL_AT_INTERRUPT",
+    "FAKE_ECHO_LOGIN",
 ];
 
 // The fake is configured through process env vars: run these tests one at a time.
@@ -242,6 +243,81 @@ fn a_signed_in_home_never_touches_the_cli_login() {
         !sent
             .iter()
             .any(|m| m["method"] == "account/login/start" || m["params"]["refreshToken"] == true),
+        "{sent:?}"
+    );
+}
+
+const GIVEN_TOKEN: &str = "eyJhbGciOiJub25lIn0.eyJleHAiOjk5OTk5OTk5OTl9.fake";
+
+fn given_login() -> auth::CliLogin {
+    auth::CliLogin {
+        access_token: GIVEN_TOKEN.into(),
+        account_id: "acct-fake".into(),
+    }
+}
+
+/// The bench's access token (`given_login`) goes through the borrowed path: sent to
+/// app-server for this connection, never shown by `Debug`.
+#[test]
+fn a_given_access_token_is_borrowed() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "0")]) else {
+        return;
+    };
+    fake.config.given_login = Some(given_login());
+    let mut server = fake.config.connect().unwrap();
+    assert!(server.borrows_cli_login());
+    assert!(auth::account(&mut server).unwrap().is_chatgpt());
+    let start = &fake.received("account/login/start")["params"];
+    assert_eq!(start["type"], "chatgptAuthTokens");
+    assert_eq!(start["accessToken"], GIVEN_TOKEN);
+    assert_eq!(start["chatgptAccountId"], "acct-fake");
+    assert!(!format!("{:?}", fake.config).contains(GIVEN_TOKEN));
+}
+
+/// Codex asking for a new token mid-turn (`account/chatgptAuthTokens/refresh`, the RPC a
+/// real app-server sends on a 401) gets the French refusal: nothing can renew a given token.
+#[test]
+fn a_refresh_of_a_given_access_token_is_refused_through_the_rpc() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "0"), ("FAKE_TURN", "refresh")]) else {
+        return;
+    };
+    fake.config.given_login = Some(given_login());
+    failed_turn(&fake, "codex-refresh");
+    let answer = fake
+        .log()
+        .into_iter()
+        .find_map(|e| e.get("refresh_answer").cloned())
+        .expect("the engine answered the refresh request");
+    assert!(answer.get("result").is_none(), "{answer}");
+    let message = answer["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("jeton d'accès ChatGPT expiré"), "{answer}");
+}
+
+/// An expired access token is refused before app-server is asked to use it.
+#[test]
+fn an_expired_given_access_token_is_refused_at_start() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "0")]) else {
+        return;
+    };
+    fake.config.given_login = Some(auth::CliLogin {
+        access_token: "eyJhbGciOiJub25lIn0.eyJleHAiOjF9.x".into(),
+        account_id: "acct-fake".into(),
+    });
+    let error = fake.config.connect().err().unwrap().to_string();
+    assert!(error.contains("jeton d'accès ChatGPT expiré"), "{error}");
+    let sent: Vec<Value> = fake
+        .log()
+        .into_iter()
+        .filter_map(|e| e.get("received").cloned())
+        .collect();
+    assert!(
+        !sent.iter().any(|m| m["method"] == "account/login/start"),
         "{sent:?}"
     );
 }
