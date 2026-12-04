@@ -414,7 +414,9 @@ kernel's folder could not be read safely. On Linux and macOS it is on, with no f
 Since 04/12/2026 the kernel instructions (`engine.rs`, `INSTRUCTIONS` and the container's) say that Python refuses to
 convert an integer of more than 4300 digits between text and `int` (`int(text)`, `str(n)`, f-strings; the default of
 `sys.int_info.default_max_str_digits` since Python 3.11), and that code meant for numbers of any size raises that limit
-(`sys.set_int_max_str_digits`) or avoids the conversion, tested with such a number. Measured on the harness v2 bench
+(`sys.set_int_max_str_digits`) or avoids the conversion in every function that reads, compares or prints numbers
+from text, each tested with such a number (run 42: the first wording fixed three of the four cases, not the version
+comparison). Measured on the harness v2 bench
 (runs 40 and 41, `tc-claude` and `lean`): the same four robustness cases failed every time, all on 5000-digit numbers
 (a version, a price, a refund, a regex repeat count), with `ValueError: Exceeds the limit (4300 digits)`; the two
 leaders, regraded on the same machine, pass them. It is a fact of Python, not of that bench: the code a model writes
