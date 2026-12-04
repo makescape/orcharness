@@ -23,7 +23,7 @@ pub(super) const CONTINUE_SUMMARY_AFTER_FAILURE: &str = "An API error ended your
 pub(super) const CONTINUE_AFTER_FAILURE: &str = "An API error ended your last response before it finished (a response longer than the output limit, or an overloaded service). A tool call that response was still writing never ran. Check the current state of the files first, then continue the task; if the response was long, split large writes across several smaller cells.";
 
 /// Sent, before the user's request, to the new session that follows a turn every model refused.
-pub(super) const RESTART_AFTER_REFUSAL: &str = "A previous session on this request ended on a model refusal. Its work is already in the working directory and the Python kernel: check what is done, then finish the request without redoing it.";
+pub(super) const RESTART_AFTER_REFUSAL: &str = "A previous session on this request ended on a model refusal. Its work is already in the working directory and the Python kernel: check what is done, then do everything that remains in this session, without redoing what is done, and give your final answer only once the request is complete: a list of what is still missing is not an answer.";
 
 pub(super) const CONTINUE_TASK_AFTER_CUT: &str = "Your response hit the output limit and was cut off. Nothing ran in that response. Continue the task now with `run_code` in small, verified steps.";
 #[cfg(feature = "orchestration")]

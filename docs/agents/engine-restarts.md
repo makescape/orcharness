@@ -299,7 +299,8 @@ With the fallback on, a refusal the fallback model repeats (`model_refusal_no_fa
 session read, not the model: on harness-v2 (04/12/2026, runs 42 and 43) a prompt injection in a task file got every
 later request refused, Opus 5.5 then Opus 5, and the turn ended after a minute with nothing written. The turn loop
 journals `runtime.turn_continued` with `cause: "model_refusal"` and `newSession: true`, drops the session
-(`Engine::reset_context`: same worktree, same kernel) and sends `RESTART_AFTER_REFUSAL` followed by the user's request,
+(`Engine::reset_context`: same worktree, same kernel) and sends `RESTART_AFTER_REFUSAL` followed by the user's request (it asks for the remaining work, not a status: on
+run 49 the third session ended on a list of what was still missing),
 twice per turn at most (`MAX_RESTARTED_AFTER_REFUSAL`); the third such refusal fails the turn. Without the fallback,
 the model under test refused alone and the turn fails as before. Tests:
 `a_turn_every_model_refused_goes_on_in_a_new_session_twice_at_most` (`tests/end_to_end/refusals.rs`),

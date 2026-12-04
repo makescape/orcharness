@@ -285,6 +285,10 @@ fn a_turn_every_model_refused_goes_on_in_a_new_session_twice_at_most() {
             restart.contains("ended on a model refusal"),
             "{id}: {restart}"
         );
+        assert!(
+            restart.contains("do everything that remains"),
+            "{id}: {restart}"
+        );
         assert!(restart.ends_with("Travaille"), "{id}: the request again");
         let all = events(&h, id);
         let continued: Vec<_> = all
