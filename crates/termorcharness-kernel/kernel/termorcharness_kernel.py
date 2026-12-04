@@ -515,6 +515,9 @@ class _KeptOutput:
 _kept = None
 
 
+_output_lock = threading.RLock()
+
+
 class _Output(io.TextIOBase):
     """stdout/stderr of user code, sent line by line and capped per exec."""
 
@@ -528,6 +531,11 @@ class _Output(io.TextIOBase):
     def write(self, text):
         if not isinstance(text, str):
             raise TypeError("write() expects a str")
+        # Both streams' threads count against the same limit.
+        with _output_lock:
+            return self._write(text)
+
+    def _write(self, text):
         if _state["exec_id"] is None or not text:
             return len(text)
         if _state["truncated"]:
@@ -556,8 +564,9 @@ class _Output(io.TextIOBase):
         return len(text)
 
     def flush(self):
-        pending, self.buffer = self.buffer, ""
-        self._send(pending)
+        with _output_lock:
+            pending, self.buffer = self.buffer, ""
+            self._send(pending)
 
     def _send(self, text):
         exec_id = _state["exec_id"]
@@ -568,10 +577,94 @@ class _Output(io.TextIOBase):
                   "text": text[start:start + OUTPUT_CHUNK]})
 
 
+# A cell's output, its children's included, as in a terminal or a notebook: fds 1 and 2
+# are pipes, and `sys.stdout` / `sys.stderr` write to them too, so a print and the output
+# of a command it then runs keep their order. One thread per pipe hands what it reads to
+# that stream's `_Output`. Before, fd 1 was /dev/null and fd 2 the harness's diagnostic
+# pipe: `subprocess.run(...)` without capture showed the model nothing, not even an error.
+# `_flush_outputs` is a barrier: a marker written behind the pending output comes back
+# once all of it is sent. The kernel's own fatal errors still reach the harness's pipe
+# (faulthandler, on a copy of the original fd 2).
+_SYNC = b"\x00\x1btermorcharness-sync\x00"
+_SYNC_WAIT = 5.0
+_captured = []  # (fd, text stream) once `_capture_fds` ran
+_sync = threading.Condition()
+_sync_counts = {}  # fd -> [markers written, markers seen]
+_sync_write = threading.Lock()
+
+
+def _capture_fds(sinks):
+    import faulthandler
+
+    faulthandler.enable(file=os.dup(2), all_threads=True)
+    streams = []
+    for fd, sink in ((1, sinks[0]), (2, sinks[1])):
+        read, write = os.pipe()
+        os.dup2(write, fd)
+        os.close(write)
+        _sync_counts[fd] = [0, 0]
+        threading.Thread(target=_drain, args=(read, fd, sink), daemon=True,
+                         name=f"termorcharness-fd{fd}").start()
+        stream = open(fd, "w", encoding="utf-8", errors="replace", buffering=1, closefd=False)
+        _captured.append((fd, stream))
+        streams.append(stream)
+    return streams
+
+
+def _drain(read, fd, sink):
+    decode = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    carry = b""
+    while True:
+        try:
+            chunk = os.read(read, 65536)
+        except OSError:
+            return
+        if not chunk:
+            return
+        parts = (carry + chunk).split(_SYNC)
+        carry = b""
+        last = parts[-1]
+        # The start of a marker the next read completes.
+        for size in range(min(len(last), len(_SYNC) - 1), 0, -1):
+            if _SYNC.startswith(last[-size:]):
+                carry, parts[-1] = last[-size:], last[:-size]
+                break
+        for index, part in enumerate(parts):
+            synced = index < len(parts) - 1
+            try:
+                if part:
+                    sink.write(decode.decode(part))
+                if synced:
+                    sink.flush()
+            except Exception:  # never stop reading: a full pipe would block the cell
+                pass
+            if synced:
+                with _sync:
+                    _sync_counts[fd][1] += 1
+                    _sync.notify_all()
+        # What was written is sent at once, as `flush()` sent it before: a partial line
+        # reaches the pipe only when the cell flushes it.
+        try:
+            sink.flush()
+        except Exception:
+            pass
+
+
 def _flush_outputs():
-    for stream in (sys.stdout, sys.stderr):
-        if isinstance(stream, _Output):
-            stream.flush()
+    if not _captured:
+        return
+    targets = []
+    with _sync_write:
+        for fd, stream in _captured:
+            try:
+                stream.flush()
+            except Exception:
+                pass
+            os.write(fd, _SYNC)
+            _sync_counts[fd][0] += 1
+            targets.append((fd, _sync_counts[fd][0]))
+    with _sync:
+        _sync.wait_for(lambda: all(_sync_counts[fd][1] >= n for fd, n in targets), _SYNC_WAIT)
 
 
 # The kernel starts in the task worktree; cells may chdir away from it.
@@ -1888,8 +1981,7 @@ def main():
     namespace = {"__name__": "__main__", "termorcharness": host, "HostError": HostError}
     if "job_runner" in helpers:
         namespace["_termorcharness_run_job"] = _run_job
-    sys.stdout = _Output("stdout")
-    sys.stderr = _Output("stderr")
+    sys.stdout, sys.stderr = _capture_fds((_Output("stdout"), _Output("stderr")))
     execs = queue.Queue()
 
     def reader():

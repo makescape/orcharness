@@ -186,19 +186,25 @@ fn a_dotenv_written_then_printed_in_the_same_cell_never_reaches_the_journal() {
             _ => None,
         })
         .collect();
+    // The start of the value waited for the rest, never journaled alone.
+    assert!(order.contains(&"cut ".to_owned()), "{order:?}");
+    // A frame is what one read of the kernel's output pipe got: lines written close
+    // together may share one.
+    let mut merged: Vec<String> = Vec::new();
+    let text = |item: &str| item != "host.call" && item != "kernel.result";
+    for item in order {
+        match merged.last_mut() {
+            Some(last) if text(last) && text(&item) => last.push_str(&item),
+            _ => merged.push(item),
+        }
+    }
     assert_eq!(
-        order,
+        merged,
         [
-            "first\n".to_owned(),
-            "second\n".to_owned(),
+            "first\nsecond\n".to_owned(),
             "host.call".to_owned(),
             "host.call".to_owned(),
-            format!("raw {REDACTED}\n"),
-            // The start of the value waited for the rest, never journaled alone.
-            "cut ".to_owned(),
-            format!("{REDACTED} end\n"),
-            format!("b64 {REDACTED}\n"),
-            "last\n".to_owned(),
+            format!("raw {REDACTED}\ncut {REDACTED} end\nb64 {REDACTED}\nlast\n"),
             "kernel.result".to_owned(),
         ],
         "an ordinary file streams, a secret file holds the rest back"
@@ -209,7 +215,12 @@ fn a_dotenv_written_then_printed_in_the_same_cell_never_reaches_the_journal() {
     let at = |text: &str| {
         events
             .iter()
-            .find(|e| e.kind == "kernel.output" && e.payload["text"] == text)
+            .find(|e| {
+                e.kind == "kernel.output"
+                    && e.payload["text"]
+                        .as_str()
+                        .is_some_and(|frame| frame.contains(text))
+            })
             .map(|e| e.ts_ms)
             .unwrap()
     };

@@ -163,6 +163,21 @@ may take a moment." to output when this takes over 5 s (slow disk).
   `import matplotlib.pyplot` + `plot` + `savefig` PNG): before, 1.66 s cold then 0.83, 0.35 and 0.34 s; after, 0.20,
   0.20 and 0.21 s. No cache-building message in output.
 
+### What a command run from a cell prints
+
+04/12/2026. A cell's output includes what the commands it runs write, as in a terminal or a notebook:
+`subprocess.run('git checkout x', shell=True)` without `capture_output` now shows git's output and error. Before, the
+kernel's fd 1 was `/dev/null` and its fd 2 the harness's diagnostic pipe, so a failed command looked like a silent
+success to the model. The kernel turns fds 1 and 2 into pipes that one thread each reads into the cell's stdout and
+stderr; `sys.stdout` and `sys.stderr` write to the same pipes, so a print and the output of a command it then runs
+keep their order. Each read of a pipe is one output frame (lines written close together may share one); the 1 MiB
+limit (`OUTPUT_LIMIT`) covers both streams, and past it the threads keep reading so that no command blocks on a full
+pipe. Before a host call and at the end of a cell, a marker written behind the pending output waits until all of it
+is sent (`_flush_outputs`, 5 s at most). Output a command writes after its cell ended is dropped, as Python's was.
+The kernel's own fatal errors keep reaching the harness's stderr tail: `faulthandler` writes them on a copy of the
+original fd 2. A `Fatal Python error` line that the interpreter writes itself goes to the pipe and may be lost with
+the process; the traceback `faulthandler` adds does not. Windows: the same code, not run there yet.
+
 ### Long outputs kept whole
 
 **Off by default (`kernel.keep_outputs`, experimental), with known defects (review of 28/11/2026).** Two rounds of
