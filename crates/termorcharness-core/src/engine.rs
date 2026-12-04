@@ -846,6 +846,15 @@ pub trait Engine: Send {
     fn refusal(&self) -> Option<crate::refusal::Refusal> {
         None
     }
+    /// Whether the turn `next` just failed was refused by the model and then by the
+    /// fallback model the run asked for (Claude Code's `--claude-refusal-fallback`). Such a
+    /// refusal follows the conversation, not the model: a text the model read (a prompt
+    /// injection in a file, seen on harness-v2 04/12/2026) gets every later request refused.
+    /// The harness then starts a new session ([`Engine::reset_context`]) on the same files
+    /// and kernel. Reset for each turn.
+    fn refused_by_every_model(&self) -> bool {
+        false
+    }
     /// `last` answers the previous tool call or permission request, if any.
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError>;
     /// The stop of the turn about to run, given before its first request. The engine

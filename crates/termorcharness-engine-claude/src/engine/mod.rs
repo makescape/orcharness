@@ -212,6 +212,9 @@ pub struct ClaudeEngine {
     assistant_error: Option<String>,
     /// Why the provider refused the failed turn ([`refusal::classify`]).
     refusal: Option<termorcharness_core::refusal::Refusal>,
+    /// With the refusal fallback on, the fallback model refused this turn too
+    /// (`model_refusal_no_fallback`): [`Engine::refused_by_every_model`].
+    refused_by_every_model: bool,
     permission_mode: ClaudePermissionMode,
     applied_permission_mode: Option<ClaudePermissionMode>,
     /// The running turn's stop ([`Engine::watch_stop`]), watched once the provider took
@@ -509,6 +512,7 @@ impl ClaudeEngine {
             rejected_window: None,
             assistant_error: None,
             refusal: None,
+            refused_by_every_model: false,
             permission_mode: ClaudePermissionMode::Default,
             applied_permission_mode: Some(ClaudePermissionMode::Default),
             stop_probe: Default::default(),
@@ -789,6 +793,7 @@ impl ClaudeEngine {
                 self.failed = None;
                 self.continuable = false;
                 self.refusal = None;
+                self.refused_by_every_model = false;
                 self.rejected_window = None;
                 self.assistant_error = None;
                 // Tokens counted for it prove the provider took the prompt, even with no
@@ -1185,6 +1190,7 @@ impl Engine for ClaudeEngine {
         self.rejected_window = None;
         self.assistant_error = None;
         self.refusal = None;
+        self.refused_by_every_model = false;
         self.awaiting_answer = false;
         self.reasoning_cut = false;
         self.output_cut_before_answer = false;
@@ -1259,6 +1265,10 @@ impl Engine for ClaudeEngine {
 
     fn refusal(&self) -> Option<termorcharness_core::refusal::Refusal> {
         self.refusal.clone()
+    }
+
+    fn refused_by_every_model(&self) -> bool {
+        self.refused_by_every_model
     }
 
     fn watch_stop(&mut self, stop: termorcharness_core::engine::StopProbe) {

@@ -222,3 +222,83 @@ fn a_stop_during_the_wait_ends_it_without_another_request() {
     );
     assert_eq!(engine.prompts.len(), 1, "no request after the stop");
 }
+
+/// Refused by the model and then by its fallback, `refusals` times in a row: such a refusal
+/// follows what the session read (harness-v2, 04/12/2026), so each one asks for a new session.
+struct RefusedEverywhere {
+    refusals: u32,
+    refused: bool,
+    prompts: Vec<String>,
+    resets: u32,
+}
+
+impl Engine for RefusedEverywhere {
+    fn name(&self) -> &str {
+        "refused-everywhere"
+    }
+    fn start_turn(&mut self, prompt: &str) -> Result<(), EngineError> {
+        self.prompts.push(prompt.into());
+        self.refused = false;
+        Ok(())
+    }
+    fn reset_context(&mut self) -> Result<(), EngineError> {
+        self.resets += 1;
+        Ok(())
+    }
+    fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        if !self.refused && self.refusals > 0 {
+            self.refusals -= 1;
+            self.refused = true;
+            return Err(EngineError(
+                "tour Claude en échec : safeguards flagged".into(),
+            ));
+        }
+        Ok(EngineStep::Done)
+    }
+    fn refused_by_every_model(&self) -> bool {
+        self.refused
+    }
+}
+
+#[test]
+fn a_turn_every_model_refused_goes_on_in_a_new_session_twice_at_most() {
+    for (id, refusals, finished) in [("refused-1", 1, true), ("refused-3", 3, false)] {
+        let dir = tempdir();
+        let h = harness(
+            dir.path(),
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(Collect::default()),
+        );
+        let mut task = h.create_task(&repo(dir.path()), id, "HEAD").unwrap();
+        let mut engine = RefusedEverywhere {
+            refusals,
+            refused: false,
+            prompts: Vec::new(),
+            resets: 0,
+        };
+        let result = h.run_turn(&mut task, "Travaille", &mut engine);
+        assert_eq!(result.is_ok(), finished, "{id}: {result:?}");
+        let restarts = refusals.min(2);
+        assert_eq!(engine.resets, restarts, "{id}: one new session per refusal");
+        let restart = &engine.prompts[1];
+        assert!(
+            restart.contains("ended on a model refusal"),
+            "{id}: {restart}"
+        );
+        assert!(restart.ends_with("Travaille"), "{id}: the request again");
+        let all = events(&h, id);
+        let continued: Vec<_> = all
+            .iter()
+            .filter(|e| e.kind == "runtime.turn_continued")
+            .collect();
+        assert_eq!(continued.len(), restarts as usize, "{id}");
+        assert_eq!(continued[0].payload["cause"], "model_refusal", "{id}");
+        assert_eq!(continued[0].payload["newSession"], true, "{id}");
+        let ended = if finished {
+            "turn.finished"
+        } else {
+            "turn.failed"
+        };
+        assert!(all.iter().any(|e| e.kind == ended), "{id}");
+    }
+}

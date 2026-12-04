@@ -535,6 +535,9 @@ impl ClaudeEngine {
                     Some("model_refusal_fallback" | "model_refusal_no_fallback")
                 ) =>
             {
+                // Only after a fallback asked for: without it, the model under test refused alone.
+                self.refused_by_every_model |= self.config.refusal_fallback
+                    && message["subtype"] == "model_refusal_no_fallback";
                 self.steps.push_back(EngineStep::Event {
                     kind: "claude.refusal".into(),
                     payload: json!({

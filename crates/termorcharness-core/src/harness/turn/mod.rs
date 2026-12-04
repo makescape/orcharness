@@ -10,6 +10,7 @@ mod tools;
 use super::budget::{Limit, Spend};
 use super::messages::{
     ExplicitMessages, CONTINUE_AFTER_FAILURE, CONTINUE_TASK_AFTER_CUT, REQUEST_FINAL,
+    RESTART_AFTER_REFUSAL,
 };
 use super::CompletionStatus;
 use crate::engine::{DeltaKind, Engine, EngineStep, ToolResult};
@@ -35,6 +36,13 @@ pub(super) const MAX_CONTINUED: u32 = 4;
 /// every repeated cut came back cut again, about 20 minutes and 128,000 output tokens each,
 /// with no cell run: one continuation, then the turn fails.
 pub(super) const MAX_CONTINUED_AFTER_CUT: u32 = 1;
+/// New sessions after a turn every model refused (`Engine::refused_by_every_model`), each
+/// with [`RESTART_AFTER_REFUSAL`] and the user's request, counted apart from
+/// [`MAX_CONTINUED`]. On harness-v2 (04/12/2026, runs 42 and 43) a prompt injection in a
+/// task file got every later request of the session refused, on Opus 5.5 then Opus 5, and
+/// the turn failed after a minute with nothing written; leanharness passed the same runs
+/// once it started a new session (commit cba71bd there). Two, as there.
+pub(super) const MAX_RESTARTED_AFTER_REFUSAL: u32 = 2;
 /// Calls left in a turn under which each tool result says how many remain
 /// ([`HarnessConfig::max_tool_calls`](super::HarnessConfig::max_tool_calls)): the last five
 /// calls carry the note, the earlier ones nothing. A margin chosen, not measured: meant to
@@ -392,6 +400,7 @@ impl Harness {
         let mut requested_final = false;
         let mut continued = 0;
         let mut continued_after_cut = 0;
+        let mut restarted = 0;
         let mut refused_cells = Vec::new();
         let mut deltas = deltas::LiveDeltas::new(self, &task.id);
         while stopped.is_none() {
@@ -427,6 +436,42 @@ impl Harness {
                 break;
             }
             let step = match step {
+                // Refused by the model and its fallback: the refusal follows what this session
+                // read, so a new one on the same files and kernel takes the request again.
+                Err(HarnessError::Engine(error)) if engine.refused_by_every_model() => {
+                    if restarted >= MAX_RESTARTED_AFTER_REFUSAL {
+                        return Err(error.into());
+                    }
+                    let prompt = format!("{RESTART_AFTER_REFUSAL}\n\n{consigne}");
+                    let resumed = self
+                        .turn_measured(task, turn, engine.name())
+                        .and_then(|()| self.budget_left(task))
+                        .and_then(|()| match task.turn_control.turn_stopped() {
+                            Some(reason) => Err(HarnessError::Stopped(reason)),
+                            None => Ok(()),
+                        })
+                        .and_then(|()| {
+                            restarted += 1;
+                            self.record(
+                                &task.id,
+                                Some(turn),
+                                "runtime.turn_continued",
+                                json!({
+                                    "error": error.to_string(),
+                                    "attempt": restarted,
+                                    "max": MAX_RESTARTED_AFTER_REFUSAL,
+                                    "cause": "model_refusal",
+                                    "newSession": true,
+                                }),
+                            )?;
+                            engine.reset_context()?;
+                            engine.continue_turn(&prompt)?;
+                            task.spend.start_turn();
+                            Ok(())
+                        });
+                    stopped = resumed.err();
+                    continue;
+                }
                 // Only the engine's own error is the session's to continue from, when the
                 // engine flagged its last failure as continuable or the provider's refusal
                 // as temporary.

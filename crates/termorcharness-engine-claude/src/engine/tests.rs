@@ -55,6 +55,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
         rejected_window: None,
         assistant_error: None,
         refusal: None,
+        refused_by_every_model: false,
         permission_mode: ClaudePermissionMode::Default,
         applied_permission_mode: Some(ClaudePermissionMode::Default),
         stop_probe: Default::default(),
@@ -542,4 +543,36 @@ fn a_search_never_reads_the_data_directory_whatever_its_engine_had() {
         );
         assert!(!profile.readable.contains(&data), "{:?}", profile.readable);
     }
+}
+
+#[test]
+fn only_a_refusal_the_asked_fallback_model_also_refused_asks_for_a_new_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "hang") else {
+        return;
+    };
+    let refused = |subtype: &str| {
+        json!({"type":"system", "subtype": subtype, "api_refusal_category":"reasoning_extraction",
+            "original_model":"claude-opus-5", "fallback_model": null})
+    };
+    let failed = json!({"type":"result", "is_error":true,
+        "result":"API Error: Opus 5's safeguards flagged this message"});
+    for (fallback, subtype, expected) in [
+        (true, "model_refusal_fallback", false),
+        (true, "model_refusal_no_fallback", true),
+        // Without a fallback asked for, the model under test refused alone: the turn fails.
+        (false, "model_refusal_no_fallback", false),
+    ] {
+        engine.config.refusal_fallback = fallback;
+        engine.start_turn("Prompt").unwrap();
+        engine.handle(refused(subtype), false).unwrap();
+        engine.handle(failed.clone(), false).unwrap();
+        assert_eq!(
+            engine.refused_by_every_model(),
+            expected,
+            "{fallback} {subtype}"
+        );
+    }
+    engine.start_turn("Next prompt").unwrap();
+    assert!(!engine.refused_by_every_model(), "reset for each turn");
 }

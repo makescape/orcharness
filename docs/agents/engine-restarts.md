@@ -294,6 +294,17 @@ refused (21/11/2026); a score measured with it on must say so. Tests:
 `with_the_refusal_fallback_the_token_carries_its_login_s_scopes_on_both_transports`,
 `without_the_fallback_or_without_scopes_no_scopes_are_passed`.
 
+With the fallback on, a refusal the fallback model repeats (`model_refusal_no_fallback`,
+`Engine::refused_by_every_model`) starts a new session instead of failing the turn. Such a refusal follows what the
+session read, not the model: on harness-v2 (04/12/2026, runs 42 and 43) a prompt injection in a task file got every
+later request refused, Opus 5.5 then Opus 5, and the turn ended after a minute with nothing written. The turn loop
+journals `runtime.turn_continued` with `cause: "model_refusal"` and `newSession: true`, drops the session
+(`Engine::reset_context`: same worktree, same kernel) and sends `RESTART_AFTER_REFUSAL` followed by the user's request,
+twice per turn at most (`MAX_RESTARTED_AFTER_REFUSAL`); the third such refusal fails the turn. Without the fallback,
+the model under test refused alone and the turn fails as before. Tests:
+`a_turn_every_model_refused_goes_on_in_a_new_session_twice_at_most` (`tests/end_to_end/refusals.rs`),
+`only_a_refusal_the_asked_fallback_model_also_refused_asks_for_a_new_session`.
+
 The host also sets the lifetime of Claude Code's prompt-cache writes (since 01/12/2026) from
 `TERMORCHARNESS_CLAUDE_CACHE_TTL` (`5m` or `1h`, read at each connection, `engines.rs`), as the CLI does from
 `--claude-cache-ttl`. Unset, Claude Code keeps its own choice (one hour on a subscription), as before; another value
