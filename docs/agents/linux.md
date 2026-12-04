@@ -56,7 +56,7 @@ and its remedies are what restores the full one.
 
 | Reading (and the failed step it must match) | Remedy it makes relevant | Breadth |
 |---|---|---|
-| `kernel.apparmor_restrict_unprivileged_userns = 1` (Ubuntu 23.10 and later), any namespace step | An AppArmor profile granting `userns,` to the launcher (path in the message), loaded with `apparmor_parser -r` | program |
+| `kernel.apparmor_restrict_unprivileged_userns = 1` (Ubuntu 23.10 and later), any namespace step | An AppArmor profile granting `userns,` to the launcher only, written and loaded by [`scripts/linux-apparmor-profile.sh`](../../scripts/linux-apparmor-profile.sh) (the message gives the command when the script is found near the executable; in a container, says that the remedy applies to a harness run on the host only) | program |
 | `kernel.apparmor_restrict_unprivileged_userns = 1`, any namespace step | Or a profile granting `userns,` to `/usr/bin/bwrap` without confining what it runs (`flags=(unconfined)`): the launcher then runs through it (section "Through bubblewrap") | program |
 | `Seccomp: 2`, Landlock query failed | Allow `landlock_create_ruleset`, `landlock_add_rule`, `landlock_restrict_self`: in a container, a profile derived from its own; outside, the systemd unit's `SystemCallFilter=` | program |
 | `Seccomp: 2`, `unshare` or private-mount step | Allow `unshare` (`CLONE_NEWUSER`, `CLONE_NEWNS`, `CLONE_NEWPID`) and `mount` (the launcher uses no `clone` with namespace flags, no `pivot_root`): container profile, or the unit's `RestrictNamespaces=` and `SystemCallFilter=` | program |
@@ -70,15 +70,58 @@ and its remedies are what restores the full one.
 | `kernel.apparmor_restrict_unprivileged_userns = 1`, any namespace step, after the profile above | Last resort: that sysctl at 0, which lifts the restriction for the whole machine | protection off, whole machine |
 | `/proc` of the namespace refused (separate message, `ns::PROC_HELP`) | `--security-opt systempaths=unconfined` | protection off |
 
-A profile for the AppArmor remedy (path to adapt), in `/etc/apparmor.d/termorcharness`:
+When the restriction alone explains the refusal (sysctl at 1, refused with `EPERM` or `EACCES` while writing
+`setgroups`, `uid_map` or `gid_map`, which no seccomp filter does), the refusal ends with the stable marker
+`[apparmor-userns]` (`APPARMOR_USERNS_MARKER`): a client such as termorcli's `doctor` names the AppArmor remedy only on
+that marker, never from the rest of the text. A refused `unshare` gets no marker: a seccomp filter can refuse it too.
 
-```
-abi <abi/4.0>,
-include <tunables/global>
-profile termorcharness /opt/termorcharness/termorcharness flags=(unconfined) {
-  userns,
-}
-```
+The AppArmor remedy is [`scripts/linux-apparmor-profile.sh`](../../scripts/linux-apparmor-profile.sh). It grants
+`userns,` only to executables the user cannot replace: a profile on a file the user can write would carry the exception
+to any program put in its place. Each profile covers one real path and is named `<prefix>-<16 hex of the SHA-256 of
+that path>`; its first line, `# covers: <path>`, says which, in a root-owned file anyone can read. Its modes:
+
+- `--package <dir> --launcher <file> --into <base> [--name <prefix>]`: run as the package's owner, never as root. It
+  reads the package with the caller's rights and hands it to the root step as a tar stream; the root step accepts
+  regular files and folders only, extracts them into a new folder `<base>/<id>/<package folder>.XXXXXX` (`mktemp`),
+  where `<id>` is 16 hex of the SHA-256 of the package's real parent folder (one per installation), then makes folders
+  `0755` and files readable by all, writable by root only, without setuid or setgid, whatever the caller's umask. The
+  profile covers the copy of `--launcher`, the exact program the caller starts (`termorcharnessd` is its own sandbox
+  launcher, `--termorcharness-sandbox-launch`). The copy's path is printed on stdout; the caller points to it only once
+  this succeeded and the profile is loaded, then runs `--prune`.
+- `--prune --into <base> --keep <copy> [--name <prefix>]`: removes the other copies of that installation and unloads and
+  deletes the profiles that cover them; a profile the kernel will not unload is kept with its copy, and it exits non-zero.
+- `--path <exe>`: an exact executable, refused unless it and every folder above it are root-owned and not writable by
+  group or others; the profile covers its real path (symbolic links resolved).
+- `--dev <repo-root>`: developer machines only. It covers `target/{debug,release}` of the checkout and of its
+  `.claude/worktrees`, folders the user can write, so it weakens the restriction for anything built there, and says so.
+- `--remove --name <name>`: unloads the profile, then deletes `/etc/apparmor.d/<name>`; if the kernel refuses to unload
+  it, the file is kept and it exits non-zero.
+
+Everything done as root is one step: the script runs itself again through `sudo` (`/bin/sh`, read whole before it runs)
+with the same arguments. That step trusts nothing the user can change after the check: it rebuilds the profile from its
+arguments, resolves paths with `realpath`, requires the file and every folder above it to be root-owned and not
+writable by group or others, attaches the profile to that real path, and works in root-owned folders only (`mktemp` in
+`<base>/<id>` and `/etc/apparmor.d`). Paths are written as AppArmor literals (`* ? [ ] { } ^ , " @ \` escaped) and
+control characters are refused. The profile is staged as a dot file in `/etc/apparmor.d` (skipped when the folder is
+loaded at boot), checked with `apparmor_parser -Q -K -T`, loaded with `-r -K`, confirmed in the loaded list, and only
+then renamed to `/etc/apparmor.d/<name>`: a refusal leaves the previous file and profile as they were and exits non-zero.
+`PATH` is set to the system folders (`/usr/sbin`, `/usr/bin`, `/sbin`, `/bin`), never the user's. `--print` only prints
+the profile. Without the restriction it does nothing; with the restriction but no `/sys/kernel/security/apparmor` (a
+container, securityfs hidden) it exits 2: no profile can be loaded there.
+
+The profile limits the exception to one program only where unprivileged processes cannot switch profiles by name. Where
+`kernel.apparmor_restrict_unprivileged_unconfined` is 0 or absent while the user namespace restriction is 1, any
+unconfined process of any account can enter this profile by its name (`aa-exec -p <name>`) and get user namespaces
+without being the harness. The script warns about it and never changes it; to close that path, on a kernel that has
+the setting: `sudo sysctl -w kernel.apparmor_restrict_unprivileged_unconfined=1`, kept in `/etc/sysctl.d`.
+
+In a container, AppArmor is the host's, and this remedy applies to a harness run on the host only. Do not start a
+container under this profile (`--security-opt apparmor=<profile>`): the profile is `unconfined`, and it would replace
+`docker-default` for the whole container. The refusal message names the script by an absolute path, shell-quoted: the
+checkout's (`--dev`) when the executable was built in one, the one shipped beside the executable or at its package root
+(`--path`), else no command (termorcli's installer, or this repository's script).
+
+The sysctl at 0 stays the last resort: it lifts the restriction for every program of the machine.
 
 Cannot start today, from the kernel each ships by default (not run on those systems): Debian 12 (6.1), RHEL 9 and its
 rebuilds (5.14), Ubuntu 22.04 GA (5.15), WSL2 on its 6.6 kernel, WSL1, and Ubuntu 24.04 without the AppArmor profile or
