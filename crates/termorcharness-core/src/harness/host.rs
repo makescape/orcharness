@@ -634,6 +634,8 @@ impl TurnHandler<'_> {
         let mut result = match decision {
             Decision::Deny { reason } => Err(reason),
             Decision::Allow if method == "rlm.job_wait" => {
+                // A cell that waits already knows `job.wait()`: no reminder after it.
+                self.rlm.job_wait_noticed = true;
                 let control = self.turn_control;
                 self.rlm
                     .jobs

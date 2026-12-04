@@ -282,6 +282,49 @@ print('terminal status reused')
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn the_wait_reminder_is_english_and_skipped_after_a_cell_that_waited() {
+    let Some(_) = python() else { return };
+    let directory = tempdir();
+    let h = harness_with_flags(directory.path(), &[], Arc::default());
+    let root = repo(directory.path());
+    let mut t = h.create_task(&root, "wait-note", "HEAD").unwrap();
+    h.set_mode(&mut t, PermissionMode::Full).unwrap();
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let mut engine = Recording(
+        ScriptedEngine::from_cells(&[
+            "print(termorcharness.run('true', timeout=30).wait(10)['status'])",
+            "termorcharness.run('true', timeout=30)",
+        ]),
+        Arc::clone(&results),
+    );
+    h.run_turn(&mut t, "Run twice", &mut engine).unwrap();
+    let results = results.lock().unwrap();
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(results
+        .iter()
+        .all(|output| !output.contains("job.wait(") && !output.contains("Utilisez")));
+    drop(results);
+    // A cell that starts a command without waiting hears of `job.wait()`, in English.
+    let mut t2 = h.create_task(&root, "wait-note-2", "HEAD").unwrap();
+    h.set_mode(&mut t2, PermissionMode::Full).unwrap();
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let mut engine = Recording(
+        ScriptedEngine::from_cells(&["termorcharness.run('true', timeout=30)"]),
+        Arc::clone(&results),
+    );
+    h.run_turn(&mut t2, "Run once", &mut engine).unwrap();
+    let results = results.lock().unwrap();
+    assert!(
+        results[0].contains("Use `job.wait()` to wait for a command to end"),
+        "{results:?}"
+    );
+    drop(results);
+    h.close_task(t).unwrap();
+    h.close_task(t2).unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn termorcharness_run_takes_a_command_line_and_its_end_comes_with_the_next_result() {
     let Some(_) = python() else { return };
     let directory = tempdir();

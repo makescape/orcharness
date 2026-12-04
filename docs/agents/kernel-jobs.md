@@ -40,8 +40,9 @@ is `cpu_limit` or `memory_limit`, [kernel limits](kernel-limits.md)). The line t
 its value. A command that ended before or during a cell is
 told with that cell's result (`[termorcharness] Background commands finished:` and one line per command), recorded as
 `kernel.jobs_noticed`; the others open the next turn's prompt (`[termorcharness background commands finished]`, `rlmJobs` of
-`turn.started`). Each is told once. The first cell result after a command starts also reminds the model how to wait
-and which status field to read.
+`turn.started`). Each is told once. The first cell result after a command starts also reminds the model, in English,
+how to wait and which status field to read, unless a cell already called `wait()` (before 04/12/2026 the reminder was
+in French and came even after a cell that had waited).
 
 **Wakes.** An idle session takes a turn by itself when its commands end: on by default for the task's own commands,
 turned off by `harness_wake_set {taskId, on: false}`. The host groups completions under the existing wake admission
