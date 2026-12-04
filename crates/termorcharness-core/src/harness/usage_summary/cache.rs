@@ -197,10 +197,13 @@ impl CacheWatch {
             _ => "",
         };
         let key = format!("{task}|{session}|{}", request.conversation);
+        // When the request left, which refreshed the cache: Claude's streamed requests say
+        // (`startedAtMs`); the event itself is journaled when the answer is complete.
+        let at = event.payload["startedAtMs"].as_i64().unwrap_or(event.ts_ms);
         let next = Previous {
             cached: request.cached + request.written,
             model: request.model.map(str::to_owned),
-            at: event.ts_ms,
+            at,
         };
         let before = self.previous.insert(key, next)?;
         let missed = before
@@ -218,7 +221,7 @@ impl CacheWatch {
                 && before.model.is_some()
                 && request.model != before.model.as_deref(),
             model: request.model.map(str::to_owned),
-            idle_ms: (event.ts_ms - before.at).max(0),
+            idle_ms: (at - before.at).max(0),
         })
     }
 }
@@ -302,6 +305,31 @@ mod tests {
             claude(3, "m", 5_000, 0, 5_000),
         ])
         .is_empty());
+    }
+
+    /// The idle time runs from the previous request's start: a long answer journals its
+    /// request when it ends, and the gap between two journal times hid an expired cache.
+    #[test]
+    fn idle_time_runs_between_request_starts() {
+        let started = |ts: i64, start: i64, cached: u64, written: u64| {
+            let mut event = claude(ts, "claude-opus-5-5", 47_000, cached, written);
+            event.payload["startedAtMs"] = json!(start);
+            event
+        };
+        // Started 341 s apart, journaled 147 s apart: the cache expired.
+        let found = misses(&[
+            started(1_000_000, 800_000, 20_726, 1_703),
+            started(1_147_411, 1_141_000, 0, 46_973),
+        ]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].idle_ms, 341_000);
+        assert_eq!(found[0].payload()["reason"], "idle");
+        // Without `startedAtMs` (older journals), the journal times still count.
+        let found = misses(&[
+            claude(0, "m", 30_000, 0, 30_000),
+            claude(1_000, "m", 31_000, 0, 31_000),
+        ]);
+        assert_eq!(found[0].payload()["reason"], "prefix_changed");
     }
 
     #[test]

@@ -35,6 +35,8 @@ FAKE_TURN=cut_tool  the first FAKE_CUTS prompts (default 1) stream a response cu
                    later prompts as `tool`; counted in `<FAKE_LOG>.cuts`, across processes
 FAKE_TURN=reasoning_retry_tool the retry issues MCP and permission requests during interruption
 FAKE_TURN=reasoning_stream_usage only the stream carries the full output count
+FAKE_STREAMED=1    the `tool` turn's two requests are streamed: frames carry the usage of the
+                   start, `message_delta` the whole output (24464, then 7)
 FAKE_TURN=stall_success / stall_auth / stall_503 a natural result (a success, signed out, a 503) arrives
                    before the interrupt receipt
 FAKE_TURN=refusal_fallback  the model refuses, Claude Code switches model, then the turn goes on as `tool`
@@ -174,6 +176,21 @@ def assistant(content, error=None, api=None, resumed=False):
     if resumed:
         message["resumed_from_incomplete_thinking"] = True
     send(message)
+
+
+def streamed(api, blocks, output):
+    """One request as Claude Code streams it with partial messages: its start, one frame per
+    content block with the usage of the start, then its whole output in `message_delta`."""
+    def event(e):
+        send({"type": "stream_event", "event": e, "parent_tool_use_id": None, "session_id": SESSION,
+              "uuid": str(uuid.uuid4())})
+
+    event({"type": "message_start", "message": {**api, "model": "claude-fake", "role": "assistant",
+                                                "content": []}})
+    for block in blocks:
+        assistant([block], api={**api, "model": "claude-fake"})
+    event({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": output}})
+    event({"type": "message_stop"})
 
 
 def reasoning_cut(api, reasoning="", resumable=None, assistant_output=128000):
@@ -584,8 +601,11 @@ def run_mode(prompt, mode, web):
                       "tool_use_id": "tu0"})
     log({"permission_answer": permission})
     code = {"code": os.environ.get("FAKE_CODE", "total = 3 + 5\nprint('total', total)\ntotal")}
-    assistant([{"type": "tool_use", "id": "tu1", "name": "mcp__kernel__run_code", "input": code}],
-              api=request(0, 500), resumed=mode == "reasoning_resumable")
+    call = {"type": "tool_use", "id": "tu1", "name": "mcp__kernel__run_code", "input": code}
+    if os.environ.get("FAKE_STREAMED") == "1":
+        streamed(request(0, 500), [{"type": "thinking", "thinking": "a long cell"}, call], 24464)
+    else:
+        assistant([call], api=request(0, 500), resumed=mode == "reasoning_resumable")
     if mode in ("auto_prompt", "sdk_auto_prompt"):
         approval = ask({"subtype": "can_use_tool", "tool_name": "mcp__kernel__run_code",
                         "input": code, "tool_use_id": "tu1"})
@@ -600,8 +620,13 @@ def run_mode(prompt, mode, web):
     log({"tool_answer": tool})
     text = tool["response"]["mcp_response"]["result"]["content"][0]["text"]
     answer = request(500, 40)
-    assistant([{"type": "thinking", "thinking": "the kernel answered"}], api=answer)
-    assistant([{"type": "text", "text": f"Consigne « {prompt} ». J'ai obtenu :\n{text}"}], api=answer)
+    blocks = [{"type": "thinking", "thinking": "the kernel answered"},
+              {"type": "text", "text": f"Consigne « {prompt} ». J'ai obtenu :\n{text}"}]
+    if os.environ.get("FAKE_STREAMED") == "1":
+        streamed(answer, blocks, 7)
+    else:
+        for block in blocks:
+            assistant([block], api=answer)
     result()
 
 

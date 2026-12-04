@@ -303,6 +303,68 @@ fn a_claude_turn_runs_the_tool_in_the_kernel_and_declines_claude_permissions() {
     }
 }
 
+/// A streamed request is journaled when its stream ends: `engine.claude.request` carries its
+/// output and the time it started, and each `budget.usage` holds one request. Before, a long
+/// answer's output was announced with the next request's cache, and `cache.miss` measured
+/// the idle time between two first frames.
+#[test]
+fn each_streamed_request_journals_its_own_output_start_and_usage() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "tool"),
+        ("FAKE_STREAMED", "1"),
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-streamed", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    harness
+        .run_turn(&mut task, "Additionne", &mut engine)
+        .unwrap();
+    let events = harness
+        .journal()
+        .events("claude-streamed", 0, 1000)
+        .unwrap();
+    let requests: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "engine.claude.request")
+        .collect();
+    let outputs: Vec<_> = requests
+        .iter()
+        .map(|e| e.payload["outputTokens"].as_u64())
+        .collect();
+    assert_eq!(outputs, [Some(24464), Some(7)]);
+    for request in &requests {
+        let started = request.payload["startedAtMs"].as_i64().unwrap();
+        assert!(before <= started && started <= request.ts_ms, "{request:?}");
+    }
+    // Per request, in the order they came: the cache writes of one with its own output.
+    let usage: Vec<(u64, u64)> = events
+        .iter()
+        .filter(|e| e.kind == "budget.usage")
+        .map(|e| {
+            let model = &e.payload["models"][0];
+            let n = |k: &str| model[k].as_u64().unwrap_or(0);
+            (n("cacheWriteLong") + n("cacheWrite"), n("output"))
+        })
+        .take(2)
+        .collect();
+    assert_eq!(usage, [(500, 24464), (40, 7)], "{events:?}");
+}
+
 #[test]
 fn classifier_refusals_are_journaled_once_and_reach_the_model_before_the_harness_turn_ends() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

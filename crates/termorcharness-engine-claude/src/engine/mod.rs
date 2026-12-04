@@ -191,6 +191,9 @@ pub struct ClaudeEngine {
     /// Cumulative tokens announced by each request until the terminal usage is settled.
     request_usage: BTreeMap<String, TokenUsage>,
     streaming_request: Option<String>,
+    /// When each streamed request's `message_start` came (Unix ms), and its model: the
+    /// request is journaled once its stream ends, with its output (`end_streamed_request`).
+    streamed_requests: BTreeMap<String, (i64, Value)>,
     /// Tool ids answered by the host or already reported as refused by Claude Code.
     handled_permissions: HashSet<String>,
     /// Error text for denials recorded in result.permission_denials without an advisory frame.
@@ -496,6 +499,7 @@ impl ClaudeEngine {
             turn_tokens: None,
             request_usage: BTreeMap::new(),
             streaming_request: None,
+            streamed_requests: BTreeMap::new(),
             handled_permissions: HashSet::new(),
             tool_errors: BTreeMap::new(),
             stopped: None,
@@ -1231,6 +1235,7 @@ impl Engine for ClaudeEngine {
         self.turn_tokens = None;
         self.request_usage.clear();
         self.streaming_request = None;
+        self.streamed_requests.clear();
         self.handled_permissions.clear();
         self.tool_errors.clear();
         self.context_read = false;
