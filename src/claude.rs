@@ -134,7 +134,11 @@ struct Request {
     text: String,
     stop_reason: Value,
     model: Value,
+    /// Time to its first frame.
     duration_ms: u64,
+    /// When its prompt was sent, and the time to its last usage frame.
+    sent: Instant,
+    wall_ms: u64,
     /// Usage and details of its last journal line (`Null`: none yet).
     logged: (Value, Value),
 }
@@ -364,6 +368,7 @@ fn log(h: &mut Harness, r: &mut Request) -> Result<(), String> {
         "model": r.model,
         "stop_reason": r.stop_reason,
         "duration_ms": r.duration_ms,
+        "wall_ms": r.wall_ms,
         "text": r.text,
     });
     for (field, key) in [
@@ -513,6 +518,8 @@ fn reconcile(h: &mut Harness, result: &Value, done: &[Request]) -> Result<(), St
         "usage": usage,
         "model_usage": result["modelUsage"],
         "permission_denials": result["permission_denials"],
+        "safety_stops": result["safety_stops"],
+        "terminal_reason": result["terminal_reason"],
     }))?;
     if !gaps.is_empty() {
         h.write(json!({"role": "reconcile", "gaps": gaps}))?;
@@ -731,6 +738,8 @@ impl Backend for Claude {
                             stop_reason: Value::Null,
                             model: m["model"].clone(),
                             duration_ms: last_sent.elapsed().as_millis() as u64,
+                            sent: last_sent,
+                            wall_ms: last_sent.elapsed().as_millis() as u64,
                             logged: (Value::Null, Value::Null),
                         });
                         if seen.len() > h.cfg.max_turns as usize {
@@ -755,6 +764,7 @@ impl Backend for Claude {
                         }
                         // A run killed before the next event keeps the tokens seen.
                         if r.logged.0 != r.usage {
+                            r.wall_ms = r.sent.elapsed().as_millis() as u64;
                             log(h, r)?;
                         }
                     }

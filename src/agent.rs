@@ -10,7 +10,7 @@ use std::io::{BufWriter, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BackendKind {
@@ -132,8 +132,12 @@ struct Journal {
 }
 
 impl Journal {
-    fn write(&mut self, mut record: Value) -> std::io::Result<()> {
-        self.redactor.apply_json(&mut record);
+    /// Redacted and stamped in place: the summary printed is its journal line.
+    fn write(&mut self, record: &mut Value) -> std::io::Result<()> {
+        self.redactor.apply_json(record);
+        // Unix time in milliseconds (UTC).
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        record["ts_ms"] = json!(now.map_or(0, |d| d.as_millis() as u64));
         let line = record.to_string();
         writeln!(self.out, "{line}")?;
         self.out.flush()
@@ -179,8 +183,8 @@ pub struct Harness<'a> {
 }
 
 impl Harness<'_> {
-    pub fn write(&self, record: Value) -> Result<(), String> {
-        let written = self.journal.lock().unwrap().write(record);
+    pub fn write(&self, mut record: Value) -> Result<(), String> {
+        let written = self.journal.lock().unwrap().write(&mut record);
         written.map_err(|e| format!("journal write failed: {e}"))
     }
 
@@ -285,6 +289,8 @@ fn run_tool(
                 "timed_out": out.timed_out,
                 "duration_ms": out.duration.as_millis() as u64,
                 "output_bytes": out.text.len() + out.dropped,
+                "timeout_s": secs,
+                "timeout_asked": input["timeout"],
             });
             (
                 format!("{text}\n[exit code: {code}]"),
@@ -369,7 +375,7 @@ pub fn run(
         let mut journal = shared.lock().unwrap();
         journal.proxy_denied += (ev["decision"] == "denied") as u32;
         ev["turn"] = json!(journal.turn);
-        journal.write(ev)
+        journal.write(&mut ev)
     }));
 
     let mut note = cfg.policy.prompt_note();
@@ -415,7 +421,7 @@ pub fn run(
     if !totals.models.is_null() {
         summary["models"] = totals.models;
     }
-    let written = journal.lock().unwrap().write(summary.clone());
+    let written = journal.lock().unwrap().write(&mut summary);
     written.map_err(|e| format!("journal write failed: {e}"))?;
     Ok((stop, summary))
 }
@@ -506,5 +512,12 @@ pub mod tests {
         );
         assert!(!is_error && out.contains("hi") && out.ends_with("[exit code: 0]"));
         assert_eq!(rec["exit_code"], 0);
+        // The timeout asked and the one applied are journaled, the output's size too.
+        let asked = (
+            &rec["timeout_asked"],
+            &rec["timeout_s"],
+            &rec["output_bytes"],
+        );
+        assert_eq!(asked, (&json!(0), &json!(1), &json!(3)));
     }
 }

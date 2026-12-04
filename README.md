@@ -42,6 +42,14 @@ refus (`{"role":"refusal","turn":3,"model":"claude-opus-5-5","message_id":"msg_.
 modèle (`{"role":"model_switch","turn":4,"from":"claude-opus-5-5","to":"claude-opus-5","trigger":"refusal",...}`,
 `trigger: observed` quand aucun avis de Claude Code ne l'a annoncé) ; le `summary` porte `models`, les tokens de
 chaque modèle qui a répondu. Sans l'option, un refus arrête l'exécution sur `refusal` (code 1).
+
+Champs d'analyse du journal (ajoutés sans rien renommer) : chaque ligne porte `ts_ms` (heure Unix UTC en
+millisecondes) ; une ligne `assistant` porte `duration_ms` (délai jusqu'à la première trame de la requête) et
+`wall_ms` (durée réelle jusqu'à sa dernière trame d'usage ; égaux avec le backend api) ; une ligne `tool` porte
+`timeout_asked` (valeur demandée par le modèle, `null` sans argument), `timeout_s` (délai appliqué) et
+`output_bytes` ; la ligne `result` reprend `safety_stops` et `terminal_reason` du `result` de Claude Code
+(`null` s'il ne les donne pas : la ligne `refusal` ne peut pas porter ce compte, connu à la fin seulement).
+Ni le texte des sorties d'outil ni la réflexion du modèle n'y sont ajoutés.
 `cargo run -- run` sans argument affiche l'aide complète.
 
 Préfixe stable (PRD 06) : le prompt système (consignes, `AGENTS.md`, index des skills avec des chemins

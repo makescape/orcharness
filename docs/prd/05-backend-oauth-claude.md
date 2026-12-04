@@ -100,6 +100,10 @@ pas les transports. Le coût rapporté reste un équivalent API calculé depuis 
   requête vient d'un autre modèle que la précédente sans avis (`trigger: observed`) ; un avis qui répète la
   bascule déjà vue n'ajoute pas de ligne. Le `summary` porte `models` : par modèle qui a répondu, ses tokens
   (entrée, sortie, cache lu et écrit), du `modelUsage` du `result` ou des requêtes vues s'il compte plus.
+- Analyse : chaque ligne porte `ts_ms` (heure Unix UTC en millisecondes) ; une requête porte `duration_ms`
+  (jusqu'à sa première trame) et `wall_ms` (jusqu'à sa dernière trame d'usage, sa vraie durée) ; une ligne
+  `tool` porte `timeout_asked`, `timeout_s` et `output_bytes` ; la ligne `result` porte `safety_stops` et
+  `terminal_reason` du `result` de Claude Code. Champs ajoutés seulement, aucun renommé.
 - Ligne de départ : backend, version de Claude Code (`claude_code_version` de `system/init`), modèle,
   type d'identité (`apiKeySource`, jamais une valeur), liste des outils vue dans `system/init`.
 
