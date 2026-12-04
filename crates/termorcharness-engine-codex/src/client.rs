@@ -5,13 +5,16 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use termorcharness_core::engine_exit::{masked_tail, EngineExit};
 use termorcharness_core::harness::AgentDeadline;
 
 const MAX_LINE: usize = 64 * 1024 * 1024;
 const STDERR_TAIL: usize = 8 * 1024;
+const STDERR_SETTLE: Duration = Duration::from_millis(200);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -68,6 +71,7 @@ pub struct AppServer {
     queued: VecDeque<Message>,
     next_id: i64,
     stderr: Arc<Mutex<String>>,
+    stderr_done: Arc<AtomicBool>,
     closed: Option<String>,
     /// Signed in with the login of the Codex CLI, see `auth::borrow_cli_login`.
     pub(crate) borrowed_login: bool,
@@ -128,6 +132,8 @@ impl AppServer {
 
         let stderr = Arc::new(Mutex::new(String::new()));
         let tail = Arc::clone(&stderr);
+        let stderr_done = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&stderr_done);
         std::thread::spawn(move || {
             let mut buffer = [0u8; 4096];
             while let Ok(n) = stderr_pipe.read(&mut buffer) {
@@ -145,6 +151,7 @@ impl AppServer {
                     }
                 }
             }
+            done.store(true, Ordering::Release);
         });
 
         let (sender, incoming) = mpsc::channel();
@@ -185,6 +192,7 @@ impl AppServer {
             queued: VecDeque::new(),
             next_id: 0,
             stderr,
+            stderr_done,
             closed: None,
             borrowed_login: false,
         })
@@ -251,13 +259,15 @@ impl AppServer {
     }
 
     /// How the process ended, `None` while it runs (DEV-ESC-100).
-    pub fn exit(&mut self) -> Option<termorcharness_core::engine::EngineExit> {
-        let stderr = self.stderr_tail();
-        termorcharness_core::engine::EngineExit::of_child(
-            &mut self.child,
-            self.closed.as_deref(),
-            &stderr,
-        )
+    pub fn exit(&mut self) -> Option<EngineExit> {
+        let mut exit = EngineExit::of_child(&mut self.child, self.closed.as_deref(), "")?;
+        // The stderr reader may still have the final lines after the child exits.
+        let deadline = Instant::now() + STDERR_SETTLE;
+        while !self.stderr_done.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        exit.stderr = masked_tail(&self.stderr_tail(), &[]);
+        Some(exit)
     }
 
     fn closed_error(&self, reason: &str) -> ClientError {
@@ -406,6 +416,19 @@ impl Drop for AppServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_keeps_stderr_after_the_child_ends() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "(sleep 0.1; echo late >&2) >/dev/null & exit 3"]);
+        let mut server = AppServer::spawn(command).unwrap();
+        server.child.wait().unwrap();
+
+        let exit = server.exit().unwrap();
+        assert_eq!(exit.code, Some(3));
+        assert_eq!(exit.stderr, "late");
+    }
 
     /// A server (here a `sleep` that ends by itself) whose replies keep the queue ready: unrelated
     /// answers already queued when the wait is over are not taken, so `next_message` and

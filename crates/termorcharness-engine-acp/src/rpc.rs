@@ -7,12 +7,15 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use termorcharness_core::engine_exit::{masked_tail, EngineExit};
 
 const MAX_LINE: usize = 64 * 1024 * 1024;
 const STDERR_TAIL: usize = 8 * 1024;
+const STDERR_SETTLE: Duration = Duration::from_millis(200);
 
 #[derive(Debug, thiserror::Error)]
 pub enum RpcError {
@@ -43,6 +46,7 @@ pub struct AgentProcess {
     incoming: Receiver<Incoming>,
     queued: VecDeque<Incoming>,
     stderr: Arc<Mutex<String>>,
+    stderr_done: Arc<AtomicBool>,
     closed: Option<String>,
     next_id: u64,
 }
@@ -64,6 +68,8 @@ impl AgentProcess {
         let mut stderr_pipe = child.stderr.take().expect("stderr piped");
         let stderr = Arc::new(Mutex::new(String::new()));
         let tail = Arc::clone(&stderr);
+        let stderr_done = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&stderr_done);
         std::thread::spawn(move || {
             let mut buffer = [0u8; 4096];
             while let Ok(n) = stderr_pipe.read(&mut buffer) {
@@ -81,6 +87,7 @@ impl AgentProcess {
                     }
                 }
             }
+            done.store(true, Ordering::Release);
         });
         std::thread::spawn(move || read_lines(stdout, sender));
         Ok(Self {
@@ -89,6 +96,7 @@ impl AgentProcess {
             incoming,
             queued: VecDeque::new(),
             stderr,
+            stderr_done,
             closed: None,
             next_id: 0,
         })
@@ -101,13 +109,16 @@ impl AgentProcess {
     }
 
     /// How the process ended, `None` while it runs (DEV-ESC-100).
-    pub fn exit(&mut self) -> Option<termorcharness_core::engine::EngineExit> {
+    pub fn exit(&mut self) -> Option<EngineExit> {
+        let mut exit = EngineExit::of_child(&mut self.child, self.closed.as_deref(), "")?;
+        // The stderr reader may still have the final lines after the child exits.
+        let deadline = Instant::now() + STDERR_SETTLE;
+        while !self.stderr_done.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let stderr = self.stderr.lock().map(|t| t.clone()).unwrap_or_default();
-        termorcharness_core::engine::EngineExit::of_child(
-            &mut self.child,
-            self.closed.as_deref(),
-            &stderr,
-        )
+        exit.stderr = masked_tail(&stderr, &[]);
+        Some(exit)
     }
 
     fn closed_error(&self, reason: &str) -> RpcError {
@@ -297,4 +308,25 @@ fn read_lines(stdout: impl Read, sender: Sender<Incoming>) {
 /// A new channel for [`AgentProcess::spawn`] and the bridge.
 pub fn channel() -> (Sender<Incoming>, Receiver<Incoming>) {
     mpsc::channel()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_keeps_stderr_after_stdout_closes() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "(sleep 0.1; echo late >&2) >/dev/null & exit 3"]);
+        let (sender, incoming) = channel();
+        let mut process = AgentProcess::spawn(command, sender, incoming).unwrap();
+        assert!(matches!(
+            process.next(Duration::from_secs(2)),
+            Err(RpcError::Closed(_))
+        ));
+
+        let exit = process.exit().unwrap();
+        assert_eq!(exit.code, Some(3));
+        assert_eq!(exit.stderr, "late");
+    }
 }
