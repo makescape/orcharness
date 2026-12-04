@@ -3,7 +3,7 @@
 use crate::limits::After;
 use crate::{
     Breach, Event, ExecHandler, ExecOutcome, InterruptHandle, Kernel, KernelConfig, KernelError,
-    LimitsReport, Outcome,
+    KillDiagnostic, LimitsReport, Outcome,
 };
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::RecvTimeoutError;
@@ -106,6 +106,7 @@ impl Kernel {
                 duration_ms: 0,
                 limit: None,
                 kept_output: None,
+                killed: None,
             });
         }
         if let Err(error) = self.send(&ToKernel::Exec {
@@ -147,6 +148,7 @@ impl Kernel {
             duration_ms: started.elapsed().as_millis() as u64,
             limit: Some(breach),
             kept_output: None,
+            killed: None,
         }
     }
 
@@ -173,6 +175,7 @@ impl Kernel {
                     duration_ms: elapsed(),
                     limit: None,
                     kept_output: None,
+                    killed: None,
                 });
             }
             let wait = deadline.saturating_duration_since(Instant::now());
@@ -282,6 +285,7 @@ impl Kernel {
                         duration_ms,
                         limit: None,
                         kept_output,
+                        killed: None,
                     });
                 }
                 Ok(Event::Limit { exec_id, breach }) => match breach {
@@ -339,6 +343,7 @@ impl Kernel {
                         duration_ms: elapsed(),
                         limit: None,
                         kept_output: None,
+                        killed: None,
                     });
                 }
                 // Before the cell's deadline: the handler asked to be woken.
@@ -352,6 +357,13 @@ impl Kernel {
                     if let Some(breach) = over_cpu {
                         return Ok(self.over(breach, After::Stopped, started));
                     }
+                    // Read before the kill: whether the kernel raised the interrupt in
+                    // this cell, and what it last wrote on its stderr.
+                    let stderr_tail = self.stderr();
+                    let killed = KillDiagnostic {
+                        interrupt_raised: stderr_tail.contains(&interrupt_mark(id)),
+                        stderr_tail,
+                    };
                     self.kill();
                     return Ok(ExecOutcome {
                         status: if user_interrupt {
@@ -368,6 +380,7 @@ impl Kernel {
                         duration_ms: elapsed(),
                         limit: None,
                         kept_output: None,
+                        killed: Some(killed),
                     });
                 }
                 Err(RecvTimeoutError::Disconnected) => {
@@ -431,6 +444,12 @@ impl Drop for Kernel {
 
 /// What the model reads of a cell stopped by the wall time limit: the limit, what was
 /// lost and what survived, and how to run longer work. Model-facing, so in English.
+/// What the kernel writes on its stderr as it raises the interrupt in cell `id`
+/// (`_on_sigint`).
+fn interrupt_mark(id: u64) -> String {
+    format!("[termorcharness kernel] KeyboardInterrupt raised in cell {id}")
+}
+
 fn time_limit(config: &KernelConfig, killed: bool) -> String {
     let secs = config.exec_timeout.as_secs();
     let what = match killed {

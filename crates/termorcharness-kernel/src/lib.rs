@@ -147,6 +147,22 @@ pub struct ExecOutcome {
     /// The whole output, kept by the kernel when it was long.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kept_output: Option<KeptOutput>,
+    /// Why a kernel that did not end its cell after the interrupt was killed: for the
+    /// journal, never shown to the model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub killed: Option<KillDiagnostic>,
+}
+
+/// What the harness knew of a cell it killed: whether the kernel raised the interrupt in
+/// it (`KeyboardInterrupt`, marked on the kernel's stderr as it is raised), and the end
+/// of that stderr. Not raised: the cell's thread never came back to Python, as in a long
+/// C call (a `re` match that backtracks) that holds the interpreter. Raised: the cell
+/// caught or lost it (a `KeyboardInterrupt` raised in a `__del__` is only printed).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KillDiagnostic {
+    pub interrupt_raised: bool,
+    pub stderr_tail: String,
 }
 
 /// Callbacks of one execution; host calls block the cell until they return.

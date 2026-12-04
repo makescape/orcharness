@@ -588,6 +588,7 @@ class _Output(io.TextIOBase):
 _SYNC = b"\x00\x1btermorcharness-sync\x00"
 _SYNC_WAIT = 5.0
 _captured = []  # (fd, text stream) once `_capture_fds` ran
+_diagnostic_fd = None  # a copy of the original fd 2: the harness's stderr tail
 _sync = threading.Condition()
 _sync_counts = {}  # fd -> [markers written, markers seen]
 _sync_write = threading.Lock()
@@ -596,7 +597,9 @@ _sync_write = threading.Lock()
 def _capture_fds(sinks):
     import faulthandler
 
-    faulthandler.enable(file=os.dup(2), all_threads=True)
+    global _diagnostic_fd
+    _diagnostic_fd = os.dup(2)
+    faulthandler.enable(file=_diagnostic_fd, all_threads=True)
     streams = []
     for fd, sink in ((1, sinks[0]), (2, sinks[1])):
         read, write = os.pipe()
@@ -1885,6 +1888,14 @@ def _on_sigint(signum, frame):
     interrupt = _state["interrupt"]
     if interrupt == "requested":
         _state["interrupt"] = "delivered"
+        # For the harness, if it must kill the kernel: the interrupt was raised, so the cell
+        # caught or lost it (src/exec.rs, `interrupt_mark`). Without this line it never ran.
+        if _diagnostic_fd is not None:
+            try:
+                os.write(_diagnostic_fd, f"[termorcharness kernel] KeyboardInterrupt raised in cell "
+                                         f"{_state['exec_id']}\n".encode())
+            except OSError:
+                pass
         raise KeyboardInterrupt
     if interrupt is None and _state["exec_id"] is not None:
         # Not the harness's signal: a cell that raises SIGINT itself still gets its exception.

@@ -283,6 +283,10 @@ pub(super) fn engine_output(
     values: &SecretValues,
 ) -> (Value, Held) {
     let mut value = serde_json::to_value(outcome).unwrap_or(Value::Null);
+    // Why a stuck kernel was killed is for the journal (`kernel.result`), not the model.
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("killed");
+    }
     value["stdout"] = json!(output);
     value["stateLost"] = json!(state_lost);
     let cleaned = values.sanitize_value(&mut value);

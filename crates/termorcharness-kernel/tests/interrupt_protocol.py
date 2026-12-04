@@ -135,6 +135,18 @@ class InterruptProtocol(unittest.TestCase):
         self.addCleanup(kernel.close)
         return kernel
 
+    def test_a_loop_in_an_imported_module_is_interrupted_and_keeps_state(self):
+        # A pure-Python loop that never ends, in a module the cell wrote and imported, with a
+        # structure that keeps growing: interrupted, the kernel and its variables stay.
+        kernel = self.fixture('default')
+        Path(kernel.dir.name, 'spin.py').write_text(
+            'def spin():\n    tasks = [0]\n    while tasks:\n        tasks.append(len(tasks))\n')
+        kernel.exec("import spin\nkept = 'yes'")
+        kernel.interrupt_active('spin.spin()')
+        result = kernel.result(2)
+        self.assertEqual(result['status'], 'interrupted', result)
+        self.assertEqual(kernel.exec('kept')['value'], "'yes'")
+
     def test_ignored_at_launch_interrupts_busy_cell(self):
         kernel = self.fixture('ignore')
         kernel.interrupt_active('while True:\n    pass')
