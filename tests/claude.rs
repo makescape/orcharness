@@ -720,6 +720,53 @@ fn with_refusal_fallback_another_model_answers_and_the_run_names_both() {
     assert_eq!(summary["cache_read_tokens"], 1500);
 }
 
+/// The fallback model refusing too ends that session (harness v2, run 42); with
+/// `--refusal-fallback` a new session, told so, finishes the task. Never past two.
+#[test]
+fn with_refusal_fallback_a_session_both_models_refuse_is_started_again() {
+    let refused = json!([{"command": "true"}, {"refuse": "claude-other", "final": true}]);
+    let t = Trial::new(
+        "refusal-restart",
+        json!({"steps": refused, "steps_next": [{"command": "echo ok > out.txt"}, {"text": "Done."}]}),
+    );
+    let out = t.run(&["--model", "claude-first", "--refusal-fallback"], &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let journal = t.journal();
+    let restarts: Vec<_> = journal.iter().filter(|l| l["role"] == "restart").collect();
+    assert_eq!(restarts.len(), 1, "{journal:?}");
+    assert_eq!(restarts[0]["reason"], "refusal");
+    let prompts = t.find("prompt");
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(!prompts[0].to_string().contains("ended on a model refusal"));
+    assert!(prompts[1].to_string().contains("ended on a model refusal"));
+    assert_eq!(
+        std::fs::read_to_string(t.work.join("out.txt")).unwrap(),
+        "ok\n"
+    );
+    let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["stop"], "end_turn");
+
+    // Every session refusing: two new ones at most, then the run ends as a refusal.
+    let t = Trial::new(
+        "refusal-restart-cap",
+        json!({"steps": refused, "steps_next": refused}),
+    );
+    let out = t.run(&["--model", "claude-first", "--refusal-fallback"], &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let journal = t.journal();
+    assert_eq!(journal.iter().filter(|l| l["role"] == "restart").count(), 2);
+    assert_eq!(journal.last().unwrap()["stop"], "refusal");
+
+    // Without the flag, a refusal still ends the run at once.
+    let t = Trial::new(
+        "refusal-restart-off",
+        json!({"steps": refused, "steps_next": refused}),
+    );
+    let out = t.run(&["--model", "claude-first"], &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(!t.journal().iter().any(|l| l["role"] == "restart"));
+}
+
 #[test]
 fn a_success_without_system_init_is_a_tool_check() {
     let t = Trial::new(

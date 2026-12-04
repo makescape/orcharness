@@ -308,15 +308,23 @@ fn program() -> std::io::Result<PathBuf> {
 }
 
 impl Claude {
-    fn command(&self, h: &Harness, system_file: &Path) -> std::io::Result<Command> {
+    /// `restarted`: a new session after a refusal (`REFUSAL_RESTARTS`), never the
+    /// `--session-id` or `--resume` one, with the requests the run has left.
+    fn command(
+        &self,
+        h: &Harness,
+        system_file: &Path,
+        restarted: bool,
+    ) -> std::io::Result<Command> {
         let mut cmd = Command::new(program()?);
         let cfg = h.cfg;
+        let session = cfg.session.as_deref().filter(|_| !restarted);
         let args = args(
             &cfg.model,
             system_file,
-            cfg.max_turns,
+            cfg.max_turns.saturating_sub(h.totals.turns),
             cfg.effort.as_deref(),
-            cfg.session.as_deref().map(|id| (id, cfg.resume)),
+            session.map(|id| (id, cfg.resume)),
         );
         cmd.args(args).env_clear();
         for key in ENV_ALLOWLIST {
@@ -527,6 +535,15 @@ fn reconcile(h: &mut Harness, result: &Value, done: &[Request]) -> Result<(), St
     Ok(())
 }
 
+/// New sessions after a refusal no other model takes over (`--refusal-fallback`):
+/// that session's context keeps the text that set the refusal off, a new one does
+/// not until the model reads it again.
+const REFUSAL_RESTARTS: u32 = 2;
+
+/// The first message of a session started again after a refusal.
+const RESTART_NOTE: &str = "A previous session on this task ended on a model refusal. Its work is \
+already in the working directory: check what is done, then finish the task without redoing it.";
+
 impl Backend for Claude {
     fn run(&mut self, h: &mut Harness, system: &str) -> Result<String, String> {
         // No request at all: Claude Code would still send the task once.
@@ -537,8 +554,41 @@ impl Backend for Claude {
         let system_file = h.run_dir.join("system-prompt.md");
         std::fs::write(&system_file, system)
             .map_err(|e| format!("cannot write {}: {e}", system_file.display()))?;
+        let mut then = h.cfg.then.clone();
+        let mut restarts = 0;
+        loop {
+            let stop = self.session(h, &system_file, restarts > 0, &mut then)?;
+            if stop != "refusal"
+                || !h.cfg.refusal_fallback
+                || restarts == REFUSAL_RESTARTS
+                || h.totals.turns >= h.cfg.max_turns
+            {
+                return Ok(stop);
+            }
+            restarts += 1;
+            h.write(
+                json!({"role": "restart", "reason": "refusal", "turn": h.totals.turns,
+                "restart": restarts}),
+            )?;
+        }
+    }
+}
+
+impl Claude {
+    /// One Claude Code process and its session; `then` is sent once, by the session
+    /// whose turn ends first.
+    fn session(
+        &mut self,
+        h: &mut Harness,
+        system_file: &Path,
+        restarted: bool,
+        then: &mut Option<String>,
+    ) -> Result<String, String> {
         // Not the model's failure: the bench reads `claude_error` as infrastructure.
-        let mut s = match self.command(h, &system_file).and_then(Session::spawn) {
+        let mut s = match self
+            .command(h, system_file, restarted)
+            .and_then(Session::spawn)
+        {
             Ok(s) => s,
             Err(e) => {
                 h.write(json!({"role": "error", "error": format!("cannot start claude: {e}")}))?;
@@ -563,7 +613,6 @@ impl Backend for Claude {
         let mut switched: Option<(Value, Value)> = None;
         let mut refused: Option<u32> = None;
         let cfg = h.cfg;
-        let mut then = cfg.then.clone();
         // Stop for `why`: Claude Code ends its turn and sends its result.
         let interrupt =
             |s: &mut Session, stop: &mut Option<String>, at: &mut Option<Instant>, why| {
@@ -632,8 +681,11 @@ impl Backend for Claude {
                         stop = Some("claude_error".into());
                         break;
                     }
-                    let text =
+                    let mut text =
                         context::first_message(&h.cfg.workdir, &h.cfg.skills_dir, &h.cfg.task);
+                    if restarted {
+                        text = format!("{RESTART_NOTE}\n\n{text}");
+                    }
                     s.send(
                         &json!({"type": "user", "session_id": "", "parent_tool_use_id": null,
                         "message": {"role": "user", "content": [{"type": "text", "text": text}]}}),
@@ -742,7 +794,8 @@ impl Backend for Claude {
                             wall_ms: last_sent.elapsed().as_millis() as u64,
                             logged: (Value::Null, Value::Null),
                         });
-                        if seen.len() > h.cfg.max_turns as usize {
+                        // Counted over the run's sessions.
+                        if turn > h.cfg.max_turns {
                             interrupt(&mut s, &mut stop, &mut interrupted, "max_turns");
                         }
                     }

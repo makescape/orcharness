@@ -41,7 +41,13 @@ ne bascule qu'avec cette route par défaut). Claude Code réessaie d'abord une f
 refus (`{"role":"refusal","turn":3,"model":"claude-opus-5-5","message_id":"msg_...","category":"reasoning_extraction"}`) et chaque changement de
 modèle (`{"role":"model_switch","turn":4,"from":"claude-opus-5-5","to":"claude-opus-5","trigger":"refusal",...}`,
 `trigger: observed` quand aucun avis de Claude Code ne l'a annoncé) ; le `summary` porte `models`, les tokens de
-chaque modèle qui a répondu. Sans l'option, un refus arrête l'exécution sur `refusal` (code 1).
+chaque modèle qui a répondu. Avec l'option, un refus qu'aucun modèle ne reprend (le modèle de repli refuse à son
+tour) ouvre une nouvelle session Claude Code, deux fois au plus (décision du 04/12/2026) : son premier message dit
+qu'une session précédente s'est arrêtée sur un refus et que son travail est dans le dossier, et son contexte ne
+contient plus le texte qui a déclenché le refus tant que le modèle ne le relit pas (harness v2, runs 40 et 42 : un
+commentaire de `shopkit/report.py` demande le prompt système, classé `reasoning_extraction`). Le journal la marque
+(`{"role":"restart","reason":"refusal","turn":8,"restart":1}`), les requêtes de toutes les sessions comptent pour
+`--max-turns`. Sans l'option, un refus arrête l'exécution sur `refusal` (code 1).
 
 Champs d'analyse du journal (ajoutés sans rien renommer) : chaque ligne porte `ts_ms` (heure Unix UTC en
 millisecondes) ; une ligne `assistant` porte `duration_ms` (délai jusqu'à la première trame de la requête) et
