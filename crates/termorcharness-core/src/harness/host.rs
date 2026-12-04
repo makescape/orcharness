@@ -300,9 +300,19 @@ impl TurnHandler<'_> {
                 for source in reply.sources {
                     self.taint(source);
                 }
+                // The status a wait or a status read returned: an end the model knows
+                // is not told again (`pending_jobs`).
+                let mut journal = json!({"id": params["id"]});
+                if let Some(status) = reply
+                    .value
+                    .get("status")
+                    .filter(|_| method != "rlm.job_tail")
+                {
+                    journal["status"] = status.clone();
+                }
                 Ok(Reply {
                     value: reply.value,
-                    journal: Some(json!({"id": params["id"]})),
+                    journal: Some(journal),
                 })
             }
             "goal.get" | "goal.complete" | "goal.block" if self.harness.goal_enabled() => self

@@ -40,7 +40,9 @@ is `cpu_limit` or `memory_limit`, [kernel limits](kernel-limits.md)). The line t
 its value. A command that ended before or during a cell is
 told with that cell's result (`[termorcharness] Background commands finished:` and one line per command), recorded as
 `kernel.jobs_noticed`; the others open the next turn's prompt (`[termorcharness background commands finished]`, `rlmJobs` of
-`turn.started`). Each is told once. The first cell result after a command starts also reminds the model, in English,
+`turn.started`). Each is told once. A command whose end a `wait()` or a status read already returned (the `status` of
+that call's `host.result` summary, recorded since 04/12/2026) is not told again: before, every command a cell had
+waited for came back in a notice after that cell. The first cell result after a command starts also reminds the model, in English,
 how to wait and which status field to read, unless a cell already called `wait()` (before 04/12/2026 the reminder was
 in French and came even after a cell that had waited).
 
