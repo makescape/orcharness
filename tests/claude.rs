@@ -918,6 +918,31 @@ fn a_request_is_journaled_from_its_first_frame() {
 }
 
 #[test]
+fn the_journal_dates_each_line_and_times_each_request_to_its_last_frame() {
+    // The reply's first frame comes at once, its last one 0.6 s later.
+    let t = Trial::new(
+        "timing",
+        json!({"steps": [{"text": "Done.", "slow": 0.6}], "result_extra": {"safety_stops": 2}}),
+    );
+    let out = t.run(&[], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let journal = t.journal();
+    assert!(
+        journal
+            .iter()
+            .all(|l| l["ts_ms"].as_u64() > Some(1_700_000_000_000))
+    );
+    let request = journal.iter().rfind(|l| l["role"] == "assistant").unwrap();
+    let (first, last) = (&request["duration_ms"], &request["wall_ms"]);
+    assert!(
+        first.as_u64() < Some(500) && last.as_u64() >= Some(600),
+        "{first} {last}"
+    );
+    let result = journal.iter().find(|l| l["role"] == "result").unwrap();
+    assert_eq!(result["safety_stops"], 2);
+}
+
+#[test]
 fn a_request_cut_before_its_first_block_keeps_its_input_and_cache_tokens() {
     // msg2 reaches the model (`message_start`), then the run is killed: no frame, no result.
     let t = Trial::new(

@@ -357,7 +357,6 @@ impl Sandbox {
             let mut out = out?;
             if out.exit_code == Some(137) && out.duration >= timeout {
                 out.timed_out = true;
-                out.text.push_str(&format!("\n[timed out after {secs}s]"));
             }
             return Ok(out);
         }

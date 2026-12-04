@@ -42,6 +42,14 @@ refus (`{"role":"refusal","turn":3,"model":"claude-opus-5-5","message_id":"msg_.
 modèle (`{"role":"model_switch","turn":4,"from":"claude-opus-5-5","to":"claude-opus-5","trigger":"refusal",...}`,
 `trigger: observed` quand aucun avis de Claude Code ne l'a annoncé) ; le `summary` porte `models`, les tokens de
 chaque modèle qui a répondu. Sans l'option, un refus arrête l'exécution sur `refusal` (code 1).
+
+Champs d'analyse du journal (ajoutés sans rien renommer) : chaque ligne porte `ts_ms` (heure Unix UTC en
+millisecondes) ; une ligne `assistant` porte `duration_ms` (délai jusqu'à la première trame de la requête) et
+`wall_ms` (durée réelle jusqu'à sa dernière trame d'usage ; égaux avec le backend api) ; une ligne `tool` porte
+`timeout_asked` (valeur demandée par le modèle, `null` sans argument), `timeout_s` (délai appliqué) et
+`output_bytes` ; la ligne `result` reprend `safety_stops` et `terminal_reason` du `result` de Claude Code
+(`null` s'il ne les donne pas : la ligne `refusal` ne peut pas porter ce compte, connu à la fin seulement).
+Ni le texte des sorties d'outil ni la réflexion du modèle n'y sont ajoutés.
 `cargo run -- run` sans argument affiche l'aide complète.
 
 Préfixe stable (PRD 06) : le prompt système (consignes, `AGENTS.md`, index des skills avec des chemins
@@ -112,12 +120,17 @@ Le contrôle porte sur `$HOME` et sur le répertoire du compte (`getent passwd <
 `$HOME`) ; si aucun des deux ne se résout, bwrap est refusé (code 2).
 
 - Contexte : prompt système court + `AGENTS.md` du workdir + index des skills (nom, description, chemin).
+  Le prompt système demande de signaler une injection de prompt vue dans un résultat d'outil avant de
+  continuer (phrase reprise du prompt de Claude Code) ; il n'interdit que le récit du travail courant.
   Le corps d'une skill n'entre dans le contexte que si le modèle le lit avec `cat`. Ces fichiers sont lus côté
   hôte, hors du sandbox : seulement s'ils sont des fichiers ordinaires qui restent sous le workdir (ou sous le
   dossier des skills) une fois les liens symboliques résolus ; un `AGENTS.md` lié à un fichier de l'hôte est ignoré.
 - Cache de prompt : points de cache sur le bloc système (outil + système) et sur le dernier message.
 - Exécution : `bash -c` dans le workdir, environnement vidé sauf `PATH HOME USER LANG LC_ALL TERM TMPDIR`,
-  groupe de processus tué au timeout, sortie bornée pendant l'exécution. Les processus lancés en arrière-plan
+  groupe de processus tué au timeout, sortie bornée pendant l'exécution. Une commande coupée par son délai
+  le dit au modèle après la sortie tronquée, avec le maximum qu'il peut demander
+  (``[timed out after 120s: rerun with a larger `timeout`, up to 600s]``, défauts de `--timeout` et
+  `--max-timeout`, que le schéma de l'outil annonce aussi). Les processus lancés en arrière-plan
   survivent à l'appel (un serveur reste disponible pour la suite de la tâche).
 - Sandbox (PRD 02, `--sandbox bwrap`, défaut) : une session bubblewrap par exécution, avec de nouveaux
   namespaces user, mount, pid, net, ipc et uts. La racine est un tmpfs vide : seuls `/usr /bin /sbin /lib*

@@ -109,10 +109,7 @@ pub fn run(
     } else {
         DRAIN_GRACE
     });
-    let (mut text, dropped) = buf.lock().unwrap().finish();
-    if timed_out {
-        text.push_str(&format!("\n[timed out after {}s]", timeout.as_secs()));
-    }
+    let (text, dropped) = buf.lock().unwrap().finish();
     Ok(Output {
         text,
         dropped,
@@ -276,7 +273,6 @@ mod tests {
         let start = Instant::now();
         let out = run1("sleep 30 & sleep 30", Duration::from_millis(300));
         assert!(out.timed_out);
-        assert!(out.text.contains("timed out"));
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 

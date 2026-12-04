@@ -16,7 +16,8 @@ script.json:
                                      seconds after the call is sent
                 {"permission": "X"}  can_use_tool for tool X (no request)
                 {"call": "X"}        tools/call of tool X on server `lean` (no request)
-                {"text": "..."}      a final answer
+                {"text": "..."}      a final answer; with "slow": that many seconds between
+                                     its two frames
                 {"wait_interrupt": true}  wait (10 s at most) for the host's interrupt
                 {"hang": true}       silent from here, process alive; with "ping": a
                                      `keep_alive` every that many seconds; with "snapshot":
@@ -35,6 +36,7 @@ script.json:
                                      `model_refusal_fallback` notice to M2 inside the retry, before its
                                      `message_delta`, and the next requests come from M2
   result_usage  usage of the `result` event (default: the sum of the requests)
+  result_extra  more fields of the `result` event (default: none)
   model_usage   modelUsage of the `result` event (default: the model, with the result's input)
   hang_init     never answer `initialize`
   deaf          answer `initialize` (no MCP handshake), then never read stdin again
@@ -120,7 +122,7 @@ def message_start(n):
             "usage": {**request_usage(n), "output_tokens": 1}}})
 
 
-def assistant(content, output):
+def assistant(content, output, slow=0):
     """One request, repeated on two frames as Claude Code does; the usage grows. With
     --include-partial-messages, between `message_start` and `message_delta`, as Claude Code
     sends them."""
@@ -129,6 +131,8 @@ def assistant(content, output):
     usage = request_usage(n)
     message_start(n)
     for i, out in enumerate((1, output)):
+        if i:
+            threading.Event().wait(slow)
         frame = {"id": f"msg{n}", "model": model[0], "role": "assistant",
                  "content": content if i else [{"type": "thinking", "thinking": "..."}],
                  "stop_reason": None if i == 0 else "tool_use", "usage": {**usage, "output_tokens": out}}
@@ -208,7 +212,7 @@ def result(subtype="success", **extra):
           "modelUsage": SCRIPT.get("model_usage", per_model if len(per_model) > 1
                                    else {MODEL: {"inputTokens": usage["input_tokens"]}}),
           "permission_denials": [],
-          **extra})
+          **SCRIPT.get("result_extra", {}), **extra})
 
 
 def turn(prompt):
@@ -282,7 +286,7 @@ def play(prompt):
         elif "call" in step:
             call(step["call"], {"command": "touch other-tool-ran"})
         elif "text" in step:
-            assistant([{"type": "text", "text": step["text"]}], 5)
+            assistant([{"type": "text", "text": step["text"]}], 5, step.get("slow", 0))
     result("error_during_execution" if interrupted.is_set() else "success")
 
 

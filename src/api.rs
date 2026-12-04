@@ -179,9 +179,12 @@ impl Backend for Client {
             let split = &usage["cache_creation"];
             let written = usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
             let one_hour = cfg.cache_ttl == "1h";
+            // One response, no stream: its first frame is its last.
+            let ms = t0.elapsed().as_millis() as u64;
             let extra = json!({
                 "stop_reason": stop_reason,
-                "duration_ms": t0.elapsed().as_millis() as u64,
+                "duration_ms": ms,
+                "wall_ms": ms,
                 "text": text.join("\n"),
                 "cache_write_5m_tokens": split["ephemeral_5m_input_tokens"].as_u64().unwrap_or(if one_hour { 0 } else { written }),
                 "cache_write_1h_tokens": split["ephemeral_1h_input_tokens"].as_u64().unwrap_or(if one_hour { written } else { 0 }),

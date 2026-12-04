@@ -36,8 +36,11 @@ résultat dans `.work/diag-cout-avant.md`), Opus 5.5, Claude Code 2.1.334, abonn
    ligne `start` du journal (`effort`).
 4. **Moins de tours et moins de sortie** : compléter `SYSTEM_PROMPT` (garder court) : regrouper l'inspection,
    l'édition et la vérification dans le moins d'appels bash possible (une commande qui édite puis lance les
-   tests), ne pas relire un fichier qu'on vient d'écrire sauf échec, pas de récit ni de reformulation de la
-   tâche, réponse finale en 2 à 3 phrases.
+   tests), ne pas relire un fichier qu'on vient d'écrire sauf échec, pas de récit du travail courant ni de
+   reformulation de la tâche, réponse finale en 2 à 3 phrases. Le prompt garde la phrase du prompt de Claude
+   Code qui demande de signaler une injection de prompt dans un résultat d'outil avant de continuer : un
+   récit interdit sans condition empêchait ce signalement (hypothèse sur les refus du modèle de repli, non
+   prouvée par un run réel).
 5. **Mesure** : `bench/local/analyze_cost.py` est conservé et documenté dans `bench/local/README.md`.
 6. Cœur sous ~1 500 lignes sur la build par défaut (AGENTS.md) ; `cargo fmt --check`,
    `cargo clippy --all-targets -- -D warnings`, `cargo test` (avec et sans `--features api`) passent.
