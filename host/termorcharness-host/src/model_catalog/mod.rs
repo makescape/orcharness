@@ -163,11 +163,19 @@ pub fn current(data_dir: &Path, source: Source) -> Arc<Value> {
     with_state(data_dir, source, |state| Arc::clone(&state.document))
 }
 
+/// `off` keeps the catalogs this host has, downloading none: a test binary of its own
+/// (`tests/*.rs`), which the library's `cfg!(test)` does not cover, reaches no network.
+pub const REFRESH_ENV: &str = "TERMORCHARNESS_MODEL_CATALOG";
+
+fn refresh_off() -> bool {
+    std::env::var(REFRESH_ENV).is_ok_and(|value| value == "off")
+}
+
 /// Starts the public catalog updater for this host. Tests never access the network.
 /// Each source is checked at most once per day, including failed attempts and
 /// across app restarts. Readers keep the last valid document during downloads.
 pub fn start(data_dir: &Path) {
-    if cfg!(test) {
+    if cfg!(test) || refresh_off() {
         return;
     }
     {
@@ -191,7 +199,7 @@ pub(crate) fn start_managed(
     data_dir: &Path,
     machine: &Arc<crate::reset::gate::Machine>,
 ) -> Result<(), String> {
-    if cfg!(test) {
+    if cfg!(test) || refresh_off() {
         return Ok(());
     }
     let data_dir = data_dir.to_owned();

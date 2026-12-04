@@ -461,7 +461,8 @@ Readers use memory, then a valid file, otherwise the embedded snapshot. There is
 OpenRouter model or starting a turn.
 
 Refresh starts in the background at startup, then checks its schedule every hour: at most one download per source per
-24 h, including failures, with the date persisted across launches. HTTPS only, no key, 15 s maximum, 32 MiB maximum,
+24 h, including failures, with the date persisted across launches. `TERMORCHARNESS_MODEL_CATALOG=off` starts no refresh
+(integration test binaries, with `TERMORCHARNESS_COMPAT_URL=off`). HTTPS only, no key, 15 s maximum, 32 MiB maximum,
 `If-None-Match` when the source provides an ETag. A 304 keeps the data; invalid JSON or network error retains the last
 valid document and records the reason in `error` and logs. Writing uses a synchronized temporary file and atomic
 replacement. Readers do not wait on the network, and two concurrent refreshes in the same host do not duplicate the
