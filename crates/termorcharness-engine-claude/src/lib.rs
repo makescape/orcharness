@@ -799,11 +799,7 @@ impl ClaudeConfig {
                 } else {
                     command.args(["--permission-mode", "acceptEdits"]);
                 }
-                command
-                    .args(["--permission-prompts", "none"])
-                    .args(["--disallowedTools", "WebSearch,WebFetch"])
-                    .arg("--settings")
-                    .arg(native_settings().to_string());
+                let mut settings = native_settings();
                 if self.account.is_cli() {
                     // The CLI's login reads ~/.claude: without these, native Claude Code
                     // brings the user's CLAUDE.md, plugins, hooks and MCP servers (measured
@@ -813,7 +809,19 @@ impl ClaudeConfig {
                     command
                         .arg("--setting-sources=project,local")
                         .arg("--strict-mcp-config");
+                    // `project` also reads the CLAUDE.md of every folder above the task: for
+                    // a task under the home folder, `~/.claude/CLAUDE.md` and its rules came
+                    // in as project memory (measured with 2.1.336). An absolute pattern; `~`
+                    // is not expanded there.
+                    let user = self.config_dir.join("**");
+                    settings["claudeMdExcludes"] =
+                        json!([user.to_string_lossy().replace('\\', "/")]);
                 }
+                command
+                    .args(["--permission-prompts", "none"])
+                    .args(["--disallowedTools", "WebSearch,WebFetch"])
+                    .arg("--settings")
+                    .arg(settings.to_string());
             }
         }
         Ok(command)
@@ -1179,6 +1187,16 @@ mod tests {
                 assert!(
                     !args.iter().any(|a| a == "--safe-mode"),
                     "native Claude Code keeps the task's CLAUDE.md"
+                );
+                // The user's own CLAUDE.md is not read through a task under the home folder.
+                let settings = args.iter().position(|a| a == "--settings").unwrap();
+                let settings: serde_json::Value =
+                    serde_json::from_str(&args[settings + 1]).unwrap();
+                let excluded = config.config_dir.join("**");
+                assert_eq!(
+                    settings["claudeMdExcludes"] == json!([excluded.to_string_lossy()]),
+                    isolated,
+                    "{settings}"
                 );
             }
         }

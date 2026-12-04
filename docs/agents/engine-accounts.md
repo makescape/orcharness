@@ -155,7 +155,14 @@ The `claude@natif` bench engine (`bench --account cli`)
 does not have these flags, since it measures Claude Code as-is: it receives `--setting-sources=project,local` and
 `--strict-mcp-config` to leave out settings, plugins, hooks, global `CLAUDE.md` and MCP servers from `~/.claude`,
 as with the empty folder for the `default` account (measured on 07/11/2026: otherwise 172 MCP tools and 10 k context
-tokens). The `bench` table records the account (`claudeAccount`). The binary is found as in T3 Code: connection
+tokens). `project` alone still let Claude Code's walk up the task's parent folders reach the home folder: for a task
+under `~`, `~/.claude/CLAUDE.md` and `~/.claude/rules` came in as project memory (measured with 2.1.336, 4 474 tokens
+a request in the pilot of 03/12/2026). Since 04/12/2026 `--settings` also sets `claudeMdExcludes` to
+`<home>/.claude/**` (an absolute path: `~` is not expanded there), and the task's own `CLAUDE.md` stays
+(`native_claude_on_the_cli_login_leaves_the_global_claude_md_out`, offline contract test). A `CLAUDE.md` at the root of
+the home folder is still read for a task under it, as Claude Code reads it for any project there. The `default`
+account's native run walks up the same real home and was not changed. The `bench` table records the account
+(`claudeAccount`). The binary is found as in T3 Code: connection
 shell PATH (`termorcharness-platform/src/shell_path.rs`), shell wrappers ignored, npm `.cmd` shim followed to the `.exe`.
 
 **Codex** uses `codex-home` first, otherwise the CLI login (`~/.codex/auth.json`) through `with_cli_login()`: only the
