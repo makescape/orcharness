@@ -113,7 +113,7 @@ kernel, which keeps its own profile, or the modes: Full access takes the kernel 
 the Linux app, `remote-hosts.md`). Under `host` (`termorcharness-server` without Landlock) and `container` (Terminal-Bench
 bench), children run without a wrapper: no profile is applied, `engine_sandbox` returns `None`, and `harness_status`
 says `engineSandbox: false`. Without a backend (Linux without Landlock), nothing starts, including the engine. Linux
-without user namespaces confines with Landlock and seccomp alone (partial confinement, `sandboxReason` of
+without user namespaces (neither for the launcher nor through bwrap) confines with Landlock and seccomp alone (partial confinement, `sandboxReason` of
 `harness_status`, `linux.md`): the engine sandbox stays on, with the same file and TCP rules, minus what that section
 lists. Bench
 native modes (`codex@natif`, `claude@natif`, `claude@bypass`) launch their own sandbox, which macOS does not allow to be

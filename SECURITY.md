@@ -81,8 +81,11 @@ Per platform, for the kernel:
   (`SOCK_STREAM`, `SOCK_SEQPACKET`), a datagram or raw pair (`SOCK_DGRAM`, `SOCK_RAW`) is refused under every profile;
   no kernel keyring, io_uring or terminal injection; nothing outside the namespace can be signalled or traced. Without Landlock ABI 4
   there is no backend and nothing starts ([Linux](docs/agents/linux.md)).
-- **Linux without unprivileged user namespaces** (Ubuntu 23.10 and later with
-  `kernel.apparmor_restrict_unprivileged_userns=1`, a container's seccomp profile): partial confinement, Landlock and
+- **Linux where only `/usr/bin/bwrap` may make user namespaces** (Ubuntu 23.10 and later with
+  `kernel.apparmor_restrict_unprivileged_userns=1` and an AppArmor profile for bwrap): the launcher runs inside a
+  root-owned `/usr/bin/bwrap` and confines fully, as above ([Linux](docs/agents/linux.md#through-bubblewrap)).
+- **Linux without unprivileged user namespaces, bwrap's included** (the restriction above without a profile for bwrap
+  or the launcher, a container's seccomp profile): partial confinement, Landlock and
   seccomp alone, which needs Landlock ABI 6 (Linux 6.12); without it nothing starts. The harness reports it in
   `harness_status` (`sandboxReason`: "confinement partiel", the cause, what is lost). Still held: the file and TCP rules
   above, no socket for the kernel, no Unix socket for anything, signals and abstract sockets kept inside (Landlock
