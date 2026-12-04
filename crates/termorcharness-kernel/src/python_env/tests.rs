@@ -242,6 +242,39 @@ fn an_altered_environment_is_seen_set_aside_and_made_again() {
     remove(&again.env.dir).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn a_writable_root_after_a_font_refresh_is_rebuilt() {
+    let Some(python) = base_python() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (data, wheels) = (dir.path().join("data"), dir.path().join("wheels"));
+    std::fs::create_dir(&wheels).unwrap();
+    let recipe = testing::recipe(&python, &wheels);
+    let Some(prepared) = prepared(&data, &python, &recipe) else {
+        return;
+    };
+    let env = prepared.env;
+    let probe = probe(&python).unwrap();
+    // Simulate a process exit after opening the root, while the contents
+    // recorded by the manifest are still intact.
+    std::mem::forget(integrity::WritableRoot::open(&env.dir).unwrap());
+    assert_eq!(
+        env.manifest.contents,
+        Some(integrity::digest(&env.dir).unwrap())
+    );
+    assert!(
+        matches!(find(&data, &probe, recipe.lock), Lookup::Altered { reason, .. }
+        if reason.contains("inscriptible"))
+    );
+    let rebuilt = prepare(&data, &python, &recipe).unwrap();
+    assert!(rebuilt.installed);
+    assert!(matches!(find(&data, &probe, recipe.lock), Lookup::Ready(_)));
+    assert!(integrity::root_is_sealed(&env.dir).unwrap());
+    remove(&env.dir).unwrap();
+}
+
 /// DEV-ESC-95: a kernel in full access runs the task's own environment, which
 /// sees the shared packages; `pip install` there lands in the task's, never in
 /// the shared one, and a shared package is not removed from it.

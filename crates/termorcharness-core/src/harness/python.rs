@@ -19,10 +19,14 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use termorcharness_kernel::python_env::{self, EnvError, Lookup, ManagedEnv, Prepared};
 use termorcharness_kernel::{KernelError, Located};
 use termorcharness_store::journal::{Journal, JournalError};
+
+type Rebuild = Box<dyn FnOnce() + Send>;
+type RebuildScheduler = Arc<dyn Fn(Rebuild) -> Result<(), String> + Send + Sync>;
+static REBUILD_SCHEDULERS: Mutex<Vec<(Weak<Harness>, RebuildScheduler)>> = Mutex::new(Vec::new());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -105,6 +109,19 @@ pub enum PythonEnvOutcome {
 }
 
 impl Harness {
+    /// Lets the host admit rebuilds through its background job registry.
+    /// Standalone harnesses still run rebuilds on their own thread.
+    pub fn schedule_python_env_rebuilds(
+        self: &Arc<Self>,
+        schedule: impl Fn(Rebuild) -> Result<(), String> + Send + Sync + 'static,
+    ) {
+        let mut schedulers = REBUILD_SCHEDULERS.lock().unwrap_or_else(|p| p.into_inner());
+        schedulers.retain(|(harness, _)| {
+            harness.strong_count() > 0 && !std::ptr::eq(harness.as_ptr(), self.as_ref())
+        });
+        schedulers.push((Arc::downgrade(self), Arc::new(schedule)));
+    }
+
     /// The interpreter a kernel opened now runs, as [`KernelPython`] says. An
     /// environment found altered is not taken: journaled, and made again on a
     /// thread of its own, once per process.
@@ -233,15 +250,28 @@ impl Harness {
             base.to_path_buf(),
             self.config.python_env.clone(),
         );
-        let spawned = std::thread::Builder::new()
-            .name("python-env".into())
-            .spawn(move || {
-                let prepared = python_env::prepare(&data, &base, &recipe);
-                if let Err(error) = journal_prepared(&journal, &base, &prepared) {
-                    eprintln!("[termorcharness] python.env non journalisé : {error}");
-                }
-            });
+        let rebuild = move || {
+            let prepared = python_env::prepare(&data, &base, &recipe);
+            if let Err(error) = journal_prepared(&journal, &base, &prepared) {
+                eprintln!("[termorcharness] python.env non journalisé : {error}");
+            }
+        };
+        let scheduler = REBUILD_SCHEDULERS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|(harness, _)| std::ptr::eq(harness.as_ptr(), self))
+            .map(|(_, schedule)| Arc::clone(schedule));
+        let spawned = match scheduler {
+            Some(schedule) => schedule(Box::new(rebuild)),
+            None => std::thread::Builder::new()
+                .name("python-env".into())
+                .spawn(rebuild)
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+        };
         if let Err(error) = spawned {
+            self.python_env_rebuild.store(false, Ordering::SeqCst);
             eprintln!("[termorcharness] environnement Python non reconstruit : {error}");
         }
     }

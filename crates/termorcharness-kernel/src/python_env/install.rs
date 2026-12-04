@@ -1,17 +1,19 @@
-//! Making an environment: `python -m venv` in `<fingerprint>.part`, pip with
+//! Making an environment: `python -m venv` in a private `.part` directory, pip with
 //! `--require-hashes --only-binary=:all: --no-deps` on the lock, an import of
 //! every package, matplotlib's font cache, the sealed manifest, then one rename.
-//! Whatever fails before the rename leaves nothing behind; one installation at a
+//! Failed installations clean up on return. A direct exit can leave staging
+//! directories behind; a later installation uses new ones. One installation at a
 //! time per data directory. An environment found altered is made again the same
 //! way, then set aside and removed once the new one is in its place.
 
 use super::fonts::{self, Fonts};
-use super::process::{clean_command, run};
+use super::process::{check_stop, clean_command, lock, run};
 use super::{
     check_base, find, fingerprint, integrity, interpreter, lock_sha256, probe, read_manifest, root,
     seal, EnvError, Index, Lookup, ManagedEnv, Manifest, Package, Recipe,
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What [`prepare`] did.
@@ -44,13 +46,17 @@ pub fn prepare(data_dir: &Path, base: &Path, recipe: &Recipe) -> Result<Prepared
     let root = root(data_dir);
     std::fs::create_dir_all(&root)?;
     termorcharness_platform::restrict_dir(&root)?;
-    let lock = std::fs::File::create(root.join(".install.lock"))?;
-    lock.lock()?;
+    let install_lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(".install.lock"))?;
+    lock(&install_lock)?;
     let fingerprint = fingerprint(&probe, recipe.lock);
     let replaced = match find(data_dir, &probe, recipe.lock) {
         Lookup::Ready(env) => {
-            let work = root.join(format!("{fingerprint}.fonts"));
-            let fonts = fonts::keep_fresh(&env, recipe, &work);
+            let fonts = fonts::keep_fresh(&env, recipe, &root);
+            check_stop()?;
             return Ok(Prepared {
                 env: *env,
                 installed: false,
@@ -62,8 +68,10 @@ pub fn prepare(data_dir: &Path, base: &Path, recipe: &Recipe) -> Result<Prepared
         Lookup::Absent => None,
         Lookup::Altered { reason, .. } => Some(reason),
     };
-    let fresh = Fresh::new(&root, &fingerprint)?;
-    let (manifest, fonts) = build(&fresh, &probe, &fingerprint, recipe)?;
+    let work = Staging::new(&root, "work")?;
+    let part = Staging::new(&root, "part")?;
+    let (manifest, fonts) = build(&part.dir, &work.dir, &probe, &fingerprint, recipe)?;
+    check_stop()?;
     let dir = root.join(&fingerprint);
     // The altered one goes aside only now: until here, the tasks running on it
     // kept it. `prune` removes it.
@@ -72,10 +80,11 @@ pub fn prepare(data_dir: &Path, base: &Path, recipe: &Recipe) -> Result<Prepared
         integrity::remove(&aside)?;
         std::fs::rename(&dir, &aside)?;
     }
-    std::fs::rename(&fresh.part, &dir)?;
-    drop(fresh);
+    std::fs::rename(&part.dir, &dir)?;
+    drop(part);
+    drop(work);
     prune(&root, &manifest.lock_sha256);
-    drop(lock);
+    drop(install_lock);
     let python = interpreter(&dir);
     Ok(Prepared {
         env: ManagedEnv {
@@ -90,49 +99,49 @@ pub fn prepare(data_dir: &Path, base: &Path, recipe: &Recipe) -> Result<Prepared
     })
 }
 
-/// The directories of one installation, removed on the way out whatever happens:
-/// `part` once renamed is no longer there.
-struct Fresh {
-    part: PathBuf,
-    work: PathBuf,
+/// A temporary directory. An installer that survives an abrupt exit only
+/// knows its old paths, even when the next process takes the installation lock.
+pub(super) struct Staging {
+    pub(super) dir: PathBuf,
 }
 
-impl Fresh {
-    fn new(root: &Path, fingerprint: &str) -> std::io::Result<Self> {
-        let fresh = Self {
-            part: root.join(format!("{fingerprint}.part")),
-            work: root.join(format!("{fingerprint}.work")),
-        };
-        // Left by an installation killed midway.
-        fresh.clear();
-        std::fs::create_dir_all(&fresh.work)?;
-        Ok(fresh)
-    }
-
-    fn clear(&self) {
-        for dir in [&self.part, &self.work] {
-            // `part` may be sealed already when the rename fails.
-            let _ = integrity::remove(dir);
+impl Staging {
+    pub(super) fn new(root: &Path, extension: &str) -> std::io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let pid = std::process::id();
+        loop {
+            let attempt = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = root.join(format!("{pid:x}-{stamp:x}-{attempt:x}.{extension}"));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self { dir }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
         }
     }
 }
 
-impl Drop for Fresh {
+impl Drop for Staging {
     fn drop(&mut self) {
-        self.clear();
+        let _ = integrity::remove(&self.dir);
     }
 }
 
 fn build(
-    fresh: &Fresh,
+    part: &Path,
+    work: &Path,
     probe: &super::Probe,
     fingerprint: &str,
     recipe: &Recipe,
 ) -> Result<(Manifest, Fonts), EnvError> {
     let deadline = Instant::now() + recipe.timeout;
     let left = || deadline.saturating_duration_since(Instant::now());
-    let mut venv = clean_command(&probe.base, Some(&fresh.work));
-    venv.args(["-I", "-m", "venv"]).arg(&fresh.part);
+    let mut venv = clean_command(&probe.base, Some(work));
+    venv.args(["-I", "-m", "venv"]).arg(part);
     run(venv, left().min(Duration::from_secs(120))).map_err(|error| {
         // Debian and Ubuntu ship venv's pip apart (python3-venv).
         let hint = match error.contains("ensurepip") {
@@ -141,10 +150,10 @@ fn build(
         };
         EnvError::Venv(format!("{error}{hint}"))
     })?;
-    let python = interpreter(&fresh.part);
-    let requirements = fresh.work.join("requirements.lock");
+    let python = interpreter(part);
+    let requirements = work.join("requirements.lock");
     std::fs::write(&requirements, recipe.lock)?;
-    let mut pip = clean_command(&python, Some(&fresh.work));
+    let mut pip = clean_command(&python, Some(work));
     pip.args(["-I", "-m", "pip", "install", "--isolated"])
         .args(["--require-hashes", "--only-binary=:all:", "--no-deps"])
         .args([
@@ -160,16 +169,17 @@ fn build(
     pip.arg("-r").arg(&requirements);
     run(pip, left()).map_err(EnvError::Install)?;
     let wanted: Vec<[&str; 2]> = recipe.packages.iter().map(|r| [r.dist, r.module]).collect();
-    let mut verify = clean_command(&python, Some(&fresh.work));
+    let mut verify = clean_command(&python, Some(work));
     verify
         .args(["-I", "-c", VERIFY])
         .arg(serde_json::to_string(&wanted).unwrap_or_default());
     let said = run(verify, left()).map_err(EnvError::Verify)?;
     let packages: Vec<Package> =
         serde_json::from_str(said.trim()).map_err(|e| EnvError::Verify(e.to_string()))?;
-    keep_only_interpreters(&fresh.part)?;
+    keep_only_interpreters(part)?;
     // Not fatal: without it, a kernel makes its own at its first figure.
-    let fonts = fonts::add(&fresh.part, &fresh.work, recipe, left());
+    let fonts = fonts::add(part, work, recipe, left());
+    check_stop()?;
     let manifest = Manifest {
         fingerprint: fingerprint.to_owned(),
         lock_sha256: lock_sha256(recipe.lock),
@@ -180,7 +190,7 @@ fn build(
             .map_or(0, |d| d.as_secs()),
         contents: None,
     };
-    Ok((seal(&fresh.part, manifest)?, fonts))
+    Ok((seal(part, manifest)?, fonts))
 }
 
 /// The scripts of `bin` (`pip`, `activate`, the packages' commands) name the

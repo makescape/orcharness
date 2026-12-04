@@ -38,13 +38,15 @@ as before). On Windows, in `C:\termorcharness\runtime\python-env\…`, interpret
   lock creates a new one. Environments from another lock are removed after a successful installation; those using
   another base Python remain.
 - **Preparation** (`python_env::prepare`): refused without at least CPython 3.11, or from a venv. An `.install.lock`
-  file (exclusive lock) serializes installations in the same data folder (window and `termorcharnessd`). In `<empreinte>.part`:
+  file (exclusive lock) serializes installations in the same data folder (window and `termorcharnessd`). Each attempt
+  uses its own `.part` and `.work` directories:
   `python -I -m venv`, then `python -I -m pip install --isolated --require-hashes --only-binary=:all: --no-deps
   --no-cache-dir --disable-pip-version-check --index-url https://pypi.org/simple -r requirements.lock`, then import each
   package (versions read by `importlib.metadata`), then matplotlib's font cache (DEV-ESC-96), then the `termorcharness-env.json`
-  manifest with the content fingerprint and read-only state (DEV-ESC-95), then **one rename** to `<empreinte>`. Any
-  failure before the rename removes `.part` and the working folder: a partially built environment is never used by a
-  kernel, which only checks folders with a manifest. Outside the sandbox (download and write), but with a clean
+  manifest with the content fingerprint and read-only state (DEV-ESC-95), then **one rename** to `<empreinte>`.
+  Preparation cleans up its staging on return, including cancellation by `server_shutdown`. A direct process exit
+  can leave staging on disk. A later attempt uses new paths, and a successful installation prunes stale directories.
+  Kernels only look for the published environment. Preparation runs outside the sandbox (download and write), with a clean
   environment: variables removed except proxies and certificates, HOME, TMPDIR, XDG and MPLCONFIGDIR in a data working
   folder, empty `PIP_CONFIG_FILE`, `--isolated`, no cache. Nothing is read or written in Homebrew, `~/.local`, global
   pip or `~/.config`. Total timeout: 20 min.
@@ -117,11 +119,11 @@ from writing to the shared environment, and already open tasks would see the cha
   reads: 20 to 44 ms in release build on the real environment (about 4,900 files except `__pycache__`), once per task
   open (`kernel_python`), never at kernel startup or restart. CLI debug build: `python-env` goes from 0.05 to 0.09 s.
 - **`find`** returns `Lookup::Ready`, `Absent` or `Altered { dir, reason }` (manifest missing or unreadable, different
-  fingerprint, interpreter missing, prepared before this check, content changed). Altered: not used; the task uses the
-  machine's Python as when the environment is incomplete (and the model is told), `python.env` `outcome: altered`
-  (`env`, `reason`) is journaled, and the environment is rebuilt **outside a turn** on its own thread
-  (`Harness::rebuild_python_env`), once per process: a failure (offline) is retried at the next host open, never in a
-  loop. `python_env::prepare` rebuilds it in `.part`, moves the old one aside (`<empreinte>.altered`) only at the last
+  fingerprint, interpreter missing, prepared before this check, content changed, or writable root on Unix). For an
+  altered environment, the task uses the machine's Python and the host journals `python.env` with `outcome: altered`
+  (`env`, `reason`). It schedules the rebuild through the same job registry as startup preparation.
+  `Harness::rebuild_python_env` runs outside a turn and retries failed installations only on the next host open.
+  `python_env::prepare` rebuilds it in `.part`, moves the old one aside (`<empreinte>.altered`) only at the last
   moment, renames the new one into place, then `prune` removes the aside; `python.env` `outcome: installed` includes
   `replaced` (the reason). An environment prepared before DEV-ESC-95 (manifest without `contents`) is thus rebuilt once.
 - **Task venv in Full access** (`python_env/overlay.rs`, `TaskEnv`, `KernelConfig::python_env`): a kernel outside the
@@ -158,7 +160,8 @@ may take a moment." to output when this takes over 5 s (slow disk).
   the user's cache (`~/.matplotlib`), built once and for all.
 - **Invalidation**: if the timestamp of a `fonts.json` folder changes (font added or removed, folder appeared or
   disappeared), the cache is no longer copied (matplotlib builds its own, as before) and the next preparation rebuilds
-  it in place (`python.env` `outcome: fonts`, `fonts: refreshed`; 0.9 s).
+  it in place (`python.env` `outcome: fonts`, `fonts: refreshed`; 0.9 s). On Unix, a guard restores the root's
+  permissions after replacing the cache. If a direct exit interrupts the guard, the next preparation rebuilds the venv.
 - **Measured** 08/11/2026 (macOS arm64, Python 3.14.9, matplotlib 3.11.2, CLI debug, `demo` in Ask, cell
   `import matplotlib.pyplot` + `plot` + `savefig` PNG): before, 1.66 s cold then 0.83, 0.35 and 0.34 s; after, 0.20,
   0.20 and 0.21 s. No cache-building message in output.

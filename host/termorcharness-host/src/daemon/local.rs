@@ -24,6 +24,8 @@ use std::sync::Arc;
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
+#[cfg(unix)]
+use termorcharness_rpc::methods::{SERVER_SHUTDOWN_FOR_UPDATE, SERVER_VERSION};
 
 /// The argument that makes the app's executable the daemon.
 pub const ARG: &str = "--termorcharnessd";
@@ -428,32 +430,28 @@ impl Connection {
     }
 }
 
-/// Whether the daemon kept running another build, because agents work there.
+/// Whether the daemon kept running another build because it was busy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Build {
     Current,
-    /// Replaced once no session works there, at a later connection.
+    /// Replaced once idle, at a later connection.
     Older,
 }
 
 /// The daemon of this build: started if none runs, and one of another build replaced
-/// unless sessions work there, as for a machine reached over SSH; then it is kept.
+/// unless it is busy, as for a machine reached over SSH; then it is kept.
 #[cfg(unix)]
 pub fn reach_current(
     exe: &Path,
     data: &Path,
 ) -> Result<(std::os::unix::net::UnixStream, Build), String> {
     let probe = Connection::open(reach(exe, data)?, |_| {}, || {})?;
-    let running = probe.call("server_version", Value::Null)?;
-    // The probe reads its own socket: the window gets a connection of its own.
-    if running == json!(build_id()) {
-        probe.close();
-        return Ok((reach(exe, data)?, Build::Current));
-    }
-    let replaced = probe.call("server_shutdown", Value::Null);
+    let replacement = request_replacement(|method| probe.call(method, Value::Null));
     probe.close();
-    match replaced {
-        Ok(_) => {
+    // The probe reads its own socket: the window gets a connection of its own.
+    match replacement? {
+        Replacement::Current => Ok((reach(exe, data)?, Build::Current)),
+        Replacement::Restart => {
             // It removes its socket, then exits; the new one waits for its lock.
             let deadline = Instant::now() + EXIT_TIMEOUT;
             while socket(data).exists() && Instant::now() < deadline {
@@ -461,8 +459,29 @@ pub fn reach_current(
             }
             Ok((reach(exe, data)?, Build::Current))
         }
-        Err(_busy) => Ok((reach(exe, data)?, Build::Older)),
+        Replacement::Keep => Ok((reach(exe, data)?, Build::Older)),
     }
+}
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum Replacement {
+    Current,
+    Restart,
+    Keep,
+}
+
+#[cfg(unix)]
+fn request_replacement(
+    mut call: impl FnMut(&str) -> Result<Value, String>,
+) -> Result<Replacement, String> {
+    if call(SERVER_VERSION)? == json!(build_id()) {
+        return Ok(Replacement::Current);
+    }
+    Ok(match call(SERVER_SHUTDOWN_FOR_UPDATE) {
+        Ok(_) => Replacement::Restart,
+        Err(_) => Replacement::Keep,
+    })
 }
 
 /// For a window without the mode dev `daemon` that finds `termorcharnessd` on its data: an
@@ -497,6 +516,25 @@ pub fn take_back(_data: &Path) -> Result<File, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_an_older_build_uses_the_update_shutdown() {
+        for (can_update, expected) in [(true, Replacement::Restart), (false, Replacement::Keep)] {
+            let mut methods = Vec::new();
+            let replacement = request_replacement(|method| {
+                methods.push(method.to_owned());
+                match method {
+                    "server_version" => Ok(json!("older-build")),
+                    "server_shutdown_for_update" if can_update => Ok(Value::Null),
+                    _ => Err("Python is preparing".into()),
+                }
+            })
+            .unwrap();
+            assert_eq!(replacement, expected);
+            assert_eq!(methods, ["server_version", "server_shutdown_for_update"]);
+        }
+    }
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()

@@ -2,7 +2,7 @@
 //! environment made with the machine's Python 3, in `runtime/python-env/<fingerprint>/`
 //! of the data directory, holding the packages of [`LOCK`], each file checked
 //! against its sha256. A kernel takes it once it is complete, never half made:
-//! it is built aside (`<fingerprint>.part`) and renamed whole ([`install`]).
+//! it is built in a private staging directory and renamed whole ([`install`]).
 //!
 //! The fingerprint is that of the lock and of the base interpreter (path,
 //! implementation, `major.minor`, machine): a patch release of the same Python
@@ -25,6 +25,7 @@ mod tests;
 pub use fonts::Fonts;
 pub use install::{prepare, Prepared};
 pub use overlay::TaskEnv;
+pub use process::PreparationStop;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -294,11 +295,21 @@ pub fn find(data_dir: &Path, probe: &Probe, lock: &str) -> Lookup {
     };
     let expected = manifest.contents.as_deref().unwrap_or_default();
     match integrity::digest(&dir) {
-        Ok(found) if found == expected => Lookup::Ready(Box::new(ManagedEnv {
-            dir,
-            python,
-            manifest,
-        })),
+        Ok(found) if found == expected => match integrity::root_is_sealed(&dir) {
+            Ok(true) => Lookup::Ready(Box::new(ManagedEnv {
+                dir,
+                python,
+                manifest,
+            })),
+            Ok(false) => Lookup::Altered {
+                dir,
+                reason: "dossier de l’environnement inscriptible ou remplacé".into(),
+            },
+            Err(error) => Lookup::Altered {
+                dir,
+                reason: format!("permissions du dossier illisibles : {error}"),
+            },
+        },
         Ok(_) => Lookup::Altered {
             dir,
             reason: "contenu changé depuis la préparation (paquet ajouté, retiré ou modifié)"
