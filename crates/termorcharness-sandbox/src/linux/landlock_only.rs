@@ -189,6 +189,9 @@ pub(crate) fn probe() -> Result<(), String> {
         program: PathBuf::new(),
         args: Vec::new(),
         landlock_only: true,
+        via_bwrap: false,
+        status_fd: None,
+        sigchld_ignored: false,
     };
     let filters = filter::programs_without_namespaces(Services::None)?;
     // Before the confinement, as the keeper does it: unconfined.
@@ -241,7 +244,7 @@ fn keeper_signals_a_child() -> Result<(), String> {
 }
 
 /// `pidfd_open(pid)`, or why not.
-fn open_pidfd(pid: libc::pid_t) -> Result<libc::c_int, String> {
+pub(super) fn open_pidfd(pid: libc::pid_t) -> Result<libc::c_int, String> {
     // SAFETY: plain syscall.
     let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as libc::c_int;
     if pidfd < 0 {

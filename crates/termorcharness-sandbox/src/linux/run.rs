@@ -20,6 +20,7 @@
 //! `pre_exec` hook in the threaded harness could not.
 
 use super::absent::Placeholders;
+use super::bwrap;
 use super::egress;
 use super::filter;
 use super::ns;
@@ -40,7 +41,7 @@ pub(super) const SETUP_FAILED: i32 = 125;
 /// Exit code of the probe's init when the bind by descriptor is refused.
 const MOUNT_REFUSED: i32 = 124;
 /// Signals passed on to the program, as if the caller had sent them to it.
-const FORWARDED: [libc::c_int; 7] = [
+pub(super) const FORWARDED: [libc::c_int; 7] = [
     libc::SIGHUP,
     libc::SIGINT,
     libc::SIGQUIT,
@@ -58,6 +59,7 @@ pub fn launch(args: impl IntoIterator<Item = OsString>) -> i32 {
         Ok(Request::ProbeLandlockOnly) => super::landlock_only::probe().map(|()| 0),
         Ok(Request::Run(plan)) if plan.landlock_only => super::landlock_only::run(&plan),
         Ok(Request::Run(plan)) => run(&plan),
+        Ok(Request::ViaBwrap(inner)) => bwrap::run(inner),
         Err(error) => Err(error),
     };
     outcome.unwrap_or_else(|reason| {
@@ -130,7 +132,12 @@ fn probe_loopback() -> Result<(), String> {
 }
 
 fn run(plan: &Plan) -> Result<i32, String> {
+    // Run by bwrap: the outer launcher learns the pid first (`bwrap`).
+    let report = plan.status_fd.map(bwrap::Report::open).transpose()?;
     reset_sigchld();
+    if plan.sigchld_ignored {
+        CALLER_IGNORES_SIGCHLD.store(true, Ordering::Relaxed);
+    }
     let filter = filter::program(plan.services)?;
     let loopback = plan.services == Services::EngineLoopback;
     // In the user's network namespace, before the launcher leaves it.
@@ -202,8 +209,16 @@ fn run(plan: &Plan) -> Result<i32, String> {
             let open: Vec<RawFd> = open.into_iter().filter(|fd| !gone.contains(fd)).collect();
             let mut keep = vec![status_r.as_raw_fd(), alive_w.as_raw_fd()];
             keep.extend(placeholders.iter().flat_map(Placeholders::fds));
+            keep.extend(report.iter().map(bwrap::Report::fd));
             quiet(&open, &keep);
-            Ok(supervise(pid, helpers, status_r, alive_w, placeholders))
+            Ok(supervise(
+                pid,
+                helpers,
+                status_r,
+                alive_w,
+                placeholders,
+                report,
+            ))
         }
     }
 }
@@ -302,7 +317,7 @@ pub(super) fn wait_child(pid: libc::pid_t) -> Result<libc::c_int, String> {
 }
 
 /// Whether the caller ignored SIGCHLD ([`reset_sigchld`]): the program gets it so again.
-static CALLER_IGNORES_SIGCHLD: AtomicBool = AtomicBool::new(false);
+pub(super) static CALLER_IGNORES_SIGCHLD: AtomicBool = AtomicBool::new(false);
 
 /// An ignored SIGCHLD, inherited from the caller, would have the kernel reap the
 /// launcher's and the init's children on its own: `waitpid` would never see them
@@ -413,6 +428,7 @@ fn supervise(
     mut status: PipeReader,
     _alive: PipeWriter,
     placeholders: Option<Placeholders>,
+    report: Option<bwrap::Report>,
 ) -> i32 {
     forward_signals(init);
     let own = loop {
@@ -439,6 +455,9 @@ fn supervise(
     };
     // Nothing runs in the namespace any more: before the signal below ends the launcher.
     drop(placeholders);
+    if let Some(mut report) = report {
+        report.write(raw);
+    }
     end_like(raw)
 }
 

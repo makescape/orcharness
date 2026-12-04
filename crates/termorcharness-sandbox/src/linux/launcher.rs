@@ -2,6 +2,7 @@
 //! sandbox at all, and how (namespaces first, else `landlock_only`), and the
 //! command that runs a program through the launcher.
 
+use super::bwrap;
 use super::diagnose::{landlock_refusal, Machine};
 use super::landlock_only;
 use super::plan::{Plan, PROBE, PROBE_LOOPBACK};
@@ -54,8 +55,8 @@ pub(super) fn launcher_command() -> Option<Command> {
 }
 
 /// Whether this machine confines at all, checked once per process; otherwise what
-/// to enable, for the refusal. With namespaces when their probe passes, else
-/// without ([`partial_reason`]).
+/// to enable, for the refusal. With namespaces when their probe passes (made by the
+/// launcher, else through bwrap), else without ([`partial_reason`]).
 pub(crate) fn status() -> Result<(), &'static str> {
     mode().map(|_| ())
 }
@@ -63,16 +64,28 @@ pub(crate) fn status() -> Result<(), &'static str> {
 /// Why this machine confines without namespaces (`landlock_only`): the
 /// namespaces' refusal and what is lost. `None` with namespaces, or no backend.
 pub(crate) fn partial_reason() -> Option<&'static str> {
-    mode().ok().flatten()
+    match mode() {
+        Ok(Mode::Partial(reason)) => Some(reason),
+        _ => None,
+    }
 }
 
-/// `Ok(None)`: Landlock, seccomp and namespaces. `Ok(Some(reason))`: Landlock and
-/// seccomp alone. `Err`: neither.
-fn mode() -> Result<Option<&'static str>, &'static str> {
-    static MODE: OnceLock<Result<Option<&'static str>, &'static str>> = OnceLock::new();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Landlock, seccomp and the namespaces the launcher makes.
+    Namespaces,
+    /// The same, the launcher run inside bwrap (`bwrap`).
+    Bwrap,
+    /// Landlock and seccomp alone, and why.
+    Partial(&'static str),
+}
+
+fn mode() -> Result<Mode, &'static str> {
+    static MODE: OnceLock<Result<Mode, &'static str>> = OnceLock::new();
     let leak = |text: String| &*Box::leak(text.into_boxed_str());
     *MODE.get_or_init(|| match check() {
-        Ok(partial) => Ok(partial.map(leak)),
+        Ok(Ok(full)) => Ok(full),
+        Ok(Err(partial)) => Ok(Mode::Partial(leak(partial))),
         Err(refusal) => Err(leak(refusal)),
     })
 }
@@ -83,27 +96,39 @@ fn mode() -> Result<Option<&'static str>, &'static str> {
 pub(crate) fn loopback_status() -> Result<(), &'static str> {
     static STATUS: OnceLock<Result<(), &'static str>> = OnceLock::new();
     *STATUS.get_or_init(|| {
-        status()?;
-        if partial_reason().is_some() {
-            return Err(landlock_only::LOOPBACK_REFUSED);
-        }
+        let through_bwrap = match mode()? {
+            Mode::Partial(_) => return Err(landlock_only::LOOPBACK_REFUSED),
+            mode => mode == Mode::Bwrap,
+        };
         found_launcher()
+            .and_then(|launcher| match through_bwrap {
+                true => Ok(bwrap::wrap(bwrap::trusted()?, &launcher)),
+                false => Ok(launcher),
+            })
             .and_then(|launcher| probe(launcher, PROBE_LOOPBACK))
             .map_err(|reason| &*Box::leak(reason.into_boxed_str()))
     })
 }
 
-/// Landlock ABI 4, then the namespaces' probe; when it fails, the probe without
-/// namespaces (`landlock_only`): `Some` of the partial status, or the refusal of both.
-fn check() -> Result<Option<String>, String> {
+/// Landlock ABI 4, then the namespaces' probe, made by the launcher, else through
+/// bwrap; when both fail, the probe without namespaces (`landlock_only`): `Err` of
+/// the partial status, or the refusal of all three.
+fn check() -> Result<Result<Mode, String>, String> {
     if let Some(refusal) = landlock_refusal(&kernel_abi(), MIN_ABI, Machine::read) {
         return Err(refusal);
     }
     let Err(namespaces) = probe(found_launcher()?, PROBE) else {
-        return Ok(None);
+        return Ok(Ok(Mode::Namespaces));
     };
+    let through_bwrap =
+        bwrap::trusted().and_then(|bwrap| probe(bwrap::wrap(bwrap, &found_launcher()?), PROBE));
+    let Err(bwrap) = through_bwrap else {
+        return Ok(Ok(Mode::Bwrap));
+    };
+    let bwrap = bwrap.strip_prefix("Linux : ").unwrap_or(&bwrap);
+    let namespaces = format!("{namespaces}. Par bubblewrap : {bwrap}");
     match landlock_only::status() {
-        Ok(()) => Ok(Some(landlock_only::partial(&namespaces))),
+        Ok(()) => Ok(Err(landlock_only::partial(&namespaces))),
         Err(without) => Err(format!(
             "{namespaces}. Repli sans espaces de noms impossible : {}",
             without.strip_prefix("Linux : ").unwrap_or(without)
@@ -161,7 +186,8 @@ pub(crate) fn command<A: AsRef<OsStr>>(
             "fichiers écrits par nom (writable_siblings) sous Seatbelt seulement",
         ));
     }
-    let plan = resolve(program, args, profile)?;
+    let mut plan = resolve(program, args, profile)?;
+    plan.via_bwrap = mode() == Ok(Mode::Bwrap);
     let mut command = launcher_command().ok_or(SandboxError::Unsupported(
         "lanceur termorcharness-sandbox-launch introuvable",
     ))?;
@@ -286,6 +312,9 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
         program: program.to_path_buf(),
         args: args.iter().map(|a| a.as_ref().to_owned()).collect(),
         landlock_only: false,
+        via_bwrap: false,
+        status_fd: None,
+        sigchld_ignored: false,
     })
 }
 
