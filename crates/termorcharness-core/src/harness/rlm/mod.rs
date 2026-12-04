@@ -144,6 +144,18 @@ pub(super) fn pending_jobs(events: &[Event], automatic: bool) -> Vec<&Event> {
         )
         .flatten()
         .filter_map(|id| id.as_str())
+        // A wait or a status read that returned the end: the cell already knows it.
+        .chain(events.iter().filter_map(|event| {
+            let summary = &event.payload["summary"];
+            (event.kind == "host.result"
+                && matches!(
+                    event.payload["method"].as_str(),
+                    Some("rlm.job_wait" | "rlm.job_status")
+                )
+                && summary["status"].as_str().is_some_and(|s| s != "running"))
+            .then(|| summary["id"].as_str())
+            .flatten()
+        }))
         .collect();
     events
         .iter()

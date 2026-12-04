@@ -119,6 +119,23 @@ pub(super) fn request_usage(message: &Value) -> Option<Value> {
     }))
 }
 
+/// A streamed request once its stream ended: [`request_usage`]'s fields from what its
+/// frames and its `message_delta` said, with its output and when its stream started
+/// (`message_start`, Unix ms), which the cache's expiry is measured from.
+pub(super) fn ended_request(id: &str, model: &Value, started_ms: i64, usage: &TokenUsage) -> Value {
+    let written = usage.cache_write + usage.cache_write_long;
+    json!({
+        "id": id,
+        "parent": null,
+        "model": model,
+        "inputTokens": usage.input + written + usage.cache_read,
+        "cachedInputTokens": usage.cache_read,
+        "cacheWriteTokens": written,
+        "outputTokens": usage.output,
+        "startedAtMs": started_ms,
+    })
+}
+
 /// Session tokens from `modelUsage`, cumulative and per model: unlike the
 /// turn `usage`, it counts every request, other models included. `None`
 /// when Claude Code does not report it.

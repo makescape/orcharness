@@ -300,9 +300,19 @@ impl TurnHandler<'_> {
                 for source in reply.sources {
                     self.taint(source);
                 }
+                // The status a wait or a status read returned: an end the model knows
+                // is not told again (`pending_jobs`).
+                let mut journal = json!({"id": params["id"]});
+                if let Some(status) = reply
+                    .value
+                    .get("status")
+                    .filter(|_| method != "rlm.job_tail")
+                {
+                    journal["status"] = status.clone();
+                }
                 Ok(Reply {
                     value: reply.value,
-                    journal: Some(json!({"id": params["id"]})),
+                    journal: Some(journal),
                 })
             }
             "goal.get" | "goal.complete" | "goal.block" if self.harness.goal_enabled() => self
@@ -634,6 +644,8 @@ impl TurnHandler<'_> {
         let mut result = match decision {
             Decision::Deny { reason } => Err(reason),
             Decision::Allow if method == "rlm.job_wait" => {
+                // A cell that waits already knows `job.wait()`: no reminder after it.
+                self.rlm.job_wait_noticed = true;
                 let control = self.turn_control;
                 self.rlm
                     .jobs

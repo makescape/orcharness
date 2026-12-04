@@ -317,3 +317,60 @@ fn control_verbs(process: &mut ClaudeProcess, init: &Value) {
     );
     assert!(unknown.is_err(), "{unknown:?}");
 }
+
+/// Native Claude Code on the CLI's login, for a task under the home folder, reads the
+/// task's CLAUDE.md and not the user's global one. `--setting-sources=project,local` alone
+/// let Claude Code's walk up the task's parents reach `~/.claude/CLAUDE.md` and load it
+/// as project memory (4 474 tokens a request in a bench run). Offline: a home of the
+/// test's own, signed out, and no prompt is sent.
+#[test]
+fn native_claude_on_the_cli_login_leaves_the_global_claude_md_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((mut config, _)) = claude(dir.path()) else {
+        return;
+    };
+    let home = termorcharness_platform::canonicalize(dir.path())
+        .unwrap()
+        .join("home");
+    let task = home.join("runs/task/worktree");
+    std::fs::create_dir_all(home.join(".claude/rules")).unwrap();
+    std::fs::create_dir_all(&task).unwrap();
+    std::fs::write(home.join(".claude/CLAUDE.md"), "# The user's rules\n").unwrap();
+    std::fs::write(home.join(".claude/rules/style.md"), "# A user rule\n").unwrap();
+    std::fs::write(task.join("CLAUDE.md"), "# The task's rules\n").unwrap();
+    config.account = termorcharness_engine_claude::accounts::AccountId::cli();
+    config.config_dir = home.join(".claude");
+    config.mode = termorcharness_engine_claude::Mode::Native;
+    let mut command = config
+        .agent_command(&task, Duration::from_secs(30))
+        .unwrap();
+    command.env("HOME", &home);
+    let mut process = ClaudeProcess::spawn(command).unwrap();
+    let init = process
+        .control(
+            json!({ "subtype": "initialize" }),
+            Duration::from_secs(60),
+            &mut answer,
+        )
+        .unwrap();
+    assert_eq!(
+        init["account"]["tokenSource"], "none",
+        "{}",
+        init["account"]
+    );
+    let context = process
+        .control(
+            json!({ "subtype": "get_context_usage" }),
+            Duration::from_secs(30),
+            &mut answer,
+        )
+        .unwrap();
+    let memory: Vec<&str> = context["memoryFiles"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{context}"))
+        .iter()
+        .filter_map(|file| file["path"].as_str())
+        .collect();
+    let task_rules = task.join("CLAUDE.md");
+    assert_eq!(memory, [task_rules.to_str().unwrap()]);
+}

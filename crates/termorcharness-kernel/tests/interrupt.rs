@@ -42,6 +42,11 @@ fn default_sigint_still_wakes_sleep() {
 }
 
 #[test]
+fn a_loop_in_an_imported_module_is_interrupted_and_keeps_state() {
+    protocol_case("test_a_loop_in_an_imported_module_is_interrupted_and_keeps_state");
+}
+
+#[test]
 fn one_interrupt_raises_once() {
     protocol_case("test_one_interrupt_raises_once");
 }

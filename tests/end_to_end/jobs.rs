@@ -36,13 +36,10 @@ job.id
         "written\n"
     );
     let events = h.journal().task_events(&t.id).unwrap();
-    // Told once, with the result of the cell during which it ended, never again at a turn.
-    let noticed: Vec<_> = events
+    // The wait told its end: no notice after the cell, none at a turn.
+    assert!(!events
         .iter()
-        .filter(|event| event.kind == "kernel.jobs_noticed")
-        .collect();
-    assert_eq!(noticed.len(), 1);
-    assert_eq!(noticed[0].payload["ids"], json!(["1-1"]));
+        .any(|event| event.kind == "kernel.jobs_noticed"));
     assert!(!events
         .iter()
         .any(|event| event.kind == "turn.started" && event.payload.get("rlmJobs").is_some()));
@@ -282,6 +279,89 @@ print('terminal status reused')
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn the_wait_reminder_is_english_and_skipped_after_a_cell_that_waited() {
+    let Some(_) = python() else { return };
+    let directory = tempdir();
+    let h = harness_with_flags(directory.path(), &[], Arc::default());
+    let root = repo(directory.path());
+    let mut t = h.create_task(&root, "wait-note", "HEAD").unwrap();
+    h.set_mode(&mut t, PermissionMode::Full).unwrap();
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let mut engine = Recording(
+        ScriptedEngine::from_cells(&[
+            "print(termorcharness.run('true', timeout=30).wait(10)['status'])",
+            "termorcharness.run('true', timeout=30)",
+        ]),
+        Arc::clone(&results),
+    );
+    h.run_turn(&mut t, "Run twice", &mut engine).unwrap();
+    let results = results.lock().unwrap();
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(results
+        .iter()
+        .all(|output| !output.contains("job.wait(") && !output.contains("Utilisez")));
+    drop(results);
+    // A cell that starts a command without waiting hears of `job.wait()`, in English.
+    let mut t2 = h.create_task(&root, "wait-note-2", "HEAD").unwrap();
+    h.set_mode(&mut t2, PermissionMode::Full).unwrap();
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let mut engine = Recording(
+        ScriptedEngine::from_cells(&["termorcharness.run('true', timeout=30)"]),
+        Arc::clone(&results),
+    );
+    h.run_turn(&mut t2, "Run once", &mut engine).unwrap();
+    let results = results.lock().unwrap();
+    assert!(
+        results[0].contains("Use `job.wait()` to wait for a command to end"),
+        "{results:?}"
+    );
+    drop(results);
+    h.close_task(t).unwrap();
+    h.close_task(t2).unwrap();
+}
+
+/// A command the cell waited for is not told again after it; one it did not wait for is.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn only_the_commands_a_cell_did_not_wait_for_are_told_after_it() {
+    let Some(_) = python() else { return };
+    let directory = tempdir();
+    let h = harness_with_flags(directory.path(), &[], Arc::default());
+    let root = repo(directory.path());
+    let mut t = h.create_task(&root, "waited", "HEAD").unwrap();
+    h.set_mode(&mut t, PermissionMode::Full).unwrap();
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let mut engine = Recording(
+        ScriptedEngine::from_cells(&[r#"
+import time
+waited = termorcharness.run('true', timeout=30)
+other = termorcharness.run('true', timeout=30)
+print(waited.wait(10)['status'])
+time.sleep(1)  # `other` ends meanwhile; reading its status would tell its end.
+"#]),
+        Arc::clone(&results),
+    );
+    h.run_turn(&mut t, "Run two", &mut engine).unwrap();
+    let results = results.lock().unwrap();
+    assert!(
+        results[0].contains("Background commands finished")
+            && results[0].contains("1-2: succeeded")
+            && !results[0].contains("1-1:"),
+        "{results:?}"
+    );
+    drop(results);
+    let events = h.journal().task_events(&t.id).unwrap();
+    let noticed: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "kernel.jobs_noticed")
+        .map(|event| event.payload["ids"].clone())
+        .collect();
+    assert_eq!(noticed, [json!(["1-2"])]);
+    h.close_task(t).unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn termorcharness_run_takes_a_command_line_and_its_end_comes_with_the_next_result() {
     let Some(_) = python() else { return };
     let directory = tempdir();
@@ -302,9 +382,9 @@ fn termorcharness_run_takes_a_command_line_and_its_end_comes_with_the_next_resul
     assert_eq!(results.len(), 3, "{results:?}");
     assert!(!results[0].contains("finished"), "{}", results[0]);
     assert!(results[1].contains("succeeded"), "{}", results[1]);
+    // The cell waited for it: its end is not told again.
     assert!(
-        results[1].contains("Background commands finished")
-            && results[1].contains("1-1: succeeded (exit 0)"),
+        !results[1].contains("Background commands finished"),
         "{}",
         results[1]
     );
@@ -568,8 +648,9 @@ fn a_command_gets_cpu_time_for_its_own_timeout_and_a_cap_that_stops_it_is_named(
             burn,
             // 2 s of CPU: over a cell's 1 s, within the 3 s of a 30 s command.
             "s = termorcharness.run(burn(2), timeout=30).wait()\nprint(s['status'], s['exitCode'])",
-            // 20 s of CPU: over the 1 s of a 10 s command.
-            "s = termorcharness.run(burn(20), timeout=10).wait()\nprint(s['status'], s['limit'])",
+            // 20 s of CPU: over the 1 s of a 10 s command. Not waited for, so the notice
+            // after the cell tells its end (a wait returns `limit` itself).
+            "import time\ntermorcharness.run(burn(20), timeout=10)\ntime.sleep(4)",
         ]),
         Arc::clone(&results),
     );
@@ -577,11 +658,6 @@ fn a_command_gets_cpu_time_for_its_own_timeout_and_a_cap_that_stops_it_is_named(
     let results = results.lock().unwrap();
     assert_eq!(results.len(), 3, "{results:?}");
     assert!(results[1].contains("succeeded 0"), "{}", results[1]);
-    assert!(
-        results[2].contains("cpu_limit") && results[2].contains("'limitMs': 1000"),
-        "{}",
-        results[2]
-    );
     assert!(
         results[2].contains("1-2: cpu_limit (stopped by its CPU time limit: ")
             && results[2].contains("over the 1.0 s it may use"),

@@ -150,7 +150,7 @@ impl Harness {
             self.taint(&task.id, turn, &mut task.taint, source, tool_id)?;
         }
         let wait_note = (task.rlm.jobs.launch_sequence() != jobs_before && !task.rlm.job_wait_noticed)
-            .then_some("[termorcharness] Utilisez `job.wait()` pour attendre la fin d’une commande, ou `job.wait(timeout=5)` pour limiter l’attente. Le champ `status` indique si elle tourne encore (`running`).");
+            .then_some("[termorcharness] Use `job.wait()` to wait for a command to end, or `job.wait(timeout=5)` to wait less. Its `status` field says whether it is still running (`running`).");
         task.rlm.job_wait_noticed |= wait_note.is_some();
         for note in cell_images
             .note()
@@ -283,6 +283,10 @@ pub(super) fn engine_output(
     values: &SecretValues,
 ) -> (Value, Held) {
     let mut value = serde_json::to_value(outcome).unwrap_or(Value::Null);
+    // Why a stuck kernel was killed is for the journal (`kernel.result`), not the model.
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("killed");
+    }
     value["stdout"] = json!(output);
     value["stateLost"] = json!(state_lost);
     let cleaned = values.sanitize_value(&mut value);

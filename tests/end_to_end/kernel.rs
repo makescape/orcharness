@@ -139,6 +139,54 @@ fn kernel_keeps_python_state_and_reports_errors_and_output() {
     );
 }
 
+/// A command run without capture shows its output and errors in the cell's result, in
+/// order with the cell's prints: before, its stdout went to /dev/null and its stderr to the
+/// harness's diagnostic pipe, and a failed `git checkout` looked like a silent success.
+#[cfg(unix)]
+#[test]
+fn a_child_process_output_reaches_the_cell_result_in_order() {
+    let Some(python) = python() else { return };
+    let env = sandbox(python, Duration::from_secs(20));
+    let mut kernel = KernelSupervisor::new(env.config.clone());
+    kernel.ensure_started().unwrap();
+    let mut out = Recorder::default();
+    let ran = kernel
+        .exec(
+            "import os, subprocess\nprint('before')\n\
+             subprocess.run('echo outside; echo err >&2; false', shell=True)\n\
+             os.system('echo system')\nprint('after', end='')",
+            &mut out,
+        )
+        .unwrap();
+    assert_eq!(ran.status, Outcome::Ok, "{:?}", ran.error);
+    assert_eq!(out.stdout, "before\noutside\nsystem\nafter");
+    assert_eq!(out.stderr, "err\n");
+    // Captured output stays the caller's, as before.
+    let mut captured = Recorder::default();
+    let value = kernel
+        .exec(
+            "subprocess.run(['echo', 'kept'], capture_output=True, text=True).stdout",
+            &mut captured,
+        )
+        .unwrap();
+    assert_eq!(value.value.as_deref(), Some("'kept\\n'"));
+    assert_eq!(captured.stdout, "");
+    // The kernel's own fatal error still reaches the harness.
+    let crash = kernel
+        .exec("import ctypes\nctypes.string_at(0)", &mut out)
+        .unwrap();
+    assert_eq!(crash.status, Outcome::Crashed);
+    assert!(
+        crash
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Fatal Python error"),
+        "{:?}",
+        crash.error
+    );
+}
+
 #[test]
 fn sandbox_allows_the_worktree_only_and_blocks_home_tmp_and_network() {
     let Some(python) = python() else { return };
@@ -260,6 +308,33 @@ fn runaway_cells_are_interrupted_then_killed_and_state_loss_is_reported() {
     let gone = kernel.exec("kept", &mut out).unwrap();
     assert_eq!(gone.status, Outcome::Error);
     assert!(gone.error.unwrap().contains("NameError"));
+}
+
+/// A kernel killed after ignoring the interrupt says why, for the journal: whether the
+/// interrupt was raised in the cell, and the end of its stderr. Two ways a cell outlives the
+/// interrupt, reproduced: a long C call that holds the interpreter (a `re` match that
+/// backtracks, as in a bench run comparing random patterns), where it is never raised, and
+/// a `KeyboardInterrupt` raised in a `__del__`, which Python only prints.
+#[test]
+fn a_killed_kernel_says_whether_the_interrupt_was_raised() {
+    let Some(python) = python() else { return };
+    let env = sandbox(python, Duration::from_secs(1));
+    let mut kernel = KernelSupervisor::new(env.config.clone());
+    for (code, raised) in [
+        ("import re\nre.match(r'(a+)+$', 'a' * 40 + 'b')", false),
+        (
+            "import time\nclass Slow:\n    def __del__(self):\n        time.sleep(0.3)\nwhile True:\n    Slow()",
+            true,
+        ),
+    ] {
+        kernel.ensure_started().unwrap();
+        let outcome = kernel.exec(code, &mut Recorder::default()).unwrap();
+        assert_eq!(outcome.status, Outcome::TimedOut, "{code}");
+        let killed = outcome.killed.expect("a kill says why");
+        assert_eq!(killed.interrupt_raised, raised, "{code}: {killed:?}");
+        // Journal only: the model reads the outcome without it.
+        assert!(serde_json::to_value(&killed).unwrap()["stderrTail"].is_string());
+    }
 }
 
 #[test]

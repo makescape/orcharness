@@ -1,7 +1,7 @@
 //! What Claude Code says during a turn, turned into engine steps.
 use super::usage::{
-    merge_request, merge_stream_delta, request_tokens, request_usage, session_total, turn_tokens,
-    usage_total,
+    ended_request, merge_request, merge_stream_delta, request_tokens, request_usage, session_total,
+    turn_tokens, usage_total,
 };
 use super::{is_ours, ClaudeEngine, DELEGATE_ID, NOT_LOGGED_IN};
 use crate::Mode;
@@ -61,6 +61,12 @@ pub(super) fn fresh_output(message: &Value) -> bool {
         }
 }
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64)
+}
+
 pub(super) fn was_interrupted(message: &Value) -> bool {
     matches!(
         message["terminal_reason"].as_str(),
@@ -93,6 +99,30 @@ impl ClaudeEngine {
             .entry(id.to_owned())
             .and_modify(|known| merge_request(known, &tokens))
             .or_insert(tokens);
+    }
+
+    /// The streamed request whose stream ended (or was cut): journaled now, with its
+    /// output, and its usage announced, so that a `budget.usage` never adds one request's
+    /// output to the next one's cache.
+    fn end_streamed_request(&mut self) {
+        let Some(id) = self.streaming_request.take() else {
+            return;
+        };
+        let (Some((started_ms, model)), Some(usage)) =
+            (self.streamed_requests.get(&id), self.request_usage.get(&id))
+        else {
+            return;
+        };
+        if usage.total() == 0 || !self.requests.insert(id.clone()) {
+            return;
+        }
+        let payload = ended_request(&id, model, *started_ms, usage);
+        self.steps.push_back(EngineStep::Event {
+            kind: "claude.request".into(),
+            payload,
+        });
+        self.steps
+            .push_back(EngineStep::Usage(self.announced_usage()));
     }
 
     pub(super) fn handle(&mut self, message: Value, interrupting: bool) -> Result<(), EngineError> {
@@ -197,7 +227,9 @@ impl ClaudeEngine {
                     request_tokens(&message).map(|(id, tokens)| self.observe_usage(id, tokens));
                 if let Some(payload) = request_usage(&message) {
                     let id = payload["id"].as_str().unwrap_or_default().to_owned();
-                    if self.requests.insert(id) {
+                    // A streamed request is journaled when its stream ends.
+                    let streamed = self.streaming_request.as_deref() == Some(id.as_str());
+                    if !streamed && self.requests.insert(id) {
                         self.steps.push_back(EngineStep::Event {
                             kind: "claude.request".into(),
                             payload,
@@ -269,9 +301,14 @@ impl ClaudeEngine {
                 let event = &message["event"];
                 match event["type"].as_str() {
                     Some("message_start") => {
+                        self.end_streamed_request();
                         self.awaiting_answer = self.config.mode == Mode::Termorcharness;
                         self.streaming_request = event["message"]["id"].as_str().map(str::to_owned);
                         if let Some((id, tokens)) = request_tokens(event) {
+                            let model = event["message"]["model"].clone();
+                            self.streamed_requests
+                                .entry(id.to_owned())
+                                .or_insert((now_ms(), model));
                             self.observe_usage(id, tokens);
                         }
                     }
@@ -310,7 +347,7 @@ impl ClaudeEngine {
                         }
                     }
                     Some("message_stop") => {
-                        self.streaming_request = None;
+                        self.end_streamed_request();
                         self.awaiting_answer = false;
                     }
                     _ => {}
@@ -412,6 +449,8 @@ impl ClaudeEngine {
             }
             Some("result") => {
                 self.deadline = None;
+                // A stream the turn's end cut: its request is still journaled.
+                self.end_streamed_request();
                 let permission_denials = message["permission_denials"].as_array();
                 // The advisory frame includes the classifier's message. The result
                 // also books denials whose advisory frame can be lost.
