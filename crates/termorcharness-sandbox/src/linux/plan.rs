@@ -16,6 +16,12 @@ pub(crate) const PROBE_LOOPBACK: &str = "--probe-loopback";
 pub(crate) const PROBE_LANDLOCK_ONLY: &str = "--probe-landlock-only";
 /// First argument of a plan run without namespaces (`landlock_only`).
 const LANDLOCK_ONLY: &str = "--landlock-only";
+/// First argument of a plan run through bubblewrap (`bwrap`): the outer launcher's.
+const VIA_BWRAP: &str = "--via-bwrap";
+/// First argument of the inner launcher run by bwrap: the pipe it reports on (`bwrap`).
+pub(crate) const STATUS_FD: &str = "--status-fd";
+/// Right after [`STATUS_FD`] and its value only: the caller ignored SIGCHLD.
+pub(crate) const SIGCHLD_IGNORED: &str = "--sigchld-ignored";
 
 /// A profile once resolved by the parent: absolute paths without links, the
 /// protected paths kept only when they exist beneath a writable root.
@@ -45,6 +51,13 @@ pub(crate) struct Plan {
     /// caller's namespaces (`landlock_only`): the fallback of a machine that
     /// refuses unprivileged user namespaces, and the bench container's.
     pub landlock_only: bool,
+    /// Run through bubblewrap (`bwrap`), where only bwrap may make a user namespace.
+    pub via_bwrap: bool,
+    /// The inner launcher's report to the outer one, through bwrap (`bwrap::Report`).
+    pub status_fd: Option<i32>,
+    /// With `status_fd`: the outer launcher's caller ignored SIGCHLD, which the
+    /// outer one reset before bwrap (`run::reset_sigchld`); the program gets it back.
+    pub sigchld_ignored: bool,
 }
 
 // Parsed once per launcher: the size of a plan does not matter.
@@ -55,6 +68,8 @@ pub(crate) enum Request {
     ProbeLoopback,
     ProbeLandlockOnly,
     Run(Plan),
+    /// A plan's own arguments, run by the inner launcher through bwrap.
+    ViaBwrap(Vec<OsString>),
 }
 
 fn services_name(services: Services) -> &'static str {
@@ -83,6 +98,9 @@ impl Plan {
             program: PathBuf::new(),
             args: Vec::new(),
             landlock_only: false,
+            via_bwrap: false,
+            status_fd: None,
+            sigchld_ignored: false,
         }
     }
 
@@ -92,6 +110,14 @@ impl Plan {
         let mut args = Vec::new();
         if self.landlock_only {
             args.push(LANDLOCK_ONLY.into());
+        } else if self.via_bwrap {
+            args.push(VIA_BWRAP.into());
+        } else if let Some(fd) = self.status_fd {
+            args.push(STATUS_FD.into());
+            args.push(fd.to_string().into());
+            if self.sigchld_ignored {
+                args.push(SIGCHLD_IGNORED.into());
+            }
         }
         for (flag, paths) in [
             ("--write", &self.writable),
@@ -143,6 +169,38 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Request,
             plan.landlock_only = true;
             first = false;
             continue;
+        }
+        // The rest is checked here, and again by the inner launcher that runs it.
+        if first && flag == OsStr::new(VIA_BWRAP) {
+            let rest: Vec<OsString> = args.collect();
+            return match parse(rest.clone())? {
+                Request::Run(plan) if !plan.landlock_only && plan.status_fd.is_none() => {
+                    Ok(Request::ViaBwrap(rest))
+                }
+                _ => Err(format!("{VIA_BWRAP} : plan attendu")),
+            };
+        }
+        if first && flag == OsStr::new(STATUS_FD) {
+            let fd = args.next().and_then(|fd| fd.to_str()?.parse().ok());
+            plan.status_fd = Some(
+                fd.filter(|fd| *fd > 2)
+                    .ok_or("descripteur de statut invalide")?,
+            );
+            let mut rest: Vec<OsString> = args.collect();
+            plan.sigchld_ignored = rest.first().is_some_and(|arg| arg == SIGCHLD_IGNORED);
+            if plan.sigchld_ignored {
+                rest.remove(0);
+            }
+            return match parse(rest)? {
+                Request::Run(inner) if !inner.landlock_only && inner.status_fd.is_none() => {
+                    Ok(Request::Run(Plan {
+                        status_fd: plan.status_fd,
+                        sigchld_ignored: plan.sigchld_ignored,
+                        ..inner
+                    }))
+                }
+                _ => Err(format!("{STATUS_FD} : plan attendu")),
+            };
         }
         first = false;
         if flag == OsStr::new("--") {
@@ -207,6 +265,9 @@ mod tests {
             // Arguments that look like the launcher's own stay the program's.
             args: vec!["--write".into(), "--".into(), "-I".into()],
             landlock_only: false,
+            via_bwrap: false,
+            status_fd: None,
+            sigchld_ignored: false,
         };
         // Flag off: no argument of `sandbox.linux_absent_guard` at all.
         let args = plan.to_args();
@@ -252,6 +313,9 @@ mod tests {
             program: "/usr/bin/python3".into(),
             args: vec!["--landlock-only".into()],
             landlock_only: true,
+            via_bwrap: false,
+            status_fd: None,
+            sigchld_ignored: false,
         };
         let args = plan.to_args();
         assert_eq!(args[0], OsString::from(LANDLOCK_ONLY));
@@ -261,6 +325,47 @@ mod tests {
         // Never anywhere but first: a program's own argument stays its own.
         let late = ["--write", "/w", "--landlock-only", "--", "/bin/true"].map(OsString::from);
         assert!(parse(late).is_err());
+    }
+
+    /// Through bwrap: the outer launcher's flag, then the inner one's pipe, each first
+    /// and around a whole plan; a program's own arguments stay its own.
+    #[test]
+    fn the_bwrap_launchers_take_a_whole_plan() {
+        let plan = Plan {
+            writable: vec!["/w".into()],
+            program: "/bin/sh".into(),
+            args: vec!["--via-bwrap".into(), "--status-fd".into()],
+            ..Plan::nothing(Services::None)
+        };
+        let outer = Plan {
+            via_bwrap: true,
+            ..plan.clone()
+        }
+        .to_args();
+        assert_eq!(outer[0], OsString::from(VIA_BWRAP));
+        assert_eq!(
+            parse(outer.clone()).unwrap(),
+            Request::ViaBwrap(outer[1..].to_vec())
+        );
+        for ignored in [false, true] {
+            let inner = Plan {
+                status_fd: Some(9),
+                sigchld_ignored: ignored,
+                ..plan.clone()
+            };
+            assert_eq!(parse(inner.to_args()).unwrap(), Request::Run(inner));
+        }
+        let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        for bad in [
+            &["--via-bwrap", "--landlock-only", "--", "/bin/true"][..],
+            &["--via-bwrap", "--status-fd", "9", "--", "/bin/true"],
+            &["--status-fd", "2", "--", "/bin/true"],
+            &["--status-fd", "9", "--via-bwrap", "--", "/bin/true"],
+            &["--write", "/w", "--via-bwrap", "--", "/bin/true"],
+            &["--sigchld-ignored", "--", "/bin/true"],
+        ] {
+            assert!(parse(args(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
