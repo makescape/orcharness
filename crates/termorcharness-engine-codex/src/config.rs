@@ -569,6 +569,7 @@ impl CodexConfig {
             json!({
                 "clientInfo": { "name": "termorcharness", "title": "termorcharness", "version": env!("CARGO_PKG_VERSION") },
                 "capabilities": {
+                    // Required by turn/start.collaborationMode, including Plan mode.
                     "experimentalApi": true,
                     "optOutNotificationMethods": ["remoteControl/status/changed", "skills/changed", "app/list/updated"],
                 },

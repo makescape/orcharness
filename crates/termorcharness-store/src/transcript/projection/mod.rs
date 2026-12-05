@@ -696,6 +696,7 @@ mod tests {
             .map(|e| {
                 let kind = match &e.content[0] {
                     Block::Text { .. } => "text",
+                    Block::Plan { .. } => "plan",
                     Block::Reasoning { .. } => "reasoning",
                     Block::ToolUse { .. } => "tool_use",
                     Block::ToolResult { status, .. } => status.as_str(),

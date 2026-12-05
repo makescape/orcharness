@@ -71,6 +71,10 @@ impl Turn {
             "mail.wake" if p["reason"] == "question" => vec![emit.notice("Réveil : un travailleur attend une réponse de contenu.".into())],
             "mail.wake" => vec![emit.notice("Réveil : des travailleurs ont terminé.".into())],
             "mail.wake_held" => vec![emit.notice("Réveil retenu : limite de 10 réveils en 30 minutes. Les nouvelles seront livrées avec ton prochain message.".into())],
+            "engine.plan" => vec![emit.entry(
+                Role::Assistant,
+                vec![Block::Plan { text: str_of(p, "text").into() }],
+            )],
             "engine.message" => {
                 let mut entry = emit.text(Role::Assistant, str_of(p, "text"));
                 if p["source"] == "termorcharness.say" {

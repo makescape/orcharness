@@ -937,10 +937,11 @@ impl HarnessHost {
     /// Refuses the waiting cards and stops the running cell, and the workers it started.
     pub fn interrupt(&self, task_id: &str) -> Result<bool, String> {
         let ready = self.ready_ref()?;
+        let interrupted = self.with_session(task_id, |s| s.interrupt());
         ready
             .approver
             .deny_task(task_id, "the user interrupted the task");
-        let interrupted = self.with_session(task_id, |s| s.interrupt())?;
+        let interrupted = interrupted?;
         self.stop_workers(task_id, "interrompu")?;
         Ok(interrupted)
     }
@@ -967,11 +968,12 @@ impl HarnessHost {
     /// and the coordinator reopened finds them in its journal.
     pub fn close(&self, task_id: &str) -> Result<(), String> {
         let ready = self.ready_ref()?;
-        ready.approver.deny_task(task_id, "the task was closed");
-        self.with_session(task_id, |s| {
+        let closed = self.with_session(task_id, |s| {
             s.interrupt();
             s.close();
-        })
+        });
+        ready.approver.deny_task(task_id, "the task was closed");
+        closed
     }
 
     /// Stops the task if it runs, then removes all of it. A request the engine
@@ -1025,6 +1027,16 @@ impl HarnessHost {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
         ready.approver.answer(card_id, answer)
+    }
+
+    pub fn answer_question(
+        &self,
+        id: &str,
+        answers: termorcharness_core::questions::QuestionAnswers,
+    ) -> Result<(), String> {
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        ready.approver.answer_question(id, answers)
     }
 }
 

@@ -398,6 +398,15 @@ pub enum EngineStep {
     Say {
         text: String,
     },
+    /// A completed plan, optionally awaiting an acknowledgement to the engine's tool.
+    Plan {
+        text: String,
+        tool_id: Option<String>,
+    },
+    Question {
+        id: String,
+        questions: Vec<crate::questions::Question>,
+    },
     /// A piece of text as the model writes it. A preview for the window: it is
     /// not journaled, the `Say` or the reasoning `Event` that follows is.
     Delta {

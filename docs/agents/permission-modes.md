@@ -12,11 +12,15 @@ A session has a mode, chosen at creation and changeable later: `PermissionMode` 
 journaled in `task.created` then `task.mode_changed`, and read on resume. **Plan** (`plan`): read-only kernel
 (`read_only`, the worktree changes from `writable` to `readable` in the profile), `tool:run_code` without a card,
 and `fs.write` and [web HostCalls](web-access.md) refused. The mode is also sent to the engine (`Engine::set_mode`):
-`collaborationMode` on `turn/start` for Codex, `set_permission_mode` for Claude, which then requests `can_use_tool` for
-our tools, which are accepted. Claude Code with our tools (`Mode::Termorcharness`) gets `default`, never its own `plan`:
-that mode tells the model to write a plan file and call `ExitPlanMode` and `AskUserQuestion`, tools it does not have
-here, so the model answered that it could neither write its plan nor leave the mode (DEV-TOAUTH-14). Native Claude
-Code keeps its own `plan`. **Ask** (`ask`, the default for the harness and CLI): policy as is, sandboxed kernel.
+`collaborationMode` on `turn/start` for Codex and `set_permission_mode` for Claude. Codex uses its own Plan mode and
+sends the final plan as a completed plan item. Claude with the SDK bridge uses `KernelPlan` (wire mode `default`);
+Claude Code's own Plan mode expects a plan file and an `ExitPlanMode` call. The bridge offers `propose_plan` alongside
+`run_code` in Plan, with input `{ "plan": "<Markdown>" }`. It shows the plan and asks the model to end its turn. The
+Claude SDK Plan prompt tells the model to ask through `AskUserQuestion` and deliver the plan with `propose_plan`.
+Native Claude Code keeps its own Plan mode. The direct `claude -p` kernel path uses the generic Plan instructions.
+Interactive engine questions can be asked in any permission mode, including Full access, and use the separate
+[question RPC](termorcharnessd-daemon.md#interactive-questions) without affecting authorization.
+**Ask** (`ask`, the default for the harness and CLI): policy as is, sandboxed kernel.
 **Auto** (`auto`): the harness waives its routine `tool:run_code` card and keeps the kernel sandboxed. As in Claude Code's
 auto mode, a clean `web.fetch` or `web.search` and a write to `Cargo.lock` or `bun.lock` (`AUTO_WRITTEN`) run without a
 card (05/12/2026). So does an `mcp.call` to a tool its server listed with `annotations.readOnlyHint: true`. The hint

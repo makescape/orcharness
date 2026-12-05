@@ -14,7 +14,7 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     // of ALLOWED_CODE_MODE_TOOLS and nothing else.
     "functions.exec",
     "functions.wait",
-    // Answered with an empty answer by the engine (`item/tool/requestUserInput`).
+    // Interactive input is relayed by the engine (`item/tool/requestUserInput`).
     "functions.request_user_input",
     "functions.request_user_input_async",
 ];

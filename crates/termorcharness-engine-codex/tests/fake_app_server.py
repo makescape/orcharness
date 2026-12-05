@@ -213,6 +213,20 @@ def run_turn(thread_id, turn_id, prompt):
               "turn": {"id": turn_id, "status": "completed", "items": []}}})
         return
     mode = os.environ.get("FAKE_TURN", "tool")
+    if mode == "plan":
+        context = {"threadId": thread_id, "turnId": turn_id}
+        options = [{"label": label, "description": label} for label in ("Fast", "Thorough", "Other")]
+        question = {"id": "strategy", "header": "Strategy", "question": "Which strategy?", "options": options}
+        secret = {"id": "hidden", "header": "Hidden", "question": "Secret text", "isSecret": True, "options": options}
+        log({"secret_answer": ask(91, "item/tool/requestUserInput", {**context, "questions": [secret]})})
+        log({"question_answer": ask("question-1", "item/tool/requestUserInput", {
+            **context, "questions": [secret, question]})})
+        send({"method": "item/plan/delta", "params": {**context, "itemId": "p1", "delta": "# Preview"}})
+        send({"method": "item/completed", "params": {
+            **context, "item": {"type": "plan", "id": "p1", "text": "# Final plan"}}})
+        send({"method": "turn/completed", "params": {
+            "threadId": thread_id, "turn": {"id": turn_id, "status": "completed", "items": []}}})
+        return
     if mode == "settle-cumulative":
         send_usage(thread_id, turn_id, 12, 3, 12, 3)
         send_usage(thread_id, turn_id, 12, 3, 12, 3)
@@ -451,7 +465,10 @@ def main():
             tools_sent = False
             threads_started += 1
             current_thread = f"T{threads_started}"
-            send({"id": request_id, "result": {"thread": {"id": current_thread}}})
+            result = {"thread": {"id": current_thread}}
+            if os.environ.get("FAKE_TURN") == "plan":
+                result["model"] = "codex-fake"
+            send({"id": request_id, "result": result})
         elif method == "turn/start":
             strict = os.environ.get("FAKE_STRICT") == "1"
             if strict and pending_requests():

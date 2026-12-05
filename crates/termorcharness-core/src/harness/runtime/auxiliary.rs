@@ -255,6 +255,16 @@ impl Harness {
                             return Err(EngineError("résumé au-delà de 8000 jetons".into()).into());
                         }
                     }
+                    EngineStep::Question { id, .. }
+                    | EngineStep::Plan {
+                        tool_id: Some(id), ..
+                    } => {
+                        last = Some(ToolResult::Denied {
+                            id,
+                            reason: "Interactive tools are unavailable in this run.".into(),
+                        });
+                    }
+                    EngineStep::Plan { tool_id: None, .. } => {}
                     EngineStep::Delta { .. } | EngineStep::ToolRefused { .. } => {}
                     EngineStep::Event { kind, payload } => {
                         self.record(

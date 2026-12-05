@@ -3,7 +3,7 @@
 ## Text streaming
 
 Text appears while the model writes it: `EngineStep::Delta` (`stream_event` via `--include-partial-messages` for Claude,
-`item/agentMessage/delta` and `item/reasoning/summaryTextDelta` for Codex), `EventSink::delta`, `Update::Delta`. This is the
+`item/agentMessage/delta`, `item/plan/delta` and `item/reasoning/summaryTextDelta` for Codex), `EventSink::delta`, `Update::Delta`. This is the
 only exception to "nothing reaches the window before the journal": a delta is never journaled; the following entry replaces
 it (`settled`, `harness-runs.ts`). A delta is masked as a stream before `EventSink::delta` (known values and known formats, each
 stream's end held back while it may be the start of a secret, bounded): see "Live deltas" in [taint.md](taint.md). What
@@ -12,3 +12,11 @@ instructions (`INSTRUCTIONS`) prohibit em dashes in responses (request from 06/1
 mode notes, rules block, refusals) never puts "termorcharness" and "sandbox" in the same sentence (DEV-ESC-60, tested by
 `termorcharness_beside_sandbox`): it says an isolated kernel, without the product name; bench prompts (container, native) stay as
 they are so measurements remain comparable.
+
+
+## Plans
+
+A completed Codex plan item or Claude SDK `propose_plan` call commits `engine.plan` with `{ "text": "<Markdown>" }`.
+The projector emits one assistant entry with `{ "type": "plan", "text": "<Markdown>" }` in its content, both live
+and in the stored transcript. The Codex plan item supplies the final text. Its existing text deltas remain
+previews and are never saved as plan content.

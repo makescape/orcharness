@@ -4,18 +4,27 @@ use super::hub::{Hub, Update};
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use termorcharness_core::permissions::{Answer, Approver, Card, Decision, Scope};
+
+use termorcharness_core::questions::{QuestionAnswers, QuestionRequest};
 
 struct Pending {
     card: Card,
     reply: Sender<Answer>,
 }
 
+struct PendingQuestion {
+    request: QuestionRequest,
+    reply: Sender<QuestionAnswers>,
+    deadline: Instant,
+}
+
 pub struct UiApprover {
     hub: Arc<Hub>,
     timeout: Duration,
     pending: Mutex<HashMap<String, Pending>>,
+    questions: Mutex<HashMap<String, PendingQuestion>>,
 }
 
 impl UiApprover {
@@ -24,6 +33,7 @@ impl UiApprover {
             hub,
             timeout,
             pending: Mutex::default(),
+            questions: Mutex::default(),
         }
     }
 
@@ -50,7 +60,60 @@ impl UiApprover {
         Ok(())
     }
 
-    /// Refuses every card of the task (interrupt, closing).
+    fn questions(&self) -> MutexGuard<'_, HashMap<String, PendingQuestion>> {
+        self.questions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn waiting_questions(&self) -> Vec<QuestionRequest> {
+        let now = Instant::now();
+        let mut questions: Vec<_> = self
+            .questions()
+            .values()
+            .filter(|p| p.deadline > now)
+            .map(|p| p.request.clone())
+            .collect();
+        questions.sort_by(|a, b| a.id.cmp(&b.id));
+        questions
+    }
+
+    pub fn answer_question(&self, id: &str, answers: QuestionAnswers) -> Result<(), String> {
+        let mut pending = self.questions();
+        let unknown = || format!("question {id} déjà traitée ou inconnue");
+        let question = pending
+            .get(id)
+            .filter(|question| question.deadline > Instant::now())
+            .ok_or_else(unknown)?;
+        for (key, values) in &answers {
+            let item = question
+                .request
+                .questions
+                .iter()
+                .find(|item| item.id == *key)
+                .ok_or_else(|| format!("identifiant de question inconnu : {key}"))?;
+            let max = if item.multi_select { 4 } else { 1 };
+            if !(1..=max).contains(&values.len()) {
+                return Err(format!(
+                    "nombre de réponses invalide pour la question {key}"
+                ));
+            }
+            if values
+                .iter()
+                .any(|value| value.chars().take(2001).count() > 2000)
+            {
+                return Err(format!(
+                    "réponse de plus de 2 000 caractères pour la question {key}"
+                ));
+            }
+        }
+        let question = pending
+            .remove(id)
+            .expect("pending question checked under lock");
+        question.reply.send(answers).map_err(|_| unknown())
+    }
+
+    /// Refuses the cards and dismisses the questions of the task (interrupt, closing).
     pub fn deny_task(&self, task_id: &str, reason: &str) {
         let ids: Vec<String> = self
             .pending()
@@ -61,6 +124,13 @@ impl UiApprover {
         for id in ids {
             let _ = self.answer(&id, deny(reason));
         }
+        self.questions().retain(|_, pending| {
+            if pending.request.task_id != task_id {
+                return true;
+            }
+            let _ = pending.reply.send(QuestionAnswers::new());
+            false
+        });
     }
 }
 
@@ -97,6 +167,49 @@ impl Approver for UiApprover {
             card_id: card.id.clone(),
         });
         answer
+    }
+
+    fn ask(&self, request: &QuestionRequest, cancelled: &dyn Fn() -> bool) -> QuestionAnswers {
+        let (reply, answers) = mpsc::channel();
+        let deadline = Instant::now() + self.timeout;
+        {
+            let mut pending = self.questions();
+            if cancelled() {
+                return QuestionAnswers::new();
+            }
+            pending.insert(
+                request.id.clone(),
+                PendingQuestion {
+                    request: request.clone(),
+                    reply,
+                    deadline,
+                },
+            );
+        }
+        self.hub.send(Update::Question {
+            question: request.clone(),
+        });
+        let answers = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if cancelled() || remaining.is_zero() {
+                break QuestionAnswers::new();
+            }
+            match answers.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                Ok(answers) => break answers,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break QuestionAnswers::new(),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        };
+        self.questions().remove(&request.id);
+        self.hub.send(Update::QuestionClosed {
+            task_id: request.task_id.clone(),
+            question_id: request.id.clone(),
+        });
+        if cancelled() {
+            QuestionAnswers::new()
+        } else {
+            answers
+        }
     }
 }
 
@@ -179,5 +292,85 @@ mod tests {
             turn.join().unwrap().decision,
             Decision::Deny { reason } if reason == "task closed"
         ));
+    }
+
+    fn question() -> QuestionRequest {
+        serde_json::from_value(json!({
+            "id": "q1", "taskId": "t1", "turn": 1,
+            "questions": [{"id": "0", "header": "Place", "question": "Where?", "multiSelect": false,
+                "options": [{"label": "Here", "description": "Stay"}, {"label": "There", "description": "Go"}]}]
+        })).unwrap()
+    }
+
+    #[test]
+    fn a_question_is_pending_until_the_answer_and_emits_both_updates() {
+        let hub = Arc::new(Hub::default());
+        let (send, receive) = mpsc::channel();
+        hub.subscribe(move |update| send.send(serde_json::to_value(update).unwrap()).is_ok());
+        let approver = Arc::new(UiApprover::new(hub, Duration::from_secs(5)));
+        let request = question();
+        let turn = {
+            let approver = Arc::clone(&approver);
+            let request = request.clone();
+            thread::spawn(move || approver.ask(&request, &|| false))
+        };
+        assert_eq!(
+            receive.recv_timeout(Duration::from_secs(1)).unwrap(),
+            json!({"type": "question", "question": request})
+        );
+        assert_eq!(approver.waiting_questions(), [request]);
+        assert!(approver.waiting().is_empty());
+        let answer = [("0".into(), vec!["Somewhere else".into()])].into();
+        approver.answer_question("q1", answer).unwrap();
+        assert_eq!(turn.join().unwrap()["0"], ["Somewhere else"]);
+        assert_eq!(
+            receive.recv_timeout(Duration::from_secs(1)).unwrap(),
+            json!({"type": "questionClosed", "taskId": "t1", "questionId": "q1"})
+        );
+        assert!(approver.waiting_questions().is_empty());
+        assert!(approver
+            .answer_question("q1", QuestionAnswers::new())
+            .is_err());
+    }
+
+    #[test]
+    fn an_unanswered_question_times_out_and_closes() {
+        let hub = Arc::new(Hub::default());
+        let (send, receive) = mpsc::channel();
+        hub.subscribe(move |update| send.send(update).is_ok());
+        let approver = UiApprover::new(hub, Duration::from_millis(20));
+        assert!(approver.ask(&question(), &|| false).is_empty());
+        assert!(approver.waiting_questions().is_empty());
+        assert!(matches!(
+            receive.try_recv().unwrap(),
+            Update::Question { .. }
+        ));
+        assert!(
+            matches!(receive.try_recv().unwrap(), Update::QuestionClosed { question_id, .. } if question_id == "q1")
+        );
+    }
+
+    #[test]
+    fn closing_a_task_dismisses_its_waiting_question() {
+        let hub = Arc::new(Hub::default());
+        let (send, receive) = mpsc::channel();
+        hub.subscribe(move |update| send.send(update).is_ok());
+        let approver = Arc::new(UiApprover::new(hub, Duration::from_secs(5)));
+        let turn = {
+            let approver = Arc::clone(&approver);
+            thread::spawn(move || approver.ask(&question(), &|| false))
+        };
+        assert!(matches!(
+            receive.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Update::Question { .. }
+        ));
+        approver.deny_task("t2", "other task");
+        assert_eq!(approver.waiting_questions().len(), 1);
+        approver.deny_task("t1", "task closed");
+        assert!(matches!(
+            receive.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Update::QuestionClosed { .. }
+        ));
+        assert!(turn.join().unwrap().is_empty());
     }
 }

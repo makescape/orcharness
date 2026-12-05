@@ -108,6 +108,17 @@ fn contract() -> String {
     declare::<session::AttachmentInput>(&cfg, &mut out);
     declare::<session::ImageInput>(&cfg, &mut out);
 
+    section(&mut out, "questions and plans");
+    declare::<session::AnswerQuestion>(&cfg, &mut out);
+    // The host and store own their outgoing stream and transcript types.
+    out.push_str(concat!(
+        "export type QuestionOption = { label: string, description: string };\n\n",
+        "export type Question = { id: string, header: string, question: string, multiSelect: boolean, options: QuestionOption[] };\n\n",
+        "export type QuestionRequest = { id: string, taskId: string, turn: number, questions: Question[] };\n\n",
+        "export type QuestionUpdate = { type: \"question\", question: QuestionRequest } | { type: \"questionClosed\", taskId: string, questionId: string };\n\n",
+        "export type PlanBlock = { type: \"plan\", text: string };\n\n",
+    ));
+
     section(&mut out, "files");
     declare::<files::TaskFile>(&cfg, &mut out);
     declare::<files::Kind>(&cfg, &mut out);

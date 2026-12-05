@@ -530,6 +530,10 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             let call: TaskCall = args(params)?;
             json(host.delete(&task_id(&call.task_id)?)?)
         }
+        "harness_answer_question" => {
+            let call: termorcharness_rpc::session::AnswerQuestion = args(params)?;
+            json(host.answer_question(&call.question_id, call.answers)?)
+        }
         "harness_answer" => {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -1087,6 +1091,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_close"
         | "harness_delete"
         | "harness_answer"
+        | "harness_answer_question"
         | "harness_apply_changes"
         | "harness_restore_checkpoint"
         | "harness_fork_task" => sessions(host, method, params),
@@ -1701,11 +1706,68 @@ Body.
         assert_eq!(instances[0]["availability"]["state"], "ready");
     }
 
+    #[test]
+    fn rpc_validates_question_answers_without_consuming_the_pending_request() {
+        use termorcharness_core::permissions::Approver;
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().to_path_buf());
+        let ready = host.ready_ref().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        ready.hub.subscribe(move |update| send.send(update).is_ok());
+        let approver = ready.approver.clone();
+        let turn = std::thread::spawn(move || {
+            let request = serde_json::from_value(json!({
+                "id": "q1", "taskId": "desk-123", "turn": 1,
+                "questions": [
+                    {"id": "single", "header": "One", "question": "One?", "multiSelect": false,
+                     "options": [{"label": "A", "description": ""}, {"label": "B", "description": ""}]},
+                    {"id": "multiple", "header": "Many", "question": "Many?", "multiSelect": true,
+                     "options": [{"label": "A", "description": ""}, {"label": "B", "description": ""}]}
+                ]
+            })).unwrap();
+            approver.ask(&request, &|| false)
+        });
+        assert!(matches!(
+            receive
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            crate::hub::Update::Question { .. }
+        ));
+        let status = dispatch(&host, "harness_status", json!({})).unwrap();
+        assert_eq!(status["questionProtocol"], 1);
+        assert_eq!(status["rpcProtocol"], termorcharness_rpc::PROTOCOL_VERSION);
+        let snapshot = serde_json::to_value(host.subscribe(|_| true).unwrap()).unwrap();
+        assert_eq!(snapshot["questions"][0]["id"], "q1");
+        assert_eq!(snapshot["cards"], json!([]));
+        let answer = |params| dispatch(&host, "harness_answer_question", params);
+        assert!(answer(json!({"questionId": "unknown"}))
+            .unwrap_err()
+            .contains("inconnue"));
+        for invalid in [
+            json!({"unknown": ["A"]}),
+            json!({"single": []}),
+            json!({"single": ["A", "B"]}),
+            json!({"single": [1]}),
+            json!({"multiple": ["1", "2", "3", "4", "5"]}),
+            json!({"multiple": ["é".repeat(2001)]}),
+        ] {
+            assert!(
+                answer(json!({"questionId": "q1", "answers": invalid})).is_err(),
+                "{invalid}"
+            );
+        }
+        assert_eq!(answer(json!({"questionId": "q1"})).unwrap(), Value::Null);
+        assert!(turn.join().unwrap().is_empty());
+        assert!(answer(json!({"questionId": "q1"}))
+            .unwrap_err()
+            .contains("déjà traitée"));
+    }
+
     /// What termorcli calls: each method is in the table and reaches a handler, whatever
     /// its parameters (a refusal of them is not « méthode inconnue »).
     #[test]
     fn every_method_termorcli_calls_is_served() {
-        const TERMORCLI: [&str; 26] = [
+        const TERMORCLI: [&str; 27] = [
             "harness_status",
             "harness_engines",
             "harness_provider_instances",
@@ -1721,6 +1783,7 @@ Body.
             "harness_stop",
             "harness_interrupt",
             "harness_answer",
+            "harness_answer_question",
             "harness_close",
             "harness_delete",
             "harness_apply_changes",

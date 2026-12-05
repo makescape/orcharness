@@ -106,6 +106,7 @@ pub const METHODS: &[Method] = &[
     reads("harness_close"),
     works("harness_delete"),
     works("harness_answer"),
+    works("harness_answer_question"),
     works("harness_apply_changes"),
     // Rewrite the folder of a task, or make a new one from a checkpoint (DEV-ESC-81).
     works("harness_restore_checkpoint"),
@@ -255,6 +256,7 @@ mod tests {
             "harness_goal_control",
             "harness_plan_control",
             "harness_answer",
+            "harness_answer_question",
             "harness_delete",
             "harness_apply_changes",
             "harness_restore_checkpoint",

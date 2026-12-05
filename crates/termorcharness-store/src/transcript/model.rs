@@ -25,6 +25,9 @@ pub enum Block {
     Text {
         text: String,
     },
+    Plan {
+        text: String,
+    },
     Reasoning {
         text: String,
     },

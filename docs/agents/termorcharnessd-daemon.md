@@ -29,3 +29,30 @@ Tested by `tests/rpc_protocol_flag.rs` (alone, after `--termorcharnessd`, after 
 - `server_shutdown` cancels managed Python preparation and waits up to two seconds for cleanup before replying. On Unix this kills the installer's process group and reaps its child. On Windows the launcher closes the installer's job object. The daemon keeps running if a session is working or cleanup times out. On success it flushes the reply and exits 0. `harness_factory_reset` stays refused on Windows, as in every Windows build.
 
 Verified on Windows 11 on 30/11/2026 by `tests/termorcharnessd_stdio.rs` (calls and errors, end at stdin's end, shutdown, second daemon refused) and by hand: `harness_status` reports `sandbox: appcontainer`. **Not verified**: a real turn with a model through `--stdio` on Windows, and the death of kernels and engines when the daemon is killed there (the Unix test of the socket daemon covers it on macOS and Linux only).
+
+
+## Interactive questions
+
+`harness_status.questionProtocol` is `1`. The RPC version stays the same. A client gets pending `questions` beside
+`cards` in the `subscribe` reply. As an engine asks for input, the host sends:
+
+```json
+{"type":"question","question":{"id":"question-12","taskId":"desk-example","turn":1,"questions":[{"id":"0","header":"Checks","question":"Which checks?","multiSelect":false,"options":[{"label":"Unit","description":"Run unit tests"},{"label":"Integration","description":"Run integration tests"}]}]}}
+```
+
+A request contains one to four questions, each with two to four options. The client adds the free-text choice.
+Claude question IDs are zero-based index strings. Codex uses its own IDs, with indices substituted if the IDs
+require masking. Codex secret questions receive no answer. The separate Codex web search thread still refuses
+interactive requests. Claude's `AskUserQuestion` is available through the SDK bridge in every permission mode.
+Auxiliary runs, sub-agents and approvers without an interactive question handler dismiss questions.
+
+Call `harness_answer_question` with `{"questionId":"question-12","answers":{"0":["Unit"]}}`. Answers may be option
+labels or free text, up to 2,000 characters per string. Each provided key must name a question in the request.
+A single-select takes one string and a multi-select takes one to four. An absent or empty answers map dismisses
+the request. Invalid answers leave the question waiting. An unknown or closed request ID returns an error.
+
+Resolution, timeout, interruption or task closure produces
+`{"type":"questionClosed","taskId":"desk-example","questionId":"question-12"}`. The host uses the card timeout
+and records `question.asked` and `question.answered` or `question.unanswered` with the turn.
+Questions create no permission card, grant, scope or policy entry. See [streaming](streaming.md#plans) for how
+completed plans reach the transcript.
