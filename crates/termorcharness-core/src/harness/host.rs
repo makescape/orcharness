@@ -628,6 +628,15 @@ impl TurnHandler<'_> {
                 true,
                 false,
             )
+        } else if method == "fs.write" {
+            self.harness.authorize_write(
+                &self.task_id,
+                self.turn,
+                self.mode,
+                self.taint.sources(),
+                request,
+                &self.worktree,
+            )
         } else if method == "mcp.call" {
             // From the server's own listing, never from the call. Only Auto uses it:
             // asking a server for it in another mode would start it for nothing.

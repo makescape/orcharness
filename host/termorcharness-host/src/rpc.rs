@@ -578,12 +578,24 @@ fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Strin
     match method {
         "harness_status" => json(host.status()),
         "harness_card_payload" => {
-            use termorcharness_rpc::session::{CardPayloadCall, CardPayloadView};
+            use termorcharness_core::permissions::CardWriteDiff;
+            use termorcharness_rpc::session::{
+                CardPayloadCall, CardPayloadView, CardWriteDiffView,
+            };
             let call: CardPayloadCall = args(params)?;
             let payload = host.ready_ref()?.approver.card_payload(&call.card_id)?;
             json(CardPayloadView {
                 payload: payload.payload,
                 truncated: payload.truncated,
+                write_diff: payload.write_diff.map(|diff| match diff {
+                    CardWriteDiff::Text { diff, truncated } => {
+                        CardWriteDiffView::Text { diff, truncated }
+                    }
+                    CardWriteDiff::Binary => CardWriteDiffView::Binary,
+                    CardWriteDiff::Unavailable { truncated } => {
+                        CardWriteDiffView::Unavailable { truncated }
+                    }
+                }),
             })
         }
         "harness_sessions" => {

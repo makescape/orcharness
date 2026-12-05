@@ -46,7 +46,32 @@ impl Harness {
         let grouping = Some(request.key());
         let exit = crate::taint::is_exit(&request);
         self.decide(
-            task_id, turn, mode, taint, request, grouping, exit, false, read_only,
+            task_id, turn, mode, taint, request, grouping, exit, false, read_only, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn authorize_write(
+        &self,
+        task_id: &str,
+        turn: u32,
+        mode: PermissionMode,
+        taint: &[TaintSource],
+        request: PermissionRequest,
+        worktree: &std::path::Path,
+    ) -> Result<Decision, HarnessError> {
+        let grouping = Some(request.key());
+        self.decide(
+            task_id,
+            turn,
+            mode,
+            taint,
+            request,
+            grouping,
+            false,
+            false,
+            false,
+            Some(worktree),
         )
     }
 
@@ -78,6 +103,7 @@ impl Harness {
             exit,
             engine_prompt,
             false,
+            None,
         )
     }
 
@@ -94,6 +120,7 @@ impl Harness {
         exit: bool,
         engine_prompt: bool,
         read_only: bool,
+        write_root: Option<&std::path::Path>,
     ) -> Result<Decision, HarnessError> {
         let key = request.key();
         let tainted = !taint.is_empty() && exit;
@@ -163,7 +190,9 @@ impl Harness {
                     || summarize(kind, name, &full_input),
                     |reason| sanitize(&reason),
                 );
-                let payload = CardPayload::from_redacted(&full_input);
+                let mut payload = CardPayload::from_redacted(&full_input);
+                payload.write_diff =
+                    write_root.map(|root| super::write_diff::preview(root, input, &sanitize));
                 let card = Card {
                     id: format!("card-{}", self.next_card.fetch_add(1, Ordering::SeqCst) + 1),
                     task_id: task_id.into(),

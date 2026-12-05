@@ -94,6 +94,7 @@ impl HarnessHost {
                     question_protocol: 1,
                     approvals: termorcharness_rpc::session::ApprovalCapabilities {
                         card_payload_protocol: 1,
+                        card_write_diff_protocol: 1,
                     },
                     turn_edit_protocol: 1,
                     compaction_protocol: u32::from(cfg!(feature = "orchestration")),
@@ -125,6 +126,7 @@ impl HarnessHost {
                 question_protocol: 1,
                 approvals: termorcharness_rpc::session::ApprovalCapabilities {
                     card_payload_protocol: 1,
+                    card_write_diff_protocol: 1,
                 },
                 turn_edit_protocol: 1,
                 compaction_protocol: u32::from(cfg!(feature = "orchestration")),

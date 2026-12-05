@@ -240,7 +240,7 @@ name?: string, content: string, };
 
 // ---------- approvals ----------
 
-export type ApprovalCapabilities = { cardPayloadProtocol: number, };
+export type ApprovalCapabilities = { cardPayloadProtocol: number, cardWriteDiffProtocol: number, };
 
 export type CardPayloadCall = { cardId: string, };
 
@@ -248,7 +248,9 @@ export type CardPayloadView = {
 /**
  * JSON text, possibly a prefix when truncated.
  */
-payload: string, truncated: boolean, };
+payload: string, truncated: boolean, writeDiff: CardWriteDiffView | null, };
+
+export type CardWriteDiffView = { "status": "text", diff: string, truncated: boolean, } | { "status": "binary" } | { "status": "unavailable", truncated: boolean, };
 
 // ---------- questions and plans ----------
 

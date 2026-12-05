@@ -15,6 +15,17 @@ pub struct CardPayloadView {
     /// JSON text, possibly a prefix when truncated.
     pub payload: String,
     pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write_diff: Option<CardWriteDiffView>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CardWriteDiffView {
+    Text { diff: String, truncated: bool },
+    Binary,
+    Unavailable { truncated: bool },
 }
 
 #[derive(Debug, Serialize)]
@@ -22,6 +33,7 @@ pub struct CardPayloadView {
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalCapabilities {
     pub card_payload_protocol: u32,
+    pub card_write_diff_protocol: u32,
 }
 
 /// Life of a desktop task, as the window shows it.

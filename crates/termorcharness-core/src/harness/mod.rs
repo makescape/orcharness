@@ -84,6 +84,7 @@ mod trust;
 mod turn;
 pub mod usage_summary;
 mod workers;
+mod write_diff;
 
 pub use agents::{AgentDeadline, AgentSource};
 pub use apply::{last_applied, pending_apply, Applied};

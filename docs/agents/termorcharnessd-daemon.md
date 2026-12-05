@@ -38,6 +38,14 @@ Verified on Windows 11 on 30/11/2026 by `tests/termorcharnessd_stdio.rs` (calls 
 The payload is redacted JSON text, limited to 65,536 UTF-8 bytes. When `truncated` is true the
 payload is a prefix and may be incomplete JSON. An expired, answered or unknown card returns an error.
 
+`harness_status.cardWriteDiffProtocol` is `1`. A pending `host:fs.write` (including
+`termorcharness.write_file` in a cell) adds `writeDiff` to the same response. It is
+`{status:"text",diff:string,truncated:boolean}`, `{status:"binary"}`, or
+`{status:"unavailable",truncated:boolean}`. The unified diff compares the masked worktree file at card creation
+with the masked proposed text and is limited to 65,536 UTF-8 bytes. `diff` is empty when there is no visible
+change. A missing file is treated as new. NUL or non-UTF-8 marks an existing file as binary. Unreadable files
+produce `unavailable`, with `truncated:true` if either input exceeds 256 KiB. Other requests omit `writeDiff`.
+
 ## Interactive questions
 
 `harness_status.questionProtocol` is `1`. The RPC version stays the same. A client gets pending `questions` beside

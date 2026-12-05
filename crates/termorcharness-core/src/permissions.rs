@@ -330,6 +330,14 @@ impl From<Decision> for Answer {
 pub struct CardPayload {
     pub payload: String,
     pub truncated: bool,
+    pub write_diff: Option<CardWriteDiff>,
+}
+
+#[derive(Debug, Clone)]
+pub enum CardWriteDiff {
+    Text { diff: String, truncated: bool },
+    Binary,
+    Unavailable { truncated: bool },
 }
 
 impl CardPayload {
@@ -340,7 +348,11 @@ impl CardPayload {
         if truncated {
             payload.truncate(payload.floor_char_boundary(limit));
         }
-        Self { payload, truncated }
+        Self {
+            payload,
+            truncated,
+            write_diff: None,
+        }
     }
 }
 

@@ -191,7 +191,9 @@ rights. Two recent cases:
   stays unfixed ([engine programs](docs/agents/engine-programs.md)).
 
 The approval payload RPC serves only pending cards. It retains a bounded copy in memory after masking the
-whole input, before taking any preview or truncating the RPC response.
+whole input, before taking any preview or truncating the RPC response. The optional write preview reads only a
+bounded regular file beneath the worktree without following links and refuses hard links. The preview never writes
+or authorizes anything.
 
 ## Secrets
 
