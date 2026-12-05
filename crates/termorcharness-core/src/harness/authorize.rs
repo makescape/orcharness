@@ -30,6 +30,25 @@ impl Harness {
         self.authorize_grouped(task_id, turn, mode, taint, request, grouping, exit, false)
     }
 
+    /// [`Self::authorize`] for an `mcp.call`. `read_only`: its server listed the tool as
+    /// read-only ([`termorcharness_mcp::Hub::read_only`]), which Auto lets run without a
+    /// card unless the task is tainted ([`PermissionMode::apply_read_only_mcp`]).
+    pub(super) fn authorize_mcp_call(
+        &self,
+        task_id: &str,
+        turn: u32,
+        mode: PermissionMode,
+        taint: &[TaintSource],
+        request: PermissionRequest,
+        read_only: bool,
+    ) -> Result<Decision, HarnessError> {
+        let grouping = Some(request.key());
+        let exit = crate::taint::is_exit(&request);
+        self.decide(
+            task_id, turn, mode, taint, request, grouping, exit, false, read_only,
+        )
+    }
+
     /// `grouping`: what a turn or task grant covers. The policy still matches
     /// the request's key; a request whose reach cannot be named (`None`) is
     /// asked card by card, whatever the answer's scope. `exit`: the request may
@@ -48,6 +67,33 @@ impl Harness {
         exit: bool,
         engine_prompt: bool,
     ) -> Result<Decision, HarnessError> {
+        self.decide(
+            task_id,
+            turn,
+            mode,
+            taint,
+            request,
+            grouping,
+            exit,
+            engine_prompt,
+            false,
+        )
+    }
+
+    /// [`Self::authorize_grouped`]; `read_only`: an `mcp.call` its server listed as read-only.
+    #[allow(clippy::too_many_arguments)]
+    fn decide(
+        &self,
+        task_id: &str,
+        turn: u32,
+        mode: PermissionMode,
+        taint: &[TaintSource],
+        request: PermissionRequest,
+        grouping: Option<String>,
+        exit: bool,
+        engine_prompt: bool,
+        read_only: bool,
+    ) -> Result<Decision, HarnessError> {
         let key = request.key();
         let tainted = !taint.is_empty() && exit;
         let evaluation = if self.unknown_host_method(&request) {
@@ -61,6 +107,10 @@ impl Harness {
             crate::taint::guard(exit, self.config.policy.evaluate(&request), taint)
         };
         let mut evaluation = mode.apply(&request, evaluation);
+        // A tainted task's exit keeps the card `guard` gave it, read-only or not.
+        if read_only && !tainted {
+            evaluation = mode.apply_read_only_mcp(evaluation);
+        }
         if evaluation.rule != Rule::Deny && engine_prompt {
             evaluation.rule = Rule::Ask;
             evaluation.groupable = false;
