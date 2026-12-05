@@ -28,7 +28,16 @@ pub(super) fn project_lock(repo: &Path) -> Result<Arc<Mutex<()>>, HarnessError> 
     Ok(lock)
 }
 
-pub(super) fn project_file_lock(repo: &Path) -> Result<std::fs::File, HarnessError> {
+pub(super) struct ProjectFileLock(std::fs::File);
+
+impl Drop for ProjectFileLock {
+    fn drop(&mut self) {
+        // A forked child can still hold a copy of the descriptor until exec.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn project_file_lock(repo: &Path) -> Result<ProjectFileLock, HarnessError> {
     let common = termorcharness_git::common_dir(repo)?;
     let path = common.join("termorcharness-apply.lock");
     if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
@@ -65,7 +74,7 @@ pub(super) fn project_file_lock(repo: &Path) -> Result<std::fs::File, HarnessErr
             "verrou d’application du projet indisponible : {error}"
         ))
     })?;
-    Ok(file)
+    Ok(ProjectFileLock(file))
 }
 
 /// What the user's working tree received, uncommitted.
@@ -951,8 +960,11 @@ mod tests {
         let (_dir, _harness, repo, _from, _to) = interrupted_apply();
         let lock = project_file_lock(&repo).unwrap();
         assert!(project_file_lock(&repo).is_err());
+        // A fork can keep a duplicate descriptor open until exec.
+        #[cfg(unix)]
+        let _inherited = lock.0.try_clone().unwrap();
         drop(lock);
-        assert!(project_file_lock(&repo).is_ok());
+        project_file_lock(&repo).expect("dropping the owner releases the project lock");
     }
 
     #[test]
