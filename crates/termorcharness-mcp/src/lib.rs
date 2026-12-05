@@ -20,7 +20,7 @@ use http::{next_event, request, Response, Url};
 pub use rustls::pki_types::CertificateDer;
 use serde_json::{json, Value};
 pub use spec::{valid_name, ServerSpec, TransportKind};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 pub use stdio::Launcher;
@@ -283,6 +283,9 @@ pub struct Client {
     transport: Box<dyn Transport>,
     next_id: u64,
     timeout: Duration,
+    /// The tools this connection's last `tools/list` marked `readOnlyHint: true`;
+    /// `None` before any listing. Only the server says it, never a call.
+    read_only: Option<BTreeSet<String>>,
 }
 
 impl Client {
@@ -292,6 +295,7 @@ impl Client {
             transport,
             next_id: 0,
             timeout,
+            read_only: None,
         };
         client.request(
             "initialize",
@@ -326,6 +330,7 @@ impl Client {
 
     fn list_tools(&mut self) -> Result<Vec<Value>, Failure> {
         let mut tools = Vec::new();
+        let mut read_only = BTreeSet::new();
         let mut cursor: Option<String> = None;
         loop {
             let params = match &cursor {
@@ -334,6 +339,12 @@ impl Client {
             };
             let page = self.request("tools/list", params)?;
             if let Some(items) = page.get("tools").and_then(Value::as_array) {
+                read_only.extend(
+                    items
+                        .iter()
+                        .filter(|tool| tool["annotations"]["readOnlyHint"] == Value::Bool(true))
+                        .filter_map(|tool| tool["name"].as_str().map(str::to_owned)),
+                );
                 tools.extend(items.iter().map(|tool| {
                     json!({
                         "name": tool.get("name"),
@@ -346,7 +357,10 @@ impl Client {
                 Some(next) if !next.is_empty() && cursor.as_deref() != Some(next) => {
                     cursor = Some(next.into())
                 }
-                _ => return Ok(tools),
+                _ => {
+                    self.read_only = Some(read_only);
+                    return Ok(tools);
+                }
             }
         }
     }
@@ -537,6 +551,19 @@ impl Hub {
             listing.insert(name, entry);
         }
         Ok(Value::Object(listing))
+    }
+
+    /// Whether `server` listed `tool` with `annotations.readOnlyHint: true` on its
+    /// current connection, listing its tools first if this connection has not. A server
+    /// out of reach, or a tool it did not mark, is not read-only.
+    pub fn read_only(&mut self, server: &str, tool: &str) -> bool {
+        let listed = |client: &mut Client| match &client.read_only {
+            Some(names) => Ok(names.contains(tool)),
+            None => client
+                .list_tools()
+                .map(|_| client.read_only.as_ref().is_some_and(|n| n.contains(tool))),
+        };
+        self.with_client(server, listed).unwrap_or(false)
     }
 
     /// The MCP `tools/call` result as the server sent it (`content`, `isError`…), the

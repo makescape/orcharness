@@ -624,6 +624,25 @@ impl TurnHandler<'_> {
                 true,
                 false,
             )
+        } else if method == "mcp.call" {
+            // From the server's own listing, never from the call. Only Auto uses it:
+            // asking a server for it in another mode would start it for nothing.
+            let read_only = self.mode == PermissionMode::Auto
+                && match (self.mcp.as_deref_mut(), params["server"].as_str()) {
+                    (Some(hub), Some(server)) => params["tool"]
+                        .as_str()
+                        .is_some_and(|tool| hub.read_only(server, tool)),
+                    _ => false,
+                };
+            self.record_mcp_events();
+            self.harness.authorize_mcp_call(
+                &self.task_id,
+                self.turn,
+                self.mode,
+                self.taint.sources(),
+                request,
+                read_only,
+            )
         } else {
             self.harness.authorize(
                 &self.task_id,

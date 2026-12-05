@@ -147,7 +147,7 @@ pub enum PermissionMode {
     #[default]
     Ask,
     /// Code, clean web calls and lockfile writes run without a card, still in a
-    /// sandboxed kernel. Other protected paths and MCP calls keep their card.
+    /// sandboxed kernel. Other protected paths, and MCP tools not listed read-only, keep their card.
     Auto,
     /// No card, and a kernel outside the sandbox, with the user's rights.
     Full,
@@ -279,6 +279,19 @@ impl PermissionMode {
                 Self::Full => true,
             };
         if lifted {
+            Evaluation::rule(Rule::Allow)
+        } else {
+            evaluation
+        }
+    }
+
+    /// What the mode makes, after [`Self::apply`], of the card of an `mcp.call` to a tool
+    /// its server listed as read-only (`annotations.readOnlyHint`), from a task that is not
+    /// tainted: Auto lifts it, as Claude Code's auto mode lets a read through. Any other
+    /// mode, and a refusal, are left as they are. The caller says it is read-only from the
+    /// server's own listing, never from the call.
+    pub fn apply_read_only_mcp(self, evaluation: Evaluation) -> Evaluation {
+        if self == Self::Auto && evaluation.rule == Rule::Ask {
             Evaluation::rule(Rule::Allow)
         } else {
             evaluation
@@ -690,6 +703,30 @@ mod tests {
             PermissionMode::Full,
         ] {
             assert_eq!(rule(mode, &git), Rule::Deny);
+        }
+    }
+
+    /// Auto alone runs an MCP tool its server lists as read-only; a policy refusal stays one.
+    #[test]
+    fn auto_alone_lifts_the_card_of_a_read_only_mcp_tool() {
+        let mcp = host("mcp.call", json!({}));
+        let mut closed = Policy::default();
+        closed.rules.insert("host:mcp.call".into(), Rule::Deny);
+        let rule = |mode: PermissionMode, policy: &Policy| {
+            let evaluation = mode.apply(&mcp, policy.evaluate(&mcp));
+            mode.apply_read_only_mcp(evaluation).rule
+        };
+        assert_eq!(rule(PermissionMode::Auto, &Policy::default()), Rule::Allow);
+        assert_eq!(rule(PermissionMode::Ask, &Policy::default()), Rule::Ask);
+        assert_eq!(rule(PermissionMode::Plan, &Policy::default()), Rule::Ask);
+        assert_eq!(rule(PermissionMode::Full, &Policy::default()), Rule::Allow);
+        for mode in [
+            PermissionMode::Plan,
+            PermissionMode::Ask,
+            PermissionMode::Auto,
+            PermissionMode::Full,
+        ] {
+            assert_eq!(rule(mode, &closed), Rule::Deny);
         }
     }
 

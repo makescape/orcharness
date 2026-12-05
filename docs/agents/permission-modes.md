@@ -19,8 +19,15 @@ here, so the model answered that it could neither write its plan nor leave the m
 Code keeps its own `plan`. **Ask** (`ask`, the default for the harness and CLI): policy as is, sandboxed kernel.
 **Auto** (`auto`): the harness waives its routine `tool:run_code` card and keeps the kernel sandboxed. As in Claude Code's
 auto mode, a clean `web.fetch` or `web.search` and a write to `Cargo.lock` or `bun.lock` (`AUTO_WRITTEN`) run without a
-card (05/12/2026). A tainted web call keeps its own card ([taint](taint.md)), and an explicit `Deny` rule still refuses.
-`.env`, `.github`, the skill folders, `mcp.call` and `secret.call` keep their card; `.git` stays refused.
+card (05/12/2026). So does an `mcp.call` to a tool its server listed with `annotations.readOnlyHint: true`. The hint
+comes only from the server's `tools/list` as the harness received it on the current connection (`Hub::read_only` in
+`termorcharness-mcp`, which lists the server first when that connection has not), never from the call: a tool not
+listed, listed without the annotation or with `false` keeps its card (`PermissionMode::apply_read_only_mcp`, applied by
+`Harness::authorize_mcp_call`). A tainted web or MCP call keeps its own card ([taint](taint.md)), and an explicit `Deny`
+rule still refuses. `.env`, `.github`, the skill folders, other `mcp.call` and `secret.call` keep their card; `.git`
+stays refused. Tests: `auto_runs_a_tool_its_server_marks_read_only_and_asks_for_the_rest` and
+`ask_keeps_the_card_of_a_read_only_mcp_tool` (`harness/mcp_servers/tests.rs`, need the kernel sandbox),
+`a_tool_is_read_only_only_when_its_server_lists_it_so`, `auto_alone_lifts_the_card_of_a_read_only_mcp_tool`.
 For `claude@termorcharness` with the SDK bridge, `claude.auto_classifier` is experimental and off by default. With a kernel
 confined by Seatbelt, AppContainer or Landlock, the bridge uses Claude Code's `default` permission mode and allows
 registered kernel tools locally. The harness policy and sandbox are the only filters for `run_code`. The harness still

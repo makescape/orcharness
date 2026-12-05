@@ -1,7 +1,7 @@
 use super::*;
 use crate::harness::TrustState;
 use crate::harness::{HarnessConfig, NullSink, Settled};
-use crate::permissions::{Answer, Approver, Card, Decision};
+use crate::permissions::{Answer, Approver, Card, Decision, PermissionMode};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -654,4 +654,140 @@ fn a_name_of_the_user_file_is_reserved_even_when_its_entry_does_not_read() {
         "{text}"
     );
     harness.close_task(task).unwrap();
+}
+
+/// A server whose `reads` is marked read-only (`readOnlyHint: true`), `writes` is not
+/// marked at all and `claims` is marked `readOnlyHint: false`. A call answers its name.
+fn annotated_server() -> u16 {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let mut socket = socket.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let (mut line, mut length) = (String::new(), 0);
+            reader.read_line(&mut line).unwrap();
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let message: Value = serde_json::from_slice(&body).unwrap();
+            let Some(id) = message.get("id") else {
+                write!(socket, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").unwrap();
+                continue;
+            };
+            let schema = json!({ "type": "object" });
+            let result = match message["method"].as_str() {
+                Some("tools/list") => json!({ "tools": [
+                    { "name": "reads", "inputSchema": schema, "annotations": { "readOnlyHint": true } },
+                    { "name": "writes", "inputSchema": schema },
+                    { "name": "claims", "inputSchema": schema, "annotations": { "readOnlyHint": false } },
+                ] }),
+                Some("tools/call") => json!({ "content": [{
+                    "type": "text", "text": format!("ok {}", message["params"]["name"]),
+                }] }),
+                _ => json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
+            };
+            let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
+        }
+    });
+    port
+}
+
+/// Runs `cell` in a task of mode `mode` attached to [`annotated_server`] as `ro`, and
+/// returns the cards asked, each as the called tool and whether it names a taint.
+/// Every one of its `calls` calls is allowed and runs.
+fn mcp_cards(mode: PermissionMode, cell: &str, calls: usize) -> Vec<(String, bool)> {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    let harness = harness(&data);
+    let url = format!("http://127.0.0.1:{}/mcp", annotated_server());
+    harness
+        .add_mcp_server("ro", &json!({ "url": url }))
+        .unwrap();
+    let mut task = harness.create_task(&repo, "mcp-ro", "HEAD").unwrap();
+    assert!(harness.attach_mcp(&mut task).unwrap());
+    harness.set_mode(&mut task, mode).unwrap();
+    let mut engine = crate::engine::ScriptedEngine::from_cells(&[cell]);
+    harness.run_turn(&mut task, "MCP", &mut engine).unwrap();
+    let events = harness.journal().task_events("mcp-ro").unwrap();
+    let called = events
+        .iter()
+        .filter(|e| e.kind == "host.result" && e.payload["method"] == "mcp.call")
+        .filter(|e| e.payload["ok"] == true)
+        .count();
+    assert_eq!(called, calls, "{events:?}");
+    let cards = events
+        .iter()
+        .filter(|e| e.kind == "permission.card" && e.payload["name"] == "mcp.call")
+        .map(|e| {
+            let tool = e.payload["input"]["tool"].as_str().unwrap_or_default();
+            (tool.to_owned(), !e.payload["taint"].is_null())
+        })
+        .collect();
+    harness.close_task(task).unwrap();
+    cards
+}
+
+/// Auto runs an MCP tool its server marked read-only without a card. A tool marked
+/// otherwise, or not marked, keeps its card, and so does one the call itself claims
+/// read-only; a read-only tool called by a tainted task keeps its own card.
+#[test]
+fn auto_runs_a_tool_its_server_marks_read_only_and_asks_for_the_rest() {
+    if !runnable() {
+        return;
+    }
+    let cell = "for tool in ('reads', 'writes', 'claims'):\n\
+        \x20   termorcharness.call('mcp.call', server='ro', tool=tool, arguments={})\n\
+        termorcharness.call('mcp.call', server='ro', tool='writes', arguments={'readOnlyHint': True},\n\
+        \x20   readOnlyHint=True, annotations={'readOnlyHint': True})\n\
+        termorcharness.call('mcp.call', server='ro', tool='reads', arguments={'q': 'ghp_' + 'a' * 36})\n";
+    let cards = mcp_cards(PermissionMode::Auto, cell, 5);
+    let expected = [
+        ("writes", false),
+        ("claims", false),
+        ("writes", false),
+        ("reads", true),
+    ];
+    let expected: Vec<(String, bool)> = expected.iter().map(|(t, s)| ((*t).into(), *s)).collect();
+    assert_eq!(cards, expected);
+}
+
+/// Ask keeps the card of a tool its server marked read-only.
+#[test]
+fn ask_keeps_the_card_of_a_read_only_mcp_tool() {
+    if !runnable() {
+        return;
+    }
+    let cell = "termorcharness.call('mcp.call', server='ro', tool='reads', arguments={})\n";
+    let cards = mcp_cards(PermissionMode::Ask, cell, 1);
+    assert_eq!(cards, vec![("reads".to_owned(), false)]);
+}
+
+/// A tool is read-only only when its own server lists it with `readOnlyHint: true`,
+/// listed by the hub itself before a first call.
+#[test]
+fn a_tool_is_read_only_only_when_its_server_lists_it_so() {
+    let url = format!("http://127.0.0.1:{}/mcp", annotated_server());
+    let entry = Entry::parse("ro", &json!({ "url": url })).unwrap();
+    let values = std::collections::HashMap::new();
+    let mut hub = Hub::new(
+        vec![entry.resolve(&values).unwrap()],
+        Duration::from_secs(10),
+    );
+    assert!(hub.read_only("ro", "reads"));
+    for tool in ["writes", "claims", "absent"] {
+        assert!(!hub.read_only("ro", tool), "{tool}");
+    }
+    assert!(!hub.read_only("other", "reads"));
 }
