@@ -583,7 +583,7 @@ def run_mode(prompt, mode, web):
         assistant([{"type": "text", "text": "I received the guidance."}])
         result()
         return
-    if mode == "sdk_auto_prompt" and permission_mode == "plan":
+    if mode == "sdk_auto_prompt" and "Explore" in prompt:
         assistant([{"type": "text", "text": "Plan ready."}])
         result()
         return

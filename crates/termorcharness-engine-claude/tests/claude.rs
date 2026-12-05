@@ -537,7 +537,8 @@ fn claude_auto_keeps_its_human_prompt_and_runs_only_an_approved_cell() {
                 (request["subtype"] == "set_permission_mode").then(|| request["mode"].clone())
             })
             .collect();
-        assert_eq!(configured, ["auto", "plan"]);
+        // The harness keeps Plan: Claude Code is never put in its own plan mode.
+        assert_eq!(configured, ["auto", "default"]);
     }
 }
 
@@ -3058,11 +3059,12 @@ fn a_stop_during_set_permission_mode_makes_the_next_turn_send_its_mode_again() {
     assert!(error.0.contains("arrêté par l’utilisateur"), "{error}");
     assert!(prompts(&fake).is_empty());
 
-    // Back to the mode the engine had applied before: sent again, Claude Code may be in Plan.
+    // Back to the mode the engine had applied before: sent again, the cut wait left it unknown.
+    // Plan with our tools keeps Claude Code in `default` (DEV-TOAUTH-14), so both frames say it.
     engine.watch_stop(Default::default());
     engine.set_mode(PermissionMode::Full).unwrap();
     engine.start_turn("Écris").unwrap();
-    assert_eq!(modes(&fake), ["plan", "default"]);
+    assert_eq!(modes(&fake), ["default", "default"]);
     // Sent: the fake logs it once it read it.
     let waited = std::time::Instant::now();
     while prompts(&fake).is_empty() && waited.elapsed() < Duration::from_secs(5) {

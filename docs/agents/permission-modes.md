@@ -13,7 +13,10 @@ journaled in `task.created` then `task.mode_changed`, and read on resume. **Plan
 (`read_only`, the worktree changes from `writable` to `readable` in the profile), `tool:run_code` without a card,
 and `fs.write` and [web HostCalls](web-access.md) refused. The mode is also sent to the engine (`Engine::set_mode`):
 `collaborationMode` on `turn/start` for Codex, `set_permission_mode` for Claude, which then requests `can_use_tool` for
-our tools, which are accepted. **Ask** (`ask`, the default for the harness and CLI): policy as is, sandboxed kernel.
+our tools, which are accepted. Claude Code with our tools (`Mode::Termorcharness`) gets `default`, never its own `plan`:
+that mode tells the model to write a plan file and call `ExitPlanMode` and `AskUserQuestion`, tools it does not have
+here, so the model answered that it could neither write its plan nor leave the mode (DEV-TOAUTH-14). Native Claude
+Code keeps its own `plan`. **Ask** (`ask`, the default for the harness and CLI): policy as is, sandboxed kernel.
 **Auto** (`auto`): the harness waives its routine `tool:run_code` card and keeps the kernel sandboxed. Protected paths,
 `mcp.call`, and web HostCalls keep their card.
 For `claude@termorcharness` with the SDK bridge, `claude.auto_classifier` is experimental and off by default. With a kernel
