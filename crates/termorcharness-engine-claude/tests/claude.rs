@@ -3510,8 +3510,31 @@ fn a_session_claude_code_lost_is_refused_once_and_a_new_one_starts() {
 #[test]
 fn claude_relays_questions_and_offers_the_plan_tool_only_in_plan_mode() {
     use serde_json::json;
+    use std::sync::Mutex;
+    use termorcharness_core::engine::DeltaKind;
     use termorcharness_core::permissions::{Answer, Approver, Card};
     use termorcharness_core::questions::{QuestionAnswers, QuestionRequest};
+    use termorcharness_core::EventSink;
+    use termorcharness_store::journal::Event;
+
+    #[derive(Default)]
+    struct PlanUpdates(Mutex<Vec<Value>>);
+
+    impl EventSink for PlanUpdates {
+        fn publish(&self, event: &Event) {
+            if event.kind == "engine.plan" {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(json!({"plan": event.payload["text"]}));
+            }
+        }
+
+        fn delta(&self, _: &str, kind: DeltaKind, text: &str) {
+            assert_eq!(kind, DeltaKind::Text);
+            self.0.lock().unwrap().push(json!({"delta": text}));
+        }
+    }
 
     struct Respond;
     impl Approver for Respond {
@@ -3544,10 +3567,11 @@ fn claude_relays_questions_and_offers_the_plan_tool_only_in_plan_mode() {
         return;
     }
     let repo = repo(fake.dir.path());
+    let updates = Arc::new(PlanUpdates::default());
     let harness = Harness::open(
         HarnessConfig::new(fake.dir.path().join("data")),
         Arc::new(Respond),
-        Arc::new(NullSink),
+        updates.clone(),
     )
     .unwrap();
     let mut task = harness.create_task(&repo, "claude-plan", "HEAD").unwrap();
@@ -3591,7 +3615,12 @@ fn claude_relays_questions_and_offers_the_plan_tool_only_in_plan_mode() {
         .filter_map(|entry| entry["plan_prompt"].as_str())
         .collect();
     assert!(!prompts[0].contains("AskUserQuestion"));
-    assert!(prompts[1].contains("AskUserQuestion") && prompts[1].contains("propose_plan"));
+    assert!(prompts[1].contains("Before presenting the plan, use AskUserQuestion"));
+    assert!(prompts[1].contains("one call with up to 4 questions and 2 to 4 options each"));
+    assert!(prompts[1].contains("Record the answers as decisions"));
+    assert!(prompts[1].contains("Omit an open-questions section"));
+    assert!(prompts[1].contains("Call propose_plan once with only the complete Markdown plan"));
+    assert!(prompts[1].contains("Operator note: Permission mode: Plan."));
     assert!(!prompts[2].contains("propose_plan"));
     let replies: Vec<_> = log
         .iter()
@@ -3647,6 +3676,15 @@ fn claude_relays_questions_and_offers_the_plan_tool_only_in_plan_mode() {
     assert!(!events
         .iter()
         .any(|event| event.kind == "permission.card" || event.kind == "engine.message"));
+    let plan = "# Plan \"Claude\"\nDécision: 🚗";
+    let updates = updates.0.lock().unwrap();
+    let (committed, deltas) = updates.split_last().unwrap();
+    assert_eq!(*committed, json!({"plan": plan}));
+    let preview: String = deltas
+        .iter()
+        .map(|delta| delta["delta"].as_str().unwrap())
+        .collect();
+    assert_eq!(preview, plan);
     let path =
         termorcharness_store::transcript::path(harness.transcripts().dir(), &task.id).unwrap();
     let transcript = std::fs::read_to_string(path).unwrap();
@@ -3660,7 +3698,7 @@ fn claude_relays_questions_and_offers_the_plan_tool_only_in_plan_mode() {
             .filter(|entry| entry["role"] == "assistant")
             .map(|entry| entry["content"].clone())
             .collect::<Vec<_>>(),
-        [json!([{"type": "plan", "text": "# Plan from Claude"}])]
+        [json!([{"type": "plan", "text": plan}])]
     );
     harness.close_task(task).unwrap();
 }

@@ -61,8 +61,8 @@ async function initialize() {
   const plan = 'propose_plan'
   const planId = `mcp__kernel__${plan}`
   const planTool = kernel.instance.registerTool(plan, {
-    description: 'Show the final plan to the user. Call once at the end of a Plan turn.',
-    inputSchema: { plan: z.string().describe('The complete plan in Markdown.') },
+    description: 'Show the final plan to the user. Call once at the end of a Plan turn, after any AskUserQuestion call.',
+    inputSchema: { plan: z.string().describe('The complete Markdown plan, starting with its title, without a greeting or closing remark.') },
   }, arguments_ => callTool(plan, arguments_))
   planTool.disable()
   setPlanTool = enabled => {

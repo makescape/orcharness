@@ -1,4 +1,5 @@
 //! What Claude Code says during a turn, turned into engine steps.
+use super::plan_preview::PlanPreview;
 use super::usage::{
     ended_request, merge_request, merge_stream_delta, request_tokens, request_usage, session_total,
     turn_tokens, usage_total,
@@ -105,6 +106,7 @@ impl ClaudeEngine {
     /// output, and its usage announced, so that a `budget.usage` never adds one request's
     /// output to the next one's cache.
     fn end_streamed_request(&mut self) {
+        self.plan_preview = None;
         let Some(id) = self.streaming_request.take() else {
             return;
         };
@@ -319,6 +321,23 @@ impl ClaudeEngine {
                         ) =>
                     {
                         self.awaiting_answer = false;
+                        let block = &event["content_block"];
+                        if self.sdk_kernel_plan()
+                            && block["type"] == "tool_use"
+                            && block["name"] == PROPOSE_PLAN_ID
+                        {
+                            self.plan_preview = event["index"]
+                                .as_u64()
+                                .map(|index| (index, PlanPreview::Opening(String::new())));
+                        }
+                    }
+                    Some("content_block_stop")
+                        if self
+                            .plan_preview
+                            .as_ref()
+                            .is_some_and(|(index, _)| event["index"].as_u64() == Some(*index)) =>
+                    {
+                        self.plan_preview = None;
                     }
                     Some("message_delta") => {
                         if let Some(known) = self
@@ -380,6 +399,26 @@ impl ClaudeEngine {
                     });
                 }
                 let delta = &message["event"]["delta"];
+                if !interrupting
+                    && event["type"] == "content_block_delta"
+                    && delta["type"] == "input_json_delta"
+                {
+                    let active = self
+                        .plan_preview
+                        .as_mut()
+                        .filter(|(index, _)| event["index"].as_u64() == Some(*index));
+                    if let (Some((_, preview)), Some(chunk)) =
+                        (active, delta["partial_json"].as_str())
+                    {
+                        let text = preview.push(chunk);
+                        if !text.is_empty() {
+                            self.steps.push_back(EngineStep::Delta {
+                                kind: DeltaKind::Text,
+                                text,
+                            });
+                        }
+                    }
+                }
                 let piece = match delta["type"].as_str() {
                     Some("text_delta") => Some((DeltaKind::Text, &delta["text"])),
                     Some("thinking_delta") => Some((DeltaKind::Reasoning, &delta["thinking"])),

@@ -228,7 +228,7 @@ pub fn compose_instructions(base: &str, rules: Option<&str>, note: Option<&str>)
 }
 
 pub const TOOL_DESCRIPTION: &str = "Runs Python code in the task's persistent kernel (cwd = worktree). Returns \
-stdout, the value of the last expression and the error traceback, if any. Helpers: termorcharness.write_file(path, text) \
+stdout, the value of the last expression and the error traceback, if any. Give the cell a short title in the user's language. Helpers: termorcharness.write_file(path, text) \
 (a file whose lines end with CRLF keeps CRLF), termorcharness.info().";
 
 /// Optional helpers announced to the model; the harness refuses the others.
@@ -342,7 +342,10 @@ impl Capabilities {
 pub fn tool_input_schema() -> Value {
     json!({
         "type": "object",
-        "properties": { "code": { "type": "string", "description": "Python cell to run." } },
+        "properties": {
+            "code": { "type": "string", "description": "Python cell to run." },
+            "title": { "type": "string", "description": "A few words in the user's language saying what the cell does." },
+        },
         "required": ["code"],
         "additionalProperties": false,
     })

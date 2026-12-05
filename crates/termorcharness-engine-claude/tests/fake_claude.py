@@ -369,8 +369,25 @@ def run_mode(prompt, mode, web):
                      "tool_use_id": "tu-question", "input": {"questions": questions}})
         log({"question_answer": reply})
         if offers_plan:
+            api = {**request(0, 0), "model": "claude-fake"}
+
+            def event(e):
+                send({"type": "stream_event", "event": e, "parent_tool_use_id": None,
+                      "session_id": SESSION, "uuid": str(uuid.uuid4())})
+
+            event({"type": "message_start", "message": {**api, "role": "assistant", "content": []}})
+            block = {"type": "tool_use", "name": "mcp__kernel__propose_plan", "id": "tu-plan", "input": {}}
+            event({"type": "content_block_start", "index": 0, "content_block": block})
+            chunks = (' { "pla', 'n" : ', '"# Plan \\', r'"Claude\"\nDécision: \uD83', r'D\uDE', '97" }')
+            for chunk in chunks:
+                event({"type": "content_block_delta", "index": 0,
+                       "delta": {"type": "input_json_delta", "partial_json": chunk}})
+            content = json.loads("".join(chunks))
+            event({"type": "content_block_stop", "index": 0})
+            assistant([{**block, "input": content}], api=api)
+            event({"type": "message_stop"})
             reply = mcp({"jsonrpc": "2.0", "id": 32, "method": "tools/call", "params": {
-                "name": "propose_plan", "arguments": {"plan": "# Plan from Claude"}}})
+                "name": "propose_plan", "arguments": content}})
             log({"plan_answer": reply})
         result()
         return
