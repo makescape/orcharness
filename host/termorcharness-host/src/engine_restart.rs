@@ -434,6 +434,12 @@ impl LiveEngine {
         self.renew = true;
     }
 
+    pub(crate) fn execution_confirmed_stopped(&self) -> bool {
+        self.engine
+            .as_ref()
+            .is_none_or(|engine| engine.execution_confirmed_stopped())
+    }
+
     /// The engine after [`Self::end_conversation`]: a new session from the recap that says
     /// why, on the session's model. A failure is said and tried again at the next message.
     fn renewed(&mut self, harness: &Harness, task: &mut Task) -> Result<(), String> {
@@ -483,7 +489,7 @@ impl LiveEngine {
         }
     }
 
-    /// Runs `prompt` as the next turn, sent once, with the images the user joined to it
+    /// Runs the next turn, sent once, with the images the user joined to it
     /// (given to the engine and taken back when the turn fails, [`crate::session::run_with_images`]).
     /// When the engine refused its model as the turn started ([`Engine::model_refused`]), the
     /// turn fails saying so, and the session goes back to the engine's defaults: the next
@@ -492,13 +498,11 @@ impl LiveEngine {
         &mut self,
         harness: &Harness,
         task: &mut Task,
-        prompt: &str,
-        images: Vec<termorcharness_core::image::ToolImage>,
+        turn: crate::attachments::Turn,
         admission: Option<&str>,
     ) -> Result<(), String> {
         let engine = self.ready(harness, task)?;
-        let Err(error) =
-            crate::session::run_with_images(harness, task, engine, prompt, images, admission)
+        let Err(error) = crate::session::run_with_images(harness, task, engine, turn, admission)
         else {
             return Ok(());
         };

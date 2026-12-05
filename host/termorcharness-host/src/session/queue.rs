@@ -53,6 +53,9 @@ impl Queue {
             .into_iter()
             .map(|(turn, id)| (turn, Some(id)))
             .collect();
+        self.harness
+            .expire_turn_redo(task)
+            .map_err(|e| e.to_string())?;
         pending.push((first, None));
         Ok(pending)
     }

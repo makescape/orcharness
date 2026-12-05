@@ -307,6 +307,16 @@ fn previous_resume(
 }
 
 /// The life of a task: start, resume, send, interrupt, close, delete, answer a card.
+fn turn_edit(host: &HarnessHost, params: Value, redo: bool) -> Result<Value, String> {
+    use termorcharness_rpc::session::{TurnEdit, TurnTask};
+    let call: TurnTask = args(params)?;
+    let edited = host.edit_turn(&task_id(&call.task_id)?, redo)?;
+    json(TurnEdit {
+        turn: edited.turn,
+        prompt: edited.prompt,
+    })
+}
+
 fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
     match method {
         "harness_start" => {
@@ -385,6 +395,8 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             let call: TaskCall = args(params)?;
             json(host.apply_changes(&task_id(&call.task_id)?)?)
         }
+        "harness_undo_turn" => turn_edit(host, params, false),
+        "harness_redo_turn" => turn_edit(host, params, true),
         "harness_restore_checkpoint" => {
             let call: CheckpointCall = args(params)?;
             json(host.restore_checkpoint(&task_id(&call.task_id)?, &checkpoint(&call.checkpoint)?)?)
@@ -1094,6 +1106,8 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_answer_question"
         | "harness_apply_changes"
         | "harness_restore_checkpoint"
+        | "harness_undo_turn"
+        | "harness_redo_turn"
         | "harness_fork_task" => sessions(host, method, params),
         "harness_account"
         | "harness_install_codex"

@@ -274,3 +274,20 @@ pub struct AnswerQuestion {
     )]
     pub answers: std::collections::BTreeMap<String, Vec<String>>,
 }
+
+/// Task argument of `harness_undo_turn` and `harness_redo_turn`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TurnTask {
+    pub task_id: String,
+}
+
+/// A turn whose files and conversation visibility changed.
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct TurnEdit {
+    pub turn: u32,
+    pub prompt: String,
+}

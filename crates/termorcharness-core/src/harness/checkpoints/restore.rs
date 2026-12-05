@@ -10,6 +10,14 @@ use crate::harness::{Harness, HarnessError, Reopened, Task};
 use serde::Serialize;
 use serde_json::json;
 use termorcharness_git::FileChange;
+use termorcharness_store::{journal::Event, turn_edits::TurnEdits};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnEdit {
+    pub turn: u32,
+    pub prompt: String,
+}
 
 /// What `checkpoint.restored` journals.
 #[derive(Debug, Clone, Serialize)]
@@ -44,6 +52,14 @@ impl Harness {
         task: &mut Task,
         checkpoint: &str,
     ) -> Result<CheckpointRestored, HarnessError> {
+        self.restore_selected(task, |events| Ok((resolve(events, checkpoint)?, None)))
+    }
+
+    fn restore_selected(
+        &self,
+        task: &mut Task,
+        select: impl FnOnce(&[Event]) -> Result<(super::Known, Option<TurnEditState>), HarnessError>,
+    ) -> Result<CheckpointRestored, HarnessError> {
         let project = (task.worktree.repo != task.worktree.path).then_some(&task.worktree.repo);
         let lock = project
             .map(|repo| super::super::apply::project_lock(repo))
@@ -60,7 +76,12 @@ impl Harness {
         if let Some(turn) = unfinished_turn(&events) {
             return Err(HarnessError::TurnRunning(turn));
         }
-        let known = resolve(&events, checkpoint)?;
+        let (known, edit) = select(&events)?;
+        if edit.is_some() {
+            task.worktree.commit_of(&known.commit).map_err(|_| {
+                HarnessError::UnknownCheckpoint("le checkpoint du tour a disparu".into())
+            })?;
+        }
         self.stop_rlm_jobs(task)?;
         let label = known.label();
         let backup = task.worktree.checkpoint(
@@ -126,10 +147,63 @@ impl Harness {
             payload["base"] = json!(base);
         }
         payload["kernelRestarted"] = json!(true);
+        if let Some(edit) = edit {
+            payload["turnEdit"] = json!({"turn":edit.turn, "reverted":edit.reverted});
+        }
         payload["note"] = json!(note);
         self.record(&task.id, None, "checkpoint.restored", payload)?;
         task.add_note(note);
         Ok(restored)
+    }
+
+    /// Accepting an unkeyed replacement also clears redo if its engine setup later fails.
+    pub fn expire_turn_redo(&self, task_id: &str) -> Result<(), HarnessError> {
+        let events = self.journal.task_kinds(
+            &[task_id],
+            &[
+                "checkpoint.restored",
+                "turn.started",
+                "turn.queued_by_user",
+                "turn.redo_expired",
+            ],
+        )?;
+        if TurnEdits::read(&events).redo().is_some() {
+            self.record(task_id, None, "turn.redo_expired", json!({}))?;
+        }
+        Ok(())
+    }
+
+    /// Edits an idle task on its owning thread using the checkpoint restore.
+    pub fn edit_turn(&self, task: &mut Task, redo: bool) -> Result<TurnEdit, HarnessError> {
+        let mut edit = None;
+        self.restore_selected(task, |events| {
+            let (known, result) = select_turn(events, redo)?;
+            let turn = result.turn;
+            edit = Some(result);
+            Ok((
+                known,
+                Some(TurnEditState {
+                    turn,
+                    reverted: !redo,
+                }),
+            ))
+        })?;
+        Ok(edit.expect("a restored turn has a result"))
+    }
+
+    /// Edits a closed task without opening an engine.
+    pub fn edit_closed_turn(&self, task_id: &str, redo: bool) -> Result<TurnEdit, HarnessError> {
+        let events = self.journal.task_events(task_id)?;
+        if let Some(turn) = unfinished_turn(&events) {
+            return Err(HarnessError::TurnRunning(turn));
+        }
+        select_turn(&events, redo)?;
+        let Reopened { mut task, .. } = self.reopen_task(task_id)?;
+        let edited = self.edit_turn(&mut task, redo);
+        let closed = self.close_task(task);
+        let edited = edited?;
+        closed?;
+        Ok(edited)
     }
 
     /// The same for a task that is not open: reopened, restored, then closed.
@@ -152,4 +226,66 @@ impl Harness {
         self.close_task(task)?;
         restored
     }
+}
+
+struct TurnEditState {
+    turn: u32,
+    reverted: bool,
+}
+
+fn select_turn(events: &[Event], redo: bool) -> Result<(super::Known, TurnEdit), HarnessError> {
+    let edits = TurnEdits::read(events);
+    let no_checkpoint =
+        || HarnessError::UnknownCheckpoint("le checkpoint du tour a disparu".into());
+    let (turn, known) = if redo {
+        let (turn, backup) = edits
+            .redo()
+            .ok_or_else(|| HarnessError::Restore("aucun tour à rétablir".into()))?;
+        (turn, resolve(events, backup).map_err(|_| no_checkpoint())?)
+    } else {
+        let turn = events
+            .iter()
+            .rev()
+            .filter(|event| event.kind == "turn.finished")
+            .filter_map(|event| event.turn)
+            .find(|&turn| !edits.is_reverted(turn))
+            .ok_or_else(|| HarnessError::Restore("aucun tour terminé à annuler".into()))?;
+        let started = events
+            .iter()
+            .find(|event| event.kind == "turn.started" && event.turn == Some(turn))
+            .ok_or_else(no_checkpoint)?;
+        // Older tasks only have the base and checkpoints after turns.
+        let prior = events
+            .iter()
+            .rev()
+            .filter(|event| event.seq < started.seq)
+            .find_map(|event| match event.kind.as_str() {
+                "checkpoint.before_turn" if event.turn == Some(turn) => {
+                    event.payload["commit"].as_str()
+                }
+                "checkpoint.created" | "checkpoint.restored" | "task.rebased" => {
+                    event.payload["commit"].as_str()
+                }
+                "task.created" => event.payload["base"].as_str(),
+                _ => None,
+            })
+            .ok_or_else(no_checkpoint)?;
+        (turn, resolve(events, prior).map_err(|_| no_checkpoint())?)
+    };
+    let prompt = events
+        .iter()
+        .find(|event| event.kind == "turn.started" && event.turn == Some(turn))
+        .and_then(|event| {
+            event.payload["editorPrompt"]
+                .as_str()
+                .or_else(|| event.payload["consigne"].as_str())
+        })
+        .ok_or_else(|| HarnessError::Restore("le message du tour est absent du journal".into()))?;
+    Ok((
+        known,
+        TurnEdit {
+            turn,
+            prompt: prompt.to_owned(),
+        },
+    ))
 }

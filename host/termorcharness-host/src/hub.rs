@@ -29,6 +29,13 @@ pub enum Update {
         seq: i64,
         entries: Vec<Entry>,
     },
+    /// Reload the transcript after a checkpoint changed which turns it contains.
+    TranscriptChanged {
+        task_id: String,
+        seq: i64,
+        turn: u32,
+        reverted: bool,
+    },
     /// A preview, not journaled: lost with the window, and the entry follows.
     Delta {
         task_id: String,
@@ -118,6 +125,16 @@ impl EventSink for Hub {
     }
 
     fn publish(&self, event: &Event) {
+        if let Some((turn, reverted)) = termorcharness_store::turn_edits::change(event) {
+            lock(&self.projectors).remove(&event.task_id);
+            self.send(Update::TranscriptChanged {
+                task_id: event.task_id.clone(),
+                seq: event.seq,
+                turn,
+                reverted,
+            });
+            return;
+        }
         if is_activity(&event.kind) {
             self.send(Update::Activity {
                 task_id: event.task_id.clone(),

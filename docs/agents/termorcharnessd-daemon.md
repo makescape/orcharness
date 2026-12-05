@@ -56,3 +56,27 @@ Resolution, timeout, interruption or task closure produces
 and records `question.asked` and `question.answered` or `question.unanswered` with the turn.
 Questions create no permission card, grant, scope or policy entry. See [streaming](streaming.md#plans) for how
 completed plans reach the transcript.
+
+
+## Turn undo and redo
+
+`harness_status.turnEditProtocol` is `1`. Both `harness_undo_turn` and `harness_redo_turn`
+take `{"taskId":"desk-example"}` and return `{"turn":2,"prompt":"The journaled user prompt"}`.
+The prompt has the journal's usual secret masking and omits the generated attachment list.
+Attachment files are excluded from Git checkpoints by the existing attachment policy. Undo selects the last visible `turn.finished`;
+redo restores the most recently undone turn until a new turn is admitted. Turn numbers are never
+reused. The methods refuse an active turn, a missing checkpoint or an empty undo or redo history.
+
+The existing checkpoint restore resets the kernel. A `checkpoint.restored` record with
+`"turnEdit":{"turn":2,"reverted":true}` retains the raw audit history and changes the conversation
+and transcript projection. Redo records the same field with `reverted:false`. The client receives
+`{"type":"transcriptChanged","taskId":"desk-example","seq":123,"turn":2,"reverted":true}` through
+`subscribe` and can reload `harness_transcript` and `harness_changes`. The same event is sent for
+redo with `reverted:false`. A checkpoint records the worktree before new turns. Earlier journals
+use the latest prior checkpoint or the task base.
+
+Every adapter starts a fresh conversation from the retained turns, via the checkpoint restoration
+path. This includes ephemeral Codex, Claude on either transport, both OpenCode modes, OpenRouter
+and native ACP adapters. A prior native session cannot be loaded across the restore. For sessions
+with `runtime.context`, the runtime reconstructs from the retained events and drops summaries
+computed before the edit. The restore covers checkpointed worktree files and resets kernel state.

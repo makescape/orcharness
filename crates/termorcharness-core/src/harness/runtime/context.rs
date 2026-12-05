@@ -186,7 +186,7 @@ pub(super) fn load(path: &Path) -> std::io::Result<Option<Saved>> {
 
 /// A committed portable checkpoint supersedes older events, including earlier summaries.
 pub(super) fn checkpoint(events: &[Event]) -> String {
-    match events.iter().rev().find(|e| e.kind == "runtime.compacted") {
+    match latest_compaction(events) {
         Some(last) => format!(
             "Summary: {}\nRecent exchanges: {}\nLater events: {}",
             last.payload["summary"],
@@ -197,6 +197,14 @@ pub(super) fn checkpoint(events: &[Event]) -> String {
     }
 }
 
+pub(super) fn latest_compaction(events: &[Event]) -> Option<&Event> {
+    let edits = termorcharness_store::turn_edits::TurnEdits::read(events);
+    events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "runtime.compacted" && edits.keeps(e))
+}
+
 /// Include completed tool pairs together; an unfinished action stays a notice.
 pub(super) fn project(events: &[Event], after: i64) -> String {
     project_range(events, after, i64::MAX)
@@ -205,8 +213,12 @@ pub(super) fn project(events: &[Event], after: i64) -> String {
 /// Resolve references and tool pairs against the complete journal before selecting
 /// rows for a compaction range. Mail can precede the first retained turn.
 pub(super) fn project_range(events: &[Event], after: i64, before: i64) -> String {
+    let edits = termorcharness_store::turn_edits::TurnEdits::read(events);
     let mut rows = Vec::new();
-    for event in events.iter().filter(|e| e.seq > after && e.seq < before) {
+    for event in events
+        .iter()
+        .filter(|e| e.seq > after && e.seq < before && edits.keeps(e))
+    {
         let p = &event.payload;
         let row = match event.kind.as_str() {
             "task.created" if p["forkedFrom"].is_object() => Some(

@@ -18,6 +18,8 @@ pub struct StatusView {
     pub runtime_protocol: u32,
     pub review_protocol: u32,
     pub question_protocol: u32,
+    /// Checkpoint-backed turn undo and redo.
+    pub turn_edit_protocol: u32,
     /// Keyed send and resume admissions; absent from older hosts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idempotency_protocol: Option<u32>,

@@ -336,19 +336,17 @@ impl Harness {
             .into_iter()
             .filter(|e| e.turn != Some(task.turn))
             .collect();
-        let after = old
-            .iter()
-            .rev()
-            .find(|e| e.kind == "runtime.compacted")
-            .map_or(0, |e| e.seq);
+        let edits = termorcharness_store::turn_edits::TurnEdits::read(&old);
+        let last = context::latest_compaction(&old);
+        let after = last.map_or(0, |e| e.seq);
         let split = old
             .iter()
             .rev()
-            .filter(|e| e.kind == "turn.started")
+            .filter(|e| e.kind == "turn.started" && edits.keeps(e))
             .nth(1)
             .map_or(i64::MAX, |e| e.seq);
         let mut history = context::project_range(&old, after, split);
-        if let Some(last) = old.iter().rev().find(|e| e.kind == "runtime.compacted") {
+        if let Some(last) = last {
             history = format!(
                 "Previous summary: {}\nPrevious retained exchanges: {}\n{history}",
                 last.payload["summary"], last.payload["recent"]

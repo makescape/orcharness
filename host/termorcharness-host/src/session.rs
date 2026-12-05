@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use termorcharness_core::engine::NO_GIT_NOTE;
 use termorcharness_core::flags::Flags;
-use termorcharness_core::harness::{CheckpointRestored, Identity, Rebased};
+use termorcharness_core::harness::{CheckpointRestored, Identity, Rebased, TurnEdit};
 use termorcharness_core::permissions::PermissionMode;
 use termorcharness_core::{Harness, Task};
 use termorcharness_kernel::Interrupter;
@@ -31,6 +31,7 @@ enum Command {
     Turn(Turn, bool, Option<String>),
     /// Back to a checkpoint between two turns: the thread owns the task (DEV-ESC-81).
     Restore(String, Sender<Restored>),
+    EditTurn(bool, Sender<Result<TurnEdit, String>>),
     /// Replayed on the project's current commit between two turns (`changes.rebase`).
     Rebase(bool, Sender<Rebase>),
     /// Ask the goal loop what comes next (a goal was set or resumed).
@@ -137,6 +138,7 @@ struct Shared {
 struct Admission {
     queued: usize,
     mail_queued: bool,
+    between_turns: bool,
     closing: bool,
     /// Automatic turns for the task's finished background commands (`kernel.jobs`).
     job_wakes: bool,
@@ -186,11 +188,10 @@ impl Shared {
     /// Admission of a turn the goal loop starts, like a human's: refused once closing.
     fn admit_goal_turn(&self) -> bool {
         let mut admission = self.admission.lock().unwrap_or_else(|p| p.into_inner());
-        if admission.closing {
+        if admission.closing || admission.between_turns || admission.queued != 0 {
             return false;
         }
         admission.queued += 1;
-        drop(admission);
         self.set(TaskState::Running, None);
         true
     }
@@ -627,6 +628,13 @@ impl Session {
         if admission.closing || matches!(view.state, TaskState::Failed | TaskState::Closed) {
             return Err("la tâche est terminée".into());
         }
+        if admission.between_turns {
+            return if mail {
+                Ok(false)
+            } else {
+                Err("une opération est en cours entre les tours".into())
+            };
+        }
         if mail {
             if !admission.job_wakes || admission.mail_queued || view.state != TaskState::Idle {
                 return Ok(false);
@@ -643,7 +651,15 @@ impl Session {
                 }
                 Some(id)
             }
-            None => None,
+            None => {
+                if let Some(queue) = self.queue.as_ref().filter(|_| !mail) {
+                    queue
+                        .harness
+                        .expire_turn_redo(&view.task_id)
+                        .map_err(|e| e.to_string())?;
+                }
+                None
+            }
         };
         self.commands
             .send(Command::Turn(turn, mail, id))
@@ -752,6 +768,32 @@ impl Session {
         self.commands
             .send(Command::Restore(checkpoint.to_owned(), answer))
             .map_err(|_| "la tâche est terminée".to_string())?;
+        Ok(answered)
+    }
+
+    pub(crate) fn edit_turn(
+        &self,
+        redo: bool,
+    ) -> Result<Receiver<Result<TurnEdit, String>>, String> {
+        self.between_turns(|answer| Command::EditTurn(redo, answer))
+    }
+
+    fn between_turns<T>(
+        &self,
+        command: impl FnOnce(Sender<Result<T, String>>) -> Command,
+    ) -> Result<Receiver<Result<T, String>>, String> {
+        let mut admission = self.admission();
+        if admission.closing || admission.prepared {
+            return Err("la session n’est pas ouverte".into());
+        }
+        if self.shared.view().state != TaskState::Idle || admission.between_turns {
+            return Err("l’agent travaille encore : attends la fin du tour".into());
+        }
+        let (answer, answered) = mpsc::channel();
+        self.commands
+            .send(command(answer))
+            .map_err(|_| "la tâche est terminée".to_string())?;
+        admission.between_turns = true;
         Ok(answered)
     }
 
@@ -1080,7 +1122,7 @@ fn run(
                 Err(mpsc::TryRecvError::Disconnected) => break,
                 Err(mpsc::TryRecvError::Empty) => {
                     if !shared.admit_goal_turn() {
-                        task.clear_goal_turn();
+                        goal_prompt = Some(prompt);
                         continue;
                     }
                     Ok(Command::Turn(Turn::goal(prompt), false, None))
@@ -1136,6 +1178,28 @@ fn run(
                     engine.end_conversation();
                 }
                 let _ = answer.send(restored);
+                continue;
+            }
+            Ok(Command::EditTurn(redo, answer)) => {
+                let edited = if engine.execution_confirmed_stopped() {
+                    harness
+                        .edit_turn(&mut task, redo)
+                        .map_err(|e| e.to_string())
+                } else {
+                    Err("le moteur n’a pas confirmé l’arrêt de ses outils".into())
+                };
+                if edited.is_ok() {
+                    engine.end_conversation();
+                    goal_wait = None;
+                    goal_prompt = None;
+                    task.clear_goal_turn();
+                }
+                shared
+                    .admission
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .between_turns = false;
+                let _ = answer.send(edited);
                 continue;
             }
             Ok(Command::Rebase(with_conflicts, answer)) => {
@@ -1194,21 +1258,11 @@ fn run(
                 break;
             }
         }
-        // Taken before the consigne becomes the prompt; given to the engine with each turn,
-        // none too, so that images a turn never sent are not sent by the next one.
-        let images = std::mem::take(&mut turn.images);
-        // The journal already holds `turn.failed`; the task stays usable.
-        let prompt = run.and_then(|run| {
-            if run {
-                turn.into_prompt(&task.worktree.path).map(Some)
-            } else {
-                Ok(None)
-            }
-        });
-        let error = match prompt {
-            Ok(None) => None,
-            Ok(Some(prompt)) => engine
-                .run_turn(harness, &mut task, &prompt, images, admission_id.as_deref())
+        // The journal already holds failures after the turn started; the task stays usable.
+        let error = match run {
+            Ok(false) => None,
+            Ok(true) => engine
+                .run_turn(harness, &mut task, turn, admission_id.as_deref())
                 .err()
                 .map(|error| engine.failed_turn(harness, &task, error)),
             Err(error) => Some(error),
@@ -1261,13 +1315,21 @@ pub(crate) fn run_with_images(
     harness: &Harness,
     task: &mut Task,
     engine: &mut dyn termorcharness_core::engine::Engine,
-    prompt: &str,
-    images: Vec<termorcharness_core::image::ToolImage>,
+    mut turn: Turn,
     admission_id: Option<&str>,
 ) -> Result<(), String> {
+    let images = std::mem::take(&mut turn.images);
+    let editor_prompt = (!turn.attachments.is_empty()).then(|| turn.consigne.clone());
+    let prompt = turn.into_prompt(&task.worktree.path)?;
     engine.attach_images(images).map_err(|e| e.to_string())?;
     let ran = harness
-        .run_admitted_turn(task, prompt, engine, admission_id)
+        .run_admitted_turn_with_editor_prompt(
+            task,
+            &prompt,
+            engine,
+            admission_id,
+            editor_prompt.as_deref(),
+        )
         .map(drop)
         .map_err(|e| e.to_string());
     if ran.is_err() {
@@ -1442,8 +1504,11 @@ mod tests {
             &harness,
             &mut task,
             &mut engine,
-            "Regarde",
-            vec![image],
+            Turn {
+                images: vec![image],
+                consigne: "Regarde".into(),
+                ..Turn::mail()
+            },
             None
         )
         .is_err());

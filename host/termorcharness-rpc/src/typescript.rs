@@ -94,6 +94,9 @@ fn contract() -> String {
     declare::<session::TaskState>(&cfg, &mut out);
     declare::<session::Isolation>(&cfg, &mut out);
     declare::<session::TaskView>(&cfg, &mut out);
+    declare::<session::TurnTask>(&cfg, &mut out);
+    declare::<session::TurnEdit>(&cfg, &mut out);
+    out.push_str("export type TranscriptChanged = { type: \"transcriptChanged\", taskId: string, seq: number, turn: number, reverted: boolean };\n\n");
     declare::<session::Prepare>(&cfg, &mut out);
     declare::<session::WakeSet>(&cfg, &mut out);
     declare::<session::GoalSet>(&cfg, &mut out);

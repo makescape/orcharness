@@ -1,7 +1,7 @@
 //! Follows the journal as it is written: one append per committed event.
 use super::projection::Projector;
 use super::store::{line, path, write};
-use super::{model::Entry, TranscriptError};
+use super::TranscriptError;
 use crate::journal::{Event, Journal};
 use std::collections::HashMap;
 use std::fs::File;
@@ -64,6 +64,9 @@ impl Transcripts {
 
     fn try_append(&self, journal: &Journal, event: &Event) -> Result<(), TranscriptError> {
         let mut open = self.open.lock().map_err(|_| TranscriptError::Lock)?;
+        if crate::turn_edits::change(event).is_some() {
+            open.remove(&event.task_id);
+        }
         if let Some((projector, file)) = open.get_mut(&event.task_id) {
             let mut bytes = Vec::new();
             for entry in projector.project(event) {
@@ -75,10 +78,12 @@ impl Transcripts {
             }
         } else {
             let mut projector = Projector::new();
-            let entries: Vec<Entry> = journal
-                .task_events(&event.task_id)?
+            let mut events = journal.task_events(&event.task_id)?;
+            events.retain(|e| e.seq <= event.seq);
+            let edits = crate::turn_edits::TurnEdits::read(&events);
+            let entries: Vec<_> = events
                 .iter()
-                .filter(|e| e.seq <= event.seq)
+                .filter(|e| edits.keeps(e))
                 .flat_map(|e| projector.project(e))
                 .collect();
             let target = write(&self.dir, &event.task_id, &entries)?;

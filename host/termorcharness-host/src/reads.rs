@@ -90,6 +90,7 @@ impl HarnessHost {
                     runtime_protocol: 1,
                     review_protocol: REVIEW_PROTOCOL,
                     question_protocol: 1,
+                    turn_edit_protocol: 1,
                     idempotency_protocol: Some(1),
                     plan_control_protocol: cfg!(feature = "orchestration").then_some(1),
                     systems_protocol: (cfg!(feature = "orchestration")
@@ -115,6 +116,7 @@ impl HarnessHost {
                 runtime_protocol: 1,
                 review_protocol: REVIEW_PROTOCOL,
                 question_protocol: 1,
+                turn_edit_protocol: 1,
                 idempotency_protocol: None,
                 plan_control_protocol: None,
                 systems_protocol: None,

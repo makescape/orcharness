@@ -11,11 +11,41 @@ use crate::api::ForkView;
 use crate::hub::TaskState;
 use crate::sessions::Hold;
 use crate::HarnessHost;
-use termorcharness_core::harness::{CheckpointRestored, Forked};
+use termorcharness_core::harness::{CheckpointRestored, Forked, TurnEdit};
 
 const RUNNING: &str = "l’agent travaille encore : attends la fin du tour";
 
 impl HarnessHost {
+    pub fn edit_turn(&self, task_id: &str, redo: bool) -> Result<TurnEdit, String> {
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        let mut open = None;
+        let _held = self.hold(task_id, Hold::Restore, |session| {
+            let Some(session) = session else {
+                return Ok(());
+            };
+            match session.view().state {
+                TaskState::Running | TaskState::Starting => {
+                    Err(format!("{RUNNING} pour modifier un tour"))
+                }
+                TaskState::Idle => {
+                    open = Some(session.edit_turn(redo)?);
+                    Ok(())
+                }
+                TaskState::Closed | TaskState::Failed => Ok(()),
+            }
+        })?;
+        match open {
+            Some(answer) => answer.recv().map_err(|_| {
+                "la tâche s’est fermée avant la modification du tour : réessaie".to_string()
+            })?,
+            None => ready
+                .harness
+                .edit_closed_turn(task_id, redo)
+                .map_err(|e| e.to_string()),
+        }
+    }
+
     /// Brings the folder of `task_id` back to `checkpoint` (a turn, `base`, or a commit
     /// its journal names), after a backup of the folder as it is: restoring that backup
     /// undoes it. Refused while a turn runs, or while the task is held for another reason.
@@ -202,6 +232,137 @@ mod tests {
         harness.close_task(task).unwrap();
     }
 
+    #[test]
+    fn undo_redo_restore_files_transcripts_and_the_engine_recap() {
+        use serde_json::json;
+        use termorcharness_core::engine::{EngineStep, ScriptedEngine};
+        use termorcharness_core::permissions::PermissionMode;
+        use termorcharness_store::transcript;
+
+        if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let host = HarnessHost::open(data);
+        let harness = &host.ready_ref().unwrap().harness;
+        let repo = repository(dir.path());
+        let task_id = "desk-turn-edit";
+        let mut task = harness.create_task(&repo, task_id, "HEAD").unwrap();
+        harness.set_mode(&mut task, PermissionMode::Full).unwrap();
+
+        let call = |method| crate::rpc::dispatch(&host, method, json!({"taskId":task_id}));
+        assert!(call("harness_undo_turn")
+            .unwrap_err()
+            .contains("aucun tour terminé"));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        host.subscribe(move |update| sender.send(update).is_ok())
+            .unwrap();
+        let file = task.worktree.path.join("tracked-by-turn.txt");
+        std::fs::write(&file, "before first").unwrap();
+        let run = |task: &mut termorcharness_core::Task, prompt: &str, content, attached: bool| {
+            let code = format!(
+                "from pathlib import Path\nPath('tracked-by-turn.txt').write_text({content:?})"
+            );
+            let mut engine = ScriptedEngine::new(vec![
+                EngineStep::UseTool {
+                    id: "write".into(),
+                    name: "run_code".into(),
+                    input: json!({"code":code}),
+                },
+                EngineStep::Say {
+                    text: format!("Réponse à {prompt}"),
+                },
+                EngineStep::Done,
+            ]);
+            let attachments = if attached {
+                crate::attachments::decode(vec![crate::attachments::AttachmentInput {
+                    name: "note.txt".into(),
+                    content: "data:text/plain;base64,aGk=".into(),
+                }])
+                .unwrap()
+            } else {
+                Vec::new()
+            };
+            let turn = Turn {
+                consigne: prompt.into(),
+                attachments,
+                ..Turn::mail()
+            };
+            crate::session::run_with_images(harness, task, &mut engine, turn, None).unwrap();
+        };
+        run(&mut task, "premier message", "first turn", false);
+        std::fs::write(&file, "between turns").unwrap();
+        run(&mut task, "deuxième message", "second turn", true);
+        let attachment_dir = task.worktree.path.join(".termorcharness-attachments");
+        assert!(attachment_dir.exists());
+        harness.close_task(task).unwrap();
+
+        assert_eq!(
+            call("harness_undo_turn").unwrap(),
+            json!({"turn":2,"prompt":"deuxième message"})
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "between turns");
+        assert!(attachment_dir.exists());
+        let read = || serde_json::to_string(&host.transcript(task_id).unwrap()).unwrap();
+        assert!(!read().contains("deuxième message"));
+        assert!(read().contains("premier message"));
+        let recap = harness.engine_restart_recap(task_id).unwrap();
+        assert!(recap.contains("premier message") && !recap.contains("deuxième message"));
+        let journal = harness.journal().task_events(task_id).unwrap();
+        assert_eq!(
+            transcript::verify(harness.transcripts().dir(), task_id, &journal).unwrap(),
+            transcript::Sync::InSync
+        );
+        let update = receiver
+            .try_iter()
+            .find(|update| matches!(update, crate::hub::Update::TranscriptChanged { .. }))
+            .unwrap();
+        let json = serde_json::to_value(update).unwrap();
+        assert_eq!(json["type"], "transcriptChanged");
+        assert_eq!(json["taskId"], task_id);
+        assert_eq!(json["turn"], 2);
+        assert_eq!(json["reverted"], true);
+        assert!(json["seq"].as_i64().unwrap() > 0);
+        assert_eq!(call("harness_undo_turn").unwrap()["turn"], 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "before first");
+        assert!(!read().contains("premier message"));
+        assert_eq!(call("harness_redo_turn").unwrap()["turn"], 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "between turns");
+        assert_eq!(call("harness_redo_turn").unwrap()["turn"], 2);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "second turn");
+        assert!(attachment_dir.exists());
+        assert!(read().contains("deuxième message"));
+
+        call("harness_undo_turn").unwrap();
+        let mut task = harness.reopen_task(task_id).unwrap().task;
+        run(&mut task, "troisième message", "replacement turn", false);
+        harness.close_task(task).unwrap();
+        assert!(call("harness_redo_turn")
+            .unwrap_err()
+            .contains("aucun tour à rétablir"));
+        assert!(!read().contains("deuxième message"));
+
+        // A journal can still name a checkpoint whose Git object was lost.
+        let journal = harness.journal();
+        for (kind, payload) in [
+            (
+                "checkpoint.before_turn",
+                json!({"commit":"0123456789abcdef0123456789abcdef01234567"}),
+            ),
+            ("turn.started", json!({"consigne":"Ancien message"})),
+            ("turn.finished", json!({})),
+        ] {
+            journal.append(task_id, Some(4), kind, payload).unwrap();
+        }
+        let refused = call("harness_undo_turn").unwrap_err();
+        assert!(
+            refused.contains("le checkpoint du tour a disparu"),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "replacement turn");
+    }
+
     /// The window's path end to end: a fork made from the turn of its source, then opened by
     /// its first message on a scripted agent, which reads the recap of the source; while that
     /// turn runs, neither a restore nor another fork goes; between turns, back to the start
@@ -274,6 +435,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         wait_for("une carte du tour du fork", || !waiting().is_empty());
+        let refused = host.edit_turn("desk-fork-1", false).unwrap_err();
+        assert!(refused.contains("travaille encore"), "{refused}");
         let refused = host.restore_checkpoint("desk-fork-1", "base").unwrap_err();
         assert!(refused.contains("travaille encore"), "{refused}");
         let refused = host

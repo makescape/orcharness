@@ -91,7 +91,7 @@ pub use budget::{
     WARNING_RATIO,
 };
 pub use catalog::{CatalogAgent, CatalogSkill, FolderCatalog};
-pub use checkpoints::{CheckpointRestored, Forked};
+pub use checkpoints::{CheckpointRestored, Forked, TurnEdit};
 pub use config::{toolchain, HarnessConfig, HarnessError, HarnessStatus, LimitCheckpoint};
 pub use declared_agents::{
     user_agents_path, AgentOrigin, AgentWarning, DeclaredAgent, DeclaredAgents, Resolved, Role,
