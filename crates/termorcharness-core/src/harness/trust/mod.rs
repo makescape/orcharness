@@ -12,7 +12,7 @@
 pub(super) mod declare;
 mod store;
 
-pub(crate) use declare::mcp_server_digest;
+pub(crate) use declare::{mcp_server_digest, sha256};
 pub use declare::{Declaration, DeclarationKind, Declarations, Skipped as SkippedDeclaration};
 pub use store::TrustRecord;
 
@@ -131,13 +131,18 @@ impl Harness {
             task.system_ready = task.system.is_some();
             return Ok(Settled::Trusted);
         }
-        let card = trust_card(
+        let mut card = trust_card(
             format!("card-{}", self.next_card.fetch_add(1, Ordering::SeqCst) + 1),
             task,
             &project,
             &found,
             record.as_ref(),
         );
+        if let Some(values) = self.secret_values(&task.id) {
+            values.sanitize_value(&mut card.input);
+        } else {
+            termorcharness_store::redact::redact_value(&mut card.input);
+        }
         // On disk before anyone can answer it, as a permission card.
         let asked = serde_json::to_value(&card).unwrap_or(Value::Null);
         self.record(&task.id, None, "project.trust_asked", asked)?;

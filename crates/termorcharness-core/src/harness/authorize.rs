@@ -3,9 +3,11 @@
 //! taken by a grant (an earlier answer for the turn or the task). A request
 //! that leaves the machine from a tainted task is asked on its own card.
 use super::grants::Grant;
+use super::project_grants::Candidate;
 use super::{Harness, HarnessError};
 use crate::permissions::{
-    Card, Decision, Evaluation, PermissionMode, PermissionRequest, RequestKind, Rule, Scope,
+    Card, CardPayload, Decision, Evaluation, PermissionMode, PermissionRequest, RequestKind, Rule,
+    Scope,
 };
 use crate::taint::TaintSource;
 use serde_json::{json, Value};
@@ -33,6 +35,7 @@ impl Harness {
     /// [`Self::authorize`] for an `mcp.call`. `read_only`: its server listed the tool as
     /// read-only ([`termorcharness_mcp::Hub::read_only`]), which Auto lets run without a
     /// card unless the task is tainted ([`PermissionMode::apply_read_only_mcp`]).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn authorize_mcp_call(
         &self,
         task_id: &str,
@@ -41,11 +44,48 @@ impl Harness {
         taint: &[TaintSource],
         request: PermissionRequest,
         read_only: bool,
+        project_rule: Option<Candidate>,
     ) -> Result<Decision, HarnessError> {
         let grouping = Some(request.key());
         let exit = crate::taint::is_exit(&request);
         self.decide(
-            task_id, turn, mode, taint, request, grouping, exit, false, read_only,
+            task_id,
+            turn,
+            mode,
+            taint,
+            request,
+            grouping,
+            exit,
+            false,
+            read_only,
+            None,
+            project_rule,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn authorize_write(
+        &self,
+        task_id: &str,
+        turn: u32,
+        mode: PermissionMode,
+        taint: &[TaintSource],
+        request: PermissionRequest,
+        worktree: &std::path::Path,
+    ) -> Result<Decision, HarnessError> {
+        let grouping = Some(request.key());
+        self.decide(
+            task_id,
+            turn,
+            mode,
+            taint,
+            request,
+            grouping,
+            false,
+            false,
+            false,
+            Some(worktree),
+            None,
         )
     }
 
@@ -77,6 +117,8 @@ impl Harness {
             exit,
             engine_prompt,
             false,
+            None,
+            None,
         )
     }
 
@@ -93,6 +135,8 @@ impl Harness {
         exit: bool,
         engine_prompt: bool,
         read_only: bool,
+        write_root: Option<&std::path::Path>,
+        project_rule: Option<Candidate>,
     ) -> Result<Decision, HarnessError> {
         let key = request.key();
         let tainted = !taint.is_empty() && exit;
@@ -131,6 +175,22 @@ impl Harness {
                     .unwrap_or_else(|| format!("refused by policy ({key})")),
             },
             Rule::Ask => {
+                let values = self.secret_values(task_id);
+                let sanitize = |text: &str| match &values {
+                    Some(values) => values.sanitize(text).text,
+                    None => termorcharness_store::redact::redact(text),
+                };
+                let project_rule = project_rule.filter(|candidate| {
+                    evaluation.groupable
+                        && !tainted
+                        && sanitize(&candidate.rule.server) == candidate.rule.server
+                        && sanitize(&candidate.rule.tool) == candidate.rule.tool
+                });
+                if let Some(candidate) = &project_rule {
+                    if self.use_project_grant(task_id, turn, candidate)? {
+                        return Ok(Decision::Allow);
+                    }
+                }
                 let covering = evaluation
                     .groupable
                     .then(|| self.grants().covering(task_id, turn, &grouping).cloned())
@@ -151,23 +211,26 @@ impl Harness {
                     )?;
                     return Ok(Decision::Allow);
                 }
-                let mut card_input = journal_preview(input);
-                match self.secret_values(task_id) {
-                    Some(values) => {
-                        values.sanitize_value(&mut card_input);
-                    }
-                    None => termorcharness_store::redact::redact_value(&mut card_input),
-                }
+                let mut full_input = input.clone();
+                redact_card_input(&mut full_input, &sanitize);
+                let summary = evaluation.reason.map_or_else(
+                    || summarize(kind, name, &full_input),
+                    |reason| sanitize(&reason),
+                );
+                let mut payload = CardPayload::from_redacted(&full_input);
+                payload.write_diff =
+                    write_root.map(|root| super::write_diff::preview(root, input, &sanitize));
+                payload.project_rule = project_rule
+                    .as_ref()
+                    .map(|candidate| candidate.rule.clone());
                 let card = Card {
                     id: format!("card-{}", self.next_card.fetch_add(1, Ordering::SeqCst) + 1),
                     task_id: task_id.into(),
                     turn,
                     kind,
                     name: name.into(),
-                    summary: evaluation
-                        .reason
-                        .unwrap_or_else(|| summarize(kind, name, input)),
-                    input: card_input,
+                    summary,
+                    input: journal_preview(&full_input),
                     groupable: evaluation.groupable,
                     taint: label.clone(),
                     secret_request: self.secret_request(&request),
@@ -179,18 +242,28 @@ impl Harness {
                     "permission.card",
                     serde_json::to_value(&card).unwrap_or(Value::Null),
                 )?;
-                let answer = self.approver.decide(&card);
+                let answer = self.approver.decide_with_payload(&card, payload);
                 // A refusal, or a card that cannot be grouped, covers this card only.
-                let scope = if card.groupable && answer.decision == Decision::Allow {
+                let scope = if card.groupable
+                    && answer.decision == Decision::Allow
+                    && (answer.scope != Scope::Project || project_rule.is_some())
+                {
                     answer.scope
                 } else {
                     Scope::Once
                 };
                 // The model learns why this one was asked, whoever refused it.
                 let decision = match answer.decision {
-                    Decision::Deny { reason } if tainted => Decision::Deny {
-                        reason: format!("{reason} ({})", crate::taint::model_note(taint)),
-                    },
+                    Decision::Deny { reason } => {
+                        let reason = sanitize(&reason);
+                        Decision::Deny {
+                            reason: if tainted {
+                                format!("{reason} ({})", crate::taint::model_note(taint))
+                            } else {
+                                reason
+                            },
+                        }
+                    }
                     decision => decision,
                 };
                 let mut receipt = json!({ "cardId": card.id, "by": "human", "decision": decision, "scope": scope });
@@ -205,6 +278,9 @@ impl Harness {
                     "permission.decided",
                     marked(receipt, &label, native_exit),
                 )?;
+                if let Some(candidate) = project_rule.filter(|_| scope == Scope::Project) {
+                    self.create_project_grant(task_id, &card.id, candidate)?;
+                }
                 // Kept only once journaled: a grant never covers anything unrecorded.
                 self.grants().add(
                     task_id,
@@ -334,6 +410,26 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
             input.get("identity").and_then(Value::as_str).unwrap_or("?")
         ),
         _ => format!("{name} demandé"),
+    }
+}
+
+/// Unlike a journal event's fixed keys, an approval input can have arbitrary keys.
+fn redact_card_input(value: &mut Value, sanitize: &impl Fn(&str) -> String) {
+    match value {
+        Value::String(text) => *text = sanitize(text),
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| redact_card_input(value, sanitize)),
+        Value::Object(object) => {
+            *object = std::mem::take(object)
+                .into_iter()
+                .map(|(key, mut value)| {
+                    redact_card_input(&mut value, sanitize);
+                    (sanitize(&key), value)
+                })
+                .collect();
+        }
+        _ => {}
     }
 }
 

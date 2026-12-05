@@ -87,6 +87,9 @@ pub const METHODS: &[Method] = &[
     reads("harness_read_file"),
     reads("harness_list_dir"),
     reads("harness_journal"),
+    reads("harness_card_payload"),
+    reads("harness_project_rules"),
+    works("harness_project_rule_revoke"),
     // The life of a task.
     works("harness_start"),
     // Sets a new task up before its first message, which `harness_start` then brings
@@ -94,6 +97,8 @@ pub const METHODS: &[Method] = &[
     works("harness_prepare"),
     works("harness_resume"),
     works("harness_send"),
+    works("harness_steer"),
+    works("harness_user_shell"),
     works("harness_wake_set"),
     // The goal loop (`runtime.goal`, 21/11/2026).
     works("harness_goal_set"),
@@ -102,6 +107,7 @@ pub const METHODS: &[Method] = &[
     works("harness_plan_control"),
     reads("harness_plan_state"),
     reads("harness_interrupt"),
+    works("harness_interrupt_agent"),
     // Stops the running turn and keeps the session (29/11/2026); an older harness lacks it.
     reads("harness_stop"),
     reads("harness_close"),
@@ -257,11 +263,15 @@ mod tests {
             "harness_prepare",
             "harness_resume",
             "harness_send",
+            "harness_steer",
+            "harness_interrupt_agent",
+            "harness_user_shell",
             "harness_wake_set",
             "harness_goal_set",
             "harness_goal_control",
             "harness_plan_control",
             "harness_answer",
+            "harness_project_rule_revoke",
             "harness_answer_question",
             "harness_delete",
             "harness_apply_changes",

@@ -18,6 +18,14 @@ pub struct StatusView {
     pub runtime_protocol: u32,
     pub review_protocol: u32,
     pub question_protocol: u32,
+    #[serde(flatten)]
+    pub approvals: termorcharness_rpc::session::ApprovalCapabilities,
+    #[serde(flatten)]
+    pub steering: termorcharness_rpc::session::SteeringCapabilities,
+    #[serde(flatten)]
+    pub shell: termorcharness_rpc::session::ShellCapabilities,
+    #[serde(flatten)]
+    pub agents: termorcharness_rpc::session::AgentCapabilities,
     /// Checkpoint-backed turn undo and redo.
     pub turn_edit_protocol: u32,
     /// Manual compaction of an idle runtime context, when built.
@@ -222,16 +230,24 @@ pub fn digests(values: Vec<String>) -> Result<Vec<String>, String> {
     Ok(values)
 }
 
-pub fn answer(decision: &str, scope: &str) -> Result<Answer, String> {
-    let decision = match decision {
-        "allow" => Decision::Allow,
-        // Sent back to the model: in English.
-        "deny" => Decision::Deny {
+pub fn answer(decision: &str, scope: &str, note: Option<&str>) -> Result<Answer, String> {
+    let decision = match (decision, note) {
+        ("allow", None) => Decision::Allow,
+        ("allow", Some(_)) => return Err("une note accompagne uniquement un refus".into()),
+        ("deny", Some(note)) => {
+            if note.trim().is_empty() || note.chars().take(2001).count() > 2000 {
+                return Err("la note doit contenir de 1 à 2 000 caractères".into());
+            }
+            Decision::Deny {
+                reason: format!("The user refused this request and wrote:\n{note}"),
+            }
+        }
+        ("deny", None) => Decision::Deny {
             reason: "the user refused this request".into(),
         },
-        other => return Err(format!("décision inconnue : {other}")),
+        _ => return Err("décision inconnue".into()),
     };
-    let scope = Scope::parse(scope).ok_or_else(|| format!("portée inconnue : {scope}"))?;
+    let scope = Scope::parse(scope).ok_or("portée inconnue")?;
     Ok(Answer { decision, scope })
 }
 
@@ -323,19 +339,34 @@ mod tests {
     }
 
     #[test]
+    fn a_denial_note_is_bounded_and_attributed_to_the_user() {
+        let note = "Préférer une lecture seule";
+        let result = answer("deny", "once", Some(note)).unwrap();
+        assert_eq!(
+            result.decision,
+            Decision::Deny {
+                reason: format!("The user refused this request and wrote:\n{note}"),
+            }
+        );
+        assert!(answer("allow", "once", Some(note)).is_err());
+        assert!(answer("deny", "once", Some("  ")).is_err());
+        assert!(answer("deny", "once", Some(&"é".repeat(2001))).is_err());
+    }
+
+    #[test]
     fn answers_are_parsed_strictly() {
         assert_eq!(
-            answer("allow", "turn").unwrap(),
+            answer("allow", "turn", None).unwrap(),
             Answer {
                 decision: Decision::Allow,
                 scope: Scope::Turn
             }
         );
         assert!(matches!(
-            answer("deny", "once").unwrap().decision,
+            answer("deny", "once", None).unwrap().decision,
             Decision::Deny { .. }
         ));
-        assert!(answer("maybe", "once").is_err());
-        assert!(answer("allow", "forever").is_err());
+        assert!(answer("maybe", "once", None).is_err());
+        assert!(answer("allow", "forever", None).is_err());
     }
 }

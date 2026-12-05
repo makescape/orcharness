@@ -71,6 +71,20 @@ impl Turn {
             "mail.wake" if p["reason"] == "question" => vec![emit.notice("Réveil : un travailleur attend une réponse de contenu.".into())],
             "mail.wake" => vec![emit.notice("Réveil : des travailleurs ont terminé.".into())],
             "mail.wake_held" => vec![emit.notice("Réveil retenu : limite de 10 réveils en 30 minutes. Les nouvelles seront livrées avec ton prochain message.".into())],
+            "turn.steered" => vec![emit.text(Role::User, str_of(p, "text"))],
+            "user.shell_requested" => vec![emit.entry(Role::User, vec![Block::ToolUse {
+                id: format!("user-shell-{}", emit.event.seq),
+                name: "user_shell".into(),
+                input: serde_json::json!({"command":p["command"]}),
+                executor: Executor::Harness,
+            }])],
+            "user.shell_result" => vec![emit.entry(Role::Tool, vec![Block::ToolResult {
+                tool_use_id: str_of(p, "toolId").into(),
+                status: str_of(&p["result"], "status").into(),
+                output: str_of(&p["result"], "output").into(),
+                error: p["result"]["error"].as_str().map(str::to_owned),
+                images: Vec::new(),
+            }])],
             "engine.plan" => vec![emit.entry(
                 Role::Assistant,
                 vec![Block::Plan { text: str_of(p, "text").into() }],
@@ -169,6 +183,7 @@ impl Turn {
                 }
                 Vec::new()
             }
+            "kernel.result" if p["userShell"] == true => vec![],
             "kernel.result" => {
                 let id = str_of(p, "toolId");
                 let pending = self.take(id).unwrap_or_default();

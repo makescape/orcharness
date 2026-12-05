@@ -37,6 +37,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
         steps: VecDeque::new(),
         session_id: None,
         prompt_id: None,
+        steer_prompt: None,
         session_cost_usd: None,
         context_read: false,
         auth_failed: false,

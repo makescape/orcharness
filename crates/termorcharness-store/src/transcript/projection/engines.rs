@@ -28,6 +28,13 @@ pub(super) fn project(emit: &Emit) -> Vec<Entry> {
         "engine.claude.thinking_resumed" => {
             vec![emit.notice("Raisonnement repris après une coupure.".into())]
         }
+        "engine.codex.todo" => {
+            let id = format!("codex-todo-{}", emit.event.seq);
+            vec![
+                tool_use(emit, &id, "TodoWrite", p.clone()),
+                emit.result(&id, "ok", "", None),
+            ]
+        }
         "engine.claude.tool" => vec![tool_use(
             emit,
             str_of(p, "id"),

@@ -12,8 +12,8 @@ use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use termorcharness_core::engine::{
-    compose_instructions, DeltaKind, Engine, EngineError, EngineStep, ModelChoice, StoppedUsage,
-    ToolResult, WebSearchSandbox,
+    compose_instructions, DeltaKind, Engine, EngineError, EngineStep, ModelChoice, SteeringPoll,
+    SteeringResult, StoppedUsage, ToolResult, WebSearchSandbox,
 };
 use termorcharness_core::harness::AgentDeadline;
 use termorcharness_core::image::ToolImage;
@@ -676,6 +676,16 @@ impl CodexEngine {
                 }))
             }
             Message::Notification { method, params } => Ok(match method.as_str() {
+                "turn/plan/updated"
+                    if self.web_search.is_none()
+                        && self.thread_id.is_some()
+                        && self.turn_id.is_some()
+                        && params["threadId"].as_str() == self.thread_id.as_deref()
+                        && params["turnId"].as_str() == self.turn_id.as_deref() =>
+                {
+                    checklist(&params)
+                }
+                "turn/plan/updated" => None,
                 "item/agentMessage/delta" | "item/plan/delta" => delta(DeltaKind::Text, &params),
                 "item/reasoning/summaryTextDelta" => delta(DeltaKind::Reasoning, &params),
                 "item/completed" => {
@@ -937,6 +947,27 @@ fn delta(kind: DeltaKind, params: &Value) -> Option<EngineStep> {
 
 /// A user message as app-server's `UserInput` items: its text, then each image the user
 /// joined to it as an `image` with a base64 `data:` URL.
+fn checklist(params: &Value) -> Option<EngineStep> {
+    let todos = params["plan"]
+        .as_array()?
+        .iter()
+        .filter_map(|step| {
+            let content = step["step"].as_str()?;
+            let status = match step["status"].as_str()? {
+                "inProgress" | "in_progress" => "in_progress",
+                "completed" => "completed",
+                "pending" => "pending",
+                _ => return None,
+            };
+            Some(json!({"content": content, "activeForm": content, "status": status}))
+        })
+        .collect::<Vec<_>>();
+    Some(EngineStep::Event {
+        kind: "codex.todo".into(),
+        payload: json!({"todos": todos}),
+    })
+}
+
 fn user_input(text: &str, images: &[ToolImage]) -> Value {
     let mut input = vec![json!({ "type": "text", "text": text })];
     input.extend(
@@ -1251,6 +1282,18 @@ impl Engine for CodexEngine {
         self.next_guarded(last, &mut || Ok(()))
     }
 
+    fn supports_steering(&self) -> bool {
+        self.web_search.is_none()
+    }
+
+    fn next_with_steering(
+        &mut self,
+        last: Option<ToolResult>,
+        poll: &mut SteeringPoll<'_>,
+    ) -> Result<EngineStep, EngineError> {
+        self.receive(last, &mut || Ok(()), poll)
+    }
+
     fn continuation_tokens(&self, result: &ToolResult) -> Option<u64> {
         self.last_request_tokens.map(|previous| {
             // The response joins the existing conversation. Use bytes so a large
@@ -1274,6 +1317,37 @@ impl Engine for CodexEngine {
         &mut self,
         last: Option<ToolResult>,
         guard: &mut dyn FnMut() -> Result<(), EngineError>,
+    ) -> Result<EngineStep, EngineError> {
+        self.receive(last, guard, &mut |_| Ok(()))
+    }
+}
+
+impl CodexEngine {
+    fn steer(&mut self, text: &str) -> SteeringResult {
+        use super::client::ClientError;
+        let (Some(thread), Some(turn)) = (&self.thread_id, &self.turn_id) else {
+            return SteeringResult::Unavailable;
+        };
+        let request = json!({
+            "threadId": thread, "expectedTurnId": turn, "input": user_input(text, &[]),
+        });
+        match self.server.request(
+            "turn/steer",
+            request,
+            self.config.request_timeout.min(Duration::from_secs(5)),
+        ) {
+            Ok(reply) if reply["turnId"] == *turn => SteeringResult::Steered,
+            Err(ClientError::Rpc { code: -32601, .. }) => SteeringResult::Unsupported,
+            Err(ClientError::Rpc { .. }) => SteeringResult::Rejected,
+            _ => SteeringResult::Uncertain,
+        }
+    }
+
+    fn receive(
+        &mut self,
+        last: Option<ToolResult>,
+        guard: &mut dyn FnMut() -> Result<(), EngineError>,
+        poll: &mut SteeringPoll<'_>,
     ) -> Result<EngineStep, EngineError> {
         guard()?;
         self.stopped_turn()?;
@@ -1320,6 +1394,7 @@ impl Engine for CodexEngine {
                     self.turn_timeout.as_secs()
                 )));
             }
+            poll(&mut |text| self.steer(text))?;
             let message = self
                 .server
                 .next_message(remaining.min(Duration::from_secs(1)))
@@ -1424,6 +1499,30 @@ impl Drop for CodexEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_plan_updates_use_todowrite_statuses_and_allow_an_empty_list() {
+        let params = json!({"plan": [
+            {"step":"Read","status":"completed"},
+            {"step":"Edit","status":"inProgress"},
+            {"step":"Test","status":"pending"},
+        ]});
+        let Some(EngineStep::Event { kind, payload }) = checklist(&params) else {
+            panic!("no checklist");
+        };
+        assert_eq!(kind, "codex.todo");
+        assert_eq!(
+            payload,
+            json!({"todos": [
+                {"content":"Read","activeForm":"Read","status":"completed"},
+                {"content":"Edit","activeForm":"Edit","status":"in_progress"},
+                {"content":"Test","activeForm":"Test","status":"pending"},
+            ]})
+        );
+        assert!(
+            matches!(checklist(&json!({"plan": []})), Some(EngineStep::Event { payload, .. }) if payload == json!({"todos": []}))
+        );
+    }
 
     /// The search's profile denies the data directory whether its engine ran with no
     /// profile (`engine.sandbox` off) or with one, whose own denied folders it keeps: the

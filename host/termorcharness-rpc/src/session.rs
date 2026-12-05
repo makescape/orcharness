@@ -1,6 +1,207 @@
 //! A task as the window lists it, a fork of one, and the files joined to a consigne.
 use serde::{Deserialize, Serialize};
 
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct CardPayloadCall {
+    pub card_id: String,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct CardPayloadView {
+    /// JSON text, possibly a prefix when truncated.
+    pub payload: String,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub write_diff: Option<CardWriteDiffView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub project_rule: Option<ProjectRuleMatchView>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CardWriteDiffView {
+    Text { diff: String, truncated: bool },
+    Binary,
+    Unavailable { truncated: bool },
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct AnswerCard {
+    pub card_id: String,
+    #[cfg_attr(test, ts(type = "\"allow\" | \"deny\""))]
+    pub decision: String,
+    #[cfg_attr(test, ts(type = "\"once\" | \"turn\" | \"task\" | \"project\""))]
+    pub scope: String,
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalCapabilities {
+    pub card_payload_protocol: u32,
+    pub card_write_diff_protocol: u32,
+    pub denial_note_protocol: u32,
+    pub project_rule_protocol: u32,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRulesCall {
+    pub project: String,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRuleRevoke {
+    pub project: String,
+    pub rule_id: String,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRuleMatchView {
+    pub server: String,
+    pub tool: String,
+    pub endpoint_sha256: String,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ProjectRuleView {
+    pub id: String,
+    #[serde(flatten)]
+    pub rule: ProjectRuleMatchView,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SteerTurn {
+    pub task_id: String,
+    pub expected_turn: u32,
+    pub text: String,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum SteerStatus {
+    Steered,
+    Unsupported,
+    Unavailable,
+    Busy,
+    Rejected,
+    Uncertain,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct SteerResult {
+    pub status: SteerStatus,
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SteeringCapabilities {
+    pub steer_protocol: u32,
+    pub steering_engines: Vec<&'static str>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct UserShellCall {
+    pub task_id: String,
+    pub command: String,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct UserShellView {
+    #[cfg_attr(
+        test,
+        ts(
+            type = "\"ok\" | \"error\" | \"interrupted\" | \"timed_out\" | \"crashed\" | \"memory_limit\" | \"cpu_limit\" | \"denied\""
+        )
+    )]
+    pub status: String,
+    pub output: String,
+    pub error: Option<String>,
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ShellCapabilities {
+    pub user_shell_protocol: u32,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct InterruptAgent {
+    pub task_id: String,
+    pub expected_turn: u32,
+    pub agent_id: String,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum InterruptAgentStatus {
+    Interrupted,
+    NotRunning,
+    Unsupported,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct InterruptAgentResult {
+    pub status: InterruptAgentStatus,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCapabilities {
+    pub codex_checklist_protocol: u32,
+    pub agent_interrupt_protocol: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct CodexTodoInput {
+    pub todos: Vec<CodexTodo>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct CodexTodo {
+    pub content: String,
+    pub active_form: String,
+    #[cfg_attr(test, ts(type = "\"pending\" | \"in_progress\" | \"completed\""))]
+    pub status: String,
+}
+
 /// Life of a desktop task, as the window shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]

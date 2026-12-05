@@ -190,6 +190,29 @@ rights. Two recent cases:
 - Copying the user's `xcrun` cache into each sandboxed `TMPDIR` was tried and removed for the same reason; that cost
   stays unfixed ([engine programs](docs/agents/engine-programs.md)).
 
+The approval payload RPC serves only pending cards. It retains a bounded copy in memory after masking the
+whole input, before taking any preview or truncating the RPC response. The optional write preview reads only a
+bounded regular file beneath the worktree without following links and refuses hard links. The preview never writes
+or authorizes anything. A denial note never grants permission. It is masked before it is sent to the model
+as the user's reason and journaled with the decision.
+
+Project approval rules cover only argument-free calls to a named tool of a named, unauthenticated HTTPS
+Streamable HTTP MCP server with the same endpoint digest. They replace only a groupable Ask-mode card after
+policy evaluation, and tainted exits still require their own card. The server and its tool can change their
+behavior at the same endpoint. Rules live in the private harness journal keyed by project, beyond the lifetime
+of the granting session. Revocation stops subsequent decisions, including decisions of other sessions.
+
+Steering is accepted for the named active turn only. It passes a masked user message through the active
+engine's existing transport without changing sandbox, permission mode or tool policy.
+
+User shell commands use the task kernel and its normal `tool:run_code` authorization. Commands go through
+the same policy and sandbox as a model cell, including the read-only kernel in Plan. The host never runs the
+command in its own shell. Output and errors use the kernel's existing masking before entering the next prompt.
+
+Targeted sub-agent interruption applies only to a currently registered read-only `delegate` child of the
+named task and turn. The host journals the signal before setting it, and leaves the parent and sibling controls
+untouched. Engine-owned delegation stays outside this RPC.
+
 ## Secrets
 
 - **Environment**: a sandboxed kernel starts from an emptied environment with a system PATH and its own HOME and

@@ -35,6 +35,7 @@
 //! - [`skills`]: skills (`SKILL.md`) of the user and of a trusted project, for every engine
 //! - [`mcp_servers`]: MCP servers declared by the user and by a trusted project
 //! - [`python`]: which Python runs a kernel, and termorcharness's own environment (DEV-ESC-83)
+mod agent_interrupt;
 mod agents;
 mod apply;
 mod assembly_recovery;
@@ -51,6 +52,8 @@ mod engine_restart;
 mod fs;
 mod goal;
 mod grants;
+mod project_grants;
+pub use project_grants::ProjectRule;
 mod host;
 mod images;
 pub mod mail;
@@ -76,6 +79,9 @@ mod secret_watch;
 mod secrets;
 mod session_metadata;
 mod sink;
+mod steering;
+pub use steering::Steering;
+pub use turn::UserShellResult;
 mod skills;
 pub mod systems;
 mod taint;
@@ -84,6 +90,7 @@ mod trust;
 mod turn;
 pub mod usage_summary;
 mod workers;
+mod write_diff;
 
 pub use agents::{AgentDeadline, AgentSource};
 pub use apply::{last_applied, pending_apply, Applied};
@@ -168,6 +175,7 @@ pub struct Harness {
     sink: Arc<dyn EventSink>,
     next_card: AtomicU64,
     grants: Mutex<grants::Grants>,
+    project_grants: Mutex<()>,
     places: places::Places,
     /// The secret values of each open task that has some ([`secrets`]).
     secrets: Mutex<HashMap<String, Arc<crate::secret_values::SecretValues>>>,
@@ -210,6 +218,7 @@ impl Harness {
             sink,
             next_card,
             grants: Mutex::default(),
+            project_grants: Mutex::default(),
             places,
             secrets: Mutex::default(),
             python_env_rebuild: AtomicBool::new(false),

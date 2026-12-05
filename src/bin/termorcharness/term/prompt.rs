@@ -75,5 +75,6 @@ fn reach(scope: Scope) -> &'static str {
         Scope::Once => "",
         Scope::Turn => ", pour le reste du tour",
         Scope::Task => ", pour le reste de la tâche",
+        Scope::Project => ", pour le projet",
     }
 }

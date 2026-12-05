@@ -326,6 +326,15 @@ fn compose(head: &str, before: Option<&str>, events: &[Event], after: &str) -> S
                     }
                 }
             }
+            "turn.steered" => {
+                if let Some(turn) = current {
+                    let update = text(&event.payload, "text");
+                    turn.request = capped(
+                        &format!("{}\nUser follow-up:\n{update}", turn.request),
+                        PART_MAX_CHARS,
+                    );
+                }
+            }
             "engine.message" | "engine.plan" => {
                 if let Some(turn) = current {
                     turn.answer = Some(capped(text(&event.payload, "text"), PART_MAX_CHARS));

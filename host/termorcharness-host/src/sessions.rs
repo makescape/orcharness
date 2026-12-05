@@ -87,6 +87,7 @@ pub(crate) enum Hold {
     /// Back to a checkpoint (DEV-ESC-81): its folder is being rewritten.
     Restore,
     Compact,
+    UserShell,
     Metadata,
     /// A new task from one of its checkpoints (DEV-ESC-81).
     Fork,
@@ -107,6 +108,7 @@ impl Hold {
             }
             Self::Metadata => format!("la tâche {task_id} met ses informations à jour"),
             Self::Compact => format!("la tâche {task_id} compacte son contexte"),
+            Self::UserShell => format!("une commande est en cours dans la tâche {task_id}"),
             Self::Fork => {
                 format!("la tâche {task_id} est en train d’être forkée : réessaie dans un instant")
             }
@@ -972,6 +974,89 @@ impl HarnessHost {
             .ok_or_else(|| format!("tâche {task_id} inconnue dans cette fenêtre de l'app"))?;
         self.refuse_during_update(session.view().engine)?;
         session.send_keyed(turn, identity)
+    }
+
+    pub fn interrupt_agent(
+        &self,
+        task_id: &str,
+        expected_turn: u32,
+        agent_id: &str,
+    ) -> Result<termorcharness_rpc::session::InterruptAgentResult, String> {
+        use termorcharness_rpc::session::{InterruptAgentResult, InterruptAgentStatus};
+        let ready = self.ready_ref()?;
+        let (isolation, control) = self.with_session(task_id, |session| {
+            (session.view().isolation, session.turn_control().clone())
+        })?;
+        let (status, reason) = if isolation != crate::engines::Isolation::Kernel {
+            (
+                InterruptAgentStatus::Unsupported,
+                Some("ce moteur ne confie pas ses sous-agents au harnais"),
+            )
+        } else if termorcharness_sandbox::host_reason().is_some() {
+            (
+                InterruptAgentStatus::Unsupported,
+                Some("la délégation isolée est indisponible sur cette machine"),
+            )
+        } else if let Some(control) = control.filter(|_| expected_turn != 0) {
+            if ready
+                .harness
+                .interrupt_agent(task_id, &control, expected_turn, agent_id)
+                .map_err(|error| error.to_string())?
+            {
+                (InterruptAgentStatus::Interrupted, None)
+            } else {
+                (
+                    InterruptAgentStatus::NotRunning,
+                    Some("ce sous-agent ne travaille plus dans ce tour"),
+                )
+            }
+        } else {
+            (
+                InterruptAgentStatus::NotRunning,
+                Some("aucun sous-agent actif dans ce tour"),
+            )
+        };
+        Ok(InterruptAgentResult {
+            status,
+            reason: reason.map(str::to_owned),
+        })
+    }
+
+    pub fn user_shell(
+        &self,
+        task_id: &str,
+        command: String,
+    ) -> Result<termorcharness_core::harness::UserShellResult, String> {
+        let _work = self.ready_ref()?.reset.enter()?;
+        let mut answer = None;
+        let _held = self.hold(task_id, Hold::UserShell, |session| {
+            let session = session.ok_or("la commande exige une session ouverte et inactive")?;
+            self.refuse_during_update(session.view().engine)?;
+            answer = Some(session.user_shell(command)?);
+            Ok(())
+        })?;
+        answer
+            .expect("a reserved shell command has an answer")
+            .recv()
+            .map_err(|_| "la tâche s’est fermée pendant la commande".to_string())?
+    }
+
+    pub fn steer(
+        &self,
+        task_id: &str,
+        expected_turn: u32,
+        text: String,
+    ) -> Result<termorcharness_core::engine::SteeringResult, String> {
+        use termorcharness_core::engine::SteeringResult;
+        let (engine, steering) = self.with_session(task_id, |session| {
+            (session.view().engine, session.steering())
+        })?;
+        if !matches!(engine, "codex" | "claude") {
+            return Ok(SteeringResult::Unsupported);
+        }
+        Ok(steering.map_or(SteeringResult::Unavailable, |steering| {
+            steering.submit(expected_turn, text)
+        }))
     }
 
     /// Refuses the waiting cards and stops the running cell, and the workers it started.

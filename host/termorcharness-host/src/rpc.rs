@@ -554,22 +554,91 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             let call: TaskCall = args(params)?;
             json(host.delete(&task_id(&call.task_id)?)?)
         }
+        "harness_interrupt_agent" => {
+            let call: termorcharness_rpc::session::InterruptAgent = args(params)?;
+            let id = task_id(&call.task_id)?;
+            if call.agent_id.is_empty()
+                || call.agent_id.len() > 1024
+                || call.agent_id.contains('\0')
+                || call.expected_turn == 0
+            {
+                return Err("identifiant de sous-agent ou numéro de tour invalide".into());
+            }
+            json(host.interrupt_agent(&id, call.expected_turn, &call.agent_id)?)
+        }
+        "harness_user_shell" => {
+            use termorcharness_rpc::session::{UserShellCall, UserShellView};
+            let call: UserShellCall = args(params)?;
+            let id = task_id(&call.task_id)?;
+            if call.command.trim().is_empty()
+                || call.command.len() > 16 * 1024
+                || call.command.contains('\0')
+            {
+                return Err("commande vide ou supérieure à 16 Kio, ou caractère nul".into());
+            }
+            let result = host.user_shell(&id, call.command)?;
+            json(UserShellView {
+                status: result.status,
+                output: result.output,
+                error: result.error,
+                exit_code: result.exit_code,
+            })
+        }
+        "harness_steer" => {
+            use termorcharness_core::engine::SteeringResult;
+            use termorcharness_rpc::session::{SteerResult, SteerStatus, SteerTurn};
+            let call: SteerTurn = args(params)?;
+            let id = task_id(&call.task_id)?;
+            if call.text.trim().is_empty()
+                || call.text.len() > 16 * 1024
+                || call.text.contains('\0')
+            {
+                return Err(
+                    "message de pilotage vide ou supérieur à 16 Kio, ou caractère nul".into(),
+                );
+            }
+            let status = match host.steer(&id, call.expected_turn, call.text)? {
+                SteeringResult::Steered => SteerStatus::Steered,
+                SteeringResult::Unsupported => SteerStatus::Unsupported,
+                SteeringResult::Unavailable => SteerStatus::Unavailable,
+                SteeringResult::Busy => SteerStatus::Busy,
+                SteeringResult::Rejected => SteerStatus::Rejected,
+                SteeringResult::Uncertain => SteerStatus::Uncertain,
+            };
+            json(SteerResult { status })
+        }
+        "harness_project_rule_revoke" => {
+            let call: termorcharness_rpc::session::ProjectRuleRevoke = args(params)?;
+            let project = project_path(&call.project)?;
+            json(
+                host.ready_ref()?
+                    .harness
+                    .revoke_project_grant(&project, &call.rule_id)
+                    .map_err(|error| error.to_string())?,
+            )
+        }
         "harness_answer_question" => {
             let call: termorcharness_rpc::session::AnswerQuestion = args(params)?;
             json(host.answer_question(&call.question_id, call.answers)?)
         }
         "harness_answer" => {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Call {
-                card_id: String,
-                decision: String,
-                scope: String,
-            }
-            let call: Call = args(params)?;
-            json(host.answer(&call.card_id, answer(&call.decision, &call.scope)?)?)
+            let call: termorcharness_rpc::session::AnswerCard = args(params)?;
+            json(host.answer(
+                &call.card_id,
+                answer(&call.decision, &call.scope, call.note.as_deref())?,
+            )?)
         }
         other => Err(format!("méthode inconnue : {other}")),
+    }
+}
+
+fn project_rule_view(
+    rule: termorcharness_core::permissions::ProjectRuleMatch,
+) -> termorcharness_rpc::session::ProjectRuleMatchView {
+    termorcharness_rpc::session::ProjectRuleMatchView {
+        server: rule.server,
+        tool: rule.tool,
+        endpoint_sha256: rule.endpoint_sha256,
     }
 }
 
@@ -577,6 +646,47 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
 fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
     match method {
         "harness_status" => json(host.status()),
+        "harness_project_rules" => {
+            use termorcharness_rpc::session::{ProjectRuleView, ProjectRulesCall};
+            let call: ProjectRulesCall = args(params)?;
+            let project = project_path(&call.project)?;
+            let rules = host
+                .ready_ref()?
+                .harness
+                .project_grants(&project)
+                .map_err(|error| error.to_string())?;
+            json(
+                rules
+                    .into_iter()
+                    .map(|rule| ProjectRuleView {
+                        id: rule.id,
+                        rule: project_rule_view(rule.rule),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }
+        "harness_card_payload" => {
+            use termorcharness_core::permissions::CardWriteDiff;
+            use termorcharness_rpc::session::{
+                CardPayloadCall, CardPayloadView, CardWriteDiffView,
+            };
+            let call: CardPayloadCall = args(params)?;
+            let payload = host.ready_ref()?.approver.card_payload(&call.card_id)?;
+            json(CardPayloadView {
+                payload: payload.payload,
+                truncated: payload.truncated,
+                project_rule: payload.project_rule.map(project_rule_view),
+                write_diff: payload.write_diff.map(|diff| match diff {
+                    CardWriteDiff::Text { diff, truncated } => {
+                        CardWriteDiffView::Text { diff, truncated }
+                    }
+                    CardWriteDiff::Binary => CardWriteDiffView::Binary,
+                    CardWriteDiff::Unavailable { truncated } => {
+                        CardWriteDiffView::Unavailable { truncated }
+                    }
+                }),
+            })
+        }
         "harness_sessions" => {
             let call: termorcharness_rpc::session::SessionList = if params.is_null() {
                 Default::default()
@@ -1109,11 +1219,15 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_changes"
         | "harness_read_file"
         | "harness_list_dir"
+        | "harness_project_rules"
+        | "harness_card_payload"
         | "harness_journal" => reads(host, method, params),
         "harness_start"
         | "harness_prepare"
         | "harness_resume"
         | "harness_send"
+        | "harness_steer"
+        | "harness_user_shell"
         | "harness_wake_set"
         | "harness_goal_set"
         | "harness_goal_control"
@@ -1121,9 +1235,11 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_plan_control"
         | "harness_plan_state"
         | "harness_interrupt"
+        | "harness_interrupt_agent"
         | "harness_stop"
         | "harness_close"
         | "harness_delete"
+        | "harness_project_rule_revoke"
         | "harness_answer"
         | "harness_answer_question"
         | "harness_apply_changes"

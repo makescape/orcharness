@@ -95,6 +95,19 @@ fn contract() -> String {
     declare::<session::Isolation>(&cfg, &mut out);
     declare::<session::TaskView>(&cfg, &mut out);
     declare::<session::TurnTask>(&cfg, &mut out);
+    declare::<session::SteerTurn>(&cfg, &mut out);
+    declare::<session::SteerStatus>(&cfg, &mut out);
+    declare::<session::SteerResult>(&cfg, &mut out);
+    declare::<session::SteeringCapabilities>(&cfg, &mut out);
+    declare::<session::UserShellCall>(&cfg, &mut out);
+    declare::<session::UserShellView>(&cfg, &mut out);
+    declare::<session::ShellCapabilities>(&cfg, &mut out);
+    declare::<session::AgentCapabilities>(&cfg, &mut out);
+    declare::<session::InterruptAgent>(&cfg, &mut out);
+    declare::<session::InterruptAgentStatus>(&cfg, &mut out);
+    declare::<session::InterruptAgentResult>(&cfg, &mut out);
+    declare::<session::CodexTodoInput>(&cfg, &mut out);
+    declare::<session::CodexTodo>(&cfg, &mut out);
     declare::<session::TurnEdit>(&cfg, &mut out);
     declare::<session::SessionList>(&cfg, &mut out);
     declare::<session::SessionTitleSet>(&cfg, &mut out);
@@ -119,6 +132,17 @@ fn contract() -> String {
     declare::<session::ForkView>(&cfg, &mut out);
     declare::<session::AttachmentInput>(&cfg, &mut out);
     declare::<session::ImageInput>(&cfg, &mut out);
+
+    section(&mut out, "approvals");
+    declare::<session::ApprovalCapabilities>(&cfg, &mut out);
+    declare::<session::CardPayloadCall>(&cfg, &mut out);
+    declare::<session::CardPayloadView>(&cfg, &mut out);
+    declare::<session::CardWriteDiffView>(&cfg, &mut out);
+    declare::<session::AnswerCard>(&cfg, &mut out);
+    declare::<session::ProjectRulesCall>(&cfg, &mut out);
+    declare::<session::ProjectRuleRevoke>(&cfg, &mut out);
+    declare::<session::ProjectRuleMatchView>(&cfg, &mut out);
+    declare::<session::ProjectRuleView>(&cfg, &mut out);
 
     section(&mut out, "questions and plans");
     declare::<session::AnswerQuestion>(&cfg, &mut out);

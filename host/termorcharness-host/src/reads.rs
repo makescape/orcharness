@@ -92,6 +92,27 @@ impl HarnessHost {
                     runtime_protocol: 1,
                     review_protocol: REVIEW_PROTOCOL,
                     question_protocol: 1,
+                    approvals: termorcharness_rpc::session::ApprovalCapabilities {
+                        card_payload_protocol: 1,
+                        card_write_diff_protocol: 1,
+                        denial_note_protocol: 1,
+                        project_rule_protocol: 1,
+                    },
+                    steering: termorcharness_rpc::session::SteeringCapabilities {
+                        steer_protocol: 1,
+                        steering_engines: if ready.flags.on(Flag::ClaudeSdk) {
+                            vec!["codex", "claude"]
+                        } else {
+                            vec!["codex"]
+                        },
+                    },
+                    shell: termorcharness_rpc::session::ShellCapabilities {
+                        user_shell_protocol: 1,
+                    },
+                    agents: termorcharness_rpc::session::AgentCapabilities {
+                        codex_checklist_protocol: 1,
+                        agent_interrupt_protocol: 1,
+                    },
                     turn_edit_protocol: 1,
                     compaction_protocol: u32::from(cfg!(feature = "orchestration")),
                     session_metadata_protocol: 1,
@@ -120,6 +141,23 @@ impl HarnessHost {
                 runtime_protocol: 1,
                 review_protocol: REVIEW_PROTOCOL,
                 question_protocol: 1,
+                approvals: termorcharness_rpc::session::ApprovalCapabilities {
+                    card_payload_protocol: 1,
+                    card_write_diff_protocol: 1,
+                    denial_note_protocol: 1,
+                    project_rule_protocol: 1,
+                },
+                steering: termorcharness_rpc::session::SteeringCapabilities {
+                    steer_protocol: 1,
+                    steering_engines: vec![],
+                },
+                shell: termorcharness_rpc::session::ShellCapabilities {
+                    user_shell_protocol: 1,
+                },
+                agents: termorcharness_rpc::session::AgentCapabilities {
+                    codex_checklist_protocol: 1,
+                    agent_interrupt_protocol: 1,
+                },
                 turn_edit_protocol: 1,
                 compaction_protocol: u32::from(cfg!(feature = "orchestration")),
                 session_metadata_protocol: 1,

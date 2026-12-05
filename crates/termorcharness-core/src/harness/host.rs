@@ -33,6 +33,7 @@ pub(super) struct TurnHandler<'a> {
     pub mode: PermissionMode,
     pub tool_id: String,
     pub worktree: PathBuf,
+    pub placement: &'a termorcharness_git::Worktree,
     /// stdout + stderr of the cell, masked, capped, returned to the engine.
     pub output: String,
     /// First journal failure; the turn aborts once the cell returns.
@@ -549,7 +550,11 @@ impl TurnHandler<'_> {
             "chat.say" => {
                 json!({"final":seen["final"].as_bool(), "bytes":seen["text"].as_str().map(str::len)})
             }
-            _ => journal_preview(&seen),
+            _ => {
+                let mut preview = seen.clone();
+                self.secrets.values().sanitize_value(&mut preview);
+                journal_preview(&preview)
+            }
         };
         if !self.record(
             "host.call",
@@ -624,6 +629,15 @@ impl TurnHandler<'_> {
                 true,
                 false,
             )
+        } else if method == "fs.write" {
+            self.harness.authorize_write(
+                &self.task_id,
+                self.turn,
+                self.mode,
+                self.taint.sources(),
+                request,
+                &self.worktree,
+            )
         } else if method == "mcp.call" {
             // From the server's own listing, never from the call. Only Auto uses it:
             // asking a server for it in another mode would start it for nothing.
@@ -635,6 +649,16 @@ impl TurnHandler<'_> {
                     _ => false,
                 };
             self.record_mcp_events();
+            let project_rule = (self.mode == PermissionMode::Ask
+                && self.taint.sources().is_empty())
+            .then(|| {
+                super::project_grants::candidate(
+                    self.placement,
+                    self.mcp.as_deref()?,
+                    &request.input,
+                )
+            })
+            .flatten();
             self.harness.authorize_mcp_call(
                 &self.task_id,
                 self.turn,
@@ -642,6 +666,7 @@ impl TurnHandler<'_> {
                 self.taint.sources(),
                 request,
                 read_only,
+                project_rule,
             )
         } else {
             self.harness.authorize(

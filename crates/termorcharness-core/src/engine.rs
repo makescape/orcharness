@@ -679,6 +679,32 @@ pub struct StoppedUsage {
     pub complete: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteeringResult {
+    Steered,
+    Unsupported,
+    Unavailable,
+    Busy,
+    Rejected,
+    Uncertain,
+}
+
+impl SteeringResult {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Steered => "steered",
+            Self::Unsupported => "unsupported",
+            Self::Unavailable => "unavailable",
+            Self::Busy => "busy",
+            Self::Rejected => "rejected",
+            Self::Uncertain => "uncertain",
+        }
+    }
+}
+
+pub type SteeringPoll<'a> =
+    dyn FnMut(&mut dyn FnMut(&str) -> SteeringResult) -> Result<(), EngineError> + 'a;
+
 pub trait Engine: Send {
     /// A separate engine with the same identity/model, no delegation or workers.
     /// Auxiliary work is executed by the harness in a read-only kernel.
@@ -869,6 +895,19 @@ pub trait Engine: Send {
     }
     /// `last` answers the previous tool call or permission request, if any.
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError>;
+    fn supports_steering(&self) -> bool {
+        false
+    }
+
+    /// The poll hands a driver one user message while the driver still has an active turn.
+    fn next_with_steering(
+        &mut self,
+        last: Option<ToolResult>,
+        _poll: &mut SteeringPoll<'_>,
+    ) -> Result<EngineStep, EngineError> {
+        self.next(last)
+    }
+
     /// The stop of the turn about to run, given before its first request. The engine
     /// looks at it in its receive loop, every [`STOP_POLL`], through [`StopProbe::check`],
     /// usually once it read that the provider took this prompt

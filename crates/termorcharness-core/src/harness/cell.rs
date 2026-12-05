@@ -17,10 +17,22 @@ impl Harness {
         task: &mut Task,
         tool_id: &str,
         code: &str,
+        messages: Option<&mut super::messages::ExplicitMessages>,
+        engine: Option<&dyn crate::engine::Engine>,
+    ) -> Result<(Value, Vec<ToolImage>), HarnessError> {
+        self.run_code_for_turn(task, None, tool_id, code, messages, engine)
+    }
+
+    pub(super) fn run_code_for_turn(
+        &self,
+        task: &mut Task,
+        user_turn: Option<u32>,
+        tool_id: &str,
+        code: &str,
         mut messages: Option<&mut super::messages::ExplicitMessages>,
         engine: Option<&dyn crate::engine::Engine>,
     ) -> Result<(Value, Vec<ToolImage>), HarnessError> {
-        let turn = task.turn;
+        let turn = user_turn.unwrap_or(task.turn);
         let mut state_lost = false;
         let mut restarted = None;
         let mut restored = None;
@@ -67,6 +79,7 @@ impl Harness {
             mode: task.mode,
             tool_id: tool_id.into(),
             worktree: task.worktree.path.clone(),
+            placement: &task.worktree,
             output: String::new(),
             failure: None,
             search: task.search.as_ref(),
@@ -110,12 +123,11 @@ impl Harness {
         if let Some(error) = failure {
             return Err(error);
         }
-        self.record(
-            &task.id,
-            Some(turn),
-            "kernel.result",
-            json!({ "toolId": tool_id, "outcome": outcome }),
-        )?;
+        let mut result = json!({ "toolId": tool_id, "outcome": outcome });
+        if user_turn.is_some() {
+            result["userShell"] = json!(true);
+        }
+        self.record(&task.id, Some(turn), "kernel.result", result)?;
         let mut changed = self.record_files(task, turn, tool_id)?;
         // Commands that ended before or during this cell: told with its result.
         self.collect_rlm_jobs(task)?;

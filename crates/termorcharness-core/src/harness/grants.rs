@@ -20,7 +20,7 @@ pub(super) struct Grants(HashMap<String, Vec<Grant>>);
 impl Grants {
     /// A `Once` answer covers nothing beyond its card: it is not kept.
     pub fn add(&mut self, task_id: &str, grant: Grant) {
-        if grant.scope != Scope::Once {
+        if matches!(grant.scope, Scope::Task | Scope::Turn) {
             self.0.entry(task_id.into()).or_default().push(grant);
         }
     }
@@ -31,7 +31,7 @@ impl Grants {
                 && match g.scope {
                     Scope::Task => true,
                     Scope::Turn => g.turn == turn,
-                    Scope::Once => false,
+                    Scope::Once | Scope::Project => false,
                 }
         })
     }

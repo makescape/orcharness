@@ -97,6 +97,7 @@ pub enum Scope {
     Once,
     Turn,
     Task,
+    Project,
 }
 
 impl Scope {
@@ -105,6 +106,7 @@ impl Scope {
             "once" => Some(Self::Once),
             "turn" => Some(Self::Turn),
             "task" => Some(Self::Task),
+            "project" => Some(Self::Project),
             _ => None,
         }
     }
@@ -325,9 +327,56 @@ impl From<Decision> for Answer {
     }
 }
 
+/// A bounded JSON view, kept only while an interactive card is pending.
+#[derive(Debug, Clone)]
+pub struct CardPayload {
+    pub payload: String,
+    pub truncated: bool,
+    pub write_diff: Option<CardWriteDiff>,
+    pub project_rule: Option<ProjectRuleMatch>,
+}
+
+#[derive(Debug, Clone)]
+pub enum CardWriteDiff {
+    Text { diff: String, truncated: bool },
+    Binary,
+    Unavailable { truncated: bool },
+}
+
+/// Exact, argument-free invocation of an unauthenticated HTTPS MCP endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRuleMatch {
+    pub server: String,
+    pub tool: String,
+    pub endpoint_sha256: String,
+}
+
+impl CardPayload {
+    pub fn from_redacted(input: &Value) -> Self {
+        let mut payload = input.to_string();
+        let limit = 64 * 1024;
+        let truncated = payload.len() > limit;
+        if truncated {
+            payload.truncate(payload.floor_char_boundary(limit));
+        }
+        Self {
+            payload,
+            truncated,
+            write_diff: None,
+            project_rule: None,
+        }
+    }
+}
+
 /// Resolves cards. Implementations must fail closed (deny) on timeout or error.
 pub trait Approver: Send + Sync {
     fn decide(&self, card: &Card) -> Answer;
+
+    /// Interactive approvers can make the full redacted payload available on demand.
+    fn decide_with_payload(&self, card: &Card, _payload: CardPayload) -> Answer {
+        self.decide(card)
+    }
 
     /// Without an interactive client, dismiss the engine's question.
     fn ask(

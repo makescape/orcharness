@@ -194,7 +194,8 @@ reader.on('line', line => {
       const user = userMessage.parse(frame.message)
       const uuid = z.custom<NonNullable<SDKUserMessage['uuid']>>(value => z.uuid().safeParse(value).success)
         .optional().parse(frame.uuid)
-      input.push({ type: 'user', message: user, parent_tool_use_id: null, session_id: '', uuid })
+      const steering = frame.steer === true ? { priority: 'next' as const, client_composed: true as const } : {}
+      input.push({ type: 'user', message: user, parent_tool_use_id: null, session_id: '', uuid, ...steering })
     } else if (frame.type === 'control_request') {
       void control(frame).catch(error => {
         send({ type: 'control_response', response: { subtype: 'error', request_id: frame.request_id,

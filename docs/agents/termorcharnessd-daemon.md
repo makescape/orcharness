@@ -31,6 +31,109 @@ Tested by `tests/rpc_protocol_flag.rs` (alone, after `--termorcharnessd`, after 
 Verified on Windows 11 on 30/11/2026 by `tests/termorcharnessd_stdio.rs` (calls and errors, end at stdin's end, shutdown, second daemon refused) and by hand: `harness_status` reports `sandbox: appcontainer`. **Not verified**: a real turn with a model through `--stdio` on Windows, and the death of kernels and engines when the daemon is killed there (the Unix test of the socket daemon covers it on macOS and Linux only).
 
 
+## Approval payloads
+
+`harness_status.cardPayloadProtocol` is `1`. Call `harness_card_payload` with
+`{"cardId":"card-1"}` while the card is pending. The result is `{payload: string, truncated: boolean}`.
+The payload is redacted JSON text, limited to 65,536 UTF-8 bytes. When `truncated` is true the
+payload is a prefix and may be incomplete JSON. An expired, answered or unknown card returns an error.
+
+`harness_status.cardWriteDiffProtocol` is `1`. A pending `host:fs.write` (including
+`termorcharness.write_file` in a cell) adds `writeDiff` to the same response. It is
+`{status:"text",diff:string,truncated:boolean}`, `{status:"binary"}`, or
+`{status:"unavailable",truncated:boolean}`. The unified diff compares the masked worktree file at card creation
+with the masked proposed text and is limited to 65,536 UTF-8 bytes. `diff` is empty when there is no visible
+change. A missing file is treated as new. NUL or non-UTF-8 marks an existing file as binary. Unreadable files
+produce `unavailable`, with `truncated:true` if either input exceeds 256 KiB. Other requests omit `writeDiff`.
+
+## Denial notes
+
+`harness_status.denialNoteProtocol` is `1`. The existing `harness_answer` accepts
+`{cardId:string,decision:"deny",scope:"once",note?:string|null}` and returns `null`.
+Omit the note or send null for the existing refusal text. A supplied note must contain a non-whitespace
+character and be at most 2,000 Unicode scalar values. A note sent with `allow` is invalid.
+Invalid input leaves the card pending. The model receives the masked note attributed to the user,
+and the existing decision journal records the same refusal reason and scope.
+
+## Project approval rules
+
+`harness_status.projectRuleProtocol` is `1`. An eligible `harness_card_payload` response includes
+`projectRule: {server:string,tool:string,endpointSha256:string}`. It covers a clean task's groupable
+Ask-mode MCP card. The rule matches the same named tool and server, the exact SHA-256 of the configured HTTPS
+Streamable HTTP endpoint, and an omitted or empty arguments object. The endpoint must have no query or
+fragment, declared headers or resolved secret variables. The MCP client rejects URL user information.
+A remote server can change its behavior at the same endpoint.
+
+Call `harness_answer` with `{cardId:string,decision:"allow",scope:"project"}` to approve and save the proposed rule.
+A project scope on any other decision or card is refused and leaves the card pending.
+`harness_project_rules` takes `{project:string}` and returns
+`Array<{id:string,server:string,tool:string,endpointSha256:string}>`.
+`harness_project_rule_revoke` takes `{project:string,ruleId:string}` and returns whether a rule was revoked.
+Use the canonical absolute project path as in project trust. Creation and revocation are journaled as
+`approval.rule_created` and `approval.rule_revoked` in the project-owned `approval:<sha256>` stream,
+where the digest is of the canonical path's native encoded bytes. The task records each use as
+`permission.decided` with `by:"project_rule"` and `ruleId`.
+
+## Steering a turn
+
+`harness_status.steerProtocol` is `1`. Its `steeringEngines` lists `"codex"` and also `"claude"`
+when the machine uses the Claude SDK bridge (`claude.sdk`). The active transport makes the final decision.
+The RPC `harness_steer` takes `{taskId:string,expectedTurn:number,text:string}` and returns
+`{status:"steered"|"unsupported"|"unavailable"|"busy"|"rejected"|"uncertain"}`.
+Use the current journal turn number. Text must be nonblank, at most 16 KiB, and contain no NUL.
+
+Codex calls `turn/steer` with its active `threadId`, `expectedTurnId` and text `input`, and checks the
+returned `turnId`. Claude sends a user message through the SDK input stream with `priority:"next"`,
+and the harness keeps the turn open for the result that confirms that message's UUID. Delivery to this
+stream is acknowledged by the RPC, not consumption by the model. Claude's CLI transport and other engines
+return `unsupported`. A stale turn is `unavailable`. If a tool or card prevents input from being handed
+to the engine for two seconds, the request expires as `busy`, so the client can queue instead.
+`rejected` means the input was refused without delivery. `uncertain` means delivery may have happened.
+
+The host journals the redacted input as `turn.steer_requested` before sending it. A delivered message
+becomes a user entry on the same turn through `turn.steered` with `{text}` and the existing `entries` update.
+A failed send records `turn.steer_refused` with `{status}`.
+
+## User shell commands
+
+`harness_status.userShellProtocol` is `1`. Call `harness_user_shell` on an open idle kernel session
+with `{taskId:string,command:string}`. Supply the command without the composer's leading `!`.
+It must be nonblank, at most 16 KiB, and contain no NUL. The RPC waits for
+`{status:"ok"|"error"|"interrupted"|"timed_out"|"crashed"|"memory_limit"|"cpu_limit"|"denied",output:string,error:string|null,exitCode:number|null}`.
+`ok` means the shell returned, and a nonzero `exitCode` is the shell's failure. The kernel captures stdout
+and stderr together in `output` and uses its normal output limits. The shell uses the kernel's platform
+default (`/bin/sh` on Unix and `cmd.exe` on Windows), with no terminal and no input.
+
+The command is checked as `tool:run_code` in the current permission mode, with the upcoming turn's number
+for permission scope and cell events. The generated cell's input has `{code,command,source:"user_shell"}`.
+Plan runs only if the policy allows the equivalent cell, under its read-only sandbox. Native-engine
+sessions have no task-kernel shell. The host emits the existing running and idle task status updates.
+
+The journal stores `user.shell_requested` with `{command}` and `user.shell_result` with
+`{toolId,command,result}`, both outside any model turn. Subscribers see the existing `entries` update,
+with a `user` `tool_use` named `user_shell` and a matching `tool` `tool_result`. The ID is
+`user-shell-<requested event seq>`. The next model turn receives the eight most recent completed shell
+results since the last accepted prompt, with up to 4,096 output bytes per command. A failed admission that
+never reached the model preserves the results for the next prompt.
+
+## Codex checklist and sub-agent interruption
+
+`harness_status.codexChecklistProtocol` is `1`. Active Codex `turn/plan/updated` notifications
+appear as `engine.codex.todo` journal events with
+`{todos:Array<{content:string,activeForm:string,status:"pending"|"in_progress"|"completed"}>}`.
+Subscribers receive the existing `entries` update, with an `assistant` `tool_use` named `TodoWrite`
+and a matching successful `tool` `tool_result`, both using `codex-todo-<event seq>` as their ID.
+An explicit empty plan emits an empty list. This checklist is separate from finalized plans.
+
+`harness_status.agentInterruptProtocol` is `1`. Call `harness_interrupt_agent` with
+`{taskId:string,expectedTurn:number,agentId:string}`, using the `agentId` of the `started` agent block.
+The result is `{status:"interrupted"|"not_running"|"unsupported",reason:string|null}`.
+`interrupted` means the stop signal was accepted; the agent reports completion through the existing
+`agent.finished` projection. The host records `agent.interrupt_requested` with
+`{agentId,toolId,by:"user"}` once before signaling the selected agent. The parent and siblings continue.
+This applies to the harness's synchronous `delegate` children. Engine-owned sub-agents cannot be
+interrupted this way. Durable workers remain separate tasks with their own controls.
+
 ## Interactive questions
 
 `harness_status.questionProtocol` is `1`. The RPC version stays the same. A client gets pending `questions` beside

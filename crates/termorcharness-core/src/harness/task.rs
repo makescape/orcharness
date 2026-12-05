@@ -195,6 +195,8 @@ pub struct TurnControl {
     interrupted: Arc<AtomicBool>,
     stop: Arc<std::sync::Mutex<Option<String>>>,
     admitted: Arc<std::sync::Mutex<Admitted>>,
+    steering: super::Steering,
+    pub(super) agents: super::agent_interrupt::ActiveAgents,
 }
 
 /// The turn a host admitted and runs now ([`TurnControl::admit`]), and a stop raised for it.
@@ -224,6 +226,10 @@ impl Drop for AdmittedTurn {
 }
 
 impl TurnControl {
+    pub fn steering(&self) -> super::Steering {
+        self.steering.clone()
+    }
+
     /// The host admitted a turn, from before its preparation (an engine started again, a
     /// model set) to its end: a stop of this turn alone is accepted until the guard drops.
     pub fn admit(&self) -> AdmittedTurn {

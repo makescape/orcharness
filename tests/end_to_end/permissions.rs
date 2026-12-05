@@ -5,6 +5,44 @@ use termorcharness::engine::ScriptedEngine;
 use termorcharness::permissions::{Decision, PermissionMode, Scope, StaticApprover};
 use termorcharness::transcript;
 
+#[cfg(unix)]
+#[test]
+fn user_shell_uses_the_cell_card_and_returns_the_shell_exit_code() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let approver = Scripted::new(vec![
+        Decision::Deny {
+            reason: "refused".into(),
+        }
+        .into(),
+        allow(Scope::Once),
+    ]);
+    let harness = harness(dir.path(), approver.clone(), Arc::new(Collect::default()));
+    let mut task = harness.create_task(&repo, "shell", "HEAD").unwrap();
+    let denied = harness.user_shell(&mut task, "touch forbidden").unwrap();
+    assert_eq!(denied.status, "denied");
+    assert!(!task.worktree.path.join("forbidden").exists());
+    let result = harness
+        .user_shell(&mut task, "printf 'user\n'; exit 7")
+        .unwrap();
+    assert_eq!(result.status, "ok");
+    assert_eq!(result.exit_code, Some(7));
+    assert!(result.output.contains("user"));
+    assert_eq!(approver.1.lock().unwrap()[0].input["source"], "user_shell");
+    assert_eq!(
+        harness
+            .journal()
+            .task_events_matching("shell", "user.shell_*")
+            .unwrap()
+            .len(),
+        4
+    );
+    harness.close_task(task).unwrap();
+}
+
 #[test]
 fn a_grant_covers_its_turn_or_its_task_but_never_a_protected_path() {
     if python().is_none() {
