@@ -1329,8 +1329,8 @@ fn a_broker_value_a_cell_wrote_into_the_change_is_never_published() {
 
 // ---------------------------------------------------------------- what the engines read
 
-/// Every combination of the other helpers, as `capabilities_off.json` holds them: taken
-/// from the code at 319c157, before the broker existed.
+/// Every combination of the other helpers in `capabilities_off.json`, based on the code
+/// at 319c157 before the broker existed, with the current `run_code` title guidance.
 fn engine_view(flags: &crate::flags::Flags) -> Value {
     // MCP search and describe are an intentional addition, independent of the flag.
     const MCP_SEARCH_SENTENCE: &str =

@@ -1,5 +1,9 @@
 ## Kernel Python
 
+`run_code` takes a required `code` string and an optional `title` string, shared by every provider. The title is a few
+words in the user's language describing the cell. It is carried in the `tool_use` input in the stored transcript and
+live `entries` updates. Only `code` is sent to the kernel, and permissions are independent of the title.
+
 DEV-ESC-83, 08/11/2026. The in-house bench on 08/11 (commit 71ad78a, 80 runs) counted 20 of 182 termorcharness cells failing
 because of the environment, not the task: `ModuleNotFoundError` 10 times (`pandas`, `dotenv`), `python` not found 5 times
 (Codex runs `python …`, Homebrew's `bin` only has `python3`), `rg` not found 3 times (Codex, despite `termorcharness.grep`). The

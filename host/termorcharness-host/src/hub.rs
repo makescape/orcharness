@@ -209,6 +209,83 @@ mod tests {
         assert!(receiver.try_recv().is_err());
     }
 
+    #[test]
+    fn run_code_preserves_optional_titles_in_live_and_stored_tool_uses() {
+        use std::sync::Arc;
+        use termorcharness_core::engine::{tool_input_schema, EngineStep, ScriptedEngine};
+        use termorcharness_core::permissions::{Decision, PermissionMode, StaticApprover};
+        use termorcharness_core::{Harness, HarnessConfig};
+        use termorcharness_store::transcript;
+
+        let schema = tool_input_schema();
+        assert_eq!(schema["required"], json!(["code"]));
+        assert_eq!(schema["properties"]["title"]["type"], "string");
+        if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let hub = Arc::new(Hub::default());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        hub.subscribe(move |update| sender.send(update).is_ok());
+        let harness = Harness::open(
+            HarnessConfig::new(dir.path().join("data")),
+            Arc::new(StaticApprover(Decision::Allow)),
+            hub,
+        )
+        .unwrap();
+        let mut task = harness.create_task_in_folder(&project, "desk-1").unwrap();
+        harness.set_mode(&mut task, PermissionMode::Plan).unwrap();
+        let inputs = [
+            json!({"code": "1 + 1", "title": "Calculer la somme"}),
+            json!({"code": "2 + 2"}),
+        ];
+        let mut engine = ScriptedEngine::new(
+            inputs
+                .iter()
+                .enumerate()
+                .map(|(i, input)| EngineStep::UseTool {
+                    id: format!("cell-{i}"),
+                    name: "run_code".into(),
+                    input: input.clone(),
+                })
+                .collect(),
+        );
+        let summary = harness
+            .run_turn(&mut task, "Calculate", &mut engine)
+            .unwrap();
+        assert_eq!((summary.executed, summary.denied), (2, 0));
+
+        let live = receiver
+            .try_iter()
+            .filter_map(|update| match update {
+                Update::Entries { entries, .. } => Some(entries),
+                _ => None,
+            })
+            .flatten();
+        let path = transcript::path(harness.transcripts().dir(), &task.id).unwrap();
+        let stored = std::fs::read_to_string(path).unwrap();
+        let stored = stored
+            .lines()
+            .map(|line| serde_json::from_str::<Entry>(line).unwrap());
+        for entries in [live.collect::<Vec<_>>(), stored.collect()] {
+            let actual: Vec<_> = entries
+                .into_iter()
+                .flat_map(|entry| entry.content)
+                .filter_map(|block| match block {
+                    transcript::Block::ToolUse { name, input, .. } if name == "run_code" => {
+                        Some(input)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(actual, inputs);
+        }
+        harness.close_task(task).unwrap();
+    }
+
     /// What a turn uses and the tools it requests reach the client as they are committed.
     #[test]
     fn usage_and_tool_requests_are_sent_live_and_nothing_else_is() {
