@@ -29,6 +29,21 @@ pub enum Update {
         seq: i64,
         entries: Vec<Entry>,
     },
+    /// Reload the transcript after a checkpoint changed which turns it contains.
+    TranscriptChanged {
+        task_id: String,
+        seq: i64,
+        turn: u32,
+        reverted: bool,
+    },
+    SessionMetadataChanged {
+        task_id: String,
+        seq: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        archived: Option<bool>,
+    },
     /// A preview, not journaled: lost with the window, and the entry follows.
     Delta {
         task_id: String,
@@ -118,6 +133,29 @@ impl EventSink for Hub {
     }
 
     fn publish(&self, event: &Event) {
+        if let Some((turn, reverted)) = termorcharness_store::turn_edits::change(event) {
+            lock(&self.projectors).remove(&event.task_id);
+            self.send(Update::TranscriptChanged {
+                task_id: event.task_id.clone(),
+                seq: event.seq,
+                turn,
+                reverted,
+            });
+            return;
+        }
+        let (title, archived) = match event.kind.as_str() {
+            "task.title_set" => (event.payload["title"].as_str().map(str::to_owned), None),
+            "task.archive_set" => (None, event.payload["archived"].as_bool()),
+            _ => (None, None),
+        };
+        if title.is_some() || archived.is_some() {
+            self.send(Update::SessionMetadataChanged {
+                task_id: event.task_id.clone(),
+                seq: event.seq,
+                title,
+                archived,
+            });
+        }
         if is_activity(&event.kind) {
             self.send(Update::Activity {
                 task_id: event.task_id.clone(),

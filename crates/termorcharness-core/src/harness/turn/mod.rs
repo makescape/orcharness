@@ -212,6 +212,18 @@ impl Harness {
         engine: &mut dyn Engine,
         admission_id: Option<&str>,
     ) -> Result<TurnSummary, HarnessError> {
+        self.run_admitted_turn_with_editor_prompt(task, consigne, engine, admission_id, None)
+    }
+
+    /// The editor text can differ from the engine's prompt when the host joins attachments.
+    pub fn run_admitted_turn_with_editor_prompt(
+        &self,
+        task: &mut Task,
+        consigne: &str,
+        engine: &mut dyn Engine,
+        admission_id: Option<&str>,
+        editor_prompt: Option<&str>,
+    ) -> Result<TurnSummary, HarnessError> {
         super::assembly_recovery::ensure_resolved(&self.journal.task_events(&task.id)?)?;
         // Deleted while the task stayed open: no turn starts in what is not there.
         folders_present(task)?;
@@ -247,6 +259,9 @@ impl Harness {
             prompt = format!("{job_note}\n{prompt}");
         }
         let mut started = json!({ "consigne": consigne, "engine": engine.name() });
+        if let Some(editor_prompt) = editor_prompt {
+            started["editorPrompt"] = json!(editor_prompt);
+        }
         // The engine gets the message as written, and may keep it in its own transcript:
         // a value the journal masks bars its native resume (`native_resume_barred`).
         let masked = !termorcharness_store::redact::ranges(consigne).is_empty()
@@ -270,6 +285,16 @@ impl Harness {
         if !withheld.is_empty() {
             started["engineEnvWithheld"] = json!(withheld);
         }
+        let before = task.worktree.checkpoint(
+            &format!("termorcharness {} · before turn {turn}", task.id),
+            &task.scratch,
+        )?;
+        self.record(
+            &task.id,
+            Some(turn),
+            "checkpoint.before_turn",
+            json!({"commit":before.commit, "base":task.worktree.base}),
+        )?;
         self.record(&task.id, Some(turn), "turn.started", started)?;
         // A turn waits for a place of its engine; it holds it to its end.
         let mut accepted = false;
@@ -294,6 +319,14 @@ impl Harness {
                         "completion": summary.completion,
                     }),
                 )?;
+                if let Err(error) = self.maybe_title(task, engine) {
+                    let _ = self.record(
+                        &task.id,
+                        Some(turn),
+                        "task.title_generation_failed",
+                        json!({"error":error.to_string()}),
+                    );
+                }
                 Ok(summary)
             }
             Err(mut error) => {

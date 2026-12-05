@@ -75,7 +75,7 @@ impl Bases {
                         bases.mark(base);
                     }
                 }
-                "checkpoint.created" => {
+                "checkpoint.created" | "checkpoint.before_turn" => {
                     if let Some(commit) = text("commit") {
                         bases.mark(commit);
                     }

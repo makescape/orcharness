@@ -34,7 +34,12 @@ impl Projector {
 /// Entries of a whole task, from its journal events in `seq` order.
 pub fn project(events: &[Event]) -> Vec<Entry> {
     let mut projector = Projector::new();
-    events.iter().flat_map(|e| projector.project(e)).collect()
+    let edits = crate::turn_edits::TurnEdits::read(events);
+    events
+        .iter()
+        .filter(|event| edits.keeps(event))
+        .flat_map(|event| projector.project(event))
+        .collect()
 }
 
 #[cfg(test)]

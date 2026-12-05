@@ -82,6 +82,7 @@ pub const METHODS: &[Method] = &[
     // The skills and declared agents a task started in a folder would get (30/11/2026).
     reads("harness_catalog"),
     reads("harness_transcript"),
+    reads("harness_sessions"),
     reads("harness_changes"),
     reads("harness_read_file"),
     reads("harness_list_dir"),
@@ -110,6 +111,11 @@ pub const METHODS: &[Method] = &[
     works("harness_apply_changes"),
     // Rewrite the folder of a task, or make a new one from a checkpoint (DEV-ESC-81).
     works("harness_restore_checkpoint"),
+    works("harness_undo_turn"),
+    works("harness_redo_turn"),
+    works("harness_compact"),
+    works("harness_session_title_set"),
+    works("harness_session_archive_set"),
     works("harness_fork_task"),
     // Engine accounts, and the pinned Codex a machine may lack.
     reads("harness_account"),
@@ -260,6 +266,11 @@ mod tests {
             "harness_delete",
             "harness_apply_changes",
             "harness_restore_checkpoint",
+            "harness_undo_turn",
+            "harness_redo_turn",
+            "harness_compact",
+            "harness_session_title_set",
+            "harness_session_archive_set",
             "harness_fork_task",
             "harness_install_codex",
             "harness_engine_install",

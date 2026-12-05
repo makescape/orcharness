@@ -157,10 +157,12 @@ pub(super) fn pending_jobs(events: &[Event], automatic: bool) -> Vec<&Event> {
             .flatten()
         }))
         .collect();
+    let edits = termorcharness_store::turn_edits::TurnEdits::read(events);
     events
         .iter()
         .filter(|event| {
             event.kind == "kernel.job_finished"
+                && edits.keeps(event)
                 && event.payload["id"]
                     .as_str()
                     .is_some_and(|id| !seen.contains(id))
@@ -171,5 +173,38 @@ pub(super) fn pending_jobs(events: &[Event], automatic: bool) -> Vec<&Event> {
 impl Task {
     pub fn has_rlm_jobs(&self) -> bool {
         self.rlm.jobs.active()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn background_commands_from_reverted_turns_are_not_announced_or_woken() {
+        let event = |seq, turn, kind: &str, payload| Event {
+            seq,
+            turn,
+            ts_ms: seq,
+            task_id: "desk-edited".into(),
+            kind: kind.into(),
+            payload,
+        };
+        let events = [
+            event(1, Some(1), "kernel.job_finished", json!({"id":"1-1"})),
+            event(2, Some(2), "kernel.job_finished", json!({"id":"2-1"})),
+            event(
+                3,
+                None,
+                "checkpoint.restored",
+                json!({"turnEdit":{"turn":2,"reverted":true}}),
+            ),
+        ];
+        for automatic in [false, true] {
+            let notices = pending_jobs(&events, automatic);
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].payload["id"], "1-1");
+        }
     }
 }

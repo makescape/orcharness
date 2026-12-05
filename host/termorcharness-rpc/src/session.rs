@@ -274,3 +274,74 @@ pub struct AnswerQuestion {
     )]
     pub answers: std::collections::BTreeMap<String, Vec<String>>,
 }
+
+/// Task argument of `harness_undo_turn`, `harness_redo_turn` and `harness_compact`.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TurnTask {
+    pub task_id: String,
+}
+
+/// A turn whose files and conversation visibility changed.
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct TurnEdit {
+    pub turn: u32,
+    pub prompt: String,
+}
+
+/// Listing options for `harness_sessions` and `subscribe`.
+#[derive(Debug, Default, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionList {
+    /// Include archived tasks along with visible tasks. Defaults to false.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub include_archived: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionTitleSet {
+    pub task_id: String,
+    pub title: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionArchiveSet {
+    pub task_id: String,
+    pub archived: bool,
+}
+
+/// A durable session, whether or not its engine is currently open.
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionListing {
+    pub task_id: String,
+    pub repo: Option<String>,
+    pub engine: Option<String>,
+    pub instance: Option<String>,
+    pub account: Option<String>,
+    pub title: Option<String>,
+    pub archived: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// A live task with the same metadata as its durable session listing.
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribedTask {
+    #[serde(flatten)]
+    pub task: TaskView,
+    pub title: Option<String>,
+    pub archived: bool,
+}

@@ -307,6 +307,16 @@ fn previous_resume(
 }
 
 /// The life of a task: start, resume, send, interrupt, close, delete, answer a card.
+fn turn_edit(host: &HarnessHost, params: Value, redo: bool) -> Result<Value, String> {
+    use termorcharness_rpc::session::{TurnEdit, TurnTask};
+    let call: TurnTask = args(params)?;
+    let edited = host.edit_turn(&task_id(&call.task_id)?, redo)?;
+    json(TurnEdit {
+        turn: edited.turn,
+        prompt: edited.prompt,
+    })
+}
+
 fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
     match method {
         "harness_start" => {
@@ -385,6 +395,20 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             let call: TaskCall = args(params)?;
             json(host.apply_changes(&task_id(&call.task_id)?)?)
         }
+        "harness_session_title_set" => {
+            let call: termorcharness_rpc::session::SessionTitleSet = args(params)?;
+            json(host.set_session_title(&task_id(&call.task_id)?, &call.title)?)
+        }
+        "harness_session_archive_set" => {
+            let call: termorcharness_rpc::session::SessionArchiveSet = args(params)?;
+            json(host.set_session_archived(&task_id(&call.task_id)?, call.archived)?)
+        }
+        "harness_compact" => {
+            let call: termorcharness_rpc::session::TurnTask = args(params)?;
+            json(host.compact(&task_id(&call.task_id)?)?)
+        }
+        "harness_undo_turn" => turn_edit(host, params, false),
+        "harness_redo_turn" => turn_edit(host, params, true),
         "harness_restore_checkpoint" => {
             let call: CheckpointCall = args(params)?;
             json(host.restore_checkpoint(&task_id(&call.task_id)?, &checkpoint(&call.checkpoint)?)?)
@@ -553,6 +577,15 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
 fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
     match method {
         "harness_status" => json(host.status()),
+        "harness_sessions" => {
+            let call: termorcharness_rpc::session::SessionList = if params.is_null() {
+                Default::default()
+            } else {
+                args(params)?
+            };
+            json(host.list_sessions(call.include_archived.unwrap_or_default())?)
+        }
+
         "harness_kernels" => json(host.kernels()?),
         "harness_activity" => {
             #[derive(Deserialize)]
@@ -1072,6 +1105,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_folder_kind"
         | "harness_catalog"
         | "harness_transcript"
+        | "harness_sessions"
         | "harness_changes"
         | "harness_read_file"
         | "harness_list_dir"
@@ -1094,6 +1128,11 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_answer_question"
         | "harness_apply_changes"
         | "harness_restore_checkpoint"
+        | "harness_undo_turn"
+        | "harness_redo_turn"
+        | "harness_compact"
+        | "harness_session_title_set"
+        | "harness_session_archive_set"
         | "harness_fork_task" => sessions(host, method, params),
         "harness_account"
         | "harness_install_codex"
@@ -1704,6 +1743,105 @@ Body.
             "comptes ajoutés non importés : {ids:?}"
         );
         assert_eq!(instances[0]["availability"]["state"], "ready");
+    }
+
+    #[test]
+    fn session_titles_and_archive_are_durable_and_update_subscribers() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().to_path_buf());
+        let ready = host.ready_ref().unwrap();
+        let task_id = "desk-titled";
+        let journal = ready.harness.journal();
+        journal
+            .append(
+                task_id,
+                None,
+                "task.created",
+                json!({"repo":"/some/project","instance":"codex"}),
+            )
+            .unwrap();
+        journal
+            .append(
+                task_id,
+                None,
+                "engine.codex.isolation",
+                json!({"isolation":"kernel"}),
+            )
+            .unwrap();
+        journal
+            .append(
+                task_id,
+                Some(1),
+                "turn.started",
+                json!({"consigne":"Premier titre\nDétails"}),
+            )
+            .unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        host.subscribe(move |update| sender.send(update).is_ok())
+            .unwrap();
+        let call = |method, params| dispatch(&host, method, params);
+        let title = |title: &str| {
+            call(
+                "harness_session_title_set",
+                json!({"taskId":task_id,"title":title}),
+            )
+        };
+        let archive = |archived| {
+            call(
+                "harness_session_archive_set",
+                json!({"taskId":task_id,"archived":archived}),
+            )
+        };
+        let list = |include| call("harness_sessions", json!({"includeArchived":include})).unwrap();
+
+        assert_eq!(list(false)[0]["title"], "Premier titre");
+        assert_eq!(list(false)[0]["engine"], "codex");
+        assert_eq!(list(false)[0]["instance"], "codex");
+        assert!(title("  ").is_err());
+        assert!(title(&"é".repeat(121)).is_err());
+        assert!(title("  Réception  ").unwrap().is_null());
+        assert!(archive(true).unwrap().is_null());
+        assert_eq!(list(false), json!([]));
+        assert_eq!(list(true)[0]["archived"], true);
+        assert_eq!(list(true)[0]["title"], "Réception");
+        assert!(archive(false).unwrap().is_null());
+        assert_eq!(list(false)[0]["archived"], false);
+        assert!(!host.transcript(task_id).unwrap().is_empty());
+
+        let updates: Vec<_> = receiver
+            .try_iter()
+            .filter_map(|update| {
+                let mut update = serde_json::to_value(update).unwrap();
+                if update["type"] != "sessionMetadataChanged" {
+                    return None;
+                }
+                assert!(
+                    update
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("seq")
+                        .unwrap()
+                        .as_i64()
+                        .unwrap()
+                        > 0
+                );
+                Some(update)
+            })
+            .collect();
+        assert_eq!(
+            updates,
+            [
+                json!({"type":"sessionMetadataChanged","taskId":task_id,"title":"Réception"}),
+                json!({"type":"sessionMetadataChanged","taskId":task_id,"archived":true}),
+                json!({"type":"sessionMetadataChanged","taskId":task_id,"archived":false}),
+            ]
+        );
+
+        drop(host);
+        let host = HarnessHost::open(dir.path().to_path_buf());
+        let listing = dispatch(&host, "harness_sessions", Value::Null).unwrap();
+        assert_eq!(listing[0]["title"], "Réception");
+        assert_eq!(listing[0]["archived"], false);
     }
 
     #[test]

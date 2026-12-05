@@ -5,14 +5,16 @@ use crate::engines::EngineChoice;
 use crate::hub::TaskState;
 use crate::session::Session;
 use crate::{activity, api, changes, engines, explorer, files, hub, HarnessHost};
+use std::collections::BTreeMap;
 use std::path::Path;
 use termorcharness_core::engine::{Engine, ModelInfo};
 use termorcharness_core::flags::Flag;
 use termorcharness_core::harness::placement as workspace;
 use termorcharness_core::harness::usage_summary;
-use termorcharness_core::harness::{AgentSource, FolderCatalog};
+use termorcharness_core::harness::{AgentSource, FolderCatalog, SessionMetadata};
+use termorcharness_rpc::session::{SessionListing, SubscribedTask};
 use termorcharness_rpc::usage::{CostSplit, UsageBucket, UsageProvider, UsageSummary};
-use termorcharness_store::journal::UsageQuery;
+use termorcharness_store::journal::{Event, UsageQuery};
 use termorcharness_store::transcript;
 use termorcharness_store::transcript::Entry;
 
@@ -90,6 +92,9 @@ impl HarnessHost {
                     runtime_protocol: 1,
                     review_protocol: REVIEW_PROTOCOL,
                     question_protocol: 1,
+                    turn_edit_protocol: 1,
+                    compaction_protocol: u32::from(cfg!(feature = "orchestration")),
+                    session_metadata_protocol: 1,
                     idempotency_protocol: Some(1),
                     plan_control_protocol: cfg!(feature = "orchestration").then_some(1),
                     systems_protocol: (cfg!(feature = "orchestration")
@@ -115,6 +120,9 @@ impl HarnessHost {
                 runtime_protocol: 1,
                 review_protocol: REVIEW_PROTOCOL,
                 question_protocol: 1,
+                turn_edit_protocol: 1,
+                compaction_protocol: u32::from(cfg!(feature = "orchestration")),
+                session_metadata_protocol: 1,
                 idempotency_protocol: None,
                 plan_control_protocol: None,
                 systems_protocol: None,
@@ -218,14 +226,44 @@ impl HarnessHost {
         &self,
         channel: impl Fn(hub::Update) -> bool + Send + 'static,
     ) -> Result<api::Snapshot, String> {
+        self.subscribe_with_archived(false, channel)
+    }
+
+    pub(crate) fn subscribe_with_archived(
+        &self,
+        include_archived: bool,
+        channel: impl Fn(hub::Update) -> bool + Send + 'static,
+    ) -> Result<api::Snapshot, String> {
         let ready = self.ready_ref()?;
         ready.hub.subscribe(channel);
         // A task prepared ahead of its first message is not a session to list yet.
-        let tasks = self
+        let tasks: Vec<_> = self
             .sessions()?
             .values()
             .filter(|session| !session.unclaimed())
             .map(Session::view)
+            .collect();
+        let ids: Vec<_> = tasks.iter().map(|task| task.task_id.as_str()).collect();
+        let events = ready
+            .harness
+            .journal()
+            .task_kinds(&ids, SESSION_METADATA_KINDS)
+            .map_err(|error| error.to_string())?;
+        let mut events = group_session_events(events);
+        let tasks = tasks
+            .into_iter()
+            .filter_map(|task| {
+                let metadata = events
+                    .remove(&task.task_id)
+                    .map_or_else(SessionMetadata::default, |events| {
+                        SessionMetadata::read(&events)
+                    });
+                (include_archived || !metadata.archived).then_some(SubscribedTask {
+                    task,
+                    title: metadata.title,
+                    archived: metadata.archived,
+                })
+            })
             .collect();
         let cards = ready.approver.waiting();
         let questions = ready.approver.waiting_questions();
@@ -234,6 +272,67 @@ impl HarnessHost {
             cards,
             questions,
         })
+    }
+
+    pub fn list_sessions(&self, include_archived: bool) -> Result<Vec<SessionListing>, String> {
+        let ready = self.ready_ref()?;
+        let engine_events: Vec<_> = EngineChoice::all()
+            .chain(std::iter::once(EngineChoice::declarative()))
+            .map(|engine| format!("engine.{}.isolation", engine.id()))
+            .collect();
+        let mut kinds = SESSION_METADATA_KINDS.to_vec();
+        kinds.extend(["task.created", "task.engine_changed"]);
+        kinds.extend(engine_events.iter().map(String::as_str));
+        let events = ready
+            .harness
+            .journal()
+            .kinds_since(0, &kinds)
+            .map_err(|e| e.to_string())?;
+        let mut rows: Vec<_> = group_session_events(events)
+            .values()
+            .filter_map(|events| {
+                let created = events.iter().find(|e| e.kind == "task.created")?;
+                if ready.prepared.hides(&created.task_id) {
+                    return None;
+                }
+                let metadata = SessionMetadata::read(events);
+                if !include_archived && metadata.archived {
+                    return None;
+                }
+                let changed = events
+                    .iter()
+                    .rev()
+                    .find(|e| e.kind == "task.engine_changed");
+                let field = |original: &str, updated: &str| {
+                    changed
+                        .map_or(&created.payload[original], |e| &e.payload[updated])
+                        .as_str()
+                        .map(str::to_owned)
+                };
+                let engine = events.iter().rev().find_map(|e| {
+                    if e.kind == "task.engine_changed" {
+                        return e.payload["to"].as_str().map(str::to_owned);
+                    }
+                    e.kind
+                        .strip_prefix("engine.")
+                        .and_then(|kind| kind.strip_suffix(".isolation"))
+                        .map(str::to_owned)
+                });
+                Some(SessionListing {
+                    task_id: created.task_id.clone(),
+                    repo: created.payload["repo"].as_str().map(str::to_owned),
+                    engine,
+                    instance: field("instance", "toInstance"),
+                    account: field("account", "toAccount"),
+                    title: metadata.title,
+                    archived: metadata.archived,
+                    created_at_ms: created.ts_ms,
+                    updated_at_ms: events.last().map_or(created.ts_ms, |e| e.ts_ms),
+                })
+            })
+            .collect();
+        rows.sort_by_key(|row| std::cmp::Reverse(row.updated_at_ms));
+        Ok(rows)
     }
 
     /// The models `engine` offers now, in its own order.
@@ -415,6 +514,21 @@ impl HarnessHost {
             .map_err(|e| e.to_string())?;
         Ok(transcript::project(&events))
     }
+}
+
+const SESSION_METADATA_KINDS: &[&str] = &[
+    "turn.started",
+    "checkpoint.restored",
+    "task.title_set",
+    "task.archive_set",
+];
+
+fn group_session_events(events: Vec<Event>) -> BTreeMap<String, Vec<Event>> {
+    let mut tasks: BTreeMap<String, Vec<Event>> = BTreeMap::new();
+    for event in events {
+        tasks.entry(event.task_id.clone()).or_default().push(event);
+    }
+    tasks
 }
 
 /// The sub-agents a session on an engine would offer, for a listing: which engines, and

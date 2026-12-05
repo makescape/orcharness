@@ -920,7 +920,15 @@ fn a_turn_with_images_whose_model_is_refused_releases_them_and_resets_the_choice
         ToolImage::from_data_url(&crate::attachments::tests::png_url(64, 48), "capture.png")
             .unwrap();
     let error = live
-        .run_turn(&harness, &mut task, "Regarde", vec![image], None)
+        .run_turn(
+            &harness,
+            &mut task,
+            Turn {
+                images: vec![image],
+                ..turn("Regarde")
+            },
+            None,
+        )
         .unwrap_err();
     assert!(error.contains("a refusé le modèle"), "{error}");
     assert_eq!(*images.lock().unwrap(), [1, 0]);

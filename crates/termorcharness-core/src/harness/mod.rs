@@ -74,6 +74,7 @@ mod search;
 mod secret_broker;
 mod secret_watch;
 mod secrets;
+mod session_metadata;
 mod sink;
 mod skills;
 pub mod systems;
@@ -91,7 +92,7 @@ pub use budget::{
     WARNING_RATIO,
 };
 pub use catalog::{CatalogAgent, CatalogSkill, FolderCatalog};
-pub use checkpoints::{CheckpointRestored, Forked};
+pub use checkpoints::{CheckpointRestored, Forked, TurnEdit};
 pub use config::{toolchain, HarnessConfig, HarnessError, HarnessStatus, LimitCheckpoint};
 pub use declared_agents::{
     user_agents_path, AgentOrigin, AgentWarning, DeclaredAgent, DeclaredAgents, Resolved, Role,
@@ -131,6 +132,7 @@ pub use secret_broker::{
     reference as secret_identity_reference, Identities as SecretIdentities, SecretStore,
     FILE as SECRET_IDENTITIES_FILE,
 };
+pub use session_metadata::SessionMetadata;
 pub use sink::{EventSink, NullSink};
 pub use skills::{
     is_skill_path, native_user_skills, user_skills_path, NativeUserSkills, Skill, SkillOrigin,
@@ -174,6 +176,7 @@ pub struct Harness {
     python_env_rebuild: AtomicBool,
     /// Serializes wake decisions and their ceiling (`mail.wake`).
     mail: Mutex<()>,
+    session_metadata: Mutex<()>,
     /// The prompt cache of each task's conversations, for `cache.miss`.
     cache_watch: Mutex<usage_summary::cache::CacheWatch>,
 }
@@ -211,6 +214,7 @@ impl Harness {
             secrets: Mutex::default(),
             python_env_rebuild: AtomicBool::new(false),
             mail: Mutex::default(),
+            session_metadata: Mutex::default(),
             cache_watch: Mutex::default(),
         })
     }

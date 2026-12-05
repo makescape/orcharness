@@ -56,3 +56,68 @@ Resolution, timeout, interruption or task closure produces
 and records `question.asked` and `question.answered` or `question.unanswered` with the turn.
 Questions create no permission card, grant, scope or policy entry. See [streaming](streaming.md#plans) for how
 completed plans reach the transcript.
+
+
+## Turn undo and redo
+
+`harness_status.turnEditProtocol` is `1`. Both `harness_undo_turn` and `harness_redo_turn`
+take `{"taskId":"desk-example"}` and return `{"turn":2,"prompt":"The journaled user prompt"}`.
+The prompt has the journal's usual secret masking and omits the generated attachment list.
+Attachment files are excluded from Git checkpoints by the existing attachment policy. Undo selects the last visible `turn.finished`;
+redo restores the most recently undone turn until a new turn is admitted. Turn numbers are never
+reused. The methods refuse an active turn, a missing checkpoint or an empty undo or redo history.
+
+The existing checkpoint restore resets the kernel. A `checkpoint.restored` record with
+`"turnEdit":{"turn":2,"reverted":true}` retains the raw audit history and changes the conversation
+and transcript projection. Redo records the same field with `reverted:false`. The client receives
+`{"type":"transcriptChanged","taskId":"desk-example","seq":123,"turn":2,"reverted":true}` through
+`subscribe` and can reload `harness_transcript` and `harness_changes`. The same event is sent for
+redo with `reverted:false`. A checkpoint records the worktree before new turns. Earlier journals
+use the latest prior checkpoint or the task base.
+
+Every adapter starts a fresh conversation from the retained turns, via the checkpoint restoration
+path. This includes ephemeral Codex, Claude on either transport, both OpenCode modes, OpenRouter
+and native ACP adapters. A prior native session cannot be loaded across the restore. For sessions
+with `runtime.context`, the runtime reconstructs from the retained events and drops summaries
+computed before the edit. The restore covers checkpointed worktree files and resets kernel state.
+
+
+## Manual compaction
+
+`harness_status.compactionProtocol` is `1` with the orchestration feature and `0` without it.
+`harness_compact` takes `{"taskId":"desk-example"}` and returns `null` after compaction completes.
+The session must be open and idle, use `runtime.context` and have a kernel-isolated engine that
+supports the runtime and its auxiliary summary. The session reports the existing `running`
+and `idle` status updates around the operation. The existing `runtime.compaction_started` and
+`runtime.compacted` journal events have no turn number for this operation. The latter stores
+`summary`, `recent` and `through` as for automatic compaction. Read it with `harness_journal`
+and `{"taskId":"desk-example","kind":"runtime.compacted","limit":1}`. Subscribers also receive the existing transcript notices
+via `entries`. The next turn loads the compacted context from the journal.
+
+
+## Session listings, titles and archive
+
+`harness_status.sessionMetadataProtocol` is `1`. The methods are:
+
+- `harness_sessions` takes `{"includeArchived":false}` (optional, defaults to false) and
+  returns a newest-first array of
+  `{taskId,repo,engine,instance,account,title,archived,createdAtMs,updatedAtMs}`.
+  The ID is a string, archive state a boolean, and the timestamps numbers in milliseconds.
+  `repo`, `engine`, `instance`, `account` and `title` are strings or null. The list includes
+  closed sessions. `includeArchived:true` also includes the archived sessions.
+- `harness_session_title_set` takes `{"taskId":"desk-example","title":"A short title"}` and
+  returns `null`. It trims the title and requires 1 to 120 Unicode scalar values.
+- `harness_session_archive_set` takes `{"taskId":"desk-example","archived":true}` and
+  returns `null`. Use `false` to restore. Archiving only changes visibility in listings.
+
+`subscribe` accepts the same optional `includeArchived` argument for its open-task snapshot.
+Each snapshot task adds `title: string | null` and `archived: boolean`. Both listings use
+the first visible prompt line until a title is set. Journal events are `task.title_set` with
+`{title,automatic}` and `task.archive_set` with `{archived}`. Subscribers receive
+`{"type":"sessionMetadataChanged","taskId":"desk-example","seq":123,"title":"A short title"}`
+or `{"type":"sessionMetadataChanged","taskId":"desk-example","seq":124,"archived":true}`.
+Clients can refresh their listings on either update.
+
+The experimental `session.auto_title` flag defaults to off. After the first successful turn it
+uses the existing read-only auxiliary path, when the engine and build support it. It reads the
+masked user prompt from the journal and commits a title only while no explicit title exists.

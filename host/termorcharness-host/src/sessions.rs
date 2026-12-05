@@ -86,6 +86,8 @@ pub(crate) enum Hold {
     Deletion,
     /// Back to a checkpoint (DEV-ESC-81): its folder is being rewritten.
     Restore,
+    Compact,
+    Metadata,
     /// A new task from one of its checkpoints (DEV-ESC-81).
     Fork,
     /// Its change replayed on the project's current commit (`changes.rebase`).
@@ -103,6 +105,8 @@ impl Hold {
             Self::Restore => {
                 format!("la tâche {task_id} revient à un checkpoint : réessaie dans un instant")
             }
+            Self::Metadata => format!("la tâche {task_id} met ses informations à jour"),
+            Self::Compact => format!("la tâche {task_id} compacte son contexte"),
             Self::Fork => {
                 format!("la tâche {task_id} est en train d’être forkée : réessaie dans un instant")
             }
@@ -887,6 +891,42 @@ impl HarnessHost {
             Ok(())
         })?;
         publish(&self.ready_ref()?.harness)
+    }
+
+    pub fn set_session_title(&self, task_id: &str, title: &str) -> Result<(), String> {
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        let _held = self.hold(task_id, Hold::Metadata, |_| self.refuse_prepared(task_id))?;
+        ready
+            .harness
+            .set_task_title(task_id, title)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn set_session_archived(&self, task_id: &str, archived: bool) -> Result<(), String> {
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        let _held = self.hold(task_id, Hold::Metadata, |_| self.refuse_prepared(task_id))?;
+        ready
+            .harness
+            .set_task_archived(task_id, archived)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn compact(&self, task_id: &str) -> Result<(), String> {
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        let mut answer = None;
+        let _held = self.hold(task_id, Hold::Compact, |session| {
+            let session = session.ok_or("la compaction exige une session ouverte et inactive")?;
+            self.refuse_during_update(session.view().engine)?;
+            answer = Some(session.compact()?);
+            Ok(())
+        })?;
+        answer
+            .expect("a reserved compaction has an answer")
+            .recv()
+            .map_err(|_| "la tâche s’est fermée pendant la compaction".to_string())?
     }
 
     fn with_session<T>(&self, task_id: &str, act: impl FnOnce(&Session) -> T) -> Result<T, String> {

@@ -28,6 +28,7 @@ pub struct NativeSession {
 /// run elsewhere are not in them. The recap has all of it.
 const ENDS_SESSIONS: &[&str] = &[
     "checkpoint.restored",
+    "runtime.compacted",
     "task.rebased",
     "task.mode_changed",
     "task.engine_changed",

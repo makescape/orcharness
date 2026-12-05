@@ -207,6 +207,13 @@ pub fn renewed_recap(events: &[Event]) -> String {
 }
 
 fn recap_after(head: &str, events: &[Event]) -> String {
+    let edits = termorcharness_store::turn_edits::TurnEdits::read(events);
+    let events: Vec<_> = events
+        .iter()
+        .filter(|event| edits.keeps(event))
+        .cloned()
+        .collect();
+    let events = events.as_slice();
     let forked = events
         .iter()
         .find(|e| e.kind == "task.created")

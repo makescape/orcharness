@@ -9,7 +9,7 @@ mod fork;
 mod restore;
 
 pub use fork::Forked;
-pub use restore::CheckpointRestored;
+pub use restore::{CheckpointRestored, TurnEdit};
 
 use super::HarnessError;
 use termorcharness_store::journal::Event;
@@ -46,8 +46,10 @@ impl Known {
     /// The journal of the task up to this checkpoint, the end of its turn included.
     fn journal_until(&self, events: &[Event]) -> Vec<Event> {
         let turn = self.turn.filter(|n| *n > 0);
+        let edits = termorcharness_store::turn_edits::TurnEdits::read(events);
         events
             .iter()
+            .filter(|e| edits.keeps(e))
             .filter(|e| e.seq <= self.seq || (turn.is_some() && e.turn == turn))
             .cloned()
             .collect()
@@ -75,6 +77,7 @@ fn known(events: &[Event]) -> Vec<Known> {
         match event.kind.as_str() {
             "task.created" => add(p["base"].as_str(), Some(0), event.seq),
             "checkpoint.created" => add(p["commit"].as_str(), event.turn, event.seq),
+            "checkpoint.before_turn" => add(p["commit"].as_str(), None, event.seq),
             "checkpoint.restored" | "task.rebased" => {
                 add(p["backup"].as_str(), None, event.seq);
                 add(p["commit"].as_str(), None, event.seq);

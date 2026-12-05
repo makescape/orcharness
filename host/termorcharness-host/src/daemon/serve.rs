@@ -220,13 +220,26 @@ impl Daemon {
             // The newest window takes the events; the journal repairs what another missed.
             SUBSCRIBE => {
                 let sink = out.clone();
-                self.host
-                    .subscribe(move |update| {
-                        sink.send(&Event {
-                            event: json!(update),
+                let params = if request.params.is_null() {
+                    Ok(termorcharness_rpc::session::SessionList::default())
+                } else {
+                    serde_json::from_value(request.params)
+                        .map_err(|e| format!("paramètres d’abonnement invalides : {e}"))
+                };
+                params.and_then(|params| {
+                    self.host
+                        .subscribe_with_archived(
+                            params.include_archived.unwrap_or_default(),
+                            move |update| {
+                                sink.send(&Event {
+                                    event: json!(update),
+                                })
+                            },
+                        )
+                        .and_then(|snapshot| {
+                            serde_json::to_value(snapshot).map_err(|e| e.to_string())
                         })
-                    })
-                    .and_then(|snapshot| serde_json::to_value(snapshot).map_err(|e| e.to_string()))
+                })
             }
             SERVER_SHUTDOWN => self.shutdown(out, request.id, false),
             SERVER_SHUTDOWN_FOR_UPDATE => self.shutdown(out, request.id, true),
