@@ -150,7 +150,7 @@ impl ClaudeEngine {
                     && request["tool_name"].as_str().is_some_and(|tool| {
                         is_ours(self.config.capabilities, tool)
                             && (tool == TOOL_ID
-                                || self.permission_mode == ClaudePermissionMode::Plan
+                                || self.permission_mode == ClaudePermissionMode::KernelPlan
                                 || self.config.sdk_bridge.is_some())
                     })
                     && request["input"].is_object() =>

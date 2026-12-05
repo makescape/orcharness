@@ -104,6 +104,10 @@ const NOT_LOGGED_IN: &str =
 enum ClaudePermissionMode {
     Default,
     Plan,
+    /// The harness's own Plan with no Claude Code tool: Claude Code stays in `default` and the
+    /// kernel refuses every write. Claude Code's `plan` would tell the model to write a plan
+    /// file and call `ExitPlanMode` and `AskUserQuestion`, tools this mode never exposes.
+    KernelPlan,
     Auto,
 }
 
@@ -112,6 +116,7 @@ impl ClaudePermissionMode {
         match self {
             Self::Default => "default",
             Self::Plan => "plan",
+            Self::KernelPlan => "default",
             Self::Auto => "auto",
         }
     }
@@ -1147,6 +1152,9 @@ impl Engine for ClaudeEngine {
 
     fn set_mode(&mut self, mode: PermissionMode) -> Result<(), EngineError> {
         self.permission_mode = match mode {
+            PermissionMode::Plan if self.config.mode == Mode::Termorcharness => {
+                ClaudePermissionMode::KernelPlan
+            }
             PermissionMode::Plan => ClaudePermissionMode::Plan,
             PermissionMode::Auto if self.config.mode == Mode::Termorcharness => {
                 if self.config.sdk_bridge.is_some() && self.config.auto_may_skip_classifier {
