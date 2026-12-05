@@ -221,9 +221,16 @@ impl Harness {
                 };
                 // The model learns why this one was asked, whoever refused it.
                 let decision = match answer.decision {
-                    Decision::Deny { reason } if tainted => Decision::Deny {
-                        reason: format!("{reason} ({})", crate::taint::model_note(taint)),
-                    },
+                    Decision::Deny { reason } => {
+                        let reason = sanitize(&reason);
+                        Decision::Deny {
+                            reason: if tainted {
+                                format!("{reason} ({})", crate::taint::model_note(taint))
+                            } else {
+                                reason
+                            },
+                        }
+                    }
                     decision => decision,
                 };
                 let mut receipt = json!({ "cardId": card.id, "by": "human", "decision": decision, "scope": scope });

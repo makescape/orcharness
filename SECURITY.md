@@ -193,7 +193,8 @@ rights. Two recent cases:
 The approval payload RPC serves only pending cards. It retains a bounded copy in memory after masking the
 whole input, before taking any preview or truncating the RPC response. The optional write preview reads only a
 bounded regular file beneath the worktree without following links and refuses hard links. The preview never writes
-or authorizes anything.
+or authorizes anything. A denial note never grants permission. It is masked before it is sent to the model
+as the user's reason and journaled with the decision.
 
 ## Secrets
 

@@ -46,6 +46,15 @@ with the masked proposed text and is limited to 65,536 UTF-8 bytes. `diff` is em
 change. A missing file is treated as new. NUL or non-UTF-8 marks an existing file as binary. Unreadable files
 produce `unavailable`, with `truncated:true` if either input exceeds 256 KiB. Other requests omit `writeDiff`.
 
+## Denial notes
+
+`harness_status.denialNoteProtocol` is `1`. The existing `harness_answer` accepts
+`{cardId:string,decision:"deny",scope:"once",note?:string|null}` and returns `null`.
+Omit the note or send null for the existing refusal text. A supplied note must contain a non-whitespace
+character and be at most 2,000 Unicode scalar values. A note sent with `allow` is invalid.
+Invalid input leaves the card pending. The model receives the masked note attributed to the user,
+and the existing decision journal records the same refusal reason and scope.
+
 ## Interactive questions
 
 `harness_status.questionProtocol` is `1`. The RPC version stays the same. A client gets pending `questions` beside

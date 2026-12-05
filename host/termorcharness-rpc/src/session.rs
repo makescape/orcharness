@@ -28,12 +28,26 @@ pub enum CardWriteDiffView {
     Unavailable { truncated: bool },
 }
 
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct AnswerCard {
+    pub card_id: String,
+    #[cfg_attr(test, ts(type = "\"allow\" | \"deny\""))]
+    pub decision: String,
+    #[cfg_attr(test, ts(type = "\"once\" | \"turn\" | \"task\""))]
+    pub scope: String,
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub note: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalCapabilities {
     pub card_payload_protocol: u32,
     pub card_write_diff_protocol: u32,
+    pub denial_note_protocol: u32,
 }
 
 /// Life of a desktop task, as the window shows it.

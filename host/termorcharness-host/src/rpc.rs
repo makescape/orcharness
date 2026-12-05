@@ -559,15 +559,11 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             json(host.answer_question(&call.question_id, call.answers)?)
         }
         "harness_answer" => {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Call {
-                card_id: String,
-                decision: String,
-                scope: String,
-            }
-            let call: Call = args(params)?;
-            json(host.answer(&call.card_id, answer(&call.decision, &call.scope)?)?)
+            let call: termorcharness_rpc::session::AnswerCard = args(params)?;
+            json(host.answer(
+                &call.card_id,
+                answer(&call.decision, &call.scope, call.note.as_deref())?,
+            )?)
         }
         other => Err(format!("méthode inconnue : {other}")),
     }
