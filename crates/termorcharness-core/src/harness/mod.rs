@@ -80,6 +80,7 @@ mod session_metadata;
 mod sink;
 mod steering;
 pub use steering::Steering;
+pub use turn::UserShellResult;
 mod skills;
 pub mod systems;
 mod taint;

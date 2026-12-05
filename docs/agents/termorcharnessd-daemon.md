@@ -94,6 +94,28 @@ The host journals the redacted input as `turn.steer_requested` before sending it
 becomes a user entry on the same turn through `turn.steered` with `{text}` and the existing `entries` update.
 A failed send records `turn.steer_refused` with `{status}`.
 
+## User shell commands
+
+`harness_status.userShellProtocol` is `1`. Call `harness_user_shell` on an open idle kernel session
+with `{taskId:string,command:string}`. Supply the command without the composer's leading `!`.
+It must be nonblank, at most 16 KiB, and contain no NUL. The RPC waits for
+`{status:"ok"|"error"|"interrupted"|"timed_out"|"crashed"|"memory_limit"|"cpu_limit"|"denied",output:string,error:string|null,exitCode:number|null}`.
+`ok` means the shell returned, and a nonzero `exitCode` is the shell's failure. The kernel captures stdout
+and stderr together in `output` and uses its normal output limits. The shell uses the kernel's platform
+default (`/bin/sh` on Unix and `cmd.exe` on Windows), with no terminal and no input.
+
+The command is checked as `tool:run_code` in the current permission mode, with the upcoming turn's number
+for permission scope and cell events. The generated cell's input has `{code,command,source:"user_shell"}`.
+Plan runs only if the policy allows the equivalent cell, under its read-only sandbox. Native-engine
+sessions have no task-kernel shell. The host emits the existing running and idle task status updates.
+
+The journal stores `user.shell_requested` with `{command}` and `user.shell_result` with
+`{toolId,command,result}`, both outside any model turn. Subscribers see the existing `entries` update,
+with a `user` `tool_use` named `user_shell` and a matching `tool` `tool_result`. The ID is
+`user-shell-<requested event seq>`. The next model turn receives the eight most recent completed shell
+results since the last accepted prompt, with up to 4,096 output bytes per command. A failed admission that
+never reached the model preserves the results for the next prompt.
+
 ## Interactive questions
 
 `harness_status.questionProtocol` is `1`. The RPC version stays the same. A client gets pending `questions` beside

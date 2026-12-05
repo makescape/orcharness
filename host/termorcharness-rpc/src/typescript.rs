@@ -99,6 +99,9 @@ fn contract() -> String {
     declare::<session::SteerStatus>(&cfg, &mut out);
     declare::<session::SteerResult>(&cfg, &mut out);
     declare::<session::SteeringCapabilities>(&cfg, &mut out);
+    declare::<session::UserShellCall>(&cfg, &mut out);
+    declare::<session::UserShellView>(&cfg, &mut out);
+    declare::<session::ShellCapabilities>(&cfg, &mut out);
     declare::<session::TurnEdit>(&cfg, &mut out);
     declare::<session::SessionList>(&cfg, &mut out);
     declare::<session::SessionTitleSet>(&cfg, &mut out);

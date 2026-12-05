@@ -33,6 +33,10 @@ enum Command {
     Restore(String, Sender<Restored>),
     EditTurn(bool, Sender<Result<TurnEdit, String>>),
     Compact(Sender<Result<(), String>>),
+    UserShell(
+        String,
+        Sender<Result<termorcharness_core::harness::UserShellResult, String>>,
+    ),
     /// Replayed on the project's current commit between two turns (`changes.rebase`).
     Rebase(bool, Sender<Rebase>),
     /// Ask the goal loop what comes next (a goal was set or resumed).
@@ -789,6 +793,17 @@ impl Session {
         self.between_turns(Command::Compact)
     }
 
+    pub(crate) fn user_shell(
+        &self,
+        command: String,
+    ) -> Result<Receiver<Result<termorcharness_core::harness::UserShellResult, String>>, String>
+    {
+        if self.shared.view().isolation != engines::Isolation::Kernel {
+            return Err("cette session ne donne pas accès au kernel de la tâche".into());
+        }
+        self.between_turns(|answer| Command::UserShell(command, answer))
+    }
+
     fn between_turns<T>(
         &self,
         command: impl FnOnce(Sender<Result<T, String>>) -> Command,
@@ -1211,6 +1226,24 @@ fn run(
                     .unwrap_or_else(|p| p.into_inner())
                     .between_turns = false;
                 let _ = answer.send(edited);
+                continue;
+            }
+            Ok(Command::UserShell(command, answer)) => {
+                shared.set(TaskState::Running, None);
+                let result = if engine.execution_confirmed_stopped() {
+                    harness
+                        .user_shell(&mut task, &command)
+                        .map_err(|error| error.to_string())
+                } else {
+                    Err("le moteur n’a pas confirmé l’arrêt de ses outils".into())
+                };
+                shared
+                    .admission
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .between_turns = false;
+                shared.end_turn(None);
+                let _ = answer.send(result);
                 continue;
             }
             Ok(Command::Compact(answer)) => {

@@ -554,6 +554,24 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             let call: TaskCall = args(params)?;
             json(host.delete(&task_id(&call.task_id)?)?)
         }
+        "harness_user_shell" => {
+            use termorcharness_rpc::session::{UserShellCall, UserShellView};
+            let call: UserShellCall = args(params)?;
+            let id = task_id(&call.task_id)?;
+            if call.command.trim().is_empty()
+                || call.command.len() > 16 * 1024
+                || call.command.contains('\0')
+            {
+                return Err("commande vide ou supérieure à 16 Kio, ou caractère nul".into());
+            }
+            let result = host.user_shell(&id, call.command)?;
+            json(UserShellView {
+                status: result.status,
+                output: result.output,
+                error: result.error,
+                exit_code: result.exit_code,
+            })
+        }
         "harness_steer" => {
             use termorcharness_core::engine::SteeringResult;
             use termorcharness_rpc::session::{SteerResult, SteerStatus, SteerTurn};
@@ -1197,6 +1215,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_resume"
         | "harness_send"
         | "harness_steer"
+        | "harness_user_shell"
         | "harness_wake_set"
         | "harness_goal_set"
         | "harness_goal_control"

@@ -98,6 +98,7 @@ pub const METHODS: &[Method] = &[
     works("harness_resume"),
     works("harness_send"),
     works("harness_steer"),
+    works("harness_user_shell"),
     works("harness_wake_set"),
     // The goal loop (`runtime.goal`, 21/11/2026).
     works("harness_goal_set"),
@@ -262,6 +263,7 @@ mod tests {
             "harness_resume",
             "harness_send",
             "harness_steer",
+            "harness_user_shell",
             "harness_wake_set",
             "harness_goal_set",
             "harness_goal_control",

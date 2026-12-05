@@ -22,6 +22,8 @@ pub struct StatusView {
     pub approvals: termorcharness_rpc::session::ApprovalCapabilities,
     #[serde(flatten)]
     pub steering: termorcharness_rpc::session::SteeringCapabilities,
+    #[serde(flatten)]
+    pub shell: termorcharness_rpc::session::ShellCapabilities,
     /// Checkpoint-backed turn undo and redo.
     pub turn_edit_protocol: u32,
     /// Manual compaction of an idle runtime context, when built.

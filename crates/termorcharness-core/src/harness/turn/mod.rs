@@ -6,6 +6,8 @@ mod completion;
 mod deltas;
 mod native;
 mod phases;
+mod shell;
+pub use shell::UserShellResult;
 mod tools;
 use super::budget::{Limit, Spend};
 use super::messages::{
@@ -250,6 +252,10 @@ impl Harness {
         task.agents_stop
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let mut prompt = super::messages::expand_skill_command(&task.skills, consigne);
+        let user_shell = self.user_shell_context(&task.id)?;
+        if let Some(results) = &user_shell {
+            prompt = format!("{results}\n\n{prompt}");
+        }
         let (jobs, job_note) = if engine.uses_native_tools() {
             (Vec::new(), String::new())
         } else {
@@ -303,7 +309,14 @@ impl Harness {
             if task.system.is_some() {
                 self.set_mode(task, task.mode())?;
             }
-            self.drive(task, turn, &prompt, engine, &mut accepted)
+            self.drive(
+                task,
+                turn,
+                &prompt,
+                engine,
+                &mut accepted,
+                user_shell.is_some(),
+            )
         });
         // The kernel is idle until the next turn: its variables are kept for a reopening.
         self.save_kernel_state(task);
@@ -394,6 +407,7 @@ impl Harness {
         consigne: &str,
         engine: &mut dyn Engine,
         accepted: &mut bool,
+        user_shell: bool,
     ) -> Result<TurnSummary, HarnessError> {
         // Stopped before it began (a worker stopped right after its spawn): the engine
         // is not even given the message.
@@ -414,7 +428,7 @@ impl Harness {
             });
         }
         if engine.prompt_accepted() {
-            if self.jobs_enabled() {
+            if self.jobs_enabled() || user_shell {
                 self.record(&task.id, Some(turn), "turn.prompt_accepted", json!({}))?;
             }
             *accepted = true;
@@ -468,7 +482,7 @@ impl Harness {
             // A deferred engine may accept the prompt, then fail in this same call.
             // Preserve that boundary before propagating the error.
             if !*accepted && engine.prompt_accepted() {
-                if self.jobs_enabled() {
+                if self.jobs_enabled() || user_shell {
                     self.record(&task.id, Some(turn), "turn.prompt_accepted", json!({}))?;
                 }
                 *accepted = true;

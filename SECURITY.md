@@ -205,6 +205,10 @@ of the granting session. Revocation stops subsequent decisions, including decisi
 Steering is accepted for the named active turn only. It passes a masked user message through the active
 engine's existing transport without changing sandbox, permission mode or tool policy.
 
+User shell commands use the task kernel and its normal `tool:run_code` authorization. Commands go through
+the same policy and sandbox as a model cell, including the read-only kernel in Plan. The host never runs the
+command in its own shell. Output and errors use the kernel's existing masking before entering the next prompt.
+
 ## Secrets
 
 - **Environment**: a sandboxed kernel starts from an emptied environment with a system PATH and its own HOME and
