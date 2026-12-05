@@ -712,7 +712,7 @@ impl Harness {
                     }
                     last = tool_id.map(|id| ToolResult::Completed {
                         id,
-                        output: json!({"status": "ok", "value": "The plan was shown to the user. End your turn now."}),
+                        output: json!({"status": "ok", "value": "The plan was shown to the user. End your turn now, without repeating or summarizing it."}),
                         images: Vec::new(),
                     });
                 }
