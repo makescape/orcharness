@@ -3591,7 +3591,12 @@ fn claude_relays_questions_and_offers_the_plan_tool_only_in_plan_mode() {
         .filter_map(|entry| entry["plan_prompt"].as_str())
         .collect();
     assert!(!prompts[0].contains("AskUserQuestion"));
-    assert!(prompts[1].contains("AskUserQuestion") && prompts[1].contains("propose_plan"));
+    assert!(prompts[1].contains("Before presenting the plan, use AskUserQuestion"));
+    assert!(prompts[1].contains("one call with up to 4 questions and 2 to 4 options each"));
+    assert!(prompts[1].contains("Record the answers as decisions"));
+    assert!(prompts[1].contains("Omit an open-questions section"));
+    assert!(prompts[1].contains("Call propose_plan once with only the complete Markdown plan"));
+    assert!(prompts[1].contains("Operator note: Permission mode: Plan."));
     assert!(!prompts[2].contains("propose_plan"));
     let replies: Vec<_> = log
         .iter()

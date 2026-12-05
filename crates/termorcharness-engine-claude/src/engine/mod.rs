@@ -50,7 +50,10 @@ const PROPOSE_PLAN_ID: &str = "mcp__kernel__propose_plan";
 const UNANSWERED: &str =
     "The user did not answer. Continue with your recommended options and record them as assumptions.";
 const PLAN_INSTRUCTIONS: &str =
-    "In Plan mode, ask the user through AskUserQuestion instead of asking questions in prose. Deliver the final plan in Markdown through the harness tool propose_plan once, then end the turn.";
+    "In Plan mode, read the relevant code first. Before presenting the plan, use AskUserQuestion for decisions that change the plan and that the repository cannot answer. \
+    Ask in one call with up to 4 questions and 2 to 4 options each, the recommended option first. Record the answers as decisions and any unanswered choices as assumptions. \
+    Omit an open-questions section and never ask the questions in prose. Call propose_plan once with only the complete Markdown plan, starting with its title, without a greeting or closing remark. \
+    After the call, end the turn with at most one short sentence. Do not repeat or summarize the plan or its questions.";
 
 /// Same, for `delegate`, present when the task can delegate.
 pub const DELEGATE_ID: &str = "mcp__kernel__delegate";
@@ -112,9 +115,9 @@ const NOT_LOGGED_IN: &str =
 enum ClaudePermissionMode {
     Default,
     Plan,
-    /// The harness's own Plan with no Claude Code tool: Claude Code stays in `default` and the
-    /// kernel refuses every write. Claude Code's `plan` would tell the model to write a plan
-    /// file and call `ExitPlanMode` and `AskUserQuestion`, tools this mode never exposes.
+    /// The harness's own Plan: Claude Code stays in `default` and the kernel refuses every write.
+    /// Claude Code's `plan` would tell the model to write a plan
+    /// file and call `ExitPlanMode`. The SDK bridge exposes `AskUserQuestion` and `propose_plan`.
     KernelPlan,
     Auto,
 }

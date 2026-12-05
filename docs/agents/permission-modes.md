@@ -15,9 +15,14 @@ and `fs.write` and [web HostCalls](web-access.md) refused. The mode is also sent
 `collaborationMode` on `turn/start` for Codex and `set_permission_mode` for Claude. Codex uses its own Plan mode and
 sends the final plan as a completed plan item. Claude with the SDK bridge uses `KernelPlan` (wire mode `default`);
 Claude Code's own Plan mode expects a plan file and an `ExitPlanMode` call. The bridge offers `propose_plan` alongside
-`run_code` in Plan, with input `{ "plan": "<Markdown>" }`. It shows the plan and asks the model to end its turn. The
-Claude SDK Plan prompt tells the model to ask through `AskUserQuestion` and deliver the plan with `propose_plan`.
-Native Claude Code keeps its own Plan mode. The direct `claude -p` kernel path uses the generic Plan instructions.
+`run_code` in Plan, with input `{ "plan": "<Markdown>" }`. The Claude SDK Plan prompt is added on every Plan turn,
+including after a mode change. It asks the model to read the relevant code and use one `AskUserQuestion` call for
+decisions the repository cannot answer before presenting the plan, with up to four questions and two to four options
+each, recommended option first. The plan records answers as decisions and unanswered choices as assumptions. It has
+no open-questions section. `propose_plan` takes the complete plan starting with its title, without a greeting or
+closing remark. After proposing it, the model is told to end the turn with at most one short sentence and to avoid
+repeating the plan or its questions. Native Claude Code keeps its own Plan mode. The direct `claude -p` kernel path
+uses the generic Plan instructions.
 Interactive engine questions can be asked in any permission mode, including Full access, and use the separate
 [question RPC](termorcharnessd-daemon.md#interactive-questions) without affecting authorization.
 **Ask** (`ask`, the default for the harness and CLI): policy as is, sandboxed kernel.
@@ -83,7 +88,9 @@ restarts, and its Python state is lost. The engine learns this through a note pl
 before the next message, kept in `task.mode_changed` and absent from `turn.started` (`PermissionMode::change_note`: the
 mode, then its kernel, "This replaces what you were told of the kernel before."). When a session starts in a mode other
 than Ask, `engine_notes` in `termorcharness-host` passes the mode note (`PermissionMode::engine_note`). The Plan note also
-asks the model to read the code first and give a complete plan with verification steps, assumptions and open questions.
+asks the model to read the code first and give a complete plan with verification steps. In kernel sessions without a
+question tool, including ACP and OpenRouter, it asks for assumptions and open questions at the end of the plan. The
+note defers to the engine's workflow and template in engine-native Plan modes such as Codex's.
 
 ### What the model reads about its kernel (DEV-ESC-101)
 

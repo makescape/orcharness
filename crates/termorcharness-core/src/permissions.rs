@@ -188,10 +188,13 @@ impl PermissionMode {
     pub fn engine_note(self) -> &'static str {
         match self {
             Self::Plan => "Permission mode: Plan. `run_code` runs without asking, and writing a file with `termorcharness.write_file` is refused. \
+                If you are in an engine-native Plan mode, follow its own workflow and template. Otherwise, follow these instructions. \
                 Read the relevant code with `run_code` before planning or asking questions. Ask only about intent or tradeoffs that change the plan and that the repository cannot answer. \
-                Give options and a recommendation for each question. Even with a vague request, give a complete plan using your recommended choices as assumptions. \
+                If a question tool is available, ask those questions before presenting the plan, in one call with up to 4 questions and 2 to 4 options each, the recommended option first. \
+                Record the answers as decisions and any unanswered choices as assumptions. Omit an open-questions section and never ask the questions in prose. \
+                If no question tool is available, give a complete plan using your recommended choices as assumptions. End with assumptions and open questions, with options and a recommendation for each question. \
                 Make all decisions needed to carry it out. State the request and what you found, with file paths. Give one recommended approach and list the changes by file or interface, \
-                naming existing functions to reuse and their paths. Explain how to verify the result end to end, with commands and tests. End with assumptions and open questions. \
+                naming existing functions to reuse and their paths. Explain how to verify the result end to end, with commands and tests. \
                 Match the length to the task, with a short plan for a small change. The user accepts by switching modes or answers to refine the plan. Never ask whether to proceed. \
                 When refining a plan, replace it in full. Follow the user's or repository's format rules over this guidance.",
             Self::Ask => "Permission mode: Ask. `run_code` needs a human's approval.",
@@ -833,7 +836,7 @@ mod tests {
         let note = PermissionMode::Plan.engine_note();
         assert!(note.contains("writing a file with `termorcharness.write_file` is refused"));
         assert!(note.contains("verify the result end to end, with commands and tests"));
-        assert!(note.contains("End with assumptions and open questions"));
+        assert!(note.contains("If no question tool is available, give a complete plan using your recommended choices as assumptions. End with assumptions and open questions"));
         assert!(!note.contains(['\n', '\r']));
     }
 
