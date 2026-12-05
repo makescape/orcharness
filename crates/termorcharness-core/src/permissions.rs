@@ -183,11 +183,17 @@ impl PermissionMode {
         self == Self::Plan
     }
 
-    /// What the engine is told of the mode: who approves what. What holds the kernel is
+    /// What the engine is told of the mode: who approves what and how to plan in Plan mode. What holds the kernel is
     /// [`Self::kernel_note`], said apart because the backend decides it as much as the mode.
     pub fn engine_note(self) -> &'static str {
         match self {
-            Self::Plan => "Permission mode: Plan. `run_code` runs without asking, and writing a file with `termorcharness.write_file` is refused. Investigate, then answer with a plan of what you would do. A human reads it and switches to another mode to have it carried out.",
+            Self::Plan => "Permission mode: Plan. `run_code` runs without asking, and writing a file with `termorcharness.write_file` is refused. \
+                Read the relevant code with `run_code` before planning or asking questions. Ask only about intent or tradeoffs that change the plan and that the repository cannot answer. \
+                Give options and a recommendation for each question. Even with a vague request, give a complete plan using your recommended choices as assumptions. \
+                Make all decisions needed to carry it out. State the request and what you found, with file paths. Give one recommended approach and list the changes by file or interface, \
+                naming existing functions to reuse and their paths. Explain how to verify the result end to end, with commands and tests. End with assumptions and open questions. \
+                Match the length to the task, with a short plan for a small change. The user accepts by switching modes or answers to refine the plan. Never ask whether to proceed. \
+                When refining a plan, replace it in full. Follow the user's or repository's format rules over this guidance.",
             Self::Ask => "Permission mode: Ask. `run_code` needs a human's approval.",
             Self::Auto => "Permission mode: Auto. The harness runs routine `run_code` calls, web searches and fetches, and writes to `Cargo.lock` and `bun.lock` without asking. Any other host call made from a cell still follows the harness permission policy.",
             Self::Full => "Permission mode: Full access. Nobody approves your commands: stay within what the request calls for.",
@@ -811,6 +817,15 @@ mod tests {
             policy.write_protected(worktree, PermissionMode::Auto),
             [".env", ".github"].map(|p| worktree.join(p))
         );
+    }
+
+    #[test]
+    fn the_plan_note_is_one_line_and_explains_what_the_plan_must_cover() {
+        let note = PermissionMode::Plan.engine_note();
+        assert!(note.contains("writing a file with `termorcharness.write_file` is refused"));
+        assert!(note.contains("verify the result end to end, with commands and tests"));
+        assert!(note.contains("End with assumptions and open questions"));
+        assert!(!note.contains(['\n', '\r']));
     }
 
     #[test]

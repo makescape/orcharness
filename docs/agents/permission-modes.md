@@ -78,7 +78,8 @@ whose rights change (Full access, Plan, and between Ask and Auto, where the lock
 restarts, and its Python state is lost. The engine learns this through a note placed
 before the next message, kept in `task.mode_changed` and absent from `turn.started` (`PermissionMode::change_note`: the
 mode, then its kernel, "This replaces what you were told of the kernel before."). When a session starts in a mode other
-than Ask, `engine_notes` in `termorcharness-host` passes only the mode (`PermissionMode::engine_note`: who approves what).
+than Ask, `engine_notes` in `termorcharness-host` passes the mode note (`PermissionMode::engine_note`). The Plan note also
+asks the model to read the code first and give a complete plan with verification steps, assumptions and open questions.
 
 ### What the model reads about its kernel (DEV-ESC-101)
 
