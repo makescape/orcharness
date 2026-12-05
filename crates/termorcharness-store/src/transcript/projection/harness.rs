@@ -71,6 +71,7 @@ impl Turn {
             "mail.wake" if p["reason"] == "question" => vec![emit.notice("Réveil : un travailleur attend une réponse de contenu.".into())],
             "mail.wake" => vec![emit.notice("Réveil : des travailleurs ont terminé.".into())],
             "mail.wake_held" => vec![emit.notice("Réveil retenu : limite de 10 réveils en 30 minutes. Les nouvelles seront livrées avec ton prochain message.".into())],
+            "turn.steered" => vec![emit.text(Role::User, str_of(p, "text"))],
             "engine.plan" => vec![emit.entry(
                 Role::Assistant,
                 vec![Block::Plan { text: str_of(p, "text").into() }],

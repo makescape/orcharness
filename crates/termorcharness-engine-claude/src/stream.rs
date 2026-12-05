@@ -355,7 +355,11 @@ impl ClaudeProcess {
     /// [`Self::send`] that never blocks past `deadline`: `false` when the child did not take
     /// the whole line by then. A line left half written would corrupt the stream, so the
     /// stream is then closed: every later send fails and the engine stops the process.
-    fn send_until(&mut self, message: &Value, deadline: Instant) -> Result<bool, StreamError> {
+    pub(crate) fn send_until(
+        &mut self,
+        message: &Value,
+        deadline: Instant,
+    ) -> Result<bool, StreamError> {
         if let Some(reason) = &self.closed {
             return Err(self.closed_error(&reason.clone()));
         }

@@ -78,6 +78,8 @@ mod secret_watch;
 mod secrets;
 mod session_metadata;
 mod sink;
+mod steering;
+pub use steering::Steering;
 mod skills;
 pub mod systems;
 mod taint;

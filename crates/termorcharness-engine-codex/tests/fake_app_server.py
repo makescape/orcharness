@@ -484,6 +484,14 @@ def main():
             send({"id": request_id, "result": {"turn": {"id": turn_id, "status": "inProgress", "items": []}}})
             prompt = params["input"][0]["text"]
             threading.Thread(target=run_turn, args=(current_thread, turn_id, prompt), daemon=True).start()
+        elif method == "turn/steer":
+            turn_id = f"U{turns_started}" if os.environ.get("FAKE_STRICT") == "1" else "U1"
+            if params.get("threadId") != current_thread or params.get("expectedTurnId") != turn_id:
+                send({"id": request_id, "error": {"code": -32602, "message": "unexpected turn"}})
+                continue
+            send({"id": request_id, "result": {"turnId": turn_id}})
+            send({"method": "turn/completed", "params": {"threadId": current_thread,
+                  "turn": {"id": turn_id, "status": "completed", "items": []}}})
         elif method == "turn/interrupt" and os.environ.get("FAKE_TURN") == "tools":
             turn_id = params["turnId"]
             send({"id": request_id, "result": {}})

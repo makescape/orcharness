@@ -38,7 +38,8 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use termorcharness_core::engine::{
-    Engine, EngineError, EngineExit, EngineStep, ModelChoice, StoppedUsage, TokenUsage, ToolResult,
+    Engine, EngineError, EngineExit, EngineStep, ModelChoice, SteeringPoll, SteeringResult,
+    StoppedUsage, TokenUsage, ToolResult,
 };
 use termorcharness_core::permissions::PermissionMode;
 
@@ -197,6 +198,7 @@ pub struct ClaudeEngine {
     steps: VecDeque<EngineStep>,
     session_id: Option<String>,
     prompt_id: Option<String>,
+    steer_prompt: Option<String>,
     /// `total_cost_usd` of the last result: Claude Code reports the running
     /// total of the session, the journal gets each turn's share.
     session_cost_usd: Option<f64>,
@@ -517,6 +519,7 @@ impl ClaudeEngine {
             steps: VecDeque::new(),
             session_id,
             prompt_id: None,
+            steer_prompt: None,
             session_cost_usd: None,
             context_read: false,
             auth_failed: false,
@@ -874,6 +877,13 @@ impl ClaudeEngine {
             if active != reported {
                 return false;
             }
+        }
+        if self
+            .steer_prompt
+            .as_deref()
+            .is_some_and(|id| names_prompt(message, id) == Some(true))
+        {
+            return true;
         }
         if let Some(id) = self.prompt_id.as_deref() {
             if let Some(ids) = message["user_message_uuids"]
@@ -1280,6 +1290,7 @@ impl Engine for ClaudeEngine {
                 .push_back(termorcharness_core::engine::user_images(&images));
         }
         self.prompt_id = Some(prompt_id);
+        self.steer_prompt = None;
         self.turn_tokens = None;
         self.request_usage.clear();
         self.streaming_request = None;
@@ -1318,6 +1329,59 @@ impl Engine for ClaudeEngine {
         self.stop_probe = stop;
     }
 
+    fn supports_steering(&self) -> bool {
+        self.config.sdk_bridge.is_some()
+    }
+
+    fn next_with_steering(
+        &mut self,
+        last: Option<ToolResult>,
+        poll: &mut SteeringPoll<'_>,
+    ) -> Result<EngineStep, EngineError> {
+        self.receive(last, poll)
+    }
+
+    fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        self.receive(last, &mut |_| Ok(()))
+    }
+}
+
+fn names_prompt(message: &Value, id: &str) -> Option<bool> {
+    if let Some(ids) = message["user_message_uuids"]
+        .as_array()
+        .filter(|ids| !ids.is_empty())
+    {
+        Some(ids.iter().any(|value| value == id))
+    } else {
+        message["user_message_uuid"].as_str().map(|echo| echo == id)
+    }
+}
+
+impl ClaudeEngine {
+    fn steer(&mut self, text: &str) -> SteeringResult {
+        if self.config.sdk_bridge.is_none() {
+            return SteeringResult::Unsupported;
+        }
+        if self.steer_prompt.is_some() {
+            return SteeringResult::Busy;
+        }
+        let Some(process) = self.process.as_mut() else {
+            return SteeringResult::Unavailable;
+        };
+        let id = client_uuid();
+        let frame = json!({
+            "type": "user", "message": { "role": "user", "content": text },
+            "uuid": id, "steer": true,
+        });
+        match process.send_until(&frame, Instant::now() + Duration::from_secs(2)) {
+            Ok(true) => {
+                self.steer_prompt = Some(id);
+                SteeringResult::Steered
+            }
+            _ => SteeringResult::Uncertain,
+        }
+    }
+
     /// While a request runs, a stop of the turn is looked at every `STOP_POLL` while Claude
     /// Code is silent (`StopProbe::check`), and returned as an error with its reason: the
     /// turn then ends by its usual stop path. Before the provider took the prompt too (a
@@ -1325,7 +1389,11 @@ impl Engine for ClaudeEngine {
     /// (`check_stop`). Not while a request cut by the output limit or the stall watchdog
     /// recovers (`recover_request`: its interrupt receipt and result, up to the request
     /// timeout).
-    fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+    fn receive(
+        &mut self,
+        last: Option<ToolResult>,
+        poll: &mut SteeringPoll<'_>,
+    ) -> Result<EngineStep, EngineError> {
         // As a stop seen between two steps: the last tool's result is not sent.
         self.check_stop()?;
         if let Some(result) = last {
@@ -1449,6 +1517,7 @@ impl Engine for ClaudeEngine {
                 true => wait.min(termorcharness_core::engine::STOP_POLL),
                 false => wait,
             };
+            poll(&mut |text| self.steer(text))?;
             let message = self
                 .process
                 .as_mut()
@@ -1460,12 +1529,40 @@ impl Engine for ClaudeEngine {
                     self.last_progress = Instant::now();
                 }
                 let fresh = events::fresh_output(&message);
+                let mut queued_steer = false;
+                if message["type"] == "result" {
+                    if let Some(id) = &self.steer_prompt {
+                        if names_prompt(&message, id) == Some(true) {
+                            self.prompt_id = self.steer_prompt.take();
+                        } else if message["is_error"] == false
+                            && (message["queued_turn_count"].as_u64().unwrap_or(0) > 0
+                                || names_prompt(
+                                    &message,
+                                    self.prompt_id.as_deref().unwrap_or_default(),
+                                ) == Some(true))
+                        {
+                            queued_steer = true;
+                        } else {
+                            let reason = "Claude Code n’a pas confirmé le message de pilotage";
+                            self.stop(reason, false);
+                            return Err(EngineError(reason.into()));
+                        }
+                    }
+                }
                 if let Err(error) = self.handle(message, false) {
                     // A refused session must not keep running.
                     if self.deadline.is_some() {
                         self.stop(&error.0, false);
                     }
                     return Err(error);
+                }
+                if queued_steer {
+                    // The SDK may consume the queued send in a second provider turn.
+                    // Keep the harness turn active and retain usage from the first result.
+                    self.steps.retain(|step| !matches!(step, EngineStep::Done));
+                    self.last_progress = Instant::now();
+                    self.last_activity = None;
+                    self.deadline = Some(self.last_progress + self.turn_timeout);
                 }
                 // Read after `handle`, which marks the acceptance this frame may bring; never
                 // once the deadline the frame was waited for has passed.

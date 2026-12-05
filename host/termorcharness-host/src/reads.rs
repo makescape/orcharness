@@ -98,6 +98,14 @@ impl HarnessHost {
                         denial_note_protocol: 1,
                         project_rule_protocol: 1,
                     },
+                    steering: termorcharness_rpc::session::SteeringCapabilities {
+                        steer_protocol: 1,
+                        steering_engines: if ready.flags.on(Flag::ClaudeSdk) {
+                            vec!["codex", "claude"]
+                        } else {
+                            vec!["codex"]
+                        },
+                    },
                     turn_edit_protocol: 1,
                     compaction_protocol: u32::from(cfg!(feature = "orchestration")),
                     session_metadata_protocol: 1,
@@ -131,6 +139,10 @@ impl HarnessHost {
                     card_write_diff_protocol: 1,
                     denial_note_protocol: 1,
                     project_rule_protocol: 1,
+                },
+                steering: termorcharness_rpc::session::SteeringCapabilities {
+                    steer_protocol: 1,
+                    steering_engines: vec![],
                 },
                 turn_edit_protocol: 1,
                 compaction_protocol: u32::from(cfg!(feature = "orchestration")),

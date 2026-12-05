@@ -81,6 +81,39 @@ const FAKE_VARS: &[&str] = &[
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
+fn steering_sends_text_to_the_same_codex_thread_and_turn() {
+    use termorcharness_core::engine::{Engine, EngineStep, SteeringResult};
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "hang")]) else {
+        return;
+    };
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(5)).unwrap();
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    engine.start_turn("Opening prompt").unwrap();
+    let mut pending = true;
+    loop {
+        let step = engine
+            .next_with_steering(None, &mut |send| {
+                if std::mem::take(&mut pending) {
+                    assert_eq!(send("Focus on the tests."), SteeringResult::Steered);
+                }
+                Ok(())
+            })
+            .unwrap();
+        if matches!(step, EngineStep::Done) {
+            break;
+        }
+    }
+    assert_eq!(
+        fake.received("turn/steer")["params"],
+        serde_json::json!({
+            "threadId": engine.thread_id().unwrap(), "expectedTurnId": "U1",
+            "input": [{"type":"text", "text":"Focus on the tests."}],
+        })
+    );
+}
+
+#[test]
 fn login_opens_the_browser_flow_and_waits_for_completion_in_an_isolated_codex_home() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "0"), ("FAKE_TURN", "tool")]) else {

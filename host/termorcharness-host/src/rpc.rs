@@ -554,6 +554,29 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             let call: TaskCall = args(params)?;
             json(host.delete(&task_id(&call.task_id)?)?)
         }
+        "harness_steer" => {
+            use termorcharness_core::engine::SteeringResult;
+            use termorcharness_rpc::session::{SteerResult, SteerStatus, SteerTurn};
+            let call: SteerTurn = args(params)?;
+            let id = task_id(&call.task_id)?;
+            if call.text.trim().is_empty()
+                || call.text.len() > 16 * 1024
+                || call.text.contains('\0')
+            {
+                return Err(
+                    "message de pilotage vide ou supérieur à 16 Kio, ou caractère nul".into(),
+                );
+            }
+            let status = match host.steer(&id, call.expected_turn, call.text)? {
+                SteeringResult::Steered => SteerStatus::Steered,
+                SteeringResult::Unsupported => SteerStatus::Unsupported,
+                SteeringResult::Unavailable => SteerStatus::Unavailable,
+                SteeringResult::Busy => SteerStatus::Busy,
+                SteeringResult::Rejected => SteerStatus::Rejected,
+                SteeringResult::Uncertain => SteerStatus::Uncertain,
+            };
+            json(SteerResult { status })
+        }
         "harness_project_rule_revoke" => {
             let call: termorcharness_rpc::session::ProjectRuleRevoke = args(params)?;
             let project = project_path(&call.project)?;
@@ -1173,6 +1196,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_prepare"
         | "harness_resume"
         | "harness_send"
+        | "harness_steer"
         | "harness_wake_set"
         | "harness_goal_set"
         | "harness_goal_control"

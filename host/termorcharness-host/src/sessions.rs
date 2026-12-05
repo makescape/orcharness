@@ -974,6 +974,24 @@ impl HarnessHost {
         session.send_keyed(turn, identity)
     }
 
+    pub fn steer(
+        &self,
+        task_id: &str,
+        expected_turn: u32,
+        text: String,
+    ) -> Result<termorcharness_core::engine::SteeringResult, String> {
+        use termorcharness_core::engine::SteeringResult;
+        let (engine, steering) = self.with_session(task_id, |session| {
+            (session.view().engine, session.steering())
+        })?;
+        if !matches!(engine, "codex" | "claude") {
+            return Ok(SteeringResult::Unsupported);
+        }
+        Ok(steering.map_or(SteeringResult::Unavailable, |steering| {
+            steering.submit(expected_turn, text)
+        }))
+    }
+
     /// Refuses the waiting cards and stops the running cell, and the workers it started.
     pub fn interrupt(&self, task_id: &str) -> Result<bool, String> {
         let ready = self.ready_ref()?;

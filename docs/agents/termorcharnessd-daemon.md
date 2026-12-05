@@ -74,6 +74,26 @@ Use the canonical absolute project path as in project trust. Creation and revoca
 where the digest is of the canonical path's native encoded bytes. The task records each use as
 `permission.decided` with `by:"project_rule"` and `ruleId`.
 
+## Steering a turn
+
+`harness_status.steerProtocol` is `1`. Its `steeringEngines` lists `"codex"` and also `"claude"`
+when the machine uses the Claude SDK bridge (`claude.sdk`). The active transport makes the final decision.
+The RPC `harness_steer` takes `{taskId:string,expectedTurn:number,text:string}` and returns
+`{status:"steered"|"unsupported"|"unavailable"|"busy"|"rejected"|"uncertain"}`.
+Use the current journal turn number. Text must be nonblank, at most 16 KiB, and contain no NUL.
+
+Codex calls `turn/steer` with its active `threadId`, `expectedTurnId` and text `input`, and checks the
+returned `turnId`. Claude sends a user message through the SDK input stream with `priority:"next"`,
+and the harness keeps the turn open for the result that confirms that message's UUID. Delivery to this
+stream is acknowledged by the RPC, not consumption by the model. Claude's CLI transport and other engines
+return `unsupported`. A stale turn is `unavailable`. If a tool or card prevents input from being handed
+to the engine for two seconds, the request expires as `busy`, so the client can queue instead.
+`rejected` means the input was refused without delivery. `uncertain` means delivery may have happened.
+
+The host journals the redacted input as `turn.steer_requested` before sending it. A delivered message
+becomes a user entry on the same turn through `turn.steered` with `{text}` and the existing `entries` update.
+A failed send records `turn.steer_refused` with `{status}`.
+
 ## Interactive questions
 
 `harness_status.questionProtocol` is `1`. The RPC version stays the same. A client gets pending `questions` beside

@@ -202,6 +202,9 @@ policy evaluation, and tainted exits still require their own card. The server an
 behavior at the same endpoint. Rules live in the private harness journal keyed by project, beyond the lifetime
 of the granting session. Revocation stops subsequent decisions, including decisions of other sessions.
 
+Steering is accepted for the named active turn only. It passes a masked user message through the active
+engine's existing transport without changing sandbox, permission mode or tool policy.
+
 ## Secrets
 
 - **Environment**: a sandboxed kernel starts from an emptied environment with a system PATH and its own HOME and

@@ -731,6 +731,12 @@ impl Session {
             .is_some_and(|control| control.stop_admitted(reason))
     }
 
+    pub(crate) fn steering(&self) -> Option<termorcharness_core::harness::Steering> {
+        self.turn_control()
+            .as_ref()
+            .map(|control| control.steering())
+    }
+
     fn turn_control(&self) -> MutexGuard<'_, Option<termorcharness_core::harness::TurnControl>> {
         self.shared
             .turn_control

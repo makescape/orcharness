@@ -205,3 +205,31 @@ test('a prompt and the interrupt read with it reach Claude Code in their order',
       : entry.received?.request?.subtype === 'interrupt' ? ['interrupt'] : [])
   expect(received).toEqual(['user', 'interrupt'])
 }, 15_000)
+
+test('a steering frame reaches Claude Code as the next verbatim user message', async () => {
+  const fake = fakeCli()
+  const { child, send, initialized, done } = await bridge(fake, { FAKE_TURN: 'stall_once' })
+  expect(initialized).toBe('success')
+  const uuid = crypto.randomUUID()
+  send({ type: 'user', uuid: crypto.randomUUID(), message: { role: 'user', content: 'hello' } },
+    { type: 'user', uuid, steer: true, message: { role: 'user', content: 'Focus on the tests.' } },
+    { type: 'control_request', request_id: 'stop', request: { subtype: 'interrupt' } })
+  const reader = child.stdout.getReader()
+  let seen = ''
+  while (!seen.includes('"request_id":"stop"')) {
+    const { value, done: ended } = await reader.read()
+    if (ended) break
+    seen += new TextDecoder().decode(value)
+  }
+  reader.releaseLock()
+  send({ type: 'shutdown' })
+  await child.exited
+  done()
+  const received = readFileSync(fake.log, 'utf8').split('\n').filter(Boolean)
+    .map(line => JSON.parse(line).received)
+    .find(frame => frame?.uuid === uuid)
+  expect(received).toMatchObject({
+    type: 'user', priority: 'next', client_composed: true,
+    message: { role: 'user', content: 'Focus on the tests.' }
+  })
+}, 15_000)

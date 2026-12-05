@@ -419,6 +419,8 @@ impl Harness {
             }
             *accepted = true;
         }
+        let steering = task.turn_control.steering();
+        let _steering = steering.open(turn, engine.supports_steering());
         let (mut executed, mut denied, mut messages) = (0, 0, Vec::new());
         let mut last = None;
         let mut tool_calls = 0;
@@ -445,7 +447,13 @@ impl Harness {
                 break;
             }
             self.check_task_system(task)?;
-            let step = engine.next(last.take()).map_err(HarnessError::from);
+            let step = engine
+                .next_with_steering(last.take(), &mut |send| {
+                    self.check_task_system(task)
+                        .map_err(|error| crate::engine::EngineError(error.to_string()))?;
+                    steering.poll(self, &task.id, turn, send)
+                })
+                .map_err(HarnessError::from);
             // A step that ends the model's writing, an error included: what waited goes
             // before that step is handled. Metadata between two deltas keeps it waiting.
             deltas.before(&step);

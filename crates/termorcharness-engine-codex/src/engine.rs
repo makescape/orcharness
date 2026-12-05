@@ -12,8 +12,8 @@ use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use termorcharness_core::engine::{
-    compose_instructions, DeltaKind, Engine, EngineError, EngineStep, ModelChoice, StoppedUsage,
-    ToolResult, WebSearchSandbox,
+    compose_instructions, DeltaKind, Engine, EngineError, EngineStep, ModelChoice, SteeringPoll,
+    SteeringResult, StoppedUsage, ToolResult, WebSearchSandbox,
 };
 use termorcharness_core::harness::AgentDeadline;
 use termorcharness_core::image::ToolImage;
@@ -1251,6 +1251,18 @@ impl Engine for CodexEngine {
         self.next_guarded(last, &mut || Ok(()))
     }
 
+    fn supports_steering(&self) -> bool {
+        self.web_search.is_none()
+    }
+
+    fn next_with_steering(
+        &mut self,
+        last: Option<ToolResult>,
+        poll: &mut SteeringPoll<'_>,
+    ) -> Result<EngineStep, EngineError> {
+        self.receive(last, &mut || Ok(()), poll)
+    }
+
     fn continuation_tokens(&self, result: &ToolResult) -> Option<u64> {
         self.last_request_tokens.map(|previous| {
             // The response joins the existing conversation. Use bytes so a large
@@ -1274,6 +1286,37 @@ impl Engine for CodexEngine {
         &mut self,
         last: Option<ToolResult>,
         guard: &mut dyn FnMut() -> Result<(), EngineError>,
+    ) -> Result<EngineStep, EngineError> {
+        self.receive(last, guard, &mut |_| Ok(()))
+    }
+}
+
+impl CodexEngine {
+    fn steer(&mut self, text: &str) -> SteeringResult {
+        use super::client::ClientError;
+        let (Some(thread), Some(turn)) = (&self.thread_id, &self.turn_id) else {
+            return SteeringResult::Unavailable;
+        };
+        let request = json!({
+            "threadId": thread, "expectedTurnId": turn, "input": user_input(text, &[]),
+        });
+        match self.server.request(
+            "turn/steer",
+            request,
+            self.config.request_timeout.min(Duration::from_secs(5)),
+        ) {
+            Ok(reply) if reply["turnId"] == *turn => SteeringResult::Steered,
+            Err(ClientError::Rpc { code: -32601, .. }) => SteeringResult::Unsupported,
+            Err(ClientError::Rpc { .. }) => SteeringResult::Rejected,
+            _ => SteeringResult::Uncertain,
+        }
+    }
+
+    fn receive(
+        &mut self,
+        last: Option<ToolResult>,
+        guard: &mut dyn FnMut() -> Result<(), EngineError>,
+        poll: &mut SteeringPoll<'_>,
     ) -> Result<EngineStep, EngineError> {
         guard()?;
         self.stopped_turn()?;
@@ -1320,6 +1363,7 @@ impl Engine for CodexEngine {
                     self.turn_timeout.as_secs()
                 )));
             }
+            poll(&mut |text| self.steer(text))?;
             let message = self
                 .server
                 .next_message(remaining.min(Duration::from_secs(1)))

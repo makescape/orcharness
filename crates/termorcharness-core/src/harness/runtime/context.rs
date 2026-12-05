@@ -228,6 +228,7 @@ pub(super) fn project_range(events: &[Event], after: i64, before: i64) -> String
             "turn.started" => Some(
                 json!({"seq":event.seq,"role":"user","text":if p["mail"].is_array() { json!(crate::harness::mail::historical_request(events, event)) } else { p["consigne"].clone() }}),
             ),
+            "turn.steered" => Some(json!({"seq":event.seq,"role":"user","text":p["text"]})),
             "engine.message" => Some(json!({"seq":event.seq,"role":"assistant","text":p["text"]})),
             "tool.requested" => {
                 let matches = |r: &&Event| {

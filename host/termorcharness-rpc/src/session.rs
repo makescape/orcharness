@@ -85,6 +85,41 @@ pub struct ProjectRuleView {
     pub rule: ProjectRuleMatchView,
 }
 
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SteerTurn {
+    pub task_id: String,
+    pub expected_turn: u32,
+    pub text: String,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum SteerStatus {
+    Steered,
+    Unsupported,
+    Unavailable,
+    Busy,
+    Rejected,
+    Uncertain,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct SteerResult {
+    pub status: SteerStatus,
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SteeringCapabilities {
+    pub steer_protocol: u32,
+    pub steering_engines: Vec<&'static str>,
+}
+
 /// Life of a desktop task, as the window shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
