@@ -18,5 +18,7 @@ they are so measurements remain comparable.
 
 A completed Codex plan item or Claude SDK `propose_plan` call commits `engine.plan` with `{ "text": "<Markdown>" }`.
 The projector emits one assistant entry with `{ "type": "plan", "text": "<Markdown>" }` in its content, both live
-and in the stored transcript. The Codex plan item supplies the final text. Its existing text deltas remain
-previews and are never saved as plan content.
+and in the stored transcript. While Claude's main-thread `propose_plan` tool input streams, the adapter decodes the
+`plan` string from `input_json_delta` frames and emits text deltas. It waits for complete JSON escapes, including
+Unicode surrogate pairs. The client replaces the preview with the committed plan entry. Both engines use the completed
+item or call as the source of the final text. Their preview deltas are never journaled or saved as a text block.

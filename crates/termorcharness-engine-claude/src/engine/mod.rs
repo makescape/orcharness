@@ -21,6 +21,7 @@ mod control;
 mod events;
 mod input;
 mod mcp;
+mod plan_preview;
 mod refusal;
 mod usage;
 
@@ -212,6 +213,7 @@ pub struct ClaudeEngine {
     /// Cumulative tokens announced by each request until the terminal usage is settled.
     request_usage: BTreeMap<String, TokenUsage>,
     streaming_request: Option<String>,
+    plan_preview: Option<(u64, plan_preview::PlanPreview)>,
     /// When each streamed request's `message_start` came (Unix ms), and its model: the
     /// request is journaled once its stream ends, with its output (`end_streamed_request`).
     streamed_requests: BTreeMap<String, (i64, Value)>,
@@ -523,6 +525,7 @@ impl ClaudeEngine {
             turn_tokens: None,
             request_usage: BTreeMap::new(),
             streaming_request: None,
+            plan_preview: None,
             streamed_requests: BTreeMap::new(),
             handled_permissions: HashSet::new(),
             tool_errors: BTreeMap::new(),
@@ -1280,6 +1283,7 @@ impl Engine for ClaudeEngine {
         self.turn_tokens = None;
         self.request_usage.clear();
         self.streaming_request = None;
+        self.plan_preview = None;
         self.streamed_requests.clear();
         self.handled_permissions.clear();
         self.tool_errors.clear();

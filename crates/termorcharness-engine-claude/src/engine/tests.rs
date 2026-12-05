@@ -45,6 +45,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
         turn_tokens: None,
         request_usage: BTreeMap::new(),
         streaming_request: None,
+        plan_preview: None,
         streamed_requests: BTreeMap::new(),
         handled_permissions: HashSet::new(),
         tool_errors: BTreeMap::new(),
