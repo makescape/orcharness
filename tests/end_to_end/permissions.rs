@@ -290,8 +290,9 @@ print(json.dumps(out))
 
 /// The sandbox holds the protected paths of the policy, not only the host: in
 /// Ask and Auto the kernel reads them and cannot write them, by any means, and
-/// `termorcharness.write_file` still asks, then writes through the host. Full access
-/// leaves the sandbox: nothing changes there.
+/// `termorcharness.write_file` still asks, then writes through the host. Auto leaves
+/// the lockfiles writable (`AUTO_WRITTEN`). Full access leaves the sandbox: nothing
+/// changes there.
 #[test]
 fn the_kernel_cannot_write_a_protected_path_itself_but_termorcharness_can_after_its_card() {
     if python().is_none() {
@@ -320,6 +321,9 @@ fn the_kernel_cannot_write_a_protected_path_itself_but_termorcharness_can_after_
     if cfg!(unix) {
         sandboxed["sh .env"] = json!(absent);
     }
+    let mut auto = sandboxed.clone();
+    auto["open Cargo.lock"] = json!("written");
+    auto["child Cargo.lock"] = json!("written");
     let mut full = json!({
         "open .env": "written", "child .env": "written",
         "open Cargo.lock": "written", "child Cargo.lock": "written",
@@ -341,7 +345,7 @@ fn the_kernel_cannot_write_a_protected_path_itself_but_termorcharness_can_after_
             PermissionMode::Auto,
             vec![Decision::Allow.into()],
             vec!["fs.write"],
-            &sandboxed,
+            &auto,
         ),
         ("protege-full", PermissionMode::Full, vec![], vec![], &full),
     ] {
@@ -377,11 +381,13 @@ fn the_kernel_cannot_write_a_protected_path_itself_but_termorcharness_can_after_
             std::fs::read_to_string(worktree.join(".env")).unwrap(),
             "A=2"
         );
-        if mode.sandboxed() {
+        if mode == PermissionMode::Ask {
             assert_eq!(
                 std::fs::read_to_string(worktree.join("Cargo.lock")).unwrap(),
                 "lock"
             );
+        }
+        if mode.sandboxed() {
             assert!(!worktree.join(".github/workflows/new.yml").exists(), "{id}");
         }
         assert!(worktree.join("ok.txt").exists(), "{id}");

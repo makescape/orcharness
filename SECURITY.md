@@ -23,8 +23,10 @@ modes](docs/agents/permission-modes.md)):
 - **Ask** (default for the harness and CLI) and **Auto**: sandboxed kernel with no network, the user's home and chosen
   temporary roots denied except the task paths (see the platform list below), the worktree writable. Policy-protected
   paths (`.env`, `.github`, `Cargo.lock`, `bun.lock`) are read-only in the kernel profile, with the platform
-  differences below; `termorcharness.write_file` writes them through the host, after its card. Auto only waives the
-  routine `run_code` card; protected paths, `mcp.call` and web HostCalls keep theirs.
+  differences below; `termorcharness.write_file` writes them through the host, after its card. Auto waives the
+  routine `run_code` card, the card of a clean web HostCall, and the lockfiles' protection: `Cargo.lock` and
+  `bun.lock` are writable by its kernel and by `termorcharness.write_file` without a card. `.env`, `.github`,
+  `mcp.call` and a tainted web HostCall keep theirs.
 - **Full access**: the kernel runs outside the sandbox (see below).
 
 A sub-agent (`delegate`) gets a read-only kernel in every mode, and is refused where that cannot hold (`host`). A mode

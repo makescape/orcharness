@@ -22,8 +22,9 @@ observable: the sandbox does not report reads and `kernel.files` only sees chang
 `source` and `toolId`, up to 16; a worker and its coordinator also taint one another, see "Workers"); taint lasts for the
 task's entire life, is read on resume and engine change (`Taint::journaled`), and is returned by `Task::taint`. An exit
 includes `mcp.call`, `secret.call`, and the [web HostCalls](web-access.md) `web.fetch` and `web.search` (`EXITS`).
-The Beta flag `web.access` enables both web HostCalls by default. In Ask and Auto, a shared `host:web` grant covers clean
-calls within its scope, and each tainted web call needs its own card. Plan refuses both methods.
+The Beta flag `web.access` enables both web HostCalls by default. In Ask, a shared `host:web` grant covers clean calls
+within its scope; Auto runs clean calls without a card. In both, each tainted web call needs its own card: `guard` makes
+it a card no grant covers, which Auto does not lift. Plan refuses both methods.
 The sandboxed kernel has no direct network access, and `termorcharness.write_file` only writes under the task folder. When tainted, an exit goes through `guard` before
 the mode: a non-groupable card (not covered by `t`, `T`, `--grant`, or an authorization for the task), even if policy
 allows it by default; a refusal remains a refusal. The card carries `taint` ("contexte contaminé par `.env`" (context tainted by `.env`), shown by
