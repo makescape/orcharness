@@ -70,6 +70,8 @@ pub enum HarnessError {
     Restore(String),
     #[error("fork impossible : {0}")]
     Fork(String),
+    #[error("{0}")]
+    SessionMetadata(String),
     #[error("reprise sur le projet impossible : {0}")]
     Rebase(String),
     #[error(transparent)]

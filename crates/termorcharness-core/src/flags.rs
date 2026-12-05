@@ -23,6 +23,7 @@ pub enum Flag {
     /// Claude Code's own refusal fallback: a refused answer is retried on another model.
     ClaudeRefusalFallback,
     RuntimeContext,
+    SessionAutoTitle,
     RuntimeVerify,
     /// A goal persists across turns until the harness accepts the model's claim.
     RuntimeGoal,
@@ -137,6 +138,8 @@ pub const FLAGS: &[FlagSpec] = &[
     },
     FlagSpec { flag: Flag::RuntimeContext, name: "runtime.context", default: false, stage: Stage::Experimental,
         block: "Boucle de tâche", summary: "Contexte durable, reprise et compaction pilotés par le harness." },
+    FlagSpec { flag: Flag::SessionAutoTitle, name: "session.auto_title", default: false, stage: Stage::Experimental,
+        block: "Boucle de tâche", summary: "Propose un titre après le premier tour terminé, sans remplacer un titre déjà choisi." },
     FlagSpec { flag: Flag::RuntimeVerify, name: "runtime.verify", default: false, stage: Stage::Experimental,
         block: "Boucle de tâche", summary: "Vérification indépendante et au plus deux corrections par tour." },
     // Designed on 21/11/2026 from Unharnessed's goal mode (`docs/agents/goal-loop.md`). Off: a
@@ -635,6 +638,7 @@ mod tests {
                 "claude.auto_classifier": { "on": false, "source": "default" },
                 "claude.refusal_fallback": { "on": false, "source": "default" },
                 "runtime.context": { "on": false, "source": "default" },
+                "session.auto_title": { "on": false, "source": "default" },
                 "runtime.goal": { "on": false, "source": "default" },
                 "runtime.verify": { "on": false, "source": "default" },
                 "kernel.explicit_messages": { "on": false, "source": "default" },

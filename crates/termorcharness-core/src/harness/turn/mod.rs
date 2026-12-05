@@ -319,6 +319,14 @@ impl Harness {
                         "completion": summary.completion,
                     }),
                 )?;
+                if let Err(error) = self.maybe_title(task, engine) {
+                    let _ = self.record(
+                        &task.id,
+                        Some(turn),
+                        "task.title_generation_failed",
+                        json!({"error":error.to_string()}),
+                    );
+                }
                 Ok(summary)
             }
             Err(mut error) => {

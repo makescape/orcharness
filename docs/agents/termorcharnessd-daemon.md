@@ -93,3 +93,31 @@ and `idle` status updates around the operation. The existing `runtime.compaction
 `summary`, `recent` and `through` as for automatic compaction. Read it with `harness_journal`
 and `{"taskId":"desk-example","kind":"runtime.compacted","limit":1}`. Subscribers also receive the existing transcript notices
 via `entries`. The next turn loads the compacted context from the journal.
+
+
+## Session listings, titles and archive
+
+`harness_status.sessionMetadataProtocol` is `1`. The methods are:
+
+- `harness_sessions` takes `{"includeArchived":false}` (optional, defaults to false) and
+  returns a newest-first array of
+  `{taskId,repo,engine,instance,account,title,archived,createdAtMs,updatedAtMs}`.
+  The ID is a string, archive state a boolean, and the timestamps numbers in milliseconds.
+  `repo`, `engine`, `instance`, `account` and `title` are strings or null. The list includes
+  closed sessions. `includeArchived:true` also includes the archived sessions.
+- `harness_session_title_set` takes `{"taskId":"desk-example","title":"A short title"}` and
+  returns `null`. It trims the title and requires 1 to 120 Unicode scalar values.
+- `harness_session_archive_set` takes `{"taskId":"desk-example","archived":true}` and
+  returns `null`. Use `false` to restore. Archiving only changes visibility in listings.
+
+`subscribe` accepts the same optional `includeArchived` argument for its open-task snapshot.
+Each snapshot task adds `title: string | null` and `archived: boolean`. Both listings use
+the first visible prompt line until a title is set. Journal events are `task.title_set` with
+`{title,automatic}` and `task.archive_set` with `{archived}`. Subscribers receive
+`{"type":"sessionMetadataChanged","taskId":"desk-example","seq":123,"title":"A short title"}`
+or `{"type":"sessionMetadataChanged","taskId":"desk-example","seq":124,"archived":true}`.
+Clients can refresh their listings on either update.
+
+The experimental `session.auto_title` flag defaults to off. After the first successful turn it
+uses the existing read-only auxiliary path, when the engine and build support it. It reads the
+masked user prompt from the journal and commits a title only while no explicit title exists.
