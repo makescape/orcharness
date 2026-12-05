@@ -5,7 +5,7 @@ desktop app (`docs/codeharness-release.md` in the Codescape repository).
 
 ## Version and tags
 
-There is one version, `version` in `[workspace.package]` of the root `Cargo.toml` (0.2.4 today). Every crate takes it
+There is one version, `version` in `[workspace.package]` of the root `Cargo.toml` (0.2.6 today). Every crate takes it
 (`version.workspace = true`); it is read as `termorcharness_core::VERSION`, journaled in each `task.created`
 (`termorcharnessVersion`) and returned by `GET /v1/health`. The Claude SDK bridge reads the same field when it is built
 (`claude-sdk/scripts/build.ts`) and writes it as `harnessVersion` in `claude-sdk/dist/manifest.json`.
@@ -15,7 +15,8 @@ have uncommitted changes (`scripts-package.ts`). It is baked into `termorcharnes
 `daemon/local.rs`) and written as `version` in the package's `harness.json`, so the manifest and the running daemon
 report the same id.
 
-Release tags are `vX.Y.Z` on the source commit of that version (`v0.2.0`, `v0.2.1` and `v0.2.2` exist; 0.2.3, the first with a Windows package, and 0.2.4, since 30/11/2026). Bump the workspace
+Release tags are `vX.Y.Z` on the source commit of that version (`v0.2.0`, `v0.2.1` and `v0.2.2` exist; 0.2.3, the first with a Windows package, and 0.2.4, since 30/11/2026; 0.2.5 is cut from `fe5039b` on the branch `release/0.2.5`, apart from the work then on `main`;
+0.2.6, 05/12/2026, from `main`, carries the Plan mode fix for Claude Code, DEV-TOAUTH-14). Bump the workspace
 version for every distinct stable build.
 
 This repository defines no data compatibility floor. The floor that refuses a downgrade onto newer data
@@ -44,8 +45,15 @@ The package is built for the machine that builds it: there is no cross-compilati
 
 ## Targets
 
-macOS on Apple Silicon (`aarch64-apple-darwin`) and, since 0.2.3, Windows (`x86_64-pc-windows-msvc`) are packaged,
-each built locally on such a machine. Linux has a backend in the code (`linux.md`) but no package.
+macOS on Apple Silicon (`aarch64-apple-darwin`), since 0.2.3 Windows (`x86_64-pc-windows-msvc`), and since 0.2.6 Linux
+(`x86_64-unknown-linux-gnu`) are packaged, each built locally on such a machine. The owner's Linux machine builds the
+Linux package and runs termorcli on it. It holds no release signing key: a signed catalog entry is made on the machine
+that holds the key.
+
+On Linux, termorcli installs a package by hand: copy the package folder to `~/.local/share/termorcli/harness/<build id>`,
+check it with `termorcli check-package <folder>`, then write the folder name in `~/.local/share/termorcli/harness/current`.
+`termorcli status` then reports the build id. The previous folder stays; writing its name back in `current` returns to
+it.
 
 ## Continuous integration
 
