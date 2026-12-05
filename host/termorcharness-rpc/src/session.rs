@@ -17,6 +17,8 @@ pub struct CardPayloadView {
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub write_diff: Option<CardWriteDiffView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_rule: Option<ProjectRuleMatchView>,
 }
 
 #[derive(Serialize)]
@@ -35,7 +37,7 @@ pub struct AnswerCard {
     pub card_id: String,
     #[cfg_attr(test, ts(type = "\"allow\" | \"deny\""))]
     pub decision: String,
-    #[cfg_attr(test, ts(type = "\"once\" | \"turn\" | \"task\""))]
+    #[cfg_attr(test, ts(type = "\"once\" | \"turn\" | \"task\" | \"project\""))]
     pub scope: String,
     #[cfg_attr(test, ts(optional = nullable))]
     pub note: Option<String>,
@@ -48,6 +50,39 @@ pub struct ApprovalCapabilities {
     pub card_payload_protocol: u32,
     pub card_write_diff_protocol: u32,
     pub denial_note_protocol: u32,
+    pub project_rule_protocol: u32,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRulesCall {
+    pub project: String,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRuleRevoke {
+    pub project: String,
+    pub rule_id: String,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRuleMatchView {
+    pub server: String,
+    pub tool: String,
+    pub endpoint_sha256: String,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ProjectRuleView {
+    pub id: String,
+    #[serde(flatten)]
+    pub rule: ProjectRuleMatchView,
 }
 
 /// Life of a desktop task, as the window shows it.

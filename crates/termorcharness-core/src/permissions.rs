@@ -97,6 +97,7 @@ pub enum Scope {
     Once,
     Turn,
     Task,
+    Project,
 }
 
 impl Scope {
@@ -105,6 +106,7 @@ impl Scope {
             "once" => Some(Self::Once),
             "turn" => Some(Self::Turn),
             "task" => Some(Self::Task),
+            "project" => Some(Self::Project),
             _ => None,
         }
     }
@@ -331,6 +333,7 @@ pub struct CardPayload {
     pub payload: String,
     pub truncated: bool,
     pub write_diff: Option<CardWriteDiff>,
+    pub project_rule: Option<ProjectRuleMatch>,
 }
 
 #[derive(Debug, Clone)]
@@ -338,6 +341,15 @@ pub enum CardWriteDiff {
     Text { diff: String, truncated: bool },
     Binary,
     Unavailable { truncated: bool },
+}
+
+/// Exact, argument-free invocation of an unauthenticated HTTPS MCP endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRuleMatch {
+    pub server: String,
+    pub tool: String,
+    pub endpoint_sha256: String,
 }
 
 impl CardPayload {
@@ -352,6 +364,7 @@ impl CardPayload {
             payload,
             truncated,
             write_diff: None,
+            project_rule: None,
         }
     }
 }

@@ -3,6 +3,7 @@
 //! taken by a grant (an earlier answer for the turn or the task). A request
 //! that leaves the machine from a tainted task is asked on its own card.
 use super::grants::Grant;
+use super::project_grants::Candidate;
 use super::{Harness, HarnessError};
 use crate::permissions::{
     Card, CardPayload, Decision, Evaluation, PermissionMode, PermissionRequest, RequestKind, Rule,
@@ -34,6 +35,7 @@ impl Harness {
     /// [`Self::authorize`] for an `mcp.call`. `read_only`: its server listed the tool as
     /// read-only ([`termorcharness_mcp::Hub::read_only`]), which Auto lets run without a
     /// card unless the task is tainted ([`PermissionMode::apply_read_only_mcp`]).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn authorize_mcp_call(
         &self,
         task_id: &str,
@@ -42,11 +44,22 @@ impl Harness {
         taint: &[TaintSource],
         request: PermissionRequest,
         read_only: bool,
+        project_rule: Option<Candidate>,
     ) -> Result<Decision, HarnessError> {
         let grouping = Some(request.key());
         let exit = crate::taint::is_exit(&request);
         self.decide(
-            task_id, turn, mode, taint, request, grouping, exit, false, read_only, None,
+            task_id,
+            turn,
+            mode,
+            taint,
+            request,
+            grouping,
+            exit,
+            false,
+            read_only,
+            None,
+            project_rule,
         )
     }
 
@@ -72,6 +85,7 @@ impl Harness {
             false,
             false,
             Some(worktree),
+            None,
         )
     }
 
@@ -104,6 +118,7 @@ impl Harness {
             engine_prompt,
             false,
             None,
+            None,
         )
     }
 
@@ -121,6 +136,7 @@ impl Harness {
         engine_prompt: bool,
         read_only: bool,
         write_root: Option<&std::path::Path>,
+        project_rule: Option<Candidate>,
     ) -> Result<Decision, HarnessError> {
         let key = request.key();
         let tainted = !taint.is_empty() && exit;
@@ -159,6 +175,22 @@ impl Harness {
                     .unwrap_or_else(|| format!("refused by policy ({key})")),
             },
             Rule::Ask => {
+                let values = self.secret_values(task_id);
+                let sanitize = |text: &str| match &values {
+                    Some(values) => values.sanitize(text).text,
+                    None => termorcharness_store::redact::redact(text),
+                };
+                let project_rule = project_rule.filter(|candidate| {
+                    evaluation.groupable
+                        && !tainted
+                        && sanitize(&candidate.rule.server) == candidate.rule.server
+                        && sanitize(&candidate.rule.tool) == candidate.rule.tool
+                });
+                if let Some(candidate) = &project_rule {
+                    if self.use_project_grant(task_id, turn, candidate)? {
+                        return Ok(Decision::Allow);
+                    }
+                }
                 let covering = evaluation
                     .groupable
                     .then(|| self.grants().covering(task_id, turn, &grouping).cloned())
@@ -180,11 +212,6 @@ impl Harness {
                     return Ok(Decision::Allow);
                 }
                 let mut full_input = input.clone();
-                let values = self.secret_values(task_id);
-                let sanitize = |text: &str| match &values {
-                    Some(values) => values.sanitize(text).text,
-                    None => termorcharness_store::redact::redact(text),
-                };
                 redact_card_input(&mut full_input, &sanitize);
                 let summary = evaluation.reason.map_or_else(
                     || summarize(kind, name, &full_input),
@@ -193,6 +220,9 @@ impl Harness {
                 let mut payload = CardPayload::from_redacted(&full_input);
                 payload.write_diff =
                     write_root.map(|root| super::write_diff::preview(root, input, &sanitize));
+                payload.project_rule = project_rule
+                    .as_ref()
+                    .map(|candidate| candidate.rule.clone());
                 let card = Card {
                     id: format!("card-{}", self.next_card.fetch_add(1, Ordering::SeqCst) + 1),
                     task_id: task_id.into(),
@@ -214,7 +244,10 @@ impl Harness {
                 )?;
                 let answer = self.approver.decide_with_payload(&card, payload);
                 // A refusal, or a card that cannot be grouped, covers this card only.
-                let scope = if card.groupable && answer.decision == Decision::Allow {
+                let scope = if card.groupable
+                    && answer.decision == Decision::Allow
+                    && (answer.scope != Scope::Project || project_rule.is_some())
+                {
                     answer.scope
                 } else {
                     Scope::Once
@@ -245,6 +278,9 @@ impl Harness {
                     "permission.decided",
                     marked(receipt, &label, native_exit),
                 )?;
+                if let Some(candidate) = project_rule.filter(|_| scope == Scope::Project) {
+                    self.create_project_grant(task_id, &card.id, candidate)?;
+                }
                 // Kept only once journaled: a grant never covers anything unrecorded.
                 self.grants().add(
                     task_id,

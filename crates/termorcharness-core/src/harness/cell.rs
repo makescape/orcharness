@@ -67,6 +67,7 @@ impl Harness {
             mode: task.mode,
             tool_id: tool_id.into(),
             worktree: task.worktree.path.clone(),
+            placement: &task.worktree,
             output: String::new(),
             failure: None,
             search: task.search.as_ref(),

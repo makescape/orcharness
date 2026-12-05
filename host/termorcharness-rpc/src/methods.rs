@@ -88,6 +88,8 @@ pub const METHODS: &[Method] = &[
     reads("harness_list_dir"),
     reads("harness_journal"),
     reads("harness_card_payload"),
+    reads("harness_project_rules"),
+    works("harness_project_rule_revoke"),
     // The life of a task.
     works("harness_start"),
     // Sets a new task up before its first message, which `harness_start` then brings
@@ -263,6 +265,7 @@ mod tests {
             "harness_goal_control",
             "harness_plan_control",
             "harness_answer",
+            "harness_project_rule_revoke",
             "harness_answer_question",
             "harness_delete",
             "harness_apply_changes",

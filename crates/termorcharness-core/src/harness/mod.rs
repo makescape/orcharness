@@ -51,6 +51,8 @@ mod engine_restart;
 mod fs;
 mod goal;
 mod grants;
+mod project_grants;
+pub use project_grants::ProjectRule;
 mod host;
 mod images;
 pub mod mail;
@@ -169,6 +171,7 @@ pub struct Harness {
     sink: Arc<dyn EventSink>,
     next_card: AtomicU64,
     grants: Mutex<grants::Grants>,
+    project_grants: Mutex<()>,
     places: places::Places,
     /// The secret values of each open task that has some ([`secrets`]).
     secrets: Mutex<HashMap<String, Arc<crate::secret_values::SecretValues>>>,
@@ -211,6 +214,7 @@ impl Harness {
             sink,
             next_card,
             grants: Mutex::default(),
+            project_grants: Mutex::default(),
             places,
             secrets: Mutex::default(),
             python_env_rebuild: AtomicBool::new(false),

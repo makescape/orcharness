@@ -67,13 +67,22 @@ impl UiApprover {
     }
 
     pub fn answer(&self, card_id: &str, answer: Answer) -> Result<(), String> {
-        let pending = self
-            .pending()
+        let mut pending = self.pending();
+        let card = pending
+            .get(card_id)
+            .filter(|card| card.deadline > Instant::now())
+            .ok_or("carte déjà traitée ou inconnue")?;
+        if answer.scope == Scope::Project
+            && (answer.decision != Decision::Allow || card.payload.project_rule.is_none())
+        {
+            return Err("aucune règle de projet ne peut couvrir cette décision".into());
+        }
+        let card = pending
             .remove(card_id)
-            .ok_or_else(|| format!("carte {card_id} déjà traitée ou inconnue"))?;
-        // The turn thread may have stopped waiting (timeout) in the meantime.
-        let _ = pending.reply.send(answer);
-        Ok(())
+            .expect("pending card checked under lock");
+        card.reply
+            .send(answer)
+            .map_err(|_| "carte déjà traitée ou inconnue".into())
     }
 
     fn questions(&self) -> MutexGuard<'_, HashMap<String, PendingQuestion>> {

@@ -33,6 +33,7 @@ pub(super) struct TurnHandler<'a> {
     pub mode: PermissionMode,
     pub tool_id: String,
     pub worktree: PathBuf,
+    pub placement: &'a termorcharness_git::Worktree,
     /// stdout + stderr of the cell, masked, capped, returned to the engine.
     pub output: String,
     /// First journal failure; the turn aborts once the cell returns.
@@ -648,6 +649,16 @@ impl TurnHandler<'_> {
                     _ => false,
                 };
             self.record_mcp_events();
+            let project_rule = (self.mode == PermissionMode::Ask
+                && self.taint.sources().is_empty())
+            .then(|| {
+                super::project_grants::candidate(
+                    self.placement,
+                    self.mcp.as_deref()?,
+                    &request.input,
+                )
+            })
+            .flatten();
             self.harness.authorize_mcp_call(
                 &self.task_id,
                 self.turn,
@@ -655,6 +666,7 @@ impl TurnHandler<'_> {
                 self.taint.sources(),
                 request,
                 read_only,
+                project_rule,
             )
         } else {
             self.harness.authorize(

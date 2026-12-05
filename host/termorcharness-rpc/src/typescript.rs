@@ -126,6 +126,10 @@ fn contract() -> String {
     declare::<session::CardPayloadView>(&cfg, &mut out);
     declare::<session::CardWriteDiffView>(&cfg, &mut out);
     declare::<session::AnswerCard>(&cfg, &mut out);
+    declare::<session::ProjectRulesCall>(&cfg, &mut out);
+    declare::<session::ProjectRuleRevoke>(&cfg, &mut out);
+    declare::<session::ProjectRuleMatchView>(&cfg, &mut out);
+    declare::<session::ProjectRuleView>(&cfg, &mut out);
 
     section(&mut out, "questions and plans");
     declare::<session::AnswerQuestion>(&cfg, &mut out);

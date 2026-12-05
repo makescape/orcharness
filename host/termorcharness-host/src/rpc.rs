@@ -554,6 +554,16 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             let call: TaskCall = args(params)?;
             json(host.delete(&task_id(&call.task_id)?)?)
         }
+        "harness_project_rule_revoke" => {
+            let call: termorcharness_rpc::session::ProjectRuleRevoke = args(params)?;
+            let project = project_path(&call.project)?;
+            json(
+                host.ready_ref()?
+                    .harness
+                    .revoke_project_grant(&project, &call.rule_id)
+                    .map_err(|error| error.to_string())?,
+            )
+        }
         "harness_answer_question" => {
             let call: termorcharness_rpc::session::AnswerQuestion = args(params)?;
             json(host.answer_question(&call.question_id, call.answers)?)
@@ -569,10 +579,39 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
     }
 }
 
+fn project_rule_view(
+    rule: termorcharness_core::permissions::ProjectRuleMatch,
+) -> termorcharness_rpc::session::ProjectRuleMatchView {
+    termorcharness_rpc::session::ProjectRuleMatchView {
+        server: rule.server,
+        tool: rule.tool,
+        endpoint_sha256: rule.endpoint_sha256,
+    }
+}
+
 /// What a window reads: status, folders, journal, transcript, changes, models.
 fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
     match method {
         "harness_status" => json(host.status()),
+        "harness_project_rules" => {
+            use termorcharness_rpc::session::{ProjectRuleView, ProjectRulesCall};
+            let call: ProjectRulesCall = args(params)?;
+            let project = project_path(&call.project)?;
+            let rules = host
+                .ready_ref()?
+                .harness
+                .project_grants(&project)
+                .map_err(|error| error.to_string())?;
+            json(
+                rules
+                    .into_iter()
+                    .map(|rule| ProjectRuleView {
+                        id: rule.id,
+                        rule: project_rule_view(rule.rule),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }
         "harness_card_payload" => {
             use termorcharness_core::permissions::CardWriteDiff;
             use termorcharness_rpc::session::{
@@ -583,6 +622,7 @@ fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Strin
             json(CardPayloadView {
                 payload: payload.payload,
                 truncated: payload.truncated,
+                project_rule: payload.project_rule.map(project_rule_view),
                 write_diff: payload.write_diff.map(|diff| match diff {
                     CardWriteDiff::Text { diff, truncated } => {
                         CardWriteDiffView::Text { diff, truncated }
@@ -1126,6 +1166,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_changes"
         | "harness_read_file"
         | "harness_list_dir"
+        | "harness_project_rules"
         | "harness_card_payload"
         | "harness_journal" => reads(host, method, params),
         "harness_start"
@@ -1142,6 +1183,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_stop"
         | "harness_close"
         | "harness_delete"
+        | "harness_project_rule_revoke"
         | "harness_answer"
         | "harness_answer_question"
         | "harness_apply_changes"

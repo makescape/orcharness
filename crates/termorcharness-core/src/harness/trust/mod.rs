@@ -12,7 +12,7 @@
 pub(super) mod declare;
 mod store;
 
-pub(crate) use declare::mcp_server_digest;
+pub(crate) use declare::{mcp_server_digest, sha256};
 pub use declare::{Declaration, DeclarationKind, Declarations, Skipped as SkippedDeclaration};
 pub use store::TrustRecord;
 

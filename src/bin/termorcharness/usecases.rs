@@ -228,6 +228,7 @@ pub fn bench(options: &Options, which: &[&str]) -> Result<Verdict, String> {
             Scope::Once => "carte par carte",
             Scope::Turn => "une par tour, `--grant turn`",
             Scope::Task => "une par tâche, `--grant task`",
+            Scope::Project => "une seule fois (règles de projet via RPC)",
         }
     );
     let record = usecase::bench_record(

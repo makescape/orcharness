@@ -55,6 +55,25 @@ character and be at most 2,000 Unicode scalar values. A note sent with `allow` i
 Invalid input leaves the card pending. The model receives the masked note attributed to the user,
 and the existing decision journal records the same refusal reason and scope.
 
+## Project approval rules
+
+`harness_status.projectRuleProtocol` is `1`. An eligible `harness_card_payload` response includes
+`projectRule: {server:string,tool:string,endpointSha256:string}`. It covers a clean task's groupable
+Ask-mode MCP card. The rule matches the same named tool and server, the exact SHA-256 of the configured HTTPS
+Streamable HTTP endpoint, and an omitted or empty arguments object. The endpoint must have no query or
+fragment, declared headers or resolved secret variables. The MCP client rejects URL user information.
+A remote server can change its behavior at the same endpoint.
+
+Call `harness_answer` with `{cardId:string,decision:"allow",scope:"project"}` to approve and save the proposed rule.
+A project scope on any other decision or card is refused and leaves the card pending.
+`harness_project_rules` takes `{project:string}` and returns
+`Array<{id:string,server:string,tool:string,endpointSha256:string}>`.
+`harness_project_rule_revoke` takes `{project:string,ruleId:string}` and returns whether a rule was revoked.
+Use the canonical absolute project path as in project trust. Creation and revocation are journaled as
+`approval.rule_created` and `approval.rule_revoked` in the project-owned `approval:<sha256>` stream,
+where the digest is of the canonical path's native encoded bytes. The task records each use as
+`permission.decided` with `by:"project_rule"` and `ruleId`.
+
 ## Interactive questions
 
 `harness_status.questionProtocol` is `1`. The RPC version stays the same. A client gets pending `questions` beside

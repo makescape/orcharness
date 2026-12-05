@@ -196,6 +196,12 @@ bounded regular file beneath the worktree without following links and refuses ha
 or authorizes anything. A denial note never grants permission. It is masked before it is sent to the model
 as the user's reason and journaled with the decision.
 
+Project approval rules cover only argument-free calls to a named tool of a named, unauthenticated HTTPS
+Streamable HTTP MCP server with the same endpoint digest. They replace only a groupable Ask-mode card after
+policy evaluation, and tainted exits still require their own card. The server and its tool can change their
+behavior at the same endpoint. Rules live in the private harness journal keyed by project, beyond the lifetime
+of the granting session. Revocation stops subsequent decisions, including decisions of other sessions.
+
 ## Secrets
 
 - **Environment**: a sandboxed kernel starts from an emptied environment with a system PATH and its own HOME and
