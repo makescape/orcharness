@@ -23,7 +23,7 @@ impl Harness {
         let context = if restored.is_some() {
             restored
         } else {
-            self.compact_runtime(task, engine)?
+            self.compact_runtime(task, engine, false)?
         };
         let prompt = noted.as_deref().unwrap_or(consigne);
         let prompt = context.map_or_else(

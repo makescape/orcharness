@@ -32,6 +32,7 @@ enum Command {
     /// Back to a checkpoint between two turns: the thread owns the task (DEV-ESC-81).
     Restore(String, Sender<Restored>),
     EditTurn(bool, Sender<Result<TurnEdit, String>>),
+    Compact(Sender<Result<(), String>>),
     /// Replayed on the project's current commit between two turns (`changes.rebase`).
     Rebase(bool, Sender<Rebase>),
     /// Ask the goal loop what comes next (a goal was set or resumed).
@@ -778,6 +779,10 @@ impl Session {
         self.between_turns(|answer| Command::EditTurn(redo, answer))
     }
 
+    pub(crate) fn compact(&self) -> Result<Receiver<Result<(), String>>, String> {
+        self.between_turns(Command::Compact)
+    }
+
     fn between_turns<T>(
         &self,
         command: impl FnOnce(Sender<Result<T, String>>) -> Command,
@@ -1200,6 +1205,19 @@ fn run(
                     .unwrap_or_else(|p| p.into_inner())
                     .between_turns = false;
                 let _ = answer.send(edited);
+                continue;
+            }
+            Ok(Command::Compact(answer)) => {
+                shared.set(TaskState::Running, None);
+                task.agents_stop().store(false, Ordering::SeqCst);
+                let result = engine.compact(harness, &mut task);
+                shared
+                    .admission
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .between_turns = false;
+                shared.end_turn(None);
+                let _ = answer.send(result);
                 continue;
             }
             Ok(Command::Rebase(with_conflicts, answer)) => {

@@ -275,7 +275,7 @@ pub struct AnswerQuestion {
     pub answers: std::collections::BTreeMap<String, Vec<String>>,
 }
 
-/// Task argument of `harness_undo_turn` and `harness_redo_turn`.
+/// Task argument of `harness_undo_turn`, `harness_redo_turn` and `harness_compact`.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

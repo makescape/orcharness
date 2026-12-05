@@ -435,6 +435,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         wait_for("une carte du tour du fork", || !waiting().is_empty());
+        let refused = host.compact("desk-fork-1").unwrap_err();
+        assert!(refused.contains("travaille encore"), "{refused}");
         let refused = host.edit_turn("desk-fork-1", false).unwrap_err();
         assert!(refused.contains("travaille encore"), "{refused}");
         let refused = host.restore_checkpoint("desk-fork-1", "base").unwrap_err();

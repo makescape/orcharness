@@ -137,11 +137,7 @@ impl Launch {
         // `runtime.context` restores the history itself, which never holds what removed
         // features left behind: the engine reads that here, as it would in the recap.
         let recap = match recap {
-            Some(_)
-                if self
-                    .flags
-                    .on(termorcharness_core::flags::Flag::RuntimeContext) =>
-            {
+            Some(_) if task.runtime_options().context => {
                 let events = harness
                     .journal()
                     .task_events(&task.id)
@@ -518,6 +514,13 @@ impl LiveEngine {
              défaut.",
             self.launch.engine.name()
         ))
+    }
+
+    pub fn compact(&mut self, harness: &Harness, task: &mut Task) -> Result<(), String> {
+        let engine = self.ready(harness, task)?;
+        harness
+            .compact_idle_task(task, engine)
+            .map_err(|error| error.to_string())
     }
 
     /// After a failed turn: when the engine's process ended during it, the turn's error

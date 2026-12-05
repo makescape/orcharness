@@ -80,3 +80,16 @@ path. This includes ephemeral Codex, Claude on either transport, both OpenCode m
 and native ACP adapters. A prior native session cannot be loaded across the restore. For sessions
 with `runtime.context`, the runtime reconstructs from the retained events and drops summaries
 computed before the edit. The restore covers checkpointed worktree files and resets kernel state.
+
+
+## Manual compaction
+
+`harness_status.compactionProtocol` is `1` with the orchestration feature and `0` without it.
+`harness_compact` takes `{"taskId":"desk-example"}` and returns `null` after compaction completes.
+The session must be open and idle, use `runtime.context` and have a kernel-isolated engine that
+supports the runtime and its auxiliary summary. The session reports the existing `running`
+and `idle` status updates around the operation. The existing `runtime.compaction_started` and
+`runtime.compacted` journal events have no turn number for this operation. The latter stores
+`summary`, `recent` and `through` as for automatic compaction. Read it with `harness_journal`
+and `{"taskId":"desk-example","kind":"runtime.compacted","limit":1}`. Subscribers also receive the existing transcript notices
+via `entries`. The next turn loads the compacted context from the journal.

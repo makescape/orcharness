@@ -308,33 +308,65 @@ impl Harness {
         Ok(())
     }
 
+    /// Compacts an idle, open task using the automatic compactor and its journal format.
+    pub fn compact_idle_task(
+        &self,
+        task: &mut Task,
+        engine: &mut dyn Engine,
+    ) -> Result<(), HarnessError> {
+        if !cfg!(feature = "orchestration") {
+            return Err(not_built().into());
+        }
+        if !engine.supports_runtime() || engine.uses_native_tools() {
+            return Err(EngineError(
+                "ce moteur ne prend pas en charge la compaction du harness".into(),
+            )
+            .into());
+        }
+        if !task.runtime.context {
+            return Err(EngineError(
+                "la compaction du harness exige runtime.context pour cette tâche".into(),
+            )
+            .into());
+        }
+        self.check_task_system(task)?;
+        let _place = self.take_place(task, task.turn, engine.id())?;
+        self.compact_runtime(task, engine, true)?;
+        Ok(())
+    }
+
     pub(super) fn compact_runtime(
         &self,
         task: &mut Task,
         engine: &mut dyn Engine,
+        idle: bool,
     ) -> Result<Option<String>, HarnessError> {
         if !task.runtime.context || !engine.supports_runtime() {
             return Ok(None);
         }
         let events = self.journal.task_events(&task.id)?;
-        let forced = events
-            .iter()
-            .rev()
-            .find(|e| {
-                matches!(
-                    e.kind.as_str(),
-                    "runtime.compaction_requested" | "runtime.compacted"
-                )
-            })
-            .is_some_and(|e| e.kind == "runtime.compaction_requested");
+        let edits = termorcharness_store::turn_edits::TurnEdits::read(&events);
+        let forced = idle
+            || events
+                .iter()
+                .filter(|event| edits.keeps(event))
+                .rev()
+                .find(|e| {
+                    matches!(
+                        e.kind.as_str(),
+                        "runtime.compaction_requested" | "runtime.compacted"
+                    )
+                })
+                .is_some_and(|e| e.kind == "runtime.compaction_requested");
         let usage = context::context_usage(&events);
         if !forced && !usage.is_some_and(|(used, max)| used >= max.saturating_mul(70) / 100) {
             return Ok(None);
         }
         let (used, max) = usage.unwrap_or((0, 0));
+        let turn = (!idle).then_some(task.turn);
         let old: Vec<_> = events
             .into_iter()
-            .filter(|e| e.turn != Some(task.turn))
+            .filter(|e| idle || e.turn != turn)
             .collect();
         let edits = termorcharness_store::turn_edits::TurnEdits::read(&old);
         let last = context::latest_compaction(&old);
@@ -359,7 +391,7 @@ impl Harness {
         }
         self.record(
             &task.id,
-            Some(task.turn),
+            turn,
             "runtime.compaction_started",
             json!({"used":used,"max":max}),
         )?;
@@ -375,7 +407,7 @@ impl Harness {
         // Durable before switching. A failed switch leaves the previous session available.
         self.record(
             &task.id,
-            Some(task.turn),
+            turn,
             "runtime.compacted",
             json!({"summary":summary,"recent":recent,"through":old.last().map_or(0,|e|e.seq)}),
         )?;
@@ -387,6 +419,118 @@ impl Harness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "orchestration")]
+    #[test]
+    fn idle_compaction_uses_the_same_checkpoint_and_restores_it_on_the_next_turn() {
+        use crate::engine::{EngineStep, ScriptedEngine, ToolResult};
+        use crate::permissions::{Decision, StaticApprover};
+        use std::sync::Arc;
+
+        struct Driver {
+            reset: usize,
+            prompt: String,
+        }
+
+        impl Engine for Driver {
+            fn name(&self) -> &str {
+                "compaction fixture"
+            }
+
+            fn supports_runtime(&self) -> bool {
+                true
+            }
+
+            fn auxiliary(&self, _: &str) -> Result<Box<dyn Engine>, EngineError> {
+                Ok(Box::new(ScriptedEngine::new(vec![
+                    EngineStep::Say {
+                        text: "Résumé scripté".into(),
+                    },
+                    EngineStep::Done,
+                ])))
+            }
+
+            fn reset_context(&mut self) -> Result<(), EngineError> {
+                self.reset += 1;
+                Ok(())
+            }
+
+            fn start_turn(&mut self, prompt: &str) -> Result<(), EngineError> {
+                self.prompt = prompt.into();
+                Ok(())
+            }
+
+            fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+                Ok(EngineStep::Done)
+            }
+        }
+
+        if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("project");
+        std::fs::create_dir(&folder).unwrap();
+        let harness = Harness::open(
+            crate::HarnessConfig::new(dir.path().join("data")),
+            Arc::new(StaticApprover(Decision::Deny {
+                reason: "test".into(),
+            })),
+            Arc::new(crate::harness::NullSink),
+        )
+        .unwrap();
+        let mut task = harness
+            .create_task_in_folder(&folder, "desk-compact")
+            .unwrap();
+        let mut driver = Driver {
+            reset: 0,
+            prompt: String::new(),
+        };
+        assert!(harness
+            .compact_idle_task(&mut task, &mut driver)
+            .unwrap_err()
+            .to_string()
+            .contains("exige runtime.context"));
+        harness
+            .configure_runtime(
+                &mut task,
+                RuntimeOptions {
+                    context: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        harness
+            .run_turn(&mut task, "Demande originale", &mut driver)
+            .unwrap();
+        let mut unsupported = ScriptedEngine::new(Vec::new());
+        assert!(harness
+            .compact_idle_task(&mut task, &mut unsupported)
+            .unwrap_err()
+            .to_string()
+            .contains("ne prend pas en charge"));
+        harness.compact_idle_task(&mut task, &mut driver).unwrap();
+        assert_eq!(task.turn(), 1);
+        assert_eq!(driver.reset, 1);
+        let events = harness.journal().task_events(&task.id).unwrap();
+        let records: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.kind.as_str(),
+                    "runtime.compaction_started" | "runtime.compacted"
+                )
+            })
+            .collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].kind, "runtime.compaction_started");
+        assert_eq!(records[1].payload["summary"], "Résumé scripté");
+        assert!(records.iter().all(|e| e.turn.is_none()));
+        harness.run_turn(&mut task, "Suite", &mut driver).unwrap();
+        assert!(driver.prompt.contains("Résumé scripté"));
+        assert!(driver.prompt.contains("Suite"));
+        harness.close_task(task).unwrap();
+    }
 
     #[test]
     fn only_a_build_with_orchestration_runs_the_context_and_verification() {

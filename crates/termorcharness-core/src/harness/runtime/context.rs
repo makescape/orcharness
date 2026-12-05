@@ -126,6 +126,7 @@ pub(super) fn boundary(events: &[Event]) -> i64 {
             matches!(
                 e.kind.as_str(),
                 "checkpoint.restored"
+                    | "runtime.compacted"
                     | "task.rebased"
                     | "task.engine_changed"
                     | "task.rules_changed"
@@ -277,9 +278,14 @@ pub(super) fn project_range(events: &[Event], after: i64, before: i64) -> String
 }
 
 pub(super) fn context_usage(events: &[Event]) -> Option<(u64, u64)> {
+    let edits = termorcharness_store::turn_edits::TurnEdits::read(events);
     events
         .iter()
         .rev()
+        .filter(|e| edits.keeps(e))
+        .take_while(|e| {
+            e.kind != "runtime.compacted" && termorcharness_store::turn_edits::change(e).is_none()
+        })
         .find_map(|e| context_measurement(e.kind.strip_prefix("engine.")?, &e.payload))
 }
 

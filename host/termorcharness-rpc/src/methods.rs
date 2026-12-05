@@ -112,6 +112,7 @@ pub const METHODS: &[Method] = &[
     works("harness_restore_checkpoint"),
     works("harness_undo_turn"),
     works("harness_redo_turn"),
+    works("harness_compact"),
     works("harness_fork_task"),
     // Engine accounts, and the pinned Codex a machine may lack.
     reads("harness_account"),
@@ -264,6 +265,7 @@ mod tests {
             "harness_restore_checkpoint",
             "harness_undo_turn",
             "harness_redo_turn",
+            "harness_compact",
             "harness_fork_task",
             "harness_install_codex",
             "harness_engine_install",

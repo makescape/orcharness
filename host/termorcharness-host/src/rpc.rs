@@ -395,6 +395,10 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             let call: TaskCall = args(params)?;
             json(host.apply_changes(&task_id(&call.task_id)?)?)
         }
+        "harness_compact" => {
+            let call: termorcharness_rpc::session::TurnTask = args(params)?;
+            json(host.compact(&task_id(&call.task_id)?)?)
+        }
         "harness_undo_turn" => turn_edit(host, params, false),
         "harness_redo_turn" => turn_edit(host, params, true),
         "harness_restore_checkpoint" => {
@@ -1108,6 +1112,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_restore_checkpoint"
         | "harness_undo_turn"
         | "harness_redo_turn"
+        | "harness_compact"
         | "harness_fork_task" => sessions(host, method, params),
         "harness_account"
         | "harness_install_codex"
