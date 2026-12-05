@@ -196,6 +196,7 @@ pub struct TurnControl {
     stop: Arc<std::sync::Mutex<Option<String>>>,
     admitted: Arc<std::sync::Mutex<Admitted>>,
     steering: super::Steering,
+    pub(super) agents: super::agent_interrupt::ActiveAgents,
 }
 
 /// The turn a host admitted and runs now ([`TurnControl::admit`]), and a stop raised for it.

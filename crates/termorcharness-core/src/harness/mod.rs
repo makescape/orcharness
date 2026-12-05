@@ -35,6 +35,7 @@
 //! - [`skills`]: skills (`SKILL.md`) of the user and of a trusted project, for every engine
 //! - [`mcp_servers`]: MCP servers declared by the user and by a trusted project
 //! - [`python`]: which Python runs a kernel, and termorcharness's own environment (DEV-ESC-83)
+mod agent_interrupt;
 mod agents;
 mod apply;
 mod assembly_recovery;

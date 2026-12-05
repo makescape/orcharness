@@ -109,6 +109,10 @@ impl HarnessHost {
                     shell: termorcharness_rpc::session::ShellCapabilities {
                         user_shell_protocol: 1,
                     },
+                    agents: termorcharness_rpc::session::AgentCapabilities {
+                        codex_checklist_protocol: 1,
+                        agent_interrupt_protocol: 1,
+                    },
                     turn_edit_protocol: 1,
                     compaction_protocol: u32::from(cfg!(feature = "orchestration")),
                     session_metadata_protocol: 1,
@@ -149,6 +153,10 @@ impl HarnessHost {
                 },
                 shell: termorcharness_rpc::session::ShellCapabilities {
                     user_shell_protocol: 1,
+                },
+                agents: termorcharness_rpc::session::AgentCapabilities {
+                    codex_checklist_protocol: 1,
+                    agent_interrupt_protocol: 1,
                 },
                 turn_edit_protocol: 1,
                 compaction_protocol: u32::from(cfg!(feature = "orchestration")),

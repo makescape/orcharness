@@ -16,8 +16,10 @@ pub struct CardPayloadView {
     pub payload: String,
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub write_diff: Option<CardWriteDiffView>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub project_rule: Option<ProjectRuleMatchView>,
 }
 
@@ -149,6 +151,55 @@ pub struct UserShellView {
 #[serde(rename_all = "camelCase")]
 pub struct ShellCapabilities {
     pub user_shell_protocol: u32,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct InterruptAgent {
+    pub task_id: String,
+    pub expected_turn: u32,
+    pub agent_id: String,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum InterruptAgentStatus {
+    Interrupted,
+    NotRunning,
+    Unsupported,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct InterruptAgentResult {
+    pub status: InterruptAgentStatus,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCapabilities {
+    pub codex_checklist_protocol: u32,
+    pub agent_interrupt_protocol: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct CodexTodoInput {
+    pub todos: Vec<CodexTodo>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct CodexTodo {
+    pub content: String,
+    pub active_form: String,
+    #[cfg_attr(test, ts(type = "\"pending\" | \"in_progress\" | \"completed\""))]
+    pub status: String,
 }
 
 /// Life of a desktop task, as the window shows it.

@@ -116,6 +116,24 @@ with a `user` `tool_use` named `user_shell` and a matching `tool` `tool_result`.
 results since the last accepted prompt, with up to 4,096 output bytes per command. A failed admission that
 never reached the model preserves the results for the next prompt.
 
+## Codex checklist and sub-agent interruption
+
+`harness_status.codexChecklistProtocol` is `1`. Active Codex `turn/plan/updated` notifications
+appear as `engine.codex.todo` journal events with
+`{todos:Array<{content:string,activeForm:string,status:"pending"|"in_progress"|"completed"}>}`.
+Subscribers receive the existing `entries` update, with an `assistant` `tool_use` named `TodoWrite`
+and a matching successful `tool` `tool_result`, both using `codex-todo-<event seq>` as their ID.
+An explicit empty plan emits an empty list. This checklist is separate from finalized plans.
+
+`harness_status.agentInterruptProtocol` is `1`. Call `harness_interrupt_agent` with
+`{taskId:string,expectedTurn:number,agentId:string}`, using the `agentId` of the `started` agent block.
+The result is `{status:"interrupted"|"not_running"|"unsupported",reason:string|null}`.
+`interrupted` means the stop signal was accepted; the agent reports completion through the existing
+`agent.finished` projection. The host records `agent.interrupt_requested` with
+`{agentId,toolId,by:"user"}` once before signaling the selected agent. The parent and siblings continue.
+This applies to the harness's synchronous `delegate` children. Engine-owned sub-agents cannot be
+interrupted this way. Durable workers remain separate tasks with their own controls.
+
 ## Interactive questions
 
 `harness_status.questionProtocol` is `1`. The RPC version stays the same. A client gets pending `questions` beside

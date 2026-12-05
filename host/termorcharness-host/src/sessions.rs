@@ -976,6 +976,52 @@ impl HarnessHost {
         session.send_keyed(turn, identity)
     }
 
+    pub fn interrupt_agent(
+        &self,
+        task_id: &str,
+        expected_turn: u32,
+        agent_id: &str,
+    ) -> Result<termorcharness_rpc::session::InterruptAgentResult, String> {
+        use termorcharness_rpc::session::{InterruptAgentResult, InterruptAgentStatus};
+        let ready = self.ready_ref()?;
+        let (isolation, control) = self.with_session(task_id, |session| {
+            (session.view().isolation, session.turn_control().clone())
+        })?;
+        let (status, reason) = if isolation != crate::engines::Isolation::Kernel {
+            (
+                InterruptAgentStatus::Unsupported,
+                Some("ce moteur ne confie pas ses sous-agents au harnais"),
+            )
+        } else if termorcharness_sandbox::host_reason().is_some() {
+            (
+                InterruptAgentStatus::Unsupported,
+                Some("la délégation isolée est indisponible sur cette machine"),
+            )
+        } else if let Some(control) = control.filter(|_| expected_turn != 0) {
+            if ready
+                .harness
+                .interrupt_agent(task_id, &control, expected_turn, agent_id)
+                .map_err(|error| error.to_string())?
+            {
+                (InterruptAgentStatus::Interrupted, None)
+            } else {
+                (
+                    InterruptAgentStatus::NotRunning,
+                    Some("ce sous-agent ne travaille plus dans ce tour"),
+                )
+            }
+        } else {
+            (
+                InterruptAgentStatus::NotRunning,
+                Some("aucun sous-agent actif dans ce tour"),
+            )
+        };
+        Ok(InterruptAgentResult {
+            status,
+            reason: reason.map(str::to_owned),
+        })
+    }
+
     pub fn user_shell(
         &self,
         task_id: &str,

@@ -102,6 +102,12 @@ fn contract() -> String {
     declare::<session::UserShellCall>(&cfg, &mut out);
     declare::<session::UserShellView>(&cfg, &mut out);
     declare::<session::ShellCapabilities>(&cfg, &mut out);
+    declare::<session::AgentCapabilities>(&cfg, &mut out);
+    declare::<session::InterruptAgent>(&cfg, &mut out);
+    declare::<session::InterruptAgentStatus>(&cfg, &mut out);
+    declare::<session::InterruptAgentResult>(&cfg, &mut out);
+    declare::<session::CodexTodoInput>(&cfg, &mut out);
+    declare::<session::CodexTodo>(&cfg, &mut out);
     declare::<session::TurnEdit>(&cfg, &mut out);
     declare::<session::SessionList>(&cfg, &mut out);
     declare::<session::SessionTitleSet>(&cfg, &mut out);

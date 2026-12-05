@@ -554,6 +554,18 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             let call: TaskCall = args(params)?;
             json(host.delete(&task_id(&call.task_id)?)?)
         }
+        "harness_interrupt_agent" => {
+            let call: termorcharness_rpc::session::InterruptAgent = args(params)?;
+            let id = task_id(&call.task_id)?;
+            if call.agent_id.is_empty()
+                || call.agent_id.len() > 1024
+                || call.agent_id.contains('\0')
+                || call.expected_turn == 0
+            {
+                return Err("identifiant de sous-agent ou numéro de tour invalide".into());
+            }
+            json(host.interrupt_agent(&id, call.expected_turn, &call.agent_id)?)
+        }
         "harness_user_shell" => {
             use termorcharness_rpc::session::{UserShellCall, UserShellView};
             let call: UserShellCall = args(params)?;
@@ -1223,6 +1235,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_plan_control"
         | "harness_plan_state"
         | "harness_interrupt"
+        | "harness_interrupt_agent"
         | "harness_stop"
         | "harness_close"
         | "harness_delete"

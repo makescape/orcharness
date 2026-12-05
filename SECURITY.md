@@ -209,6 +209,10 @@ User shell commands use the task kernel and its normal `tool:run_code` authoriza
 the same policy and sandbox as a model cell, including the read-only kernel in Plan. The host never runs the
 command in its own shell. Output and errors use the kernel's existing masking before entering the next prompt.
 
+Targeted sub-agent interruption applies only to a currently registered read-only `delegate` child of the
+named task and turn. The host journals the signal before setting it, and leaves the parent and sibling controls
+untouched. Engine-owned delegation stays outside this RPC.
+
 ## Secrets
 
 - **Environment**: a sandboxed kernel starts from an emptied environment with a system PATH and its own HOME and

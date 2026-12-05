@@ -741,7 +741,9 @@ impl Session {
             .map(|control| control.steering())
     }
 
-    fn turn_control(&self) -> MutexGuard<'_, Option<termorcharness_core::harness::TurnControl>> {
+    pub(crate) fn turn_control(
+        &self,
+    ) -> MutexGuard<'_, Option<termorcharness_core::harness::TurnControl>> {
         self.shared
             .turn_control
             .lock()

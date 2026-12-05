@@ -488,19 +488,19 @@ impl Run<'_> {
     /// Why its sub-agents must end now: the parent turn stopped (close, delete, a revoked
     /// system, a stopped plan), or the user interrupted it. One signal for the engine's
     /// waits, its steps, its cells and its teardown.
-    fn stopped(&self) -> Option<String> {
+    fn stopped(&self, personal: &AtomicBool) -> Option<String> {
         self.control.stopped().or_else(|| {
-            self.stop
-                .load(Ordering::SeqCst)
+            (self.stop.load(Ordering::SeqCst) || personal.load(Ordering::SeqCst))
                 .then(|| "interrompu par l'utilisateur".to_owned())
         })
     }
 
-    fn stop_probe(&self) -> crate::engine::StopProbe {
+    fn stop_probe(&self, personal: &Arc<AtomicBool>) -> crate::engine::StopProbe {
+        let personal = personal.clone();
         let (control, stop) = (self.control.clone(), self.shared_stop.clone());
         crate::engine::StopProbe::new(move || {
             control.stopped().or_else(|| {
-                stop.load(Ordering::SeqCst)
+                (stop.load(Ordering::SeqCst) || personal.load(Ordering::SeqCst))
                     .then(|| "interrompu par l'utilisateur".to_owned())
             })
         })
@@ -528,6 +528,7 @@ impl Run<'_> {
         launch: &Launch,
     ) -> Result<Report, HarnessError> {
         let id = format!("{}-{index}", self.tool_id);
+        let personal = self.control.agents.register(self.turn, &id, self.tool_id);
         let (engine, title) = (launch.engine.as_str(), spec.title.as_str());
         let mut started = json!({
             "toolId": self.tool_id, "agentId": id, "engine": engine, "title": title,
@@ -552,9 +553,9 @@ impl Run<'_> {
         );
         let mut kernel = KernelSupervisor::new(config);
         let mut usage = None;
-        let outcome = self.drive(&id, spec, launch, &mut kernel, &mut usage);
+        let outcome = self.drive(&id, spec, launch, &mut kernel, &mut usage, &personal.flag);
         // Stopped: its kernel is killed, not asked to finish what it runs.
-        if self.stopped().is_some() {
+        if self.stopped(&personal.flag).is_some() {
             kernel.terminate();
         } else {
             kernel.shutdown();
@@ -599,10 +600,11 @@ impl Run<'_> {
         launch: &Launch,
         kernel: &mut KernelSupervisor,
         usage: &mut Option<Vec<TokenUsage>>,
+        personal: &Arc<AtomicBool>,
     ) -> Result<String, Failure> {
         let context = launch.context.as_deref();
         // Stopped already: no engine is started, no prompt sent.
-        if let Some(reason) = self.stopped() {
+        if let Some(reason) = self.stopped(personal) {
             return Err(stopped_report(Vec::new(), &reason));
         }
         let mut engine = self
@@ -618,10 +620,10 @@ impl Run<'_> {
         if engine.uses_native_tools() {
             engine.set_mode(crate::permissions::PermissionMode::Plan)?;
         }
-        let stop_probe = self.stop_probe();
+        let stop_probe = self.stop_probe(personal);
         engine.watch_stop(stop_probe.clone());
         // Stopped while its engine connected: its prompt is not sent.
-        if let Some(reason) = self.stopped() {
+        if let Some(reason) = self.stopped(personal) {
             return Err(stopped_report(Vec::new(), &reason));
         }
         engine
@@ -630,7 +632,7 @@ impl Run<'_> {
         let outcome = (|| {
             let (mut said, mut cells, mut last) = (Vec::new(), 0, None);
             loop {
-                if let Some(reason) = self.stopped() {
+                if let Some(reason) = self.stopped(personal) {
                     return Err(stopped_report(std::mem::take(&mut said), &reason));
                 }
                 // Every action counts, whatever its kind: past the bound, the engine is let go
@@ -706,7 +708,8 @@ impl Run<'_> {
                                 ),
                             },
                             Some(code) if name == "run_code" => {
-                                let output = self.cell(id, &launch.skills, kernel, code)?;
+                                let output =
+                                    self.cell(id, &launch.skills, kernel, code, personal)?;
                                 ToolResult::Completed {
                                     id: call,
                                     output,
@@ -734,6 +737,7 @@ impl Run<'_> {
         skills: &Skills,
         kernel: &mut KernelSupervisor,
         code: &str,
+        personal: &AtomicBool,
     ) -> Result<Value, Failure> {
         let state_lost = kernel
             .ensure_started()
@@ -750,7 +754,7 @@ impl Run<'_> {
             search: self.search,
             skills,
             output: String::new(),
-            stopped: &|| self.stopped().is_some(),
+            stopped: &|| self.stopped(personal).is_some(),
         };
         let outcome = kernel
             .exec(code, &mut handler)
