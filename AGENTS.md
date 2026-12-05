@@ -10,7 +10,9 @@ tools behind harness cards. agy is on standby (the owner has no account yet): co
 An orchestration package is declarative, bound by digest and trusted per project. It can only narrow
 permissions, and revocation stops bound execution. See `docs/agents/orchestration-systems.md`.
 Never modify a consumer application to make this workspace compile or pass its tests.
-Do not commit or push unless requested. Keep unrelated changes intact.
+Once the validation below passes, commit, push and merge each finished change without asking (owner's standing
+request, 05/12/2026: they test right after from termorcli). A change termorcli runs then gets a version bump, a
+`vX.Y.Z` tag and its package installed in termorcli (`docs/agents/release.md`). Keep unrelated changes intact.
 
 Validation: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
 then `cargo test --workspace`. For the bridge: `cd claude-sdk && bun run check && bun test && bun run build`.
