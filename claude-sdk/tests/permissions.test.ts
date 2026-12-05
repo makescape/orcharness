@@ -32,3 +32,26 @@ test('switching to auto forwards can_use_tool and honors the host decision', asy
     subtype: 'can_use_tool', tool_name: runCode, input, tool_use_id: 'tu1',
   })
 })
+
+test('AskUserQuestion forwards in every mode and uses the host answers', async () => {
+  const questions = [{ question: 'Where?', header: 'Place', multiSelect: true,
+    options: [{ label: 'Here', description: 'This place' }, { label: 'There', description: 'That place' }] }]
+  const input = { questions }
+  const updatedInput = { questions, answers: { 'Where?': 'Here, There' } }
+  const allow = { behavior: 'allow', toolUseID: 'tu1', updatedInput } as const
+  const deny = { behavior: 'deny', toolUseID: 'tu1', message: 'Continue with your assumptions.' } as const
+  const request = mock(async (_permission: Record<string, unknown>) => allow as typeof allow | typeof deny)
+  const options = { requestId: 'req1', toolUseID: 'tu1', signal: new AbortController().signal }
+  for (const mode of ['default', 'plan', 'auto'] as const) {
+    const canUseTool = createCanUseTool(new Set([runCode]), () => mode, request)
+    expect(await canUseTool('AskUserQuestion', input, options)).toEqual(allow)
+    expect(await canUseTool('ExitPlanMode', {}, options)).toMatchObject({ behavior: 'deny' })
+  }
+  expect(request).toHaveBeenCalledTimes(3)
+  expect(request).toHaveBeenLastCalledWith({
+    subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input, tool_use_id: 'tu1',
+  })
+  request.mockResolvedValueOnce(deny)
+  const canUseTool = createCanUseTool(new Set([runCode]), () => 'default', request)
+  expect(await canUseTool('AskUserQuestion', input, options)).toEqual(deny)
+})

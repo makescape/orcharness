@@ -3506,3 +3506,161 @@ fn a_session_claude_code_lost_is_refused_once_and_a_new_one_starts() {
     assert_eq!(refusal.payload["sessionId"], lost);
     assert_eq!(refusal.payload["loaded"], false);
 }
+
+#[test]
+fn claude_relays_questions_and_offers_the_plan_tool_only_in_plan_mode() {
+    use serde_json::json;
+    use termorcharness_core::permissions::{Answer, Approver, Card};
+    use termorcharness_core::questions::{QuestionAnswers, QuestionRequest};
+
+    struct Respond;
+    impl Approver for Respond {
+        fn decide(&self, _: &Card) -> Answer {
+            panic!("a question must not need a permission decision");
+        }
+
+        fn ask(&self, request: &QuestionRequest, _: &dyn Fn() -> bool) -> QuestionAnswers {
+            let question = &request.questions[0];
+            assert_eq!(question.id, "0");
+            assert!(question.multi_select);
+            assert_eq!(question.options.len(), 2);
+            if request.turn == 2 {
+                [("0".into(), vec!["Unit".into(), "Integration".into()])].into()
+            } else {
+                Default::default()
+            }
+        }
+    }
+
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "plan_questions")])
+    else {
+        return;
+    };
+    if !through_the_bridge(&mut fake) {
+        return;
+    }
+    let repo = repo(fake.dir.path());
+    let harness = Harness::open(
+        HarnessConfig::new(fake.dir.path().join("data")),
+        Arc::new(Respond),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let mut task = harness.create_task(&repo, "claude-plan", "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    for mode in [
+        PermissionMode::Ask,
+        PermissionMode::Plan,
+        PermissionMode::Full,
+    ] {
+        harness.set_mode(&mut task, mode).unwrap();
+        harness.run_turn(&mut task, "Explore", &mut engine).unwrap();
+    }
+
+    let log = fake.log();
+    let modes: Vec<_> = log
+        .iter()
+        .filter_map(|entry| entry["offers_plan"].as_bool())
+        .collect();
+    assert_eq!(modes, [false, true, false]);
+    assert!(log
+        .iter()
+        .any(|entry| entry["argv"].as_array().is_some_and(|argv| {
+            argv.iter().any(|arg| arg == "--tools=AskUserQuestion")
+                || argv
+                    .windows(2)
+                    .any(|args| args == ["--tools", "AskUserQuestion"])
+        })));
+    assert_eq!(
+        log.iter()
+            .filter(|entry| {
+                entry["received"]["request"]["message"]["method"]
+                    == "notifications/tools/list_changed"
+            })
+            .count(),
+        2
+    );
+
+    let prompts: Vec<_> = log
+        .iter()
+        .filter_map(|entry| entry["plan_prompt"].as_str())
+        .collect();
+    assert!(!prompts[0].contains("AskUserQuestion"));
+    assert!(prompts[1].contains("AskUserQuestion") && prompts[1].contains("propose_plan"));
+    assert!(!prompts[2].contains("propose_plan"));
+    let replies: Vec<_> = log
+        .iter()
+        .filter_map(|entry| entry.get("question_answer"))
+        .collect();
+    assert_eq!(replies.len(), 3);
+    assert_eq!(replies[0]["response"]["behavior"], "deny");
+    assert!(replies[0]["response"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("assumptions"));
+    assert_eq!(replies[1]["response"]["behavior"], "allow");
+    assert_eq!(
+        replies[1]["response"]["updatedInput"]["answers"],
+        json!({"Which checks?": "Unit, Integration"})
+    );
+    assert_eq!(
+        replies[1]["response"]["updatedInput"]["questions"][0]["options"][0]["preview"],
+        "Preview"
+    );
+    let result = fake.entry("plan_answer");
+    let result = &result["response"]["mcp_response"]["result"];
+    assert_eq!(result["isError"], false);
+    assert!(result["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("End your turn now"));
+
+    let events = harness.journal().task_events(&task.id).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "question.unanswered")
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .find(|event| event.kind == "question.answered")
+            .unwrap()
+            .turn,
+        Some(2)
+    );
+    assert_eq!(
+        events
+            .iter()
+            .find(|event| event.kind == "engine.plan")
+            .unwrap()
+            .turn,
+        Some(2)
+    );
+    assert!(!events
+        .iter()
+        .any(|event| event.kind == "permission.card" || event.kind == "engine.message"));
+    let path =
+        termorcharness_store::transcript::path(harness.transcripts().dir(), &task.id).unwrap();
+    let transcript = std::fs::read_to_string(path).unwrap();
+    let entries: Vec<Value> = transcript
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry["role"] == "assistant")
+            .map(|entry| entry["content"].clone())
+            .collect::<Vec<_>>(),
+        [json!([{"type": "plan", "text": "# Plan from Claude"}])]
+    );
+    harness.close_task(task).unwrap();
+}

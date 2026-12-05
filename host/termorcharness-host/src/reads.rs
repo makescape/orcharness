@@ -89,6 +89,7 @@ impl HarnessHost {
                 api::StatusView {
                     runtime_protocol: 1,
                     review_protocol: REVIEW_PROTOCOL,
+                    question_protocol: 1,
                     idempotency_protocol: Some(1),
                     plan_control_protocol: cfg!(feature = "orchestration").then_some(1),
                     systems_protocol: (cfg!(feature = "orchestration")
@@ -113,6 +114,7 @@ impl HarnessHost {
             Err(reason) => api::StatusView {
                 runtime_protocol: 1,
                 review_protocol: REVIEW_PROTOCOL,
+                question_protocol: 1,
                 idempotency_protocol: None,
                 plan_control_protocol: None,
                 systems_protocol: None,
@@ -226,7 +228,12 @@ impl HarnessHost {
             .map(Session::view)
             .collect();
         let cards = ready.approver.waiting();
-        Ok(api::Snapshot { tasks, cards })
+        let questions = ready.approver.waiting_questions();
+        Ok(api::Snapshot {
+            tasks,
+            cards,
+            questions,
+        })
     }
 
     /// The models `engine` offers now, in its own order.

@@ -1,10 +1,11 @@
 //! What Claude Code asks of its host: a checked session, and refusals by default.
 use super::{
-    err, is_ours, mcp_reply, ClaudeEngine, ClaudePermissionMode, PendingCall, TOOL_ID, TOOL_NAME,
+    err, is_ours, mcp_reply, ClaudeEngine, ClaudePermissionMode, PendingCall, ASK_USER_QUESTION,
+    PROPOSE_PLAN, PROPOSE_PLAN_ID, TOOL_ID, TOOL_NAME, UNANSWERED,
 };
 use crate::{Mode, MCP_SERVER};
 use serde_json::{json, Value};
-use termorcharness_core::engine::{Capabilities, EngineError, EngineStep};
+use termorcharness_core::engine::{EngineError, EngineStep};
 
 /// The id of a `tools/call`: Claude Code's tool use id, else one made of its JSON-RPC id. The Agent SDK bridge sends
 /// no tool use id and a string RPC id (`"sdk-2"`): its text is taken, not its JSON form, or the quotes reach the
@@ -20,18 +21,14 @@ fn call_id(call: &Value, rpc_id: &Value) -> String {
 }
 
 /// The session's tools: ours alone, whatever Claude Code version declares them.
-fn check_tools(init: &Value, capabilities: Capabilities) -> Result<(), EngineError> {
+fn check_tools(init: &Value, offered: impl Fn(&str) -> bool) -> Result<(), EngineError> {
     let tools: Vec<&str> = init["tools"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    let extra: Vec<&str> = tools
-        .iter()
-        .copied()
-        .filter(|t| !is_ours(capabilities, t))
-        .collect();
+    let extra: Vec<&str> = tools.iter().copied().filter(|t| !offered(t)).collect();
     if !extra.is_empty() {
         return Err(EngineError(format!(
             "Claude Code expose d'autres outils que {TOOL_ID} : {} ; session arrêtée",
@@ -48,6 +45,16 @@ fn check_tools(init: &Value, capabilities: Capabilities) -> Result<(), EngineErr
 }
 
 impl ClaudeEngine {
+    pub(super) fn sdk_kernel_plan(&self) -> bool {
+        self.config.sdk_bridge.is_some() && self.permission_mode == ClaudePermissionMode::KernelPlan
+    }
+
+    pub(super) fn question_tool(&self, name: &str) -> bool {
+        self.config.mode == Mode::Termorcharness
+            && self.config.sdk_bridge.is_some()
+            && name == ASK_USER_QUESTION
+    }
+
     /// Termorcharness mode accepts a session whose only tool is ours, whatever the version:
     /// `system/init` is journaled with it, and this check is what holds the floor.
     pub(super) fn check_init(&self, init: &Value) -> Result<(), EngineError> {
@@ -63,12 +70,18 @@ impl ClaudeEngine {
                 ))
             };
         }
-        check_tools(init, self.config.capabilities)
+        check_tools(init, |name| {
+            is_ours(self.config.capabilities, name)
+                || self.question_tool(name)
+                || (self.sdk_kernel_plan() && name == PROPOSE_PLAN_ID)
+        })
     }
 
     pub(super) fn handle_request(&mut self, message: &Value) -> Result<(), EngineError> {
         let request = &message["request"];
         let id = message["request_id"].clone();
+        let kernel_plan = self.sdk_kernel_plan();
+        let question_tool = self.question_tool(request["tool_name"].as_str().unwrap_or_default());
         let process = self.process.as_mut().expect("handled while running");
         match request["subtype"].as_str() {
             Some("mcp_message") if request["message"]["method"] == "tools/call" => {
@@ -78,7 +91,8 @@ impl ClaudeEngine {
                     .as_str()
                     .unwrap_or_default()
                     .to_owned();
-                let offered = self.config.capabilities.offers(&name);
+                let offered =
+                    self.config.capabilities.offers(&name) || (kernel_plan && name == PROPOSE_PLAN);
                 if request["server_name"] != MCP_SERVER || !offered {
                     let reply = json!({ "jsonrpc": "2.0", "id": rpc_id, "result": {
                         "content": [{ "type": "text", "text": format!("Unknown tool {name}: only {TOOL_NAME} exists.") }],
@@ -94,16 +108,37 @@ impl ClaudeEngine {
                 if let Value::String(raw) = &input {
                     input = serde_json::from_str(raw).unwrap_or(Value::Null);
                 }
+                let step = if name == PROPOSE_PLAN {
+                    let Some(text) = input["plan"]
+                        .as_str()
+                        .filter(|text| !text.trim().is_empty())
+                    else {
+                        let reply = json!({ "jsonrpc": "2.0", "id": rpc_id, "result": {
+                            "content": [{ "type": "text", "text": "Provide the non-empty plan in Markdown." }],
+                            "isError": true
+                        } });
+                        process
+                            .respond(&id, json!({ "mcp_response": reply }))
+                            .map_err(err)?;
+                        return Ok(());
+                    };
+                    EngineStep::Plan {
+                        text: text.to_owned(),
+                        tool_id: Some(call_id),
+                    }
+                } else {
+                    EngineStep::UseTool {
+                        id: call_id,
+                        name,
+                        input,
+                    }
+                };
                 self.prompt_accepted = true;
                 self.pending_call = Some(PendingCall::Tool {
                     request_id: id,
                     rpc_id,
                 });
-                self.steps.push_back(EngineStep::UseTool {
-                    id: call_id,
-                    name,
-                    input,
-                });
+                self.steps.push_back(step);
             }
             Some("mcp_message") => {
                 process
@@ -112,6 +147,27 @@ impl ClaudeEngine {
                         json!({ "mcp_response": mcp_reply(&request["message"], self.config.capabilities) }),
                     )
                     .map_err(err)?;
+            }
+            Some("can_use_tool") if question_tool => {
+                let input = &request["input"]["questions"];
+                let tool_use_id = request["tool_use_id"].as_str().unwrap_or_default();
+                if let Some(questions) = claude_questions(input).filter(|_| !tool_use_id.is_empty())
+                {
+                    self.prompt_accepted = true;
+                    self.pending_call = Some(PendingCall::Question {
+                        request_id: id,
+                        tool_use_id: tool_use_id.to_owned(),
+                        questions: input.clone(),
+                    });
+                    self.steps.push_back(EngineStep::Question {
+                        id: tool_use_id.to_owned(),
+                        questions,
+                    });
+                } else {
+                    process.respond(&id, json!({
+                        "behavior": "deny", "message": UNANSWERED, "toolUseID": request["tool_use_id"],
+                    })).map_err(err)?;
+                }
             }
             Some("can_use_tool")
                 if self.config.mode == Mode::Termorcharness
@@ -148,10 +204,11 @@ impl ClaudeEngine {
                 if self.config.mode == Mode::Termorcharness
                     && self.permission_mode != ClaudePermissionMode::Auto
                     && request["tool_name"].as_str().is_some_and(|tool| {
-                        is_ours(self.config.capabilities, tool)
-                            && (tool == TOOL_ID
-                                || self.permission_mode == ClaudePermissionMode::KernelPlan
-                                || self.config.sdk_bridge.is_some())
+                        (kernel_plan && tool == PROPOSE_PLAN_ID)
+                            || (is_ours(self.config.capabilities, tool)
+                                && (tool == TOOL_ID
+                                    || self.permission_mode == ClaudePermissionMode::KernelPlan
+                                    || self.config.sdk_bridge.is_some()))
                     })
                     && request["input"].is_object() =>
             {
@@ -198,11 +255,29 @@ impl ClaudeEngine {
     }
 }
 
+fn claude_questions(input: &Value) -> Option<Vec<termorcharness_core::questions::Question>> {
+    let mut texts = std::collections::HashSet::new();
+    let questions = input
+        .as_array()?
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let mut item = item.as_object()?.clone();
+            if !texts.insert(item.get("question")?.as_str()?.to_owned()) {
+                return None;
+            }
+            item.insert("id".into(), index.to_string().into());
+            serde_json::from_value(Value::Object(item)).ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    termorcharness_core::questions::prepare_questions(questions)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{allowed_tools, DELEGATE_ID};
     use super::*;
-    use termorcharness_core::engine::DELEGATE_TOOL;
+    use termorcharness_core::engine::{Capabilities, DELEGATE_TOOL};
 
     const NONE: Capabilities = Capabilities {
         grep: false,
@@ -217,9 +292,9 @@ mod tests {
     #[test]
     fn any_version_runs_but_never_with_another_tool() {
         let init = |tools: Value| json!({ "claude_code_version": "9.9.9", "tools": tools });
-        assert!(check_tools(&init(json!([TOOL_ID])), NONE).is_ok());
-        assert!(check_tools(&init(json!([TOOL_ID, "Bash"])), NONE).is_err());
-        assert!(check_tools(&init(json!([])), NONE).is_err());
+        assert!(check_tools(&init(json!([TOOL_ID])), |name| is_ours(NONE, name)).is_ok());
+        assert!(check_tools(&init(json!([TOOL_ID, "Bash"])), |name| is_ours(NONE, name)).is_err());
+        assert!(check_tools(&init(json!([])), |name| is_ours(NONE, name)).is_err());
     }
 
     #[test]
@@ -232,11 +307,31 @@ mod tests {
             agents: true,
             ..NONE
         };
-        assert!(check_tools(&init(json!([TOOL_ID, DELEGATE_ID])), delegates).is_ok());
-        assert!(check_tools(&init(json!([TOOL_ID, DELEGATE_ID])), NONE).is_err());
+        assert!(
+            check_tools(&init(json!([TOOL_ID, DELEGATE_ID])), |name| is_ours(
+                delegates, name
+            ))
+            .is_ok()
+        );
+        assert!(
+            check_tools(&init(json!([TOOL_ID, DELEGATE_ID])), |name| is_ours(
+                NONE, name
+            ))
+            .is_err()
+        );
         // The name of the journals before DEV-ESC-60 is another server: stopped.
-        assert!(check_tools(&init(json!(["mcp__escape__run_code"])), NONE).is_err());
-        assert!(check_tools(&init(json!([TOOL_ID, "mcp__escape__run_code"])), NONE).is_err());
+        assert!(
+            check_tools(&init(json!(["mcp__escape__run_code"])), |name| is_ours(
+                NONE, name
+            ))
+            .is_err()
+        );
+        assert!(
+            check_tools(&init(json!([TOOL_ID, "mcp__escape__run_code"])), |name| {
+                is_ours(NONE, name)
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -255,12 +350,12 @@ mod tests {
             "mcp__kernel__wait",
             "mcp__kernel__result"
         ]);
-        assert!(check_tools(&init(all.clone()), workers).is_ok());
+        assert!(check_tools(&init(all.clone()), |name| is_ours(workers, name)).is_ok());
         let delegates = Capabilities {
             workers: false,
             ..workers
         };
-        assert!(check_tools(&init(all), delegates).is_err());
+        assert!(check_tools(&init(all), |name| is_ours(delegates, name)).is_err());
         assert_eq!(
             allowed_tools(workers),
             "mcp__kernel__delegate,mcp__kernel__spawn_task,mcp__kernel__plan_tasks,mcp__kernel__wait,mcp__kernel__result"

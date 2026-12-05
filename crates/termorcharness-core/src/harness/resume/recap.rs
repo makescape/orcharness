@@ -319,7 +319,7 @@ fn compose(head: &str, before: Option<&str>, events: &[Event], after: &str) -> S
                     }
                 }
             }
-            "engine.message" => {
+            "engine.message" | "engine.plan" => {
                 if let Some(turn) = current {
                     turn.answer = Some(capped(text(&event.payload, "text"), PART_MAX_CHARS));
                 }

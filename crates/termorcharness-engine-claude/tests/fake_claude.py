@@ -358,6 +358,22 @@ def run_mode(prompt, mode, web):
         assistant([{"type": "text", "text": text}], api={**request(0, 0), "model": "claude-sonnet-5"})
         result(text=text)
         return
+    if mode == "plan_questions":
+        tools = mcp({"jsonrpc": "2.0", "id": 31, "method": "tools/list"})["response"]["mcp_response"]["result"]["tools"]
+        offers_plan = any(tool["name"] == "propose_plan" for tool in tools)
+        log({"offers_plan": offers_plan, "plan_prompt": prompt})
+        questions = [{"question": "Which checks?", "header": "Checks", "multiSelect": True,
+                      "options": [{"label": label, "description": label, "preview": "Preview"}
+                                  for label in ("Unit", "Integration", "Other")]}]
+        reply = ask({"subtype": "can_use_tool", "tool_name": "AskUserQuestion",
+                     "tool_use_id": "tu-question", "input": {"questions": questions}})
+        log({"question_answer": reply})
+        if offers_plan:
+            reply = mcp({"jsonrpc": "2.0", "id": 32, "method": "tools/call", "params": {
+                "name": "propose_plan", "arguments": {"plan": "# Plan from Claude"}}})
+            log({"plan_answer": reply})
+        result()
+        return
     global cut_done, stall_done, reasoning_cut_done
     if mode == "reasoning_cut_always" or (not reasoning_cut_done and mode in (
             "reasoning_cut_once", "reasoning_cut_with_marker", "reasoning_retry_tool", "reasoning_stream_usage")):

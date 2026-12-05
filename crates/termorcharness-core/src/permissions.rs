@@ -325,6 +325,15 @@ impl From<Decision> for Answer {
 /// Resolves cards. Implementations must fail closed (deny) on timeout or error.
 pub trait Approver: Send + Sync {
     fn decide(&self, card: &Card) -> Answer;
+
+    /// Without an interactive client, dismiss the engine's question.
+    fn ask(
+        &self,
+        _request: &crate::questions::QuestionRequest,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> crate::questions::QuestionAnswers {
+        Default::default()
+    }
 }
 
 /// Fixed answer for this card only, for tests and scripted demos.

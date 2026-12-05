@@ -14,6 +14,7 @@ use super::messages::{
 };
 use super::CompletionStatus;
 use crate::engine::{DeltaKind, Engine, EngineStep, ToolResult};
+use crate::questions::QuestionRequest;
 use completion::ReviewLoop;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -556,6 +557,10 @@ impl Harness {
                 EngineStep::UseTool { .. }
                     | EngineStep::ToolPermission { .. }
                     | EngineStep::NativePermission { .. }
+                    | EngineStep::Plan {
+                        tool_id: Some(_),
+                        ..
+                    }
             );
             if let Some(reason) = task.turn_control.turn_stopped().filter(|_| acts) {
                 stopped = Some(HarnessError::Stopped(reason));
@@ -580,6 +585,7 @@ impl Harness {
                             task.spend.start_turn();
                             if let Some(explicit) = explicit.as_mut() {
                                 explicit.final_message = None;
+                                explicit.plan = None;
                             }
                             requested_final = false;
                             Ok(())
@@ -592,7 +598,7 @@ impl Harness {
                             stopped = Some(HarnessError::Stopped(reason));
                             break;
                         }
-                        if explicit.final_message.is_none() {
+                        if explicit.final_message.is_none() && explicit.plan.is_none() {
                             if requested_final {
                                 stopped = Some(HarnessError::MissingFinalMessage);
                                 break;
@@ -618,12 +624,17 @@ impl Harness {
                         break;
                     }
                     let answers = explicit.as_ref().map_or(messages.as_slice(), |explicit| {
-                        explicit.final_message.as_slice()
+                        if explicit.final_message.is_some() {
+                            explicit.final_message.as_slice()
+                        } else {
+                            explicit.plan.as_slice()
+                        }
                     });
                     match self.review_cycle(task, engine, consigne, answers, &mut review) {
                         Ok(true) => {
                             if let Some(explicit) = explicit.as_mut() {
                                 explicit.final_message = None;
+                                explicit.plan = None;
                             }
                         }
                         Ok(false) => break,
@@ -668,6 +679,126 @@ impl Harness {
                         json!({ "text": text, "candidate":verify, "cycle":review.cycle }),
                     )?;
                     messages.push(text);
+                }
+                EngineStep::Plan { text, tool_id } => {
+                    if let Some(id) = &tool_id {
+                        tool_calls += 1;
+                        if tool_calls > self.config.max_tool_calls {
+                            stopped = Some(HarnessError::StepLimit(
+                                self.config.max_tool_calls,
+                                LimitCheckpoint::Pending,
+                            ));
+                            continue;
+                        }
+                        if task.mode != crate::permissions::PermissionMode::Plan {
+                            last = Some(ToolResult::Denied {
+                                id: id.clone(),
+                                reason: "propose_plan is available only in Plan mode.".into(),
+                            });
+                            continue;
+                        }
+                    }
+                    let event =
+                        self.record(&task.id, Some(turn), "engine.plan", json!({ "text": text }))?;
+                    let text = event.payload["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    if let Some(explicit) = explicit.as_mut() {
+                        explicit.progress.push(text.clone());
+                        explicit.plan = Some(text);
+                    } else {
+                        messages.push(text);
+                    }
+                    last = tool_id.map(|id| ToolResult::Completed {
+                        id,
+                        output: json!({"status": "ok", "value": "The plan was shown to the user. End your turn now, without repeating or summarizing it."}),
+                        images: Vec::new(),
+                    });
+                }
+                EngineStep::Question { id, questions } => {
+                    tool_calls += 1;
+                    if tool_calls > self.config.max_tool_calls {
+                        stopped = Some(HarnessError::StepLimit(
+                            self.config.max_tool_calls,
+                            LimitCheckpoint::Pending,
+                        ));
+                        continue;
+                    }
+                    let mut request = QuestionRequest {
+                        id: format!(
+                            "question-{}",
+                            self.next_card
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                + 1
+                        ),
+                        task_id: task.id.clone(),
+                        turn,
+                        questions,
+                    };
+                    let question_ids: Vec<_> = request
+                        .questions
+                        .iter()
+                        .map(|question| question.id.clone())
+                        .collect();
+                    // Keep the engine IDs for its result. If one would be masked,
+                    // use indices in the journal and on the wire to avoid ambiguous IDs.
+                    let secrets = self.secret_values(&task.id);
+                    if question_ids.iter().any(|id| {
+                        secrets.as_ref().map_or_else(
+                            || termorcharness_store::redact::redact(id) != *id,
+                            |secrets| secrets.sanitize(id).text != *id,
+                        )
+                    }) {
+                        for (index, question) in request.questions.iter_mut().enumerate() {
+                            question.id = index.to_string();
+                        }
+                    }
+                    let event = self.record(
+                        &task.id,
+                        Some(turn),
+                        "question.asked",
+                        serde_json::to_value(&request).expect("serializable question"),
+                    )?;
+                    let request: QuestionRequest = serde_json::from_value(event.payload)
+                        .expect("journal redaction preserves question fields");
+                    let cancelled = || {
+                        task.turn_control.interrupted()
+                            || task.turn_control.turn_stopped().is_some()
+                    };
+                    let answers = self.approver.ask(&request, &cancelled);
+                    if answers.is_empty() {
+                        self.record(
+                            &task.id,
+                            Some(turn),
+                            "question.unanswered",
+                            json!({
+                                "questionId": request.id
+                            }),
+                        )?;
+                    } else {
+                        self.record(
+                            &task.id,
+                            Some(turn),
+                            "question.answered",
+                            json!({
+                                "questionId": request.id, "answers": answers
+                            }),
+                        )?;
+                    }
+                    let answers: crate::questions::QuestionAnswers = request
+                        .questions
+                        .iter()
+                        .zip(question_ids)
+                        .filter_map(|(question, id)| {
+                            answers.get(&question.id).map(|values| (id, values.clone()))
+                        })
+                        .collect();
+                    last = Some(ToolResult::Completed {
+                        id,
+                        output: json!({ "answers": answers }),
+                        images: Vec::new(),
+                    });
                 }
                 EngineStep::NativePermission {
                     id,

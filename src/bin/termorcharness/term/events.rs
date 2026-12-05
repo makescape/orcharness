@@ -17,7 +17,7 @@ impl EventSink for Terminal {
         };
         let line = match event.kind.as_str() {
             "turn.started" => format!("\n{} {}", paint(BOLD, "▌ Tour"), text("consigne")),
-            "engine.message" => {
+            "engine.message" | "engine.plan" => {
                 format!("{}\n{}", paint(BOLD, "◆ agent"), indent(&text("text"), 60))
             }
             "engine.codex.reasoning" => paint(

@@ -17,6 +17,7 @@ const MAX_CONSIGNE: usize = 64 * 1024;
 pub struct StatusView {
     pub runtime_protocol: u32,
     pub review_protocol: u32,
+    pub question_protocol: u32,
     /// Keyed send and resume admissions; absent from older hosts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idempotency_protocol: Option<u32>,
@@ -61,6 +62,7 @@ pub struct StatusView {
 pub struct Snapshot {
     pub tasks: Vec<TaskView>,
     pub cards: Vec<Card>,
+    pub questions: Vec<termorcharness_core::questions::QuestionRequest>,
 }
 
 /// Becomes a file and branch name in the harness: letters, digits, `-`, `_`.

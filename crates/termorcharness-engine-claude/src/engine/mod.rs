@@ -44,6 +44,14 @@ use termorcharness_core::permissions::PermissionMode;
 pub const TOOL_NAME: &str = "run_code";
 /// Name Claude Code gives the tool of termorcharness's MCP server.
 pub const TOOL_ID: &str = "mcp__kernel__run_code";
+const ASK_USER_QUESTION: &str = "AskUserQuestion";
+const PROPOSE_PLAN: &str = "propose_plan";
+const PROPOSE_PLAN_ID: &str = "mcp__kernel__propose_plan";
+const UNANSWERED: &str =
+    "The user did not answer. Continue with your recommended options and record them as assumptions.";
+const PLAN_INSTRUCTIONS: &str =
+    "In Plan mode, ask the user through AskUserQuestion instead of asking questions in prose. Deliver the final plan in Markdown through the harness tool propose_plan once, then end the turn.";
+
 /// Same, for `delegate`, present when the task can delegate.
 pub const DELEGATE_ID: &str = "mcp__kernel__delegate";
 
@@ -131,6 +139,11 @@ enum PendingCall {
         request_id: Value,
         tool_use_id: String,
         input: Value,
+    },
+    Question {
+        request_id: Value,
+        tool_use_id: String,
+        questions: Value,
     },
 }
 
@@ -776,6 +789,11 @@ impl ClaudeEngine {
                     request_id,
                     tool_use_id,
                     ..
+                }
+                | PendingCall::Question {
+                    request_id,
+                    tool_use_id,
+                    ..
                 } => process.respond(
                     &request_id,
                     json!({ "behavior": "deny", "message": ABORTED, "toolUseID": tool_use_id }),
@@ -1210,15 +1228,25 @@ impl Engine for ClaudeEngine {
         let (mode, applied) = (self.permission_mode, self.applied_permission_mode);
         let (timeout, capabilities) = (self.config.request_timeout, self.config.capabilities);
         let stop = self.stop_probe.clone();
+        let kernel_plan = self.sdk_kernel_plan();
+        let consigne = if kernel_plan {
+            std::borrow::Cow::Owned(format!("{PLAN_INSTRUCTIONS}\n\n{consigne}"))
+        } else {
+            std::borrow::Cow::Borrowed(consigne)
+        };
         self.ensure_process()?;
         if Some(mode) != applied {
             // Unknown until its answer: Claude Code applies a mode before it confirms it, so
             // a wait cut short (a stop, a timeout) leaves the next prompt to send it again.
             self.applied_permission_mode = None;
+            let mut request = json!({ "subtype": "set_permission_mode", "mode": mode.wire() });
+            if self.config.sdk_bridge.is_some() {
+                request["kernelPlan"] = json!(kernel_plan);
+            }
             let process = self.ensure_process()?;
             process
                 .control_watched(
-                    json!({ "subtype": "set_permission_mode", "mode": mode.wire() }),
+                    request,
                     timeout,
                     &mut answer_outside_turn(capabilities),
                     &mut || stop.check().map_err(|error| error.0),
@@ -1234,7 +1262,7 @@ impl Engine for ClaudeEngine {
         process
             .send(&json!({
                 "type": "user",
-                "message": { "role": "user", "content": input::content(consigne, &images) },
+                "message": { "role": "user", "content": input::content(&consigne, &images) },
                 "parent_tool_use_id": null,
                 "session_id": session,
                 "uuid": prompt_id,
@@ -1307,6 +1335,33 @@ impl Engine for ClaudeEngine {
                 .as_mut()
                 .ok_or_else(|| EngineError("Claude Code non démarré".into()))?;
             match pending {
+                PendingCall::Question {
+                    request_id,
+                    tool_use_id,
+                    questions,
+                } => {
+                    let mut answers = BTreeMap::new();
+                    if let ToolResult::Completed { output, .. } = result {
+                        let given: termorcharness_core::questions::QuestionAnswers =
+                            serde_json::from_value(output["answers"].clone()).unwrap_or_default();
+                        for (index, question) in
+                            questions.as_array().into_iter().flatten().enumerate()
+                        {
+                            if let Some(values) = given.get(&index.to_string()) {
+                                let text = question["question"].as_str().expect("checked question");
+                                answers.insert(text, values.join(", "));
+                            }
+                        }
+                    }
+                    let reply = if answers.is_empty() {
+                        json!({"behavior": "deny", "message": UNANSWERED, "toolUseID": tool_use_id})
+                    } else {
+                        json!({"behavior": "allow", "updatedInput": {
+                            "questions": questions, "answers": answers
+                        }, "toolUseID": tool_use_id})
+                    };
+                    process.respond(&request_id, reply).map_err(err)?;
+                }
                 PendingCall::Tool { request_id, rpc_id } => {
                     let reply =
                         json!({ "jsonrpc": "2.0", "id": rpc_id, "result": tool_result(&result) });

@@ -257,3 +257,20 @@ pub struct PlanHold {
     pub reason: String,
     pub action: String,
 }
+
+/// Answers a pending engine question. An empty map dismisses it.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct AnswerQuestion {
+    pub question_id: String,
+    #[serde(default)]
+    #[cfg_attr(
+        test,
+        ts(
+            as = "Option<std::collections::BTreeMap<String, Vec<String>>>",
+            optional
+        )
+    )]
+    pub answers: std::collections::BTreeMap<String, Vec<String>>,
+}

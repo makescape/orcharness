@@ -3,7 +3,7 @@ use super::usage::{
     ended_request, merge_request, merge_stream_delta, request_tokens, request_usage, session_total,
     turn_tokens, usage_total,
 };
-use super::{is_ours, ClaudeEngine, DELEGATE_ID, NOT_LOGGED_IN};
+use super::{is_ours, ClaudeEngine, DELEGATE_ID, NOT_LOGGED_IN, PROPOSE_PLAN_ID};
 use crate::Mode;
 use serde_json::{json, Value};
 use termorcharness_core::engine::{DeltaKind, EngineError, EngineStep, TokenUsage};
@@ -279,7 +279,7 @@ impl ClaudeEngine {
                         Some("tool_use")
                             if block["name"]
                                 .as_str()
-                                .is_some_and(|name| is_ours(self.config.capabilities, name)) => {}
+                                .is_some_and(|name| is_ours(self.config.capabilities, name) || self.question_tool(name) || name == PROPOSE_PLAN_ID) => {}
                         Some("tool_use") => self.steps.push_back(EngineStep::Event {
                             kind: "claude.tool".into(),
                             payload: json!({ "id": block["id"], "name": block["name"], "input": block["input"], "parent": parent }),

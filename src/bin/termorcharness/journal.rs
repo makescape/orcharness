@@ -147,7 +147,7 @@ pub fn show_transcript(options: &Options, task: &str) -> Result<(), String> {
                 (Role::User, Block::Text { text }) => {
                     format!("\n{} {text}", paint(BOLD, "▌ Consigne"))
                 }
-                (_, Block::Text { text }) => text.clone(),
+                (_, Block::Text { text } | Block::Plan { text }) => text.clone(),
                 (_, Block::Reasoning { text }) => paint(DIM, &format!("  … {text}")),
                 (
                     _,

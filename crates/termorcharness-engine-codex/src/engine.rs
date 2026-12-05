@@ -230,7 +230,7 @@ pub struct CodexEngine {
     /// turn timeout.
     last_activity: Option<Instant>,
     /// Server request waiting for the harness' tool result.
-    pending_call: Option<Value>,
+    pending_call: Option<PendingCall>,
     /// Tool list of the thread, once checked (termorcharness mode).
     tools: Option<ToolSet>,
     /// Sent with the next `turn/start`.
@@ -531,7 +531,6 @@ impl CodexEngine {
             }
             "execCommandApproval" | "applyPatchApproval" => Some(json!({ "decision": "denied" })),
             "mcpServer/elicitation/request" => Some(json!({ "action": "decline" })),
-            "item/tool/requestUserInput" => Some(json!({ "answers": {} })),
             _ => None,
         };
         match answer {
@@ -569,6 +568,29 @@ impl CodexEngine {
                     "Codex a appelé un outil interdit pendant la recherche web : {tool}"
                 )))
             }
+            Message::Request { id, method, params } if method == "item/tool/requestUserInput" => {
+                let questions = params["questions"].as_array().and_then(|items| {
+                    let questions = items
+                        .iter()
+                        .filter(|item| item["isSecret"] != true)
+                        .map(|item| serde_json::from_value(item.clone()))
+                        .collect::<Result<Vec<_>, _>>()
+                        .ok()?;
+                    termorcharness_core::questions::prepare_questions(questions)
+                });
+                let Some(questions) = questions else {
+                    self.server
+                        .respond(&id, json!({ "answers": {} }))
+                        .map_err(err)?;
+                    return Ok(None);
+                };
+                let call_id = id.to_string();
+                self.pending_call = Some(PendingCall::Question(id));
+                Ok(Some(EngineStep::Question {
+                    id: call_id,
+                    questions,
+                }))
+            }
             Message::Request { id, method, .. }
                 if method == "item/tool/call"
                     && self.config.mode == Mode::Termorcharness
@@ -605,7 +627,7 @@ impl CodexEngine {
                 if let Value::String(raw) = &input {
                     input = serde_json::from_str(raw).unwrap_or(Value::Null);
                 }
-                self.pending_call = Some(id);
+                self.pending_call = Some(PendingCall::Tool(id));
                 Ok(Some(EngineStep::UseTool {
                     id: call_id,
                     name: tool,
@@ -659,8 +681,14 @@ impl CodexEngine {
                 "item/completed" => {
                     let item = params.get("item").cloned().unwrap_or(Value::Null);
                     match item.get("type").and_then(Value::as_str) {
-                        // Plan mode: what the model proposes, in an item of its own.
-                        Some("agentMessage" | "plan") => item
+                        Some("plan") => item["text"]
+                            .as_str()
+                            .filter(|text| !text.trim().is_empty())
+                            .map(|text| EngineStep::Plan {
+                                text: text.to_owned(),
+                                tool_id: None,
+                            }),
+                        Some("agentMessage") => item
                             .get("text")
                             .and_then(Value::as_str)
                             .filter(|t| !t.trim().is_empty())
@@ -956,6 +984,20 @@ fn tool_response(result: &ToolResult) -> Value {
     response
 }
 
+enum PendingCall {
+    Tool(Value),
+    Question(Value),
+}
+
+impl PendingCall {
+    fn abort(self, server: &mut AppServer) {
+        let _ = match self {
+            Self::Tool(id) => server.respond(&id, dynamic_response(false, "Operation aborted")),
+            Self::Question(id) => server.respond(&id, json!({ "answers": {} })),
+        };
+    }
+}
+
 impl Engine for CodexEngine {
     fn cli_version(&self) -> Option<&str> {
         self.version.as_deref()
@@ -1067,8 +1109,10 @@ impl Engine for CodexEngine {
                 let (method, params) = match self.server.next_message(remaining) {
                     Ok(Some(Message::Notification { method, params })) => (method, params),
                     Ok(Some(Message::Request { id, method, .. })) => {
-                        if method == "item/tool/call" {
-                            calls.push(id);
+                        match method.as_str() {
+                            "item/tool/call" => calls.push(PendingCall::Tool(id)),
+                            "item/tool/requestUserInput" => calls.push(PendingCall::Question(id)),
+                            _ => {}
                         }
                         continue;
                     }
@@ -1088,10 +1132,8 @@ impl Engine for CodexEngine {
                         // The turn is over: a call it left waiting can no longer let the
                         // model go on, and an answer keeps the thread free of a dangling
                         // call (the same text Claude gets, `engine/mcp.rs`).
-                        for id in self.pending_call.take().into_iter().chain(calls.drain(..)) {
-                            let _ = self
-                                .server
-                                .respond(&id, dynamic_response(false, "Operation aborted"));
+                        for call in self.pending_call.take().into_iter().chain(calls.drain(..)) {
+                            call.abort(&mut self.server);
                         }
                         break;
                     }
@@ -1236,16 +1278,29 @@ impl Engine for CodexEngine {
         guard()?;
         self.stopped_turn()?;
         if let Some(result) = last {
-            let id = self
+            let pending = self
                 .pending_call
                 .take()
                 .ok_or_else(|| EngineError("résultat d'outil sans appel en attente".into()))?;
             // A sub-agent or a card can take minutes: the limit is on the engine's own time.
             self.last_activity = None;
             self.deadline = Some(Instant::now() + self.turn_timeout);
-            self.server
-                .respond(&id, tool_response(&result))
-                .map_err(err)?;
+            let (id, reply) = match pending {
+                PendingCall::Tool(id) => (id, tool_response(&result)),
+                PendingCall::Question(id) => {
+                    let answers: serde_json::Map<String, Value> = match result {
+                        ToolResult::Completed { output, .. } => output["answers"]
+                            .as_object()
+                            .into_iter()
+                            .flatten()
+                            .map(|(key, values)| (key.clone(), json!({ "answers": values })))
+                            .collect(),
+                        ToolResult::Denied { .. } => Default::default(),
+                    };
+                    (id, json!({ "answers": answers }))
+                }
+            };
+            self.server.respond(&id, reply).map_err(err)?;
         }
         loop {
             guard()?;

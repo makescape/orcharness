@@ -1,13 +1,14 @@
 import { query, createSdkMcpServer, tool, type Query, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
-import { createCanUseTool, type PermissionMode } from './permissions'
+import { ASK_USER_QUESTION, createCanUseTool, type PermissionMode } from './permissions'
 import { argumentsFor, frameReader, InputQueue, message, SDK_VERSION, toolDefinition, userMessage, VERSION, type Message } from './protocol'
 
 const args = argumentsFor(process.argv.slice(2))
 const input = new InputQueue<SDKUserMessage>()
 let session: Query | undefined
 let permissionMode: PermissionMode = 'default'
+let setPlanTool: ((enabled: boolean) => void) | undefined
 let serial = 0
 let closing = false
 const pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>()
@@ -43,25 +44,40 @@ async function initialize() {
   const response = z.object({ result: z.object({ tools: z.array(toolDefinition) }) }).parse(await mcpRequest('tools/list'))
   // A shutdown read with the tools list: no Claude Code to start any more.
   if (closing) throw new Error('SDK bridge closed')
+  async function callTool(name: string, arguments_: Record<string, unknown>) {
+    const result = z.object({ result: z.object({ content: z.array(z.unknown()), isError: z.boolean().optional() }) })
+      .parse(await mcpRequest('tools/call', { name, arguments: arguments_ }))
+    // The SDK validates MCP content, including image blocks.
+    return CallToolResultSchema.parse(result.result)
+  }
   const tools = response.result.tools.map(definition => {
     const schema = z.fromJSONSchema(definition.inputSchema)
     if (!(schema instanceof z.ZodObject)) throw new Error(`Object schema required: ${definition.name}`)
-    return tool(definition.name, definition.description, schema.shape, async arguments_ => {
-      const result = z.object({ result: z.object({ content: z.array(z.unknown()), isError: z.boolean().optional() }) })
-        .parse(await mcpRequest('tools/call', { name: definition.name, arguments: arguments_ }))
-      // The SDK validates MCP content. Do not coerce or discard image blocks here.
-      return CallToolResultSchema.parse(result.result)
-    })
+    return tool(definition.name, definition.description, schema.shape,
+      arguments_ => callTool(definition.name, arguments_))
   })
+  const kernel = createSdkMcpServer({ name: 'kernel', version: '1', tools })
+  const kernelTools = new Set(tools.map(t => `mcp__kernel__${t.name}`))
+  const plan = 'propose_plan'
+  const planId = `mcp__kernel__${plan}`
+  const planTool = kernel.instance.registerTool(plan, {
+    description: 'Show the final plan to the user. Call once at the end of a Plan turn.',
+    inputSchema: { plan: z.string().describe('The complete plan in Markdown.') },
+  }, arguments_ => callTool(plan, arguments_))
+  planTool.disable()
+  setPlanTool = enabled => {
+    if (enabled) { planTool.enable(); kernelTools.add(planId) }
+    else { planTool.disable(); kernelTools.delete(planId) }
+  }
   session = query({ prompt: input, options: {
     pathToClaudeCodeExecutable: args.executable,
     cwd: process.cwd(),
     env: { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
       ENABLE_TOOL_SEARCH: 'false', CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '1' },
-    tools: [],
+    tools: [ASK_USER_QUESTION],
     allowedTools: tools.filter(t => t.name !== 'run_code').map(t => `mcp__kernel__${t.name}`),
     permissionMode,
-    mcpServers: { kernel: createSdkMcpServer({ name: 'kernel', version: '1', tools }) },
+    mcpServers: { kernel },
     strictMcpConfig: true, settingSources: [], settings: { disableAllHooks: true, ...(args.harnessCompaction ? { autoCompactEnabled: false, precomputeCompactionEnabled: false, idleCompaction: false } : {}) },
     includePartialMessages: true, persistSession: args.persistent,
     resume: args.values.get('--termorcharness-sdk-resume'),
@@ -70,7 +86,7 @@ async function initialize() {
     // A display flag alone preserves Claude Code's configured thinking mode.
     extraArgs: { 'safe-mode': null, 'disable-slash-commands': null },
     systemPrompt: { type: 'preset', preset: 'claude_code', excludeDynamicSections: true, append: args.values.get('--append-system-prompt') ?? '' },
-    canUseTool: createCanUseTool(new Set(tools.map(t => `mcp__kernel__${t.name}`)),
+    canUseTool: createCanUseTool(kernelTools,
       () => permissionMode, permission => request(() => permission)),
     stderr: text => write(process.stderr, text),
   } })
@@ -101,8 +117,10 @@ async function control(frame: Message) {
       case 'set_model': await session.setModel(z.string().parse(req.model)); result = {}; break
       case 'set_permission_mode': {
         const mode = z.enum(['default', 'plan', 'auto']).parse(req.mode)
+        const kernelPlan = z.boolean().default(false).parse(req.kernelPlan)
         await session.setPermissionMode(mode)
         permissionMode = mode
+        setPlanTool?.(kernelPlan)
         result = {}
         break
       }

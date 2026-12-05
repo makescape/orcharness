@@ -37,6 +37,7 @@ pub(super) const REQUEST_FINAL: &str = "Your turn ended without a final message.
 pub(in crate::harness) struct ExplicitMessages {
     pub progress: Vec<String>,
     pub final_message: Option<String>,
+    pub plan: Option<String>,
 }
 
 pub(super) fn masked_message(text: &str, values: &SecretValues) -> String {

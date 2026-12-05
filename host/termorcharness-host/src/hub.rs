@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 use termorcharness_core::engine::DeltaKind;
 use termorcharness_core::permissions::Card;
+use termorcharness_core::questions::QuestionRequest;
 use termorcharness_core::EventSink;
 use termorcharness_store::journal::Event;
 use termorcharness_store::transcript::{Entry, Projector};
@@ -45,6 +46,13 @@ pub enum Update {
     CardClosed {
         task_id: String,
         card_id: String,
+    },
+    Question {
+        question: QuestionRequest,
+    },
+    QuestionClosed {
+        task_id: String,
+        question_id: String,
     },
     /// A journal event a client counts as the task goes, as it was committed: what a model
     /// call used and cost (`budget.usage`, `engine.*.usage`) and each tool requested. A
@@ -176,6 +184,29 @@ mod tests {
             closed,
             json!({ "type": "cardClosed", "taskId": "desk-1", "cardId": "card-3" })
         );
+    }
+
+    #[test]
+    fn a_committed_plan_reaches_the_client_as_one_plan_block() {
+        let hub = Hub::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        hub.subscribe(move |update| sender.send(update).is_ok());
+        hub.publish(&Event {
+            seq: 1,
+            ts_ms: 0,
+            task_id: "desk-1".into(),
+            turn: Some(1),
+            kind: "engine.plan".into(),
+            payload: json!({"text": "# Plan"}),
+        });
+        let update = serde_json::to_value(receiver.try_recv().unwrap()).unwrap();
+        assert_eq!(update["type"], "entries");
+        assert_eq!(update["entries"][0]["role"], "assistant");
+        assert_eq!(
+            update["entries"][0]["content"],
+            json!([{"type": "plan", "text": "# Plan"}])
+        );
+        assert!(receiver.try_recv().is_err());
     }
 
     /// What a turn uses and the tools it requests reach the client as they are committed.

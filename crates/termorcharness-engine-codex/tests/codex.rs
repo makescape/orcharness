@@ -1685,3 +1685,105 @@ fn a_user_image_reaches_turn_start_and_the_journal_keeps_only_its_hash() {
     let turns = sent(&fake, "turn/start");
     assert_eq!(turns[1]["params"]["input"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn codex_relays_plan_questions_and_stores_only_the_completed_plan() {
+    use serde_json::json;
+    use termorcharness_core::permissions::{Answer, Approver, Card, PermissionMode};
+    use termorcharness_core::questions::{QuestionAnswers, QuestionRequest};
+
+    struct Respond;
+    impl Approver for Respond {
+        fn decide(&self, _: &Card) -> Answer {
+            panic!("a question must not need a permission decision");
+        }
+
+        fn ask(&self, request: &QuestionRequest, _: &dyn Fn() -> bool) -> QuestionAnswers {
+            assert_eq!(request.questions.len(), 1);
+            let question = &request.questions[0];
+            assert_eq!(question.id, "strategy");
+            assert!(!question.multi_select);
+            assert_eq!(question.options.len(), 2);
+            [("strategy".into(), vec!["Use a different approach".into()])].into()
+        }
+    }
+
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "plan")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = Harness::open(
+        HarnessConfig::new(fake.dir.path().join("data")),
+        Arc::new(Respond),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let mut task = harness.create_task(&repo, "codex-plan", "HEAD").unwrap();
+    harness.set_mode(&mut task, PermissionMode::Plan).unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    harness
+        .run_turn(&mut task, "Make a plan", &mut engine)
+        .unwrap();
+
+    let log = fake.log();
+    assert!(log.iter().any(|entry| entry["secret_answer"]
+        == json!({
+            "id": 91, "result": {"answers": {}}
+        })));
+    assert!(log.iter().any(|entry| entry["question_answer"]
+        == json!({
+            "id": "question-1", "result": {
+                "answers": {"strategy": {"answers": ["Use a different approach"]}}
+            }
+        })));
+    assert_eq!(
+        fake.received("turn/start")["params"]["collaborationMode"]["mode"],
+        "plan"
+    );
+    let events = harness.journal().task_events(&task.id).unwrap();
+    let asked = events
+        .iter()
+        .find(|event| event.kind == "question.asked")
+        .unwrap();
+    let answered = events
+        .iter()
+        .find(|event| event.kind == "question.answered")
+        .unwrap();
+    assert_eq!(asked.turn, Some(1));
+    assert_eq!(answered.payload["questionId"], asked.payload["id"]);
+    assert!(!events
+        .iter()
+        .any(|event| event.kind == "permission.card" || event.kind == "engine.message"));
+    assert!(!serde_json::to_string(&asked.payload)
+        .unwrap()
+        .contains("Secret text"));
+    assert_eq!(
+        events
+            .iter()
+            .find(|event| event.kind == "engine.plan")
+            .unwrap()
+            .payload["text"],
+        "# Final plan"
+    );
+    let path =
+        termorcharness_store::transcript::path(harness.transcripts().dir(), &task.id).unwrap();
+    let transcript = std::fs::read_to_string(path).unwrap();
+    let entries: Vec<Value> = transcript
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry["role"] == "assistant")
+            .map(|entry| entry["content"].clone())
+            .collect::<Vec<_>>(),
+        [json!([{"type": "plan", "text": "# Final plan"}])]
+    );
+    harness.close_task(task).unwrap();
+}
