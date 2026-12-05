@@ -120,6 +120,11 @@ fn contract() -> String {
     declare::<session::AttachmentInput>(&cfg, &mut out);
     declare::<session::ImageInput>(&cfg, &mut out);
 
+    section(&mut out, "approvals");
+    declare::<session::ApprovalCapabilities>(&cfg, &mut out);
+    declare::<session::CardPayloadCall>(&cfg, &mut out);
+    declare::<session::CardPayloadView>(&cfg, &mut out);
+
     section(&mut out, "questions and plans");
     declare::<session::AnswerQuestion>(&cfg, &mut out);
     // The host and store own their outgoing stream and transcript types.

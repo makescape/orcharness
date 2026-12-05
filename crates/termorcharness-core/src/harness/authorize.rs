@@ -5,7 +5,8 @@
 use super::grants::Grant;
 use super::{Harness, HarnessError};
 use crate::permissions::{
-    Card, Decision, Evaluation, PermissionMode, PermissionRequest, RequestKind, Rule, Scope,
+    Card, CardPayload, Decision, Evaluation, PermissionMode, PermissionRequest, RequestKind, Rule,
+    Scope,
 };
 use crate::taint::TaintSource;
 use serde_json::{json, Value};
@@ -151,23 +152,26 @@ impl Harness {
                     )?;
                     return Ok(Decision::Allow);
                 }
-                let mut card_input = journal_preview(input);
-                match self.secret_values(task_id) {
-                    Some(values) => {
-                        values.sanitize_value(&mut card_input);
-                    }
-                    None => termorcharness_store::redact::redact_value(&mut card_input),
-                }
+                let mut full_input = input.clone();
+                let values = self.secret_values(task_id);
+                let sanitize = |text: &str| match &values {
+                    Some(values) => values.sanitize(text).text,
+                    None => termorcharness_store::redact::redact(text),
+                };
+                redact_card_input(&mut full_input, &sanitize);
+                let summary = evaluation.reason.map_or_else(
+                    || summarize(kind, name, &full_input),
+                    |reason| sanitize(&reason),
+                );
+                let payload = CardPayload::from_redacted(&full_input);
                 let card = Card {
                     id: format!("card-{}", self.next_card.fetch_add(1, Ordering::SeqCst) + 1),
                     task_id: task_id.into(),
                     turn,
                     kind,
                     name: name.into(),
-                    summary: evaluation
-                        .reason
-                        .unwrap_or_else(|| summarize(kind, name, input)),
-                    input: card_input,
+                    summary,
+                    input: journal_preview(&full_input),
                     groupable: evaluation.groupable,
                     taint: label.clone(),
                     secret_request: self.secret_request(&request),
@@ -179,7 +183,7 @@ impl Harness {
                     "permission.card",
                     serde_json::to_value(&card).unwrap_or(Value::Null),
                 )?;
-                let answer = self.approver.decide(&card);
+                let answer = self.approver.decide_with_payload(&card, payload);
                 // A refusal, or a card that cannot be grouped, covers this card only.
                 let scope = if card.groupable && answer.decision == Decision::Allow {
                     answer.scope
@@ -334,6 +338,26 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
             input.get("identity").and_then(Value::as_str).unwrap_or("?")
         ),
         _ => format!("{name} demandé"),
+    }
+}
+
+/// Unlike a journal event's fixed keys, an approval input can have arbitrary keys.
+fn redact_card_input(value: &mut Value, sanitize: &impl Fn(&str) -> String) {
+    match value {
+        Value::String(text) => *text = sanitize(text),
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| redact_card_input(value, sanitize)),
+        Value::Object(object) => {
+            *object = std::mem::take(object)
+                .into_iter()
+                .map(|(key, mut value)| {
+                    redact_card_input(&mut value, sanitize);
+                    (sanitize(&key), value)
+                })
+                .collect();
+        }
+        _ => {}
     }
 }
 

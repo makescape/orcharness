@@ -190,6 +190,9 @@ rights. Two recent cases:
 - Copying the user's `xcrun` cache into each sandboxed `TMPDIR` was tried and removed for the same reason; that cost
   stays unfixed ([engine programs](docs/agents/engine-programs.md)).
 
+The approval payload RPC serves only pending cards. It retains a bounded copy in memory after masking the
+whole input, before taking any preview or truncating the RPC response.
+
 ## Secrets
 
 - **Environment**: a sandboxed kernel starts from an emptied environment with a system PATH and its own HOME and

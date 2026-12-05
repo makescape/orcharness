@@ -87,6 +87,7 @@ pub const METHODS: &[Method] = &[
     reads("harness_read_file"),
     reads("harness_list_dir"),
     reads("harness_journal"),
+    reads("harness_card_payload"),
     // The life of a task.
     works("harness_start"),
     // Sets a new task up before its first message, which `harness_start` then brings

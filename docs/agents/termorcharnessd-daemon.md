@@ -31,6 +31,13 @@ Tested by `tests/rpc_protocol_flag.rs` (alone, after `--termorcharnessd`, after 
 Verified on Windows 11 on 30/11/2026 by `tests/termorcharnessd_stdio.rs` (calls and errors, end at stdin's end, shutdown, second daemon refused) and by hand: `harness_status` reports `sandbox: appcontainer`. **Not verified**: a real turn with a model through `--stdio` on Windows, and the death of kernels and engines when the daemon is killed there (the Unix test of the socket daemon covers it on macOS and Linux only).
 
 
+## Approval payloads
+
+`harness_status.cardPayloadProtocol` is `1`. Call `harness_card_payload` with
+`{"cardId":"card-1"}` while the card is pending. The result is `{payload: string, truncated: boolean}`.
+The payload is redacted JSON text, limited to 65,536 UTF-8 bytes. When `truncated` is true the
+payload is a prefix and may be incomplete JSON. An expired, answered or unknown card returns an error.
+
 ## Interactive questions
 
 `harness_status.questionProtocol` is `1`. The RPC version stays the same. A client gets pending `questions` beside

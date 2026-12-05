@@ -5,12 +5,14 @@ use std::collections::HashMap;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use termorcharness_core::permissions::{Answer, Approver, Card, Decision, Scope};
+use termorcharness_core::permissions::{Answer, Approver, Card, CardPayload, Decision, Scope};
 
 use termorcharness_core::questions::{QuestionAnswers, QuestionRequest};
 
 struct Pending {
     card: Card,
+    payload: CardPayload,
+    deadline: Instant,
     reply: Sender<Answer>,
 }
 
@@ -45,9 +47,23 @@ impl UiApprover {
 
     /// Cards still waiting, for a window that subscribes after they were sent.
     pub fn waiting(&self) -> Vec<Card> {
-        let mut cards: Vec<Card> = self.pending().values().map(|p| p.card.clone()).collect();
+        let now = Instant::now();
+        let mut cards: Vec<Card> = self
+            .pending()
+            .values()
+            .filter(|p| p.deadline > now)
+            .map(|p| p.card.clone())
+            .collect();
         cards.sort_by(|a, b| a.id.cmp(&b.id));
         cards
+    }
+
+    pub fn card_payload(&self, card_id: &str) -> Result<CardPayload, String> {
+        self.pending()
+            .get(card_id)
+            .filter(|pending| pending.deadline > Instant::now())
+            .map(|pending| pending.payload.clone())
+            .ok_or_else(|| "carte déjà traitée ou inconnue".into())
     }
 
     pub fn answer(&self, card_id: &str, answer: Answer) -> Result<(), String> {
@@ -145,22 +161,31 @@ fn deny(reason: &str) -> Answer {
 
 impl Approver for UiApprover {
     fn decide(&self, card: &Card) -> Answer {
+        self.decide_with_payload(card, CardPayload::from_redacted(&card.input))
+    }
+
+    fn decide_with_payload(&self, card: &Card, payload: CardPayload) -> Answer {
+        let deadline = Instant::now() + self.timeout;
         let (reply, answer) = mpsc::channel();
         self.pending().insert(
             card.id.clone(),
             Pending {
                 card: card.clone(),
+                payload,
+                deadline,
                 reply,
             },
         );
         self.hub.send(Update::Card { card: card.clone() });
         // The reason goes back to the model: it stays in English.
-        let answer = answer.recv_timeout(self.timeout).unwrap_or_else(|_| {
-            deny(&format!(
-                "the user did not answer within {} minutes",
-                self.timeout.as_secs() / 60
-            ))
-        });
+        let answer = answer
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|_| {
+                deny(&format!(
+                    "the user did not answer within {} minutes",
+                    self.timeout.as_secs() / 60
+                ))
+            });
         self.pending().remove(&card.id);
         self.hub.send(Update::CardClosed {
             task_id: card.task_id.clone(),
@@ -267,6 +292,30 @@ mod tests {
         assert_eq!(answer.scope, Scope::Turn);
         assert!(approver.waiting().is_empty());
         assert!(approver.answer("c1", Decision::Allow.into()).is_err());
+    }
+
+    #[test]
+    fn the_full_payload_is_available_only_while_the_card_is_pending() {
+        let approver = Arc::new(UiApprover::new(Arc::default(), Duration::from_secs(5)));
+        let input = json!({"code": "é".repeat(3000)});
+        let turn = {
+            let approver = Arc::clone(&approver);
+            let input = input.clone();
+            thread::spawn(move || {
+                approver.decide_with_payload(&card("c1", "t1"), CardPayload::from_redacted(&input))
+            })
+        };
+        wait_for_card(&approver);
+        let full = approver.card_payload("c1").unwrap();
+        assert_eq!(full.payload, input.to_string());
+        assert!(!full.truncated);
+        assert_ne!(approver.waiting()[0].input, input);
+        approver.answer("c1", Decision::Allow.into()).unwrap();
+        assert!(approver.card_payload("c1").is_err());
+        turn.join().unwrap();
+        let capped = CardPayload::from_redacted(&json!({"code": "é".repeat(40_000)}));
+        assert!(capped.truncated);
+        assert!(capped.payload.len() <= 65536);
     }
 
     #[test]

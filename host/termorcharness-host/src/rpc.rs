@@ -577,6 +577,15 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
 fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
     match method {
         "harness_status" => json(host.status()),
+        "harness_card_payload" => {
+            use termorcharness_rpc::session::{CardPayloadCall, CardPayloadView};
+            let call: CardPayloadCall = args(params)?;
+            let payload = host.ready_ref()?.approver.card_payload(&call.card_id)?;
+            json(CardPayloadView {
+                payload: payload.payload,
+                truncated: payload.truncated,
+            })
+        }
         "harness_sessions" => {
             let call: termorcharness_rpc::session::SessionList = if params.is_null() {
                 Default::default()
@@ -1109,6 +1118,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_changes"
         | "harness_read_file"
         | "harness_list_dir"
+        | "harness_card_payload"
         | "harness_journal" => reads(host, method, params),
         "harness_start"
         | "harness_prepare"

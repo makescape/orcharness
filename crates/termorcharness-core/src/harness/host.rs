@@ -549,7 +549,11 @@ impl TurnHandler<'_> {
             "chat.say" => {
                 json!({"final":seen["final"].as_bool(), "bytes":seen["text"].as_str().map(str::len)})
             }
-            _ => journal_preview(&seen),
+            _ => {
+                let mut preview = seen.clone();
+                self.secrets.values().sanitize_value(&mut preview);
+                journal_preview(&preview)
+            }
         };
         if !self.record(
             "host.call",
