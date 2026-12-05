@@ -1017,8 +1017,13 @@ impl Harness {
             let git = task.worktree.common_dir()?;
             self.check_grants(&task.id, &task.worktree.path, &git, true)?;
         }
-        let restarted =
-            mode.sandboxed() != task.mode.sandboxed() || mode.read_only() != task.mode.read_only();
+        // Between Ask and Auto, the lockfiles change side: the profile is rebuilt.
+        let policy = &self.config.policy;
+        let was = policy.write_protected(&task.worktree.path, task.mode);
+        let will = policy.write_protected(&task.worktree.path, mode);
+        let restarted = mode.sandboxed() != task.mode.sandboxed()
+            || mode.read_only() != task.mode.read_only()
+            || was != will;
         let mut note = mode.change_note(Confinement::current());
         if restarted {
             note.push_str(
@@ -1038,6 +1043,10 @@ impl Harness {
             task.kernel.discard_state();
             task.kernel.config.sandboxed = mode.sandboxed();
             task.kernel.config.read_only = mode.read_only();
+            // Only the policy's own entries change: the skill folders stay denied.
+            let denied = &mut task.kernel.config.write_denied;
+            denied.retain(|path| will.contains(path) || !was.contains(path));
+            denied.extend(will.into_iter().filter(|path| !was.contains(path)));
         }
         self.grants().forget(&task.id);
         task.mode = mode;
@@ -1177,7 +1186,7 @@ impl Harness {
             scratch_dir: scratch.join("home"),
             denied_roots,
             readable_roots,
-            write_denied: self.config.policy.write_protected(&worktree.path),
+            write_denied: self.config.policy.write_protected(&worktree.path, mode),
             git_protected: self.config.policy.protects_git(),
             // Off by default: written without a Windows machine, never run there (windows.md).
             windows_guard: self.config.flags.on(Flag::SandboxWindowsGuard),
@@ -1389,5 +1398,78 @@ mod tests {
         assert_eq!(written(&folder), Some(Written::Folder));
         assert_eq!(written(&folder.join("a/b")), Some(Written::Folder));
         assert_eq!(written(elsewhere.path()), None, "not what holds it");
+    }
+
+    /// Between Ask and Auto the kernel restarts with the lockfiles on the other side of
+    /// its profile; the skill folders and the other protected paths stay denied.
+    #[test]
+    fn switching_between_ask_and_auto_moves_only_the_lockfiles_in_the_kernel_profile() {
+        use crate::harness::{HarnessConfig, NullSink};
+        use crate::permissions::{Decision, StaticApprover};
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "i",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let config = HarnessConfig::new(dir.path().join("data"));
+        let approver = std::sync::Arc::new(StaticApprover(Decision::Allow));
+        let harness = Harness::open(config, approver, std::sync::Arc::new(NullSink)).unwrap();
+        let mut task = harness.create_task(&repo, "lockfiles-1", "HEAD").unwrap();
+        let worktree = task.worktree.path.clone();
+        let (lock, bun, env) = (
+            worktree.join("Cargo.lock"),
+            worktree.join("bun.lock"),
+            worktree.join(".env"),
+        );
+        let ask = task.kernel.config.write_denied.clone();
+        assert!(ask.contains(&lock) && ask.contains(&env));
+
+        harness.set_mode(&mut task, PermissionMode::Auto).unwrap();
+        let auto = &task.kernel.config.write_denied;
+        assert!(!auto.contains(&lock) && !auto.contains(&bun));
+        assert!(auto.contains(&env));
+        assert_eq!(auto.len(), ask.len() - 2, "nothing else moved: {auto:?}");
+
+        harness.set_mode(&mut task, PermissionMode::Ask).unwrap();
+        let mut back = task.kernel.config.write_denied.clone();
+        let mut ask = ask;
+        back.sort();
+        ask.sort();
+        assert_eq!(back, ask);
+        let changes: Vec<bool> = harness
+            .journal()
+            .task_events(&task.id)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == "task.mode_changed")
+            .map(|event| event.payload["kernelRestarted"] == true)
+            .collect();
+        assert_eq!(changes, [true, true]);
+        harness.close_task(task).unwrap();
     }
 }

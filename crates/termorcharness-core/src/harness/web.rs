@@ -378,6 +378,19 @@ mod tests {
                     let mut cards = cards.0.lock().unwrap();
                     if mode == PermissionMode::Full {
                         assert!(cards.is_empty());
+                    } else if mode == PermissionMode::Auto {
+                        // Clean calls run without a card; each tainted one keeps its own.
+                        assert_eq!(cards.len(), 2, "only the tainted calls are asked");
+                        assert_eq!(cards[0].name, request.name);
+                        assert_eq!(cards[1].name, other.name);
+                        for card in cards.iter() {
+                            assert!(!card.groupable);
+                            assert!(card
+                                .taint
+                                .as_deref()
+                                .is_some_and(|taint| taint.contains(".env")));
+                        }
+                        cards.clear();
                     } else {
                         assert_eq!(cards.len(), 3, "task grant covers turn 2 only while clean");
                         assert!(cards[0].groupable);

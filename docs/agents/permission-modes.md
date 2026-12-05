@@ -17,8 +17,10 @@ our tools, which are accepted. Claude Code with our tools (`Mode::Termorcharness
 that mode tells the model to write a plan file and call `ExitPlanMode` and `AskUserQuestion`, tools it does not have
 here, so the model answered that it could neither write its plan nor leave the mode (DEV-TOAUTH-14). Native Claude
 Code keeps its own `plan`. **Ask** (`ask`, the default for the harness and CLI): policy as is, sandboxed kernel.
-**Auto** (`auto`): the harness waives its routine `tool:run_code` card and keeps the kernel sandboxed. Protected paths,
-`mcp.call`, and web HostCalls keep their card.
+**Auto** (`auto`): the harness waives its routine `tool:run_code` card and keeps the kernel sandboxed. As in Claude Code's
+auto mode, a clean `web.fetch` or `web.search` and a write to `Cargo.lock` or `bun.lock` (`AUTO_WRITTEN`) run without a
+card (05/12/2026). A tainted web call keeps its own card ([taint](taint.md)), and an explicit `Deny` rule still refuses.
+`.env`, `.github`, the skill folders, `mcp.call` and `secret.call` keep their card; `.git` stays refused.
 For `claude@termorcharness` with the SDK bridge, `claude.auto_classifier` is experimental and off by default. With a kernel
 confined by Seatbelt, AppContainer or Landlock, the bridge uses Claude Code's `default` permission mode and allows
 registered kernel tools locally. The harness policy and sandbox are the only filters for `run_code`. The harness still
@@ -33,9 +35,10 @@ containers. With `claude.sdk` off, the direct `claude -p` path uses Claude Code'
 Windows), with the user's PATH and HOME, without engine variables (`is_engine_variable`). A mode lifts a card, never a
 refusal: `.git` remains forbidden everywhere. Policy protected paths (`protected_paths`: `.env`, `.github`, `Cargo.lock`,
 `bun.lock`) are read-only in the kernel profile whether or not they exist (DEV-ESC-30, 07/11/2026):
-`Policy::write_protected` gives them to `SandboxProfile.write_denied`, without copying the list. In Ask and Auto,
+`Policy::write_protected` gives them to `SandboxProfile.write_denied`, without copying the list. In Ask,
 `open()` or a subprocess fails there (`PermissionError`); only `termorcharness.write_file` writes them, through the host, after
-its card. Seatbelt also refuses to rename a folder that leads to a nested protected path. The refusal is not journaled
+its card. Auto leaves `Cargo.lock` and `bun.lock` out of the profile, so `cargo` or `bun` in a cell updates them; the
+other protected paths stay read-only there. Seatbelt also refuses to rename a folder that leads to a nested protected path. The refusal is not journaled
 (no `tool.denied`): the sandbox only reports it to the cell, and `kernel.files` sees no change. Plan was already
 read-only; Full access, outside the sandbox, changes nothing here. With `.git` in `denied_paths` (the default,
 `Policy::protects_git`), the kernel's profile also guards the worktree's `.git` by fixed names (`git_protected`,
@@ -64,7 +67,8 @@ model without Auto falls back to Ask), and the thread composer lets the user cha
 `fitMode` falls back to Ask, and `modeName` gives each engine its own name ("Bypass permissions" for Claude). The choice
 is sent with every message, like the model (`Turn.permission_mode`, `setSessionMode`), and covers resuming a closed task:
 no dedicated host command. `Harness::set_mode` applies between turns and forgets authorizations already given. A kernel
-whose rights change (Full access, Plan) restarts, and its Python state is lost. The engine learns this through a note placed
+whose rights change (Full access, Plan, and between Ask and Auto, where the lockfiles change side of its profile)
+restarts, and its Python state is lost. The engine learns this through a note placed
 before the next message, kept in `task.mode_changed` and absent from `turn.started` (`PermissionMode::change_note`: the
 mode, then its kernel, "This replaces what you were told of the kernel before."). When a session starts in a mode other
 than Ask, `engine_notes` in `termorcharness-host` passes only the mode (`PermissionMode::engine_note`: who approves what).
@@ -89,8 +93,9 @@ in the app and CLI, and is rebuilt on each engine restart using the current mode
 
 A sub-agent (`delegate`, read-only kernel in all modes) reads the Plan sentence (`Task::agent_context`). Mode notes no
 longer mention the kernel (Plan: "`run_code` runs without asking, and writing a file with `termorcharness.write_file` is
-refused…"; Ask: "`run_code` needs a human's approval."; Auto: "The harness runs routine `run_code` calls without asking.
-Each host call made from a cell still follows the harness permission policy."; Full access:
+refused…"; Ask: "`run_code` needs a human's approval."; Auto: "The harness runs routine `run_code` calls, web searches
+and fetches, and writes to `Cargo.lock` and `bun.lock` without asking. Any other host call made from a cell still follows
+the harness permission policy."; Full access:
 "Nobody approves your commands: stay within what the request calls for."). Tests:
 `the_kernel_is_described_as_it_is_held_sandboxed_on_host_or_in_full_access` (`engine.rs`, all three cases),
 `only_full_access_takes_the_kernel_out_of_the_sandbox_and_neither_mode_asks` (real task context in Auto and Full access),

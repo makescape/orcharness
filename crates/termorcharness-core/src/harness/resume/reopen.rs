@@ -832,9 +832,10 @@ mod tests {
         let mut task = harness.create_task_in_folder(&folder, "bascule").unwrap();
         assert_eq!(output(&harness, &mut task), "refus 1");
 
-        // Same side of the sandbox: the kernel and its variables stay.
+        // Same side of the sandbox, but the lockfiles become writable: a new kernel.
         harness.set_mode(&mut task, PermissionMode::Auto).unwrap();
-        assert_eq!(output(&harness, &mut task), "refus 2");
+        assert!(task.note.as_deref().unwrap().contains("variables"));
+        assert_eq!(output(&harness, &mut task), "refus 1");
 
         // Out of the sandbox: a new kernel, which tells the engine.
         harness.set_mode(&mut task, PermissionMode::Full).unwrap();

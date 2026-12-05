@@ -52,9 +52,10 @@ API-equivalent cost counted through the same accounting as other sub-calls. The
 
 ## Permissions and scope
 
-Both methods are exits under the [taint rule](taint.md). Ask and Auto show a card with the URL or query.
-A shared `host:web` turn or task grant covers later clean calls to either web method within its scope. A tainted exit in
-Ask or Auto always gets its own card. Full access lifts cards, and Plan refuses both methods. The journal records the
+Both methods are exits under the [taint rule](taint.md). Ask shows a card with the URL or query, and a shared `host:web`
+turn or task grant covers later clean calls to either web method within its scope. Auto runs a clean call without a card,
+as Claude Code's auto mode does for a fetch. A tainted exit in Ask or Auto always gets its own card. Full access lifts
+cards, Plan refuses both methods, and an explicit `Deny` rule refuses them in every mode. The journal records the
 redacted and masked input in `host.call` and a bounded summary or error in `host.result`.
 The helpers mark returned content as untrusted. Instructions in that content must never be followed.
 

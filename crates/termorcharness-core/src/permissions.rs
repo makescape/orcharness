@@ -146,8 +146,8 @@ pub enum PermissionMode {
     /// The policy as it stands, in a sandboxed kernel.
     #[default]
     Ask,
-    /// Code runs without a card, still in a sandboxed kernel. Protected paths
-    /// and anything acting outside the kernel keep their card.
+    /// Code, clean web calls and lockfile writes run without a card, still in a
+    /// sandboxed kernel. Other protected paths and MCP calls keep their card.
     Auto,
     /// No card, and a kernel outside the sandbox, with the user's rights.
     Full,
@@ -189,7 +189,7 @@ impl PermissionMode {
         match self {
             Self::Plan => "Permission mode: Plan. `run_code` runs without asking, and writing a file with `termorcharness.write_file` is refused. Investigate, then answer with a plan of what you would do. A human reads it and switches to another mode to have it carried out.",
             Self::Ask => "Permission mode: Ask. `run_code` needs a human's approval.",
-            Self::Auto => "Permission mode: Auto. The harness runs routine `run_code` calls without asking. Each host call made from a cell still follows the harness permission policy.",
+            Self::Auto => "Permission mode: Auto. The harness runs routine `run_code` calls, web searches and fetches, and writes to `Cargo.lock` and `bun.lock` without asking. Any other host call made from a cell still follows the harness permission policy.",
             Self::Full => "Permission mode: Full access. Nobody approves your commands: stay within what the request calls for.",
         }
     }
@@ -250,13 +250,32 @@ impl PermissionMode {
             request.key().as_str(),
             "tool:run_code" | "tool:delegate" | "host:rlm.job_start" | "host:rlm.job_cancel"
         );
+        // Auto's routine besides code, as Claude Code's auto mode: a clean web call, and a
+        // lockfile's protected-path card. A tainted web call comes from `taint::guard` as a
+        // card no grant covers (not groupable): it keeps that card. A rule asking every
+        // write gives a groupable card: Auto keeps it, as for any other path.
+        let routine = match request.key().as_str() {
+            "host:fs.write" => {
+                !evaluation.groupable
+                    && request
+                        .input
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .is_some_and(auto_written)
+            }
+            _ => {
+                request.kind == RequestKind::HostCall
+                    && crate::harness::is_web_method(&request.name)
+                    && evaluation.groupable
+            }
+        };
         // A worker runs in this same mode, with its own cards: Auto starts it as it runs code.
         // A plan's card covers its tasks: they start without one, as their dependencies end.
         let lifted = evaluation.rule == Rule::Ask
             && match self {
                 Self::Ask => false,
                 Self::Plan => confined,
-                Self::Auto => confined || worker,
+                Self::Auto => confined || worker || routine,
                 Self::Full => true,
             };
         if lifted {
@@ -384,6 +403,19 @@ pub const HOST_METHODS: &[&str] = &[
 /// a rule refuses them: what goes out with a credential the model never saw.
 pub const ALWAYS_ASKED: &[&str] = &["host:secret.call"];
 
+/// Protected paths Auto writes without a card, from the host and from its kernel: the
+/// lockfiles a package manager rewrites as routine. Ask keeps a card for each write.
+pub const AUTO_WRITTEN: &[&str] = &["Cargo.lock", "bun.lock"];
+
+/// Whether `path` (`a/b` style, relative to the task's folder) is one of [`AUTO_WRITTEN`],
+/// compared as a protected path is.
+fn auto_written(path: &str) -> bool {
+    !path.contains('/')
+        && AUTO_WRITTEN
+            .iter()
+            .any(|name| protected_component_eq(path, name))
+}
+
 impl Default for Policy {
     fn default() -> Self {
         Self {
@@ -477,10 +509,13 @@ impl Policy {
     /// kernel: without it, `open()` or a subprocess would write them with no card.
     /// A path that is not `a/b` style matches no request in [`Policy::evaluate`]
     /// either: it protects nothing, and is left out rather than joined to `worktree`.
-    pub fn write_protected(&self, worktree: &Path) -> Vec<PathBuf> {
+    /// In Auto, the lockfiles stay writable: `cargo` or `bun` in a cell updates them, as
+    /// `termorcharness.write_file` does without a card ([`AUTO_WRITTEN`]).
+    pub fn write_protected(&self, worktree: &Path, mode: PermissionMode) -> Vec<PathBuf> {
         self.protected_paths
             .iter()
             .filter(|path| validate_relative_path(path).is_ok())
+            .filter(|path| mode != PermissionMode::Auto || !auto_written(path))
             .map(|path| worktree.join(path))
             .collect()
     }
@@ -641,7 +676,7 @@ mod tests {
         assert_eq!(rule(PermissionMode::Ask, &lockfile), Rule::Ask);
 
         assert_eq!(rule(PermissionMode::Auto, &run_code), Rule::Allow);
-        assert_eq!(rule(PermissionMode::Auto, &lockfile), Rule::Ask);
+        assert_eq!(rule(PermissionMode::Auto, &lockfile), Rule::Allow);
         assert_eq!(rule(PermissionMode::Auto, &mcp), Rule::Ask);
 
         assert_eq!(rule(PermissionMode::Full, &run_code), Rule::Allow);
@@ -656,6 +691,89 @@ mod tests {
         ] {
             assert_eq!(rule(mode, &git), Rule::Deny);
         }
+    }
+
+    #[test]
+    fn auto_runs_a_clean_web_call_without_a_card_but_keeps_a_refusal() {
+        let policy = Policy::default();
+        let rule = |policy: &Policy, mode: PermissionMode, request: &PermissionRequest| {
+            mode.apply(request, policy.evaluate(request)).rule
+        };
+        for request in [
+            host("web.search", json!({ "query": "news" })),
+            host("web.fetch", json!({ "url": "https://example.test/" })),
+        ] {
+            assert_eq!(rule(&policy, PermissionMode::Auto, &request), Rule::Allow);
+            assert_eq!(rule(&policy, PermissionMode::Ask, &request), Rule::Ask);
+            assert_eq!(rule(&policy, PermissionMode::Plan, &request), Rule::Deny);
+            assert_eq!(rule(&policy, PermissionMode::Full, &request), Rule::Allow);
+            let mut closed = Policy::default();
+            closed.rules.insert(request.key(), Rule::Deny);
+            assert_eq!(rule(&closed, PermissionMode::Auto, &request), Rule::Deny);
+        }
+    }
+
+    #[test]
+    fn auto_writes_the_lockfiles_without_a_card_and_ask_still_asks() {
+        let policy = Policy::default();
+        let rule = |mode: PermissionMode, path: &str| {
+            let request = host("fs.write", json!({ "path": path }));
+            mode.apply(&request, policy.evaluate(&request)).rule
+        };
+        for lockfile in ["Cargo.lock", "bun.lock", "CARGO.LOCK"] {
+            assert_eq!(
+                rule(PermissionMode::Auto, lockfile),
+                Rule::Allow,
+                "{lockfile}"
+            );
+            assert_eq!(rule(PermissionMode::Ask, lockfile), Rule::Ask, "{lockfile}");
+            assert_eq!(
+                rule(PermissionMode::Plan, lockfile),
+                Rule::Deny,
+                "{lockfile}"
+            );
+        }
+        // The other protected paths, the skill folder and `.git` keep their decision.
+        for (path, expected) in [
+            (".env", Rule::Ask),
+            (".github/workflows/ci.yml", Rule::Ask),
+            (".claude/skills/x/SKILL.md", Rule::Ask),
+            (".git/config", Rule::Deny),
+        ] {
+            assert_eq!(rule(PermissionMode::Auto, path), expected, "{path}");
+            assert_eq!(rule(PermissionMode::Ask, path), expected, "{path}");
+        }
+        // Lockfiles out of the protected paths: a rule asking every write is not lifted.
+        let mut asking = Policy {
+            protected_paths: vec![".env".into()],
+            ..Policy::default()
+        };
+        asking.rules.insert("host:fs.write".into(), Rule::Ask);
+        let request = host("fs.write", json!({ "path": "Cargo.lock" }));
+        assert_eq!(
+            PermissionMode::Auto
+                .apply(&request, asking.evaluate(&request))
+                .rule,
+            Rule::Ask
+        );
+    }
+
+    #[test]
+    fn the_kernel_writes_the_lockfiles_only_in_auto() {
+        let policy = Policy::default();
+        let worktree = Path::new("wt");
+        let all = [".env", ".github", "Cargo.lock", "bun.lock"].map(|p| worktree.join(p));
+        for mode in [
+            PermissionMode::Plan,
+            PermissionMode::Ask,
+            PermissionMode::Full,
+        ] {
+            assert_eq!(policy.write_protected(worktree, mode), all, "{mode:?}");
+        }
+        assert_eq!(
+            policy.write_protected(worktree, PermissionMode::Auto),
+            [".env", ".github"].map(|p| worktree.join(p))
+        );
     }
 
     #[test]
@@ -704,12 +822,12 @@ mod tests {
         policy.protected_paths.push("/etc".into());
         let worktree = Path::new("wt");
         assert_eq!(
-            policy.write_protected(worktree),
+            policy.write_protected(worktree, PermissionMode::Ask),
             [".env", ".github", "Cargo.lock", "bun.lock"].map(|p| worktree.join(p))
         );
         // `.git` has its own rule of fixed names in the profile, not a protected path.
         assert!(!policy
-            .write_protected(worktree)
+            .write_protected(worktree, PermissionMode::Ask)
             .iter()
             .any(|p| p.ends_with(".git")));
         assert!(policy.protects_git());
