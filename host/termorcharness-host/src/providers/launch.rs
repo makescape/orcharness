@@ -25,8 +25,9 @@ pub struct Bound {
     pub entry: Instance,
     /// Its own home, for an instance that is not an account of the engine's book.
     pub home: Option<PathBuf>,
-    /// Bound by default, nothing named: its default account may run on the CLI's login
-    /// while it has none of its own (`EngineIdentity::cli_fallback`).
+    /// The engine's main instance on its default account, named or not: it may run on
+    /// the CLI's login while that account has none of its own
+    /// (`EngineIdentity::cli_fallback`).
     pub cli_fallback: bool,
 }
 
@@ -178,12 +179,17 @@ pub(super) fn bind_entry(
     if home.is_none() {
         engine.require_account(data_dir, &account)?;
     }
+    // As Codex's default account does: the main instance, whether the window named it
+    // or not, borrows the CLI's login while its own folder has none (its own login always
+    // comes first, `ClaudeConfig::on_cli_login`). Any other instance never does.
+    let cli_fallback =
+        id == InstanceId::default_of(engine.id()) && account.is_default() && home.is_none();
     Ok(Bound {
         id,
         account,
         entry,
         home,
-        cli_fallback: false,
+        cli_fallback,
     })
 }
 
@@ -194,11 +200,7 @@ pub fn bind_default(data_dir: &Path, engine: EngineChoice) -> Result<Bound, Stri
     let book = store::load(data_dir)?;
     let id = InstanceId::default_of(engine.id());
     let entry = entry_of(&book, engine, &id)?;
-    let bound = bind_entry(data_dir, engine, id, entry)?;
-    Ok(Bound {
-        cli_fallback: bound.account.is_default() && bound.home.is_none(),
-        ..bound
-    })
+    bind_entry(data_dir, engine, id, entry)
 }
 
 impl HarnessHost {
@@ -338,12 +340,19 @@ mod tests {
         EngineChoice::parse("claude").unwrap()
     }
 
-    /// Only a binding where nothing was named may run the default account on the CLI's
-    /// login; an instance or an account named, the default one included, never does.
+    /// The main instance on the default account may run on the CLI's login, down to the
+    /// configuration its engine starts with, whether the window named it (as it always
+    /// does), a client named its account or nothing was named (a sub-agent on another
+    /// engine). Another account's instance, an API key or an OpenRouter gateway never does.
     #[test]
-    fn only_an_unnamed_default_binding_falls_back_on_the_cli_login() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = HarnessHost::open(dir.path().to_path_buf());
+    fn only_the_main_instance_named_or_not_falls_back_on_the_cli_login() {
+        let (dir, host, key) = host_with_key();
+        let on_cli = |bound: &Bound| {
+            let (identity, _) = bound.identity(dir.path()).unwrap();
+            let config = crate::engines::claude_identity_config(dir.path(), &identity).unwrap();
+            assert_eq!(identity.cli_fallback, config.cli_fallback.is_some());
+            config.on_cli_login().is_some()
+        };
         let named = host
             .bind_instance(
                 claude(),
@@ -355,9 +364,38 @@ mod tests {
             .bind_instance(claude(), None, &AccountId::default())
             .unwrap();
         let unnamed = bind_default(dir.path(), claude()).unwrap();
-        let fallback = |bound: &Bound| bound.identity(dir.path()).unwrap().0.cli_fallback;
-        assert!(!fallback(&named) && !fallback(&by_account));
-        assert!(fallback(&unnamed));
+        assert!(on_cli(&named) && on_cli(&by_account) && on_cli(&unnamed));
+
+        let work = termorcharness_engine_claude::accounts::create(dir.path(), "Travail").unwrap();
+        let work = AccountId::parse(&work.id).unwrap();
+        let other = host
+            .bind_instance(
+                claude(),
+                Some(&crate::providers::instance_of(claude(), &work)),
+                &AccountId::default(),
+            )
+            .unwrap();
+        assert_eq!(other.account, work);
+        let by_other_account = host.bind_instance(claude(), None, &work).unwrap();
+        let api_key = host
+            .bind_instance(claude(), Some(&key), &AccountId::default())
+            .unwrap();
+        let openrouter = host
+            .add_provider_instance(InstanceAdd {
+                driver: "claude".into(),
+                label: "OpenRouter".into(),
+                auth: AuthMethod::ApiKey,
+                endpoint: Some(crate::providers::Endpoint::Openrouter),
+                api_key: Some("sk-or-v1-launch-0123456789abcdef".into()),
+            })
+            .unwrap()
+            .id;
+        let gateway = host
+            .bind_instance(claude(), Some(&openrouter), &AccountId::default())
+            .unwrap();
+        for bound in [other, by_other_account, api_key, gateway] {
+            assert!(!on_cli(&bound), "{}", bound.id);
+        }
     }
 
     #[test]

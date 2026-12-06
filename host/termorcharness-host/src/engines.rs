@@ -86,9 +86,9 @@ pub struct EngineIdentity {
     /// Where an instance billed to the API sends its requests; `None`: its account's
     /// provider, or the engine's direct API.
     pub endpoint: Option<crate::providers::Endpoint>,
-    /// The default account may run on the CLI's login while it has none of its own:
-    /// only when nobody named it (a sub-agent on another engine), never for an instance
-    /// or an account the window or a client chose.
+    /// The default account may run on the CLI's login while it has none of its own: on
+    /// the engine's main instance, named or not (`providers::Bound::cli_fallback`), never
+    /// on another instance or account the window or a client chose.
     pub cli_fallback: bool,
 }
 
@@ -943,7 +943,7 @@ fn codex_identity_config(
 
 /// Claude Code as `identity` runs it: an instance's own home (`CLAUDE_CONFIG_DIR`) with
 /// its key, else one of its accounts, refused when gone.
-fn claude_identity_config(
+pub(crate) fn claude_identity_config(
     data_dir: &Path,
     identity: &EngineIdentity,
 ) -> Result<ClaudeConfig, String> {
@@ -1153,7 +1153,7 @@ impl Agents {
                 bound.id
             ));
         }
-        // Nothing named for it: its default account may run on the CLI's login.
+        // Its main instance: its default account may run on the CLI's login.
         Ok(EngineIdentity {
             cli_fallback: bound.cli_fallback,
             ..EngineIdentity::account(bound.account)
@@ -1475,9 +1475,9 @@ mod tests {
         assert_eq!(agents.identity_for(claude).unwrap().account, work);
     }
 
-    /// A Claude sub-agent of a Codex task runs on Claude's default account, nothing named:
-    /// down to the configuration its engine starts with, it may run on the CLI's login.
-    /// The task's own engine keeps the task's identity, which named its account.
+    /// A Claude sub-agent of a Codex task runs on Claude's main instance: down to the
+    /// configuration its engine starts with, it may run on the CLI's login. The task's own
+    /// engine keeps the task's identity exactly, here one that does not allow it.
     #[test]
     fn a_claude_sub_agent_of_another_engine_may_run_on_the_cli_login() {
         let dir = tempfile::tempdir().unwrap();

@@ -557,8 +557,10 @@ impl Options {
         if let Some(home) = &self.claude_home {
             config.config_dir = home.clone();
         }
-        // An account or a home the user named is never replaced by the CLI's login.
-        if self.account.is_some() || self.claude_home.is_some() {
+        // The default account, named or not, runs on the CLI's login while it has none of
+        // its own, as the window's main instance and Codex's runs do (`for_account` keeps
+        // that for the default account alone). A home the user named never does.
+        if self.claude_home.is_some() {
             config.cli_fallback = None;
         }
         config.model = self.claude_model.clone();
@@ -972,6 +974,29 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Options, String> {
         parse_from(args.iter().map(|a| a.to_string()))
+    }
+
+    /// A run on the default account, `--account default` or nothing, may borrow the CLI's
+    /// login while that account has none; another account, the CLI's own or a home named
+    /// never falls back on it.
+    #[test]
+    fn only_the_default_account_of_a_run_falls_back_on_the_cli_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_str().unwrap();
+        let home = dir.path().join("home");
+        let home = home.to_str().unwrap();
+        for (asked, expected) in [
+            (&[][..], true),
+            (&["--account", "default"][..], true),
+            (&["--account", "travail-1"][..], false),
+            (&["--account", "cli"][..], false),
+            (&["--claude-home", home][..], false),
+        ] {
+            let mut args = vec!["--data", data, "run"];
+            args.extend_from_slice(asked);
+            let config = parse(&args).unwrap().claude().unwrap();
+            assert_eq!(config.on_cli_login().is_some(), expected, "{asked:?}");
+        }
     }
 
     /// A bench secret file, in a directory of its own.

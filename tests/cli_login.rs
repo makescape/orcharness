@@ -159,8 +159,11 @@ fn an_expired_claude_code_login_is_not_announced_and_a_sign_in_follows() {
     assert!(machine.outside("login-ran"));
 }
 
+/// `login --account default` signs termorcharness's own account in even while the Claude
+/// Code login would serve, as Codex's does; a run on that account still borrows the CLI's
+/// login while it has none of its own (`Options::claude`).
 #[test]
-fn a_named_default_account_never_runs_on_the_claude_code_login() {
+fn a_named_default_account_signs_claude_in_beside_the_claude_code_login() {
     if !sandbox_or_skip() {
         return;
     }

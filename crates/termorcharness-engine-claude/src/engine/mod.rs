@@ -111,7 +111,7 @@ fn client_uuid() -> String {
 const CLI_NOT_LOGGED_IN: &str =
     "le Claude Code de la machine n’est plus connecté : `claude auth login` dans un terminal, ou choisis un autre compte";
 const NOT_LOGGED_IN: &str =
-    "aucun compte Claude connecté : se connecter dans Forfait et usage, ou lancer `termorcharness login --engine claude`";
+    "aucun compte Claude connecté : connecter Claude Code sur cette machine (`claude auth login`), se connecter dans Forfait et usage, ou lancer `termorcharness login --engine claude`";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClaudePermissionMode {

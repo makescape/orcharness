@@ -80,9 +80,14 @@ nothing changes (keychain, Seatbelt grant above). The SSH machine (`host`) runs 
 The **default account falls back on the CLI login** while it has none of its own, as Codex's does (`cli_fallback`,
 `ClaudeConfig::on_cli_login`, 02/12/2026, as t3code and Synara detect an existing login): when `claude auth status`
 says `claude-home` is signed out and the CLI's Claude Code is signed in, the engine starts on the CLI account instead.
-Only when nobody named an account: the CLI without `--account`, and in the host a default binding nothing named (a
-sub-agent on another engine, `Bound::cli_fallback`). An account or instance the user or the window chose, the main one
-included, never falls back. The listing already leaves a signed-out default account out beside the CLI account
+The default account's own login always comes first and is never replaced by the CLI's. The rule is Codex's (its default
+account runs on `codex-home`, else the CLI's login, whoever named it): in the host the main instance (`claude`, the
+default account), whether the window names it (it always does) or a client its account or nothing is named (a
+sub-agent on another engine), sets `Bound::cli_fallback` (`bind_entry`, 06/12/2026; from 02/12 it was set only when
+nothing was named, so no session of the window ever fell back and a machine signed in only through Claude Code was
+refused with `NOT_LOGGED_IN`); the CLI's runs, with or without `--account default`. Another account's instance, an
+API key, an OpenRouter gateway or a home named with `--claude-home` never falls back. With neither signed in the start
+is refused with `NOT_LOGGED_IN`, which names `claude auth login` beside termorcharness's own sign-in. The listing already leaves a signed-out default account out beside the CLI account
 (`shown`), which is then the first one. `termorcharness login --engine claude` without `--account` says "Déjà connecté
 via Claude Code" instead of starting a sign-in, only once the start path's own check passes (`cli_login_usable`: the
 token readable and fresh, or renewed by the CLI); otherwise it says why and signs in termorcharness's own account

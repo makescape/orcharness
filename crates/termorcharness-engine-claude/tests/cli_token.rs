@@ -51,7 +51,8 @@ fn credentials(access: &str, expires_in: Duration, minus: bool) -> String {
 }
 
 /// A fake Claude Code: `auth status --json` signed in on the CLI's configuration (no
-/// `CLAUDE_CONFIG_DIR`) or with a token, signed out in a folder without one; `auth status
+/// `CLAUDE_CONFIG_DIR`) unless `$HOME/cli-signed-out` exists, or with a token, in a folder
+/// signed in of its own (`signed-in` there) as `own@example.test`, else signed out; `auth status
 /// --text` renews the CLI's credentials as `$HOME/renew-mode` says (`none`: fails, the
 /// renewed token on its stderr; `loud`: renews, prints, yet exits 1; `silent`: renews and
 /// prints nothing), and says where it ran; `crash` writes its token on
@@ -63,7 +64,10 @@ fn fake(dir: &Path) -> PathBuf {
         r#"#!/bin/sh
 case "$1 $2 $3" in
 "auth status --json")
-  if [ -n "$CLAUDE_CONFIG_DIR" ] && [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+  if [ -n "$CLAUDE_CONFIG_DIR" ] && [ -e "$CLAUDE_CONFIG_DIR/signed-in" ]; then
+    echo '{{"loggedIn": true, "authMethod": "claude.ai", "email": "own@example.test", "subscriptionType": "pro"}}'; exit 0
+  fi
+  if {{ [ -n "$CLAUDE_CONFIG_DIR" ] && [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; }} || {{ [ -z "$CLAUDE_CONFIG_DIR" ] && [ -e "$HOME/cli-signed-out" ]; }}; then
     echo '{{"loggedIn": false, "authMethod": "none"}}'; exit 1
   fi
   echo '{{"loggedIn": true, "authMethod": "claude.ai", "email": "cli@example.test", "subscriptionType": "max"}}' ;;
@@ -99,7 +103,7 @@ impl Setup {
         let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         termorcharness_sandbox::testing::backend_or_skip()?;
         let home = home();
-        for leftover in ["renewals", "renew-mode"] {
+        for leftover in ["renewals", "renew-mode", "cli-signed-out"] {
             let _ = std::fs::remove_file(home.join(leftover));
         }
         std::fs::write(
@@ -256,7 +260,7 @@ fn the_default_account_without_a_login_runs_on_the_signed_in_cli() {
     config.request_timeout = setup.config.request_timeout;
     let engine = ClaudeEngine::connect(config.clone(), Duration::from_secs(5)).unwrap();
     assert_eq!(engine.account.email.as_deref(), Some("cli@example.test"));
-    // The default account named by the user never falls back either.
+    // Without a fallback (a home the user named) it never falls back either.
     let mut named = config.clone();
     named.cli_fallback = None;
     assert!(ClaudeEngine::connect(named, Duration::from_secs(5)).is_err());
@@ -267,6 +271,34 @@ fn the_default_account_without_a_login_runs_on_the_signed_in_cli() {
     work.sandbox = config.sandbox.clone();
     assert!(work.on_cli_login().is_none());
     assert!(ClaudeEngine::connect(work, Duration::from_secs(5)).is_err());
+}
+
+/// The default account's own login always comes first, the CLI's signed in or not; with
+/// neither signed in, the start is refused and says how to sign either in.
+#[test]
+fn the_default_account_keeps_its_own_login_and_nothing_signed_in_is_refused() {
+    let Some(setup) = Setup::new("fake-access-1", Duration::from_secs(3600), false) else {
+        return;
+    };
+    let data = setup.dir.path().join("data");
+    let mut config = ClaudeConfig::isolated(&data);
+    config.program = setup.config.program.clone();
+    config.sandbox = setup.config.sandbox.clone();
+    config.request_timeout = setup.config.request_timeout;
+    std::fs::write(home().join("cli-signed-out"), "").unwrap();
+    let refused = match ClaudeEngine::connect(config.clone(), Duration::from_secs(5)) {
+        Ok(_) => panic!("started with nothing signed in"),
+        Err(error) => error.0,
+    };
+    assert!(
+        refused.contains("aucun compte Claude connecté") && refused.contains("claude auth login"),
+        "{refused}"
+    );
+    std::fs::remove_file(home().join("cli-signed-out")).unwrap();
+    std::fs::create_dir_all(&config.config_dir).unwrap();
+    std::fs::write(config.config_dir.join("signed-in"), "").unwrap();
+    let engine = ClaudeEngine::connect(config, Duration::from_secs(5)).unwrap();
+    assert_eq!(engine.account.email.as_deref(), Some("own@example.test"));
 }
 
 /// The CLI's credentials with the scopes given (`None`: an entry without the field).
