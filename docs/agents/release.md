@@ -5,7 +5,7 @@ desktop app (`docs/codeharness-release.md` in the Codescape repository).
 
 ## Version and tags
 
-There is one version, `version` in `[workspace.package]` of the root `Cargo.toml` (0.2.11 today). Every crate takes it
+There is one version, `version` in `[workspace.package]` of the root `Cargo.toml` (0.2.12 today). Every crate takes it
 (`version.workspace = true`); it is read as `termorcharness_core::VERSION`, journaled in each `task.created`
 (`termorcharnessVersion`) and returned by `GET /v1/health`. The Claude SDK bridge reads the same field when it is built
 (`claude-sdk/scripts/build.ts`) and writes it as `harnessVersion` in `claude-sdk/dist/manifest.json`.
@@ -17,7 +17,7 @@ report the same id.
 
 Release tags are `vX.Y.Z` on the source commit of that version (`v0.2.0`, `v0.2.1` and `v0.2.2` exist; 0.2.3, the first with a Windows package, and 0.2.4, since 30/11/2026; 0.2.5 is cut from `fe5039b` on the branch `release/0.2.5`, apart from the work then on `main`;
 0.2.6, 05/12/2026, from `main`, carries the Plan mode fix for Claude Code, DEV-TOAUTH-14; 0.2.7, the same day, lets Auto run clean web calls,
-lockfile writes and read-only MCP tools without a card; 0.2.8, the same day, makes the Plan note ask for a complete, grounded plan; 0.2.9, the same day, relays the engines' native questions and plans to the client; 0.2.10, the same day, asks questions before the plan, titles `run_code` cells and streams Claude's plan; 0.2.11, the same day, adds turn undo, compaction on demand, session titles, full approval cards, project rules, steering and a user shell). Bump the workspace
+lockfile writes and read-only MCP tools without a card; 0.2.8, the same day, makes the Plan note ask for a complete, grounded plan; 0.2.9, the same day, relays the engines' native questions and plans to the client; 0.2.10, the same day, asks questions before the plan, titles `run_code` cells and streams Claude's plan; 0.2.11, the same day, adds turn undo, compaction on demand, session titles, full approval cards, project rules, steering and a user shell; 0.2.12, 06/12/2026, opens a folder that holds a worktree task's repository by protecting that repository instead of refusing the folder). Bump the workspace
 version for every distinct stable build.
 
 This repository defines no data compatibility floor. The floor that refuses a downgrade onto newer data
