@@ -473,10 +473,9 @@ impl Options {
     }
 
     /// The compatibility manifest the app would use with the data directory of `--data`,
-    /// read offline (`termorcharness_core::compat::offline`): the cache termorcharness-host keeps there,
-    /// which restricts the embedded manifest and never widens it, and this machine's local
-    /// contract results. Without `--data`, the embedded manifest alone, as before. What it
-    /// ignored (a damaged cache…) is said on stderr, once.
+    /// read offline (`termorcharness_core::compat::offline`): the embedded manifest with this
+    /// machine's local contract results. Without `--data`, the embedded manifest alone, as
+    /// before. What it ignored (a damaged validation file…) is said on stderr, once.
     pub fn compat(&self) -> Offline {
         static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
         let offline = termorcharness_core::compat::offline(self.data.as_deref(), contract_digest);
@@ -815,11 +814,11 @@ impl Options {
 mod tests {
     use super::*;
 
-    /// The CLI reads the app's word offline from `--data` alone: the cache restricts, and a
-    /// local result counts when its digest is this build's adapter of the same engine.
+    /// The CLI reads the app's word offline from `--data` alone: a local result counts when
+    /// its digest is this build's adapter of the same engine, and the compatibility cache
+    /// older builds kept there is not read.
     #[test]
     fn the_cli_weighs_programs_with_the_manifest_of_its_data_directory_only() {
-        use termorcharness_core::compat::cache::{CacheFile, CACHE_FILE};
         use termorcharness_core::compat::validation::{platform, Validation, FILE};
         use termorcharness_core::compat::Status;
         let status = |options: &Options, engine: &str, version: &str| {
@@ -830,17 +829,10 @@ mod tests {
                 .status
         };
         let dir = tempfile::tempdir().unwrap();
-        let cache = CacheFile {
-            checked_at_ms: 1,
-            manifest: Some(serde_json::json!({ "version": 2, "compatibility": [
-                { "engine": "codex", "termorcharnessRange": ">=0.0.0",
-                  "ranges": [{ "range": "=0.170.0", "status": "unsupported" }] }] })),
-        };
-        std::fs::write(
-            dir.path().join(CACHE_FILE),
-            serde_json::to_vec(&cache).unwrap(),
-        )
-        .unwrap();
+        let stale = serde_json::json!({ "checkedAtMs": 1, "manifest": { "version": 2, "compatibility": [
+            { "engine": "codex", "termorcharnessRange": ">=0.0.0",
+              "ranges": [{ "range": "=0.170.0", "status": "unsupported" }] }] } });
+        std::fs::write(dir.path().join("compat-manifest.json"), stale.to_string()).unwrap();
         let validation = |engine: &str, version: &str, contract: String| Validation {
             engine: engine.into(),
             version: version.into(),
@@ -862,13 +854,13 @@ mod tests {
             data: Some(dir.path().to_path_buf()),
             ..Options::default()
         };
-        assert!(given.compat().cached);
-        assert_eq!(status(&given, "codex", "0.170.0"), Status::Unsupported);
+        assert!(given.compat().ignored.is_empty());
+        assert_eq!(status(&given, "codex", "0.170.0"), Status::Unknown);
         assert_eq!(status(&given, "opencode", "2.2.9"), Status::Supported);
         assert_eq!(status(&given, "codex", "0.171.0"), Status::Unknown);
         // Without `--data`: the embedded manifest alone, as before.
         let default = Options::default().compat();
-        assert!(!default.cached && default.ignored.is_empty());
+        assert!(default.ignored.is_empty());
         assert_eq!(
             default.manifest,
             termorcharness_core::compat::Manifest::embedded()

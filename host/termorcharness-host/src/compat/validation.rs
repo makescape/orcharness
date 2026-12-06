@@ -1,4 +1,4 @@
-//! Local, model-free contract results. Remote manifests can revoke them, never create them.
+//! Local, model-free contract results. A manifest can revoke them, never create them.
 //! Reading and matching them is `termorcharness_core::compat::validation`'s, shared with the CLI;
 //! here, what records one after its suite ran ([`runner`], which needs cargo).
 use super::{Current, Manifest};
@@ -111,7 +111,7 @@ pub(super) fn apply(mut current: Current, data_dir: &Path) -> Current {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compat::{Origin, Status, CACHE_FILE};
+    use crate::compat::{Origin, Status};
 
     #[test]
     fn engines_are_independent_and_legacy_results_are_codex_only() {
@@ -210,7 +210,7 @@ mod tests {
             Status::Unknown
         );
         save(dir.path(), result("0.167.0".into()).unwrap()).unwrap();
-        // No restart or online refresh is needed after recording a result.
+        // No restart is needed after recording a result.
         let current = crate::compat::current(dir.path());
         assert_eq!(
             current
@@ -248,7 +248,7 @@ mod tests {
             injected.resolve("codex", "Codex", Some("0.167.0")).status,
             Status::Unknown
         );
-        // A remote revocation always wins, including over a previously successful result.
+        // A manifest's revocation always wins, including over a previously successful result.
         for status in [Status::Broken, Status::Unsupported, Status::Graceful] {
             let mut revoked = Manifest::embedded();
             revoked.compatibility[0].ranges.insert(
@@ -261,7 +261,7 @@ mod tests {
             let revoked = apply(
                 Current {
                     manifest: Arc::new(revoked),
-                    origin: Origin::Online,
+                    origin: Origin::Embedded,
                 },
                 dir.path(),
             );
@@ -273,7 +273,8 @@ mod tests {
                 status
             );
         }
-        assert!(!dir.path().join(CACHE_FILE).exists());
+        // Nothing writes the cache older builds kept.
+        assert!(!dir.path().join("compat-manifest.json").exists());
     }
 
     #[test]

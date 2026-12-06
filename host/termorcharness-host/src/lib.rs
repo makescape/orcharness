@@ -215,11 +215,6 @@ impl HarnessHost {
         if let Err(error) = Self::start_api(&api_data_dir, &reset) {
             eprintln!("[termorcharness] API locale non démarrée : {error}");
         }
-        // The compatibility manifest online, when an address is set: nothing waits for it.
-        let path = data_dir.clone();
-        reset.spawn("termorcharness-compat", move |_| {
-            compat::refresh(&path);
-        })?;
         model_catalog::start_managed(&data_dir, &reset)?;
         // Experimental `sandbox.windows_guard`, never executed: the known preconditions of
         // the AppContainer backend that this machine does not meet, read once and written to

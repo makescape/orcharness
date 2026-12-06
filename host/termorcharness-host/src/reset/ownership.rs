@@ -61,6 +61,8 @@ const ENTRIES: &[&str] = &[
     "worker-projects.json",
     "schedules-state.json",
     "schedules-state.json.illisible",
+    // The compatibility manifest cached by builds that read it online, until 0.2.12:
+    // no longer read, still removed by a reset.
     "compat-manifest.json",
     "compat-validations.json",
     "compat-validations.lock",

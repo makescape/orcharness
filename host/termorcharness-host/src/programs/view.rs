@@ -97,12 +97,11 @@ impl EngineMaintenance {
 }
 
 impl HarnessHost {
-    /// The program of `engine` on this machine, after reading the manifest online if an
-    /// address is set and an hour went by (4 s at most).
+    /// The program of `engine` on this machine.
     pub fn engine_maintenance(&self, engine: EngineChoice) -> Result<EngineMaintenance, String> {
         let engine = engine.runtime();
         let ready = self.ready_ref()?;
-        let manifest = compat::refresh(&ready.data_dir);
+        let manifest = compat::current(&ready.data_dir);
         let mut choice = engine.program_rechecked(&ready.data_dir).ok_or_else(|| {
             format!(
                 "{} n’a pas de programme qu’termorcharness lise",
@@ -121,7 +120,7 @@ impl HarnessHost {
         Ok(view)
     }
 
-    /// Refresh local discovery without waiting for published-version or manifest requests.
+    /// Refresh local discovery without waiting for published-version requests.
     /// Explicit refresh also rereads the login shell when an older CLI is still available.
     pub(crate) fn refresh_engine_program(
         &self,
@@ -132,12 +131,6 @@ impl HarnessHost {
         let data_dir = &ready.data_dir;
         if reload_path {
             termorcharness_platform::shell_path::refresh_login_path();
-        }
-        let refresh_data = data_dir.clone();
-        if let Err(error) = ready.reset.spawn("termorcharness-compat", move |_| {
-            compat::refresh(&refresh_data);
-        }) {
-            eprintln!("[termorcharness] manifeste de compatibilité non relu : {error}");
         }
         let engine = engine.runtime();
         let manifest = compat::current(data_dir);

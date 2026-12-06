@@ -5,38 +5,43 @@
 //! `termorcharness_core::compat`'s, shared with the CLI and the bench; the choice of a program
 //! (`programs/`) and the window only read [`Compatibility`].
 //!
-//! One manifest is embedded ([`EMBEDDED`]), holding only what a contract test checked. A
-//! newer one may be read online ([`online`], the only part that needs the network): HTTPS
-//! only, at most once an hour, kept in `compat-manifest.json` of the data directory; one
-//! that does not read, or whose `version` is lower than the one known, is ignored. It is
-//! published in the public repository makescape/termorcharness-compat ([`PUBLISHED_URL`]);
-//! `TERMORCHARNESS_COMPAT_URL` sets another address, or `off` none, and without one nothing is
-//! requested.
+//! The manifest in use is the embedded one ([`EMBEDDED`]), holding only what a contract test
+//! checked, with this machine's local contract results ([`validation`]). Nothing is read
+//! online: the manifest once fetched from makescape/termorcharness-compat never differed
+//! from the embedded one, and that repository is gone (06/12/2026). A
+//! `compat-manifest.json` an older build cached in the data directory is not read.
 pub mod contracts;
-mod online;
 pub mod validation;
 /// Read by termorcharness-core, whose rule of which version runs (`engine_program`) compares with it.
 pub use termorcharness_core::semver;
 
-pub use online::{current, refresh, refresh_in_background, Current, Origin, CACHE_FILE};
-
 pub use termorcharness_core::compat::{
     Compatibility, Manifest, Policy, RangeStatus, Status, EMBEDDED,
 };
+pub use termorcharness_rpc::programs::Origin;
 
-/// Where the manifest is published: the public repository makescape/termorcharness-compat (decided
-/// on 08/11/2026, termorcharness's own repository being private).
-pub const PUBLISHED_URL: &str =
-    "https://raw.githubusercontent.com/makescape/termorcharness-compat/main/manifest.json";
-/// The address read online: the published one, never in the tests of this crate, which
-/// reach no network.
-pub const COMPAT_URL: Option<&str> = if cfg!(test) {
-    None
-} else {
-    Some(PUBLISHED_URL)
-};
-/// Overrides [`COMPAT_URL`]: an `https://` address, or `off` for none.
-pub const URL_ENV: &str = "TERMORCHARNESS_COMPAT_URL";
+use std::path::Path;
+use std::sync::Arc;
+
+/// The manifest in use on a machine.
+#[derive(Debug, Clone)]
+pub struct Current {
+    pub manifest: Arc<Manifest>,
+    /// Always [`Origin::Embedded`]: the RPC contract keeps its other values.
+    pub origin: Origin,
+}
+
+/// The manifest in use: the embedded one with the local contract results of `data_dir`,
+/// read afresh each time (a result recorded meanwhile counts without a restart).
+pub fn current(data_dir: &Path) -> Current {
+    validation::apply(
+        Current {
+            manifest: Arc::new(Manifest::embedded()),
+            origin: Origin::Embedded,
+        },
+        data_dir,
+    )
+}
 
 /// [`Compatibility`] as the window reads it (`termorcharness_rpc::programs`).
 pub fn wire(compatibility: &Compatibility) -> termorcharness_rpc::programs::Compatibility {
@@ -82,10 +87,11 @@ mod tests {
         }
     }
 
-    /// A manifest read online may break a version, never vouch for one this build did not
-    /// check: termorcharness's isolation of Codex and OpenCode was measured on the embedded ones.
+    /// A manifest other than the embedded one may break a version, never vouch for one this
+    /// build did not check: termorcharness's isolation of Codex and OpenCode was measured on
+    /// the embedded ones.
     #[test]
-    fn an_online_manifest_narrows_and_never_widens() {
+    fn another_manifest_narrows_and_never_widens() {
         let online = Manifest::parse(
             br#"{"version": 99, "compatibility": [
                 {"engine": "opencode", "termorcharnessRange": ">=0.0.0", "ranges": [

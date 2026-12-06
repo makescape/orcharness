@@ -2,15 +2,15 @@
 //! (`providerCompatibility.ts`, `model-manifest.json` of pingdotgg/t3code): for each engine
 //! and range of termorcharness versions, which program versions are `supported`, `graceful`,
 //! `unsupported` or `broken`; any other is `unknown`. The only owner of what a manifest
-//! says of a version, offline: termorcharness-host (`compat/`, which adds the online refresh and
-//! writes the cache) and the CLI and the bench ([`offline`]) read it with the same code.
+//! says of a version: termorcharness-host (`compat/`) and the CLI and the bench ([`offline`])
+//! read it with the same code.
 //!
-//! One manifest is embedded ([`EMBEDDED`]), holding only what a contract test checked. A
-//! newer one, read online by termorcharness-host, is kept in [`cache::CACHE_FILE`] of the data
-//! directory; one that does not read, or whose `version` is out of [`cache::acceptable`],
-//! is ignored. It restricts, never widens ([`Manifest::resolve`]). Local contract results
-//! ([`validation`]) make an exact version `supported` on one machine.
-pub mod cache;
+//! One manifest is embedded ([`EMBEDDED`]), holding only what a contract test checked; it
+//! is the only one in use. Nothing is read online any more (06/12/2026), and the
+//! `compat-manifest.json` that builds up to 0.2.12 cached in the data directory is not
+//! read. A manifest given to [`Manifest::parse`] restricts, never widens
+//! ([`Manifest::resolve`]). Local contract results ([`validation`]) make an exact version
+//! `supported` on one machine.
 pub mod validation;
 
 use crate::engine_program::Word;
@@ -207,9 +207,9 @@ impl Manifest {
             (Some(policy), Some(stable)) => policy.status_of(stable),
             _ => Status::Unknown,
         };
-        // A manifest read online narrows, never widens: what runs (Codex and OpenCode with
-        // their own tools cut by a configuration measured on one version) stays what the
-        // contract tests of this build checked. Online, a version can only become broken.
+        // A manifest other than the embedded one narrows, never widens: what runs (Codex and
+        // OpenCode with their own tools cut by a configuration measured on one version) stays
+        // what the contract tests of this build checked.
         let status = match (status, stable) {
             (Status::Supported, Some(stable))
                 if !embedded_supports(engine, stable, termorcharness_version) =>
@@ -297,13 +297,11 @@ impl Policy {
     }
 }
 
-/// The manifest in use on a machine as far as it reads without the network: what the CLI
-/// and the bench weigh their programs with, as the app would.
+/// The manifest in use on a machine: what the CLI and the bench weigh their programs with,
+/// as the app would.
 #[derive(Debug, Clone)]
 pub struct Offline {
     pub manifest: Manifest,
-    /// Read from [`cache::CACHE_FILE`]; else the embedded one.
-    pub cached: bool,
     /// What was found and ignored, in French: said on stderr and in the journal.
     pub ignored: Vec<String>,
 }
@@ -313,50 +311,39 @@ impl Offline {
     pub fn embedded() -> Self {
         Self {
             manifest: Manifest::embedded(),
-            cached: false,
             ignored: Vec::new(),
         }
     }
 
-    /// `manifest` of a program's journal event: which manifest gave its status.
+    /// `manifest` of a program's journal event: which manifest gave its status. `origin`
+    /// is always `embedded` now; the field stays for the journal's readers.
     pub fn journal(&self) -> serde_json::Value {
         serde_json::json!({
-            "origin": if self.cached { "cache" } else { "embedded" },
+            "origin": "embedded",
             "version": self.manifest.version,
             "ignored": self.ignored,
         })
     }
 }
 
-/// The manifest the app would use in `data_dir`, without any request: the one termorcharness-host
-/// cached there if it reads and is acceptable (it restricts, never widens), else the
-/// embedded one; with the local contract results of this machine whose digest `contract`
-/// gives for their engine (`None`: unknown driver, nothing it validates). Without
-/// `data_dir`, the embedded manifest alone.
+/// The manifest the app would use in `data_dir`, without any request: the embedded one,
+/// with the local contract results of this machine whose digest `contract` gives for their
+/// engine (`None`: unknown driver, nothing it validates). Without `data_dir`, the embedded
+/// manifest alone.
 pub fn offline(data_dir: Option<&Path>, contract: impl Fn(&str) -> Option<String>) -> Offline {
     let Some(data_dir) = data_dir else {
         return Offline::embedded();
     };
-    let cached = cache::read(data_dir);
-    let mut ignored: Vec<String> = cached.ignored.into_iter().collect();
-    let (mut manifest, from_cache) = match cached.manifest {
-        Some(manifest) => (manifest, true),
-        None => (Manifest::embedded(), false),
-    };
+    let mut offline = Offline::embedded();
     match validation::matching(data_dir, contract) {
-        Ok(found) => manifest.set_local_versions(found),
-        Err(error) => ignored.push(validation::ignored(&error)),
+        Ok(found) => offline.manifest.set_local_versions(found),
+        Err(error) => offline.ignored.push(validation::ignored(&error)),
     }
-    Offline {
-        manifest,
-        cached: from_cache,
-        ignored,
-    }
+    offline
 }
 
 #[cfg(test)]
 mod tests {
-    use super::cache::{CacheFile, CACHE_FILE, MAX_LEAD};
     use super::validation::{platform, Validation, FILE};
     use super::*;
     use serde_json::json;
@@ -366,14 +353,6 @@ mod tests {
     /// The digest of each driver as the CLI gives it: `opencode` alone here.
     fn contract(engine: &str) -> Option<String> {
         (engine == "opencode").then(|| DIGEST.to_owned())
-    }
-
-    fn cache(dir: &Path, manifest: serde_json::Value) {
-        let file = CacheFile {
-            checked_at_ms: 1,
-            manifest: Some(manifest),
-        };
-        std::fs::write(dir.join(CACHE_FILE), serde_json::to_vec(&file).unwrap()).unwrap();
     }
 
     fn manifest(version: u64, ranges: serde_json::Value) -> serde_json::Value {
@@ -405,119 +384,30 @@ mod tests {
     #[test]
     fn without_a_data_directory_or_its_files_the_embedded_manifest_stands() {
         let embedded = offline(None, contract);
-        assert!(!embedded.cached && embedded.ignored.is_empty());
+        assert!(embedded.ignored.is_empty());
         assert_eq!(embedded.manifest, Manifest::embedded());
         let dir = tempfile::tempdir().unwrap();
         let empty = offline(Some(dir.path()), contract);
-        assert!(!empty.cached && empty.ignored.is_empty());
+        assert!(empty.ignored.is_empty());
         assert_eq!(empty.manifest, Manifest::embedded());
         assert_eq!(empty.journal()["origin"], "embedded");
     }
 
-    /// The cache can break a version, never vouch for one this build did not check.
+    /// Builds up to 0.2.12 cached a manifest read online in `compat-manifest.json`: it is
+    /// no longer read, so a stale copy restricts nothing and is not even said.
     #[test]
-    fn a_cached_manifest_restricts_and_never_widens() {
+    fn a_compatibility_cache_left_by_an_older_build_is_not_read() {
         let dir = tempfile::tempdir().unwrap();
-        cache(
-            dir.path(),
-            manifest(
-                5,
-                json!([
-                    { "range": "=2.2.6", "status": "broken" },
-                    { "range": "=2.2.7", "status": "unsupported" },
-                    { "range": ">=2.2.8", "status": "supported" },
-                ]),
-            ),
-        );
+        let stale = json!({ "checkedAtMs": 1, "manifest": manifest(
+            Manifest::embedded().version + 1,
+            json!([{ "range": ">=0.0.0", "status": "broken" }]),
+        )});
+        std::fs::write(dir.path().join("compat-manifest.json"), stale.to_string()).unwrap();
         let read = offline(Some(dir.path()), contract);
-        assert!(read.cached && read.ignored.is_empty());
-        assert_eq!(read.journal()["origin"], "cache");
-        assert_eq!(status(&read, "2.2.6"), Status::Broken);
-        assert_eq!(status(&read, "2.2.7"), Status::Unsupported);
-        assert_eq!(status(&read, "2.2.8"), Status::Unknown);
-        assert_eq!(status(&read, "2.3.0"), Status::Unknown);
-        assert_eq!(
-            read.manifest
-                .resolve("opencode", "OpenCode", Some("2.2.6"))
-                .message
-                .as_deref(),
-            Some("OpenCode 2.2.6 est connu pour ne pas marcher avec cette version de termorcharness.")
-        );
-    }
-
-    #[test]
-    fn an_unreadable_oversized_damaged_or_older_cache_is_ignored_and_said() {
-        let embedded = Manifest::embedded().version;
-        let broken = json!([{ "range": ">=0.0.0", "status": "broken" }]);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(CACHE_FILE);
-        type Write<'a> = Box<dyn Fn() + 'a>;
-        let cases: Vec<(&str, Write)> = vec![
-            (
-                "not json",
-                Box::new(|| std::fs::write(&path, "pas du json").unwrap()),
-            ),
-            (
-                "oversized",
-                Box::new(|| {
-                    let mut file = serde_json::to_vec(&CacheFile {
-                        checked_at_ms: 1,
-                        manifest: Some(manifest(embedded + 1, broken.clone())),
-                    })
-                    .unwrap();
-                    file.extend(std::iter::repeat_n(b' ', 2 * 1024 * 1024));
-                    std::fs::write(&path, file).unwrap();
-                }),
-            ),
-            (
-                "damaged manifest",
-                Box::new(|| {
-                    cache(
-                        dir.path(),
-                        json!({ "version": embedded + 1, "compatibility": [
-                    { "engine": "opencode", "termorcharnessRange": "~1", "ranges": [] }] }),
-                    )
-                }),
-            ),
-            (
-                "older",
-                Box::new(|| cache(dir.path(), manifest(embedded - 1, broken.clone()))),
-            ),
-            (
-                "too far ahead",
-                Box::new(|| {
-                    cache(
-                        dir.path(),
-                        manifest(embedded + MAX_LEAD + 1, broken.clone()),
-                    )
-                }),
-            ),
-            (
-                "unreadable",
-                Box::new(|| {
-                    std::fs::remove_file(&path).ok();
-                    std::fs::create_dir(&path).unwrap();
-                }),
-            ),
-        ];
-        for (case, write) in cases {
-            write();
-            let read = offline(Some(dir.path()), contract);
-            assert!(!read.cached, "{case}");
-            assert_eq!(read.manifest, Manifest::embedded(), "{case}");
-            assert_eq!(read.ignored.len(), 1, "{case}");
-            assert!(
-                read.ignored[0].contains(CACHE_FILE),
-                "{case}: {:?}",
-                read.ignored
-            );
-            assert_eq!(
-                read.journal()["ignored"][0],
-                read.ignored[0].as_str(),
-                "{case}"
-            );
-            assert_eq!(status(&read, "2.2.6"), Status::Supported, "{case}");
-        }
+        assert!(read.ignored.is_empty());
+        assert_eq!(read.manifest, Manifest::embedded());
+        assert_eq!(read.journal()["origin"], "embedded");
+        assert_eq!(status(&read, "2.2.6"), Status::Supported);
     }
 
     #[test]
@@ -560,15 +450,6 @@ mod tests {
                 .status,
             Status::Unknown
         );
-        // A cached refusal wins over a local result.
-        validations(dir.path(), &[validation("2.2.8")]);
-        cache(
-            dir.path(),
-            manifest(5, json!([{ "range": "=2.2.8", "status": "broken" }])),
-        );
-        let read = offline(Some(dir.path()), contract);
-        assert_eq!(status(&read, "2.2.8"), Status::Broken);
-        assert!(!read.manifest.validated_here("opencode", Some("2.2.8")));
     }
 
     #[test]

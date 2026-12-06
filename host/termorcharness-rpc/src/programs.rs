@@ -39,11 +39,11 @@ pub struct Compatibility {
 #[serde(rename_all = "lowercase")]
 #[cfg_attr(test, ts(rename = "ManifestOrigin"))]
 pub enum Origin {
-    /// Built into this termorcharness.
+    /// Built into this termorcharness: the only origin since 0.2.13.
     Embedded,
-    /// Read online by this process.
+    /// Read online by this process; no longer produced since 0.2.13 (kept for the contract).
     Online,
-    /// Read online before, kept in the data directory.
+    /// Read online before, kept in the data directory; no longer produced since 0.2.13.
     Cache,
 }
 
