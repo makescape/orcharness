@@ -44,8 +44,8 @@ pub enum HarnessError {
     TaskWorktree(std::path::PathBuf),
     #[error("{0} : une session y a travaillé sur place, son dépôt git n'est pas repris")]
     WorkedInPlace(std::path::PathBuf),
-    #[error("ce dossier contient {0}, le dépôt d'une session à worktree (même fermée ou archivée, tant qu'elle n'est pas supprimée) : une session sur place pourrait en réécrire le .git. Ouvre ce dépôt, ou un dossier qui ne le contient pas")]
-    HoldsTaskRepository(std::path::PathBuf),
+    #[error("la configuration git de {1} inclut {0}, qu'une session confinée dans ce dossier pourrait écrire (fichier absent, atteint par un lien du dossier, ou configuration illisible), et git l'exécuterait pour une autre session. Crée ce fichier, retire l'inclusion, ou ouvre la session en accès complet")]
+    UnholdableInclude(std::path::PathBuf, std::path::PathBuf),
     #[error("tâche non rouverte : {0}")]
     Reopen(String),
     /// The project's folder, or the worktree of the task, deleted or moved

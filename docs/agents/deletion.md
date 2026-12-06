@@ -5,7 +5,7 @@
 "Delete…" (right-click a session or project) is permanent, after confirmation. `Harness::delete_task`
 (`harness/delete.rs`) removes the worktree, `scratch/`, the kernel's saved variables (`kernel-state/`), the transcript, the checkpoint ref and the journal events: this is the
 only exception to append-only. A folder's private history (`repos/folder-<hash>`) is shared by its tasks and goes with the
-last one; only its marker in `worked-folders/` remains, without content, keeping that folder out of worktrees. Deleted paths
+last one; only its marker in `worked-folders/` remains, keeping that folder out of worktrees, but for the repositories it lists as held by every confined session ([session placement](session-placement.md)). Deleted paths
 are calculated from the data folder; from the journal, only the last segment of `gitDir` is used: the user's folder is never
 touched, only `sessions/<tâche>` (for a session without a project) goes with it. A project is only the folder of its sessions:
 deleting it deletes those sessions and removes it from recent folders. `HarnessHost::delete` reserves the task (`start` and

@@ -1720,6 +1720,42 @@ mod tests {
         assert_eq!(listed.unwrap()["servers"], json!([]));
     }
 
+    /// A plain folder that holds the repository of a worktree task is a folder like any
+    /// other: the protection of that repository belongs to the kernel of the session
+    /// started there (its mode decides), not to this read.
+    #[test]
+    fn a_folder_holding_a_worktree_task_s_repository_is_a_folder() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().join("data"));
+        let work = dir.path().join("work");
+        let repo = work.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+        let ready = host.ready_ref().unwrap();
+        let task = ready.harness.create_task(&repo, "wt-1", "HEAD").unwrap();
+        let call = json!({ "folder": work.display().to_string() });
+        let kind = dispatch(&host, "harness_folder_kind", call).unwrap();
+        assert_eq!(kind["kind"], "folder");
+        ready.harness.close_task(task).unwrap();
+    }
+
     /// `harness_catalog`: two lists by name, never a body; a folder that is not there
     /// refused as `harness_folder_kind` refuses it, and an unknown engine too.
     #[test]

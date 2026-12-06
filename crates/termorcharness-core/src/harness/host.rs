@@ -34,6 +34,8 @@ pub(super) struct TurnHandler<'a> {
     pub tool_id: String,
     pub worktree: PathBuf,
     pub placement: &'a termorcharness_git::Worktree,
+    /// The git places of worktree tasks the folder holds (`Task::held`): never written.
+    pub held: &'a [String],
     /// stdout + stderr of the cell, masked, capped, returned to the engine.
     pub output: String,
     /// First journal failure; the turn aborts once the cell returns.
@@ -260,6 +262,16 @@ impl TurnHandler<'_> {
         Ok(Value::Null.into())
     }
 
+    /// The refusal of an `fs.write` beneath a held git place, compared as the policy
+    /// compares its protected paths (case and Unicode aliases included). Checked when
+    /// the write is authorized and again when it runs.
+    fn held_write(&self, params: &Value) -> Option<String> {
+        let path = params.get("path").and_then(Value::as_str)?;
+        crate::permissions::starts_with_any(path, self.held).then(|| {
+            format!("{path} : dépôt git d'une autre session, que celle-ci ne peut pas écrire")
+        })
+    }
+
     fn execute(&mut self, method: &str, params: &Value) -> Result<Reply, String> {
         match method {
             "chat.say" => self.say(params),
@@ -335,6 +347,9 @@ impl TurnHandler<'_> {
                     .get("text")
                     .and_then(Value::as_str)
                     .ok_or("missing `text` parameter")?;
+                if let Some(refusal) = self.held_write(params) {
+                    return Err(refusal);
+                }
                 write_beneath(&self.worktree, path, text.as_bytes())
                     .map_err(|e| format!("writing {path}: {e}"))?;
                 Ok(json!({ "path": path, "bytes": text.len() }).into())
@@ -629,6 +644,11 @@ impl TurnHandler<'_> {
                 true,
                 false,
             )
+        } else if let Some(refusal) = (method == "fs.write")
+            .then(|| self.held_write(params))
+            .flatten()
+        {
+            Ok(Decision::Deny { reason: refusal })
         } else if method == "fs.write" {
             self.harness.authorize_write(
                 &self.task_id,

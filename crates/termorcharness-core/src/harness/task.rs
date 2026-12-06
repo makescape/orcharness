@@ -81,7 +81,58 @@ pub(super) fn mark_worked(data_dir: &Path, folder: &Path, history: &OsStr) -> st
     if let Some(marks) = mark.parent() {
         std::fs::create_dir_all(marks)?;
     }
-    std::fs::write(mark, [])
+    // Made empty, trusting nothing; one there already keeps what it trusts.
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(mark)
+    {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// The git places of worktree tasks (`Harness::held_git_dirs`) that every kernel confined
+/// in a folder held, from its first session on: a JSON list in the folder's mark. A
+/// repository whose git dir or `.git` entry is listed was never writable by a session
+/// there, and keeps its worktrees ([`written_by_a_task`]). An empty or unreadable mark
+/// trusts nothing: so does a mark made before this list.
+fn trusted(data_dir: &Path, history: &OsStr) -> Vec<PathBuf> {
+    std::fs::read(worked_mark(data_dir, history))
+        .ok()
+        .and_then(|text| serde_json::from_slice(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Narrows the list [`trusted`] keeps for the folder of `history` to what a kernel starting
+/// or reopening there now holds: `held` when it is confined by a sandbox (that existed when
+/// read), nothing when it is not (full access, `host`). `fresh`: the folder's first
+/// session, whose `held` starts the list. Called under [`FOLDER_HISTORY`]; a folder
+/// without a mark (a session without a project) is left alone.
+pub(super) fn narrow_trust(
+    data_dir: &Path,
+    history: &OsStr,
+    held: &[PathBuf],
+    confined: bool,
+    fresh: bool,
+) -> std::io::Result<()> {
+    let mark = worked_mark(data_dir, history);
+    if !mark.exists() {
+        return Ok(());
+    }
+    let mut list = if fresh {
+        held.to_vec()
+    } else {
+        trusted(data_dir, history)
+    };
+    list.retain(|path| confined && held.contains(path) && path.exists());
+    std::fs::write(mark, serde_json::to_vec(&list).unwrap_or_default())
+}
+
+/// Whether a kernel in `mode` is held by a sandbox of this machine: not in full access,
+/// nor under `host` or in a bench container, which hold nothing of the folder.
+pub(super) fn kernel_confined(mode: PermissionMode) -> bool {
+    mode.sandboxed() && Confinement::current() == Some(Confinement::Sandbox)
 }
 
 /// What a task could write, as far as termorcharness knows.
@@ -108,7 +159,13 @@ pub fn written_by_a_task(data_dir: &Path, dir: &Path) -> Option<Written> {
     let worked = dir.ancestors().any(|above| {
         folder_history(data_dir, above).is_ok_and(|history| {
             let marked = |name| worked_mark(data_dir, name).exists();
-            history.exists() || history.file_name().is_some_and(marked)
+            // A git dir every confined session there held: not of a task's making.
+            let held = |name| {
+                let list = trusted(data_dir, name);
+                list.contains(&dir.to_path_buf()) || list.contains(&dir.join(sandbox::GIT_ENTRY))
+            };
+            (history.exists() || history.file_name().is_some_and(marked))
+                && !history.file_name().is_some_and(held)
         })
     });
     (worked || under("sessions")).then_some(Written::Folder)
@@ -167,6 +224,34 @@ pub(super) struct Start {
     /// For a worker: its coordinator, title and engine.
     pub worker: Option<Value>,
     pub system: Option<BoundSystem>,
+    /// For a task in place: what its folder holds ([`Harness::held_git_dirs`]), read once
+    /// under [`PLACEMENT`] by its caller, which keeps the lock until the kernel is built.
+    pub held: Held,
+}
+
+/// What a folder worked in place holds of the worktree tasks it holds
+/// ([`Harness::held_git_dirs`]).
+#[derive(Debug, Clone, Default)]
+pub(super) struct Held {
+    /// Write-denied to a confined kernel there, refused to its host writes in every mode.
+    pub paths: Vec<PathBuf>,
+    /// An included file a confined kernel there could write all the same, and the git
+    /// dir that includes it: such a kernel is refused ([`Held::refuse`]).
+    pub unholdable: Option<(PathBuf, PathBuf)>,
+}
+
+impl Held {
+    /// Refuses a kernel a sandbox confines (`confined`) when a file git runs cannot be
+    /// held from it; one outside the sandbox holds nothing anyway.
+    pub fn refuse(&self, confined: bool) -> Result<(), HarnessError> {
+        match &self.unholdable {
+            Some((include, common)) if confined => Err(HarnessError::UnholdableInclude(
+                include.clone(),
+                common.clone(),
+            )),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl Start {
@@ -182,6 +267,7 @@ impl Start {
             forked_from: None,
             worker: None,
             system: None,
+            held: Held::default(),
         }
     }
 }
@@ -327,6 +413,9 @@ pub struct Task {
     pub id: String,
     pub worktree: Worktree,
     pub(super) scratch: PathBuf,
+    /// The git places of worktree tasks this folder holds (`held_git_dirs`), relative
+    /// to it with `/`: host writes there are refused.
+    pub(super) held: Vec<String>,
     pub(super) kernel: KernelSupervisor,
     pub(super) rlm: super::rlm::Runtime,
     pub(super) turn: u32,
@@ -794,7 +883,7 @@ impl Harness {
         task_id: &str,
         python: KernelPython,
         user: Vec<UserRules>,
-        start: Start,
+        mut start: Start,
     ) -> Result<Task, HarnessError> {
         let _placement = PLACEMENT.lock().unwrap_or_else(|p| p.into_inner());
         // Made already, a fork's included: a folder gone leaves nothing of the task.
@@ -805,18 +894,38 @@ impl Harness {
             )
             .into());
         }
-        self.check_folder(dir)?;
         let git_dir = folder_history(&self.config.data_dir, dir)?;
         // Before its history, snapshot or journal: a refused folder leaves nothing behind.
         let confined = self.confined_start(start.mode, start.system.as_ref());
         self.check_grants(task_id, dir, &git_dir, confined)?;
+        // One snapshot under this lock, for the kernel and the mark: a refusal leaves nothing.
+        let held = self.held_git_dirs(dir)?;
+        let kernel_confined = kernel_confined(
+            start
+                .system
+                .as_ref()
+                .map_or(start.mode, |s| s.mode(start.mode)),
+        );
+        held.refuse(kernel_confined)?;
         let scratch = self.scratch(task_id)?;
         // Journaled before the lock is released: a deletion sees this task as a user.
         let _history = FOLDER_HISTORY.lock().unwrap_or_else(|p| p.into_inner());
+        let fresh = !git_dir.exists()
+            && git_dir
+                .file_name()
+                .is_none_or(|name| !worked_mark(&self.config.data_dir, name).exists());
         let worktree = Worktree::in_place(dir, &git_dir, task_id)?;
         if let Some(history) = git_dir.file_name() {
             mark_worked(&self.config.data_dir, &worktree.path, history)?;
+            narrow_trust(
+                &self.config.data_dir,
+                history,
+                &held.paths,
+                kernel_confined,
+                fresh,
+            )?;
         }
+        start.held = held;
         self.start_task(
             worktree,
             scratch,
@@ -828,14 +937,46 @@ impl Harness {
         )
     }
 
-    /// Refuses a folder that holds the repository of a worktree task. A session
-    /// working in place there could write that repository's `.git` (its
-    /// configuration, its objects), and termorcharness's git commands on the worktree
-    /// would run what it put there, outside the sandbox: no list of git settings
-    /// could empty them all. The other way round needs no check: a repository
-    /// under a folder worked in place stays a folder ([`written_by_a_task`]).
-    pub fn check_folder(&self, dir: &Path) -> Result<(), HarnessError> {
-        let dir = termorcharness_platform::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    /// The git places of worktree tasks that `dir` holds, for the profile of a kernel
+    /// working in place there (`write_denied`) and for its host writes
+    /// (`termorcharness.write_file`, refused there): each such task's common git dir,
+    /// its repository's `.git` entry when that is another path (a linked checkout's
+    /// file), and the files their configuration includes ([`git::config_includes`]).
+    ///
+    /// A session in place there could otherwise write that repository's git dir (its
+    /// settings, its hooks), and termorcharness's git commands on the task's worktree
+    /// would run what it put there, outside the sandbox: no list of git settings could
+    /// empty them all. Denying writes to those places is enough: git reads the code it
+    /// runs for a repository only from its git dir (`config`, `config.worktree`, `hooks`,
+    /// and the worktree's own git dir, which lies inside it), from the `.git` entry that
+    /// names it, from the files that configuration includes, whatever their condition
+    /// (held too, wherever the repository is), and from the global and system settings
+    /// (the user's, not a task's: not this check's concern); the task's worktree, the
+    /// other place git reads (`.gitattributes`, whose filters are emptied unless known,
+    /// `known_filter`), lies in termorcharness's data, which no kernel reaches. An
+    /// included file is judged where git opens it (its folders resolved as far as they
+    /// exist, an alias of `dir` included); one beneath a held git dir needs nothing more.
+    /// Some cannot be held: a file absent from `dir` (a path to come stays creatable on
+    /// Linux and Windows), one reached through a link that lies in `dir` (the link itself
+    /// could be replaced by a file), or a configuration that cannot be read. A confined
+    /// kernel is then refused ([`Held::refuse`], [`HarnessError::UnholdableInclude`]); one
+    /// in full access is not. Read once per start and resume, from the journal, under
+    /// [`PLACEMENT`] until the kernel is built and the folder's mark narrowed: a
+    /// repository under a folder worked in place gets a new worktree task afterwards
+    /// only when every session there held it ([`written_by_a_task`]), so the set does
+    /// not grow while the kernel runs.
+    ///
+    /// Every task not deleted counts, a task whose session never started included: it
+    /// can still be reopened, and its git would then run on what a session here wrote.
+    /// A kernel in full access is outside the sandbox and holds nothing: the folder is
+    /// accepted all the same, the user's choice.
+    pub(super) fn held_git_dirs(&self, dir: &Path) -> Result<Held, HarnessError> {
+        let canonical = |path: &Path| {
+            termorcharness_platform::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        };
+        let dir = canonical(dir);
+        let mut held = Held::default();
+        let mut commons = Vec::new();
         for created in self.journal.kinds_since(0, &["task.created"])? {
             let p = &created.payload;
             // A worktree task: no private history, and not run in place.
@@ -844,18 +985,80 @@ impl Harness {
             let Some(repo) = p["repo"].as_str().filter(|_| worktree) else {
                 continue;
             };
-            let repo = termorcharness_platform::canonicalize(repo).unwrap_or_else(|_| repo.into());
+            let repo = canonical(Path::new(repo));
             // Journaled since the git dir is checked too; read again for an older task.
             let common = match p["commonDir"].as_str() {
                 Some(common) => Some(PathBuf::from(common)),
                 None => git::common_dir(&repo).ok(),
             };
-            let common = common.map(|c| termorcharness_platform::canonicalize(&c).unwrap_or(c));
-            if repo.starts_with(&dir) || common.is_some_and(|c| c.starts_with(&dir)) {
-                return Err(HarnessError::HoldsTaskRepository(repo));
+            let common = common.map(|c| canonical(&c));
+            // Whether the folder holds this repository: then it fails closed on it.
+            let mut here = false;
+            for path in common
+                .iter()
+                .cloned()
+                .chain([repo.join(sandbox::GIT_ENTRY)])
+            {
+                here |= path.starts_with(&dir);
+                if path.starts_with(&dir) && !held.paths.contains(&path) {
+                    held.paths.push(path);
+                }
+            }
+            if let Some(common) = common {
+                match commons.iter_mut().find(|(known, _)| *known == common) {
+                    Some((_, held_here)) => *held_here |= here,
+                    None => commons.push((common, here)),
+                }
             }
         }
-        Ok(())
+        // Beneath a held git dir, a file to come or a link cannot be made either.
+        let git_dirs = held.paths.clone();
+        let covered = |path: &Path| git_dirs.iter().any(|held| path.starts_with(held));
+        for (common, here) in &commons {
+            // What could not be read or resolved is unknown: a confined kernel is refused,
+            // as for a file to come, when the folder holds the repository. Another
+            // repository's failures are not this folder's to judge; what it did resolve
+            // is still judged below.
+            let includes = git::config_includes(common).unwrap_or_else(|_| git::Includes {
+                failed: vec![common.join("config")],
+                ..Default::default()
+            });
+            if let Some(failed) = includes.failed.first().filter(|_| *here) {
+                held.unholdable
+                    .get_or_insert((failed.clone(), common.clone()));
+            }
+            for include in includes.found {
+                // Where git will open it, its folders resolved as far as they exist: an
+                // alias of the folder is judged where it leads. Unknown: not held.
+                let resolved = sandbox::resolve_existing(&include).ok();
+                // A link on its way that lies in the folder could be replaced by a file.
+                let link_here = include.ancestors().any(|step| {
+                    step.symlink_metadata()
+                        .is_ok_and(|m| m.file_type().is_symlink())
+                        && step
+                            .parent()
+                            .and_then(|folder| sandbox::resolve_existing(folder).ok())
+                            .is_some_and(|folder| folder.starts_with(&dir) && !covered(&folder))
+                });
+                let unholdable = match &resolved {
+                    _ if link_here => true,
+                    // Where it leads is unknown: fails closed for a repository held here.
+                    None => *here,
+                    Some(path) if covered(path) || !path.starts_with(&dir) => false,
+                    Some(path) if include.exists() => {
+                        if !held.paths.contains(path) {
+                            held.paths.push(path.clone());
+                        }
+                        false
+                    }
+                    Some(_) => true,
+                };
+                if unholdable && held.unholdable.is_none() {
+                    held.unholdable = Some((include, common.clone()));
+                }
+            }
+        }
+        Ok(held)
     }
 
     /// The task changes `repo` itself, without a worktree. Only in a container
@@ -936,6 +1139,7 @@ impl Harness {
             forked_from,
             mut worker,
             system,
+            held,
         }: Start,
         // The folder of the session under the task's, and the user's rules read before.
         (dir, user): (&str, Vec<UserRules>),
@@ -960,7 +1164,7 @@ impl Harness {
             worker["systemMaxMode"] = json!(mode);
         }
         let rules = Rules::read(&worktree.path, dir, &user);
-        // A worktree task: the git dir no session in place may reach (`check_folder`).
+        // A worktree task: the git dir no session in place may write (`held_git_dirs`).
         let in_place = worktree.repo == worktree.path;
         let common_dir = (git_dir.is_none() && !in_place)
             .then(|| worktree.common_dir())
@@ -993,7 +1197,7 @@ impl Harness {
             created["runOptions"] = Value::Object(self.config.run_options.clone());
         }
         self.record(task_id, None, "task.created", created)?;
-        let mut task = self.build_task(worktree, scratch, task_id, python, 0, mode)?;
+        let mut task = self.build_task(worktree, scratch, task_id, python, 0, mode, held)?;
         task.coordinator = worker
             .as_ref()
             .and_then(super::workers::journaled_coordinator_of);
@@ -1018,10 +1222,26 @@ impl Harness {
         if mode == task.mode {
             return Ok(());
         }
+        // A kernel becoming confined in place: refused as at a confined start when a file
+        // git runs cannot be held from it.
+        let in_place = task.worktree.repo == task.worktree.path;
+        if in_place && kernel_confined(mode) && !kernel_confined(task.mode) {
+            self.held_git_dirs(&task.worktree.path)?.refuse(true)?;
+        }
         // A kernel becoming confined is granted its folder: checked as at a confined start.
         if mode.sandboxed() && !task.mode.sandboxed() {
             let git = task.worktree.common_dir()?;
             self.check_grants(&task.id, &task.worktree.path, &git, true)?;
+        }
+        // A kernel no sandbox holds could write every git place of the folder: its mark
+        // trusts none of them any more. Before anything changes: a mark that cannot be
+        // written leaves the task in its mode, its kernel as it was.
+        if in_place && !kernel_confined(mode) {
+            let history = folder_history(&self.config.data_dir, &task.worktree.path)?;
+            if let Some(history) = history.file_name() {
+                let _history = FOLDER_HISTORY.lock().unwrap_or_else(|p| p.into_inner());
+                narrow_trust(&self.config.data_dir, history, &[], false, false)?;
+            }
         }
         // Between Ask and Auto, the lockfiles change side: the profile is rebuilt.
         let policy = &self.config.policy;
@@ -1135,6 +1355,8 @@ impl Harness {
 
     /// The task around its worktree: a kernel (started on first use), search and MCP.
     /// `turn` is the last turn already run, 0 for a new task.
+    // What a task is built from, one argument each.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_task(
         &self,
         worktree: Worktree,
@@ -1143,6 +1365,8 @@ impl Harness {
         python: KernelPython,
         turn: u32,
         mode: PermissionMode,
+        // In place: what its folder holds, read by the caller under `PLACEMENT`.
+        held: Held,
     ) -> Result<Task, HarnessError> {
         // termorcharness's data, the accounts' logins among them, wherever it lies.
         let mut denied_roots = kernel::default_denied_roots();
@@ -1150,6 +1374,20 @@ impl Harness {
         let common_dir = worktree.common_dir()?;
         self.check_grants(task_id, &worktree.path, &common_dir, mode.sandboxed())?;
         let readable_roots = vec![common_dir.clone()];
+        let mut write_denied = self.config.policy.write_protected(&worktree.path, mode);
+        // In place, the git places of the worktree tasks the folder holds: read-only to a
+        // confined kernel, whatever its mode now (`set_mode` keeps them), and refused to
+        // its host writes in every mode.
+        let held = held.paths;
+        let held_relative = held
+            .iter()
+            .filter_map(|path| path.strip_prefix(&worktree.path).ok())
+            .map(|path| {
+                let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
+                parts.join("/")
+            })
+            .collect();
+        write_denied.extend(held);
         let python_note = python.note();
         // Its own environment over termorcharness's, for a kernel in full access, lives
         // with the task's scratch files and goes with them.
@@ -1192,7 +1430,7 @@ impl Harness {
             scratch_dir: scratch.join("home"),
             denied_roots,
             readable_roots,
-            write_denied: self.config.policy.write_protected(&worktree.path, mode),
+            write_denied,
             git_protected: self.config.policy.protects_git(),
             // Off by default: written without a Windows machine, never run there (windows.md).
             windows_guard: self.config.flags.on(Flag::SandboxWindowsGuard),
@@ -1215,6 +1453,7 @@ impl Harness {
             runtime: super::RuntimeOptions::from_flags(&self.config.flags),
             id: task_id.into(),
             worktree,
+            held: held_relative,
             scratch,
             kernel,
             rlm: Default::default(),

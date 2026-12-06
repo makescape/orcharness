@@ -75,6 +75,7 @@ impl Harness {
             // A fork answers to the user, never to the coordinator of its source.
             worker: None,
             system,
+            held: Default::default(),
         };
         let p = &created.payload;
         // The base the checkpoint was made on: a rebase may have moved it since.

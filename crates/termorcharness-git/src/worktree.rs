@@ -94,6 +94,103 @@ pub fn common_dir(repo: &Path) -> Result<PathBuf, GitError> {
     Ok(resolved(dir))
 }
 
+/// The files the configuration of the git dir `common_dir` includes, which git reads on
+/// every command as it reads `config`: each `include.path` and `includeIf.<condition>.path`
+/// of `config`, `config.worktree` and each linked worktree's `config.worktree`, whatever
+/// the condition, then of the files they include in turn. Read from each file alone
+/// (`git config --file`, which follows no include), never from the merged configuration.
+/// A path is the one git opens, spelled as git spells it: `~/` from the home, a relative
+/// one from the folder of the file that names it as that file was named, never through
+/// the target of a link. Nothing is resolved here: a link, and the target it leads to,
+/// are the caller's to judge. Absent files are listed too.
+///
+/// A file git cannot read, or an include not resolved here (`~user/`, another user's
+/// home), goes to [`Includes::failed`]: the rest is still read and listed. `Err` only
+/// when git cannot run.
+pub fn config_includes(common_dir: &Path) -> Result<Includes, GitError> {
+    let mut queue = vec![
+        common_dir.join("config"),
+        common_dir.join("config.worktree"),
+    ];
+    if let Ok(entries) = std::fs::read_dir(common_dir.join("worktrees")) {
+        queue.extend(entries.flatten().map(|e| e.path().join("config.worktree")));
+    }
+    let mut read = Vec::new();
+    let mut found = Vec::new();
+    let mut failed = Vec::new();
+    // Git stops at a depth of 10; a cycle or a fan-out stops here.
+    while let Some(file) = queue.pop() {
+        if read.contains(&file) || read.len() >= 256 || !file.is_file() {
+            continue;
+        }
+        read.push(file.clone());
+        let mut command = crate::command::bare(common_dir, None);
+        command
+            .args(["config", "--null", "--file"])
+            .arg(&file)
+            .args(["--get-regexp", r"^include(if\..*)?\.path$"]);
+        let output = command.output().map_err(GitError::Spawn)?;
+        match output.status.code() {
+            Some(0) => {}
+            // No such key.
+            Some(1) => continue,
+            _ => {
+                failed.push(file.clone());
+                continue;
+            }
+        }
+        for record in output.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            let Some(value) = record
+                .iter()
+                .position(|b| *b == b'\n')
+                .map(|at| &record[at + 1..])
+            else {
+                continue;
+            };
+            let value = path_of_bytes(value);
+            // `~user/`: another user's home, not resolved here; refused rather than missed.
+            if value.to_string_lossy().starts_with('~') && !value.starts_with("~") {
+                failed.push(value);
+                continue;
+            }
+            let path = match value.strip_prefix("~") {
+                Ok(rest) => match termorcharness_platform::home_dir() {
+                    Some(home) => home.join(rest),
+                    None => continue,
+                },
+                Err(_) if value.is_absolute() => value,
+                Err(_) => file.parent().unwrap_or(common_dir).join(value),
+            };
+            if !found.contains(&path) {
+                found.push(path.clone());
+            }
+            queue.push(path);
+        }
+    }
+    Ok(Includes { found, failed })
+}
+
+/// What [`config_includes`] read of a configuration.
+#[derive(Debug, Default)]
+pub struct Includes {
+    /// Each included file, by the name git opens it by.
+    pub found: Vec<PathBuf>,
+    /// A configuration file git could not read, or an include path not resolved: what
+    /// they include, or name, is unknown.
+    pub failed: Vec<PathBuf>,
+}
+
+#[cfg(unix)]
+fn path_of_bytes(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(OsStr::from_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+fn path_of_bytes(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
 /// The actual root of the repository containing this directory.
 pub fn repository_root(repo: &Path) -> Result<PathBuf, GitError> {
     git_direct(repo, ["rev-parse", "--show-toplevel"], &[]).map(resolved)
@@ -314,6 +411,30 @@ impl Worktree {
 
 #[cfg(test)]
 mod tests {
+    /// Git opens an include by the name it was given and resolves a relative include
+    /// from the folder of that name, never from where a link leads: so are they listed.
+    #[cfg(unix)]
+    #[test]
+    fn includes_are_listed_by_the_name_git_opens_them_by() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        let repo = crate::tests::init_repo(&dir);
+        let target = dir.join("elsewhere");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("real.cfg"), "[include]\n\tpath = sub.cfg\n").unwrap();
+        let named = dir.join("named.cfg");
+        std::os::unix::fs::symlink(target.join("real.cfg"), &named).unwrap();
+        let mut config = std::fs::OpenOptions::new()
+            .append(true)
+            .open(repo.join(".git/config"))
+            .unwrap();
+        use std::io::Write;
+        writeln!(config, "[include]\n\tpath = {}", named.display()).unwrap();
+        let mut found = super::config_includes(&repo.join(".git")).unwrap().found;
+        found.sort();
+        assert_eq!(found, [named, dir.join("sub.cfg")]);
+    }
+
     #[test]
     fn a_commit_is_told_from_no_commit_and_from_a_repository_git_refuses() {
         let dir = tempfile::tempdir().unwrap();

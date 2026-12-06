@@ -74,7 +74,12 @@ top-level file. Windows applies none of it (`windows.md`). Not covered on any pl
 `SECURITY.md`. Tests: `a_cell_cannot_plant_code_for_git_in_the_worktree` (`tests/seatbelt.rs`, real Seatbelt), and in
 `tests/linux.rs` (container, Linux 7.2) `the_worktrees_git_entry_and_settings_stay_read_only_while_commits_work`,
 `a_git_entry_the_host_replaces_is_held_again_only_at_the_next_launch` and
-`the_launcher_holds_the_git_entry_it_opens_not_the_one_planned`. **Codex and Claude Code remain confined in every mode while `engine.sandbox` is on under a confining backend**: it only acts through the
+`the_launcher_holds_the_git_entry_it_opens_not_the_one_planned`. A session in place in a folder that holds the
+repository of a worktree task also gets, in Plan, Ask and Auto, that task's common git dir, its checkout's `.git`
+entry and the files its configuration includes in `write_denied` (06/12/2026, replacing the refusal of the folder):
+held whole, objects included, as any protected path that exists at launch, on macOS, Linux (with or without
+namespaces) and Windows. `termorcharness.write_file` refuses them in every mode, a card answered yes included. Full
+access holds nothing in the kernel and opens the folder all the same ([session placement](session-placement.md)). **Codex and Claude Code remain confined in every mode while `engine.sandbox` is on under a confining backend**: it only acts through the
 kernel, so a sandbox is still required to start it. T3 Code and Synara do not isolate anything and pass the mode to the
 engine. Console side: `permission-modes.ts`. "Nouvelle session" (new session) offers the choice, with Auto as the default
 (DEV-ESC-89, decision of 08/11/2026, replacing Full access, chosen on 05/11/2026: the kernel stays sandboxed, and a
