@@ -200,10 +200,6 @@ impl HarnessHost {
         }
         let (kind, reason) = workspace::placement_and_reason(&ready.data_dir, folder)?;
         let branch = if kind == workspace::Placement::Folder {
-            ready
-                .harness
-                .check_folder(folder)
-                .map_err(|e| e.to_string())?;
             workspace::check_size(folder)?;
             None
         } else {

@@ -215,6 +215,43 @@ pub(crate) fn sweep(harness: &Harness, data_dir: &Path, book: &Book) {
             }
         }
     }
+    sweep_orphan_session_folders(harness, data_dir, ORPHAN_SESSION_FOLDER_AGE);
+}
+
+/// How long a folder of `sessions/` that no task owns is left alone: `harness_session_folder`
+/// makes it before the task that will own it, which a client may still start.
+const ORPHAN_SESSION_FOLDER_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Removes the folders of `sessions/` that no journaled task owns, that are empty and that
+/// have not changed for `older_than`: `harness_session_folder` made them for a session that
+/// never started (no marker of a prepared task names them). Empty only: a folder's own time
+/// does not change when a file deep in it does, so one with anything in it is the user's
+/// draft, kept. When a harness opens, no session runs yet.
+fn sweep_orphan_session_folders(harness: &Harness, data_dir: &Path, older_than: Duration) {
+    let Ok(entries) = std::fs::read_dir(data_dir.join("sessions")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(task_id) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age >= older_than);
+        let owned = harness
+            .journal()
+            .task_events(&task_id)
+            .map_or(true, |events| !events.is_empty());
+        if !old || owned || crate::api::task_id(&task_id).is_err() {
+            continue;
+        }
+        // Empty only, in one step: a folder that is not (a client wrote its first file,
+        // even just now) is refused by the system and kept.
+        let _ = std::fs::remove_dir(entry.path());
+    }
 }
 
 /// What removing an unused prepared task takes, shared with the threads that do it
@@ -475,6 +512,40 @@ mod tests {
         std::fs::write(data.join(DIR).join("notes.txt"), "").unwrap();
         sweep(&host.ready_ref().unwrap().harness, &data, book);
         assert_eq!(book.left(), ["notes.txt"]);
+    }
+
+    /// `harness_session_folder` makes a folder before its task: one whose task never
+    /// came is removed once old enough, never one a task owns nor a recent one.
+    #[test]
+    fn a_session_folder_no_task_owns_is_removed_once_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let host = HarnessHost::open(data.clone());
+        let harness = &host.ready_ref().unwrap().harness;
+        created(&host, "desk-owned", dir.path());
+        for task in ["desk-orphan", "desk-owned"] {
+            std::fs::create_dir_all(data.join("sessions").join(task)).unwrap();
+        }
+        sweep_orphan_session_folders(harness, &data, ORPHAN_SESSION_FOLDER_AGE);
+        assert!(data.join("sessions/desk-orphan").exists(), "too recent");
+        sweep_orphan_session_folders(harness, &data, Duration::ZERO);
+        assert!(!data.join("sessions/desk-orphan").exists());
+        assert!(data.join("sessions/desk-owned").exists());
+    }
+
+    /// A folder's own time stays old when a file deep in it changes: an orphan folder with
+    /// anything in it is a draft in use, never removed, however old it looks.
+    #[test]
+    fn a_session_folder_with_anything_in_it_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let host = HarnessHost::open(data.clone());
+        let harness = &host.ready_ref().unwrap().harness;
+        let draft = data.join("sessions/desk-draft");
+        std::fs::create_dir_all(draft.join("src")).unwrap();
+        std::fs::write(draft.join("src/main.py"), "print(1)").unwrap();
+        sweep_orphan_session_folders(harness, &data, Duration::ZERO);
+        assert!(draft.join("src/main.py").exists());
     }
 
     #[test]

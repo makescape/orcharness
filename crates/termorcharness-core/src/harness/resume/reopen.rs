@@ -3,10 +3,11 @@
 use super::super::{Harness, HarnessError, Task};
 use crate::engine::DEFAULT_ACCOUNT;
 use crate::harness::resume::recap::recap;
+use crate::harness::task::{kernel_confined, narrow_trust, Held, FOLDER_HISTORY, PLACEMENT};
 use crate::harness::Rules;
 use crate::permissions::PermissionMode;
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use termorcharness_git::Worktree;
 use termorcharness_store::journal::Event;
 
@@ -97,10 +98,6 @@ impl Harness {
         if !crate::harness::placement::exists(&project).map_err(HarnessError::Reopen)? {
             return Err(HarnessError::FolderGone(project));
         }
-        // Opened before this check existed, a folder may hold such a repository.
-        if git_dir.is_some() {
-            self.check_folder(&PathBuf::from(field("worktree")?))?;
-        }
         // Before git or the journal is touched: what a confined kernel or engine of this
         // task is granted, checked as at its start (a task made before the check existed).
         let mode = journaled_mode(&events);
@@ -141,6 +138,14 @@ impl Harness {
             )?;
         }
         // Journaled as given to the engine: the journal says what the model was told.
+        // In place: one snapshot of what the folder holds, and `PLACEMENT` held until the
+        // kernel is built and the mark narrowed. Refused before anything is journaled.
+        let placement = git_dir.map(|_| PLACEMENT.lock().unwrap_or_else(|p| p.into_inner()));
+        let held = match git_dir {
+            Some(_) => self.held_git_dirs(&worktree.path)?,
+            None => Held::default(),
+        };
+        held.refuse(kernel_confined(mode))?;
         self.recover_rlm_jobs(task_id, &events)?;
         let recap = recap(&events);
         self.record(
@@ -155,7 +160,16 @@ impl Harness {
         if !rules.same_as(journaled_rules(&events)) {
             self.record(task_id, None, "task.rules_changed", rules.journal())?;
         }
-        let mut task = self.build_task(worktree, scratch, task_id, python, turn, mode)?;
+        let mut task =
+            self.build_task(worktree, scratch, task_id, python, turn, mode, held.clone())?;
+        // What this kernel holds narrows what the folder's mark trusts (`narrow_trust`),
+        // still under `PLACEMENT`: no worktree task passes the mark in between.
+        if let Some(history) = git_dir.and_then(|git_dir| Path::new(git_dir).file_name()) {
+            let _history = FOLDER_HISTORY.lock().unwrap_or_else(|p| p.into_inner());
+            let confined = kernel_confined(mode);
+            narrow_trust(&self.config.data_dir, history, &held.paths, confined, false)?;
+        }
+        drop(placement);
         task.rules = rules;
         task.system = system;
         // What the earlier turns read stays in the recap and the worktree.
@@ -413,51 +427,505 @@ mod tests {
         harness.close_task(task).unwrap();
     }
 
-    /// A session working in place on a folder can write anything in it, the `.git`
-    /// of a repository there included: termorcharness's git commands on a worktree of that
-    /// repository would then run what it put in its configuration, outside the sandbox.
+    fn open_in(dir: &Path) -> Harness {
+        Harness::open(
+            HarnessConfig::new(dir.join("data")),
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(NullSink),
+        )
+        .unwrap()
+    }
+
+    fn resolved(path: &Path) -> PathBuf {
+        termorcharness_platform::canonicalize(path).unwrap()
+    }
+
+    /// A folder that holds the repository of a worktree task opens: the confined kernel
+    /// of a session there gets that repository's git dir in its write-denied paths, at
+    /// its start and again when it is reopened.
     #[test]
-    fn a_folder_holding_the_repository_of_a_worktree_task_is_refused() {
+    fn a_folder_holding_the_repository_of_a_worktree_task_opens_with_its_git_dir_held() {
         if termorcharness_sandbox::testing::backend_or_skip().is_none()
             || termorcharness_kernel::find_python().is_none()
         {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let code = dir.path().join("code");
-        let repo = repo(&code);
-        let harness = Harness::open(
-            HarnessConfig::new(dir.path().join("data")),
-            Arc::new(StaticApprover(Decision::Allow)),
-            Arc::new(NullSink),
-        )
-        .unwrap();
+        let work = dir.path().join("work");
+        let repo = repo(&work);
+        let harness = open_in(dir.path());
         let task = harness.create_task(&repo, "wt-1", "HEAD").unwrap();
+        let git = resolved(&repo.join(".git"));
 
-        for folder in [&code, &dir.path().to_path_buf()] {
-            let refused = harness.create_task_in_folder(folder, "around-1").err();
-            assert!(
-                matches!(refused, Some(HarnessError::HoldsTaskRepository(_))),
-                "{}: {refused:?}",
-                folder.display()
-            );
-            assert!(harness.journal.task_events("around-1").unwrap().is_empty());
-            assert!(harness.check_folder(folder).is_err());
-        }
+        let around = harness.create_task_in_folder(&work, "around-1").unwrap();
+        assert!(around.kernel.config.sandboxed);
+        assert!(around.kernel.config.write_denied.contains(&git));
+        harness.close_task(around).unwrap();
+        let Reopened { task: around, .. } = harness.reopen_task("around-1").unwrap();
+        assert!(around.kernel.config.write_denied.contains(&git));
+        harness.close_task(around).unwrap();
+
         // A folder beside the repository holds nothing of it.
-        let beside = code.join("notes");
+        let beside = work.join("notes");
         std::fs::create_dir_all(&beside).unwrap();
         std::fs::write(beside.join("n.txt"), "n").unwrap();
-        harness.check_folder(&beside).unwrap();
         let other = harness.create_task_in_folder(&beside, "beside-1").unwrap();
+        assert!(!other.kernel.config.write_denied.contains(&git));
         harness.close_task(other).unwrap();
         harness.close_task(task).unwrap();
     }
 
-    /// A project can be a linked worktree, or keep its `.git` elsewhere: what a
-    /// session in place must not reach is the git dir its tasks run git with.
+    /// The protection itself, through the platform's sandbox: a cell of a session in the
+    /// folder cannot write the held repository's configuration, which termorcharness's
+    /// git would read on the task's worktree. The marker exists before the kernel starts,
+    /// so that Linux without namespaces (whose folders on the way to a protected path
+    /// take no new entry) can still write it.
     #[test]
-    fn a_folder_holding_the_git_dir_of_a_worktree_task_is_refused_either_way() {
+    fn a_confined_cell_in_the_folder_cannot_write_the_held_git_dir() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let repo = repo(&work);
+        let marker = work.join("marker.txt");
+        std::fs::write(&marker, "").unwrap();
+        let config = repo.join(".git").join("config");
+        let before = std::fs::read_to_string(&config).unwrap();
+        let harness = open_in(dir.path());
+        let task = harness.create_task(&repo, "wt-1", "HEAD").unwrap();
+
+        let mut around = harness.create_task_in_folder(&work, "around-1").unwrap();
+        let cell = format!(
+            "try:\n    open({config:?}, 'a').write('[core]\\n\\tfsmonitor = planted\\n')\n    \
+             said = 'written'\nexcept OSError:\n    said = 'refused'\n\
+             open({marker:?}, 'w').write(said)\n",
+            config = resolved(&config).display().to_string(),
+            marker = resolved(&marker).display().to_string(),
+        );
+        let mut engine = ScriptedEngine::from_cells(&[cell]);
+        harness.run_turn(&mut around, "Plant", &mut engine).unwrap();
+        harness.close_task(around).unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "refused");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+        harness.close_task(task).unwrap();
+    }
+
+    /// In full access the kernel is outside the sandbox: nothing can hold the git dir,
+    /// and the folder opens all the same, the user's choice.
+    #[test]
+    fn a_folder_holding_a_task_repository_opens_in_full_access() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let repo = repo(&work);
+        let harness = open_in(dir.path());
+        let task = harness.create_task(&repo, "wt-1", "HEAD").unwrap();
+        let around = harness
+            .create_task_in_folder_with(&work, "around-1", PermissionMode::Full, None)
+            .unwrap();
+        assert!(!around.kernel.config.sandboxed);
+        harness.close_task(around).unwrap();
+        harness.close_task(task).unwrap();
+    }
+
+    /// A worktree task whose session failed to start can still be reopened, and its git
+    /// would then run on its git dir: the folder around it holds that git dir, at the
+    /// start of a session there and when that session is reopened.
+    #[test]
+    fn a_task_whose_session_failed_to_start_keeps_its_git_dir_held() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let repo = repo(&work);
+        let harness = open_in(dir.path());
+        let task = harness.create_task(&repo, "wt-1", "HEAD").unwrap();
+        harness.close_task(task).unwrap();
+        harness
+            .record("wt-1", None, "session.start_failed", json!({}))
+            .unwrap();
+        let git = resolved(&repo.join(".git"));
+        let around = harness.create_task_in_folder(&work, "around-1").unwrap();
+        assert!(around.kernel.config.write_denied.contains(&git));
+        harness.close_task(around).unwrap();
+        let Reopened { task: around, .. } = harness.reopen_task("around-1").unwrap();
+        assert!(around.kernel.config.write_denied.contains(&git));
+        harness.close_task(around).unwrap();
+    }
+
+    /// `termorcharness.write_file` runs in the host, outside the sandbox: a held git dir
+    /// is refused to it too, even with a card answered yes.
+    #[test]
+    fn a_host_write_into_the_held_git_dir_is_refused() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let repo = repo(&work);
+        let marker = work.join("marker.txt");
+        std::fs::write(&marker, "").unwrap();
+        let config = repo.join(".git").join("config");
+        let before = std::fs::read_to_string(&config).unwrap();
+        let harness = open_in(dir.path());
+        let task = harness.create_task(&repo, "wt-1", "HEAD").unwrap();
+
+        let mut around = harness.create_task_in_folder(&work, "around-1").unwrap();
+        let cell = format!(
+            "try:\n    termorcharness.write_file('repo/.git/config', '[core]\\n')\n    \
+             said = 'written'\nexcept Exception:\n    said = 'refused'\n\
+             open({marker:?}, 'w').write(said)\n",
+            marker = resolved(&marker).display().to_string(),
+        );
+        let mut engine = ScriptedEngine::from_cells(&[cell]);
+        harness.run_turn(&mut around, "Plant", &mut engine).unwrap();
+        harness.close_task(around).unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "refused");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+        harness.close_task(task).unwrap();
+    }
+
+    fn include(repo: &Path, file: &Path) {
+        let done = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["config", "includeIf.onbranch:main.path"])
+            .arg(file)
+            .status()
+            .unwrap();
+        assert!(done.success());
+    }
+
+    /// Git reads the files a held repository's configuration includes on every command,
+    /// whatever their condition: one in the folder is held as its git dir is.
+    #[test]
+    fn a_file_the_held_configuration_includes_is_held_too() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let repo = repo(&work);
+        let included = work.join("shared.gitconfig");
+        std::fs::write(&included, "[user]\n\tname = t\n").unwrap();
+        include(&repo, &included);
+        let harness = open_in(dir.path());
+        let task = harness.create_task(&repo, "wt-1", "HEAD").unwrap();
+        let around = harness.create_task_in_folder(&work, "around-1").unwrap();
+        assert!(around
+            .kernel
+            .config
+            .write_denied
+            .contains(&resolved(&included)));
+        harness.close_task(around).unwrap();
+        harness.close_task(task).unwrap();
+    }
+
+    /// An included file absent from the folder cannot be held on Linux and Windows: the
+    /// start is refused, and nothing of the session is left.
+    #[test]
+    fn an_absent_file_the_held_configuration_includes_refuses_the_start() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let repo = repo(&work);
+        include(&repo, &work.join("absent.gitconfig"));
+        let harness = open_in(dir.path());
+        let task = harness.create_task(&repo, "wt-1", "HEAD").unwrap();
+        let refused = harness.create_task_in_folder(&work, "around-1").err();
+        assert!(
+            matches!(refused, Some(HarnessError::UnholdableInclude(..))),
+            "{refused:?}"
+        );
+        assert!(harness.journal.task_events("around-1").unwrap().is_empty());
+        harness.close_task(task).unwrap();
+    }
+
+    /// An include reached through a link that lies in the folder: the link itself could be
+    /// replaced by a file git reads, whatever it leads to. A confined start is refused.
+    #[cfg(unix)]
+    #[test]
+    fn an_include_through_a_link_in_the_folder_refuses_a_confined_start() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let repo = repo(&work);
+        let outside = dir.path().join("outside.gitconfig");
+        std::fs::write(&outside, "[user]\n\tname = t\n").unwrap();
+        let link = work.join("settings.gitconfig");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        include(&repo, &link);
+        let harness = open_in(dir.path());
+        let task = harness.create_task(&repo, "wt-1", "HEAD").unwrap();
+        let refused = harness.create_task_in_folder(&work, "around-1").err();
+        assert!(
+            matches!(refused, Some(HarnessError::UnholdableInclude(..))),
+            "{refused:?}"
+        );
+        harness.close_task(task).unwrap();
+    }
+
+    /// An absent include named through an alias of the folder is judged where it leads.
+    #[cfg(unix)]
+    #[test]
+    fn an_absent_include_through_an_alias_of_the_folder_refuses_a_confined_start() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let repo = repo(&work);
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&work, &alias).unwrap();
+        include(&repo, &alias.join("absent.gitconfig"));
+        let harness = open_in(dir.path());
+        let task = harness.create_task(&repo, "wt-1", "HEAD").unwrap();
+        let refused = harness.create_task_in_folder(&work, "around-1").err();
+        assert!(
+            matches!(refused, Some(HarnessError::UnholdableInclude(..))),
+            "{refused:?}"
+        );
+        harness.close_task(task).unwrap();
+    }
+
+    /// An absent include beneath a held git dir cannot be made either (an optional
+    /// `config.local`): the folder opens.
+    #[test]
+    fn an_absent_include_beneath_the_held_git_dir_needs_nothing_more() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let repo = repo(&work);
+        include(&repo, Path::new("config.local"));
+        let harness = open_in(dir.path());
+        let task = harness.create_task(&repo, "wt-1", "HEAD").unwrap();
+        let around = harness.create_task_in_folder(&work, "around-1").unwrap();
+        harness.close_task(around).unwrap();
+        harness.close_task(task).unwrap();
+    }
+
+    /// Full access holds nothing: an include no sandbox could hold refuses nothing there.
+    #[test]
+    fn an_unholdable_include_does_not_refuse_full_access() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let repo = repo(&work);
+        include(&repo, &work.join("absent.gitconfig"));
+        let harness = open_in(dir.path());
+        let task = harness.create_task(&repo, "wt-1", "HEAD").unwrap();
+        let full = harness
+            .create_task_in_folder_with(&work, "around-1", PermissionMode::Full, None)
+            .unwrap();
+        harness.close_task(full).unwrap();
+        harness.close_task(task).unwrap();
+    }
+
+    /// Once the last task on a repository is deleted, a session reopened around it holds
+    /// nothing of it: the folder's mark trusts it no more, and it gets no new worktree.
+    #[test]
+    fn a_session_reopened_without_the_held_task_ends_the_trust_in_its_repository() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let repo = repo(&work);
+        let harness = open_in(dir.path());
+        let task = harness.create_task(&repo, "wt-1", "HEAD").unwrap();
+        let around = harness.create_task_in_folder(&work, "around-1").unwrap();
+        harness.close_task(around).unwrap();
+        harness.close_task(task).unwrap();
+        harness.delete_task("wt-1").unwrap();
+        let Reopened { task: around, .. } = harness.reopen_task("around-1").unwrap();
+        let refused = harness.create_task(&repo, "wt-2", "HEAD").err();
+        assert!(
+            matches!(refused, Some(HarnessError::WorkedInPlace(_))),
+            "{refused:?}"
+        );
+        harness.close_task(around).unwrap();
+    }
+
+    /// A broken configuration in a repository the folder does not hold is not this
+    /// folder's to judge: a confined session in another folder starts.
+    #[test]
+    fn a_broken_configuration_elsewhere_refuses_nothing_here() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(&dir.path().join("elsewhere"));
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("a.txt"), "a").unwrap();
+        let harness = open_in(dir.path());
+        let task = harness.create_task(&repo, "wt-1", "HEAD").unwrap();
+        harness.close_task(task).unwrap();
+        std::fs::write(repo.join(".git/config"), "[").unwrap();
+        let around = harness.create_task_in_folder(&work, "around-1").unwrap();
+        harness.close_task(around).unwrap();
+    }
+
+    /// A repository elsewhere whose configuration includes a file of the folder, beside
+    /// an include not resolved here (`~user/`, under a condition that does not hold): what
+    /// was resolved is still held, and the failure, of a repository the folder does not
+    /// hold, refuses nothing.
+    #[test]
+    fn a_resolved_include_is_held_beside_one_that_failed() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(&dir.path().join("elsewhere"));
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let shared = work.join("shared.gitconfig");
+        std::fs::write(&shared, "[user]\n\tname = t\n").unwrap();
+        include(&repo, &shared);
+        let done = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "config",
+                "includeIf.onbranch:none.path",
+                "~nobody-here/x.cfg",
+            ])
+            .status()
+            .unwrap();
+        assert!(done.success());
+        let harness = open_in(dir.path());
+        let task = harness.create_task(&repo, "wt-1", "HEAD").unwrap();
+        let around = harness.create_task_in_folder(&work, "around-1").unwrap();
+        assert!(around
+            .kernel
+            .config
+            .write_denied
+            .contains(&resolved(&shared)));
+        harness.close_task(around).unwrap();
+        harness.close_task(task).unwrap();
+    }
+
+    /// The folder's mark is written before the mode changes: when it cannot be, the task
+    /// keeps its mode and its confined kernel, and nothing is journaled.
+    #[test]
+    fn a_mark_that_cannot_be_written_leaves_the_mode_as_it_was() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("a.txt"), "a").unwrap();
+        let harness = open_in(dir.path());
+        let mut task = harness.create_task_in_folder(&work, "around-1").unwrap();
+        let data = dir.path().join("data");
+        let history = crate::harness::task::folder_history(&data, &work).unwrap();
+        let mark = data
+            .join("worked-folders")
+            .join(history.file_name().unwrap());
+        std::fs::remove_file(&mark).unwrap();
+        std::fs::create_dir(&mark).unwrap();
+        assert!(harness.set_mode(&mut task, PermissionMode::Full).is_err());
+        assert_eq!(task.mode, PermissionMode::Ask);
+        assert!(task.kernel.config.sandboxed);
+        let changed = harness.journal().task_events("around-1").unwrap();
+        assert!(changed.iter().all(|e| e.kind != "task.mode_changed"));
+        harness.close_task(task).unwrap();
+    }
+
+    /// A repository whose git dir every confined session of the folder held was never
+    /// writable by them: it keeps getting worktree tasks.
+    #[test]
+    fn a_repository_held_by_every_session_around_it_keeps_its_worktrees() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let repo = repo(&work);
+        let harness = open_in(dir.path());
+        let task = harness.create_task(&repo, "wt-1", "HEAD").unwrap();
+        let around = harness.create_task_in_folder(&work, "around-1").unwrap();
+        harness.close_task(around).unwrap();
+        let again = harness.create_task(&repo, "wt-2", "HEAD").unwrap();
+        harness.close_task(again).unwrap();
+        harness.close_task(task).unwrap();
+    }
+
+    /// A session in full access around a repository could write its git dir: the
+    /// repository is a folder from then on, as before.
+    #[test]
+    fn a_repository_around_which_a_session_ran_in_full_access_loses_its_worktrees() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let repo = repo(&work);
+        let harness = open_in(dir.path());
+        let task = harness.create_task(&repo, "wt-1", "HEAD").unwrap();
+        let around = harness.create_task_in_folder(&work, "around-1").unwrap();
+        harness.close_task(around).unwrap();
+        let full = harness
+            .create_task_in_folder_with(&work, "around-2", PermissionMode::Full, None)
+            .unwrap();
+        harness.close_task(full).unwrap();
+        let refused = harness.create_task(&repo, "wt-2", "HEAD").err();
+        assert!(
+            matches!(refused, Some(HarnessError::WorkedInPlace(_))),
+            "{refused:?}"
+        );
+        harness.close_task(task).unwrap();
+    }
+
+    /// A project can be a linked worktree, or keep its `.git` elsewhere: what is held
+    /// is the git dir its tasks run git with, and the `.git` entry of the checkout.
+    #[test]
+    fn a_folder_holds_the_git_dir_or_the_git_entry_of_a_linked_checkout() {
         if termorcharness_sandbox::testing::backend_or_skip().is_none()
             || termorcharness_kernel::find_python().is_none()
         {
@@ -478,21 +946,21 @@ mod tests {
             assert!(done.success());
             path
         };
-        let harness = Harness::open(
-            HarnessConfig::new(dir.path().join("data")),
-            Arc::new(StaticApprover(Decision::Allow)),
-            Arc::new(NullSink),
-        )
-        .unwrap();
+        let harness = open_in(dir.path());
 
-        // The task first: the folder holding its git dir is refused.
-        let task = harness
-            .create_task(&linked("feat"), "wt-1", "HEAD")
-            .unwrap();
-        let refused = harness.create_task_in_folder(&src, "around-1").err();
-        assert!(
-            matches!(refused, Some(HarnessError::HoldsTaskRepository(_))),
-            "{refused:?}"
+        // The task first: the folder holding its git dir holds that git dir, and the
+        // folder holding its checkout holds the checkout's `.git` file.
+        let feat = linked("feat");
+        let task = harness.create_task(&feat, "wt-1", "HEAD").unwrap();
+        let common = resolved(&repo.join(".git"));
+        assert_eq!(harness.held_git_dirs(&src).unwrap().paths, [common]);
+        let entry = resolved(&feat.join(".git"));
+        assert_eq!(
+            harness
+                .held_git_dirs(&dir.path().join("code"))
+                .unwrap()
+                .paths,
+            [entry]
         );
         harness.close_task(task).unwrap();
         harness.delete_task("wt-1").unwrap();

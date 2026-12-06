@@ -608,7 +608,7 @@ impl Policy {
     }
 }
 
-fn starts_with_any(path: &str, prefixes: &[String]) -> bool {
+pub(crate) fn starts_with_any(path: &str, prefixes: &[String]) -> bool {
     prefixes.iter().any(|prefix| {
         let mut requested = Path::new(path).components();
         Path::new(prefix).components().all(|protected| {

@@ -182,6 +182,12 @@ engine (removed, cold start); prepared on an engine that cannot start (status `f
 message during the set-up, in another mode (one `task.created`, `task.mode_changed` before `turn.started`); the
 daemon killed with a task prepared (removed at the next opening).
 
+The same opening removes a folder of `sessions/` that no journaled task owns, that has not changed for 24 hours and that is empty (removed with `remove_dir`, which keeps a folder a client
+wrote into meanwhile)
+(`sweep_orphan_session_folders`, 06/12/2026): `harness_session_folder` makes it before its task, which may never come,
+and no marker of a prepared task names it. A recent one is left for a client that may still start its task, and one with
+anything in it is a draft in use (a folder's time does not change when a file deep in it does).
+
 Tests: `prepare::tests` (book, listing, sweep, release, the wire's checks), `session::prepared_tests` (who may claim,
 expiry). `a_prepared_task_runs_its_first_message_and_an_unused_one_leaves_nothing` in `tests/termorcharnessd.rs` runs the
 whole path with the scripted Codex on Unix, and `warming_starts_claude_code_without_a_prompt_and_the_first_turn_uses_it`
