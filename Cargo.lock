@@ -2080,7 +2080,7 @@ dependencies = [
 
 [[package]]
 name = "termorcharness"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "libc",
  "rcgen",
@@ -2109,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "termorcharness-api"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -2128,7 +2128,7 @@ dependencies = [
 
 [[package]]
 name = "termorcharness-bench"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "globset",
  "libc",
@@ -2148,7 +2148,7 @@ dependencies = [
 
 [[package]]
 name = "termorcharness-core"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "aho-corasick",
  "core-foundation-sys",
@@ -2177,7 +2177,7 @@ dependencies = [
 
 [[package]]
 name = "termorcharness-engine-acp"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "libc",
  "serde",
@@ -2193,7 +2193,7 @@ dependencies = [
 
 [[package]]
 name = "termorcharness-engine-claude"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "libc",
  "serde",
@@ -2210,7 +2210,7 @@ dependencies = [
 
 [[package]]
 name = "termorcharness-engine-codex"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "serde",
  "serde_json",
@@ -2225,7 +2225,7 @@ dependencies = [
 
 [[package]]
 name = "termorcharness-git"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "libc",
  "serde",
@@ -2237,7 +2237,7 @@ dependencies = [
 
 [[package]]
 name = "termorcharness-host"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "base64",
  "chrono",
@@ -2271,7 +2271,7 @@ dependencies = [
 
 [[package]]
 name = "termorcharness-kernel"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "libc",
  "serde",
@@ -2286,7 +2286,7 @@ dependencies = [
 
 [[package]]
 name = "termorcharness-mcp"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "libc",
  "rcgen",
@@ -2298,7 +2298,7 @@ dependencies = [
 
 [[package]]
 name = "termorcharness-platform"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "dunce",
  "libc",
@@ -2308,7 +2308,7 @@ dependencies = [
 
 [[package]]
 name = "termorcharness-protocol"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "serde",
  "serde_json",
@@ -2317,7 +2317,7 @@ dependencies = [
 
 [[package]]
 name = "termorcharness-rpc"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "serde",
  "serde_json",
@@ -2326,7 +2326,7 @@ dependencies = [
 
 [[package]]
 name = "termorcharness-sandbox"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "landlock",
  "libc",
@@ -2340,7 +2340,7 @@ dependencies = [
 
 [[package]]
 name = "termorcharness-search"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "globset",
  "libc",
@@ -2359,7 +2359,7 @@ dependencies = [
 
 [[package]]
 name = "termorcharness-store"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "rusqlite",
  "serde",
