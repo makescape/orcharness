@@ -217,7 +217,8 @@ impl Daemon {
         let outcome = match request.method.as_str() {
             SERVER_VERSION => Ok(json!(self.version)),
             SERVER_METHODS => Ok(termorcharness_rpc::methods::declared()),
-            // The newest window takes the events; the journal repairs what another missed.
+            // Every connection gets the events, its own subscription replaced when it
+            // subscribes again. Its key is its client's address, unique while it is connected.
             SUBSCRIBE => {
                 let sink = out.clone();
                 let params = if request.params.is_null() {
@@ -229,6 +230,7 @@ impl Daemon {
                 params.and_then(|params| {
                     self.host
                         .subscribe_with_archived(
+                            std::ptr::from_ref(client) as usize,
                             params.include_archived.unwrap_or_default(),
                             move |update| {
                                 sink.send(&Event {

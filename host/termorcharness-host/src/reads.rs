@@ -260,16 +260,19 @@ impl HarnessHost {
         &self,
         channel: impl Fn(hub::Update) -> bool + Send + 'static,
     ) -> Result<api::Snapshot, String> {
-        self.subscribe_with_archived(false, channel)
+        self.subscribe_with_archived(0, false, channel)
     }
 
+    /// The snapshot, and the updates from now on in `channel`, the channel of the client
+    /// `key` beside the other clients' (`Hub::subscribe_as`).
     pub(crate) fn subscribe_with_archived(
         &self,
+        key: usize,
         include_archived: bool,
         channel: impl Fn(hub::Update) -> bool + Send + 'static,
     ) -> Result<api::Snapshot, String> {
         let ready = self.ready_ref()?;
-        ready.hub.subscribe(channel);
+        ready.hub.subscribe_as(key, channel);
         // A task prepared ahead of its first message is not a session to list yet.
         let tasks: Vec<_> = self
             .sessions()?
