@@ -99,7 +99,15 @@ impl Skills {
     /// is read again beneath its root and must have the digest it was found with. On a
     /// name used twice, the project's skill of the deepest folder wins, then the user's
     /// folder that comes first.
-    pub fn resolve(root: &Path, trusted: &[Declaration], users: &[&Path]) -> Self {
+    ///
+    /// A link at the top of a user's folder is followed only to a skill directly in one of
+    /// `linkable`, the user's skills folders of every engine ([`followed_link`]).
+    pub fn resolve(
+        root: &Path,
+        trusted: &[Declaration],
+        users: &[&Path],
+        linkable: &[PathBuf],
+    ) -> Self {
         let mut warnings = Vec::new();
         let mut candidates: Vec<Candidate> = trusted
             .iter()
@@ -117,7 +125,7 @@ impl Skills {
             .collect();
         candidates.sort_by_key(|c| (Reverse(depth(&c.folder)), c.folder.clone()));
         for user in users {
-            candidates.extend(user_candidates(user, &mut warnings));
+            candidates.extend(user_candidates(user, linkable, &mut warnings));
         }
         let mut skills: Vec<Skill> = Vec::new();
         for candidate in candidates {
@@ -351,9 +359,39 @@ and only if it is still allowed"
     }
 }
 
+/// Where the link `name` at the top of the user's skills folder `root` (resolved) leads,
+/// when it is a skill folder directly in one of `linkable` (the user's skills folders of
+/// every engine, resolved): that folder and the skill's name in it. The user shares a
+/// skill between agents this way (`~/.codex/skills/x -> ~/.claude/skills/x`); a link
+/// anywhere else is never followed.
+pub(super) fn followed_link(
+    root: &Path,
+    name: &str,
+    linkable: &[PathBuf],
+) -> Option<(PathBuf, String)> {
+    let link = root.join(name);
+    if !std::fs::symlink_metadata(&link)
+        .ok()?
+        .file_type()
+        .is_symlink()
+    {
+        return None;
+    }
+    let target = termorcharness_platform::canonicalize(&link).ok()?;
+    let parent = target.parent()?;
+    let folder = target.file_name()?.to_str()?.to_owned();
+    (target.is_dir() && linkable.iter().any(|dir| dir == parent))
+        .then(|| (parent.to_path_buf(), folder))
+}
+
 /// The skills of the user's folder `dir`, read beneath it without following a link once
-/// in it (the folder itself may be a link: it is the user's).
-fn user_candidates(dir: &Path, warnings: &mut Vec<SkillWarning>) -> Vec<Candidate> {
+/// in it (the folder itself may be a link: it is the user's), except a link at its top
+/// to a skill of another of the user's skills folders (`linkable`, [`followed_link`]).
+fn user_candidates(
+    dir: &Path,
+    linkable: &[PathBuf],
+    warnings: &mut Vec<SkillWarning>,
+) -> Vec<Candidate> {
     let root = match termorcharness_platform::canonicalize(dir) {
         Ok(root) => root,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
@@ -368,24 +406,47 @@ fn user_candidates(dir: &Path, warnings: &mut Vec<SkillWarning>) -> Vec<Candidat
     let mut found = Declarations::default();
     found.skills(&root, "");
     let shown = |relative: &str| root.join(relative).display().to_string();
-    warnings.extend(found.skipped.iter().map(|s| SkillWarning {
-        path: shown(&s.source),
-        reason: s.reason.clone(),
-    }));
-    found
-        .items
-        .into_iter()
-        .filter_map(|d| {
-            let folder = d.source.strip_suffix("/SKILL.md")?.to_owned();
-            Some(Candidate {
-                path: shown(&folder),
-                root: root.clone(),
-                folder,
+    let mut candidates = Vec::new();
+    for skipped in &found.skipped {
+        // A link followed is read beneath its own folder, as that folder's skills are.
+        if let Some((target, folder)) = followed_link(&root, &skipped.source, linkable) {
+            let mut linked = Declarations::default();
+            linked.skill(&target, &folder, folder.clone());
+            warnings.extend(linked.skipped.iter().map(|s| SkillWarning {
+                path: target.join(&s.source).display().to_string(),
+                reason: s.reason.clone(),
+            }));
+            candidates.extend(linked.items.into_iter().map(|d| Candidate {
+                path: target.join(&folder).display().to_string(),
+                root: target.clone(),
+                folder: folder.clone(),
                 origin: SkillOrigin::User,
                 sha256: d.sha256,
-            })
+            }));
+            continue;
+        }
+        let reason = match std::fs::symlink_metadata(root.join(&skipped.source)) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                "lien hors des dossiers de skills de l'utilisateur, non suivi".to_owned()
+            }
+            _ => skipped.reason.clone(),
+        };
+        warnings.push(SkillWarning {
+            path: shown(&skipped.source),
+            reason,
+        });
+    }
+    candidates.extend(found.items.into_iter().filter_map(|d| {
+        let folder = d.source.strip_suffix("/SKILL.md")?.to_owned();
+        Some(Candidate {
+            path: shown(&folder),
+            root: root.clone(),
+            folder,
+            origin: SkillOrigin::User,
+            sha256: d.sha256,
         })
-        .collect()
+    }));
+    candidates
 }
 
 /// A skill read whole: what it is, its `SKILL.md`, and its files with their digests.
@@ -492,7 +553,7 @@ mod tests {
             &skill_md("review", "User review."),
         );
         let trusted = Declarations::read_down(&root, "app").items;
-        let skills = Skills::resolve(&root, &trusted, &[&user]);
+        let skills = Skills::resolve(&root, &trusted, &[&user], &[]);
         let user_root = termorcharness_platform::canonicalize(&user).unwrap();
         let notes = user_root.join("notes").display().to_string();
         assert_eq!(
@@ -557,7 +618,7 @@ mod tests {
         );
         write(root, ".claude/skills/review/scripts/run.py", "print('ok')");
         let trusted = Declarations::read(root).items;
-        let skills = Skills::resolve(root, &trusted, &[]);
+        let skills = Skills::resolve(root, &trusted, &[], &[]);
         let (value, summary) = skills.open("review").unwrap();
         assert!(value["content"].as_str().unwrap().contains("Do it well."));
         assert_eq!(value["files"], json!(["SKILL.md", "scripts/run.py"]));
@@ -572,7 +633,7 @@ mod tests {
         );
         assert!(skills.open("review").unwrap_err().contains("changed"));
         // Resolved with the digest it was trusted with, it is a warning, not a skill.
-        let again = Skills::resolve(root, &trusted, &[]);
+        let again = Skills::resolve(root, &trusted, &[], &[]);
         assert!(again.skills.is_empty());
         assert!(again.warnings[0].reason.contains("changé"));
         assert!(!again.same_as(&skills.journal()));
@@ -590,7 +651,7 @@ mod tests {
             ".claude/skills/review/SKILL.md",
             &skill_md("review", "Reviews."),
         );
-        let none = Skills::resolve(root, &[], &[]);
+        let none = Skills::resolve(root, &[], &[], &[]);
         assert!(none.is_empty() && none.block().is_none());
         assert!(none.open("review").is_err());
 
@@ -603,7 +664,7 @@ mod tests {
                 &skill_md(&name, &"d".repeat(300)),
             );
         }
-        let skills = Skills::resolve(root, &[], &[&user]);
+        let skills = Skills::resolve(root, &[], &[&user], &[]);
         assert_eq!(skills.skills.len(), 40);
         assert!(skills.truncated && skills.bytes <= SKILLS_LIMIT);
         let block = skills.block().unwrap();
@@ -614,5 +675,49 @@ mod tests {
             "loaded even when not listed"
         );
         assert_eq!(skills.journal()["truncated"], true);
+    }
+
+    /// The user shares a skill between agents with a link (`~/.codex/skills/x ->
+    /// ~/.claude/skills/x`): followed to a skill directly in another of the user's skills
+    /// folders, read beneath that folder; a link anywhere else stays out, said so.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_another_user_skills_folder_is_followed_and_one_elsewhere_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude/skills");
+        let codex = dir.path().join("codex/skills");
+        let elsewhere = dir.path().join("elsewhere");
+        write(&claude, "shared/SKILL.md", &skill_md("shared", "Shared."));
+        write(&codex, "own/SKILL.md", &skill_md("own", "Own."));
+        write(&elsewhere, "stray/SKILL.md", &skill_md("stray", "Stray."));
+        std::os::unix::fs::symlink(claude.join("shared"), codex.join("shared")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("stray"), codex.join("stray")).unwrap();
+        let canonical = |path: &Path| termorcharness_platform::canonicalize(path).unwrap();
+        let linkable = [canonical(&claude), canonical(&codex)];
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let skills = Skills::resolve(&root, &[], &[&codex], &linkable);
+        let mut found: Vec<(&str, &str)> = skills
+            .skills
+            .iter()
+            .map(|s| (s.name.as_str(), s.path.as_str()))
+            .collect();
+        found.sort();
+        let shared = linkable[0].join("shared").display().to_string();
+        let own = linkable[1].join("own").display().to_string();
+        assert_eq!(found, [("own", own.as_str()), ("shared", shared.as_str())]);
+        assert!(skills.open("shared").is_ok());
+        let stray = linkable[1].join("stray").display().to_string();
+        assert_eq!(
+            skills.warnings,
+            [SkillWarning {
+                path: stray,
+                reason: "lien hors des dossiers de skills de l'utilisateur, non suivi".into(),
+            }]
+        );
+        // Without another folder to lead to, no link is followed.
+        let alone = Skills::resolve(&root, &[], &[&codex], &[]);
+        assert_eq!(alone.skills.len(), 1);
+        assert_eq!(alone.warnings.len(), 2);
     }
 }

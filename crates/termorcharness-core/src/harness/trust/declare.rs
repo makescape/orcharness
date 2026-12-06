@@ -208,7 +208,7 @@ impl Declarations {
         }
     }
 
-    fn skill(&mut self, root: &Path, folder: &str, name: String) {
+    pub(crate) fn skill(&mut self, root: &Path, folder: &str, name: String) {
         let source = format!("{folder}/SKILL.md");
         let text = match read_beneath(root, &source, SKILL_BYTES) {
             Ok((data, _)) => String::from_utf8_lossy(&data).into_owned(),

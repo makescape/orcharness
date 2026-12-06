@@ -121,13 +121,51 @@ impl Harness {
         }
     }
 
-    /// The user's skills folders of `engine` as the kernel may read them: resolved.
+    /// The user's skills folders of every engine, resolved: where a link of one of them
+    /// may lead (`catalog::followed_link`).
+    fn linkable_skills_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let all = self
+            .config
+            .native_user_skills
+            .iter()
+            .map(|native| native.dir.as_path());
+        for dir in all.chain(self.config.user_skills.as_deref()) {
+            if let Ok(dir) = termorcharness_platform::canonicalize(dir) {
+                if dir.is_dir() && !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
+        }
+        dirs
+    }
+
+    /// The user's skills folders of `engine` as the kernel may read them: resolved, then
+    /// each other skills folder one of their links leads to, so that a linked skill's
+    /// scripts are readable too.
     fn user_skills_dirs(&self, engine: RulesFor) -> Vec<PathBuf> {
-        self.user_skills_of(engine)
+        let mut dirs: Vec<PathBuf> = self
+            .user_skills_of(engine)
             .into_iter()
             .filter_map(|dir| termorcharness_platform::canonicalize(dir).ok())
             .filter(|dir| dir.is_dir())
-            .collect()
+            .collect();
+        let linkable = self.linkable_skills_dirs();
+        for dir in dirs.clone() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if let Some((target, _)) = catalog::followed_link(&dir, name, &linkable) {
+                    if !dirs.contains(&target) {
+                        dirs.push(target);
+                    }
+                }
+            }
+        }
+        dirs
     }
 
     /// The kernel of a sub-agent or a reviewer on `engine` (a registry id; empty: the
@@ -183,7 +221,7 @@ impl Harness {
         engine: RulesFor,
     ) -> Result<Skills, HarnessError> {
         let users = self.user_skills_of(engine);
-        let skills = Skills::resolve(root, trusted, &users);
+        let skills = Skills::resolve(root, trusted, &users, &self.linkable_skills_dirs());
         match system {
             Some(system) => skills.with_system(system).map_err(HarnessError::System),
             None => Ok(skills),
