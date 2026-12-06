@@ -91,10 +91,12 @@ fn is_activity(kind: &str) -> bool {
 /// Where updates go: the window's channel, or the socket of `termorcharness-server`. False once it is gone.
 pub type Sink = Box<dyn Fn(Update) -> bool + Send>;
 
-/// Holds the window's channel and the per-task projection of the journal.
+/// Holds the clients' channels and the per-task projection of the journal.
 #[derive(Default)]
 pub struct Hub {
-    channel: Mutex<Option<Sink>>,
+    /// One channel per client, by its key: every client of a daemon's socket gets the
+    /// updates (several termorcli sessions on one data folder).
+    channels: Mutex<Vec<(usize, Sink)>>,
     projectors: Mutex<HashMap<String, Projector>>,
 }
 
@@ -106,20 +108,24 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Hub {
-    /// A reloaded window brings a new channel; the old one is dropped.
+    /// The window's channel (key 0): a reloaded window brings a new one, the old one is dropped.
     pub fn subscribe(&self, channel: impl Fn(Update) -> bool + Send + 'static) {
-        *lock(&self.channel) = Some(Box::new(channel));
+        self.subscribe_as(0, channel);
     }
 
-    /// Best effort: without a window, the journal still holds everything and
-    /// the next subscription reloads the transcript from it.
+    /// The channel of the client `key`, beside those of the other clients: a client that
+    /// subscribes again replaces its own channel only.
+    pub fn subscribe_as(&self, key: usize, channel: impl Fn(Update) -> bool + Send + 'static) {
+        let mut channels = lock(&self.channels);
+        channels.retain(|(held, _)| *held != key);
+        channels.push((key, Box::new(channel)));
+    }
+
+    /// Best effort, to every client: one whose channel is gone is dropped. Without a
+    /// client, the journal still holds everything and the next subscription reloads the
+    /// transcript from it.
     pub fn send(&self, update: Update) {
-        let mut channel = lock(&self.channel);
-        if let Some(open) = channel.as_ref() {
-            if !open(update) {
-                *channel = None;
-            }
-        }
+        lock(&self.channels).retain(|(_, open)| open(update.clone()));
     }
 }
 
@@ -222,6 +228,36 @@ mod tests {
             closed,
             json!({ "type": "cardClosed", "taskId": "desk-1", "cardId": "card-3" })
         );
+    }
+
+    /// Two termorcli sessions on one daemon: both get every update, a client that subscribes
+    /// again replaces only its own channel, and a gone one is dropped.
+    #[test]
+    fn every_client_gets_the_updates_and_resubscribing_replaces_only_its_own() {
+        let hub = Hub::default();
+        let (first, from_first) = std::sync::mpsc::channel();
+        let (second, from_second) = std::sync::mpsc::channel();
+        let (again, from_again) = std::sync::mpsc::channel();
+        hub.subscribe_as(1, move |update| first.send(update).is_ok());
+        hub.subscribe_as(2, move |update| second.send(update).is_ok());
+        let delta = |text: &str| Update::Delta {
+            task_id: "desk-1".into(),
+            kind: DeltaKind::Text,
+            text: text.into(),
+        };
+        let text = |update: Update| match update {
+            Update::Delta { text, .. } => text,
+            other => panic!("{other:?}"),
+        };
+        hub.send(delta("a"));
+        assert_eq!(text(from_first.try_recv().unwrap()), "a");
+        assert_eq!(text(from_second.try_recv().unwrap()), "a");
+        hub.subscribe_as(1, move |update| again.send(update).is_ok());
+        drop(from_second);
+        hub.send(delta("b"));
+        assert!(from_first.try_recv().is_err());
+        assert_eq!(text(from_again.try_recv().unwrap()), "b");
+        assert_eq!(lock(&hub.channels).len(), 1);
     }
 
     #[test]
