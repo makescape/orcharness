@@ -162,7 +162,11 @@ impl Launch {
             &self.data_dir,
             &self.flags,
             &task.worktree.path,
-            engine_notes(notes, task.worktree.repo == task.worktree.path, task.mode()),
+            engine_notes(
+                notes,
+                task.worktree.repo == task.worktree.path && !task.in_repository(),
+                task.mode(),
+            ),
             context,
             self.delegates,
             self.workers,

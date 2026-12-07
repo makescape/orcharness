@@ -108,10 +108,12 @@ pub fn remove_session_folder(data_dir: &Path, task_id: &str) -> Result<(), Strin
 }
 
 /// The session on screen says what it was told: a folder changed since then does not start.
+/// A repository given a worktree may be worked in place instead, as the user asks: the
+/// kernel's profile guards its `.git` entry and settings as for any folder (`git_protected`).
 pub fn confirmed(data_dir: &Path, folder: &Path, expected: Placement) -> Result<Placement, String> {
     let found = placement(data_dir, folder)?;
-    if found == expected {
-        Ok(found)
+    if found == expected || (found, expected) == (Placement::Worktree, Placement::Folder) {
+        Ok(expected)
     } else {
         Err(format!(
             "{} a changé depuis son choix : ouvre une nouvelle session",
@@ -301,8 +303,12 @@ mod tests {
         assert_eq!(confirm(Placement::Folder), Ok(Placement::Folder));
         run(folder.path(), &["init", "-q"]);
         commit(folder.path());
-        assert!(confirm(Placement::Folder).is_err());
         assert_eq!(confirm(Placement::Worktree), Ok(Placement::Worktree));
+        // A repository may be worked in place, as the user asks.
+        assert_eq!(confirm(Placement::Folder), Ok(Placement::Folder));
+        // A folder that became a repository after its choice still does not get a worktree.
+        let plain = tempfile::tempdir().unwrap();
+        assert!(confirmed(data.path(), plain.path(), Placement::Worktree).is_err());
     }
 
     #[test]
