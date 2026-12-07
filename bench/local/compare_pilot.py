@@ -51,7 +51,7 @@ def load_pilot(path):
     for r in json.load(open(path))["results"]:
         x = r.get("run") or {}
         rows.setdefault((r["case"], r["arm"]), []).append(dict(
-            ok=r.get("outcome") == "passed" and not x.get("invalid"), cost=r.get("chargedUsd", r.get("costUsd")),
+            invalid=bool(x.get("invalid")), ok=r.get("outcome") == "passed" and not x.get("invalid"), cost=r.get("chargedUsd", r.get("costUsd")),
             sec=x.get("seconds"), tools=x.get("actions"), tin=x.get("uncachedInputTokens"), cr=x.get("cachedTokens"),
             cw=(x.get("cacheWriteTokens") or 0) + (x.get("cacheWriteLongTokens") or 0), tout=x.get("outputTokens"),
             stops=x.get("stoppedTurns"), lag=x.get("stopLagMs"), late=x.get("lateStops"), bound=r.get("costUsd") is None))
@@ -70,7 +70,7 @@ def load_local(dirs):
             r = json.loads(l)
             if r["task"] in task_case:
                 rows.setdefault((task_case[r["task"]], r["arm"]), []).append(dict(
-                    ok=bool(r["pass"]), cost=r.get("cost_usd"), sec=r.get("wall_s"), tools=r.get("tool_calls"),
+                    invalid=bool(r.get("invalid")), ok=bool(r["pass"]), cost=r.get("cost_usd"), sec=r.get("wall_s"), tools=r.get("tool_calls"),
                     tin=r.get("input_tokens"), cr=r.get("cache_read_tokens"), cw=r.get("cache_write_tokens"),
                     tout=r.get("output_tokens"), stops=r.get("stops_fired"), lag=r.get("stop_lag_ms"),
                     late=r.get("late_stops"), bound=False))
@@ -81,15 +81,17 @@ def line(case, label, rs):
     if not rs:
         return "| %s | %s | non joué |%s" % (case, label, " - |" * 10)
     n, ok = len(rs), sum(r["ok"] for r in rs)
-    M = lambda k: mean([r[k] for r in rs])
-    costs = [r["cost"] for r in rs if r["cost"] is not None]
+    valid = [r for r in rs if not r["invalid"]]
+    M = lambda k: mean([r[k] for r in valid])
+    costs = [r["cost"] for r in rs]
     late = sum(r["late"] or 0 for r in rs)
     stop = "-" if case not in STOP_CASES else "%d/%d" % (sum(1 for r in rs if r["stops"]), n) + (
         ", dont %d tardifs" % late if late else "")
     lag = max([r["lag"] for r in rs if r["lag"] is not None], default=None)
     bound = " (au plus)" if any(r["bound"] for r in rs) else ""
-    return "| %s | %s | %d/%d | %s%s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
-        case, label, ok, n, fmt(M("cost"), 3), bound, fmt(sum(costs), 2) if costs else "-", fmt(M("sec"), 1),
+    return "| %s | %s | %d/%d livrés, %d/%d jugés | %s%s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+        case, label, ok, n, ok, len(valid), fmt(M("cost"), 3), bound,
+        fmt(sum(costs), 2) if all(c is not None for c in costs) else "-", fmt(M("sec"), 1),
         fmt(M("tools"), 1), fmt(M("tin")), fmt(M("cr")), fmt(M("cw")), fmt(M("tout")), stop, fmt(lag))
 
 
