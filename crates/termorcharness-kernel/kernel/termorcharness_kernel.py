@@ -577,31 +577,46 @@ class Host:
                 "show(image, label=None), call(method, **params)>")
 
 
-class SkillResult(dict):
-    """Result of termorcharness.skill: `name`, `description`, `path` (the skill's folder),
-    `content` (its SKILL.md, `truncated` if cut) and `files` (paths within the folder)."""
+class SkillResult(str):
+    """Result of termorcharness.skill: the text it prints, its SKILL.md then its files, so
+    that it slices, measures and searches as the text the instructions announce
+    (`s[:3500]`, `len(s)`, `"x" in s`). Its fields stay readable: `name`, `description`,
+    `path` (the skill's folder), `content` (its SKILL.md, `truncated` if cut) and `files`
+    (paths within the folder), as attributes and as `s["content"]` or `s.get("files")`."""
+
+    def __new__(cls, fields):
+        fields = dict(fields or {})
+        out = [(fields.get("content") or "").rstrip("\n")]
+        if fields.get("truncated"):
+            out.append("[SKILL.md cut: read the rest from its file]")
+        out.append(f"Files of the skill, in {fields.get('path') or ''}:")
+        out.extend(f"  {name}" for name in fields.get("files") or [])
+        text = super().__new__(cls, "\n".join(out))
+        text._fields = fields
+        return text
 
     @property
     def content(self):
-        return self.get("content") or ""
+        return self._fields.get("content") or ""
 
     @property
     def path(self):
-        return self.get("path") or ""
+        return self._fields.get("path") or ""
 
     @property
     def files(self):
-        return list(self.get("files") or [])
+        return list(self._fields.get("files") or [])
 
-    def __str__(self):
-        out = [self.content.rstrip("\n")]
-        if self.get("truncated"):
-            out.append("[SKILL.md cut: read the rest from its file]")
-        out.append(f"Files of the skill, in {self.path}:")
-        out.extend(f"  {name}" for name in self.files)
-        return "\n".join(out)
+    def get(self, key, default=None):
+        return self._fields.get(key, default)
 
-    __repr__ = __str__
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            return self._fields[key]
+        return str.__getitem__(self, key)
+
+    def __repr__(self):
+        return str.__str__(self)
 
 
 # `termorcharness.service`: set on `Host` only when the task has the helper (init `helpers`).
