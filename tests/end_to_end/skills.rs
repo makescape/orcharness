@@ -121,6 +121,7 @@ review, notes = termorcharness.skill("review"), termorcharness.skill("notes")
 out = {
     "review files": review.files,
     "review read": "Run scripts/hello.py." in review.content,
+    "review as text": review[:3] == "---" and "Run scripts/hello.py." in review and review["path"] == review.path,
     "notes read": open(os.path.join(notes.path, "SKILL.md")).read().startswith("---"),
     "review script": run(review.path + "/scripts/hello.py"),
     "notes script": run(os.path.join(notes.path, "scripts", "hello.py")),
@@ -262,7 +263,7 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
     let got: Value = serde_json::from_str(line.unwrap_or("")).unwrap_or_else(|_| panic!("{out}"));
     let mut expected = json!({
         "review files": ["SKILL.md", "scripts/hello.py"],
-        "review read": true, "notes read": true,
+        "review read": true, "review as text": true, "notes read": true,
         "review script": "review-script-ok", "notes script": "notes-script-ok",
         "review write": "refused", "notes write": "refused", "notes new": "refused",
         "host write": "aucune réponse",
