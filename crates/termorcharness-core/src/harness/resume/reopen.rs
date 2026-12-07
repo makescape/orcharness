@@ -513,6 +513,37 @@ mod tests {
         harness.close_task(task).unwrap();
     }
 
+    /// A repository worked in place, as Codex and OpenCode work: the session changes its
+    /// files, never the git settings that run code (`git_protected`).
+    #[test]
+    fn a_repository_worked_in_place_keeps_its_git_dir_from_the_kernel() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(&dir.path().join("work"));
+        let config = repo.join(".git").join("config");
+        let before = std::fs::read_to_string(&config).unwrap();
+        let marker = repo.join("marker.txt");
+        let harness = open_in(dir.path());
+        let mut task = harness.create_task_in_folder(&repo, "here-1").unwrap();
+        assert!(task.in_repository());
+        let cell = format!(
+            "try:\n    open({config:?}, 'a').write('[core]\\n\\tfsmonitor = planted\\n')\n    \
+             said = 'written'\nexcept OSError:\n    said = 'refused'\n\
+             open({marker:?}, 'w').write(said)\n",
+            config = resolved(&config).display().to_string(),
+            marker = resolved(&repo).join("marker.txt").display().to_string(),
+        );
+        let mut engine = ScriptedEngine::from_cells(&[cell]);
+        harness.run_turn(&mut task, "Plant", &mut engine).unwrap();
+        harness.close_task(task).unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "refused");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+    }
+
     /// In full access the kernel is outside the sandbox: nothing can hold the git dir,
     /// and the folder opens all the same, the user's choice.
     #[test]

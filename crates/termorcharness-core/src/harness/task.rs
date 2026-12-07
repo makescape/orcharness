@@ -543,6 +543,18 @@ impl Task {
         &self.declared_agents
     }
 
+    /// Whether the task works in place in a git repository's checkout: the engine is not
+    /// told it has no git. Read from the folders alone: git is not asked about a folder a
+    /// kernel writes.
+    pub fn in_repository(&self) -> bool {
+        self.worktree.repo == self.worktree.path
+            && self
+                .worktree
+                .path
+                .ancestors()
+                .any(|dir| dir.join(sandbox::GIT_ENTRY).exists())
+    }
+
     /// What termorcharness adds of the task to the instructions of an engine in termorcharness mode: what
     /// holds the kernel in the task's mode (DEV-ESC-101), the kernel's Python, the rules,
     /// the list of skills, then the declared agents. Every engine gets this text, with
