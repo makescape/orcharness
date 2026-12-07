@@ -11,7 +11,7 @@ use termorcharness_core::engine::{Engine, ModelInfo};
 use termorcharness_core::flags::Flag;
 use termorcharness_core::harness::placement as workspace;
 use termorcharness_core::harness::usage_summary;
-use termorcharness_core::harness::{AgentSource, FolderCatalog, SessionMetadata};
+use termorcharness_core::harness::{AgentSource, FolderCatalog, RulesFor, SessionMetadata};
 use termorcharness_rpc::session::{SessionListing, SubscribedTask};
 use termorcharness_rpc::usage::{CostSplit, UsageBucket, UsageProvider, UsageSummary};
 use termorcharness_store::journal::{Event, UsageQuery};
@@ -224,13 +224,15 @@ impl HarnessHost {
     ) -> Result<FolderCatalog, String> {
         let ready = self.ready_ref()?;
         let source = Listing(engine);
+        // The user's skills are those of the engine a task would run on.
+        let home = engine.map_or("", EngineChoice::id);
         // As a session: a sub-agent's kernel is read-only, which a host left without
         // sandbox cannot enforce, so no `delegate` there, and no agent.
         let delegates = termorcharness_sandbox::host_reason().is_none();
         let agents = delegates.then_some(&source as &dyn AgentSource);
         ready
             .harness
-            .folder_catalog(folder, agents)
+            .folder_catalog(folder, RulesFor::of(home), agents)
             .map_err(|e| e.to_string())
     }
 

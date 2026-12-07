@@ -3,7 +3,7 @@
 //! task's [`Harness::load_skills`] and [`Harness::load_agents`] run, under the same trust.
 //! Never a skill's body nor an agent's instructions.
 use super::placement::{self, Placement};
-use super::rules::relative_dir;
+use super::rules::{relative_dir, RulesFor};
 use super::trust::Declarations;
 use super::{AgentSource, Harness, HarnessError, SkillOrigin};
 use serde::Serialize;
@@ -37,22 +37,24 @@ pub struct FolderCatalog {
 }
 
 impl Harness {
-    /// What a task started in `folder` would list: its project's skills and agents only
-    /// once the user trusted them as they are, the user's, and termorcharness's own agents,
-    /// resolved against `agents`, its source of sub-agents; no agent without one, as a
-    /// task that cannot delegate. Nothing is journaled, nothing started.
+    /// What a task started in `folder` on `engine` would list: its project's skills and
+    /// agents only once the user trusted them as they are, the user's skills of that
+    /// engine, the user's and termorcharness's own agents, resolved against `agents`, its
+    /// source of sub-agents; no agent without one, as a task that cannot delegate.
+    /// Nothing is journaled, nothing started.
     ///
     /// The declarations are read in the folder's checkout, where a task in a worktree
     /// reads them in its own checkout of the same commit.
     pub fn folder_catalog(
         &self,
         folder: &Path,
+        engine: RulesFor,
         agents: Option<&dyn AgentSource>,
     ) -> Result<FolderCatalog, HarnessError> {
         let (root, dir) = self.task_root(folder)?;
         let found = Declarations::read_down(&root, &dir);
         let trusted = self.trusted_of(found, || self.project_of_folder(folder))?;
-        let skills = self.skills_in(&root, &trusted, None, Default::default())?;
+        let skills = self.skills_in(&root, &trusted, None, engine)?;
         let agents = agents
             .map(|source| self.agents_in(&root, &trusted, &skills, &[], source, None))
             .unwrap_or_default();
@@ -175,7 +177,9 @@ mod tests {
         let harness = Harness::open(config, approver, Arc::new(NullSink)).unwrap();
 
         // Untrusted: the user's and termorcharness's only.
-        let catalog = harness.folder_catalog(&project, Some(&Source)).unwrap();
+        let catalog = harness
+            .folder_catalog(&project, RulesFor::Claude, Some(&Source))
+            .unwrap();
         assert_eq!(names(&catalog.skills, |s| &s.name), ["alpha", "zeta"]);
         assert!(catalog.skills.iter().all(|s| s.source == SkillOrigin::User));
         assert_eq!(
@@ -190,7 +194,9 @@ mod tests {
         let read = harness.project_trust(&project).unwrap();
         let digests: Vec<String> = read.declarations.iter().map(|d| d.sha256.clone()).collect();
         harness.trust_project(&project, &digests).unwrap();
-        let catalog = harness.folder_catalog(&project, Some(&Source)).unwrap();
+        let catalog = harness
+            .folder_catalog(&project, RulesFor::Claude, Some(&Source))
+            .unwrap();
         assert_eq!(
             names(&catalog.skills, |s| &s.name),
             ["alpha", "review", "zeta"]
@@ -213,18 +219,70 @@ mod tests {
             ".claude/skills/review/SKILL.md",
             &front("review", "x: 1\n"),
         );
-        let catalog = harness.folder_catalog(&project, Some(&Source)).unwrap();
+        let catalog = harness
+            .folder_catalog(&project, RulesFor::Claude, Some(&Source))
+            .unwrap();
         assert_eq!(names(&catalog.skills, |s| &s.name), ["alpha", "zeta"]);
 
         // No source of sub-agents, no agent; a folder that is not there, refused.
         assert!(harness
-            .folder_catalog(&project, None)
+            .folder_catalog(&project, RulesFor::Claude, None)
             .unwrap()
             .agents
             .is_empty());
         assert!(harness
-            .folder_catalog(&dir.path().join("absent"), Some(&Source))
+            .folder_catalog(&dir.path().join("absent"), RulesFor::Claude, Some(&Source))
             .is_err());
+    }
+
+    /// The user's skills are those of the engine the session runs on: Claude Code's
+    /// folder for Claude, Codex's for Codex, each name once, termorcharness's for another
+    /// engine. (Issue #102: every engine got termorcharness's, so none of the user's.)
+    #[test]
+    fn the_user_s_skills_are_those_of_the_session_s_engine() {
+        use crate::harness::NativeUserSkills;
+        let dir = tempfile::tempdir().unwrap();
+        let (project, home) = (dir.path().join("projet"), dir.path().join("home"));
+        std::fs::create_dir_all(&project).unwrap();
+        write(&home, ".claude/skills/pdf/SKILL.md", &front("pdf", ""));
+        write(
+            &home,
+            ".agents/skills/deploy/SKILL.md",
+            &front("deploy", ""),
+        );
+        write(&home, ".codex/skills/deploy/SKILL.md", &front("deploy", ""));
+        write(&home, ".codex/skills/review/SKILL.md", &front("review", ""));
+        write(
+            &home,
+            ".config/termorcharness/skills/own/SKILL.md",
+            &front("own", ""),
+        );
+        let mut config = HarnessConfig::new(dir.path().join("data"));
+        config.user_skills = Some(home.join(".config/termorcharness/skills"));
+        config.native_user_skills = [
+            (RulesFor::Claude, ".claude/skills"),
+            (RulesFor::Codex, ".agents/skills"),
+            (RulesFor::Codex, ".codex/skills"),
+        ]
+        .into_iter()
+        .map(|(engine, path)| NativeUserSkills {
+            engine,
+            dir: home.join(path),
+        })
+        .collect();
+        let approver = Arc::new(StaticApprover(Decision::Allow));
+        let harness = Harness::open(config, approver, Arc::new(NullSink)).unwrap();
+        let skills = |engine| {
+            let catalog = harness.folder_catalog(&project, engine, None).unwrap();
+            catalog
+                .skills
+                .into_iter()
+                .map(|s| s.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(skills(RulesFor::Claude), ["pdf"]);
+        assert_eq!(skills(RulesFor::Codex), ["deploy", "review"]);
+        assert_eq!(skills(RulesFor::Other), ["own"]);
     }
 
     fn git(repo: &Path, args: &[&str]) {
@@ -261,7 +319,7 @@ mod tests {
         let read = harness.project_trust(&app).unwrap();
         let digests: Vec<String> = read.declarations.iter().map(|d| d.sha256.clone()).collect();
         harness.trust_project(&app, &digests).unwrap();
-        let catalog = harness.folder_catalog(&app, None).unwrap();
+        let catalog = harness.folder_catalog(&app, RulesFor::Other, None).unwrap();
         assert_eq!(names(&catalog.skills, |s| &s.name), ["app", "root"]);
         assert!(catalog.agents.is_empty());
     }
