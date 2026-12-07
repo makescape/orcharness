@@ -29,7 +29,8 @@ Options : `--backend claude|api` (voir plus bas), `--task-file` (la consigne lue
 `--sandbox bwrap|none|docker:<conteneur>`, `--secret NOM=hôte1,hôte2`, `--allow-host hôte1,hôte2` (voir plus bas).
 Session (claude seulement, PRD 05, 03/12/2026) : `--session-id <uuid>` (session que Claude Code garde, au lieu de
 `--no-session-persistence`), `--resume <uuid>` (la reprend dans un nouveau processus ; exclut `--session-id`),
-`--stop-file <chemin>` (le Stop : quand le fichier apparaît, la commande bash en cours est arrêtée en bwrap, le tour
+`--stop-file <chemin>` (le Stop : quand le fichier apparaît, la commande bash en cours est arrêtée avec bwrap
+ou Docker, le tour
 interrompu, une ligne `stop` avec son délai journalisée et le fichier supprimé ; avec lui, une ligne `tool_start`
 précède chaque appel bash), `--then <texte>` (second message dans le même processus, après le premier tour).
 La transcription est celle de Claude Code (`~/.claude/projects/`) : leanharness ne garde aucune mémoire.
@@ -55,8 +56,36 @@ millisecondes) ; une ligne `assistant` porte `duration_ms` (délai jusqu'à la p
 `timeout_asked` (valeur demandée par le modèle, `null` sans argument), `timeout_s` (délai appliqué) et
 `output_bytes` ; la ligne `result` reprend `safety_stops` et `terminal_reason` du `result` de Claude Code
 (`null` s'il ne les donne pas : la ligne `refusal` ne peut pas porter ce compte, connu à la fin seulement).
-Ni le texte des sorties d'outil ni la réflexion du modèle n'y sont ajoutés.
+La trace détaillée des requêtes ou des résultats d'outil est facultative.
 `cargo run -- run` sans argument affiche l'aide complète.
+
+### Options de mesure et de contexte
+
+- `--meter` ajoute à un résultat bash par requête les derniers tokens d'entrée mesurés (cache compris),
+  la part du prompt relue depuis le cache, les quatre compteurs cumulés et le temps écoulé. L'estimation en dollars applique le tarif fixe du
+  benchmark aux requêtes observées. Un modèle sans tarif donne un coût inconnu. Le champ `summary.meter`
+  donne aussi la fenêtre de contexte et le coût du dernier résultat Claude Code quand ces données sont disponibles.
+- `--keep-outputs` conserve une copie masquée des sorties tronquées dans le dossier temporaire de l'exécution,
+  jusqu'à 64 Mio au total. Le résultat donne le chemin de la copie si elle est accessible. Bash peut la lire
+  sous `/run/lh/outputs` en bwrap (lecture seule) et la modifier en Docker ou sous `--backend api --sandbox none`.
+  La capture conserve jusqu'à 2 Mio d'octets bruts (tête et queue). La copie indique les octets perdus
+  et signale une capture interrompue. Dans Docker, les octets masqués transitent par stdin vers un dossier
+  sous `/tmp` créé dans le conteneur. Le nettoyage cible les copies identifiées et retire le dossier
+  s'il est vide. En cas d'arrêt forcé, le dossier ou la copie partielle peuvent subsister jusqu'à la
+  suppression du conteneur.
+- `--editable-context` (API et bwrap) expose les échanges déjà terminés dans `/run/lh/context.json`.
+  Écrire dans le même fichier permet de retirer une paire réussie complète ou de résumer le texte d'un résultat
+  réussi. Les identifiants, les erreurs, les refus, le tour en cours, la consigne initiale et le système restent
+  intacts. Une édition invalide conserve l'historique précédent, signale le rejet dans le résultat et republie
+  un fichier valide pour le tour suivant. Au-delà de 16 Mio, le fichier contient `null`.
+- `--trace` écrit la requête API masquée sous forme d'une ligne `request_trace` par tour. Pour la
+  reconstruire, conserver les `keep` premiers messages de la requête précédente, ajouter `append` et
+  placer le tout dans `frame.messages`. Avec Claude Code, `sdk_tool_result` contient le résultat d'outil
+  masqué envoyé à la CLI, qui gère elle-même ses requêtes au modèle et la persistance de la session.
+- `--cache-history` (API, cache actif) place un point de cache sur les trois derniers messages utilisateurs
+  éligibles, résultats d'outils compris, en plus du système. Le cache garde la durée fixée par `--cache-ttl`.
+- `--no-python-rule` retire la consigne Python sur les entiers de plus de 4 300 chiffres du prompt système.
+  Le benchmark peut ainsi isoler l'effet de cette seule règle.
 
 Préfixe stable (PRD 06) : le prompt système (consignes, `AGENTS.md`, index des skills avec des chemins
 relatifs au workdir) ne contient aucune donnée propre à l'exécution ; le chemin du workdir ouvre le premier
@@ -191,7 +220,9 @@ Le contrôle porte sur `$HOME` et sur le répertoire du compte (`getent passwd <
   `bench/bench_results.py` tarifie) ; un écart avec les requêtes vues donne une ligne `reconcile`, et le
   `summary` garde, champ par champ, le plus grand des deux totaux. Avec `api`, les écritures que l'API ne
   ventile pas vont dans `cache_write_5m_tokens` ou `cache_write_1h_tokens` selon `--cache-ttl`, et le tour est ouvert
-  avant l'envoi : une requête en échec est le tour 1 de sa ligne `error` comme du `summary`.
+  avant l'envoi : une requête en échec est le tour 1 de sa ligne `error` comme du `summary`. Une réponse
+  de fin vide consomme un tour et compte ses tokens. La même requête peut être renvoyée sans réexécuter
+  d'outil, jusqu'à trois réponses vides consécutives (`empty_response`).
   Puis
   une ligne `tool` par commande (commande, code de sortie, timeout, durée ; `is_error` vrai si timeout ou code
   différent de 0), une ligne `proxy` par décision du proxy (méthode, hôte, port, `allowed` ou `denied`, motif, noms
@@ -217,7 +248,8 @@ défaut. Budget du cœur (AGENTS.md, par responsabilité : boucle, outil bash, s
 et hors commentaires, sans les modules `#[cfg(test)]`, de `src/main.rs`, `src/agent.rs`, `src/bash.rs`,
 `src/context.rs`, plus la boucle et le journal du backend par défaut dans `src/claude.rs` (de `fn log(` jusqu'aux
 tests ; le reste du fichier est le protocole de Claude Code). Hors budget : `src/api.rs`, `src/sandbox.rs`,
-`src/proxy.rs` et le protocole. 1 349 lignes au PRD 05 (1 025 + 324) :
+`src/proxy.rs` et le protocole. Ce comptage historique donnait 1 709 lignes avant les expériences FreeHand
+et 1 972 avec elles. Il dépasse la cible indicative de 1 500 lignes et exclut le module expérimental de mesure.
 
 ```sh
 python3 -I -c '

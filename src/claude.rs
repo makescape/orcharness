@@ -457,6 +457,9 @@ const KINDS: [(&str, &str); 4] = [
 /// sum is raised to the `result`'s `usage` too. These totals win when larger,
 /// the ones bench/bench_results.py prices; any gap is journaled.
 fn reconcile(h: &mut Harness, result: &Value, done: &[Request]) -> Result<(), String> {
+    if let Some(meter) = &mut h.meter {
+        meter.sdk_result(result);
+    }
     let usage = &result["usage"];
     let mut per: std::collections::BTreeMap<String, [u64; 4]> = Default::default();
     for r in done {
@@ -852,7 +855,11 @@ impl Claude {
                                 log(h, r)?;
                             }
                             match h.bash(&input, refuse)? {
-                                Some((text, is_error)) => {
+                                Some((mut text, is_error)) => {
+                                    h.append_meter(&mut text);
+                                    if h.cfg.trace {
+                                        h.write(json!({"role":"sdk_tool_result","turn":h.totals.turns,"id":rpc_id,"content":text,"is_error":is_error}))?;
+                                    }
                                     s.mcp_reply(&id, tool_result(&rpc_id, &text, is_error))
                                 }
                                 None => {

@@ -20,8 +20,9 @@
 //! `Docker("[user@]container")`: each command runs in a running container
 //! through `docker exec`, as `user` when given, with `timeout` inside
 //! (stopping the `docker` client does not stop the process in the container).
-//! The container gets the command and `EXEC_MARKER` only: no other variable,
-//! no proxy, no harness binary. Context files are read there too.
+//! The container gets the command and `EXEC_MARKER`, no proxy or harness
+//! binary. Context files are read there too. Retention sends sanitized bytes
+//! on stdin to a private, temporary directory in the same container.
 
 use crate::context::{self, Files};
 use crate::{bash, proxy};
@@ -92,6 +93,143 @@ pub struct Sandbox {
     groups: bash::Groups,
     /// `--stop-file`: once it exists, a running bwrap command is killed (the Stop).
     pub stop_file: Option<PathBuf>,
+    pub outputs: Option<PathBuf>,
+    docker_outputs: Option<DockerOutputs>,
+    pub context_file: Option<PathBuf>,
+}
+
+struct DockerOutputs {
+    path: String,
+    inode: String,
+    files: Vec<(String, String)>,
+}
+
+const DOCKER_OUTPUT_PREFIX: &str = "/tmp/leanharness-outputs.";
+const DOCKER_OUTPUT_SUFFIX: usize = 12;
+
+fn output_identity(record: &str, prefix: &str) -> Option<(String, String)> {
+    let (path, inode) = record.trim_end_matches('\n').split_once(' ')?;
+    let suffix = path.strip_prefix(prefix)?;
+    let (dev, ino) = inode.split_once(':')?;
+    // Docker reports sandbox data. Admit only the shape our fixed scripts emit.
+    (suffix.len() == DOCKER_OUTPUT_SUFFIX
+        && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
+        && dev.parse::<u64>().is_ok()
+        && ino.parse::<u64>().is_ok())
+    .then(|| (path.to_owned(), inode.to_owned()))
+}
+
+fn docker_output_command(
+    spec: &str,
+    env: &[(String, String)],
+    script: &str,
+    args: &[&str],
+    input: bash::Input<'_>,
+) -> std::io::Result<bash::Output> {
+    let (user, container) = docker_target(spec);
+    let user = user.map_or(String::new(), |u| format!("-u {} ", quote(u)));
+    let args = args
+        .iter()
+        .map(|arg| quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let command = format!(
+        "docker exec -i -e {EXEC_MARKER} {user}-- {} timeout -s KILL 10 bash -c {} bash {args}",
+        quote(container),
+        quote(script),
+    );
+    let mut groups = bash::Groups::default();
+    let output = bash::run_io(
+        &command,
+        &std::env::temp_dir(),
+        Duration::from_secs(10) + DOCKER_GRACE,
+        env,
+        &mut groups,
+        input,
+    );
+    groups.forget();
+    output
+}
+
+impl DockerOutputs {
+    fn create(spec: &str, env: &[(String, String)]) -> Option<Self> {
+        let out = docker_output_command(
+            spec,
+            env,
+            r#"set -e
+umask 077
+dir=$(mktemp -d -- "$1")
+printf '%s %s\n' "$dir" "$(stat -c '%d:%i' -- "$dir")""#,
+            &[&format!(
+                "{DOCKER_OUTPUT_PREFIX}{}",
+                "X".repeat(DOCKER_OUTPUT_SUFFIX)
+            )],
+            bash::Input::Closed,
+        )
+        .ok()?;
+        if out.exit_code != Some(0) || !out.complete || out.dropped > 0 {
+            return None;
+        }
+        let (path, inode) = output_identity(&out.text, DOCKER_OUTPUT_PREFIX)?;
+        Some(Self {
+            path,
+            inode,
+            files: Vec::new(),
+        })
+    }
+
+    fn store(&mut self, spec: &str, env: &[(String, String)], text: String) -> Option<PathBuf> {
+        let size = text.len().to_string();
+        let out = docker_output_command(
+            spec,
+            env,
+            r#"set -eC
+[[ ! -L $1 ]]
+cd -P -- "$1"
+[[ $(stat -c '%d:%i' -- .) == "$2" ]]
+umask 077
+file=$(mktemp -u -- 'output.XXXXXXXXXXXX')
+[[ ! -e $file && ! -L $file ]]
+# noclobber makes creation exclusive. Keep the opened file for the upload.
+exec 3> "$file"
+id=$(stat -Lc '%d:%i' -- /proc/self/fd/3)
+printf '%s %s\n' "$file" "$id"
+cat >&3
+[[ $(stat -Lc '%s' -- /proc/self/fd/3) == "$3" ]]
+[[ $(stat -c '%d:%i' -- "$file") == "$id" ]]
+[[ $(stat -c '%d:%i' -- "$1") == "$2" ]]"#,
+            &[&self.path, &self.inode, &size],
+            bash::Input::Bytes(text.into_bytes()),
+        )
+        .ok()?;
+        let (name, inode) = output_identity(out.text.lines().next()?, "output.")?;
+        let path = Path::new(&self.path).join(&name);
+        // Track the file even if the bounded transfer stopped after its creation.
+        self.files.push((name, inode));
+        (out.exit_code == Some(0) && out.complete && out.dropped == 0).then_some(path)
+    }
+
+    fn clean(&self, spec: &str, env: &[(String, String)]) {
+        let names = self
+            .files
+            .iter()
+            .fold(String::new(), |mut list, (file, inode)| {
+                use std::fmt::Write as _;
+                let _ = writeln!(list, "{file} {inode}");
+                list
+            });
+        let _ = docker_output_command(
+            spec,
+            env,
+            r#"[[ ! -L $1 ]] && cd -P -- "$1" && [[ $(stat -c '%d:%i' -- .) == "$2" ]] || exit 0
+while read -r file id; do
+    [[ -f $file && ! -L $file && $(stat -c '%d:%i' -- "$file") == "$id" ]] && rm -f -- "$file"
+done
+[[ $(stat -c '%d:%i' -- "$1") == "$2" ]] && rmdir -- "$1" 2>/dev/null"#,
+            &[&self.path, &self.inode],
+            bash::Input::Bytes(names.into_bytes()),
+        );
+    }
 }
 
 struct Session {
@@ -167,6 +305,8 @@ fn output_json(out: &bash::Output) -> Value {
     json!({
         "text": out.text,
         "dropped": out.dropped,
+        "gap": out.gap,
+        "complete": out.complete,
         "exit_code": out.exit_code,
         "timed_out": out.timed_out,
         "duration_ms": out.duration.as_millis() as u64,
@@ -246,7 +386,20 @@ impl Sandbox {
             session: None,
             groups: bash::Groups::default(),
             stop_file: None,
+            outputs: None,
+            docker_outputs: None,
+            context_file: None,
         })
+    }
+
+    pub fn keep_docker_output(&mut self, text: String) -> Option<PathBuf> {
+        let Backend::Docker(spec) = &self.backend else {
+            return None;
+        };
+        if self.docker_outputs.is_none() {
+            self.docker_outputs = DockerOutputs::create(spec, &self.env);
+        }
+        self.docker_outputs.as_mut()?.store(spec, &self.env, text)
     }
 
     /// Host-namespace sockets under the workdir or the skills dir.
@@ -303,6 +456,12 @@ impl Sandbox {
         }
         cmd.arg("--ro-bind").arg(&exe).arg(&inner_exe);
         cmd.arg("--bind").arg(&self.socket).arg(&inner_socket);
+        if let Some(dir) = &self.outputs {
+            cmd.arg("--ro-bind").arg(dir).arg("/run/lh/outputs");
+        }
+        if let Some(file) = &self.context_file {
+            cmd.arg("--bind").arg(file).arg("/run/lh/context.json");
+        }
         cmd.arg("--chdir").arg(w).arg(&inner_exe);
         cmd.arg("sandbox-init")
             .arg(&inner_socket)
@@ -335,27 +494,57 @@ impl Sandbox {
             let secs = timeout.as_secs().max(1);
             let (user, container) = docker_target(spec);
             let user = user.map_or(String::new(), |u| format!("-u {} ", quote(u)));
+            let invocation = if self.stop_file.is_some() {
+                // Job control gives the command its own process group. Only the
+                // watcher reads fd 3; user code cannot read the control pipe.
+                let supervisor = r#"set -m
+exec 3<&0
+timeout --foreground -s KILL "$1" bash -c "$2" </dev/null 3<&- &
+job=$!
+( IFS= read -r _ <&3; kill -KILL -- "-$job" 2>/dev/null ) &
+watcher=$!
+wait "$job"
+status=$?
+kill "$watcher" 2>/dev/null
+wait "$watcher" 2>/dev/null
+if [ "$status" = 137 ] || [ "$status" = 124 ]; then kill -KILL -- "-$job" 2>/dev/null; fi
+exit "$status""#;
+                format!(
+                    "bash -c {} bash {secs} {}",
+                    quote(supervisor),
+                    quote(command)
+                )
+            } else {
+                format!("timeout -s KILL {secs} bash -c {}", quote(command))
+            };
             let line = format!(
-                "docker exec -i -e {EXEC_MARKER} {user}-w {} {} timeout -s KILL {secs} bash -c {}",
+                "docker exec -i -e {EXEC_MARKER} {user}-w {} {} {invocation}",
                 quote(&self.workdir.to_string_lossy()),
-                quote(container),
-                quote(command)
+                quote(container)
             );
             // The host directory is irrelevant: the command runs in the container.
             let host_dir = std::env::temp_dir();
             // The `docker` client is over (or killed on timeout) when `run` returns:
             // its group id is not kept, the container's processes have their own stop.
             let mut client = bash::Groups::default();
-            let out = bash::run(
+            let out = bash::run_io(
                 &line,
                 &host_dir,
                 timeout + DOCKER_GRACE,
                 &self.env,
                 &mut client,
+                self.stop_file
+                    .as_deref()
+                    .map_or(bash::Input::Closed, bash::Input::Stop),
             );
             client.forget();
             let mut out = out?;
-            if out.exit_code == Some(137) && out.duration >= timeout {
+            if self.stop_file.as_ref().is_some_and(|p| p.exists()) && out.exit_code == Some(137) {
+                out.text = "[stopped by the user]".into();
+                out.dropped = 0;
+                out.gap = 0;
+                out.complete = true;
+            } else if out.exit_code == Some(137) && out.duration >= timeout {
                 out.timed_out = true;
             }
             return Ok(out);
@@ -417,6 +606,8 @@ impl Sandbox {
             return Ok(bash::Output {
                 text: "[stopped by the user]".into(),
                 dropped: 0,
+                gap: 0,
+                complete: true,
                 exit_code: None,
                 timed_out: false,
                 duration: started.elapsed(),
@@ -441,10 +632,21 @@ impl Sandbox {
         Ok(bash::Output {
             text: v["text"].as_str().unwrap_or_default().to_string(),
             dropped: v["dropped"].as_u64().unwrap_or(0) as usize,
+            gap: v["gap"].as_u64().unwrap_or(0) as usize,
+            complete: v["complete"].as_bool().unwrap_or(false),
             exit_code: v["exit_code"].as_i64().map(|c| c as i32),
             timed_out: v["timed_out"].as_bool().unwrap_or(false),
             duration: Duration::from_millis(v["duration_ms"].as_u64().unwrap_or(0)),
         })
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        if let (Backend::Docker(spec), Some(outputs)) = (&self.backend, self.docker_outputs.take())
+        {
+            outputs.clean(spec, &self.env);
+        }
     }
 }
 

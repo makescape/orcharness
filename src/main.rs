@@ -4,6 +4,7 @@ mod api;
 mod bash;
 mod claude;
 mod context;
+mod meter;
 mod proxy;
 mod sandbox;
 
@@ -26,6 +27,12 @@ options:
   --model <id>            Claude model (default claude-opus-5-5)
   --max-tokens <n>        max output tokens per request (api default 8192, claude: Claude Code's)
   --temperature <f>       sampling temperature (api only; default: API default)
+  --meter                  add context, elapsed time and available costs to results and journal
+  --cache-history          keep recent cache breakpoints (direct API only)
+  --editable-context       let bash edit prior exchanges (direct API and bwrap)
+  --keep-outputs           keep bounded, sanitized bash output (bwrap, Docker or api + none)
+  --trace                  journal the sanitized API request changes or SDK tool results
+  --no-python-rule         omit the Python large-integer rule from the system prompt
   --no-cache              disable prompt caching
   --cache-ttl <5m|1h>     prompt cache lifetime (default 5m; list price on a subscription: 5m writes $5/M, 1h writes $8/M)
   --effort <level>        claude only: passed to `claude --effort` (low, medium, high, xhigh, max;
@@ -50,7 +57,7 @@ options:
   --session-id <uuid>     claude only: a session Claude Code keeps (its transcript, in ~/.claude/projects),
                           instead of --no-session-persistence
   --resume <uuid>         claude only: continue that session in this new process (excludes --session-id)
-  --stop-file <path>      the Stop: once the file exists, the running bash command is killed (bwrap), the
+  --stop-file <path>      the Stop: once the file exists, the running command is killed (bwrap or Docker), the
                           turn interrupted, a `stop` line journaled and the file removed
   --then <text>           claude only: a second user message, sent once the first turn has ended
   --refusal-fallback      claude only: when the model refuses, Claude Code retries on another model and
@@ -228,6 +235,12 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         stop_file: None,
         then: None,
         refusal_fallback: false,
+        meter: false,
+        cache_history: false,
+        editable_context: false,
+        keep_outputs: false,
+        trace: false,
+        python_rule: true,
     };
     let (mut secrets, mut allow_hosts) = (Vec::new(), Vec::new());
     let mut base_url = None;
@@ -235,6 +248,33 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut journal = None;
     let mut it = args[1..].iter();
     while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--editable-context" => {
+                cfg.editable_context = true;
+                continue;
+            }
+            "--keep-outputs" => {
+                cfg.keep_outputs = true;
+                continue;
+            }
+            "--meter" => {
+                cfg.meter = true;
+                continue;
+            }
+            "--cache-history" => {
+                cfg.cache_history = true;
+                continue;
+            }
+            "--trace" => {
+                cfg.trace = true;
+                continue;
+            }
+            "--no-python-rule" => {
+                cfg.python_rule = false;
+                continue;
+            }
+            _ => {}
+        }
         if flag == "--no-cache" {
             cfg.cache = false;
             continue;
@@ -386,6 +426,17 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--session-id, --resume, --then, --stop-file and --refusal-fallback need --backend claude"
                 .into(),
         );
+    }
+    if cfg.editable_context && cfg.backend != agent::BackendKind::Api {
+        return Err(
+            "--editable-context requires --backend api; Claude Code owns its session".into(),
+        );
+    }
+    if cfg.editable_context && cfg.sandbox != sandbox::Backend::Bwrap {
+        return Err("--editable-context requires bwrap session mounts".into());
+    }
+    if cfg.cache_history && (cfg.backend != agent::BackendKind::Api || !cfg.cache) {
+        return Err("--cache-history requires --backend api with caching enabled".into());
     }
     if docker && (!secrets.is_empty() || !allow_hosts.is_empty()) {
         return Err(

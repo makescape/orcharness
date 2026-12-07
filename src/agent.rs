@@ -3,11 +3,12 @@
 //! to the model and calls `Harness::bash` for each tool call.
 
 use crate::sandbox::{self, Sandbox};
-use crate::{bash, context, proxy};
+use crate::{bash, context, meter::Meter, proxy};
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -52,6 +53,12 @@ pub struct Config {
     pub then: Option<String>,
     /// claude only: Claude Code's refusal fallback left active (another model takes over).
     pub refusal_fallback: bool,
+    pub meter: bool,
+    pub cache_history: bool,
+    pub editable_context: bool,
+    pub keep_outputs: bool,
+    pub trace: bool,
+    pub python_rule: bool,
 }
 
 /// A model provider. It gets the task (`h.cfg.task`) and the system prompt,
@@ -104,12 +111,26 @@ impl Redactor {
 
     /// Redact every string of `value` before it is serialized: JSON escaping
     /// (quotes, backslashes) would hide the raw secret from `apply`.
-    fn apply_json(&self, value: &mut Value) {
+    pub fn apply_json(&self, value: &mut Value) {
         match value {
             Value::String(s) => *s = self.apply(s),
             Value::Array(items) => items.iter_mut().for_each(|v| self.apply_json(v)),
             Value::Object(map) => map.values_mut().for_each(|v| self.apply_json(v)),
             _ => {}
+        }
+    }
+
+    #[cfg(feature = "api")]
+    pub fn clean_payload(&self, value: &mut Value) {
+        match value {
+            Value::Array(values) => values.iter_mut().for_each(|v| self.clean_payload(v)),
+            Value::Object(map) => {
+                for (key, mut v) in std::mem::take(map) {
+                    self.clean_payload(&mut v);
+                    map.insert(self.apply(&key), v);
+                }
+            }
+            _ => self.apply_json(value),
         }
     }
 }
@@ -178,6 +199,11 @@ pub struct Harness<'a> {
     pub totals: Totals,
     /// Private directory of the run (proxy socket, backend files).
     pub run_dir: PathBuf,
+    outputs: Option<File>,
+    saved_bytes: usize,
+    started: Instant,
+    pub meter: Option<Meter>,
+    metered_turn: Option<u32>,
     sandbox: Sandbox,
     journal: Arc<Mutex<Journal>>,
 }
@@ -207,6 +233,10 @@ impl Harness<'_> {
     ) -> Result<(), String> {
         let tokens = |k: &str| usage[k].as_u64().unwrap_or(0);
         let delta = |k: &str| tokens(k).saturating_sub(replaces[k].as_u64().unwrap_or(0));
+        if let Some(meter) = &mut self.meter {
+            let model = extra["model"].as_str().unwrap_or(&self.cfg.model);
+            meter.request(turn, model, usage, replaces, &self.cfg.cache_ttl);
+        }
         let t = &mut self.totals;
         t.input_tokens += delta("input_tokens");
         t.output_tokens += delta("output_tokens");
@@ -224,6 +254,41 @@ impl Harness<'_> {
             record.as_object_mut().unwrap().extend(map);
         }
         self.write(record)
+    }
+
+    pub fn append_meter(&mut self, text: &mut String) {
+        if let Some(meter) = &self.meter
+            && self.metered_turn != Some(self.totals.turns)
+        {
+            text.push_str(&meter.text(&self.totals, self.started));
+            self.metered_turn = Some(self.totals.turns);
+        }
+    }
+
+    fn keep_local_output(&self, text: &str) -> Option<PathBuf> {
+        let dir = self.outputs.as_ref()?;
+        let name = format!("{}.txt", self.totals.tool_calls);
+        // Pin the original parent in the unconfined sandbox. Never overwrite an entry.
+        let target = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(&name);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(target)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .ok()?;
+        let host_path = self.run_dir.join("outputs");
+        let fixed = dir.metadata().ok()?;
+        let visible = host_path.symlink_metadata().ok()?;
+        if fixed.dev() != visible.dev() || fixed.ino() != visible.ino() {
+            return None;
+        }
+        let path = if self.cfg.sandbox == sandbox::Backend::None {
+            host_path
+        } else {
+            PathBuf::from("/run/lh/outputs")
+        };
+        Some(path.join(name))
     }
 
     /// One tool call. `None`: past `--max-tool-calls`, not run nor counted,
@@ -248,10 +313,38 @@ impl Harness<'_> {
             let turn = self.totals.turns;
             self.write(json!({"turn": turn, "role": "tool_start", "command": input["command"]}))?;
         }
-        let (output, is_error, mut record) = match refuse {
-            Some(msg) => (format!("error: {msg}"), true, json!({"error": msg})),
+        let (mut output, is_error, mut record, retained) = match refuse {
+            Some(msg) => (format!("error: {msg}"), true, json!({"error": msg}), None),
             None => run_tool(cfg, &mut self.sandbox, input, &self.redactor),
         };
+        if let Some(text) = retained {
+            if self.saved_bytes + text.len() <= 64 * 1024 * 1024 {
+                // A failed write can still have left a partial file.
+                self.saved_bytes += text.len();
+                let path = if matches!(cfg.sandbox, sandbox::Backend::Docker(_)) {
+                    self.sandbox.keep_docker_output(text)
+                } else {
+                    self.keep_local_output(&text)
+                };
+                if let Some(path) = path {
+                    let access = if cfg.sandbox == sandbox::Backend::Bwrap {
+                        "read-only copy"
+                    } else {
+                        "modifiable copy"
+                    };
+                    output.push_str(&format!(
+                        "\n[captured output ({access}): {}]",
+                        path.display()
+                    ));
+                    record["retained_output"] = json!(path);
+                } else {
+                    output.push_str("\n[captured output unavailable]");
+                    record["retained_output_error"] = json!("copy unavailable");
+                }
+            } else {
+                output.push_str("\n[session output quota reached]");
+            }
+        }
         self.totals.tool_errors += is_error as u32;
         record["turn"] = json!(self.totals.turns);
         record["role"] = json!("tool");
@@ -266,10 +359,10 @@ fn run_tool(
     sandbox: &mut Sandbox,
     input: &Value,
     redactor: &Redactor,
-) -> (String, bool, Value) {
+) -> (String, bool, Value, Option<String>) {
     let Some(command) = input["command"].as_str() else {
         let msg = "error: missing string field `command`".to_string();
-        return (msg, true, json!({"error": "missing command"}));
+        return (msg, true, json!({"error": "missing command"}), None);
     };
     let secs = input["timeout"]
         .as_u64()
@@ -277,11 +370,22 @@ fn run_tool(
         .clamp(1, cfg.max_timeout);
     match sandbox.exec(command, Duration::from_secs(secs)) {
         Ok(out) => {
-            let mut text = bash::truncate(
-                &redactor.apply(&out.text),
-                out.dropped,
-                cfg.max_output_bytes,
-            );
+            let (head, tail) = out.text.split_at(if out.dropped > 0 {
+                out.gap
+            } else {
+                out.text.len()
+            });
+            let retained = cfg.keep_outputs && (out.dropped > 0 || !out.complete);
+            let mut clean = redactor.apply(head);
+            let gap = clean.len();
+            if out.dropped > 0 {
+                clean.push_str(&redactor.apply(tail));
+            }
+            let mut text = bash::truncate(&clean, out.dropped, cfg.max_output_bytes);
+            let incomplete = "\n[capture ended before the output stream closed]";
+            if !out.complete {
+                text.push_str(incomplete);
+            }
             // Said after the cut, so never lost; how to get more time when there is any.
             if out.timed_out {
                 text.push_str(&format!("\n[timed out after {secs}s"));
@@ -298,19 +402,33 @@ fn run_tool(
                 "timed_out": out.timed_out,
                 "duration_ms": out.duration.as_millis() as u64,
                 "output_bytes": out.text.len() + out.dropped,
+                "capture_dropped_bytes": out.dropped,
+                "capture_complete": out.complete,
                 "timeout_s": secs,
                 "timeout_asked": input["timeout"],
             });
+            let retained = (retained || (cfg.keep_outputs && clean.len() > cfg.max_output_bytes))
+                .then(|| {
+                    if out.dropped > 0 {
+                        clean.insert_str(gap, &bash::omission(out.dropped));
+                    }
+                    if !out.complete {
+                        clean.push_str(incomplete);
+                    }
+                    clean
+                });
             (
                 format!("{text}\n[exit code: {code}]"),
                 out.timed_out || out.exit_code != Some(0),
                 record,
+                retained,
             )
         }
         Err(e) => (
             format!("error: could not run bash in the sandbox: {e}"),
             true,
             json!({"command": command, "error": e.to_string()}),
+            None,
         ),
     }
 }
@@ -349,10 +467,24 @@ pub fn run(
     let events: proxy::Events = Arc::new(Mutex::new(None));
     let credential = proxy::start(&socket, Arc::clone(&cfg.policy), Arc::clone(&events))
         .map_err(|e| format!("proxy: {e}"))?;
+    secrets.push(&credential);
     let names = cfg.policy.secrets.iter().map(|s| s.name.clone()).collect();
     let (w, s) = (&cfg.workdir, &cfg.skills_dir);
     let mut sandbox = Sandbox::new(cfg.sandbox.clone(), w, s, &socket, &credential, names)
         .map_err(|e| format!("sandbox: {e}"))?;
+    let outputs = if cfg.keep_outputs && !matches!(cfg.sandbox, sandbox::Backend::Docker(_)) {
+        let path = run_dir.0.join("outputs");
+        std::fs::create_dir(&path).map_err(|e| e.to_string())?;
+        sandbox.outputs = Some(path.clone());
+        Some(File::open(path).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    if cfg.editable_context {
+        let path = run_dir.0.join("context.json");
+        std::fs::write(&path, "[]").map_err(|e| e.to_string())?;
+        sandbox.context_file = Some(path);
+    }
     sandbox.stop_file = cfg.stop_file.clone();
     // Fail before the first model call rather than burn every turn on errors.
     match sandbox.exec("true", Duration::from_secs(30)) {
@@ -392,12 +524,23 @@ pub fn run(
         note = "The sandbox has no network access.\n".into();
     }
     // AGENTS.md and the skills index are read where bash runs.
-    let system = context::system_prompt(&mut sandbox, &cfg.workdir, &cfg.skills_dir, &note);
+    let system = context::system_prompt(
+        &mut sandbox,
+        &cfg.workdir,
+        &cfg.skills_dir,
+        &note,
+        cfg.python_rule,
+    );
     let mut h = Harness {
         cfg,
         redactor: Redactor::new(&secrets),
         totals: Totals::default(),
         run_dir: run_dir.0.clone(),
+        outputs,
+        saved_bytes: 0,
+        started,
+        meter: cfg.meter.then(Meter::default),
+        metered_turn: None,
         sandbox,
         journal,
     };
@@ -406,6 +549,7 @@ pub fn run(
         sandbox,
         journal,
         mut totals,
+        meter,
         ..
     } = h;
     let stop = stop?;
@@ -429,6 +573,9 @@ pub fn run(
     });
     if !totals.models.is_null() {
         summary["models"] = totals.models;
+    }
+    if let Some(meter) = meter {
+        summary["meter"] = meter.summary(started);
     }
     let written = journal.lock().unwrap().write(&mut summary);
     written.map_err(|e| format!("journal write failed: {e}"))?;
@@ -464,6 +611,12 @@ pub mod tests {
             stop_file: None,
             then: None,
             refusal_fallback: false,
+            meter: false,
+            cache_history: false,
+            editable_context: false,
+            keep_outputs: false,
+            trace: false,
+            python_rule: true,
         }
     }
 
@@ -503,7 +656,8 @@ pub mod tests {
     fn nonzero_exit_is_an_error() {
         let r = Redactor(vec![]);
         let mut sb = none_sandbox();
-        let (out, is_error, _) = run_tool(&cfg(false), &mut sb, &json!({"command": "exit 4"}), &r);
+        let (out, is_error, _, _) =
+            run_tool(&cfg(false), &mut sb, &json!({"command": "exit 4"}), &r);
         assert!(is_error && out.ends_with("[exit code: 4]"));
     }
 
@@ -512,7 +666,7 @@ pub mod tests {
         let r = Redactor(vec![]);
         let mut sb = none_sandbox();
         let cmd = |t| json!({"command": "sleep 5", "timeout": t});
-        let (out, is_error, rec) = run_tool(&cfg(false), &mut sb, &cmd(1), &r);
+        let (out, is_error, rec, _) = run_tool(&cfg(false), &mut sb, &cmd(1), &r);
         assert!(is_error && rec["timed_out"] == true, "{out}");
         let hint =
             "[timed out after 1s: rerun with a larger `timeout`, up to 10s]\n[exit code: none]";
@@ -525,9 +679,9 @@ pub mod tests {
     fn tool_rejects_missing_command_and_clamps_timeout() {
         let r = Redactor(vec![]);
         let mut sb = none_sandbox();
-        let (out, is_error, _) = run_tool(&cfg(false), &mut sb, &json!({}), &r);
+        let (out, is_error, _, _) = run_tool(&cfg(false), &mut sb, &json!({}), &r);
         assert!(is_error && out.contains("command"));
-        let (out, is_error, rec) = run_tool(
+        let (out, is_error, rec, _) = run_tool(
             &cfg(false),
             &mut sb,
             &json!({"command": "echo hi", "timeout": 0}),

@@ -304,6 +304,38 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
 }
 
 #[test]
+fn meter_and_trace_report_only_the_sdk_boundary_and_observed_usage() {
+    let t = Trial::new(
+        "meter-trace",
+        json!({
+            "steps": [{"command": "cat secret.txt"}, {"text": "Done."}],
+            "model_usage": {"claude-opus-5-5": {"contextWindow": 200000}},
+        }),
+    );
+    std::fs::write(t.work.join("secret.txt"), FAKE_TOKEN).unwrap();
+    let out = t.run(
+        &["--meter", "--trace", "--no-python-rule"],
+        &[("CLAUDE_CODE_OAUTH_TOKEN", FAKE_TOKEN)],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let journal = t.journal();
+    let record = journal
+        .iter()
+        .find(|line| line["role"] == "sdk_tool_result")
+        .unwrap();
+    let outputs = t.results();
+    assert_eq!(record["content"], outputs[0]);
+    assert!(outputs[0].contains("[REDACTED]") && !outputs[0].contains(FAKE_TOKEN));
+    assert!(outputs[0].contains("153 tokens on request 1"));
+    assert!(outputs[0].contains("estimated for observed usage"));
+    assert!(!journal.iter().any(|line| line["role"] == "request_trace"));
+    let meter = &journal.last().unwrap()["meter"];
+    assert_eq!(meter["context_window_tokens"], 200000);
+    assert_eq!(meter["sdk_reported_cost_usd"], 0.01);
+    assert_eq!(meter["measured_input_tokens"], 253);
+}
+
+#[test]
 fn a_frame_after_the_tool_call_still_counts_in_its_request() {
     let t = Trial::new(
         "late",
@@ -1140,6 +1172,138 @@ fn a_stop_file_cuts_the_command_interrupts_the_turn_and_then_continues_in_the_sa
     assert!(journal[at("stop")]["lag_ms"].as_u64().is_some());
     assert_eq!(roles.iter().filter(|r| **r == "result").count(), 2);
     assert_eq!(journal.last().unwrap()["stop"], "end_turn");
+}
+
+struct TestDocker(String);
+
+impl Drop for TestDocker {
+    fn drop(&mut self) {
+        let _ = Command::new("docker").args(["rm", "-f", &self.0]).output();
+    }
+}
+
+fn test_docker(t: &Trial) -> Option<TestDocker> {
+    let image = std::env::var("LEANHARNESS_TEST_DOCKER_IMAGE").ok()?;
+    let mount = format!("{}:{}", t.work.display(), t.work.display());
+    let start = Command::new("docker")
+        .args([
+            "run",
+            "--pull=never",
+            "--rm",
+            "-d",
+            "--network",
+            "none",
+            "-v",
+            &mount,
+            &image,
+            "sleep",
+            "60",
+        ])
+        .output()
+        .unwrap();
+    assert!(start.status.success(), "{}", stderr(&start));
+    Some(TestDocker(
+        String::from_utf8(start.stdout).unwrap().trim().into(),
+    ))
+}
+
+#[test]
+fn docker_stop_reaches_the_command_group_and_preserves_claude_session() {
+    let t = Trial::new(
+        "docker-stop",
+        json!({
+            "steps": [{"command": "touch stop; (sleep 3; touch orphan) & sleep 30; touch never"},
+                      {"wait_interrupt": true}],
+            "steps2": [{"command":"touch resumed"}, {"text":"Done."}]
+        }),
+    );
+    let Some(container) = test_docker(&t) else {
+        eprintln!("skipped Docker Stop: set LEANHARNESS_TEST_DOCKER_IMAGE");
+        return;
+    };
+    let sandbox = format!("docker:{}", container.0);
+    let stop = t.work.join("stop");
+    let out = t.run(
+        &[
+            "--sandbox",
+            &sandbox,
+            "--stop-file",
+            stop.to_str().unwrap(),
+            "--then",
+            "continue",
+        ],
+        &[],
+    );
+    std::thread::sleep(Duration::from_secs(3));
+    let orphan = t.work.join("orphan").exists();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!orphan && !t.work.join("never").exists());
+    assert!(t.work.join("resumed").exists());
+    assert_eq!(t.find("argv").len(), 1);
+}
+
+#[test]
+fn docker_retains_sanitized_output_for_the_next_command_and_cleans_only_its_copies() {
+    let t = Trial::new(
+        "docker-output",
+        json!({"steps": [
+            {"command": "echo once >> count; seq 500; echo MIDDLE-NEEDLE; cat fake-secret.txt; echo; seq 501 1000"},
+            {"command": r#"set -e
+set -- /tmp/leanharness-outputs.*/output.*
+test "$#" -eq 1
+grep -Fx 'MIDDLE-NEEDLE' "$1"
+grep -Fx '[REDACTED]' "$1"
+printf 'MODIFIED\n' >> "$1"
+tail -n1 "$1"
+printf 'untouched' > "${1%/*}/unrelated"
+"#},
+            {"text":"Done."}
+        ]}),
+    );
+    let Some(container) = test_docker(&t) else {
+        eprintln!("skipped Docker retention: set LEANHARNESS_TEST_DOCKER_IMAGE");
+        return;
+    };
+    std::fs::write(t.work.join("fake-secret.txt"), FAKE_TOKEN).unwrap();
+    let sandbox = format!("docker:{}", container.0);
+    let out = t.run(
+        &[
+            "--sandbox",
+            &sandbox,
+            "--keep-outputs",
+            "--max-output-bytes",
+            "256",
+        ],
+        &[("CLAUDE_CODE_OAUTH_TOKEN", FAKE_TOKEN)],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let outputs = t.results();
+    assert!(!outputs[0].contains("MIDDLE-NEEDLE"));
+    assert!(outputs[0].contains("modifiable copy"));
+    assert!(outputs[1].contains("MIDDLE-NEEDLE\n[REDACTED]\nMODIFIED"));
+    assert!(outputs.iter().all(|text| !text.contains(FAKE_TOKEN)));
+    assert_eq!(
+        std::fs::read_to_string(t.work.join("count")).unwrap(),
+        "once\n"
+    );
+    let journal = t.journal();
+    let file = journal
+        .iter()
+        .find_map(|line| line["retained_output"].as_str())
+        .unwrap();
+    let after = Command::new("docker")
+        .args([
+            "exec",
+            &container.0,
+            "bash",
+            "-c",
+            r#"test ! -e "$1" && test "$(cat "${1%/*}/unrelated")" = untouched"#,
+            "bash",
+            file,
+        ])
+        .output()
+        .unwrap();
+    assert!(after.status.success(), "{}", stderr(&after));
 }
 
 #[test]

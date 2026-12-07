@@ -26,6 +26,9 @@ pub struct Output {
     /// Head and tail of the output; `dropped` bytes between them were lost.
     pub text: String,
     pub dropped: usize,
+    /// Byte offset of the gap in the UTF-8 text, before redaction.
+    pub gap: usize,
+    pub complete: bool,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub duration: Duration,
@@ -59,13 +62,35 @@ pub fn run(
     env: &[(String, String)],
     groups: &mut Groups,
 ) -> std::io::Result<Output> {
+    run_io(command, workdir, timeout, env, groups, Input::Closed)
+}
+
+pub enum Input<'a> {
+    Closed,
+    /// Closing stdin requests cancellation from the Docker supervisor.
+    Stop(&'a Path),
+    Bytes(Vec<u8>),
+}
+
+pub fn run_io(
+    command: &str,
+    workdir: &Path,
+    timeout: Duration,
+    env: &[(String, String)],
+    groups: &mut Groups,
+    input: Input<'_>,
+) -> std::io::Result<Output> {
     let start = Instant::now();
     let mut cmd = Command::new("bash");
     cmd.arg("-c")
         .arg(format!("exec 2>&1\n{command}"))
         .current_dir(workdir)
         .env_clear()
-        .stdin(Stdio::null())
+        .stdin(if matches!(input, Input::Closed) {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0);
@@ -76,6 +101,19 @@ pub fn run(
     }
     cmd.envs(env.iter().map(|(k, v)| (k, v)));
     let mut child = cmd.spawn()?;
+    let mut control_input = child.stdin.take();
+    let stop_file = match input {
+        Input::Stop(path) => Some(path),
+        Input::Bytes(bytes) => {
+            let mut pipe = control_input.take().expect("piped stdin");
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let _ = pipe.write_all(&bytes);
+            });
+            None
+        }
+        Input::Closed => None,
+    };
     groups.0.push(child.id());
     let buf = Arc::new(Mutex::new(Capture::default()));
     let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -83,19 +121,24 @@ pub fn run(
     let reader_buf = Arc::clone(&buf);
     std::thread::spawn(move || {
         let mut chunk = [0u8; 8192];
-        while let Ok(n) = stdout.read(&mut chunk) {
-            if n == 0 {
-                break;
+        let eof = loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break true,
+                Ok(n) => reader_buf.lock().unwrap().push(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break false,
             }
-            reader_buf.lock().unwrap().push(&chunk[..n]);
-        }
-        let _ = done_tx.send(());
+        };
+        let _ = done_tx.send(eof);
     });
 
     let deadline = start + timeout;
     let (status, timed_out) = loop {
         if let Some(status) = child.try_wait()? {
             break (Some(status), false);
+        }
+        if control_input.is_some() && stop_file.is_some_and(Path::exists) {
+            drop(control_input.take());
         }
         if Instant::now() >= deadline {
             kill_groups(&[child.id()]);
@@ -104,15 +147,19 @@ pub fn run(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let _ = done_rx.recv_timeout(if timed_out {
-        Duration::ZERO
-    } else {
-        DRAIN_GRACE
-    });
-    let (text, dropped) = buf.lock().unwrap().finish();
+    let complete = done_rx
+        .recv_timeout(if timed_out {
+            Duration::ZERO
+        } else {
+            DRAIN_GRACE
+        })
+        .unwrap_or(false);
+    let (text, dropped, gap) = buf.lock().unwrap().finish();
     Ok(Output {
         text,
         dropped,
+        gap,
+        complete,
         exit_code: status.and_then(|s| s.code()),
         timed_out,
         duration: start.elapsed(),
@@ -148,15 +195,24 @@ impl Capture {
     /// free the buffers. A background process may still hold the pipe: its
     /// reader keeps draining it (closing the pipe would kill the process with
     /// SIGPIPE) but no longer stores anything.
-    fn finish(&mut self) -> (String, usize) {
-        let mut bytes = std::mem::take(&mut self.head);
-        bytes.extend(&self.tail);
+    fn finish(&mut self) -> (String, usize, usize) {
         let dropped = self.dropped;
+        let mut head = std::mem::take(&mut self.head);
+        let tail = self.tail.make_contiguous();
+        let (text, gap) = if dropped > 0 {
+            let mut text = String::from_utf8_lossy(&head).into_owned();
+            let gap = text.len();
+            text.push_str(&String::from_utf8_lossy(tail));
+            (text, gap)
+        } else {
+            head.extend_from_slice(tail);
+            (String::from_utf8_lossy(&head).into_owned(), 0)
+        };
         *self = Capture {
             finished: true,
             ..Capture::default()
         };
-        (String::from_utf8_lossy(&bytes).into_owned(), dropped)
+        (text, dropped, gap)
     }
 }
 
@@ -184,9 +240,8 @@ pub fn truncate(text: &str, dropped: usize, max_bytes: usize) -> String {
     if dropped == 0 && text.len() <= max_bytes {
         return text.to_string();
     }
-    let marker = |n: usize| format!("\n[... {n} bytes omitted ...]\n");
     // The marker never grows past its size for the whole output.
-    let half = max_bytes.saturating_sub(marker(text.len() + dropped).len()) / 2;
+    let half = max_bytes.saturating_sub(omission(text.len() + dropped).len()) / 2;
     let mut head_end = half.min(text.len());
     while !text.is_char_boundary(head_end) {
         head_end -= 1;
@@ -199,9 +254,13 @@ pub fn truncate(text: &str, dropped: usize, max_bytes: usize) -> String {
     format!(
         "{}{}{}",
         &text[..head_end],
-        marker(omitted),
+        omission(omitted),
         &text[tail_start..]
     )
+}
+
+pub fn omission(bytes: usize) -> String {
+    format!("\n[... {bytes} bytes omitted ...]\n")
 }
 
 #[cfg(test)]
@@ -285,7 +344,8 @@ mod tests {
         }
         c.push(b"END");
         assert!(c.head.len() == CAPTURE_HALF && c.tail.len() == CAPTURE_HALF);
-        let (text, dropped) = c.finish();
+        let (text, dropped, gap) = c.finish();
+        assert_eq!(gap, CAPTURE_HALF);
         assert!(text.starts_with("START") && text.ends_with("END"));
         assert_eq!(text.len() + dropped, 5 + 600 * 8192 + 3);
         c.push(b"late output from a background process");

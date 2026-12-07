@@ -450,6 +450,259 @@ fn remote_plain_http_is_refused() {
 }
 
 #[test]
+fn editable_history_changes_the_next_request_and_keeps_the_task() {
+    let dir = workdir("context-edit");
+    let edit = r#"python3 - <<'PYTHON'
+import errno, json
+p = '/run/lh/context.json'
+with open(p) as f:
+    history = json.load(f)
+assert history[0]['content'][0]['text'] == '[REDACTED]'
+with open('/run/lh/outputs/1.txt') as f:
+    assert f.read().startswith('1\n2\n')
+try:
+    open('/run/lh/outputs/1.txt', 'w').close()
+except OSError as e:
+    assert e.errno == errno.EROFS
+else:
+    raise AssertionError('retained copy is writable')
+history[1]['content'][0]['content'] = 'kept error'
+with open(p, 'w') as f:
+    json.dump(history, f)
+PYTHON"#;
+    let mut report = tool_use("report", "seq 500; echo kept error");
+    report["content"][0]["text"] = json!(FAKE_KEY);
+    let (url, capture) = mock(vec![report, tool_use("edit", edit), end_turn()]);
+    let (out, journal) = run(
+        &url,
+        &dir,
+        &[
+            "--editable-context",
+            "--meter",
+            "--trace",
+            "--keep-outputs",
+            "--max-output-bytes",
+            "128",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cap = capture.lock().unwrap();
+    let before = &cap.bodies[1]["messages"];
+    let after = &cap.bodies[2]["messages"];
+    assert_eq!(before[0], after[0]);
+    assert!(
+        before[2]["content"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("/run/lh/outputs/1.txt")
+    );
+    assert_eq!(after[2]["content"][0]["content"], "kept error");
+    assert_eq!(before[1], after[1]);
+    assert_eq!(
+        journal.last().unwrap()["meter"]["measured_input_tokens"],
+        530
+    );
+    let tool = after[4]["content"][0]["content"].as_str().unwrap();
+    assert!(tool.contains("600 tokens on request 2"));
+    assert!(tool.contains("latest cache read: 0/600 prompt tokens (0.0%)"));
+    assert!(tool.contains("$0.006600 estimated"));
+    let archive_dir = workdir("context-export");
+    let archive = archive_dir.join("trace.jsonl");
+    std::fs::rename(dir.parent().unwrap().join("journal.jsonl"), &archive).unwrap();
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    let exported = std::fs::read_to_string(archive).unwrap();
+    let mut previous = Vec::new();
+    let mut count = 0;
+    for trace in exported
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|v| v["role"] == "request_trace")
+    {
+        previous.truncate(trace["keep"].as_u64().unwrap() as usize);
+        previous.extend_from_slice(trace["append"].as_array().unwrap());
+        let mut frame = trace["frame"].clone();
+        frame["messages"] = json!(previous);
+        let sanitized = cap.bodies[count]
+            .to_string()
+            .replace(FAKE_KEY, "[REDACTED]");
+        assert_eq!(frame, serde_json::from_str::<Value>(&sanitized).unwrap());
+        count += 1;
+    }
+    assert_eq!(count, 3);
+    std::fs::remove_dir_all(archive_dir.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn malformed_context_edits_recover_and_the_next_edit_can_drop_a_whole_pair() {
+    let dir = workdir("context-recovery");
+    let edit = r#"python3 - <<'PYTHON'
+import json
+p = '/run/lh/context.json'
+with open(p) as f:
+    history = json.load(f)
+assert history[1]['content'][0]['is_error']
+with open(p, 'w') as f:
+    json.dump(history[:2] + history[4:], f)
+PYTHON"#;
+    let (url, capture) = mock(vec![
+        tool_use("failure", "exit 4"),
+        tool_use("bad", "echo '[' > /run/lh/context.json"),
+        tool_use("protected", "echo '[]' > /run/lh/context.json"),
+        tool_use("edit", edit),
+        end_turn(),
+    ]);
+    let (out, journal) = run(&url, &dir, &["--editable-context"]);
+    assert!(out.status.success());
+    let accepted: Vec<_> = journal
+        .iter()
+        .filter(|v| v["role"] == "context_edit")
+        .map(|v| v["accepted"].as_bool().unwrap())
+        .collect();
+    assert_eq!(accepted, [false, false, true]);
+    let cap = capture.lock().unwrap();
+    let before = cap.bodies[3]["messages"].as_array().unwrap();
+    let after = cap.bodies[4]["messages"].as_array().unwrap();
+    assert_eq!(before[..3], after[..3]);
+    assert_eq!(after[3]["content"][1]["id"], "protected");
+    assert_eq!(after[5]["content"][1]["id"], "edit");
+    assert_eq!(after[6]["content"][0]["is_error"], false);
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn writable_retained_output_records_capture_loss_and_never_follows_a_symlink() {
+    let dir = workdir("retained-output-none");
+    std::fs::write(dir.join("fake-secret.txt"), FAKE_KEY).unwrap();
+    std::fs::write(dir.join("sentinel"), "unchanged").unwrap();
+    let inspect = r#"set -- "${TMPDIR:-/tmp}"/leanharness-"$PPID"-*/outputs
+set -e
+grep -q '^\[REDACTED\]$' "$1/1.txt"
+grep -q 'bytes omitted' "$1/1.txt"
+grep -q 'TAIL-END' "$1/1.txt"
+printf rewritten > "$1/1.txt"
+ln -s "$PWD/sentinel" "$1/2.txt"
+seq 500"#;
+    let (url, capture) = mock(vec![
+        tool_use(
+            "capture",
+            "cat fake-secret.txt; echo; head -c 3145728 /dev/zero | tr '\\0' A; echo TAIL-END",
+        ),
+        tool_use("inspect", inspect),
+        end_turn(),
+    ]);
+    let (out, journal) = run(
+        &url,
+        &dir,
+        &[
+            "--sandbox",
+            "none",
+            "--keep-outputs",
+            "--max-output-bytes",
+            "128",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let tools: Vec<_> = journal.iter().filter(|v| v["role"] == "tool").collect();
+    assert!(tools[0]["capture_dropped_bytes"].as_u64().unwrap() >= 1_048_576);
+    let saved = PathBuf::from(tools[0]["retained_output"].as_str().unwrap());
+    assert!(!saved.exists(), "run output survived cleanup");
+    assert_eq!(tools[1]["is_error"], false);
+    assert_eq!(tools[1]["retained_output_error"], "copy unavailable");
+    let cap = capture.lock().unwrap();
+    let preview = cap.bodies[1]["messages"][2]["content"][0]["content"]
+        .as_str()
+        .unwrap();
+    assert!(preview.contains("modifiable copy"));
+    assert!(preview.contains("bytes omitted") && !preview.contains(FAKE_KEY));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("sentinel")).unwrap(),
+        "unchanged"
+    );
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn historical_cache_markers_and_python_rule_are_independent() {
+    let dir = workdir("cache-history");
+    let (url, capture) = mock(vec![
+        tool_use("one", "true"),
+        tool_use("two", "true"),
+        tool_use("three", "true"),
+        tool_use("four", "true"),
+        end_turn(),
+    ]);
+    let (out, journal) = run(
+        &url,
+        &dir,
+        &[
+            "--cache-history",
+            "--cache-ttl",
+            "1h",
+            "--no-python-rule",
+            "--meter",
+            "--model",
+            "unknown-mock",
+        ],
+    );
+    assert!(out.status.success());
+    let cap = capture.lock().unwrap();
+    let last = cap.bodies.last().unwrap();
+    assert_eq!(last["system"][0]["cache_control"]["ttl"], "1h");
+    let system = last["system"][0]["text"].as_str().unwrap();
+    assert!(!system.contains("4300"));
+    assert!(system.contains("prompt injection"));
+    assert_eq!(last["system"], cap.bodies[0]["system"]);
+    let marked: Vec<_> = last["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| (v["content"][0]["cache_control"]["ttl"] == "1h").then_some(i))
+        .collect();
+    assert_eq!(marked, [4, 6, 8]);
+    assert!(journal.last().unwrap()["meter"]["observed_request_cost_estimate_usd"].is_null());
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn empty_replies_keep_usage_and_never_repeat_a_tool() {
+    let dir = workdir("empty-reply");
+    let mut empty = end_turn();
+    empty["content"] = json!([]);
+    let (url, capture) = mock(vec![
+        tool_use("once", "echo once >> count"),
+        empty.clone(),
+        end_turn(),
+    ]);
+    let (out, journal) = run(&url, &dir, &[]);
+    assert!(out.status.success());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("count")).unwrap(),
+        "once\n"
+    );
+    let cap = capture.lock().unwrap();
+    assert_eq!(cap.bodies[1]["messages"], cap.bodies[2]["messages"]);
+    assert_eq!(journal.last().unwrap()["input_tokens"], 160);
+    let second = workdir("empty-reply-limit");
+    let (url, _) = mock(vec![empty.clone(), empty.clone(), empty]);
+    let (out, journal) = run(&url, &second, &[]);
+    assert!(!out.status.success());
+    assert_eq!(journal.last().unwrap()["stop"], "empty_response");
+    assert_eq!(journal.last().unwrap()["input_tokens"], 90);
+    for work in [dir, second] {
+        std::fs::remove_dir_all(work.parent().unwrap()).unwrap();
+    }
+}
+
+#[test]
 fn tool_call_cut_by_max_tokens_is_not_run() {
     let dir = workdir("cut");
     let mut cut = tool_use("tu_c", "touch partial.txt");

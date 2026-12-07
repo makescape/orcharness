@@ -4,10 +4,13 @@
 use crate::agent::{self, Backend, Config, Harness};
 use crate::context;
 use serde_json::{Value, json};
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, Write};
 use std::time::{Duration, Instant};
 
 const API_VERSION: &str = "2023-06-01";
 const MAX_ATTEMPTS: u32 = 7;
+const CONTEXT_FILE_LIMIT: usize = 16 * 1024 * 1024;
 
 pub struct Client {
     agent: ureq::Agent,
@@ -129,10 +132,16 @@ fn request(cfg: &Config, tool: &Value, system: &str, messages: &[Value]) -> Valu
             ephemeral["ttl"] = json!("1h");
         }
         system[0]["cache_control"] = ephemeral.clone();
-        if let Some(Value::Array(blocks)) = messages.last_mut().map(|m| &mut m["content"])
-            && let Some(block) = blocks.last_mut()
+        let count = if cfg.cache_history { 3 } else { 1 };
+        for message in messages
+            .iter_mut()
+            .rev()
+            .filter(|m| m["role"] == "user")
+            .take(count)
         {
-            block["cache_control"] = ephemeral;
+            if let Some(block) = message["content"].as_array_mut().and_then(|b| b.last_mut()) {
+                block["cache_control"] = ephemeral.clone();
+            }
         }
     }
     let mut body = json!({
@@ -148,19 +157,131 @@ fn request(cfg: &Config, tool: &Value, system: &str, messages: &[Value]) -> Valu
     body
 }
 
+/// Validate edited history against complete exchanges previously sent. Tool calls,
+/// their IDs, and assistant messages stay authentic; tool text can be shortened.
+fn edited_history(
+    original: &[Value],
+    visible: &[Value],
+    edit: Value,
+    redactor: &agent::Redactor,
+) -> Option<Vec<Value>> {
+    let protected = |pair: &[Value]| {
+        pair[0]["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "refusal"))
+            || pair[1]["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|b| b["is_error"] == true))
+    };
+    let rows = edit.as_array()?;
+    let mut previous = original
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(visible.as_chunks::<2>().0);
+    let mut accepted = Vec::new();
+    let (pairs, remainder) = rows.as_chunks::<2>();
+    for pair in pairs {
+        let (authentic, old) = loop {
+            let (authentic, old) = previous.next()?;
+            if old[0] == pair[0] {
+                break (authentic, old);
+            }
+            if protected(authentic) {
+                return None;
+            }
+        };
+        let results = pair[1]["content"].as_array()?;
+        let originals = old[1]["content"].as_array()?;
+        if results.len() != originals.len() {
+            return None;
+        }
+        let mut checked = old[1].clone();
+        let mut updated = authentic[1].clone();
+        for (i, result) in results.iter().enumerate() {
+            let text = result["content"].as_str()?;
+            let before = originals[i]["content"].as_str()?;
+            if text == before {
+                continue;
+            }
+            let cleaned = redactor.apply(text);
+            if originals[i]["is_error"] == true || cleaned.len() >= before.len() {
+                return None;
+            }
+            checked["content"][i]["content"] = json!(text);
+            updated["content"][i]["content"] = json!(cleaned);
+        }
+        if checked != pair[1] {
+            return None;
+        }
+        accepted.push(authentic[0].clone());
+        accepted.push(updated);
+    }
+    (remainder.is_empty() && !previous.any(|(pair, _)| protected(pair))).then_some(accepted)
+}
+
 impl Backend for Client {
     fn run(&mut self, h: &mut Harness, system: &str) -> Result<String, String> {
         let cfg = h.cfg;
+        let system_with_edit;
+        let system = if cfg.editable_context {
+            system_with_edit = format!(
+                "{system}\nYou can edit /run/lh/context.json in place with bash. It contains completed assistant/tool-result exchanges. Drop whole successful pairs or shorten successful tool result text. Keep errors and refusals. The current exchange, rules and original task stay fixed."
+            );
+            &system_with_edit
+        } else {
+            system
+        };
+        let mut context_file = cfg
+            .editable_context
+            .then(|| {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(h.run_dir.join("context.json"))
+            })
+            .transpose()
+            .map_err(|e| format!("open editable context: {e}"))?;
         let tool = tool_definition(cfg);
         h.write(json!({"role": "start", "backend": "api", "model": cfg.model, "cache_ttl": cfg.cache_ttl}))?;
         let text = context::first_message(&cfg.workdir, &cfg.skills_dir, &cfg.task);
         let mut messages =
             vec![json!({"role": "user", "content": [{"type": "text", "text": text}]})];
+        let mut empty_replies = 0;
+        let mut traced: Vec<Value> = Vec::new();
         while h.totals.turns < cfg.max_turns {
             let t0 = Instant::now();
             // Opened before the request: proxy lines meanwhile, and a failure, carry it.
             let turn = h.next_turn();
-            let resp = match self.messages(&request(cfg, &tool, system, &messages)) {
+            let published = context_file
+                .as_mut()
+                .map(|file| {
+                    let mut visible = json!(messages[1..]);
+                    h.redactor.clean_payload(&mut visible);
+                    let mut bytes = serde_json::to_vec(&visible).map_err(std::io::Error::other)?;
+                    if bytes.len() > CONTEXT_FILE_LIMIT {
+                        bytes = b"null".to_vec();
+                        visible = Value::Null;
+                    }
+                    file.rewind()?;
+                    file.write_all(&bytes)?;
+                    file.set_len(bytes.len() as u64)?;
+                    Ok::<_, std::io::Error>((visible, bytes))
+                })
+                .transpose()
+                .map_err(|e| format!("publish editable context: {e}"))?;
+            let body = request(cfg, &tool, system, &messages);
+            if cfg.trace {
+                let mut frame = body.clone();
+                let mut items = frame.as_object_mut().unwrap().remove("messages").unwrap();
+                h.redactor.clean_payload(&mut frame);
+                h.redactor.clean_payload(&mut items);
+                let items = items.as_array().unwrap();
+                let keep = traced.iter().zip(items).take_while(|(a, b)| a == b).count();
+                h.write(json!({"role":"request_trace","turn":turn,"frame":frame,"keep":keep,"append":items[keep..]}))?;
+                traced.clone_from(items);
+            }
+            let resp = match self.messages(&body) {
                 Ok(resp) => resp,
                 Err(e) => {
                     h.write(json!({"turn": turn, "role": "error", "error": e}))?;
@@ -182,6 +303,7 @@ impl Backend for Client {
             // One response, no stream: its first frame is its last.
             let ms = t0.elapsed().as_millis() as u64;
             let extra = json!({
+                "model": resp["model"].as_str().unwrap_or(&cfg.model),
                 "stop_reason": stop_reason,
                 "duration_ms": ms,
                 "wall_ms": ms,
@@ -190,7 +312,17 @@ impl Backend for Client {
                 "cache_write_1h_tokens": split["ephemeral_1h_input_tokens"].as_u64().unwrap_or(if one_hour { written } else { 0 }),
             });
             h.log_request(turn, usage, &Value::Null, extra)?;
-            messages.push(json!({"role": "assistant", "content": content}));
+            if matches!(stop_reason.as_str(), "end_turn" | "stop_sequence")
+                && text.iter().all(|part| part.trim().is_empty())
+                && !blocks.iter().any(|block| block["type"] == "tool_use")
+            {
+                empty_replies += 1;
+                if empty_replies == 3 {
+                    return Ok("empty_response".into());
+                }
+                continue;
+            }
+            empty_replies = 0;
 
             let mut results = Vec::new();
             for (i, block) in blocks.iter().enumerate() {
@@ -222,6 +354,44 @@ impl Backend for Client {
             if results.is_empty() {
                 return Ok(stop_reason);
             }
+            let mut edit_note = None;
+            if let (Some(file), Some((visible, published))) = (&mut context_file, published) {
+                let mut bytes = Vec::new();
+                let read = file.rewind().and_then(|_| {
+                    file.take(CONTEXT_FILE_LIMIT as u64 + 1)
+                        .read_to_end(&mut bytes)
+                });
+                if read.is_err() || bytes != published {
+                    let history = if read.is_ok() && bytes.len() <= CONTEXT_FILE_LIMIT {
+                        visible.as_array().and_then(|visible| {
+                            let edit = serde_json::from_slice(&bytes).ok()?;
+                            edited_history(&messages[1..], visible, edit, &h.redactor)
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(history) = history {
+                        messages.truncate(1);
+                        messages.extend(history);
+                    } else {
+                        edit_note = Some(
+                            "context edit rejected: keep complete original pairs and shorten only successful tool-result text",
+                        );
+                    }
+                    h.write(
+                        json!({"role":"context_edit","turn":turn,"accepted":edit_note.is_none()}),
+                    )?;
+                }
+            }
+            if let Some(last) = results.last_mut() {
+                let mut text = last["content"].as_str().unwrap_or_default().to_owned();
+                if let Some(note) = edit_note {
+                    text.push_str(&format!("\n[harness] {note}"));
+                }
+                h.append_meter(&mut text);
+                last["content"] = json!(text);
+            }
+            messages.push(json!({"role": "assistant", "content": content}));
             messages.push(json!({"role": "user", "content": results}));
         }
         Ok("max_turns".into())
