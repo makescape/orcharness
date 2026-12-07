@@ -1,9 +1,10 @@
 """Common result format (PRD 00) and comparison report (PRD 04).
 
-    python3 -I bench/bench_results.py collect <leanharness|termorcharness|termorcharness-verify> <harbor job dir> > results.jsonl
+    python3 -I bench/bench_results.py collect <leanharness|termorcharness|termorcharness-verify|freehand> <harbor job dir> > results.jsonl
     python3 -I bench/bench_results.py report [--exit-points <n>] <a.jsonl> <b.jsonl> [<c.jsonl>] > rapport.md
     python3 -I bench/bench_results.py repro <run1.jsonl> <run2.jsonl>
     python3 -I bench/bench_results.py check <harbor job dir> <other arm's job dir> <config.path>=<value>...
+    python3 -I bench/bench_results.py witness <FreeHand job> <reference arm> <reference job> <model> <FreeHand effort>
 
 One JSON line per trial: harness, task_id, success, turns, input_tokens, output_tokens,
 cache_read_tokens, cache_write_tokens, cost_usd, duration_s, tool_errors, plus `journal`
@@ -14,8 +15,10 @@ when none) and `stop` (leanharness's stop reason, null for termorcharness).
 Standard library only: runs with any Python 3.10+.
 """
 
+import hashlib
 import json
 import math
+import re
 import sqlite3
 import statistics
 import sys
@@ -23,9 +26,27 @@ from collections import Counter
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 # The bench's arms: the `harness` field of a line. Both termorcharness arms read its journal.
 HARNESSES = ("leanharness", "termorcharness", "termorcharness-verify")
+FREEHAND_REV = "608160a91accf4c7c445c4a6c0e793cf3388a59a"
+WITNESS_TASKS = {"t01-bugfix-stats", "t03-csv-summary"}
+# The files actually uploaded by the pinned Harbor adapter, relative to agent/harness/.
+FREEHAND_PAYLOAD = {
+    "prompt.md": "aea7a9a804c2c1fa32fc42b90b36dd4cc49cc320afddf1f8ea624766e010802c",
+    "src/__init__.py": "23cca71ed66bbd86eeef4b75359163caac7aab2e26e61f5d07c6cfe74d549b58",
+    "src/agent.py": "bfb1e40526c9451a5412ab32cf6f22e6fe4d5e2f32caf85b3ada45732731fc92",
+    "src/auth.py": "b3c90b465edec38826c997af97b2aff5d98195de1e46465ef0def07e951f5782",
+    "src/calltrace.py": "3c5a169fbcd62eae40617717a2c4673092ba7cf2116e92784066eac128b694f9",
+    "src/compaction.py": "0ad7fe3786ed42e9aea368d79c4ed0f330bfb518df3a8bb27e22bb02561f1188",
+    "src/copilot.py": "033b0a474dfd7da38316e569766279f73b5da41f557eac8ec5574ca1cdf09b28",
+    "src/progress.py": "25f60499c29b53dd9c724105b07adda95262461de8b622378760844184957542",
+    "src/providers.py": "78b5ef0335d8b1052f2a098c72a83d5b04db60815c6e8fb74a222c3d062817c2",
+    "src/run.sh": "0e0ae3288170e771264ab5fd822e1a58204671f8b59b16194acaeb37effa1a0c",
+    "src/shellenv.py": "05350892dd6ba03e971f3a09627491728dc404ef2c740a5a6212248aab5fdeff",
+    "src/wsclient.py": "fd24c9e236e3ffc841ce02cdf85473a56d2e3a212c88fd365bbb4024ae2e5821",
+}
 # The exit rule (owner's decision): the verify arm against the product-defaults arm.
 BASE_ARM, VERIFY_ARM = "termorcharness", "termorcharness-verify"
 FIELDS = ("harness", "task_id", "success", "turns", "input_tokens", "output_tokens",
@@ -42,6 +63,27 @@ PRICES = {
     "claude-fable-5-2": (8.0, 0.20, 10.0, 40.0, 16.0),
     "claude-fable-5-1": (10.0, 0.25, 12.5, 50.0, 20.0),
 }
+
+
+def catalog_cost(model: str | None, tokens) -> float | None:
+    """Uncached input, cache read, 5 min cache write, output and 1 h cache write."""
+    rates = PRICES.get((model or "").rsplit("/", 1)[-1])
+    return sum(t * rate for t, rate in zip(tokens, rates)) / 1e6 if rates else None
+
+
+def freehand_usage(calls, totals):
+    """FreeHand's input totals include cache reads and writes."""
+    keys = ("input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens")
+    if calls:
+        totals = {k: sum(c.get(k, 0) for c in calls) for k in keys}
+    if totals.get("input_tokens") is None:
+        return {}
+    read, written = totals.get("cached_tokens") or 0, totals.get("cache_write_tokens") or 0
+    uncached = totals["input_tokens"] - read - written
+    output = totals.get("output_tokens") or 0
+    if min(uncached, read, written, output) < 0:
+        raise ValueError("compteurs FreeHand incohérents")
+    return dict(input_tokens=uncached, cache_read_tokens=read, cache_write_tokens=written, output_tokens=output)
 LEAN_JOURNAL = "leanharness.jsonl"
 # Harbor's exceptions that say the infrastructure, not the harness, ended a trial (the list of
 # codeharness-tbench/bilan.py), plus any exception without a verifier reward. A time limit
@@ -117,12 +159,12 @@ def lean_cost(lines: list[dict], default_model: str | None) -> float | None:
             n["cache_write_5m_tokens"] += max(0, unsplit - take)
     usd = 0.0
     for model, n in used.items():
-        rates = PRICES.get(model)
-        if rates is None:
-            return None
         short = min(n["cache_write_5m_tokens"], n["cache_write_tokens"])
         tokens = (n["input_tokens"], n["cache_read_tokens"], short, n["output_tokens"], n["cache_write_tokens"] - short)
-        usd += sum(t * rate for t, rate in zip(tokens, rates)) / 1e6
+        cost = catalog_cost(model, tokens)
+        if cost is None:
+            return None
+        usd += cost
     return usd
 
 
@@ -153,8 +195,8 @@ def api_failure(error: str | None) -> bool:
         return False
     if error.startswith(("transport error", "reading response")):
         return True
-    status = error.removeprefix("HTTP ").split(":", 1)[0]
-    return status.isdigit() and (int(status) in (401, 403, 404, 429) or int(status) >= 500)
+    match = re.search(r"(?:^HTTP | a répondu HTTP )(\d{3})(?=[: ]|$)", error)
+    return bool(match and (int(match[1]) in (401, 403, 404, 429) or 500 <= int(match[1]) < 600))
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -177,10 +219,17 @@ def termorch_totals(journal: Path) -> dict:
         rows = lambda kind: [json.loads(r[0]) for r in db.execute(  # noqa: E731
             "SELECT payload FROM events WHERE kind = ? ORDER BY seq", (kind,))]
         usage = rows("budget.usage")
+        terminal = db.execute(
+            "SELECT kind,payload FROM events WHERE kind IN ('turn.failed','turn.finished','turn.started') "
+            "ORDER BY seq DESC LIMIT 1").fetchone()
+        failure = json.loads(terminal[1]) if terminal and terminal[0] == "turn.failed" else {}
         models = [m for r in usage for m in r.get("models") or []]
         total = lambda *keys: sum(m.get(k, 0) for m in models for k in keys)  # noqa: E731
         priced = usage and usage[-1].get("priced") is True and isinstance(usage[-1].get("usd"), (int, float))
         return {
+            "stop": failure.get("reason"),
+            "api_error": failure.get("error"),
+            "provider_kind": (failure.get("refusal") or {}).get("kind"),
             "turns": len(rows("engine.claude.request")),
             "input_tokens": total("input"),
             "output_tokens": total("output"),
@@ -198,20 +247,66 @@ def seconds(execution: dict | None) -> float | None:
     return (parse(execution["finished_at"]) - parse(execution["started_at"])).total_seconds()
 
 
+def freehand_harbor(agent: Path, task: str, model: str | None) -> dict:
+    root = agent / "harness"
+    if task not in WITNESS_TASKS:
+        raise ValueError(f"{task} : hors du lot logiciel du témoin Harbor")
+    if not root.is_dir():
+        return dict(infra_error="NoJournal")
+    if not root.resolve().is_relative_to(agent.resolve()):
+        raise ValueError(f"{task} : dossier FreeHand hors des artefacts de l’essai")
+    def artifact(name):
+        path = (root / name).resolve()
+        return path if path.is_relative_to(root.resolve()) and path.is_file() else None
+    if any(not (p := artifact(name)) or hashlib.sha256(p.read_bytes()).hexdigest() != expected
+           for name, expected in FREEHAND_PAYLOAD.items()):
+        raise ValueError(f"{task} : fichiers du témoin FreeHand différents de {FREEHAND_REV}")
+    config = artifact("config.json")
+    if not config:
+        raise ValueError(f"{task} : configuration du témoin FreeHand absente")
+    cfg = json.loads(config.read_text())
+    if not model or cfg.get("model") != model.split("/", 1)[-1]:
+        raise ValueError(f"{task} : modèle de la configuration FreeHand différent du modèle Harbor")
+    if cfg.get("provider") != "openai-responses" or cfg.get("auth") != "none" or cfg.get("stream") is not False:
+        raise ValueError(f"{task} : protocole ou mode d’authentification FreeHand hors contrat")
+    endpoint = urlsplit(cfg.get("api_base") or "")
+    if (endpoint.scheme not in {"https", "http"} or not endpoint.hostname or endpoint.username is not None
+            or endpoint.path != "/v1" or endpoint.query or endpoint.fragment):
+        raise ValueError(f"{task} : URL de relais FreeHand hors contrat")
+    transport = "openai-responses"
+    journal, meta_path = artifact("log/journal.jsonl"), artifact(".state/meta.json")
+    meta = json.loads(meta_path.read_text()) if meta_path else {}
+    records = read_jsonl(journal) if journal else []
+    calls = [r for r in records if r.get("kind") == "model_call"]
+    total = freehand_usage(calls, meta)
+    if not calls and not meta:
+        total["infra_error"] = "NoJournal"
+    total.update(transport=transport, effort=cfg.get("reasoning_effort"),
+                 witness_revision=FREEHAND_REV, stop=meta.get("status"), journal=str(journal) if records else None,
+                 turns=meta.get("model_calls", len(calls) if calls else None),
+                 tool_calls=meta.get("tool_calls"))
+    return total
+
+
 def collect(harness: str, job: Path) -> list[dict]:
     """One common-format line per Harbor trial of `job` (`<task>__<id>/result.json`)."""
-    if harness not in HARNESSES:
-        raise ValueError(f"harness: one of {HARNESSES}, not {harness!r}")
+    if harness not in (*HARNESSES, "freehand"):
+        raise ValueError(f"harness: one of {(*HARNESSES, 'freehand')}, got {harness!r}")
     lines = []
     for result_file in sorted(job.glob("*__*/result.json")):
         result = json.loads(result_file.read_text())
         agent_dir = result_file.parent / "agent"
-        model = ((result.get("config") or {}).get("agent") or {}).get("model_name")
+        agent_config = (result.get("config") or {}).get("agent") or {}
+        model = agent_config.get("model_name")
         reward = ((result.get("verifier_result") or {}).get("rewards") or {}).get("reward")
         exception = (result.get("exception_info") or {}).get("exception_type")
         line = {
             "harness": harness,
             "task_id": (result.get("task_name") or result_file.parent.name.split("__")[0]).split("/")[-1],
+            "task_checksum": result.get("task_checksum"),
+            "model": model,
+            "effort": (agent_config.get("kwargs") or {}).get("effort"),
+            "transport": "claude-code-oauth",
             "success": reward == 1,
             "turns": None, "input_tokens": None, "output_tokens": None,
             "cache_read_tokens": None, "cache_write_tokens": None, "cost_usd": None,
@@ -223,22 +318,53 @@ def collect(harness: str, job: Path) -> list[dict]:
             # Without a verifier reward (Docker failure, cancelled job), the harness was not judged.
             "infra_error": exception if exception in INFRASTRUCTURE or (exception and reward is None) else None,
         }
-        if harness == "leanharness" and (agent_dir / LEAN_JOURNAL).is_file():
+        error = None
+        if harness == "freehand":
+            adapter = "freehand_witness_agent:FreehandWitnessAgent"
+            if adapter not in (agent_config.get("name"), agent_config.get("import_path")) or agent_config.get("env"):
+                raise ValueError(f"{line['task_id']} : adaptateur Harbor FreeHand ou environnement hors contrat")
+            line["transport"] = None
+            totals = freehand_harbor(agent_dir, line["task_id"], model)
+            line["infra_error"] = line["infra_error"] or totals.pop("infra_error", None)
+            line.update(totals)
+        elif harness == "leanharness" and (agent_dir / LEAN_JOURNAL).is_file():
             journal = agent_dir / LEAN_JOURNAL
             records = read_jsonl(journal)
             totals = lean_totals(records)
-            if api_failure(totals.pop("api_error")):
-                line["infra_error"] = line["infra_error"] or "ApiError"
+            error = totals.pop("api_error")
             line["infra_error"] = line["infra_error"] or CLAUDE_STOPS.get(totals["stop"])
             totals["cost_usd"] = lean_cost(records, model)
             line.update(totals, journal=str(journal))
+            start = next((r for r in records if r.get("role") == "start"), {})
+            line["effort"] = start.get("effort", line["effort"])
+            if start.get("backend") == "api":
+                line["transport"] = "anthropic-messages"
         elif harness == "leanharness":
             # leanharness never started (usage error 2, no container found, binary not runnable):
             # not a model failure. Its reason is in agent/leanharness.txt.
             line["infra_error"] = line["infra_error"] or "NoJournal"
         elif (agent_dir / TERMORCH_JOURNAL).is_file():
             journal = agent_dir / TERMORCH_JOURNAL
-            line.update(termorch_totals(journal), journal=str(journal))
+            totals = termorch_totals(journal)
+            error = totals.pop("api_error")
+            if totals.pop("provider_kind") in {"overloaded", "connection", "quota", "spend_cap", "rate_limited"}:
+                line["infra_error"] = line["infra_error"] or "ApiError"
+            line.update(totals, journal=str(journal))
+        else:
+            line["infra_error"] = line["infra_error"] or "NoJournal"
+        if api_failure(error):
+            line["infra_error"] = line["infra_error"] or "ApiError"
+        line["cause"] = error or line["stop"] or exception
+        if line["infra_error"] in ("ApiError", "ClaudeError"):
+            line["outcome"] = "provider_failure"
+        elif line["infra_error"]:
+            line["outcome"] = "invalid" if line["infra_error"] == "ToolCheck" else "infrastructure"
+        elif line["success"]:
+            line["outcome"] = "success"
+        elif line["stop"] in ("max_turns", "max_tool_calls", "budget", "tool_call_limit") or exception == "AgentTimeoutError":
+            line["outcome"] = "limit"
+        else:
+            line["outcome"] = "task_failure"
         lines.append(line)
     return lines
 
@@ -380,6 +506,8 @@ def report(runs: list[list[dict]], exit_points: int | None = None) -> str:
     for lines in runs:
         for line in lines:
             by.setdefault(line["harness"], {})[line["task_id"]] = line
+    if "freehand" in by:
+        raise ValueError("report: utiliser witness pour vérifier et comparer le témoin FreeHand")
     arms = [h for h in HARNESSES if h in by] + sorted(h for h in by if h not in HARNESSES)
     if len(arms) not in (2, 3):
         raise ValueError(f"report: two or three arms expected, found {arms}")
@@ -396,10 +524,14 @@ def report(runs: list[list[dict]], exit_points: int | None = None) -> str:
         f"Tâches comparées : {len(shared)} (jouées par tous les bras sans erreur d'infrastructure).",
         "Limite commune : appels d'outil (commande bash / cellule `run_code`) et temps ; le nombre de requêtes "
         "au modèle n'est pas plafonné à l'identique (termorcharness v0.2.4 n'a pas ce plafond).",
-        "Pannes d'API ou de Claude Code (`ApiError`, `ClaudeError`) : détectées et exclues pour leanharness "
-        "seulement ; côté termorcharness, "
-        "elles comptent comme des échecs.",
     ]
+    for arm in arms:
+        attempts = list(by[arm].values())
+        delivered = sum(r["success"] for r in attempts)
+        cost = summary(attempts)["total_cost"]
+        per_delivery = None if cost is None or not delivered else cost / delivered
+        out.append(f"{arm} : {delivered}/{len(attempts)} tâches livrées sur toutes les tentatives, "
+                   f"coût total {fmt(cost, 2)} $, coût par livraison {fmt(per_delivery, 2)} $.")
     if VERIFY_ARM in arms:
         out.append(f"{VERIFY_ARM} : termorcharness compte la limite d'appels d'outil par tour et sa boucle "
                    "d'objectif ouvre un tour par relance ; pour ce bras, la limite commune effective est le temps.")
@@ -434,6 +566,51 @@ def report(runs: list[list[dict]], exit_points: int | None = None) -> str:
         out.append(f"| {task} | {' / '.join(map(verdict, lines))} | {' / '.join(fmt(tokens(r)) for r in lines)} | "
                    f"{' / '.join(fmt(r['turns']) for r in lines)} | "
                    + " | ".join(f"`{r['journal'] or 'absent'}`" for r in lines) + " |")
+    return "\n".join(out) + "\n"
+
+
+def witness_report(candidate: list[dict], reference: list[dict], model: str, effort: str) -> str:
+    if not candidate or not reference:
+        raise ValueError("witness: les deux jobs Harbor doivent contenir des essais")
+    if twice := duplicates(candidate + reference):
+        raise ValueError(f"witness: plusieurs essais pour {', '.join(twice)}")
+    by_task = {r["task_id"]: r for r in reference}
+    pairs = []
+    for row in candidate:
+        task = row["task_id"]
+        other = by_task.get(task, {})
+        if (task not in WITNESS_TASKS or not row["task_checksum"] or row["task_checksum"] != other.get("task_checksum")):
+            raise ValueError(f"{task} : empreinte Harbor absente ou différente de la référence")
+        for r in (other, row):
+            if (r.get("model") or "").split("/", 1)[-1] != model.split("/", 1)[-1]:
+                raise ValueError(f"{task} : le modèle Harbor diffère de {model}")
+        if row.get("witness_revision") and row["effort"] != effort:
+            raise ValueError(f"{task} : effort FreeHand différent de {effort}")
+        pairs.append((other, row))
+    name = reference[0]["harness"]
+    verified = sum(bool(r.get("witness_revision")) for r in candidate)
+    out = [f"# Témoin FreeHand Harbor ({FREEHAND_REV[:8]})", "",
+           f"Modèle déclaré {model}. Effort FreeHand attendu {effort}, vérifié pour {verified}/{len(candidate)} essais.",
+           f"Les {len(pairs)} tâches du témoin ont la même empreinte Harbor que celles du bras {name}.", "",
+           "| tâche | bras | transport | effort observé | verdict | entrée | sortie | cache lu | cache écrit | requêtes | durée s | coût catalogue $ |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for pair in pairs:
+        for r in pair:
+            verdict = r.get("infra_error") or ("réussite" if r["success"] else "échec")
+            out.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+                r["task_id"], r["harness"], r.get("transport") or "inconnu", r.get("effort") or "non renseigné",
+                verdict, *(fmt(r[k]) for k in ("input_tokens", "output_tokens", "cache_read_tokens",
+                                                "cache_write_tokens", "turns")), fmt(r["duration_s"], 1), fmt(r["cost_usd"], 4)))
+    measured = [(ref, run) for ref, run in pairs if not ref["infra_error"] and not run["infra_error"]
+                and run.get("transport") and ref.get("transport") == run["transport"]
+                and run.get("effort") and ref.get("effort") == run["effort"]]
+    out += ["", f"Tâches appariées à transport et effort égaux : {len(measured)}.",
+            "Les essais FreeHand sur Responses gardent le coût catalogue inconnu pour cette table Anthropic."]
+    if measured:
+        baseline, witness = map(list, zip(*measured))
+        for label, rows in ((name, baseline), ("freehand", witness)):
+            s = summary(rows)
+            out.append(f"{label} : {s['passed']}/{s['tasks']} réussites, coût catalogue {fmt(s['total_cost'], 4)} $.")
     return "\n".join(out) + "\n"
 
 
@@ -473,16 +650,31 @@ def repro(first: list[dict], second: list[dict]) -> tuple[bool, str]:
 
 
 def main(argv: list[str]) -> int:
+    usage = (__doc__ or "Usage: bench_results.py\n\nSee bench/README.md.").split("\n\n")[1]
     if len(argv) == 3 and argv[0] == "collect":
-        for line in collect(argv[1], Path(argv[2])):
+        try:
+            lines = collect(argv[1], Path(argv[2]))
+        except ValueError as e:
+            print(e, file=sys.stderr)
+            return 1
+        for line in lines:
             print(json.dumps(line, ensure_ascii=False))
+        return 0
+    if len(argv) == 6 and argv[0] == "witness":
+        _, candidate, arm, reference, model, effort = argv
+        try:
+            sys.stdout.write(witness_report(collect("freehand", Path(candidate)),
+                                            collect(arm, Path(reference)), model, effort))
+        except ValueError as e:
+            print(e, file=sys.stderr)
+            return 1
         return 0
     if argv[:1] == ["report"]:
         points, files = None, argv[1:]
         if files[:1] == ["--exit-points"] and len(files) > 1 and files[1].isdigit():
             points, files = int(files[1]), files[2:]
         if len(files) not in (2, 3):
-            print(__doc__.split("\n\n")[1], file=sys.stderr)
+            print(usage, file=sys.stderr)
             return 2
         try:
             text = report([read_jsonl(Path(p)) for p in files], points)
@@ -499,7 +691,7 @@ def main(argv: list[str]) -> int:
         ok, message = repro(read_jsonl(Path(argv[1])), read_jsonl(Path(argv[2])))
         print(message)
         return 0 if ok else 1
-    print(__doc__.split("\n\n")[1], file=sys.stderr)
+    print(usage, file=sys.stderr)
     return 2
 
 

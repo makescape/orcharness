@@ -157,6 +157,10 @@ raison est dans `agent/leanharness.txt`). Un essai coupé par la limite de temps
 l'essai sur un code de sortie non nul (limite d'appels d'outil, erreur d'API) : le vérificateur juge, le journal dit
 pourquoi leanharness s'est arrêté (`stop`, repris dans la ligne commune).
 
+Pour termorcharness, la collecte lit le dernier état du tour et classe les pannes fournisseur
+sur le motif structuré ou le statut HTTP. Une erreur suivie d’un tour réussi ne déclasse pas cet essai.
+Le rapport indique aussi les tâches livrées sur toutes les tentatives et leur coût, exclusions comprises.
+
 Le rapport compare les tâches jouées par tous les bras sans erreur d'infrastructure (aucune : il refuse de
 s'écrire et `compare.sh` échoue) : réussite, coût total et
 par tâche réussie, médiane et p90 (rang le plus proche) des tours, jetons, coût, durée et erreurs d'outil, la règle
@@ -282,13 +286,59 @@ d'authentification ne peut pas être comptée comme un échec du modèle.
 - Relais OAuth : le conteneur termorcharness doit joindre l'hôte par sa passerelle par défaut (Docker sous Linux,
   réseau en pont) et le pare-feu de l'hôte doit laisser passer `RELAY_PORT` depuis les réseaux Docker ; une tâche
   sans réseau ne joint pas le relais. Le bras leanharness n'a pas cette dépendance (Claude Code est sur l'hôte).
-- `ClaudeError` et `ApiError` n'existent que pour leanharness : le journal de termorcharness v0.2.4 n'a pas
-  d'événement qui distingue une panne d'API, et son adaptateur sort toujours en 0. Une panne côté termorcharness
-  reste donc un échec jugé, alors que côté leanharness elle exclut la tâche : un biais en faveur de leanharness,
-  visible dans la liste des tâches exclues du rapport.
+- Une panne fournisseur est exclue lorsque le journal contient un motif structuré ou un statut HTTP reconnu.
+  Un ancien journal sans détail fournisseur peut rester classé en échec de la tâche.
 - Cache : `CACHE=on` seulement ; le cache de Claude Code sous termorcharness ne se règle pas depuis ce banc.
 - Outils de l'image : les deux bras reçoivent `git`, les certificats CA et `ripgrep` ; termorcharness installe en
   plus Node.js et Claude Code dans le conteneur ; leanharness exige `bash`, `timeout` et `realpath` (l'essai échoue
   à l'installation sinon, comme si `ripgrep` ne s'installe pas, faute de gestionnaire de paquets connu).
 - Une commande arrêtée par son timeout dans le conteneur (`timeout -s KILL`) tue le `bash` de la commande ; ses
   processus en arrière-plan restent jusqu'à la fin de l'essai (fin normale) ou de l'annulation.
+
+## Témoin Harbor FreeHand
+
+Le témoin utilise l’adaptateur Harbor de FreeHand au commit
+[`608160a91accf4c7c445c4a6c0e793cf3388a59a`](https://github.com/microsoft/FreeHand/tree/608160a91accf4c7c445c4a6c0e793cf3388a59a).
+La commande de préparation écrit un jeu Harbor dédié avec deux tâches du banc local, une correction de calcul
+statistique et une agrégation CSV. Le dossier contient les mêmes consignes, fichiers de départ et vérificateurs
+pour chaque bras. Les oracles restent dans `tests/`, hors du contexte de construction de l’image de la tâche.
+
+```sh
+bash bench/stage_witness.sh .work/freehand-cases
+```
+
+Le témoin utilise Responses via une passerelle de l’hôte qui conserve à elle seule les identifiants fournisseur.
+Configurer en amont une URL `FREEHAND_PROXY_BASE` sans identifiant et accessible **uniquement** depuis le réseau
+des conteneurs éphémères de cette campagne. La passerelle doit exposer `POST /v1/responses`, accepter les outils
+fonction du modèle déclaré, et appliquer son plafond de dépenses. Aucune clé ne doit être passée à Harbor ni à
+FreeHand.
+
+```sh
+WITNESS_MODEL=anthropic/claude-opus-5-5 WITNESS_EFFORT=medium \
+  FREEHAND_PROXY_BASE=http://adresse-hote-isolee:8080/v1 \
+  bash bench/run_witness.sh .work/freehand-witness
+```
+
+Le script prépare les deux fixtures dans `.work/freehand-witness/tasks` et les résultats dans
+`.work/freehand-witness/jobs/freehand`. Il lance Harbor avec un environnement vidé des identifiants.
+Un adaptateur local déclare la capacité d’effort exigée par Harbor 0.25, vérifie les empreintes des fichiers
+FreeHand installés, puis utilise l’adaptateur amont avec `auth=none` et `provider=openai-responses`.
+Le modèle déclaré dans l’exemple doit être disponible via la passerelle utilisée.
+
+Pour chaque bras de référence, utiliser le même dossier `-p`, le même modèle et une configuration dont l’effort
+est documenté. La collecte vérifie les fichiers runtime et le prompt ramenés par Harbor contre les empreintes
+du commit épinglé, ainsi que le modèle dans la configuration du témoin. Le rapport vérifie l’effort FreeHand,
+le modèle des deux bras et l’empreinte Harbor de chaque tâche commune. Il affiche les résultats par transport.
+Il n’agrège que les paires dont le transport et l’effort sont égaux. Le coût Responses reste inconnu dans le tarif
+commun Anthropic. L’estimation forfaitaire de l’adaptateur FreeHand ne rentre pas dans ce calcul.
+
+```sh
+python3 -I -B bench/bench_results.py collect freehand .work/freehand-witness/jobs/freehand
+python3 -I -B bench/bench_results.py witness .work/freehand-witness/jobs/freehand \
+  leanharness .work/freehand-witness/jobs/lean "$WITNESS_MODEL" "$WITNESS_EFFORT"
+```
+
+Les limites de l’adaptateur Harbor portent sur un seul passage par tâche. Les contrôles de Stop, de reprise et
+de confinement des commandes du banc local demandent leurs propres essais. Le témoin Harbor renseigne le
+verdict de l’oracle, la durée et les jetons du flux Responses. Il ne transmet pas les traces réseau hors du
+dossier de session que Harbor télécharge.

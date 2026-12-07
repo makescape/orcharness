@@ -24,7 +24,7 @@ def load_local(dirs):
         for l in open(os.path.join(d, "results.jsonl")):
             r = json.loads(l)
             rows[(r["task"], r["arm"])].append(dict(
-                ok=bool(r["pass"]), cost=r["cost_usd"] or 0, sec=r["wall_s"] or 0,
+                invalid=bool(r.get("invalid")), ok=bool(r["pass"]), cost=r.get("cost_usd"), sec=r["wall_s"] or 0,
                 turns=r.get("turns") or 0, tools=r.get("tool_calls") or 0,
                 tin=r.get("input_tokens") or 0, tout=r.get("output_tokens") or 0,
                 cr=r.get("cache_read_tokens") or 0, cw=r.get("cache_write_tokens") or 0,
@@ -51,7 +51,7 @@ def load_sdk(campaign, cases_root=None):
                 if p.returncode == 0 and (p.stdout + p.stderr).strip().splitlines()[-1:] == ["PASS"]:
                     ok, note = True, "rejuged (staging sans setup.sh)"
         rows[(task, "sdk")].append(dict(
-            ok=ok, cost=x["costUsd"] or 0, sec=x["seconds"] or 0,
+            ok=ok, cost=x["costUsd"], sec=x["seconds"] or 0,
             turns=x.get("actions") or 0, tools=x.get("actions") or 0,
             tin=x.get("inputTokens") or 0, tout=max(0, (x.get("tokens") or 0) - (x.get("inputTokens") or 0)),
             cr=x.get("cachedTokens") or 0, cw=max(0, (x.get("inputTokens") or 0) - (x.get("cachedTokens") or 0)),
@@ -61,15 +61,19 @@ def load_sdk(campaign, cases_root=None):
 
 
 def avg(xs, k):
-    return sum(x[k] for x in xs) / len(xs) if xs else None
+    return sum(x[k] for x in xs) / len(xs) if xs and all(x[k] is not None for x in xs) else None
+
+
+def dollars(value):
+    return f"{value:.3f}" if value is not None else "n/d"
 
 
 def cell(xs):
     if not xs:
         return "n/d"
     n = len(xs)
-    return "%d/%d, %.3f $, %d s, %s t, out %.0f, cw %.0f, cr %.0f" % (
-        sum(x["ok"] for x in xs), n, avg(xs, "cost"), avg(xs, "sec"),
+    return "%d/%d, %s $, %d s, %s t, out %.0f, cw %.0f, cr %.0f" % (
+        sum(x["ok"] for x in xs), n, dollars(avg(xs, "cost")), avg(xs, "sec"),
         ("%.1f" % avg(xs, "turns")).rstrip("0").rstrip("."),
         avg(xs, "tout"), avg(xs, "cw"), avg(xs, "cr"))
 
@@ -78,7 +82,8 @@ def main():
     out = sys.argv[1] if len(sys.argv) > 1 else "compare-big.md"
     loc = load_local(sys.argv[2:4] if len(sys.argv) > 3 else [])
     sdk = load_sdk(sys.argv[4], sys.argv[5] if len(sys.argv) > 5 else None)
-    rows = {**loc, **sdk}
+    attempts = {**loc, **sdk}
+    rows = {key: [x for x in xs if not x.get("invalid")] for key, xs in attempts.items()}
     lines = [
         "# Comparatif t10–t23 : leanharness, claude -p, termorcharness sdk-only",
         "",
@@ -101,7 +106,7 @@ def main():
         xs = [x for t in tasks for x in rows.get((t, arm), [])]
         return xs
 
-    lines += ["", "## Totaux (tous les runs)", "",
+    lines += ["", "## Totaux des essais valides", "",
               "| bras | runs | réussites | coût total $ | coût / run $ | durée totale s | durée / run s | tours moy. | sortie | cache écrit | cache lu |",
               "|---|---|---|---|---|---|---|---|---|---|---|"]
     for arm in ARMS:
@@ -109,10 +114,19 @@ def main():
         n = len(xs)
         if not n:
             continue
-        lines.append("| %s | %d | %d/%d | %.3f | %.3f | %d | %d | %.1f | %d | %d | %d |" % (
-            LABEL[arm], n, sum(x["ok"] for x in xs), n, sum(x["cost"] for x in xs),
-            sum(x["cost"] for x in xs) / n, sum(x["sec"] for x in xs), sum(x["sec"] for x in xs) / n,
+        mean_cost = avg(xs, "cost")
+        lines.append("| %s | %d | %d/%d | %s | %s | %d | %d | %.1f | %d | %d | %d |" % (
+            LABEL[arm], n, sum(x["ok"] for x in xs), n, dollars(mean_cost * n if mean_cost is not None else None),
+            dollars(mean_cost), sum(x["sec"] for x in xs), sum(x["sec"] for x in xs) / n,
             avg(xs, "turns"), sum(x["tout"] for x in xs), sum(x["cw"] for x in xs), sum(x["cr"] for x in xs)))
+
+    lines += ["", "| bras | tentatives | invalides | coût toutes tentatives $ |", "|---|---|---|---|"]
+    for arm in ARMS:
+        xs = [x for task in TASKS for x in attempts.get((task, arm), [])]
+        if xs:
+            mean_cost = avg(xs, "cost")
+            lines.append("| %s | %d | %d | %s |" % (LABEL[arm], len(xs), sum(bool(x.get("invalid")) for x in xs),
+                         dollars(mean_cost * len(xs) if mean_cost is not None else None)))
 
     common = [t for t in TASKS if all(rows.get((t, a)) for a in ARMS)]
     lines += ["", "## Totaux sur les %d tâches communes (hors t20)" % len(common), "",
@@ -121,9 +135,12 @@ def main():
     for arm in ARMS:
         xs = tot(arm, common)
         n = len(xs)
-        lines.append("| %s | %d | %d/%d | %.3f | %.3f | %d |" % (
-            LABEL[arm], n, sum(x["ok"] for x in xs), n, sum(x["cost"] for x in xs),
-            sum(x["cost"] for x in xs) / n, sum(x["sec"] for x in xs) / n))
+        if not n:
+            continue
+        mean_cost = avg(xs, "cost")
+        lines.append("| %s | %d | %d/%d | %s | %s | %d |" % (
+            LABEL[arm], n, sum(x["ok"] for x in xs), n, dollars(mean_cost * n if mean_cost is not None else None),
+            dollars(mean_cost), sum(x["sec"] for x in xs) / n))
 
     # notes de rejugement
     notes = []

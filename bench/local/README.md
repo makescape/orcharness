@@ -1,4 +1,4 @@
-# Comparatif local rapide (sans Harbor, sans Docker)
+# Comparatif local rapide
 
 leanharness (backend `claude`, sandbox bubblewrap, un seul outil `bash`) contre `claude -p` seul
 (Claude Code avec ses outils natifs), même modèle, même binaire `claude`, même login OAuth de l'hôte.
@@ -7,8 +7,10 @@ leanharness (backend `claude`, sandbox bubblewrap, un seul outil `bash`) contre 
   `verify.sh <workdir>` (affiche `PASS` en dernière ligne), `ref.sh <workdir>` (solution de référence,
   sert à valider le vérificateur), `hidden_test.py` éventuel (jamais visible par l'agent).
 - `run.py run --out DIR` : joue chaque tâche avec les deux bras (ordre alterné d'une tâche à l'autre),
-  écrit `DIR/results.jsonl`, `DIR/runs/<tâche>/<bras>/` (flux brut, journal, verdict, workdir final) et
-  `DIR/rapport.md`. Relancer la même commande reprend après une interruption.
+  écrit `DIR/results.jsonl`, `DIR/runs/<tâche>/<bras>/attempt-*/` (flux brut, journal, verdict, workdir final) et
+  `DIR/rapport.md`. Relancer la même commande reprend le même contrat avec les empreintes des fixtures
+  et des exécutables. Une tentative invalide peut être remplacée une fois au prochain lancement.
+  Le rapport garde son coût et son verdict en plus du résultat du remplacement.
 - `run.py report --out DIR` : régénère le rapport.
 
 Bras `claude -p` : `claude -p <consigne> --output-format stream-json --verbose --model M --max-turns N
@@ -23,6 +25,25 @@ Avec `--effort L`, le bras `claude -p` reçoit `CLAUDE_CODE_EFFORT_LEVEL=L` et l
 `--effort L` (leanharness ne transmet à `claude` qu'un environnement filtré). TTL du cache : leanharness
 écrit en 5 min par défaut (`--cache-ttl 5m`, 5 $/M au lieu de 8 $/M en 1 h), `claude -p` garde le
 défaut de l'abonnement (1 h) ; la valeur figure dans la ligne `start` du journal (`cache_ttl`).
+
+## Ablations sur l’API Messages
+
+Le comparatif historique utilise les bras `lean,native` sur Claude Code OAuth. Le bras facultatif `lean-api`
+utilise le binaire leanharness compilé avec la fonctionnalité Cargo `api`, l’endpoint `--api-base` (Anthropic
+par défaut) et la clé `ANTHROPIC_API_KEY`. Le modèle est choisi avec `--model`. Le plafond par requête est de
+8 192 jetons de sortie. `--effort` configure les bras OAuth. Le témoin [FreeHand est collecté dans Harbor](../README.md#témoin-harbor-freehand).
+
+Les cas Stop et reprise du pilote sont affichés comme indisponibles pour le bras direct, dont le protocole local
+ne reproduit pas ces deux tours. Le rapport apparie les tâches par transport. Il distingue le coût catalogue,
+calculé sur quatre catégories de jetons (entrée non cachée, sortie, cache lu, cache écrit avec son TTL), du montant
+remonté par Claude Code. Le coût catalogue repose sur la table commune figée du banc. Un coût inconnu est représenté
+par un tiret.
+
+`--arms lean-api --factorial meter,context,cache,prompt` ajoute 16 configurations au total (tous les réglages
+désactivés et les 15 combinaisons restantes). On peut ne donner qu’un sous-ensemble des axes. Les axes activent
+respectivement `--meter`, `--editable-context`, `--cache-history` et `--no-python-rule`. Le rapport rapproche les
+paires qui ne diffèrent que d’un axe. Les lectures de cache mesurent le cache effectivement obtenu. Un
+nouveau dossier de résultat ne garantit pas un cache fournisseur froid.
 
 ## Analyse du coût
 

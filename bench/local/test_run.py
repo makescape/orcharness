@@ -14,6 +14,9 @@ import os
 import shutil
 import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("run", os.path.join(HERE, "run.py"))
@@ -137,6 +140,18 @@ class TwoTurnNative(unittest.TestCase):
 
 
 class ResumedTokens(unittest.TestCase):
+    def test_native_catalog_uses_the_configured_ttl_for_unsplit_cache_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stream = Path(tmp) / "native.jsonl"
+            events = [
+                dict(type="system", subtype="init", model="claude-opus-5-5"),
+                dict(type="result", usage={"cache_creation_input_tokens": 1_000_000}),
+            ]
+            stream.write_text("".join(json.dumps(e) + "\n" for e in events))
+            for ttl, expected in (("5m", 5.0), ("1h", 8.0)):
+                metrics, _ = run.parse_native(stream, ttl)
+                self.assertEqual(metrics["catalog_cost_usd"], expected)
+
     def test_a_resumed_process_counts_only_the_tokens_it_adds(self):
         # Claude Code reports the session's running totals: the second process repeats the first one's tokens.
         root = tempfile.mkdtemp(prefix="lh-test-run-")
@@ -151,6 +166,110 @@ class ResumedTokens(unittest.TestCase):
             self.assertEqual((m["turns"], m["tool_calls"]), (6, 5))  # leanharness's own counts, per process
         finally:
             shutil.rmtree(root)
+
+
+class DirectCampaign(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name)
+        fixtures = self.root / "tasks"
+        fixture = fixtures / "t01-bugfix-stats"
+        fixture.mkdir(parents=True)
+        (fixture / "task.md").write_text("Fix the result of the sum.")
+        (fixture / "setup.sh").write_text('mkdir -p "$1"\n')
+        (fixture / "verify.sh").write_text('test -f "$1/patched" && echo PASS\n')
+        patcher = patch.object(run, "TASKS", str(fixtures))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        env = patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-not-a-credential"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def script(self, name, source):
+        path = self.root / name
+        path.write_text("#!/usr/bin/env python3\n" + source)
+        path.chmod(0o700)
+        return str(path)
+
+    def options(self, lean, factorial=None):
+        return SimpleNamespace(
+            out=str(self.root / "out"), tasks=None, model="claude-opus-5-5", max_turns=4, timeout=5,
+            offset=0, effort=None, cache_ttl="5m", arms="lean-api",
+            api_base="http://127.0.0.1:11111", lean=lean, claude="/nonexistent",
+            factorial=factorial, max_cost=25.0, status_log=None,
+        )
+
+    def test_api_factorial_uses_common_catalog_units_without_claude(self):
+        args_log = self.root / "args.jsonl"
+        lean = self.script("lean", f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+with Path({str(args_log)!r}).open('a') as log:
+    log.write(json.dumps(args) + '\\n')
+Path('patched').touch()
+records = [
+    dict(role='start', model='claude-opus-5-5', cache_ttl='5m'),
+    dict(role='assistant', input_tokens=2, cache_read_tokens=20, cache_write_tokens=10, output_tokens=3),
+]
+Path(args[args.index('--journal') + 1]).write_text(''.join(json.dumps(r)+'\\n' for r in records))
+print(json.dumps(dict(turns=1, input_tokens=2, cache_read_tokens=20, cache_write_tokens=10, output_tokens=3)))
+""")
+        a = self.options(lean, "meter,context,cache,prompt")
+        self.assertEqual(run.do_run(a), 0)
+        out = Path(a.out)
+        rows = run.pricing.read_jsonl(out / "results.jsonl")
+        self.assertEqual(len(rows), 16)
+        self.assertTrue(all(r["pass"] and r["transport"] == "anthropic-messages" for r in rows))
+        self.assertTrue(all(tuple(r[k] for k in run.TOKEN_FIELDS) == (2, 3, 20, 10) for r in rows))
+        self.assertTrue(all(r["catalog_cost_usd"] == 0.000122 for r in rows))
+        configs = run.pricing.read_jsonl(args_log)
+        self.assertEqual(len(configs), 16)
+        self.assertIn([], [[flag for flag in run.FACTORS.values() if flag in argv] for argv in configs])
+        self.assertIn(list(run.FACTORS.values()), [[flag for flag in run.FACTORS.values() if flag in argv] for argv in configs])
+        report = (out / "rapport.md").read_text()
+        self.assertIn("| prompt | 8 | 8 / 8 | 8 |", report)
+        self.assertNotIn("## claude-code-oauth", report)
+
+    def test_a_replacement_preserves_the_invalid_attempt_and_its_cost(self):
+        lean = self.script("lean", """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+Path("patched").touch()
+records = [
+    dict(role="start", model="claude-opus-5-5", cache_ttl="5m"),
+    dict(role="assistant", input_tokens=100000, cache_read_tokens=0, cache_write_tokens=0, output_tokens=0),
+]
+Path(args[args.index("--journal") + 1]).write_text("".join(json.dumps(r)+"\\n" for r in records))
+print(json.dumps(dict(turns=1, input_tokens=100000, cache_read_tokens=0, cache_write_tokens=0, output_tokens=0)))
+""")
+        marker = self.root / "marker"
+        a = self.options(lean)
+        real = run.parse_lean
+
+        def sometimes_invalid(*args):
+            row = real(*args)
+            if not marker.exists():
+                row["invalid"] = "mock interrupted"
+                marker.touch()
+            return row
+
+        with patch.object(run, "parse_lean", side_effect=sometimes_invalid):
+            self.assertEqual(run.do_run(a), 0)
+            self.assertEqual(run.do_run(a), 0)
+            self.assertEqual(run.do_run(a), 0)
+        out = Path(a.out)
+        invalid, replacement = run.pricing.read_jsonl(out / "results.jsonl")
+        self.assertFalse(invalid["pass"])
+        self.assertTrue(replacement["pass"])
+        self.assertEqual(replacement["replaces"], invalid["attempt_dir"])
+        self.assertIn("| leanharness API | 2 | 1 | 1 | 1 | 0.8000 | - | 0.8000 |", (out / "rapport.md").read_text())
+        self.assertTrue((out / invalid["attempt_dir"] / "journal.jsonl").is_file())
+        a.effort = "high"
+        with self.assertRaisesRegex(SystemExit, "Contrat de campagne différent"):
+            run.do_run(a)
 
 
 if __name__ == "__main__":

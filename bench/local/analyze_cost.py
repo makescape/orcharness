@@ -6,7 +6,7 @@ RUNDIR = dossier .work/bench-local-*/ (contient runs/<tâche>/{lean,native}/...)
 Les prix par catégorie sont ajustés par moindres carrés sur le total_cost_usd de
 chaque run (modelUsage.costUSD), puis comparés au prix catalogue supposé.
 """
-import json, os, sys, glob
+import json, os, sys
 
 CATS = ["input", "output", "cw5m", "cw1h", "cread"]
 
@@ -58,7 +58,7 @@ def load_native(path):
     return t, cost, tot
 
 
-def solve(A, b):
+def solve(A: list[list[float]], b: list[float]):
     n = len(A[0])
     M = [[sum(r[i] * r[j] for r in A) for j in range(n)] + [sum(r[i] * y for r, y in zip(A, b))] for i in range(n)]
     for i in range(n):
@@ -80,12 +80,16 @@ def main():
         args.remove(md)
     runs = []
     for d in args:
-        for tdir in sorted(glob.glob(os.path.join(d, "runs", "*"))):
-            task = os.path.basename(tdir)
-            for arm, f, ld in (("lean", "journal.jsonl", load_lean), ("native", "stream.jsonl", load_native)):
-                p = os.path.join(tdir, arm, f)
-                if os.path.exists(p):
-                    t, cost, totals = ld(p)
+        with open(os.path.join(d, "results.jsonl")) as results:
+            for row in map(json.loads, results):
+                if row.get("invalid") or row["arm"] not in ("lean", "native") or row.get("restarts"):
+                    continue
+                arm, task = row["arm"], row["task"]
+                filename, load = ("journal.jsonl", load_lean) if arm == "lean" else ("stream.jsonl", load_native)
+                relative = row.get("attempt_dir") or os.path.join("runs", task, arm)
+                path = os.path.join(d, relative, filename)
+                if os.path.isfile(path):
+                    t, cost, totals = load(path)
                     if totals is None:
                         totals = {c: sum(x[c] for x in t) for c in CATS}
                     runs.append(dict(dir=os.path.basename(d.rstrip("/")), task=task, arm=arm, turns=t, cost=cost, totals=totals))

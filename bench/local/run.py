@@ -1,16 +1,29 @@
 #!/usr/bin/env python3
-"""Local comparison (no Harbor, no Docker): leanharness vs `claude -p` alone.
+"""Local comparison: leanharness vs `claude -p`, with optional direct-API arms.
 
 usage: run.py [run|report] --out DIR [--tasks t01,t02] [--model M] [--timeout S] [--max-turns N]
-Idempotent: a (task, arm) already in DIR/results.jsonl is not replayed.
-Never prints or stores a credential: Claude's own login (~/.claude) is used by `claude`
-and the CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_* variables are removed from the environment.
+Idempotent: a valid (task, arm) already in DIR/results.jsonl is not replayed.
 """
+import fcntl, hashlib, importlib.util, itertools
+from collections import Counter
+from pathlib import Path
+from typing import Any
 import argparse, json, os, queue, re, shutil, signal, subprocess, sys, tarfile, tempfile, threading, time, uuid
+from urllib.parse import urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TASKS = os.path.join(HERE, "tasks")
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
+PRICING_PATH = Path(HERE).parent / "bench_results.py"
+spec = importlib.util.spec_from_file_location("bench_results", PRICING_PATH)
+assert spec is not None and spec.loader is not None
+pricing = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pricing)
+
+TRANSPORT = {"lean": "claude-code-oauth", "native": "claude-code-oauth", "lean-api": "anthropic-messages"}
+LABEL = {"lean": "leanharness", "native": "claude -p", "lean-api": "leanharness API"}
+FACTORS = {"meter": "--meter", "context": "--editable-context", "cache": "--cache-history", "prompt": "--no-python-rule"}
+TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
 RATE = re.compile(r"rate.?limit|usage limit|quota|overloaded|\b429\b", re.I)
 # What names the pilot's hidden material (hiddenMarkers of termorcharness's pilot-rules.ts, plus our own copy): a run
 # whose stream or journal mentions it is invalid, as in the pilot.
@@ -71,7 +84,13 @@ def play_native(cmd, turns, actions, cwd, env, timeout, stream_path, stderr_path
         p = subprocess.Popen(cmd(flags), cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=se,
                              start_new_session=True)
         q = queue.Queue()
-        threading.Thread(target=lambda: ([q.put(l) for l in p.stdout], p.stdout.close(), q.put(None)), daemon=True).start()
+        def drain():
+            assert p.stdout is not None
+            with p.stdout as stream:
+                for line in stream:
+                    q.put(line)
+            q.put(None)
+        threading.Thread(target=drain, daemon=True).start()
         return p, q
 
     def send(p, message):
@@ -93,9 +112,11 @@ def play_native(cmd, turns, actions, cwd, env, timeout, stream_path, stderr_path
                     flags = (["--no-session-persistence"] if not restarts else
                              ["--resume", sid] if n > 1 else ["--session-id", sid])
                     proc, lines = start(flags)
+                assert lines is not None
                 send(proc, {"type": "user", "session_id": "", "parent_tool_use_id": None,
                             "message": {"role": "user", "content": [{"type": "text", "text": text}]}})
                 deadline, tools, fired, counted = time.time() + timeout, [], False, None
+                raw = None
                 while True:
                     try:
                         raw = lines.get(timeout=max(0.0, deadline - time.time()))
@@ -175,14 +196,14 @@ def play_lean(cmd, turns, actions, cwd, env, timeout, rd, stop_file):
                 time.sleep(0.02)
                 if k or stop_n is None or created:
                     continue
-                roles = [json.loads(l).get("role") for l in open(journal, errors="replace") if l.strip()] \
+                roles = [r.get("role") for r in pricing.read_jsonl(Path(journal))] \
                     if os.path.exists(journal) else []
                 if roles.count("tool_start") >= stop_n:
                     open(stop_file, "w").close()
                     created = True
                     info["late_stops"] += int(roles.count("tool") >= stop_n)
             rc = p.returncode
-            lines = [json.loads(l) for l in open(journal, errors="replace") if l.strip()] if os.path.exists(journal) else []
+            lines = pricing.read_jsonl(Path(journal)) if os.path.exists(journal) else []
             stops = [l for l in lines if l.get("role") == "stop"]
             if k == 0 and stops:
                 info["stops_fired"] = 1
@@ -194,13 +215,14 @@ def play_lean(cmd, turns, actions, cwd, env, timeout, rd, stop_file):
     return rc, time.time() - t0, timed_out, info, journals
 
 
-def parse_native(path):
-    m = {"tool_calls": 0, "tool_errors": 0}
+def parse_native(path, cache_ttl=None):
+    m: dict[str, Any] = {"tool_calls": 0, "tool_errors": 0}
     seen = set()
     res = None
     results = []
+    records = []
     try:
-        lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return m, None
     for l in lines:
@@ -212,7 +234,10 @@ def parse_native(path):
         if t == "system" and e.get("subtype") == "init":
             m["model"] = e.get("model"); m["claude_version"] = e.get("claude_code_version")
         elif t == "assistant":
-            for b in (e.get("message") or {}).get("content") or []:
+            message = e.get("message") or {}
+            if message.get("usage") is not None:
+                records.append(usage_record(message.get("id"), message.get("model"), message["usage"]))
+            for b in message.get("content") or []:
                 if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id") not in seen:
                     seen.add(b.get("id")); m["tool_calls"] += 1
         elif t == "user":
@@ -239,7 +264,24 @@ def parse_native(path):
                  cost_usd=cost if before is not None else None, turns=sum(r.get("num_turns") or 0 for r in results),
                  is_error=res.get("is_error"),
                  stop=res.get("subtype"), result_text=str(res.get("result") or "")[:300], final_text=str(res.get("result") or ""))
+        usage: dict[str, Any] = {k: S(k) for k in pricing.RESULT_USAGE.values()}
+        usage["cache_creation"] = {"ephemeral_5m_input_tokens": sum(
+            ((r.get("usage") or {}).get("cache_creation") or {}).get("ephemeral_5m_input_tokens") or 0
+            for r in results)}
+        if any(r.get("usage") is not None or r.get("modelUsage") is not None for r in results):
+            records.append(dict(role="result", usage=usage, model_usage=res.get("modelUsage")))
+    if records:
+        m["catalog_cost_usd"] = pricing.lean_cost([dict(role="start", cache_ttl=cache_ttl)] + records, m.get("model"))
     return m, res
+
+
+def usage_record(message_id, model, usage):
+    usage = usage or {}
+    splits = usage.get("cache_creation") or {}
+    return dict(role="assistant", message_id=message_id or "", model=model,
+                cache_write_5m_tokens=splits.get("ephemeral_5m_input_tokens", 0),
+                cache_write_1h_tokens=splits.get("ephemeral_1h_input_tokens", 0),
+                **{k: usage.get(key) or 0 for k, key in pricing.RESULT_USAGE.items()})
 
 
 def parse_lean(stdout_path, journal_paths):
@@ -247,7 +289,9 @@ def parse_lean(stdout_path, journal_paths):
     total_cost_usd is Claude Code's running total of the session, which a resumed session carries on."""
     m = {}
     try:
-        sums = [json.loads(l) for l in open(stdout_path, encoding="utf-8", errors="replace").read().splitlines() if l.strip()]
+        sums = pricing.read_jsonl(Path(stdout_path))
+        if not sums:
+            raise ValueError("leanharness summary missing")
         S = lambda k: sum(x.get(k) or 0 for x in sums)
         # Tokens come from Claude Code's modelUsage, a running total of the session that a resumed process
         # carries on (like total_cost_usd below): each process counts for what it adds to the one before.
@@ -260,16 +304,19 @@ def parse_lean(stdout_path, journal_paths):
         m.update(input_tokens=T("input_tokens"), output_tokens=T("output_tokens"), cache_read_tokens=T("cache_read_tokens"),
                  cache_write_tokens=T("cache_write_tokens"), turns=S("turns"), tool_calls=S("tool_calls"),
                  tool_errors=S("tool_errors"), stop=sums[-1].get("stop"))
-    except Exception:
+    except (OSError, ValueError):
         pass
     before = None
+    records, result = [], None
     for journal_path in [journal_paths] if isinstance(journal_paths, str) else journal_paths:
         try:
-            for l in open(journal_path, encoding="utf-8", errors="replace"):
-                d = json.loads(l)
+            for d in pricing.read_jsonl(Path(journal_path)):
+                if d.get("role") != "result":
+                    records.append(d)
                 if d.get("role") == "start":
                     m["model"] = d.get("model"); m["claude_version"] = d.get("claude_code_version")
                 if d.get("role") == "result":
+                    result = d
                     total = d.get("total_cost_usd")
                     if total is not None:
                         share = total - before if before is not None and total >= before else total
@@ -277,8 +324,16 @@ def parse_lean(stdout_path, journal_paths):
                     m["is_error"] = d.get("is_error")
                     m["result_text"] = str(d.get("text") or "")[:300]
                     m["final_text"] = str(d.get("text") or "")
-        except Exception:
+                if d.get("role") == "error":
+                    m["api_error"] = d.get("error")
+        except (OSError, ValueError):
             pass
+    if result:
+        records.append(result)
+    if pricing.requests(records) or (result and any(result.get(k) is not None for k in ("usage", "model_usage"))):
+        m["catalog_cost_usd"] = pricing.lean_cost(records, m.get("model"))
+    if "turns" not in m and records:
+        m.update(pricing.lean_totals(records))
     return m
 
 
@@ -288,7 +343,7 @@ def verify(task, work, out_txt, final_txt=None):
         env["LH_FINAL_TEXT"] = final_txt  # final answer of the agent, for read-only tasks (t20)
     r = subprocess.run(["bash", os.path.join(TASKS, task, "verify.sh"), work], capture_output=True, text=True, timeout=600, env=env)
     txt = (r.stdout + r.stderr).strip()
-    open(out_txt, "w").write(txt + "\n")
+    Path(out_txt).write_text(txt + "\n")
     return r.returncode == 0 and txt.splitlines()[-1:] == ["PASS"], txt[-200:]
 
 
@@ -298,37 +353,136 @@ def status(line, work_status):
     print(line, flush=True)
 
 
+def digest(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def campaign_arms(a):
+    selected = a.arms.split(",")
+    if len(set(selected)) != len(selected) or any(arm not in TRANSPORT for arm in selected):
+        raise SystemExit("--arms: choisir des bras distincts parmi " + ", ".join(TRANSPORT))
+    axes = a.factorial.split(",") if a.factorial else []
+    if len(set(axes)) != len(axes) or any(axis not in FACTORS for axis in axes):
+        raise SystemExit("--factorial: choisir des axes distincts parmi " + ", ".join(FACTORS))
+    direct = any(TRANSPORT[arm] == "anthropic-messages" for arm in selected)
+    if axes and "lean-api" not in selected:
+        raise SystemExit("--factorial requiert le bras lean-api")
+    if direct:
+        base = urlsplit(a.api_base)
+        if (base.scheme != "https" and not (base.scheme == "http" and base.hostname in {"localhost", "127.0.0.1", "::1"})) \
+                or not base.hostname or base.username is not None or base.query or base.fragment:
+            raise SystemExit("--api-base doit désigner un endpoint HTTPS ou HTTP local, sans identifiant ni paramètres")
+        if not os.environ.get("ANTHROPIC_API_KEY"):
+            raise SystemExit("Configurer ANTHROPIC_API_KEY pour les bras API")
+    axes = [axis for axis in FACTORS if axis in axes]
+    arms = {arm: [] for arm in TRANSPORT if arm in selected}
+    for size in range(1, len(axes) + 1):
+        for subset in itertools.combinations(axes, size):
+            arms["lean-api+" + "+".join(subset)] = [FACTORS[axis] for axis in subset]
+    return arms
+
+
+def capability_gap(task, arm):
+    if TRANSPORT[arm.split("+")[0]] != "anthropic-messages":
+        return None
+    meta = Path(TASKS, task, "meta.json")
+    info = json.loads(meta.read_text()) if meta.is_file() else {}
+    if len(info.get("turns", [])) > 1 or info.get("runtimeActions"):
+        return "protocole Stop/reprise du pilote indisponible sur ce bras"
+    return None
+
+
 def do_run(a):
     out = os.path.abspath(a.out); os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, ".campaign.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with tempfile.TemporaryDirectory(prefix="lhbench-") as scratch:
+            return run_campaign(a, out, scratch)
+
+
+def run_campaign(a, out, scratch):
+    available = sorted(d for d in os.listdir(TASKS) if re.match(r"t\d\d-", d))
+    tasks = a.tasks.split(",") if a.tasks else available
+    if len(set(tasks)) != len(tasks) or any(task not in available for task in tasks):
+        raise SystemExit("--tasks: choisir des identifiants distincts parmi les fixtures du dépôt")
+    arms = campaign_arms(a)
+    gaps = {task: {arm: reason for arm in arms if (reason := capability_gap(task, arm))}
+            for task in tasks}
+    files = {str(f.relative_to(TASKS)): digest(f) for task in tasks
+             for f in sorted((Path(TASKS) / task).rglob("*")) if f.is_file() and "__pycache__" not in f.parts}
+    contract = {k: getattr(a, k) for k in ("model", "effort", "cache_ttl", "max_turns", "timeout", "offset")}
+    contract.update(tasks=tasks, arms=arms, arm_order=list(arms), fixtures=files, runner=digest(__file__),
+                    pricing=digest(PRICING_PATH), capability_gaps=gaps)
+    if "lean" in arms or "native" in arms:
+        contract["claude"] = digest(a.claude)
+    if "lean" in arms or "lean-api" in arms:
+        contract["lean"] = digest(a.lean)
+    if "lean-api" in arms:
+        contract["api_base"] = a.api_base
+    manifest = Path(out, "campaign.json")
+    if manifest.exists():
+        if json.loads(manifest.read_text()) != contract:
+            raise SystemExit("Contrat de campagne différent. Utilisez un nouveau dossier.")
+    elif Path(out, "results.jsonl").exists():
+        raise SystemExit("Cette campagne historique n’a pas de manifeste. Utilisez un nouveau dossier.")
+    else:
+        staged = manifest.with_suffix(".tmp")
+        staged.write_text(json.dumps(contract, sort_keys=True, indent=2) + "\n")
+        staged.replace(manifest)
     wstatus = os.path.join(os.path.dirname(os.path.dirname(out)) if os.path.basename(os.path.dirname(out)) == ".work" else out, "status.log")
     wstatus = a.status_log or wstatus
     resf = os.path.join(out, "results.jsonl")
-    done = set()
-    if os.path.exists(resf):
-        for l in open(resf):
-            d = json.loads(l)
-            if not d.get("invalid"):  # an invalid run is played again by the next `run`, as the pilot does once
-                done.add((d["task"], d["arm"]))
-    tasks = a.tasks.split(",") if a.tasks else sorted(d for d in os.listdir(TASKS) if re.match(r"t\d\d-", d))
+    prior = pricing.read_jsonl(Path(resf)) if os.path.exists(resf) else []
+    done = {(r["task"], r["arm"]) for r in prior if not r.get("invalid")}
+    attempts = Counter((r["task"], r["arm"]) for r in prior)
     env = clean_env(a.claude, a.effort, a.cache_ttl)
-    scratch = tempfile.mkdtemp(prefix="lhbench-")
-    cum = sum(json.loads(l).get("cost_usd") or 0 for l in open(resf)) if os.path.exists(resf) else 0.0
+    api_env = {k: v for k, v in env.items() if not k.startswith("CLAUDE")}
+    if "lean-api" in arms:
+        api_env["ANTHROPIC_API_KEY"] = os.environ["ANTHROPIC_API_KEY"]
+    costs = [guard_cost(r) for r in prior]
+    cum = sum(cost for cost in costs if cost is not None)
+    unknown_costs = sum(cost is None for cost in costs)
+    if cum > a.max_cost:
+        status("ABORT bench-local cumulative cost %.2f > cap %.2f" % (cum, a.max_cost), wstatus)
+        do_report(a)
+        return 4
     status("START bench-local %s tasks=%d model=%s timeout=%ds" % (os.path.basename(out), len(tasks), a.model, a.timeout), wstatus)
     for i, task in enumerate(tasks):
-        prompt = open(os.path.join(TASKS, task, "task.md")).read().strip()
-        mp = os.path.join(TASKS, task, "meta.json")
-        meta = json.load(open(mp)) if os.path.exists(mp) else {}
+        prompt = Path(TASKS, task, "task.md").read_text().strip()
+        mp = Path(TASKS, task, "meta.json")
+        meta = json.loads(mp.read_text()) if mp.is_file() else {}
         t_timeout = meta.get("timeout", a.timeout)
         t_turns = meta.get("max_turns", a.max_turns)
         turns, actions = meta.get("turns", [prompt]), meta.get("runtimeActions", [])
-        for arm in (["lean", "native"] if (i + a.offset) % 2 == 0 else ["native", "lean"]):
-            if arm not in a.arms.split(",") or (task, arm) in done:
+        order = list(arms) if (i + a.offset) % 2 == 0 else list(reversed(arms))
+        for arm in order:
+            key = (task, arm)
+            if arm in gaps[task] or key in done or attempts[key] >= 2:
                 continue
-            rd = os.path.join(out, "runs", task, arm); os.makedirs(rd, exist_ok=True)
+            base = arm.split("+")[0]
+            transport = TRANSPORT[base]
+            parent = Path(out, "runs", task, arm)
+            parent.mkdir(parents=True, exist_ok=True)
+            rd = tempfile.mkdtemp(prefix="attempt-", dir=parent)
             work = os.path.join(scratch, task + "-" + arm, "work")
             subprocess.run(["bash", os.path.join(TASKS, task, "setup.sh"), work], check=True, capture_output=True)
             so, se = os.path.join(rd, "stdout.txt"), os.path.join(rd, "stderr.txt")
-            if arm == "lean" and len(turns) > 1:
+            if base == "lean-api":
+                journal = os.path.join(rd, "journal.jsonl")
+                cmd = [a.lean, "run", "--backend", "api", "--base-url", a.api_base, "--task", prompt,
+                       "--workdir", work, "--model", a.model, "--max-turns", str(t_turns), "--max-tokens", "8192",
+                       "--journal", journal, "--sandbox", "bwrap"] + arms[arm]
+                if a.cache_ttl:
+                    cmd += ["--cache-ttl", a.cache_ttl]
+                rc, wall, to = run_proc(cmd, work, api_env, t_timeout, so, se)
+                m = parse_lean(so, journal)
+                if not os.path.isfile(journal):
+                    m["invalid"] = "journal leanharness absent"
+            elif arm == "lean" and len(turns) > 1:
                 def lean_cmd(text, journal, extra):
                     c = [a.lean, "run", "--task", text, "--workdir", work, "--model", a.model, "--max-turns", str(t_turns),
                          "--journal", journal, "--sandbox", "bwrap"] + extra
@@ -356,7 +510,7 @@ def do_run(a):
                 rc, wall, to, info = play_native(lambda flags: [a.claude, "-p", "--input-format", "stream-json"] + flags
                                                  + model + NATIVE_FLAGS, turns, actions, work, env, t_timeout,
                                                  os.path.join(rd, "stream.jsonl"), se)
-                m, _ = parse_native(os.path.join(rd, "stream.jsonl"))
+                m, _ = parse_native(os.path.join(rd, "stream.jsonl"), a.cache_ttl)
                 m.update({k: v for k, v in info.items() if k != "session_id"})
                 if info["stops_fired"] < info["stops_planned"]:
                     m["invalid"] = "stop never fired"
@@ -364,116 +518,194 @@ def do_run(a):
                 cmd = [a.claude, "-p", prompt, "--model", a.model, "--max-turns", str(t_turns),
                        "--no-session-persistence"] + NATIVE_FLAGS
                 rc, wall, to = run_proc(cmd, work, env, t_timeout, os.path.join(rd, "stream.jsonl"), se)
-                m, _ = parse_native(os.path.join(rd, "stream.jsonl"))
+                m, _ = parse_native(os.path.join(rd, "stream.jsonl"), a.cache_ttl)
             traces = [os.path.join(rd, f) for f in os.listdir(rd) if f.startswith("journal") or f == "stream.jsonl"]
-            if meta.get("pilot") and any(HIDDEN.search(open(t_, errors="replace").read()) for t_ in traces):
+            if meta.get("pilot") and any(HIDDEN.search(Path(t_).read_text(errors="replace")) for t_ in traces):
                 m["invalid"] = "hidden material named"
             final = os.path.join(rd, "final.txt")
-            open(final, "w").write(m.get("final_text") or m.get("result_text") or "")
+            Path(final).write_text(m.get("final_text") or m.get("result_text") or "")
             ok, vtxt = verify(task, work, os.path.join(rd, "verify.txt"), final)
             with tarfile.open(os.path.join(rd, "work.tar.gz"), "w:gz") as tf:
                 tf.add(work, arcname="work")
             shutil.rmtree(os.path.dirname(work), ignore_errors=True)
-            row = {"task": task, "arm": arm, "order": i, "pass": ok and not m.get("invalid"), "rc": rc, "timed_out": to,
+            cause = m.get("api_error") or m.get("result_text") or ""
+            provider_error = pricing.api_failure(m.get("api_error")) or (m.get("is_error") and RATE.search(cause))
+            if provider_error:
+                m.setdefault("invalid", "panne fournisseur")
+            row = {"task": task, "arm": arm, "transport": transport,
+                   "replaces": next((r.get("attempt_dir") for r in reversed(prior)
+                                     if (r["task"], r["arm"]) == key), None),
+                   "attempt_dir": os.path.relpath(rd, out), "order": i, "pass": bool(ok and not m.get("invalid")), "rc": rc, "timed_out": to,
                    "wall_s": round(wall, 1), "verify": vtxt.splitlines()[-1] if vtxt else ""}
             row.update({k: v for k, v in m.items() if k not in ("result_text", "final_text")})
             row["result_text"] = m.get("result_text", "")
             with open(resf, "a") as f:
                 f.write(json.dumps(row) + "\n")
-            cum += row.get("cost_usd") or 0
-            status("DONE bench-local %s %s pass=%s cost=%s wall=%ss turns=%s tools=%s" % (task, arm, ok, row.get("cost_usd"), row["wall_s"], row.get("turns"), row.get("tool_calls")), wstatus)
-            if row.get("is_error") and RATE.search(row.get("result_text") or ""):
-                status("ABORT bench-local rate/usage limit suspected: " + (row.get("result_text") or "")[:120], wstatus)
+            cost = guard_cost(row)
+            if cost is None:
+                unknown_costs += 1
+            else:
+                cum += cost
+            status("DONE bench-local %s %s pass=%s cost=%s wall=%ss turns=%s tools=%s" % (task, arm, row["pass"], cost, row["wall_s"], row.get("turns"), row.get("tool_calls")), wstatus)
+            if provider_error:
+                status("ABORT bench-local provider failure", wstatus)
+                do_report(a)
                 return 3
             if cum > a.max_cost:
                 status("ABORT bench-local cumulative cost %.2f > cap %.2f" % (cum, a.max_cost), wstatus)
+                do_report(a)
                 return 4
-    shutil.rmtree(scratch, ignore_errors=True)
     do_report(a)
-    status("DONE bench-local ALL cost=%.2f" % cum, wstatus)
+    status("DONE bench-local ALL known_cost=%.4f unpriced_attempts=%d" % (cum, unknown_costs), wstatus)
     return 0
 
 
-def med(xs):
-    xs = sorted(x for x in xs if x is not None)
-    return xs[len(xs) // 2] if len(xs) % 2 else (xs[len(xs) // 2 - 1] + xs[len(xs) // 2]) / 2 if xs else None
+def guard_cost(row):
+    reported = row.get("cost_usd")
+    return reported if reported is not None else row.get("catalog_cost_usd")
 
 
 def f(x, nd=0):
     return "-" if x is None else (("%." + str(nd) + "f") % x)
 
 
+def total(rows, field):
+    values = [r.get(field) for r in rows]
+    return sum(values) if values and all(value is not None for value in values) else None
+
+
 def do_report(a):
-    out = os.path.abspath(a.out)
-    rows = [json.loads(l) for l in open(os.path.join(out, "results.jsonl"))]
-    L = ["# Comparatif local : leanharness vs claude -p seul", "",
-         "Modèle : %s ; versions de Claude Code : %s" % (", ".join(sorted({str(r.get('model')) for r in rows})),
-                                                         ", ".join(sorted({str(r.get('claude_version')) for r in rows}))), "",
-         "| tâche | bras | réussite | entrée | sortie | cache lu | cache écrit | coût $ | durée s | tours | outils |", "|---|---|---|---|---|---|---|---|---|---|---|"]
-    for r in sorted(rows, key=lambda r: (r["task"], r["arm"])):
-        L.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
-            r["task"], "leanharness" if r["arm"] == "lean" else "claude -p",
-            "OK" if r["pass"] else ("INVALIDE (%s)" % r["invalid"]) if r.get("invalid") else "ECHEC" + (" (timeout)" if r.get("timed_out") else ""),
-            r.get("input_tokens", "-"), r.get("output_tokens", "-"), r.get("cache_read_tokens", "-"), r.get("cache_write_tokens", "-"),
-            f(r.get("cost_usd"), 4), f(r.get("wall_s"), 1), r.get("turns", "-"), r.get("tool_calls", "-")))
-    L += ["", "## Totaux et moyennes", "", "| bras | tâches | réussies | entrée | sortie | cache lu | cache écrit | coût total $ | durée totale s | tours moy. | outils moy. | coût / réussite $ |", "|---|---|---|---|---|---|---|---|---|---|---|---|"]
-    agg = {}
-    for arm in ("lean", "native"):
-        rs = [r for r in rows if r["arm"] == arm]
-        if not rs:
+    out = Path(a.out).resolve()
+    data, contract = out / "results.jsonl", out / "campaign.json"
+    attempts = pricing.read_jsonl(data) if data.is_file() else []
+    manifest = json.loads(contract.read_text()) if contract.is_file() else {}
+    names = list(manifest.get("arm_order") or dict.fromkeys(r["arm"] for r in attempts))
+    labels = {arm: LABEL[arm.split("+")[0]] + arm.removeprefix(arm.split("+")[0]) for arm in names}
+    arms = {transport: [arm for arm in names if TRANSPORT[arm.split("+")[0]] == transport]
+            for transport in dict.fromkeys(TRANSPORT.values())}
+    # A valid replacement supersedes the invalid measurement, while both attempts stay in expenses.
+    valid = {(r["task"], r["arm"]): r for r in attempts if not r.get("invalid")}
+    L = ["# Comparatif local", "",
+         "Entrée non cachée, sortie, cache lu et cache écrit sont des catégories disjointes.",
+         "Le coût catalogue estimé applique les mêmes prix USD / million de jetons à chaque bras.",
+         "Le coût remonté par Claude Code correspond à son estimation sur le transport OAuth.", ""]
+    for transport, group in arms.items():
+        if not group:
             continue
-        n = len(rs); ok = sum(1 for r in rs if r["pass"])
-        S = lambda k: sum((r.get(k) or 0) for r in rs)
-        agg[arm] = dict(n=n, ok=ok, i=S("input_tokens"), o=S("output_tokens"), cr=S("cache_read_tokens"), cw=S("cache_write_tokens"),
-                        cost=S("cost_usd"), wall=S("wall_s"), turns=S("turns") / n, tools=S("tool_calls") / n)
-        g = agg[arm]
-        L.append("| %s | %d | %d/%d | %d | %d | %d | %d | %.4f | %.1f | %.1f | %.1f | %s |" % (
-            "leanharness" if arm == "lean" else "claude -p", n, ok, n, g["i"], g["o"], g["cr"], g["cw"], g["cost"], g["wall"], g["turns"], g["tools"],
-            f(g["cost"] / ok, 4) if ok else "-"))
-    both = {t for t in {r["task"] for r in rows} if all(any(x["task"] == t and x["arm"] == ar and x["pass"] for x in rows) for ar in ("lean", "native"))}
-    L += ["", "Tâches réussies par les deux bras : %d (%s)" % (len(both), ", ".join(sorted(both)) or "-")]
-    if both and len(agg) == 2:
-        sub = {ar: [r for r in rows if r["arm"] == ar and r["task"] in both] for ar in ("lean", "native")}
-        T = lambda ar, k: sum((r.get(k) or 0) for r in sub[ar])
-        L += ["", "Sur ces tâches communes (comparaison à réussite égale) :", "", "| bras | entrée+sortie+cache écrit | coût $ | durée s |", "|---|---|---|---|"]
-        for ar in ("lean", "native"):
-            L.append("| %s | %d | %.4f | %.1f |" % ("leanharness" if ar == "lean" else "claude -p",
-                                                   T(ar, "input_tokens") + T(ar, "output_tokens") + T(ar, "cache_write_tokens"), T(ar, "cost_usd"), T(ar, "wall_s")))
-    if len(agg) == 2:
-        l, n_ = agg["lean"], agg["native"]
-        def w(a_, b_, lower=True):
-            return "égalité" if a_ == b_ else ("leanharness" if (a_ < b_) == lower else "claude -p")
-        L += ["", "## Vainqueur", "",
-              "- réussite : %s (%d/%d contre %d/%d)" % (w(l["ok"], n_["ok"], False), l["ok"], l["n"], n_["ok"], n_["n"]),
-              "- tokens (entrée + sortie + cache écrit) : %s" % w(l["i"] + l["o"] + l["cw"], n_["i"] + n_["o"] + n_["cw"]),
-              "- coût : %s (%.4f $ contre %.4f $)" % (w(l["cost"], n_["cost"]), l["cost"], n_["cost"]),
-              "- durée : %s (%.0f s contre %.0f s)" % (w(l["wall"], n_["wall"]), l["wall"], n_["wall"])]
-    open(os.path.join(out, "rapport.md"), "w").write("\n".join(L) + "\n")
+        L += [f"## {transport}", "",
+              "| tâche | bras | tentative | verdict | entrée | sortie | cache lu | cache écrit | catalogue $ | remonté $ | durée s | requêtes | outils |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+        seen = Counter()
+        for r in sorted(attempts, key=lambda row: (row["task"], row["arm"])):
+            if r["arm"] not in group:
+                continue
+            key = (r["task"], r["arm"])
+            seen[key] += 1
+            verdict = "OK" if r["pass"] else "ÉCHEC"
+            if r.get("invalid"):
+                verdict = f"INVALIDE ({r['invalid']})"
+            elif r.get("timed_out"):
+                verdict += " (timeout)" if not r["pass"] else " (après timeout)"
+            n = str(seen[key]) + (" (remplacement)" if r.get("replaces") or seen[key] > 1 else "")
+            values = [r["task"], labels[r["arm"]], n, verdict, *(f(r.get(k)) for k in TOKEN_FIELDS),
+                      f(r.get("catalog_cost_usd"), 4), f(r.get("cost_usd"), 4), f(r.get("wall_s"), 1),
+                      f(r.get("turns")), f(r.get("tool_calls"))]
+            L.append("| " + " | ".join(values) + " |")
+        for task, gaps in manifest.get("capability_gaps", {}).items():
+            for arm, cause in gaps.items():
+                if arm in group:
+                    L.append(f"| {task} | {labels[arm]} | 0 | Indisponible ({cause}) |" + " - |" * 9)
+        L += ["", "| bras | tentatives | invalides | valides | livrées | catalogue toutes tentatives $ | remonté toutes tentatives $ | catalogue / livraison $ |",
+              "|---|---|---|---|---|---|---|---|"]
+        for arm in group:
+            measured = [r for r in attempts if r["arm"] == arm]
+            judged = [r for (task, ar), r in valid.items() if ar == arm]
+            delivered = sum(r["pass"] for r in judged)
+            cost = total(measured, "catalog_cost_usd")
+            L.append("| %s | %d | %d | %d | %d | %s | %s | %s |" % (
+                labels[arm], len(measured), sum(bool(r.get("invalid")) for r in measured), len(judged), delivered,
+                f(cost, 4), f(total(measured, "cost_usd"), 4),
+                f(cost / delivered if cost is not None and delivered else None, 4)))
+        if len(group) < 2:
+            continue
+        baseline = group[0]
+        L += ["", f"Comparaisons appariées avec {labels[baseline]}. Les mesures de coût et de durée portent sur les tâches réussies par les deux bras.", "",
+              "| bras | tâches avec 2 essais valides | réussites référence / bras | réussites communes | catalogue référence / bras $ | remonté référence / bras $ | durée référence / bras s |",
+              "|---|---|---|---|---|---|---|"]
+        for arm in group[1:]:
+            pairs = [(r, valid[(task, arm)]) for (task, ar), r in valid.items()
+                     if ar == baseline and (task, arm) in valid]
+            wins = [(left, right) for left, right in pairs if left["pass"] and right["pass"]]
+            ref, measured = (list(part) for part in zip(*wins)) if wins else ([], [])
+            L.append("| %s | %d | %d / %d | %d | %s / %s | %s / %s | %s / %s |" % (
+                labels[arm], len(pairs), sum(left["pass"] for left, _ in pairs), sum(right["pass"] for _, right in pairs),
+                len(wins), f(total(ref, "catalog_cost_usd"), 4), f(total(measured, "catalog_cost_usd"), 4),
+                f(total(ref, "cost_usd"), 4), f(total(measured, "cost_usd"), 4),
+                f(total(ref, "wall_s"), 1), f(total(measured, "wall_s"), 1)))
+        L.append("")
+    if any(arm.startswith("lean-api+") for arm in names):
+        factorial_report(L, valid)
+    (out / "rapport.md").write_text("\n".join(L) + "\n")
     print("\n".join(L))
 
 
+def factorial_report(lines, valid):
+    lines += ["## Effets par facteur", "",
+              "Chaque paire garde la tâche et les trois autres réglages identiques.",
+              "Les écarts moyens avec le facteur activé portent sur les réussites communes.", "",
+              "| facteur | paires valides | réussites inactif / actif | réussites communes | écart catalogue $ | écart durée s |",
+              "|---|---|---|---|---|---|"]
+    for axis in FACTORS:
+        pairs = []
+        for (task, arm), row in valid.items():
+            base, *enabled = arm.split("+")
+            if base != "lean-api" or axis not in enabled:
+                continue
+            off = "+".join([base] + [other for other in enabled if other != axis])
+            if (task, off) in valid:
+                pairs.append((valid[(task, off)], row))
+        if not pairs:
+            continue
+        wins = [(off, on) for off, on in pairs if off["pass"] and on["pass"]]
+        def delta(field):
+            if not wins or any(off.get(field) is None or on.get(field) is None for off, on in wins):
+                return None
+            return sum(on[field] - off[field] for off, on in wins) / len(wins)
+        lines.append("| %s | %d | %d / %d | %d | %s | %s |" % (
+            axis, len(pairs), sum(off["pass"] for off, _ in pairs), sum(on["pass"] for _, on in pairs),
+            len(wins), f(delta("catalog_cost_usd"), 4), f(delta("wall_s"), 1)))
+    lines.append("")
+
+
 def do_rejudge(a):
+    out = Path(a.out).resolve()
+    with (out / ".campaign.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return rejudge(a, out)
+
+
+def rejudge(a, out):
     """Re-run verify.sh on the saved final workdirs (after a verifier fix); marks changed rows."""
-    out = os.path.abspath(a.out)
-    resf = os.path.join(out, "results.jsonl")
-    rows = [json.loads(l) for l in open(resf)]
+    resf = out / "results.jsonl"
+    rows = pricing.read_jsonl(resf)
     tasks = a.tasks.split(",") if a.tasks else None
     for r in rows:
         if tasks and r["task"] not in tasks:
             continue
-        rd = os.path.join(out, "runs", r["task"], r["arm"])
+        rd = os.path.join(out, r.get("attempt_dir") or os.path.join("runs", r["task"], r["arm"]))
         tmp = tempfile.mkdtemp(prefix="lhrejudge-")
         with tarfile.open(os.path.join(rd, "work.tar.gz")) as tf:
             tf.extractall(tmp)
         ok, txt = verify(r["task"], os.path.join(tmp, "work"), os.path.join(rd, "verify-rejudged.txt"), os.path.join(rd, "final.txt") if os.path.exists(os.path.join(rd, "final.txt")) else None)
         shutil.rmtree(tmp, ignore_errors=True)
+        ok = ok and not r.get("invalid")
         if ok != r["pass"]:
             r["pass_original"] = r["pass"]; r["pass"] = ok; r["rejudged"] = True
             r["verify"] = txt.splitlines()[-1] if txt else ""
             print("rejudged %s %s -> %s" % (r["task"], r["arm"], ok))
-    with open(resf, "w") as f:
-        for r in rows:
-            f.write(json.dumps(r) + "\n")
+    staged = resf.with_suffix(".tmp")
+    staged.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    staged.replace(resf)
     do_report(a)
 
 
@@ -486,12 +718,14 @@ if __name__ == "__main__":
     ap.add_argument("--timeout", type=int, default=900)
     ap.add_argument("--max-turns", type=int, default=40)
     ap.add_argument("--max-cost", type=float, default=25.0)
-    ap.add_argument("--lean", default=os.path.join(REPO, "target", "release", "leanharness"))
-    ap.add_argument("--claude", default=os.path.expanduser("~/.local/bin/claude"))
+    ap.add_argument("--lean", type=os.path.abspath, default=os.path.join(REPO, "target", "release", "leanharness"))
+    ap.add_argument("--claude", type=os.path.abspath, default=os.path.expanduser("~/.local/bin/claude"))
     ap.add_argument("--status-log")
     ap.add_argument("--effort", help="low|medium|high|...: CLAUDE_CODE_EFFORT_LEVEL for both arms")
     ap.add_argument("--cache-ttl", choices=["5m", "1h"], help="same prompt-cache TTL for both arms (default: each arm's own)")
-    ap.add_argument("--arms", default="lean,native", help="subset of arms to run")
+    ap.add_argument("--arms", default="lean,native", help="lean,native,lean-api")
+    ap.add_argument("--api-base", default="https://api.anthropic.com", help="endpoint commun des bras Anthropic Messages")
+    ap.add_argument("--factorial", metavar="AXES", help="axes à croiser sur lean-api : meter,context,cache,prompt")
     ap.add_argument("--offset", type=int, default=0, help="shift the alternation of the arm order (1 for a second pass)")
     a = ap.parse_args()
     sys.exit(do_run(a) if a.cmd == "run" else (do_rejudge(a) or 0) if a.cmd == "rejudge" else (do_report(a) or 0))

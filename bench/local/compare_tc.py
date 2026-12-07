@@ -15,8 +15,8 @@ def rows_dirs(dirs, arm):
         for l in open(d.rstrip("/") + "/results.jsonl"):
             r = json.loads(l)
             if r["arm"] == arm:
-                out[r["task"]].append(dict(ok=bool(r["pass"]), cost=r["cost_usd"], sec=r["wall_s"],
-                                           toks=(r.get("input_tokens", 0) + r.get("output_tokens", 0) + r.get("cache_write_tokens", 0) + r.get("cache_read_tokens", 0)),
+                out[r["task"]].append(dict(ok=bool(r["pass"]), invalid=bool(r.get("invalid")), cost=r.get("cost_usd"), sec=r["wall_s"],
+                                           toks=sum(r.get(k) or 0 for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")),
                                            turns=r.get("turns")))
     return out
 
@@ -28,6 +28,12 @@ def rows_tc(path, engine):
         if r["arm"] == engine:
             out[r["case"]].append(dict(ok=bool(x["passed"]), cost=x["costUsd"], sec=x["seconds"], toks=x["tokens"], turns=None))
     return out
+
+
+def usd(rows, averaged=False):
+    if not rows or any(r["cost"] is None for r in rows):
+        return "n/d"
+    return "%.3f" % (sum(r["cost"] for r in rows) / (len(rows) if averaged else 1))
 
 
 def main():
@@ -45,20 +51,24 @@ def main():
         d = rows_dirs(a.lean_before, "lean"); arms.append(("leanharness avant (4a3acdf)", lambda c, t, d=d: d.get(t, [])))
     if a.lean_after:
         d = rows_dirs(a.lean_after, "lean"); arms.append(("leanharness après", lambda c, t, d=d: d.get(t, [])))
-    out = ["| bras | " + " | ".join(n for _, n in CASES) + " | total/run moyen |", "|---|" + "---|" * (len(CASES) + 1)]
-    tot = []
+    out = ["| bras | " + " | ".join(n for _, n in CASES) + " | essais valides | tentatives | coût toutes tentatives $ |",
+           "|---|" + "---|" * (len(CASES) + 3)]
     for name, f in arms:
-        cells, runs = [], []
+        cells, runs, attempts = [], [], []
         for t, c in CASES:
-            rs = f(c, t); runs += rs
+            played = f(c, t)
+            attempts += played
+            rs = [r for r in played if not r.get("invalid")]
+            runs += rs
             if rs:
-                cells.append("%d/%d, %.3f $, %d s, %.0f k tok" % (sum(x["ok"] for x in rs), len(rs), sum(x["cost"] for x in rs) / len(rs),
+                cells.append("%d/%d, %s $, %d s, %.0f k tok" % (sum(x["ok"] for x in rs), len(rs), usd(rs, averaged=True),
                              sum(x["sec"] for x in rs) / len(rs), sum(x["toks"] for x in rs) / len(rs) / 1000))
             else:
                 cells.append("n/d")
         n = max(1, len(runs))
-        out.append("| %s | %s | %d/%d, %.3f $, %d s |" % (name, " | ".join(cells), sum(x["ok"] for x in runs), len(runs),
-                   sum(x["cost"] for x in runs) / n, sum(x["sec"] for x in runs) / n))
+        out.append("| %s | %s | %d/%d, %s $, %d s | %d | %s |" % (
+            name, " | ".join(cells), sum(x["ok"] for x in runs), len(runs), usd(runs, averaged=True),
+            sum(x["sec"] for x in runs) / n, len(attempts), usd(attempts)))
     txt = "\n".join(out)
     print(txt)
     if a.md:

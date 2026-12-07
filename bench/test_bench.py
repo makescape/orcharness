@@ -12,6 +12,7 @@ termorcharness arm runs a client through the real OAuth relay to a local mock of
 
 import asyncio
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -374,6 +375,98 @@ class PureParts(unittest.TestCase):
                       "cache_read_tokens": 50, "cache_write_tokens": 50})
         totals = bench_results.lean_totals(lines)
         self.assertEqual((totals["output_tokens"], totals["stop"]), (9, "end_turn"))
+
+    def test_terminal_provider_failure_is_classified_identically_in_both_journals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp)
+            fake_termorch_trial(job, "offline", reward=0.0)
+            agent = job / "offline__abc1234" / "agent"
+            message = "HTTP 503: temporarily unavailable"
+            with closing(sqlite3.connect(agent / "journal.sqlite3")) as db:
+                db.execute("INSERT INTO events(kind,payload) VALUES (?,?)",
+                           ("turn.failed", json.dumps({"error": message})))
+                db.commit()
+            records = [{"role": "error", "error": message}, {"role": "summary", "stop": "api_error"}]
+            (agent / "leanharness.jsonl").write_text("\n".join(map(json.dumps, records)))
+            for arm in ("termorcharness", "termorcharness-verify", "leanharness"):
+                [row] = bench_results.collect(arm, job)
+                self.assertEqual(row["infra_error"], "ApiError", arm)
+                self.assertEqual(row["outcome"], "provider_failure", arm)
+
+    def test_freehand_harbor_pairs_only_verified_inputs_and_prices_unknown_transport_as_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task = "t01-bugfix-stats"
+            baseline, witness = root / "baseline", root / "freehand"
+            fake_termorch_trial(baseline, task, reward=1.0)
+            fake_termorch_trial(witness, task, reward=1.0)
+            model, effort, checksum = "anthropic/claude-opus-5-5", "medium", "a" * 64
+            for job in (baseline, witness):
+                result_file = next(job.glob("*__*/result.json"))
+                result = json.loads(result_file.read_text())
+                result["task_checksum"] = checksum
+                result["config"]["agent"]["model_name"] = model
+                if job == witness:
+                    result["config"]["agent"]["name"] = "freehand_witness_agent:FreehandWitnessAgent"
+                result_file.write_text(json.dumps(result))
+            artifacts = witness / f"{task}__abc1234" / "agent" / "harness"
+            (artifacts / "log").mkdir(parents=True)
+            payload = b"pinned simulated runtime"
+            (artifacts / "prompt.md").write_bytes(payload)
+            (artifacts / "config.json").write_text(json.dumps(
+                dict(provider="openai-responses", auth="none", stream=False, api_base="http://test-relay/v1",
+                     reasoning_effort=effort, model="claude-opus-5-5")))
+            (artifacts / "log" / "journal.jsonl").write_text(json.dumps(
+                dict(kind="model_call", input_tokens=70, cached_tokens=15, cache_write_tokens=5,
+                     output_tokens=10, model="claude-opus-5-5", cost_usd=50)) + "\n")
+            with mock.patch.object(bench_results, "FREEHAND_PAYLOAD",
+                                   {"prompt.md": hashlib.sha256(payload).hexdigest()}):
+                candidate = bench_results.collect("freehand", witness)
+                reference = bench_results.collect("termorcharness", baseline)
+                self.assertEqual(candidate[0]["input_tokens"], 50)
+                self.assertEqual(candidate[0]["cache_read_tokens"], 15)
+                self.assertEqual(candidate[0]["cache_write_tokens"], 5)
+                self.assertEqual(candidate[0]["turns"], 1)
+                self.assertIsNone(candidate[0]["cost_usd"])
+                report = bench_results.witness_report(candidate, reference, model, effort)
+                self.assertIn("Tâches appariées à transport et effort égaux : 0.", report)
+                with self.assertRaisesRegex(ValueError, "effort FreeHand différent"):
+                    bench_results.witness_report(candidate, reference, model, "high")
+                reference[0]["task_checksum"] = "b" * 64
+                with self.assertRaisesRegex(ValueError, "empreinte Harbor"):
+                    bench_results.witness_report(candidate, reference, model, effort)
+                (artifacts / "prompt.md").write_text("different payload")
+                with self.assertRaisesRegex(ValueError, "fichiers du témoin FreeHand différents"):
+                    bench_results.collect("freehand", witness)
+
+    def test_freehand_harbor_launcher_excludes_credentials_and_stages_only_software_cases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_uv = root / "uv"
+            fake_uv.write_text(
+                "#!/usr/bin/env python3\nimport json, os, sys\n"
+                "print(json.dumps({'args': sys.argv[1:], 'env': dict(os.environ)}))\n")
+            fake_uv.chmod(0o700)
+            env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", WITNESS_MODEL="anthropic/claude-opus-5-5",
+                       WITNESS_EFFORT="medium", FREEHAND_PROXY_BASE="http://test-relay/v1",
+                       OPENAI_API_KEY="mock-openai", ANTHROPIC_API_KEY="mock-anthropic", SECRET_A="mock-other")
+            out = root / "out"
+            proc = subprocess.run(["bash", HERE / "run_witness.sh", out], env=env, text=True, capture_output=True, check=True)
+            called = json.loads(proc.stdout)
+            self.assertTrue({"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "SECRET_A"}.isdisjoint(called["env"]))
+            self.assertNotIn("--ae", called["args"])
+            self.assertIn("auth=none", called["args"])
+            self.assertIn("api_base=http://test-relay/v1", called["args"])
+            self.assertTrue(any(bench_results.FREEHAND_REV in a for a in called["args"]))
+            self.assertEqual({p.name for p in (out / "tasks").iterdir()}, bench_results.WITNESS_TASKS)
+            staged = out / "tasks" / "t01-bugfix-stats"
+            self.assertTrue((staged / "tests" / "hidden_test.py").is_file())
+            self.assertFalse((staged / "environment" / "hidden_test.py").exists())
+            env["FREEHAND_PROXY_BASE"] = "http://name:mock-proxy-secret@test-relay/v1"
+            invalid = subprocess.run(["bash", HERE / "run_witness.sh", root / "invalid"],
+                                     env=env, text=True, capture_output=True)
+            self.assertEqual(invalid.returncode, 1)
+            self.assertNotIn("mock-proxy-secret", invalid.stdout + invalid.stderr)
 
     def test_termorcharness_trial_is_read_from_its_journal(self):
         with tempfile.TemporaryDirectory() as tmp:
