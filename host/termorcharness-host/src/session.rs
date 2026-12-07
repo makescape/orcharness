@@ -41,7 +41,18 @@ enum Command {
     Rebase(bool, Sender<Rebase>),
     /// Ask the goal loop what comes next (a goal was set or resumed).
     Goal,
+    /// Another engine for the session, between two turns ([`Session::switch_engine`]).
+    SwitchEngine(Box<EngineSwitch>, Sender<Result<(), String>>),
     Close,
+}
+
+/// What a message that names another engine asks of the session's thread
+/// ([`Session::switch_engine`]): the engine, the provider instance the host bound and
+/// checked ready, and the model the message names, which must suit the new engine.
+pub(crate) struct EngineSwitch {
+    pub engine: EngineChoice,
+    pub bound: providers::Bound,
+    pub model: Option<termorcharness_core::engine::ModelChoice>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -820,6 +831,51 @@ impl Session {
         self.between_turns(|answer| Command::UserShell(command, answer))
     }
 
+    /// Switches the session to another engine once the thread picks it up, between two
+    /// turns. Refused while a turn runs or another operation is under way, like any
+    /// message. The session stays between turns (no message, mail or wake admitted) until
+    /// [`Self::after_switch`], which the caller always calls with the answer.
+    pub(crate) fn switch_engine(
+        &self,
+        switch: EngineSwitch,
+    ) -> Result<Receiver<Result<(), String>>, String> {
+        let mut admission = self.admission();
+        if admission.closing || admission.prepared {
+            return Err("la session n’est pas ouverte".into());
+        }
+        let state = self.shared.view().state;
+        if matches!(state, TaskState::Failed | TaskState::Closed) {
+            return Err("la tâche est terminée".into());
+        }
+        if state != TaskState::Idle || admission.between_turns {
+            return Err(
+                "l’agent travaille encore : attends la fin du tour pour changer de moteur".into(),
+            );
+        }
+        let (answer, answered) = mpsc::channel();
+        self.commands
+            .send(Command::SwitchEngine(Box::new(switch), answer))
+            .map_err(|_| "la tâche est terminée".to_string())?;
+        admission.between_turns = true;
+        Ok(answered)
+    }
+
+    /// The thread answered a switch: the session takes turns again and, when the switch
+    /// went through, `turn` is admitted in the same critical section, so no other message
+    /// runs on the new engine first. On a failed switch nothing is admitted: the caller
+    /// keeps its message.
+    pub(crate) fn after_switch(
+        &self,
+        switched: Result<(), String>,
+        turn: Turn,
+        identity: Option<&crate::attachments::RequestIdentity>,
+    ) -> Result<(), String> {
+        let mut admission = self.admission();
+        admission.between_turns = false;
+        switched?;
+        self.admit(&mut admission, turn, false, identity).map(drop)
+    }
+
     fn between_turns<T>(
         &self,
         command: impl FnOnce(Sender<Result<T, String>>) -> Command,
@@ -1291,6 +1347,21 @@ fn run(
                 goal_step(harness, &mut task, &mut goal_prompt, &mut goal_wait);
                 continue;
             }
+            // `between_turns` stays set: the host frees it and admits the message at once.
+            Ok(Command::SwitchEngine(switch, answer)) => {
+                shared.set(TaskState::Starting, None);
+                let switched = switch_engine(
+                    harness,
+                    shared,
+                    &mut task,
+                    &mut engine,
+                    (&spec.data_dir, &spec.flags),
+                    *switch,
+                );
+                shared.set(TaskState::Idle, None);
+                let _ = answer.send(switched);
+                continue;
+            }
             Ok(Command::Close) | Err(_) => break,
         };
         if !shared.take_turn(harness, &task.id, source == TurnSource::Mail) {
@@ -1383,6 +1454,142 @@ fn run(
         return;
     }
     shared.set(TaskState::Closed, error);
+}
+
+/// Switches the open session to `switch.engine` between two turns (`harness_send` with
+/// `engine`): the task, its kernel, worktree, cards, budget and transcript stay, only the
+/// engine changes. The change is journaled first (`task.engine_changed` with `inSession`,
+/// `afterTurn` and the `recap` the new engine reads), so a daemon that stops during the
+/// switch reopens the task on the new engine. The task then reads the skills, MCP servers
+/// and declared agents of the new engine's agent, and the new engine starts from the
+/// recap ([`LiveEngine::switch`]). Should it fail, all of that goes back to the old engine,
+/// which never stopped, and a change the other way (`reverted`, with the error) says so.
+fn switch_engine(
+    harness: &Harness,
+    shared: &Shared,
+    task: &mut Task,
+    engine: &mut LiveEngine,
+    (data_dir, flags): (&std::path::Path, &Flags),
+    switch: EngineSwitch,
+) -> Result<(), String> {
+    let (from, from_bound) = {
+        let (from, bound) = engine.running();
+        (from, bound.clone())
+    };
+    let to = switch.engine;
+    if from == to && from_bound.id == switch.bound.id {
+        return Ok(());
+    }
+    if engine.has_workers() {
+        return Err(
+            "cette session a des travailleurs : ferme-la, puis reprends-la sur l’autre moteur"
+                .into(),
+        );
+    }
+    if [from, to]
+        .iter()
+        .any(|e| e.isolation() == engines::Isolation::Native)
+    {
+        return Err(format!(
+            "le changement de moteur en cours de session ne prend pas en charge un agent natif \
+             ({} → {}) : ferme la session, puis reprends-la sur l’autre moteur",
+            from.name(),
+            to.name()
+        ));
+    }
+    let events = harness
+        .journal()
+        .task_events(&task.id)
+        .map_err(|e| e.to_string())?;
+    let recap = termorcharness_core::harness::switched_recap(&events, from.name(), to.name());
+    harness
+        .record_engine_change_with(
+            &task.id,
+            to.id(),
+            switch.bound.account.as_str(),
+            switch.bound.id.as_str(),
+            journaled_alias,
+            Some(serde_json::json!({
+                "inSession": true,
+                "afterTurn": task.turn(),
+                "recap": recap,
+            })),
+        )
+        .map_err(|e| e.to_string())?;
+    // The new engine reads its own agent's user skills, MCP servers and rules.
+    let attach = |task: &mut Task, id: &str| {
+        task.set_engine(id);
+        harness
+            .load_skills(task)
+            .and_then(|()| harness.attach_mcp(task))
+            .and_then(|_| harness.load_agents(task))
+            .map_err(|e| e.to_string())
+    };
+    let switched = attach(task, to.id()).and_then(|()| {
+        engine.switch(
+            harness,
+            task,
+            to,
+            switch.bound.clone(),
+            recap,
+            switch.model.as_ref(),
+        )
+    });
+    let error = match switched {
+        Ok(()) => {
+            // Its sub-agents run on the new engine, with its instance's identity.
+            if termorcharness_sandbox::host_reason().is_none() {
+                match switch.bound.identity(data_dir) {
+                    Ok((identity, _)) => task.set_agents(Arc::new(engines::Agents::new(
+                        data_dir.to_path_buf(),
+                        flags.clone(),
+                        identity,
+                        to,
+                    ))),
+                    Err(error) => eprintln!(
+                        "[termorcharness] sous-agents de {} non rebranchés : {error}",
+                        task.id
+                    ),
+                }
+            }
+            let mut view = shared.view();
+            view.engine = to.id();
+            view.account = to.has_accounts().then(|| switch.bound.account.to_string());
+            view.instance = switch.bound.id.to_string();
+            view.isolation = to.isolation();
+            return Ok(());
+        }
+        Err(error) => error,
+    };
+    if let Err(back) = attach(task, from.id()) {
+        eprintln!(
+            "[termorcharness] {} : configuration de {} non rétablie : {back}",
+            task.id,
+            from.name()
+        );
+    }
+    let reverted = harness.record_engine_change_with(
+        &task.id,
+        from.id(),
+        from_bound.account.as_str(),
+        from_bound.id.as_str(),
+        journaled_alias,
+        Some(serde_json::json!({ "inSession": true, "reverted": true, "error": error })),
+    );
+    let kept = match reverted {
+        Ok(_) => format!("la session reste sur {}", from.name()),
+        Err(journal) => format!(
+            "la session reste sur {}, mais le journal n’a pas pu le noter ({journal}) : il \
+             nomme encore {}",
+            from.name(),
+            to.name()
+        ),
+    };
+    Err(format!(
+        "{} n’a pas pu démarrer ({error}) : {kept}. Ton message n’est pas parti ; renvoie-le, \
+         ou choisis un autre moteur.",
+        to.name()
+    ))
 }
 
 /// The turn of `prompt` with the images the user joined to it ([`Engine::attach_images`]):

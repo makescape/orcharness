@@ -257,6 +257,22 @@ impl Harness {
         instance: &str,
         alias: impl Fn(&str, &str) -> Option<String>,
     ) -> Result<(), HarnessError> {
+        self.record_engine_change_with(task_id, engine, account, instance, alias, None)
+            .map(drop)
+    }
+
+    /// [`Self::record_engine_change`] with `extra` fields merged into the event, for an
+    /// engine switched in an open session (`inSession`, `afterTurn`, the `recap` the new
+    /// engine reads) or a switch taken back (`reverted`, `error`). Says whether it wrote one.
+    pub fn record_engine_change_with(
+        &self,
+        task_id: &str,
+        engine: &str,
+        account: &str,
+        instance: &str,
+        alias: impl Fn(&str, &str) -> Option<String>,
+        extra: Option<serde_json::Value>,
+    ) -> Result<bool, HarnessError> {
         let events = self.journal.task_events(task_id)?;
         let from = last_engine(&events);
         let from_account = journaled_account(&events);
@@ -269,18 +285,19 @@ impl Harness {
                 Some(journaled) => Some(journaled.to_owned()),
                 None => alias(from.unwrap_or(engine), from_account),
             };
-            self.record(
-                task_id,
-                None,
-                "task.engine_changed",
-                json!({
-                    "from": from.unwrap_or(engine), "to": engine,
-                    "fromAccount": from_account, "toAccount": account,
-                    "fromInstance": from_instance, "toInstance": instance,
-                }),
-            )?;
+            let mut payload = json!({
+                "from": from.unwrap_or(engine), "to": engine,
+                "fromAccount": from_account, "toAccount": account,
+                "fromInstance": from_instance, "toInstance": instance,
+            });
+            if let (Some(serde_json::Value::Object(extra)), Some(fields)) =
+                (extra, payload.as_object_mut())
+            {
+                fields.extend(extra);
+            }
+            self.record(task_id, None, "task.engine_changed", payload)?;
         }
-        Ok(())
+        Ok(changed)
     }
 
     /// The engine that ran the task last (its signed events, or the last change); `None`
@@ -1250,6 +1267,83 @@ mod tests {
             .unwrap();
         assert_eq!(harness.task_instance("inst-1").unwrap(), None);
         assert_eq!(harness.task_account("inst-1").unwrap(), "perso-2");
+    }
+
+    /// An engine switched in an open session carries its extra fields; a switch taken back
+    /// is a change the other way, so the engine of the task is the one it stayed on, even
+    /// after the facts the failed engine journaled while it tried to start.
+    #[test]
+    fn a_switch_in_session_and_its_revert_leave_the_task_on_the_engine_that_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = harness(dir.path());
+        let no_alias = |_: &str, _: &str| -> Option<String> { panic!("journaled: no alias") };
+        harness
+            .record(
+                "sw-1",
+                None,
+                "task.created",
+                json!({ "account": "default", "instance": "claude" }),
+            )
+            .unwrap();
+        harness
+            .record("sw-1", Some(1), "engine.claude.init", json!({}))
+            .unwrap();
+        let wrote = harness
+            .record_engine_change_with(
+                "sw-1",
+                "codex",
+                DEFAULT_ACCOUNT,
+                "codex",
+                no_alias,
+                Some(json!({ "inSession": true, "afterTurn": 1 })),
+            )
+            .unwrap();
+        assert!(wrote);
+        assert_eq!(changes(&harness, "sw-1")[0]["inSession"], true);
+        assert_eq!(changes(&harness, "sw-1")[0]["afterTurn"], 1);
+        assert_eq!(
+            harness.task_engine("sw-1").unwrap().as_deref(),
+            Some("codex")
+        );
+        // The new engine journals what it is before it fails to start.
+        harness
+            .record("sw-1", None, "engine.codex.program", json!({}))
+            .unwrap();
+        harness
+            .record_engine_change_with(
+                "sw-1",
+                "claude",
+                DEFAULT_ACCOUNT,
+                "claude",
+                no_alias,
+                Some(json!({ "reverted": true, "error": "codex absent" })),
+            )
+            .unwrap();
+        let reverted = &changes(&harness, "sw-1")[1];
+        assert_eq!(reverted["from"], "codex");
+        assert_eq!(reverted["to"], "claude");
+        assert_eq!(reverted["reverted"], true);
+        assert_eq!(
+            harness.task_engine("sw-1").unwrap().as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            harness.task_instance("sw-1").unwrap().as_deref(),
+            Some("claude")
+        );
+        // The same engine, account and instance: nothing written, whatever the extra.
+        let wrote = harness
+            .record_engine_change_with(
+                "sw-1",
+                "claude",
+                DEFAULT_ACCOUNT,
+                "claude",
+                no_alias,
+                Some(json!({ "inSession": true })),
+            )
+            .unwrap();
+        assert!(!wrote);
+        assert_eq!(changes(&harness, "sw-1").len(), 2);
     }
 
     #[test]

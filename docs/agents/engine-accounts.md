@@ -184,7 +184,8 @@ shows both engines, and only choosing a model from the other one takes effect, s
 `setSessionEngine` keeps `runningEngine` until then; `deliverMessage` then closes the task and reopens it on the new
 engine (`switchHarnessEngine`, `harness_resume`), with the summary and a new kernel. `task.engine_changed`
 (`record_engine_change`) records it in the thread and identifies the engine for each turn; the previous engine can be
-read from `engine.<name>.…` events. An engine whose process stopped restarts the same way, in the same session, on the
+read from `engine.<name>.…` events. Since 07/12/2026 a host announcing `engineSwitchProtocol: 1` also switches an open
+session in place, its kernel kept, when `harness_send` names `engine` ([engine-switch.md](engine-switch.md)). An engine whose process stopped restarts the same way, in the same session, on the
 next turn (DEV-ESC-100, 08/11/2026, `engine-restarts.md`).
 
 The model and effort are selected in the composer. The catalog comes from the engine (`harness_models`: `codex debug models`,

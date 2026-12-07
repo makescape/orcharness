@@ -8,7 +8,7 @@ mod reopen;
 
 pub use native::{native_resume_barred, native_session, NativeSession};
 pub(super) use recap::fork_recap;
-pub use recap::{left_behind, recap, renewed_recap, restart_recap};
+pub use recap::{left_behind, recap, renewed_recap, restart_recap, switched_recap};
 pub(super) use reopen::{journaled_account, journaled_instance, journaled_mode};
 pub use reopen::{unfinished_turn, Reopened};
 

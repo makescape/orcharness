@@ -34,6 +34,30 @@ export type ConnectionMethod = "subscribe" | "server_version" | "server_shutdown
  */
 export type Idempotency = { idempotencyKey?: string | null, };
 
+/**
+ * The engine a message of `harness_send` goes on with, optional: the same session (its id,
+ * worktree, kernel, transcript) switches to that engine between two turns, the new engine
+ * starting from a bounded recap of the earlier turns. Absent, or naming the session's own
+ * engine and instance: an ordinary send. `model`, `effort` and `fast` of that message are
+ * the new engine's; none: the last one this task chose on that engine, else its defaults.
+ * A host announces it by `engineSwitchProtocol: 1` in `harness_status`; an older one
+ * ignores these fields and sends on the session's engine, so a client checks it first.
+ */
+export type SendEngine = {
+/**
+ * An engine id, as `harness_start` takes it (`claude`, `codex`, …).
+ */
+engine?: string | null,
+/**
+ * Its account; absent: the one this task last ran on with that engine, else the
+ * default. Only with `engine`.
+ */
+account?: string | null,
+/**
+ * Its provider instance, which wins over `account`. Only with `engine`.
+ */
+instance?: string | null, };
+
 export type FactoryReset = {
 /**
  * Must name the directory this host opened.

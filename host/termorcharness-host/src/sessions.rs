@@ -5,7 +5,7 @@ use crate::engines::AccountId;
 use crate::engines::EngineChoice;
 use crate::hub::TaskState;
 use crate::providers::{self, InstanceId};
-use crate::session::{journaled_alias, Origin, Session, Spec, TaskView};
+use crate::session::{journaled_alias, EngineSwitch, Origin, Session, Spec, TaskView};
 use crate::workers::HostWorkers;
 use crate::HarnessHost;
 use std::collections::HashMap;
@@ -97,6 +97,8 @@ pub(crate) enum Hold {
     Apply,
     /// Publishing this task's checkpoint while Git and the remote are busy.
     Publish,
+    /// Its session goes on with another engine (`harness_send` with `engine`).
+    EngineSwitch,
 }
 
 impl Hold {
@@ -121,6 +123,9 @@ impl Hold {
             Self::Publish => format!(
                 "la tâche {task_id} est en cours de publication : réessaie dans un instant"
             ),
+            Self::EngineSwitch => {
+                format!("la tâche {task_id} change de moteur : réessaie dans un instant")
+            }
         }
     }
 }
@@ -976,6 +981,109 @@ impl HarnessHost {
         session.send_keyed(turn, identity)
     }
 
+    /// `harness_send` that names an engine (`engine`, and maybe its `account` or
+    /// `instance`): the same open session, its id, worktree, kernel and transcript, goes on
+    /// with that engine from this message on. Named as the session's own engine and
+    /// instance, it is an ordinary send. Otherwise the instance is bound and checked ready
+    /// first (unknown, removed, disabled or signed out: refused here), the task is held
+    /// while its thread switches ([`Session::switch_engine`]), and the message is admitted
+    /// only once the new engine started, in the same critical section. A switch that fails
+    /// leaves the session on its engine and admits nothing: the client keeps its message.
+    /// A keyed message admitted already is answered as admitted, without a switch.
+    pub(crate) fn send_on(
+        &self,
+        task_id: &str,
+        turn: Turn,
+        target: EngineTarget,
+        identity: Option<&crate::attachments::RequestIdentity>,
+    ) -> Result<(), String> {
+        let ready = self.ready_ref()?;
+        if let Some(identity) = identity {
+            let queue = crate::session::queue::Queue {
+                harness: Arc::clone(&ready.harness),
+                dir: ready.data_dir.clone(),
+            };
+            if queue.lookup(task_id, identity)?.is_some() {
+                return Ok(());
+            }
+        }
+        self.refuse_prepared(task_id)?;
+        let running = self.with_session(task_id, Session::view)?;
+        let engine = target.engine;
+        let current = running.engine == engine.id()
+            && match (&target.instance, &target.account) {
+                (None, None) => true,
+                (instance, account) => {
+                    let bound = self.bind_instance(
+                        engine,
+                        instance.as_ref(),
+                        &engine_account(engine, account.clone()),
+                    )?;
+                    bound.id.as_str() == running.instance
+                }
+            };
+        if current {
+            return match identity {
+                Some(identity) => self.send_keyed(task_id, turn, identity),
+                None => self.send(task_id, turn),
+            };
+        }
+        let _work = ready.reset.enter()?;
+        self.refuse_during_update(engine.id())?;
+        let instance = match (target.instance, &target.account) {
+            (Some(instance), _) => Some(instance),
+            (None, None) => resume_instance(&ready.harness, task_id, engine)?,
+            (None, Some(_)) => None,
+        };
+        let account = resume_account(&ready.harness, task_id, engine, target.account)?;
+        let account = engine_account(engine, account);
+        let bound = self.bind_instance(engine, instance.as_ref(), &account)?;
+        // A card or a question waits for the user: its turn is not over.
+        let waiting = ready
+            .approver
+            .waiting()
+            .iter()
+            .any(|c| c.task_id == task_id)
+            || ready
+                .approver
+                .waiting_questions()
+                .iter()
+                .any(|q| q.task_id == task_id);
+        if waiting {
+            return Err(
+                "une demande attend ta réponse dans cette session : réponds-y avant de changer de \
+                 moteur"
+                    .into(),
+            );
+        }
+        let mut answer = None;
+        let held = self.hold(task_id, Hold::EngineSwitch, |session| {
+            let session = session
+                .ok_or_else(|| format!("tâche {task_id} inconnue dans cette fenêtre de l'app"))?;
+            answer = Some(session.switch_engine(EngineSwitch {
+                engine,
+                bound,
+                model: turn.model.clone(),
+            })?);
+            Ok(())
+        })?;
+        let switched = answer
+            .expect("a switch held has an answer")
+            .recv()
+            .unwrap_or_else(
+                |_| Err("la tâche s’est fermée pendant le changement de moteur".into()),
+            );
+        let admitted = {
+            let sessions = self.sessions()?;
+            match sessions.get(task_id) {
+                Some(session) => session.after_switch(switched, turn, identity),
+                None => switched.and(Err("la tâche est terminée".into())),
+            }
+        };
+        drop(held);
+        admitted
+    }
+
     pub fn interrupt_agent(
         &self,
         task_id: &str,
@@ -1202,6 +1310,14 @@ fn engine_account(engine: EngineChoice, account: Option<AccountId>) -> AccountId
         return AccountId::default();
     }
     account.unwrap_or_default()
+}
+
+/// The engine a message names for its session (`harness_send` with `engine`), and the
+/// account or instance it names for it, if any.
+pub(crate) struct EngineTarget {
+    pub engine: EngineChoice,
+    pub account: Option<AccountId>,
+    pub instance: Option<InstanceId>,
 }
 
 /// The instance the journal names for a reopened task on `engine`, when that engine ran
