@@ -56,7 +56,8 @@ R√©essaie dans quelques minutes, ou choisis un autre moteur ou compte dans le s√
 (Codex has already been restarted 3 times in 5 min: termorcharness will not restart it for now. Try again in a few minutes, or
 choose another engine or account in the model picker (resume with summary).) A refused restart does not count: when the
 oldest one exits the window, the limit opens again. The session remains open and readable (`Idle` state, transcript,
-journal); changing engine or account closes and reopens the task, with a new budget.
+journal); changing engine or account closes and reopens the task, with a new budget, or switches the open session
+through `harness_send` with `engine`, which also starts a new budget ([engine-switch.md](engine-switch.md)).
 
 **Program update** (DEV-ESC-82). An update is refused during a turn of that engine, and a turn during its update, under the
 session lock: a restart, which happens in a turn, therefore cannot overlap it. As a precaution, it waits for an update in

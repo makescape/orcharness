@@ -306,6 +306,29 @@ fn previous_resume(
     Ok(Some((response, consumed || active)))
 }
 
+/// The engine a `harness_send` names, checked: a known engine, and an account or instance
+/// only beside it. `None`: the message names none, an ordinary send.
+fn send_engine(
+    host: &HarnessHost,
+    named: termorcharness_rpc::session::SendEngine,
+) -> Result<Option<crate::sessions::EngineTarget>, String> {
+    let Some(engine) = named.engine else {
+        if named.account.is_some() || named.instance.is_some() {
+            return Err("`account` et `instance` accompagnent `engine` : nomme le moteur".into());
+        }
+        return Ok(None);
+    };
+    Ok(Some(crate::sessions::EngineTarget {
+        engine: host.engine_named(&engine)?,
+        account: named
+            .account
+            .as_deref()
+            .map(|a| account_id(Some(a)))
+            .transpose()?,
+        instance: instance_id(named.instance.as_deref())?,
+    }))
+}
+
 /// The life of a task: start, resume, send, interrupt, close, delete, answer a card.
 fn turn_edit(host: &HarnessHost, params: Value, redo: bool) -> Result<Value, String> {
     use termorcharness_rpc::session::{TurnEdit, TurnTask};
@@ -433,7 +456,9 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             #[serde(rename_all = "camelCase")]
             struct Call {
                 task_id: String,
-                engine: String,
+                /// Absent: the engine the journal says the task ran on last.
+                #[serde(default)]
+                engine: Option<String>,
                 /// Absent: the account of the journal.
                 #[serde(default)]
                 account: Option<String>,
@@ -463,7 +488,16 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 .as_deref()
                 .map(|a| account_id(Some(a)))
                 .transpose()?;
-            let engine = host.engine_named(&call.engine)?;
+            let engine = match call.engine {
+                Some(engine) => engine,
+                None => host
+                    .ready_ref()?
+                    .harness
+                    .task_engine(&task)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("aucun moteur n’a encore tourné pour cette tâche : nomme `engine`")?,
+            };
+            let engine = host.engine_named(&engine)?;
             let instance = instance_id(call.instance.as_deref())?;
             let turn = call.turn.into_turn()?;
             if let Some(identity) = identity {
@@ -489,11 +523,14 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             struct Call {
                 task_id: String,
                 #[serde(flatten)]
+                engine: termorcharness_rpc::session::SendEngine,
+                #[serde(flatten)]
                 turn: TurnFields,
             }
             let identity = request_identity(method, &params)?;
             let call: Call = args(params)?;
             let task = task_id(&call.task_id)?;
+            let target = send_engine(host, call.engine)?;
             if let Some(identity) = &identity {
                 let ready = host.ready_ref()?;
                 let queue = crate::session::queue::Queue {
@@ -505,9 +542,12 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 }
             }
             let turn = call.turn.into_turn()?;
-            match identity {
-                Some(identity) => json(host.send_keyed(&task, turn, &identity)?),
-                None => json(host.send(&task, turn)?),
+            match (target, identity) {
+                (Some(target), identity) => {
+                    json(host.send_on(&task, turn, target, identity.as_ref())?)
+                }
+                (None, Some(identity)) => json(host.send_keyed(&task, turn, &identity)?),
+                (None, None) => json(host.send(&task, turn)?),
             }
         }
         "harness_interrupt" => {
@@ -1330,6 +1370,53 @@ mod tests {
         );
         changed["idempotencyKey"] = json!("");
         assert!(request_identity("harness_send", &changed).is_err());
+    }
+
+    /// `harness_send` names an engine it knows, with an account or instance only beside it,
+    /// before anything about the task; a key binds the engine too, so a replay that names
+    /// another engine is another request. The host announces the switch.
+    #[test]
+    fn a_send_that_names_an_engine_is_checked_and_announced() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::HarnessHost::open(dir.path().join("data"));
+        let send = |extra: Value| {
+            let mut params = json!({
+                "taskId": "desk-switch-1", "consigne": "suite", "attachments": [],
+                "model": null, "effort": null, "fast": null,
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                params[key] = value.clone();
+            }
+            dispatch(&host, "harness_send", params).unwrap_err()
+        };
+        let unknown = send(json!({ "engine": "inconnu" }));
+        assert!(unknown.contains("moteur inconnu non branché"), "{unknown}");
+        let orphan = send(json!({ "account": "travail" }));
+        assert!(orphan.contains("nomme le moteur"), "{orphan}");
+        // A known engine on a task this host does not run: refused as any send is.
+        let closed = send(json!({ "engine": "codex" }));
+        assert!(closed.contains("inconnue dans cette fenêtre"), "{closed}");
+        let closed = send(json!({ "engine": null }));
+        assert!(closed.contains("inconnue dans cette fenêtre"), "{closed}");
+
+        let params = json!({ "taskId": "c", "consigne": "suite", "attachments": [],
+            "engine": "codex", "idempotencyKey": "k" });
+        let mut other = params.clone();
+        other["engine"] = json!("claude");
+        assert_ne!(
+            request_identity("harness_send", &params)
+                .unwrap()
+                .unwrap()
+                .request_digest,
+            request_identity("harness_send", &other)
+                .unwrap()
+                .unwrap()
+                .request_digest
+        );
+        if host.ready_ref().is_ok() && termorcharness_sandbox::require().is_ok() {
+            let status = serde_json::to_value(host.status()).unwrap();
+            assert_eq!(status["engineSwitchProtocol"], 1);
+        }
     }
 
     /// A resume of an agy task replayed by its key in a build without agy is refused, never

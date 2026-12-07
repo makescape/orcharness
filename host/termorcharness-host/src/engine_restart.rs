@@ -440,6 +440,88 @@ impl LiveEngine {
             .is_none_or(|engine| engine.execution_confirmed_stopped())
     }
 
+    /// The engine the session runs on now, and its provider instance.
+    pub fn running(&self) -> (EngineChoice, &Bound) {
+        (self.launch.engine, &self.launch.bound)
+    }
+
+    /// Whether the engine has the worker tools (`spawn_task`, `wait`, `result`).
+    pub fn has_workers(&self) -> bool {
+        self.launch.workers
+    }
+
+    /// Switches the session to `engine` on `bound` between two turns, in place: the task,
+    /// its kernel, worktree, cards and budget stay; only the engine is new. The new one is
+    /// connected first, from `recap`, and started (its process, its empty conversation:
+    /// [`Engine::warm`], no model request) so that a missing program or a refused sign-in
+    /// shows here; `model`, the one the switching message names, is handed to it before
+    /// anything else, and its refusal refuses the switch. Only then does the old engine
+    /// end (its process stopped by its drop), and the session's model become the last one
+    /// journaled for the new engine, or its defaults. A failure leaves the old engine
+    /// running, untouched.
+    pub fn switch(
+        &mut self,
+        harness: &Harness,
+        task: &mut Task,
+        engine: EngineChoice,
+        bound: Bound,
+        recap: String,
+        model: Option<&ModelChoice>,
+    ) -> Result<(), String> {
+        let launch = Launch {
+            engine,
+            bound,
+            data_dir: self.launch.data_dir.clone(),
+            flags: self.launch.flags.clone(),
+            delegates: self.launch.delegates,
+            workers: self.launch.workers,
+            worker_notes: self.launch.worker_notes.clone(),
+            updates: Arc::clone(&self.launch.updates),
+        };
+        launch.wait_for_update()?;
+        // `runtime.context` sets the engine up in its first turn: nothing started before it.
+        let warm = !task.runtime_options().context;
+        let mut next = launch.connect(harness, task, Some(recap), false)?;
+        if warm {
+            next.warm().map_err(|e| e.to_string())?;
+            if let Err(error) = harness.record_engine_session(&task.id, next.as_ref()) {
+                eprintln!("[termorcharness] session non journalisée : {error}");
+            }
+        }
+        if let Some(choice) = model {
+            next.set_model(choice).map_err(|error| {
+                format!(
+                    "{} refuse le modèle ou l’effort choisi ({error}) : choisis-en un de ce \
+                     moteur, ou n’en nomme aucun pour ses réglages par défaut",
+                    engine.name()
+                )
+            })?;
+        }
+        let events = harness
+            .journal()
+            .task_events(&task.id)
+            .map_err(|e| e.to_string())?;
+        let session = journaled_model(&events, engine.id())?;
+        // What its workers and sub-agents inherit: never a model of the engine before.
+        let inherited = model
+            .cloned()
+            .or_else(|| session.clone())
+            .unwrap_or_default();
+        task.set_model(&inherited);
+        // The old engine's process ends here, with its conversation.
+        self.engine = Some(next);
+        self.launch = launch;
+        self.ended = None;
+        self.renew = false;
+        self.budget = RestartBudget::default();
+        self.models = Models {
+            id: engine.id(),
+            session,
+            applied: model.cloned(),
+        };
+        Ok(())
+    }
+
     /// The engine after [`Self::end_conversation`]: a new session from the recap that says
     /// why, on the session's model. A failure is said and tried again at the next message.
     fn renewed(&mut self, harness: &Harness, task: &mut Task) -> Result<(), String> {
@@ -629,15 +711,19 @@ impl LiveEngine {
 
     /// An update of the engine's program runs: the new engine waits for its program.
     fn wait_for_update(&self) -> Result<(), String> {
-        let (id, deadline) = (
-            self.launch.engine.runtime().id(),
-            Instant::now() + UPDATE_WAIT,
-        );
-        while self.launch.updates.updating(id) {
+        self.launch.wait_for_update()
+    }
+}
+
+impl Launch {
+    /// An update of this engine's program runs: its start waits for the program.
+    fn wait_for_update(&self) -> Result<(), String> {
+        let (id, deadline) = (self.engine.runtime().id(), Instant::now() + UPDATE_WAIT);
+        while self.updates.updating(id) {
             if Instant::now() >= deadline {
                 return Err(format!(
                     "la mise à jour de {} dure encore : réessaie une fois finie",
-                    self.launch.engine.name()
+                    self.engine.name()
                 ));
             }
             std::thread::sleep(Duration::from_millis(200));

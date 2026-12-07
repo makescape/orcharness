@@ -86,6 +86,7 @@ fn contract() -> String {
 
     section(&mut out, "session");
     declare::<session::Idempotency>(&cfg, &mut out);
+    declare::<session::SendEngine>(&cfg, &mut out);
     declare::<reset::FactoryReset>(&cfg, &mut out);
     declare::<reset::ResetReport>(&cfg, &mut out);
     declare::<systems::SystemImport>(&cfg, &mut out);

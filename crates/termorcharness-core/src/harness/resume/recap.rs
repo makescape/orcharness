@@ -206,6 +206,21 @@ pub fn renewed_recap(events: &[Event]) -> String {
     recap_after(RENEWED, events)
 }
 
+/// The recap the engine a session switched to between two turns reads: the same turns as
+/// [`restart_recap`], bounded the same way (the oldest turns left out first, and said), with
+/// a head that names both engines. The kernel and its state are still there.
+pub fn switched_recap(events: &[Event], from: &str, to: &str) -> String {
+    let head = format!(
+        "The user switched this task from {from} to you ({to}) between two turns, in the same \
+         session. You did not take part in the earlier conversation; below is what the journal \
+         kept of it. The worktree still holds every change of the earlier turns. The Python \
+         kernel was not restarted with the engine: what earlier cells kept in memory is still \
+         there, unless a cell result says the kernel restarted. Go on from where the task \
+         stands; do not redo work the turns below finished."
+    );
+    recap_after(&head, events)
+}
+
 fn recap_after(head: &str, events: &[Event]) -> String {
     let edits = termorcharness_store::turn_edits::TurnEdits::read(events);
     let events: Vec<_> = events
@@ -834,6 +849,61 @@ mod tests {
         assert!(recap.contains("M src/"));
         assert!(recap.contains("more file(s) omitted"), "{recap}");
         assert!(!recap.contains("file-4999.rs"));
+    }
+
+    /// The engine a session switched to reads both engines' names, the turns and the
+    /// answers of the one before, and the kernel kept; a long history stays within the
+    /// recap's budget, its oldest turns left out and said.
+    #[test]
+    fn a_switched_recap_names_both_engines_and_stays_bounded() {
+        let events = [
+            event(
+                1,
+                Some(1),
+                "turn.started",
+                json!({ "consigne": "Écris hello.txt" }),
+            ),
+            event(
+                2,
+                Some(1),
+                "engine.message",
+                json!({ "text": "hello.txt écrit" }),
+            ),
+            event(3, Some(1), "turn.finished", json!({})),
+        ];
+        let text = switched_recap(&events, "Claude Code", "Codex");
+        assert!(text.contains("from Claude Code to you (Codex)"), "{text}");
+        assert!(text.contains("Turn 1 request:\nÉcris hello.txt"), "{text}");
+        assert!(text.contains("hello.txt écrit"), "{text}");
+        assert!(text.contains("kernel was not restarted"), "{text}");
+
+        let long = "y".repeat(PART_MAX_CHARS * 3);
+        let mut events = Vec::new();
+        for n in 1..=30u32 {
+            let seq = i64::from(n) * 3;
+            events.push(event(
+                seq,
+                Some(n),
+                "turn.started",
+                json!({ "consigne": long }),
+            ));
+            events.push(event(
+                seq + 1,
+                Some(n),
+                "engine.message",
+                json!({ "text": long }),
+            ));
+            events.push(event(seq + 2, Some(n), "turn.finished", json!({})));
+        }
+        let text = switched_recap(&events, "Codex", "Claude Code");
+        assert!(text.len() <= RECAP_MAX_CHARS, "{}", text.len());
+        assert!(text.contains("Turn 30 request"), "the newest turn is kept");
+        assert!(
+            !text.contains("Turn 1 request"),
+            "the oldest turn is left out"
+        );
+        assert!(text.contains("earlier turn(s) left out"), "{text}");
+        assert!(text.contains("[…]"), "a long part is cut and says so");
     }
 
     #[test]

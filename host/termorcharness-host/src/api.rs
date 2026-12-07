@@ -47,6 +47,11 @@ pub struct StatusView {
     /// older host, which answers that call « méthode inconnue ».
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prepare_protocol: Option<u32>,
+    /// `harness_send` with `engine`: the open session switches engine between two turns
+    /// (`termorcharness_rpc::session::SendEngine`). Absent from an older host, which ignores
+    /// `engine` and sends on the session's engine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_switch_protocol: Option<u32>,
     /// The version of the wire this machine speaks (`termorcharness_rpc::PROTOCOL_VERSION`).
     /// Absent from an older machine. termorcli refuses a daemon that announces another version,
     /// or none.
