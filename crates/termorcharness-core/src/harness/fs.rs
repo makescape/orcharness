@@ -191,7 +191,7 @@ fn dir_beneath(root: &Path, dirs: &[std::ffi::CString]) -> std::io::Result<std::
 
 /// `readdir` says an error only through errno: clear it before each call.
 #[cfg(unix)]
-fn clear_errno() {
+pub(super) fn clear_errno() {
     // SAFETY: the calling thread's own errno.
     unsafe {
         #[cfg(any(target_os = "macos", target_os = "ios"))]

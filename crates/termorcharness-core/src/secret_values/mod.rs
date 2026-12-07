@@ -174,6 +174,22 @@ impl SecretValues {
         sanitize_all(&[self], text)
     }
 
+    /// The beginning of a rolling window may contain the suffix of a value
+    /// that began before the window. Merge that uncertainty with complete
+    /// matches before rendering, so a cut never unmasks an overlapping value.
+    pub(crate) fn sanitize_window(&self, text: &str, uncertain: usize) -> Sanitized {
+        let (mut ranges, redacted, hits) = sanitize_ranges(&[self], text);
+        let end = text.ceil_char_boundary(uncertain.min(text.len()));
+        if end > 0 {
+            ranges.push(0..end);
+        }
+        Sanitized {
+            text: redact::replace(text, &redact::merge(ranges)),
+            hits,
+            redacted,
+        }
+    }
+
     /// [`Self::sanitize`] over every string of `value`, keys aside.
     pub fn sanitize_value(&self, value: &mut Value) -> Cleaned {
         let mut cleaned = Cleaned::default();

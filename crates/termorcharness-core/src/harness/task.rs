@@ -417,6 +417,7 @@ pub struct Task {
     /// to it with `/`: host writes there are refused.
     pub(super) held: Vec<String>,
     pub(super) kernel: KernelSupervisor,
+    pub(super) outputs: Option<super::outputs::OutputStore>,
     pub(super) rlm: super::rlm::Runtime,
     pub(super) turn: u32,
     pub(super) mode: PermissionMode,
@@ -558,6 +559,7 @@ impl Task {
         let helpers = &self.kernel.config.helpers;
         Self::context(&[
             kernel,
+            self.host_command_available(self.mode).then_some(super::host_command::INSTRUCTIONS),
             git_read_only,
             python,
             helpers.iter().any(|helper| helper == "say").then_some(super::messages::INSTRUCTIONS),
@@ -586,6 +588,18 @@ impl Task {
         let python = self.python_note.as_deref();
         let rules = self.rules.block(rules::RulesFor::of(engine));
         Self::context(&[kernel, python, rules, skills.block()])
+    }
+
+    pub(super) fn host_command_available(&self, mode: PermissionMode) -> bool {
+        matches!(mode, PermissionMode::Ask | PermissionMode::Auto)
+            && self.system.is_none()
+            && self.coordinator.is_none()
+            && self
+                .kernel
+                .config
+                .helpers
+                .iter()
+                .any(|h| h == "host_command")
     }
 
     fn context(parts: &[Option<&str>]) -> Option<String> {
@@ -1251,6 +1265,10 @@ impl Harness {
             || mode.read_only() != task.mode.read_only()
             || was != will;
         let mut note = mode.change_note(Confinement::current());
+        if task.host_command_available(mode) {
+            note.push(' ');
+            note.push_str(super::host_command::INSTRUCTIONS);
+        }
         if restarted {
             note.push_str(
                 " The kernel restarted: variables and imports of earlier cells are gone.",
@@ -1396,6 +1414,12 @@ impl Harness {
             own: scratch.join("python-env"),
         });
         let mut helpers = self.kernel_helpers();
+        if cfg!(target_os = "linux")
+            && self.approver.interactive_commands()
+            && Confinement::current() == Some(Confinement::Sandbox)
+        {
+            helpers.push("host_command".into());
+        }
         if self.config.flags.on(crate::flags::Flag::WebAccess) {
             helpers.push("web".into());
         }
@@ -1444,10 +1468,17 @@ impl Harness {
             startup_timeout: Duration::from_secs(15),
             limits: self.kernel_limits(),
             helpers,
-            // Off by default: review left the kept file's guarantees open (kernel-python.md).
-            keep_outputs: self.config.flags.on(Flag::KernelKeepOutputs),
+            retained_outputs: None,
         });
         kernel.keep_state(self.kernel_state_dir(task_id));
+        let outputs = self
+            .config
+            .flags
+            .on(Flag::KernelKeepOutputs)
+            .then(|| {
+                super::outputs::OutputStore::open(&self.config.data_dir, task_id, &worktree.path)
+            })
+            .flatten();
         let search = self.search_for(&worktree, common_dir, task_id);
         let mut task = Task {
             runtime: super::RuntimeOptions::from_flags(&self.config.flags),
@@ -1456,6 +1487,7 @@ impl Harness {
             held: held_relative,
             scratch,
             kernel,
+            outputs,
             rlm: Default::default(),
             turn,
             mode,

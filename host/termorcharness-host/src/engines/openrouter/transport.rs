@@ -1,4 +1,4 @@
-//! Cancelable direct HTTPS streaming. No process, plugin, account cache or retry.
+//! Cancelable direct HTTPS streaming. No process, plugin, account cache.
 //! The same transport serves OpenRouter and the declarative OpenAI-compatible
 //! endpoints (`providers::declarative`): only the address and the name in errors differ.
 use serde_json::Value;
@@ -15,6 +15,11 @@ const MAX_BYTES: usize = 8 * 1024 * 1024;
 pub enum Wire {
     Chunk(Value),
     Done,
+    Retry {
+        attempt: u32,
+        delay: u64,
+        detail: String,
+    },
     Error(String),
 }
 
@@ -144,6 +149,33 @@ async fn send(sender: &mpsc::SyncSender<Wire>, mut wire: Wire, cancel: &AtomicBo
     false
 }
 
+/// Keep a closed set of provider categories. Unrecognized payloads can contain
+/// credentials, fragments of user prompts, or HTML and stay out of diagnostics.
+async fn error_category(mut response: reqwest::Response) -> Option<&'static str> {
+    let mut bytes = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if chunk.len() > 8192 - bytes.len() {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let body: Value = serde_json::from_slice(&bytes).ok()?;
+    let error = &body["error"];
+    ["code", "type"]
+        .into_iter()
+        .filter_map(|field| error[field].as_str())
+        .find_map(|code| match code {
+            "insufficient_quota" | "billing_hard_limit_reached" | "billing_error" => {
+                Some("quota épuisé")
+            }
+            "content_policy_violation" | "content_filter" => Some("demande refusée"),
+            "invalid_api_key" | "authentication_error" => Some("authentification refusée"),
+            "rate_limit_exceeded" | "rate_limit_error" => Some("limitation temporaire"),
+            "overloaded_error" | "server_overloaded" => Some("service surchargé"),
+            _ => None,
+        })
+}
+
 async fn stream(
     target: &Target,
     key: &SecretValue,
@@ -161,20 +193,71 @@ async fn stream(
         .build()
         .map_err(|_| "client HTTPS indisponible")?;
     let name = &target.name;
-    let mut response = client
-        .post(&target.url)
-        .bearer_auth(key.expose())
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(serde_json::to_vec(&body).map_err(|_| "requête JSON invalide")?)
-        .send()
+    let encoded = serde_json::to_vec(&body).map_err(|_| "requête JSON invalide")?;
+    let mut attempt = 0u32;
+    // Retry only before a successful response starts. A stream already accepted
+    // by the provider may have delivered usage or an action to the harness.
+    let mut response = loop {
+        let reply = client
+            .post(&target.url)
+            .bearer_auth(key.expose())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(encoded.clone())
+            .send()
+            .await;
+        let (detail, wait, transient) = match reply {
+            Ok(reply) if reply.status().is_success() => break reply,
+            Ok(reply) => {
+                let status = reply.status();
+                let wait = reply
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok());
+                let category = error_category(reply).await;
+                let detail = format!(
+                    "{name} a répondu HTTP {} ({})",
+                    status.as_u16(),
+                    category
+                        .or_else(|| status.canonical_reason())
+                        .unwrap_or("erreur fournisseur")
+                );
+                let transient = matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504 | 529)
+                    && !matches!(
+                        category,
+                        Some("quota épuisé" | "demande refusée" | "authentification refusée")
+                    );
+                (detail, wait, transient)
+            }
+            Err(error) => (
+                format!("{name} injoignable ou délai de réponse dépassé"),
+                None,
+                error.is_connect(),
+            ),
+        };
+        let delay = wait.unwrap_or(15 << attempt);
+        if !transient || attempt >= 4 || delay > 120 {
+            let retry = wait
+                .map(|seconds| format!(", Retry-After {seconds} s"))
+                .unwrap_or_default();
+            return Err(format!("{detail}, tentative {}{retry}", attempt + 1));
+        }
+        attempt += 1;
+        if !send(
+            sender,
+            Wire::Retry {
+                attempt,
+                delay,
+                detail,
+            },
+            cancel,
+        )
         .await
-        .map_err(|_| format!("{name} injoignable ou délai de réponse dépassé"))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "{name} a répondu HTTP {}",
-            response.status().as_u16()
-        ));
-    }
+        {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+    };
     let mut decoder = Decoder::new(name);
     while let Some(chunk) = response
         .chunk()
@@ -269,6 +352,81 @@ mod tests {
         assert!(decoder.feed(b"x").is_err());
     }
     #[test]
+    fn temporary_status_retries_the_same_body_and_billing_stops_immediately() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = Target::loopback(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "fixture",
+        );
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for (status, body) in [
+                (
+                    "429 Too Many Requests",
+                    r#"{"error":{"code":"rate_limit_exceeded"}}"#,
+                ),
+                ("200 OK", "data: [DONE]\n\n"),
+                (
+                    "429 Too Many Requests",
+                    r#"{"error":{"code":"insufficient_quota","message":"hidden fixture"}}"#,
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).unwrap();
+                bodies.push(bytes);
+                write!(socket,"HTTP/1.1 {status}\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+            assert_eq!(bodies[0], bodies[1]);
+        });
+        let start = || {
+            Request::start(
+                &target,
+                SecretValue::new("fixture".into()),
+                serde_json::json!({"model":"fixture"}),
+            )
+            .unwrap()
+        };
+        let first = start();
+        assert!(matches!(
+            first.receiver.recv_timeout(Duration::from_secs(3)),
+            Ok(Wire::Retry {
+                delay: 0,
+                attempt: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            first.receiver.recv_timeout(Duration::from_secs(3)),
+            Ok(Wire::Done)
+        ));
+        let second = start();
+        assert!(
+            matches!(second.receiver.recv_timeout(Duration::from_secs(3)), Ok(Wire::Error(s)) if s.contains("quota épuisé") && !s.contains("hidden fixture"))
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
     fn http_stream_status_failures_and_cancellation_are_bounded() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
@@ -309,7 +467,7 @@ mod tests {
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap()
                 {
-                    Wire::Chunk(_) => {}
+                    Wire::Chunk(_) | Wire::Retry { .. } => {}
                     Wire::Done => {
                         assert!(ok);
                         break;

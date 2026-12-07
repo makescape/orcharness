@@ -353,8 +353,7 @@ fn a_dotenv_rewritten_by_a_cell_has_its_new_value_masked_at_the_next_turn() {
 /// A long output whose known value the masking hid is not kept: the file would
 /// hold it in clear, and read back once the value changed it would no longer be
 /// masked.
-// The kernel keeps a cut output only where it can open its folder safely (`dir_fd`):
-// Windows says `unsupported` instead (`KeptStatus`, termorcharness-protocol).
+// Host-side retention uses Unix directory descriptors.
 #[cfg(not(windows))]
 #[test]
 fn a_long_output_holding_a_masked_value_is_not_kept() {
@@ -381,15 +380,14 @@ fn a_long_output_holding_a_masked_value_is_not_kept() {
         shown.contains("was not saved: it held a secret value, masked above."),
         "{shown}"
     );
-    // Settled by the kernel before it reads the next frame: shut down first.
-    harness.close_task(task).unwrap();
-    let outputs = dir.path().join("data/scratch/masked-kept/home/outputs");
+    let outputs = dir.path().join("data/scratch/masked-kept/outputs");
     let left: Vec<_> = std::fs::read_dir(&outputs)
-        .expect("the kernel wrote the output, then deleted it")
+        .expect("the host created the retention directory")
         .flatten()
         .map(|e| e.file_name())
         .collect();
     assert!(left.is_empty(), "{left:?}");
+    harness.close_task(task).unwrap();
 }
 
 /// Emits one event that carries an image as a `data:` URL, then ends the turn.

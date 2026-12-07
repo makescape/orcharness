@@ -59,6 +59,8 @@ pub struct Direct {
     selected: usize,
     capabilities: Capabilities,
     history: Vec<Value>,
+    /// Number of messages already emitted from this append-only history.
+    traced_messages: Option<usize>,
     tools: Vec<Value>,
     request: Option<Request>,
     response: Response,
@@ -68,6 +70,8 @@ pub struct Direct {
     images: Vec<ToolImage>,
     usage: TokenUsage,
     active: bool,
+    empty_replies: u8,
+    response_index: u64,
     prompt_accepted: bool,
     failed: Option<EngineExit>,
     request_usage: TokenUsage,
@@ -111,6 +115,7 @@ impl Direct {
             models,
             selected: 0,
             capabilities,
+            traced_messages: None,
             history: vec![json!({"role":"system","content":instructions})],
             tools,
             request: None,
@@ -121,6 +126,8 @@ impl Direct {
             images: Vec::new(),
             usage: TokenUsage::default(),
             active: false,
+            empty_replies: 0,
+            response_index: 0,
             prompt_accepted: false,
             failed: None,
             request_usage: TokenUsage::default(),
@@ -143,6 +150,20 @@ impl Direct {
         }
         self.request_usage = TokenUsage::default();
         let body = self.request_body();
+        if let Some(previous) = &mut self.traced_messages {
+            let frame: serde_json::Map<String, Value> = body
+                .as_object()
+                .expect("request body")
+                .iter()
+                .filter(|(k, _)| k.as_str() != "messages")
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            self.ready.push_back(EngineStep::Event {
+                kind: format!("{}.request_trace", self.service.id),
+                payload: json!({"session":self.session,"frame":frame,"keep":*previous,"append":self.history[*previous..]}),
+            });
+            *previous = self.history.len();
+        }
         self.request = Some(
             Request::start(&self.service.target, self.key.clone(), body).map_err(EngineError)?,
         );
@@ -229,6 +250,9 @@ impl Direct {
         }
         if self.request.is_none() {
             self.begin_request()?;
+            if let Some(event) = self.ready.pop_front() {
+                return Ok(event);
+            }
         }
         loop {
             let wire = self
@@ -254,12 +278,38 @@ impl Direct {
                         self.service.name(),
                         self.service.id == crate::providers::declarative::DRIVER,
                     );
-                    let response = std::mem::replace(&mut self.response, fresh)
-                        .finish(self.capabilities, &self.models[self.selected].id)?;
-                    self.history.push(response.message);
+                    let response = std::mem::replace(&mut self.response, fresh);
+                    let cached_input = response.measured_cache_read();
+                    let response =
+                        response.finish(self.capabilities, &self.models[self.selected].id)?;
+
+                    self.response_index += 1;
+                    if self.capabilities.meter {
+                        let input = response.usage.as_ref().map(|u| u.total() - u.output);
+                        self.ready.push_back(EngineStep::Event {
+                            kind: format!("{}.response_usage", self.service.id),
+                            payload: json!({"responseIndex":self.response_index,"inputTokens":input,
+                                "cachedInputTokens":cached_input,
+                                "outputTokens":response.usage.as_ref().map(|u|u.output)}),
+                        });
+                    }
                     if let Some(usage) = response.usage {
                         self.report_usage(usage);
                     }
+                    if response.text.trim().is_empty() && response.pending.is_empty() {
+                        self.empty_replies += 1;
+                        if self.empty_replies >= 3 {
+                            return Err(EngineError(
+                                "trois réponses vides consécutives du fournisseur".into(),
+                            ));
+                        }
+                        return Ok(EngineStep::Event {
+                            kind: format!("{}.empty_response", self.service.id),
+                            payload: json!({"attempt": self.empty_replies}),
+                        });
+                    }
+                    self.empty_replies = 0;
+                    self.history.push(response.message);
                     if !response.reasoning.is_empty() {
                         self.ready.push_back(EngineStep::Event {
                             kind: format!("{}.reasoning", self.service.id),
@@ -274,6 +324,16 @@ impl Direct {
                     self.active = !response.pending.is_empty();
                     self.calls = response.pending;
                     return self.advance(None);
+                }
+                Ok(Wire::Retry {
+                    attempt,
+                    delay,
+                    detail,
+                }) => {
+                    return Ok(EngineStep::Event {
+                        kind: format!("{}.retry", self.service.id),
+                        payload: json!({"attempt":attempt,"waitSeconds":delay,"reason":detail}),
+                    })
                 }
                 Ok(Wire::Error(error)) => return Err(EngineError(error)),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -294,6 +354,14 @@ impl Direct {
 }
 
 impl Engine for Direct {
+    fn set_request_trace(&mut self, enabled: bool) {
+        if enabled {
+            self.traced_messages.get_or_insert(0);
+        } else {
+            self.traced_messages = None;
+        }
+    }
+
     fn name(&self) -> &str {
         self.service.engine
     }
@@ -461,6 +529,136 @@ mod tests {
             assert!(!names.iter().any(|name| name == removed), "{removed}");
             assert!(!engine.capabilities.offers(removed), "{removed}");
         }
+    }
+
+    #[test]
+    fn empty_replies_keep_the_request_and_stop_after_three_attempts() {
+        let mut engine = engine();
+        engine.start_turn("inspect").unwrap();
+        let body = engine.request_body();
+        for attempt in 1..=3 {
+            engine.request_usage = TokenUsage::default();
+            engine.request = Some(Request::scripted(vec![json!({
+                "choices":[{"delta":{}, "finish_reason":"stop"}],
+                "usage":{"prompt_tokens":4,"completion_tokens":1}
+            })]));
+            loop {
+                match engine.next(None) {
+                    Ok(EngineStep::Event { kind, .. }) if kind.ends_with(".empty_response") => {
+                        assert!(attempt < 3);
+                        break;
+                    }
+                    Ok(EngineStep::Usage(_) | EngineStep::Event { .. }) => {}
+                    Err(error) => {
+                        assert_eq!(attempt, 3);
+                        assert!(error.to_string().contains("trois réponses vides"));
+                        break;
+                    }
+                    _ => panic!("empty result completed the turn"),
+                }
+            }
+            assert_eq!(engine.usage.total(), attempt * 5);
+            assert_eq!(engine.request_body(), body);
+        }
+    }
+
+    #[test]
+    fn trace_reconstructs_requests_across_a_tool_and_empty_reply() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut engine = engine();
+        engine.service.target = Target::loopback(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "fixture",
+        );
+        engine.capabilities.meter = true;
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for choice in [
+                json!({"delta":{"tool_calls":[{"index":0,"id":"one","function":{"name":"run_code","arguments":"{}"}}]},"finish_reason":"tool_calls"}),
+                json!({"delta":{},"finish_reason":"stop"}),
+                json!({"delta":{"content":"finished"},"finish_reason":"stop"}),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            len = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                requests.push(serde_json::from_slice::<Value>(&body).unwrap());
+                let chunk =
+                    json!({"choices":[choice],"usage":{"prompt_tokens":15,"completion_tokens":2}});
+                let wire = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wire}",
+                    wire.len()
+                )
+                .unwrap();
+            }
+            requests
+        });
+        engine.set_request_trace(true);
+        engine.start_turn("inspect").unwrap();
+        let mut next = None;
+        let mut restored = Vec::new();
+        let mut previous = Vec::new();
+        let mut tools = 0;
+        let mut measurements = Vec::new();
+        loop {
+            match engine.next(next.take()).unwrap() {
+                EngineStep::Event { kind, payload } if kind.ends_with(".request_trace") => {
+                    previous.truncate(payload["keep"].as_u64().unwrap() as usize);
+                    previous.extend_from_slice(payload["append"].as_array().unwrap());
+                    let mut body = payload["frame"].clone();
+                    body["messages"] = json!(previous);
+                    restored.push(body);
+                }
+                EngineStep::Event { kind, payload } if kind.ends_with(".response_usage") => {
+                    measurements.push((
+                        payload["responseIndex"].as_u64(),
+                        payload["inputTokens"].as_u64(),
+                    ));
+                }
+                EngineStep::UseTool { id, .. } => {
+                    tools += 1;
+                    next = Some(ToolResult::Completed {
+                        id,
+                        output: json!({"stdout":"ok"}),
+                        images: vec![],
+                    });
+                }
+                EngineStep::Done => break,
+                _ => {}
+            }
+        }
+        let sent = server.join().unwrap();
+        assert_eq!(sent, restored);
+        assert_eq!(sent[1], sent[2]);
+        assert_eq!(tools, 1);
+        assert_eq!(
+            measurements,
+            [
+                (Some(1), Some(15)),
+                (Some(2), Some(15)),
+                (Some(3), Some(15))
+            ]
+        );
+        assert_eq!(engine.usage.total(), 51);
     }
 
     #[test]

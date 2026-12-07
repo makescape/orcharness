@@ -4,6 +4,7 @@
 use super::authorize::journal_preview;
 use super::fs::write_beneath;
 use super::images::{show_params_summary, without_image_data, CellImages, ImageBudget};
+use super::outputs::Capture;
 use super::search::grep;
 use super::secret_watch::CellSecrets;
 use super::taint::Taint;
@@ -27,6 +28,7 @@ const NO_MCP: &str = "this task has no MCP server (harness option --mcp)";
 const ENGINE_OUTPUT_LIMIT: usize = 256 * 1024;
 
 pub(super) struct TurnHandler<'a> {
+    pub host_command: bool,
     pub harness: &'a Harness,
     pub task_id: String,
     pub turn: u32,
@@ -69,29 +71,9 @@ pub(super) struct TurnHandler<'a> {
     pub turn_control: &'a super::TurnControl,
     pub messages: Option<&'a mut super::messages::ExplicitMessages>,
     pub cell_final: Option<String>,
-    /// Something of this cell's output was redacted or masked: the copy the
-    /// kernel kept of it is deleted, never kept (`kernel-python.md`).
+    /// A value known during the cell was masked, even if it is now expired.
     pub withheld: bool,
-    /// The end of each stream, for a secret format cut between two chunks.
-    pub tails: [String; 2],
-}
-
-/// Longer than any token format the redaction knows.
-const TAIL_BYTES: usize = 1024;
-
-/// The largest char boundary of `text` at or before `at`.
-fn floor_boundary(text: &str, at: usize) -> usize {
-    (0..=at.min(text.len()))
-        .rev()
-        .find(|i| text.is_char_boundary(*i))
-        .unwrap_or(0)
-}
-
-/// The smallest char boundary of `text` at or after `at`.
-fn ceil_boundary(text: &str, at: usize) -> usize {
-    (at..=text.len())
-        .find(|i| text.is_char_boundary(*i))
-        .unwrap_or(text.len())
+    pub captured: Option<Capture>,
 }
 
 /// What a host method returns to the kernel, and what the journal keeps of
@@ -463,18 +445,10 @@ impl ExecHandler for TurnHandler<'_> {
         if redacted {
             self.taint(TaintSource::redacted("cell", None));
         }
-        // Where two chunks meet: the end of the last one and the start of this one.
-        let index = usize::from(stream == Stream::Stderr);
-        let head = &text[..floor_boundary(text, TAIL_BYTES)];
-        let junction = format!("{}{head}", self.tails[index]);
-        self.withheld |= redacted || crate::taint::holds_secret(&junction);
-        let joined = if text.len() >= TAIL_BYTES {
-            text
-        } else {
-            &junction
-        };
-        let start = ceil_boundary(joined, joined.len().saturating_sub(TAIL_BYTES));
-        self.tails[index] = joined[start..].to_owned();
+        self.withheld |= redacted;
+        if let Some(captured) = self.captured.as_mut() {
+            captured.push(stream, text);
+        }
         // The cell may have just written a secret file it prints: published
         // only after a look at the secret files that started after it came
         // (at once, or within a few milliseconds while output pours), and held
@@ -527,6 +501,12 @@ impl TurnHandler<'_> {
     ) -> Result<Value, String> {
         // What the journal, the scan and the policy see of an image: never its bytes.
         let seen = match method {
+            "command.once" => {
+                if !self.host_command {
+                    return Err("one-time host commands are unavailable in this session".into());
+                }
+                super::host_command::request(params, &self.worktree)?
+            }
             "image.show" => show_params_summary(params),
             _ => params.clone(),
         };
@@ -622,7 +602,18 @@ impl TurnHandler<'_> {
             name: method.into(),
             input: seen,
         };
-        let authorized = if method == "rlm.job_start" {
+        let authorized = if method == "command.once"
+            && (crate::taint::value_holds_secret(&request.input)
+                || !self
+                    .secrets
+                    .values()
+                    .find_in_value(&request.input)
+                    .is_empty())
+        {
+            Ok(Decision::Deny {
+                reason: "a host command must be displayable without redaction".into(),
+            })
+        } else if method == "rlm.job_start" {
             self.harness.authorize_grouped(
                 &self.task_id,
                 self.turn,
@@ -707,6 +698,13 @@ impl TurnHandler<'_> {
         let mut answer_excerpt = None;
         let mut result = match decision {
             Decision::Deny { reason } => Err(reason),
+            Decision::Allow if method == "command.once" => {
+                super::host_command::run(params, &self.worktree, &|| {
+                    interrupted()
+                        || self.turn_control.interrupted()
+                        || self.turn_control.stopped().is_some()
+                })
+            }
             Decision::Allow if method == "rlm.job_wait" => {
                 // A cell that waits already knows `job.wait()`: no reminder after it.
                 self.rlm.job_wait_noticed = true;
@@ -724,6 +722,11 @@ impl TurnHandler<'_> {
         if let Ok(reply) = &mut result {
             for source in result_taint(method, &reply.value, self.secrets.values()) {
                 self.taint(source);
+            }
+        }
+        if method == "command.once" {
+            if let Ok(reply) = &mut result {
+                self.secrets.values().sanitize_value(&mut reply.value);
             }
         }
         if super::is_web_method(method) {

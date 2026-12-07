@@ -289,7 +289,7 @@ mod tests {
                 attachments,
                 ..Turn::mail()
             };
-            crate::session::run_with_images(harness, task, &mut engine, turn, None).unwrap();
+            crate::session::run_with_images(harness, task, &mut engine, turn, None, false).unwrap();
         };
         run(&mut task, "premier message", "first turn", false);
         std::fs::write(&file, "between turns").unwrap();

@@ -21,8 +21,8 @@ kernel. It can do nothing a cell could not, so it needs no extra confinement; in
 own (« Lancer en arrière-plan : … »). Its `HOME` is its own scratch directory, also in `TERMORCHARNESS_JOB_SCRATCH`. Before
 21/11/2026 a job was always read-only: a build or a test run that writes could not run as one.
 
-**Limits.** Eight commands at once; a timeout from 1 s to 24 h (`timeout=None`); at most 1 MiB of combined output
-kept, `tail()` replies capped at 16 KiB with detected credentials masked; the kernel's memory cap and a CPU time cap in
+**Limits.** Eight commands at once; a timeout from 1 s to 24 h (`timeout=None`); at most the latest 1 MiB of combined output
+kept in a rolling buffer, `tail()` replies capped at 16 KiB with detected credentials masked; the kernel's memory cap and a CPU time cap in
 proportion to the command's own timeout, as a cell's is to `exec_timeout` (4 x the timeout by default: before
 03/12/2026 a command had the cell's 240 s and ended `failed` past it, with no reason); the last 32 records keep their output in
 memory while the session is open, and the journal keeps status, exit code and duration across reopen. The timeout

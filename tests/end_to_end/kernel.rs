@@ -80,7 +80,7 @@ pub(crate) fn sandbox(python: PathBuf, timeout: Duration) -> Sandbox {
         startup_timeout: Duration::from_secs(15),
         limits: kernel::KernelLimits::NONE,
         helpers: Vec::new(),
-        keep_outputs: false,
+        retained_outputs: None,
     };
     Sandbox {
         _dir: dir,
@@ -817,8 +817,7 @@ fn running_the_tests_leaves_no_bytecode_in_the_worktree() {
 
 /// A cell's output past what the model reads is kept whole by the kernel, in its
 /// scratch directory: the result names the file and a later cell reads it back.
-// The kernel keeps a cut output only where it can open its folder safely (`dir_fd`):
-// Windows says `unsupported` instead (`KeptStatus`, termorcharness-protocol).
+// Host-side retention uses Unix directory descriptors.
 #[cfg(not(windows))]
 #[test]
 fn a_cut_output_is_kept_whole_for_a_later_cell() {
@@ -851,16 +850,24 @@ fn a_cut_output_is_kept_whole_for_a_later_cell() {
         .clone();
     let expected_bytes = 1000 * 1006;
     assert_eq!(kept["bytes"], expected_bytes, "{kept}");
-    assert_eq!(kept["status"], "pending", "{kept}");
-    // The path is the harness's own, from its configuration, never the kernel's.
+    assert_eq!(kept["status"], "kept", "{kept}");
+    let modifiable = termorcharness::permissions::Confinement::current()
+        != Some(termorcharness::permissions::Confinement::Sandbox);
+    assert_eq!(kept["modifiable"], modifiable, "{kept}");
+    assert_eq!(
+        shown.contains("This file is writable in the current environment."),
+        modifiable,
+        "{shown}"
+    );
     let path = shown
         .split_once("is saved in ")
         .and_then(|(_, rest)| rest.split_once(": read"))
         .map(|(path, _)| PathBuf::from(path))
         .expect("a kept file");
     assert!(path.is_absolute(), "{}", path.display());
+    assert_eq!(path.to_str().unwrap(), kept["path"]);
     assert!(
-        path.ends_with(format!("home/outputs/{}.txt", kept["number"])),
+        path.ends_with("sortie-gardee/outputs/1.txt"),
         "{}",
         path.display()
     );
@@ -878,6 +885,21 @@ fn a_cut_output_is_kept_whole_for_a_later_cell() {
         format!("(True, {expected_bytes})"),
         "{outcome}"
     );
+    let replace = format!(
+        "open({path:?}, 'w').write('replaced')",
+        path = path.to_str().unwrap()
+    );
+    let replacement = cell(&harness, &mut task, &replace);
+    if modifiable {
+        assert_eq!(replacement["status"], "ok", "{replacement}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "replaced");
+    } else {
+        assert_eq!(replacement["status"], "error", "{replacement}");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            expected_bytes as u64
+        );
+    }
     // Neither in the worktree nor in its diff.
     let status = Command::new("git")
         .args(["status", "--porcelain", "--untracked-files=all"])
@@ -890,6 +912,84 @@ fn a_cut_output_is_kept_whole_for_a_later_cell() {
         String::from_utf8_lossy(&status.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&status.stdout), "");
+    harness.close_task(task).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn full_access_marks_retained_output_modifiable_and_a_lost_kernel_keeps_no_file() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let harness = crate::support::harness_with_flags(
+        dir.path(),
+        &["kernel.keep_outputs"],
+        Arc::new(Collect::default()),
+    );
+    let mut task = harness.create_task(&repo, "full-output", "HEAD").unwrap();
+    harness.set_mode(&mut task, PermissionMode::Full).unwrap();
+    let (mut engine, read) = crate::secret_values::Recording::new(&["print('x' * 40_000)"]);
+    harness.run_turn(&mut task, "Affiche", &mut engine).unwrap();
+    let events = harness.journal().task_events(&task.id).unwrap();
+    let kept = &events
+        .iter()
+        .rev()
+        .find(|event| event.kind == "kernel.result")
+        .unwrap()
+        .payload["outcome"]["keptOutput"];
+    assert_eq!(kept["status"], "kept", "{kept}");
+    assert_eq!(kept["modifiable"], true, "{kept}");
+    let path = kept["path"].as_str().unwrap();
+    let shown = read.lock().unwrap().pop().unwrap();
+    assert!(
+        shown.contains(&format!("is saved in {path}: read")),
+        "{shown}"
+    );
+    assert!(
+        shown.ends_with("This file is writable in the current environment."),
+        "{shown}"
+    );
+    let replace = format!("open({path:?}, 'w').write('replaced')");
+    assert_eq!(cell(&harness, &mut task, &replace)["status"], "ok");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "replaced");
+
+    let crash = "import os\nprint('y' * 40_000, flush=True)\ntermorcharness.info()\nos._exit(9)";
+    let outcome = cell(&harness, &mut task, crash);
+    assert_eq!(outcome["status"], "crashed", "{outcome}");
+    assert!(outcome.get("keptOutput").is_none(), "{outcome}");
+    let outputs = PathBuf::from(path);
+    assert_eq!(
+        std::fs::read_dir(outputs.parent().unwrap())
+            .unwrap()
+            .count(),
+        1
+    );
+    let legacy = dir.path().join("data/scratch/full-output/home/outputs");
+    assert!(!legacy.exists());
+    harness.close_task(task).unwrap();
+
+    // Both names match the legacy layout, including an unpublished staging file.
+    std::fs::create_dir(&legacy).unwrap();
+    std::fs::write(legacy.join("1.txt"), "legacy output").unwrap();
+    std::fs::write(legacy.join("2.part"), "legacy staging output").unwrap();
+    let mut task = harness.reopen_task("full-output").unwrap().task;
+    let outcome = cell(&harness, &mut task, "print('z' * 40_000)");
+    let path = PathBuf::from(outcome["keptOutput"]["path"].as_str().unwrap());
+    assert_eq!(path, outputs.with_file_name("2.txt"));
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        format!("{}\n", "z".repeat(40_000))
+    );
+    assert_eq!(
+        std::fs::read_to_string(legacy.join("1.txt")).unwrap(),
+        "legacy output"
+    );
+    assert_eq!(
+        std::fs::read_to_string(legacy.join("2.part")).unwrap(),
+        "legacy staging output"
+    );
     harness.close_task(task).unwrap();
 }
 

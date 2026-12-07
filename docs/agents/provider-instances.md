@@ -436,7 +436,15 @@ Execution uses `POST https://openrouter.ai/api/v1/chat/completions` directly, in
 to `model_catalog/openrouter.rs`. Session ids remain `openrouter/<OpenRouter id>`; the request sends the official id
 without this internal prefix. The key stays in the vault, then in the HTTPS Authorization header; no agent config file.
 
-The SSE stream is limited to 8 MiB and 180 s, with no redirects or automatic retry. Cancellation destroys the request.
+The SSE stream is limited to 8 MiB and 180 s per HTTP attempt. Before streaming, the transport retries connection
+failures and temporary HTTP 429, 500, 502, 503, 504 and 529 responses up to four times. It observes numeric
+`Retry-After` delays of at most 120 s and stops on a longer delay. Otherwise the wait starts at 15 s and doubles.
+Billing, authentication and policy errors are terminal. Cancellation also cancels a pending wait. A broken stream
+after acceptance is reported with the turn, so a tool action is never replayed by this transport.
+Three consecutive completed responses without visible text or tools fail the turn. Earlier empty responses are
+charged and retried against the same message history. The optional `runtime.trace` records the sanitized request
+frame and the appended messages; `keep` is the prefix length from the preceding event of the same session.
+An empty prefix starts a new trace. A transport retry sends the same body and has its own diagnostic event.
 Only tools declared by kernel capabilities are exposed; all arguments are validated before returning calls to the
 harness. Results and reasoning details continue in history. An interrupted conversation is reconstructed from the
 journal on the next turn through the restart mechanism. Tokens are accumulated per turn; models without images refuse

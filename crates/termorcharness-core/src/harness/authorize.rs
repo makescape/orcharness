@@ -374,6 +374,10 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
             "Écrire {} dans le worktree",
             input.get("path").and_then(Value::as_str).unwrap_or("?")
         ),
+        (RequestKind::HostCall, "command.once") => format!(
+            "Exécuter une fois sur l’hôte dans {} : {}. Motif : {}",
+            input["cwd"], input["argv"], input["reason"]
+        ),
         (RequestKind::HostCall, "rlm.job_start") => {
             let command = super::rlm::shown_command(input);
             let short: String = command.chars().take(120).collect();

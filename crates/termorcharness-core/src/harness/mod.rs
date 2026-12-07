@@ -55,10 +55,12 @@ mod grants;
 mod project_grants;
 pub use project_grants::ProjectRule;
 mod host;
+mod host_command;
 mod images;
 pub mod mail;
 mod mcp_servers;
 mod messages;
+mod outputs;
 pub mod placement;
 mod places;
 #[cfg(feature = "orchestration")]

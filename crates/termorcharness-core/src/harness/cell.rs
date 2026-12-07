@@ -3,6 +3,7 @@
 //! the cell showed.
 use super::host::TurnHandler;
 use super::images::{images_dir, CellImages};
+use super::outputs::{Capture, OutputStore};
 use super::secrets::Look;
 use super::{Harness, HarnessError, Task};
 use crate::image::ToolImage;
@@ -36,6 +37,11 @@ impl Harness {
         let mut state_lost = false;
         let mut restarted = None;
         let mut restored = None;
+        task.kernel.config.retained_outputs = task
+            .outputs
+            .as_ref()
+            .and_then(OutputStore::accessible_path)
+            .map(ToOwned::to_owned);
         if let Some(start) = task.kernel.ensure_started()? {
             state_lost = start.state_lost;
             restarted = start.notice.clone();
@@ -72,7 +78,9 @@ impl Harness {
         self.collect_rlm_jobs(task)?;
         let jobs_before = task.rlm.jobs.launch_sequence();
         let job_config = self.jobs_enabled().then(|| task.kernel.config.clone());
+        let host_command = task.host_command_available(task.mode) && engine.is_some();
         let mut handler = TurnHandler {
+            host_command,
             harness: self,
             task_id: task.id.clone(),
             turn,
@@ -102,11 +110,18 @@ impl Harness {
             messages: messages.as_deref_mut(),
             cell_final: None,
             withheld: false,
-            tails: Default::default(),
+            captured: self
+                .config
+                .flags
+                .on(crate::flags::Flag::KernelKeepOutputs)
+                .then(Capture::default),
         };
         let outcome = task.kernel.exec(code, &mut handler)?;
         handler.flush();
         let withheld = handler.withheld;
+        // A value rotated during this cell can disappear from the refreshed registry.
+        let capture_values = handler.secrets.values().clone();
+        let captured = handler.captured;
         let (failure, output, images) = (handler.failure, handler.output, handler.images);
         let mut cell_images = handler.cell_images;
         let cell_final = handler.cell_final;
@@ -124,15 +139,7 @@ impl Harness {
         if let Some(error) = failure {
             return Err(error);
         }
-        let mut result = json!({ "toolId": tool_id, "outcome": outcome });
-        if user_turn.is_some() {
-            result["userShell"] = json!(true);
-        }
-        self.record(&task.id, Some(turn), "kernel.result", result)?;
         let mut changed = self.record_files(task, turn, tool_id)?;
-        // Commands that ended before or during this cell: told with its result.
-        self.collect_rlm_jobs(task)?;
-        let jobs_note = self.rlm_job_notices(&task.id, turn)?;
         // A secret file this cell wrote: its values are masked from what follows.
         // `kernel.files` does not list an ignored `.env`; the watch saw it.
         changed.extend(touched);
@@ -141,10 +148,26 @@ impl Harness {
         // with the values read during the cell too: the file may be gone since.
         let values = task.secrets.values_with(&seen);
         let (mut output, held) = engine_output(&outcome, &output, state_lost, &values);
-        if let Some(kept) = outcome.kept_output {
-            let withheld = withheld || held.redacted || !held.masked.is_empty();
-            output["keptOutput"] = settle_kept_output(&mut task.kernel, kept, withheld);
+        let mut result = json!({ "toolId": tool_id, "outcome": outcome });
+        if user_turn.is_some() {
+            result["userShell"] = json!(true);
         }
+        if let Some(kept) = captured.and_then(|captured| {
+            captured.finish(
+                task.outputs.as_ref(),
+                outcome.status,
+                withheld || held.redacted || !held.masked.is_empty(),
+                &[&capture_values, &values],
+                !super::task::kernel_confined(task.mode),
+            )
+        }) {
+            result["outcome"]["keptOutput"] = kept.clone();
+            output["keptOutput"] = kept;
+        }
+        self.record(&task.id, Some(turn), "kernel.result", result)?;
+        // Commands that ended before or during this cell: told with its result.
+        self.collect_rlm_jobs(task)?;
+        let jobs_note = self.rlm_job_notices(&task.id, turn)?;
         // Stopped for a cap between two cells: the model learns why its state is gone.
         if let Some(notice) = restarted {
             output["kernelRestarted"] = json!(notice);
@@ -224,40 +247,6 @@ impl Harness {
         self.record(&task.id, Some(turn), "kernel.files", payload)?;
         Ok(paths)
     }
-}
-
-/// What the model is told of the output the kernel kept, composed here: the kernel's
-/// report holds only numbers and a closed status. A file whose output the masking
-/// or the redaction changed is deleted, never kept: its value would read in clear
-/// from the file once the value changed and the masking no longer knew it.
-fn settle_kept_output(
-    kernel: &mut termorcharness_kernel::KernelSupervisor,
-    kept: termorcharness_kernel::KeptOutput,
-    withheld: bool,
-) -> Value {
-    use termorcharness_kernel::KeptStatus;
-    let status = match (kept.status, kept.number) {
-        (KeptStatus::Pending, Some(number)) => {
-            let sent = kernel.settle_kept_output(number, !withheld);
-            match (withheld, sent) {
-                (true, _) => "withheld",
-                (false, true) => {
-                    let path = kernel.kept_output_path(number);
-                    return json!({
-                        "status": "kept",
-                        "path": path.to_string_lossy(),
-                        "bytes": kept.bytes,
-                        "removed": kept.removed,
-                    });
-                }
-                (false, false) => "failed",
-            }
-        }
-        (KeptStatus::Pending, None) | (KeptStatus::Failed, _) => "failed",
-        (KeptStatus::Unsafe, _) => "unsafe",
-        (KeptStatus::Unsupported, _) => "unsupported",
-    };
-    json!({ "status": status, "bytes": kept.bytes, "removed": kept.removed })
 }
 
 /// Private index of the cell snapshots: in the scratch directory, outside the

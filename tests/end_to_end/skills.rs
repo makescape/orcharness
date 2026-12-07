@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use termorcharness::engine::{Engine, EngineStep, ScriptedEngine};
-use termorcharness::permissions::{Decision, PermissionMode};
+use termorcharness::permissions::{Confinement, Decision, PermissionMode};
 use termorcharness::{Harness, HarnessConfig, Task};
 
 /// Sub-agents of both engines: what each got with its instructions.
@@ -219,9 +219,8 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
     // task's own kernel is told of them everywhere else.
     assert_eq!(jobs.is_some(), cfg!(not(windows)), "{context}");
     let shown = context.replacen(
-        "The kernel is isolated: the network is off and the home directory is unreadable.",
-        "The kernel is isolated and read-only: the network is off, the home directory is \
-             unreadable and no file of the working directory can change.",
+        PermissionMode::Auto.kernel_note(Confinement::Sandbox),
+        PermissionMode::Plan.kernel_note(Confinement::Sandbox),
         1,
     );
     let shown = shown.replacen(

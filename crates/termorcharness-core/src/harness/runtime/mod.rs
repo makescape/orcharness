@@ -7,6 +7,7 @@
 #[cfg(feature = "orchestration")]
 mod auxiliary;
 mod context;
+mod editable;
 mod review;
 mod verification;
 mod web;
@@ -146,7 +147,7 @@ impl Harness {
         let events = self.journal.task_events(&task.id)?;
         let previous: Vec<_> = events
             .into_iter()
-            .filter(|e| e.turn != Some(task.turn))
+            .filter(|e| e.turn != Some(task.turn) || e.kind == "runtime.context_edited")
             .collect();
         let state = context::load(&self.runtime_path(task, engine))?;
         let current_boundary = boundary(&previous);
@@ -411,7 +412,7 @@ impl Harness {
         let turn = (!idle).then_some(task.turn);
         let old: Vec<_> = events
             .into_iter()
-            .filter(|e| idle || e.turn != turn)
+            .filter(|e| idle || e.turn != turn || e.kind == "runtime.context_edited")
             .collect();
         let edits = termorcharness_store::turn_edits::TurnEdits::read(&old);
         let last = context::latest_compaction(&old);

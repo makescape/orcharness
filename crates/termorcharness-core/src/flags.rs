@@ -23,6 +23,9 @@ pub enum Flag {
     /// Claude Code's own refusal fallback: a refused answer is retried on another model.
     ClaudeRefusalFallback,
     RuntimeContext,
+    RuntimeMeter,
+    RuntimeTrace,
+    RuntimeEditableContext,
     SessionAutoTitle,
     RuntimeVerify,
     /// A goal persists across turns until the harness accepts the model's claim.
@@ -31,6 +34,8 @@ pub enum Flag {
     KernelJobs,
     /// A cut cell output kept whole in a file of the kernel's scratch, named in the result.
     KernelKeepOutputs,
+    /// Use the generic kernel prompt as a comparison baseline.
+    KernelGenericPrompt,
     KernelExplicitMessages,
     /// Engine processes (codex app-server, Claude Code) under their own sandbox profile.
     EngineSandbox,
@@ -136,6 +141,12 @@ pub const FLAGS: &[FlagSpec] = &[
         block: "Kernel",
         summary: "Accès au web public actif par défaut avec termorcharness.fetch et termorcharness.web_search. +                  En modes Demander et Auto, une carte est requise pour les appels sans +                  autorisation applicable et pour chaque appel d’une tâche contaminée. Le mode +                  Plan refuse ces appels.",
     },
+    FlagSpec { flag: Flag::RuntimeEditableContext, name: "runtime.editable_context", default: false, stage: Stage::Experimental,
+        block: "Runtime", summary: "Permet de raccourcir les sorties d’outils du contexte reconstruit au tour suivant sur un moteur compatible." },
+    FlagSpec { flag: Flag::RuntimeTrace, name: "runtime.trace", default: false, stage: Stage::Experimental,
+        block: "Runtime", summary: "Journalise les changements des requêtes API directes et les résultats d’outil passés aux adaptateurs moteur." },
+    FlagSpec { flag: Flag::RuntimeMeter, name: "runtime.meter", default: false, stage: Stage::Experimental,
+        block: "Runtime", summary: "Joint aux résultats du noyau le dernier contexte mesuré, les jetons cumulés, le coût estimé et la durée du tour." },
     FlagSpec { flag: Flag::RuntimeContext, name: "runtime.context", default: false, stage: Stage::Experimental,
         block: "Boucle de tâche", summary: "Contexte durable, reprise et compaction pilotés par le harness." },
     FlagSpec { flag: Flag::SessionAutoTitle, name: "session.auto_title", default: false, stage: Stage::Experimental,
@@ -168,10 +179,11 @@ pub const FLAGS: &[FlagSpec] = &[
         default: false,
         stage: Stage::Experimental,
         block: "Noyau",
-        summary: "Quand la sortie d'une cellule est coupée, le kernel la garde en entier dans un fichier \
-                  de son dossier de travail et le résultat le nomme. Défauts connus, à laisser éteint : \
-                  un secret masqué dans le résultat peut rester en clair dans ce fichier.",
+        summary: "Quand la sortie d’une cellule est coupée, le harness conserve stdout et stderr \
+                  dans le dossier privé de la tâche après vérification des secrets. Le résultat indique le chemin disponible.",
     },
+    FlagSpec { flag: Flag::KernelGenericPrompt, name: "kernel.generic_prompt", default: false, stage: Stage::Experimental,
+        block: "Noyau", summary: "Utilise le prompt générique du noyau pour les comparaisons expérimentales." },
     FlagSpec {
         flag: Flag::EngineSandbox,
         name: "engine.sandbox",
@@ -517,7 +529,11 @@ impl Flags {
                 !matches!(
                     flag,
                     Flag::OrchestrationSystems
+                        | Flag::RuntimeMeter
+                        | Flag::RuntimeTrace
+                        | Flag::RuntimeEditableContext
                         | Flag::KernelKeepOutputs
+                        | Flag::KernelGenericPrompt
                         | Flag::SandboxWindowsGuard
                         | Flag::SandboxWindowsTrialLaunch
                         | Flag::SandboxLinuxAbsentGuard

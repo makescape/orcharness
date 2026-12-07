@@ -105,7 +105,6 @@ impl Kernel {
                 error: None,
                 duration_ms: 0,
                 limit: None,
-                kept_output: None,
                 killed: None,
             });
         }
@@ -147,7 +146,6 @@ impl Kernel {
             error: Some(breach.message(after)),
             duration_ms: started.elapsed().as_millis() as u64,
             limit: Some(breach),
-            kept_output: None,
             killed: None,
         }
     }
@@ -174,7 +172,6 @@ impl Kernel {
                     error: None,
                     duration_ms: elapsed(),
                     limit: None,
-                    kept_output: None,
                     killed: None,
                 });
             }
@@ -245,7 +242,6 @@ impl Kernel {
                     value,
                     error,
                     duration_ms,
-                    kept_output,
                 })) if exec_id == id => {
                     let status = match status {
                         ExecStatus::Ok => Outcome::Ok,
@@ -253,9 +249,7 @@ impl Kernel {
                         ExecStatus::Interrupted => Outcome::Interrupted,
                     };
                     if let (Outcome::Interrupted, Some(breach)) = (status, over_cpu) {
-                        let mut outcome = self.over(breach, After::Kept, started);
-                        outcome.kept_output = kept_output;
-                        return Ok(outcome);
+                        return Ok(self.over(breach, After::Kept, started));
                     }
                     // Under a job, an allocation beyond the cap fails in Python.
                     let refused = (status == Outcome::Error
@@ -269,7 +263,6 @@ impl Kernel {
                             error.unwrap_or_default().trim_end(),
                             outcome.error.unwrap_or_default()
                         ));
-                        outcome.kept_output = kept_output;
                         return Ok(outcome);
                     }
                     // Interrupted for the wall time limit, not by a person or a cap.
@@ -284,7 +277,6 @@ impl Kernel {
                         error,
                         duration_ms,
                         limit: None,
-                        kept_output,
                         killed: None,
                     });
                 }
@@ -342,7 +334,6 @@ impl Kernel {
                         ),
                         duration_ms: elapsed(),
                         limit: None,
-                        kept_output: None,
                         killed: None,
                     });
                 }
@@ -379,7 +370,6 @@ impl Kernel {
                         }),
                         duration_ms: elapsed(),
                         limit: None,
-                        kept_output: None,
                         killed: Some(killed),
                     });
                 }

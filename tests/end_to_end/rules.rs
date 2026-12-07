@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use termorcharness::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
 use termorcharness::harness::{Audience, NativeUserRules, RulesFor};
-use termorcharness::permissions::{Decision, PermissionMode, StaticApprover};
+use termorcharness::permissions::{Confinement, Decision, PermissionMode, StaticApprover};
 use termorcharness::{Harness, HarnessConfig};
 
 /// Keeps the consigne of each turn as the engine got it, and answers nothing.
@@ -142,8 +142,7 @@ fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() 
     // After their read-only kernel (DEV-ESC-101) and what its Python is (DEV-ESC-83), as
     // the task's engine reads them.
     let python = harness.kernel_python().unwrap().note().unwrap();
-    let kernel = "The kernel is isolated and read-only: the network is off, the home directory \
-                  is unreadable and no file of the working directory can change.";
+    let kernel = PermissionMode::Plan.kernel_note(Confinement::Sandbox);
     let context = format!("{kernel}\n\n{python}\n\n{block}");
     assert_eq!(
         heard,

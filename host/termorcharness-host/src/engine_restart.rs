@@ -496,9 +496,11 @@ impl LiveEngine {
         task: &mut Task,
         turn: crate::attachments::Turn,
         admission: Option<&str>,
+        automatic: bool,
     ) -> Result<(), String> {
         let engine = self.ready(harness, task)?;
-        let Err(error) = crate::session::run_with_images(harness, task, engine, turn, admission)
+        let Err(error) =
+            crate::session::run_with_images(harness, task, engine, turn, admission, automatic)
         else {
             return Ok(());
         };

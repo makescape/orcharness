@@ -43,6 +43,7 @@ pub const EXITS: &[&str] = &[
     "host:mcp.call",
     "host:secret.call",
     "host:web.fetch",
+    "host:command.once",
     "host:web.search",
 ];
 

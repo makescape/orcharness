@@ -910,7 +910,7 @@ fn sub_agent_kernel(kernel: &KernelConfig, scratch: &Path, id: &str) -> KernelCo
     // In the bench's container too, as the reviewer's: confined there, or refused.
     config.confined_in_container = true;
     // Only the task's own cells keep a long output (`kernel-python.md`).
-    config.keep_outputs = false;
+    config.retained_outputs = None;
     // A sub-agent sends nothing out: no service call.
     config.helpers.clear();
     config
@@ -948,7 +948,7 @@ mod tests {
             startup_timeout: std::time::Duration::from_secs(1),
             limits: Default::default(),
             helpers: Vec::new(),
-            keep_outputs: false,
+            retained_outputs: None,
         };
         let config = sub_agent_kernel(&kernel, Path::new("/scratch"), "a1");
         assert!(config.sandboxed && config.read_only && config.confined_in_container);

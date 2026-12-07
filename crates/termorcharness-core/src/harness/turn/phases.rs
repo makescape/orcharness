@@ -9,6 +9,7 @@ impl Harness {
         task: &mut Task,
         consigne: &str,
         engine: &mut dyn Engine,
+        operator_turn: bool,
     ) -> Result<(), HarnessError> {
         // For the model only: the journal keeps the note with the event that made it.
         let noted = (!engine.uses_native_tools())
@@ -18,9 +19,19 @@ impl Harness {
         if (task.runtime.context || task.runtime.verify) && !engine.supports_runtime() {
             return Err(crate::engine::EngineError("ce moteur ne prend pas en charge la boucle expérimentale ; Claude nécessite Agent SDK".into()).into());
         }
+        engine.set_request_trace(self.config.flags.on(crate::flags::Flag::RuntimeTrace));
         engine.set_mode(task.mode)?;
+        let editable_runtime = self.runtime_outputs_editable(task, engine);
+        let editable = operator_turn && editable_runtime;
+        let rejected = if editable {
+            self.apply_runtime_output_edits(task, engine)?
+        } else {
+            None
+        };
         let restored = self.prepare_runtime(task, engine)?;
-        let context = if restored.is_some() {
+        // A compaction freezes earlier stdout into its summary and retained exchanges.
+        // Let the next user turn read the draft before starting that compaction.
+        let context = if restored.is_some() || (!operator_turn && editable_runtime) {
             restored
         } else {
             self.compact_runtime(task, engine, false)?
@@ -30,6 +41,19 @@ impl Harness {
             || prompt.to_owned(),
             |context| format!("{context}\n\nCurrent user request:\n{prompt}"),
         );
+        let prompt = if editable {
+            let mut note = String::new();
+            if let Some(reason) = rejected {
+                note =
+                    format!("Context file edit rejected ({reason}). Previous history retained.\n");
+            }
+            if self.refresh_runtime_output_view(task, engine, None)? {
+                note.push_str("In your kernel HOME, termorch-context.json lists prior tool stdout by result ID. Shorten text values in place or use an empty string to remove stdout. Valid edits take effect on the next user turn. The tool records remain historical data.");
+            }
+            format!("{note}\n\n{prompt}")
+        } else {
+            prompt
+        };
         self.check_runtime_room(task, &prompt)?;
         engine.reserve_runtime_session()?;
         self.save_runtime(task, engine, false)?;

@@ -4,6 +4,7 @@
 use super::{Harness, HarnessError, LimitCheckpoint, Task};
 mod completion;
 mod deltas;
+mod meter;
 mod native;
 mod phases;
 mod shell;
@@ -226,6 +227,28 @@ impl Harness {
         admission_id: Option<&str>,
         editor_prompt: Option<&str>,
     ) -> Result<TurnSummary, HarnessError> {
+        self.run_turn_with_origin(task, consigne, engine, admission_id, editor_prompt, true)
+    }
+
+    /// Runs a background wake or goal continuation admitted by the host.
+    pub fn run_automatic_turn(
+        &self,
+        task: &mut Task,
+        consigne: &str,
+        engine: &mut dyn Engine,
+    ) -> Result<TurnSummary, HarnessError> {
+        self.run_turn_with_origin(task, consigne, engine, None, None, false)
+    }
+
+    fn run_turn_with_origin(
+        &self,
+        task: &mut Task,
+        consigne: &str,
+        engine: &mut dyn Engine,
+        admission_id: Option<&str>,
+        editor_prompt: Option<&str>,
+        operator_turn: bool,
+    ) -> Result<TurnSummary, HarnessError> {
         super::assembly_recovery::ensure_resolved(&self.journal.task_events(&task.id)?)?;
         // Deleted while the task stayed open: no turn starts in what is not there.
         folders_present(task)?;
@@ -311,11 +334,11 @@ impl Harness {
             }
             self.drive(
                 task,
-                turn,
                 &prompt,
                 engine,
                 &mut accepted,
                 user_shell.is_some(),
+                operator_turn,
             )
         });
         // The kernel is idle until the next turn: its variables are kept for a reopening.
@@ -403,25 +426,34 @@ impl Harness {
     fn drive(
         &self,
         task: &mut Task,
-        turn: u32,
         consigne: &str,
         engine: &mut dyn Engine,
         accepted: &mut bool,
         user_shell: bool,
+        operator_turn: bool,
     ) -> Result<TurnSummary, HarnessError> {
+        let turn = task.turn;
         // Stopped before it began (a worker stopped right after its spawn): the engine
         // is not even given the message.
         if let Some(reason) = task.turn_control.turn_stopped() {
             return Err(HarnessError::Stopped(reason));
         }
         self.check_task_system(task)?;
+        let mut meter = self
+            .config
+            .flags
+            .on(crate::flags::Flag::RuntimeMeter)
+            .then(meter::Meter::new);
+        let trace =
+            self.config.flags.on(crate::flags::Flag::RuntimeTrace) && !engine.uses_native_tools();
+        let editable = operator_turn && self.runtime_outputs_editable(task, engine);
         // Watched by the engine itself while it waits (`Engine::watch_stop`): once it reads
         // that the provider took the prompt, or from its start for Claude Code.
         let stop_probe = task.turn_control.stop_probe();
         engine.watch_stop(stop_probe.clone());
         // A stop the engine saw while it started (a cold Claude Code's `initialize`): the turn
         // ends as one stopped before it began, its prompt never sent.
-        if let Err(error) = self.start_runtime_turn(task, consigne, engine) {
+        if let Err(error) = self.start_runtime_turn(task, consigne, engine, operator_turn) {
             return Err(match stop_probe.take_seen() {
                 Some(reason) => HarnessError::Stopped(reason),
                 None => error,
@@ -461,8 +493,19 @@ impl Harness {
                 break;
             }
             self.check_task_system(task)?;
+            let result = last.take();
+            let handoff = if trace {
+                result.as_ref().map(|result| match result {
+                    ToolResult::Completed { id, output, images } => {
+                        json!({"toolId":id,"output":output,"images":images.len()})
+                    }
+                    ToolResult::Denied { id, reason } => json!({"toolId":id,"denied":reason}),
+                })
+            } else {
+                None
+            };
             let step = engine
-                .next_with_steering(last.take(), &mut |send| {
+                .next_with_steering(result, &mut |send| {
                     self.check_task_system(task)
                         .map_err(|error| crate::engine::EngineError(error.to_string()))?;
                     steering.poll(self, &task.id, turn, send)
@@ -490,6 +533,9 @@ impl Harness {
             if let Some(reason) = seen_stop {
                 stopped = Some(HarnessError::Stopped(reason));
                 break;
+            }
+            if let Some(handoff) = handoff.filter(|_| step.is_ok()) {
+                self.record(&task.id, Some(turn), "runtime.tool_result_handoff", handoff)?;
             }
             let step = match step {
                 // Refused by the model and its fallback: the refusal follows what this session
@@ -707,6 +753,9 @@ impl Harness {
                 // Only the host can create a chat message in explicit mode.
                 EngineStep::Event { kind, .. } if explicit.is_some() && kind == "message" => {}
                 EngineStep::Event { kind, payload } => {
+                    if let Some(meter) = &mut meter {
+                        meter.observe(&kind, &payload);
+                    }
                     self.record(&task.id, Some(turn), &format!("engine.{kind}"), payload)?;
                 }
                 EngineStep::NativeTool {
@@ -943,6 +992,7 @@ impl Harness {
                     if let ToolResult::Completed { output, .. } = &mut result {
                         if let Some(output) = output.as_object_mut() {
                             let notes: Vec<String> = [
+                                meter.as_mut().and_then(|meter| meter.note(&task.spend)),
                                 budget_note(&task.spend, &mut budget_told, explicit.is_some()),
                                 tool_calls_note(
                                     tool_calls,
@@ -974,12 +1024,23 @@ impl Harness {
                         ToolResult::Completed { id, output, .. } => {
                             executed += 1;
                             if task.runtime.context {
-                                self.record(
+                                let event = self.record(
                                     &task.id,
                                     Some(turn),
                                     "tool.result",
                                     json!({"toolId":id,"output":output}),
                                 )?;
+                                if editable
+                                    && output["stdout"]
+                                        .as_str()
+                                        .is_some_and(|text| !text.is_empty())
+                                {
+                                    self.refresh_runtime_output_view(
+                                        task,
+                                        engine,
+                                        Some(event.seq),
+                                    )?;
+                                }
                             }
                         }
                     }

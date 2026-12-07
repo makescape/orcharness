@@ -8,7 +8,7 @@ OpenAI-compatible HTTPS endpoint, so adding a provider of that family is an entr
 
 - The engine is OpenRouter's direct engine (`engines/openrouter/`) on the instance's address: same
   transport, tool loop (`run_code` and termorcharness's tools), history, usage reporting and limits (8 MiB per
-  response, 180 s per request, no redirect, no retry). OpenRouter keeps its address, ids, events,
+  response, 180 s per HTTP attempt, no redirects, bounded retries before streaming). OpenRouter keeps its address, ids, events,
   journal fields and messages; only the address and the name in errors are parameters.
 - Protocol `openai-chat`: `POST <baseUrl>/chat/completions` with `stream: true`, `tools`,
   `stream_options.include_usage`; `max_tokens` only for a model that declares `maxOutputTokens`

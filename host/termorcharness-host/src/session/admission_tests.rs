@@ -148,10 +148,14 @@ impl Fixture {
     /// Only the engine is scripted: admission and wake decisions below are the same
     /// methods used by the real session run loop. The consigne of the turn taken.
     fn consume(&mut self, timeout: Duration) -> Option<String> {
-        let Command::Turn(turn, mail, admission_id) = self.inbox.recv_timeout(timeout).ok()? else {
+        let Command::Turn(turn, source, admission_id) = self.inbox.recv_timeout(timeout).ok()?
+        else {
             panic!("not a turn");
         };
-        if !self.shared.take_turn(&self.harness, "c", mail) {
+        if !self
+            .shared
+            .take_turn(&self.harness, "c", source == TurnSource::Mail)
+        {
             return None;
         }
         self.turns += 1;
@@ -283,7 +287,7 @@ fn keyed_rpc_send_retries_return_the_original_result_and_reject_conflicts() {
     assert!(crate::rpc::dispatch(&host, "harness_send", conflict)
         .unwrap_err()
         .contains("idempotence"));
-    let Command::Turn(turn, false, Some(admission)) =
+    let Command::Turn(turn, TurnSource::User, Some(admission)) =
         f.inbox.recv_timeout(Duration::from_secs(1)).unwrap()
     else {
         panic!("expected one admitted turn")
