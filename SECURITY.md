@@ -20,13 +20,17 @@ The sandbox confines the kernel and everything it starts. Per permission mode ([
 modes](docs/agents/permission-modes.md)):
 
 - **Plan**: read-only kernel. `fs.write` and web HostCalls are refused.
-- **Ask** (default for the harness and CLI) and **Auto**: sandboxed kernel with no network, the user's home and chosen
+- **Ask** (default for the harness and CLI) and **Auto**: sandboxed kernel with direct network connections blocked, the user's home and chosen
   temporary roots denied except the task paths (see the platform list below), the worktree writable. Policy-protected
   paths (`.env`, `.github`, `Cargo.lock`, `bun.lock`) are read-only in the kernel profile, with the platform
   differences below; `termorcharness.write_file` writes them through the host, after its card. Auto waives the
   routine `run_code` card, the card of a clean web HostCall, and the lockfiles' protection: `Cargo.lock` and
   `bun.lock` are writable by its kernel and by `termorcharness.write_file` without a card. `.env`, `.github`,
   `mcp.call` and a tainted web HostCall keep theirs.
+- **One-time host commands on Linux**: in an interactive Ask or Auto task, the operator can explicitly approve
+  an executable and argument vector to run outside the kernel sandbox in the task directory. The process has the
+  host account's rights, including access to its files and network. Approving a Python cell or a previous command
+  does not approve this invocation. See [permission modes](docs/agents/permission-modes.md).
 - **Full access**: the kernel runs outside the sandbox (see below).
 
 A sub-agent (`delegate`) gets a read-only kernel in every mode, and is refused where that cannot hold (`host`). A mode
@@ -167,8 +171,9 @@ kernel cannot ([engine sandbox](docs/agents/permission-modes.md#engine-sandbox-e
 
 ## Out of scope and intended bypasses
 
-- **Full access**: no cards, and the kernel runs with the user's PATH and HOME, network on, and every file the user
-  can reach. Taint is still journaled, but tainted exits are sent without a card ([taint](docs/agents/taint.md)).
+- **Full access**: no cards, and the kernel runs with the user's PATH, HOME and account permissions. The harness imposes
+  no direct network restriction on the kernel. Taint is still journaled, but tainted exits are sent without a card
+  ([taint](docs/agents/taint.md)).
 - **`host` backend on an SSH machine**: `termorcharness-server` uses Landlock when the machine has it, unless its daemon
   environment sets `TERMORCHARNESS_SANDBOX=host`; otherwise, or when so forced, it runs `host` (`settle_server_backend`
   in `crates/termorcharness-sandbox/src/backend.rs`), where children run with the account's rights, the engine is not

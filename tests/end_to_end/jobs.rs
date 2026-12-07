@@ -465,7 +465,13 @@ fn a_large_combined_output_is_drained_and_reported_as_truncated() {
             &mut t,
             r#"
 import sys
-job = termorcharness.start_job([sys.executable, '-I', '-c', "import sys; print('a' * 1400000); print('b' * 1400000, file=sys.stderr)"], timeout=3)
+job = termorcharness.start_job([sys.executable, '-I', '-u', '-c', """import sys,time,pathlib
+print('a' * 1400000)
+print('b' * 1400000, file=sys.stderr)
+print('LIVE MARKER')
+while not pathlib.Path('release-job').exists():
+    time.sleep(0.01)
+print('FINAL MARKER')"""], timeout=10)
 job.id
 "#
         )["value"],
@@ -476,15 +482,22 @@ job.id
         &mut t,
         r#"
 import time
+for _ in range(120):
+    live = job.tail()
+    if 'LIVE MARKER' in live['text']:
+        break
+    time.sleep(0.025)
+assert live['truncated'] and 'LIVE MARKER' in live['text']
+open('release-job', 'w').close()
 for _ in range(60):
     status = job.status()['status']
     if status != 'running':
         break
     time.sleep(0.05)
-status, job.tail()['truncated']
+status, job.tail()['truncated'], 'FINAL MARKER' in job.tail()['text']
 "#,
     );
-    assert_eq!(result["value"], "('succeeded', True)", "{result}");
+    assert_eq!(result["value"], "('succeeded', True, True)", "{result}");
     h.close_task(t).unwrap();
 }
 

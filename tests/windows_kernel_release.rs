@@ -54,7 +54,7 @@ fn a_clean_shutdown_releases_the_appcontainer_profile() {
         startup_timeout: Duration::from_secs(30),
         limits: kernel::KernelLimits::NONE,
         helpers: Vec::new(),
-        keep_outputs: false,
+        retained_outputs: None,
     });
 
     let before = profiles();

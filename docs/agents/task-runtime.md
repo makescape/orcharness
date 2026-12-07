@@ -42,7 +42,7 @@ remain bounded by their timeouts. Do not present cancellation as instantaneous.
 
 ## Options and return to the historical path
 
-Three flags. `claude.sdk` is on by default since 12/11/2026 (see [Claude Agent SDK](#claude-agent-sdk)); `runtime.context`
+`claude.sdk` is on by default since 12/11/2026 (see [Claude Agent SDK](#claude-agent-sdk)); `runtime.context`
 and `runtime.verify` are experimental and off by default, with the Settings → Development options `runtime-context` and
 `runtime-verify`. The latter two require a compatible engine; Claude requires `claude.sdk`. A session's `runtime` object
 that does not name `claudeSdk` keeps the machine's `claude.sdk`; one that does overrides it for that session. An older
@@ -60,6 +60,31 @@ TERMORCHARNESS_CLAUDE_SDK=/absolute/path/termorcharness-claude-sdk target/debug/
   "Implement the requested change" --engine claude@termorcharness --account cli --data /tmp/runtime-example \
   --flag runtime.context=on --flag runtime.verify=on
 ```
+
+## Editable tool output, meter and trace
+
+Each of these experiments defaults to off. Enable them per machine or per CLI run with the usual flag sources.
+
+- `runtime.editable_context` works with `runtime.context` on compatible kernel engines that can rebuild from the
+  harness journal, including Codex in termorcharness mode. The kernel's `$HOME/termorch-context.json` lists recent
+  journaled tool stdout, indexed by result sequence. Shorten a string in `outputs` to summarize it or replace it
+  with `""` to remove that stdout from future context. The next user turn validates the draft and rebuilds the
+  model's context from the journal with the accepted changes. Job wakes and automatic goal continuations leave the
+  draft to the next user message and defer automatic compaction. Reopening retains accepted edits. The original tool
+  events, tool IDs and inputs, user messages, project rules and permission mode are authoritative. Rebuilding sends
+  historical data and does not execute its tools. Compacted history stays in the existing checkpoint. A stale,
+  malformed, oversized or expanding draft is rejected and the previous history stays in use. Claude SDK and other
+  native session resume paths keep their session identity and do not receive the editable view.
+- `runtime.meter` adds a note to completed kernel tool results with the latest measured context and cache reads, cumulative task usage
+  and estimated cost, and the elapsed turn time. Missing figures are `unknown`. A response ID or distinct usage
+  counter gates the note to one result per recognized model reply. When the adapter cannot identify replies, the
+  note accompanies each completed result. The note lives in `turnLimit` and is removed from reconstructed history.
+- `runtime.trace` journals a sanitized `runtime.tool_result_handoff` for results passed to a kernel engine adapter
+  when the call to the adapter returns a step. It records text fields and an image count. Direct API engines also
+  record changes between API requests in `engine.<id>.request_trace`. The Claude SDK provides the adapter handoff, while its
+  provider requests remain internal to the SDK.
+- `kernel.generic_prompt` removes the Python large-integer advice from the kernel instructions in both local and
+  container runs. Set `TERMORCHARNESS_FLAGS=kernel.generic_prompt=on` to measure a run without that hint.
 
 ## Explicit chat messages
 

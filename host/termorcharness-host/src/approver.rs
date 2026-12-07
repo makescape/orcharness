@@ -169,6 +169,10 @@ fn deny(reason: &str) -> Answer {
 }
 
 impl Approver for UiApprover {
+    fn interactive_commands(&self) -> bool {
+        true
+    }
+
     fn decide(&self, card: &Card) -> Answer {
         self.decide_with_payload(card, CardPayload::from_redacted(&card.input))
     }

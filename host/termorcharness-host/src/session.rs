@@ -28,7 +28,7 @@ pub type Restored = Result<CheckpointRestored, String>;
 pub type Rebase = Result<Rebased, String>;
 
 enum Command {
-    Turn(Turn, bool, Option<String>),
+    Turn(Turn, TurnSource, Option<String>),
     /// Back to a checkpoint between two turns: the thread owns the task (DEV-ESC-81).
     Restore(String, Sender<Restored>),
     EditTurn(bool, Sender<Result<TurnEdit, String>>),
@@ -42,6 +42,13 @@ enum Command {
     /// Ask the goal loop what comes next (a goal was set or resumed).
     Goal,
     Close,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnSource {
+    User,
+    Mail,
+    Goal,
 }
 
 /// A new task gets a worktree; a reopened one takes back the one it had; a worker's
@@ -447,7 +454,7 @@ impl Session {
             .queued = initial.len();
         for (turn, id) in initial {
             commands
-                .send(Command::Turn(turn, false, id))
+                .send(Command::Turn(turn, TurnSource::User, id))
                 .map_err(|e| e.to_string())?;
         }
         let worker = Arc::clone(&shared);
@@ -561,7 +568,9 @@ impl Session {
         {
             return Err(turn);
         }
-        if let Err(mpsc::SendError(command)) = self.commands.send(Command::Turn(turn, false, None))
+        if let Err(mpsc::SendError(command)) =
+            self.commands
+                .send(Command::Turn(turn, TurnSource::User, None))
         {
             return match command {
                 Command::Turn(turn, ..) => Err(turn),
@@ -666,8 +675,13 @@ impl Session {
                 None
             }
         };
+        let source = if mail {
+            TurnSource::Mail
+        } else {
+            TurnSource::User
+        };
         self.commands
-            .send(Command::Turn(turn, mail, id))
+            .send(Command::Turn(turn, source, id))
             .map_err(|_| "la tâche est terminée".to_string())?;
         admission.queued += 1;
         admission.mail_queued |= mail;
@@ -1153,7 +1167,7 @@ fn run(
                         goal_prompt = Some(prompt);
                         continue;
                     }
-                    Ok(Command::Turn(Turn::goal(prompt), false, None))
+                    Ok(Command::Turn(Turn::goal(prompt), TurnSource::Goal, None))
                 }
             }
         } else if let Some(until) = goal_wait {
@@ -1193,8 +1207,8 @@ fn run(
         } else {
             inbox.recv()
         };
-        let (mut turn, mail, admission_id) = match command {
-            Ok(Command::Turn(turn, mail, id)) => (turn, mail, id),
+        let (mut turn, source, admission_id) = match command {
+            Ok(Command::Turn(turn, source, id)) => (turn, source, id),
             // Between two turns, here or nowhere: the task is this thread's. The kernel
             // stops, and the engine reads why with its next message.
             Ok(Command::Restore(checkpoint, answer)) => {
@@ -1279,7 +1293,7 @@ fn run(
             }
             Ok(Command::Close) | Err(_) => break,
         };
-        if !shared.take_turn(harness, &task.id, mail) {
+        if !shared.take_turn(harness, &task.id, source == TurnSource::Mail) {
             continue;
         }
         // The user's stop (`harness_stop`) holds from here to the turn's end, its
@@ -1321,7 +1335,13 @@ fn run(
         let error = match run {
             Ok(false) => None,
             Ok(true) => engine
-                .run_turn(harness, &mut task, turn, admission_id.as_deref())
+                .run_turn(
+                    harness,
+                    &mut task,
+                    turn,
+                    admission_id.as_deref(),
+                    source != TurnSource::User,
+                )
                 .err()
                 .map(|error| engine.failed_turn(harness, &task, error)),
             Err(error) => Some(error),
@@ -1376,21 +1396,25 @@ pub(crate) fn run_with_images(
     engine: &mut dyn termorcharness_core::engine::Engine,
     mut turn: Turn,
     admission_id: Option<&str>,
+    automatic: bool,
 ) -> Result<(), String> {
     let images = std::mem::take(&mut turn.images);
     let editor_prompt = (!turn.attachments.is_empty()).then(|| turn.consigne.clone());
     let prompt = turn.into_prompt(&task.worktree.path)?;
     engine.attach_images(images).map_err(|e| e.to_string())?;
-    let ran = harness
-        .run_admitted_turn_with_editor_prompt(
+    let ran = if automatic {
+        harness.run_automatic_turn(task, &prompt, engine)
+    } else {
+        harness.run_admitted_turn_with_editor_prompt(
             task,
             &prompt,
             engine,
             admission_id,
             editor_prompt.as_deref(),
         )
-        .map(drop)
-        .map_err(|e| e.to_string());
+    }
+    .map(drop)
+    .map_err(|e| e.to_string());
     if ran.is_err() {
         let _ = engine.attach_images(Vec::new());
     }
@@ -1568,7 +1592,8 @@ mod tests {
                 consigne: "Regarde".into(),
                 ..Turn::mail()
             },
-            None
+            None,
+            false,
         )
         .is_err());
         assert_eq!(*calls.lock().unwrap(), [1, 0]);
@@ -1756,7 +1781,9 @@ mod prepared_tests {
         assert!(!session.unclaimed());
         // Queued like the first turn of a new task: no mail, no durable admission.
         match inbox.try_recv() {
-            Ok(Command::Turn(queued, false, None)) => assert_eq!(queued.consigne, "premier"),
+            Ok(Command::Turn(queued, TurnSource::User, None)) => {
+                assert_eq!(queued.consigne, "premier")
+            }
             _ => panic!("the first turn is queued for the thread"),
         }
         // Claimed: a second first message gets its turn back, and nothing is queued.

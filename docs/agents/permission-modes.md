@@ -26,6 +26,18 @@ uses the generic Plan instructions.
 Interactive engine questions can be asked in any permission mode, including Full access, and use the separate
 [question RPC](termorcharnessd-daemon.md#interactive-questions) without affecting authorization.
 **Ask** (`ask`, the default for the harness and CLI): policy as is, sandboxed kernel.
+In interactive Linux sessions with a confined kernel, Ask and Auto support
+`termorcharness.host_command(argv, reason)` for a foreground command that needs the host, including SSH.
+Pass an absolute executable and individual arguments. The card identifies the work directory, arguments and
+reason. Each invocation requires its own human decision, even if an earlier cell or command was approved.
+The command runs with the host account's rights in the task directory. It can read or change anything that
+account can. The kernel stays confined. A refusal returns an error to the cell. Approval returns
+`exitCode` and combined `output` (64 KiB limit, 45-second deadline). For SSH use noninteractive options
+such as `-o BatchMode=yes`. Local interruption signals the command's process group. Remote processes
+have their own lifecycle. The command receives PATH, HOME, LANG and SSH_AUTH_SOCK only.
+The daemon exposes this operation to the primary task in termorcharness mode. Plan, static approvals,
+orchestration-bound tasks and workers cannot use it. Engine-native execution requests remain disabled.
+
 **Auto** (`auto`): the harness waives its routine `tool:run_code` card and keeps the kernel sandboxed. As in Claude Code's
 auto mode, a clean `web.fetch` or `web.search` and a write to `Cargo.lock` or `bun.lock` (`AUTO_WRITTEN`) run without a
 card (05/12/2026). So does an `mcp.call` to a tool its server listed with `annotations.readOnlyHint: true`. The hint
@@ -107,19 +119,24 @@ promises nothing else. Sole owner: `PermissionMode::kernel_note(Confinement)` (`
 the bench container, whose prompt (`container_instructions`) says everything and does not change. `INSTRUCTIONS` no
 longer says anything about the network or HOME ("runs your code in a Python kernel"). The sentence goes at the start of
 the task context (`Task::project_context`, before the Python sentence), which Codex, Claude Code and ACP agents receive,
-in the app and CLI, and is rebuilt on each engine restart using the current mode:
+in the app and CLI, and is rebuilt on each engine restart using the current mode. During a live session, the latest
+operator permission-mode note describes the current kernel:
 
 | Mode | Sandbox | `host` |
 | --- | --- | --- |
-| Ask, Auto | The kernel is isolated: the network is off and the home directory is unreadable. | The kernel is not isolated on this machine: it runs with the rights of the user's account, the network is on and files outside the working directory are reachable. |
-| Plan | The kernel is isolated and read-only: the network is off, the home directory is unreadable and no file of the working directory can change. | The kernel is not isolated on this machine and nothing holds it read-only: it runs with the rights of the user's account, the network is on and files outside the working directory are reachable. Change no file. |
-| Full access | The kernel runs outside the sandbox with the user's rights: the network is on, files outside the working directory are reachable, and the commands of the user's PATH work. | (same as Ask under `host`) |
+| Ask, Auto | The sandbox blocks direct network connections from `run_code`, including SSH and remote Docker, and hides the user's home directory. | The kernel uses the account's rights and the harness imposes no direct network restriction. |
+| Plan | The same connection and home restrictions apply. The sandbox also prevents writes to the working directory. | The server refuses Plan under `host` because it cannot enforce a read-only working directory. |
+| Full access | The kernel runs outside the sandbox with the account's rights and the harness imposes no direct network restriction. | Same as Ask under `host`. |
+
+When direct connections are unrestricted by the harness, command availability, destination reachability and
+authentication still depend on the machine and account. When available, the [public web helpers](web-access.md)
+make requests through the harness under its permission policy. Plan refuses both calls.
 
 A sub-agent (`delegate`, read-only kernel in all modes) reads the Plan sentence (`Task::agent_context`). Mode notes no
 longer mention the kernel (Plan: "`run_code` runs without asking, and writing a file with `termorcharness.write_file` is
-refused…"; Ask: "`run_code` needs a human's approval."; Auto: "The harness runs routine `run_code` calls, web searches
-and fetches, and writes to `Cargo.lock` and `bun.lock` without asking. Any other host call made from a cell still follows
-the harness permission policy."; Full access:
+refused…"; Ask: "`run_code` needs a human's approval."; Auto: "The harness runs routine `run_code` calls, clean web
+searches and fetches when available and permitted, and writes to `Cargo.lock` and `bun.lock` without asking. Any other
+host call made from a cell still follows the harness permission policy."; Full access:
 "Nobody approves your commands: stay within what the request calls for."). Tests:
 `the_kernel_is_described_as_it_is_held_sandboxed_on_host_or_in_full_access` (`engine.rs`, all three cases),
 `only_full_access_takes_the_kernel_out_of_the_sandbox_and_neither_mode_asks` (real task context in Auto and Full access),

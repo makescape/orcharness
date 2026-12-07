@@ -280,6 +280,8 @@ mod tests {
     use termorcharness_core::engine::{Capabilities, DELEGATE_TOOL};
 
     const NONE: Capabilities = Capabilities {
+        generic_prompt: false,
+        meter: false,
         grep: false,
         container: None,
         mcp: false,

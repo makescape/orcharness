@@ -928,6 +928,7 @@ fn a_turn_with_images_whose_model_is_refused_releases_them_and_resets_the_choice
                 ..turn("Regarde")
             },
             None,
+            false,
         )
         .unwrap_err();
     assert!(error.contains("a refusé le modèle"), "{error}");

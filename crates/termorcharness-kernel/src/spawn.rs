@@ -2,7 +2,7 @@
 
 use crate::limits::Setup;
 use crate::python::{kernel_path, python_prefix, system_path};
-use crate::{python_env, Event, Kernel, KernelConfig, KernelError, KERNEL_SOURCE, OUTPUTS_DIR};
+use crate::{python_env, Event, Kernel, KernelConfig, KernelError, KERNEL_SOURCE};
 use std::ffi::{OsStr, OsString};
 use std::io::{PipeReader, PipeWriter, Read, Write};
 #[cfg(unix)]
@@ -179,11 +179,6 @@ impl Kernel {
             task_id: config.task_id.clone(),
             worktree: config.worktree.to_string_lossy().into_owned(),
             helpers: config.helpers.clone(),
-            // Not UTF-8: no path the kernel could be given, so nothing is kept.
-            outputs: config
-                .keep_outputs
-                .then(|| config.scratch_dir.join(OUTPUTS_DIR))
-                .and_then(|dir| dir.to_str().map(str::to_owned)),
         };
         // Encoded here, written by a thread: a kernel that does not read its init cannot
         // block the start past its deadline. Killed then, the kernel closes the pipe and the
@@ -274,6 +269,7 @@ impl Kernel {
                 .chain(worktree)
                 .chain(python_prefix(&python))
                 .chain(config.readable_roots.iter().cloned())
+                .chain(config.retained_outputs.iter().cloned())
                 .chain(config.tool_dirs.iter().cloned())
                 .collect(),
             denied: config.denied_roots.clone(),
@@ -565,7 +561,7 @@ mod tests {
             startup_timeout: std::time::Duration::from_secs(1),
             limits: Default::default(),
             helpers: Vec::new(),
-            keep_outputs: false,
+            retained_outputs: None,
         };
         let removed = |config: &KernelConfig, unwrapped: bool, confined: bool| {
             let mut command = Command::new("/bin/true");

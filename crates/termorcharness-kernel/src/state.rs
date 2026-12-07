@@ -760,7 +760,7 @@ mod tests {
             startup_timeout: Duration::from_secs(1),
             limits: Default::default(),
             helpers: Vec::new(),
-            keep_outputs: false,
+            retained_outputs: None,
         };
         let state = dir.path().join("state");
         std::fs::create_dir_all(&state).unwrap();

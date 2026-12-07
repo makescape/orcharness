@@ -253,7 +253,7 @@ fn a_declared_agent_runs_on_its_engine_read_only_with_its_skills_and_is_journale
     let shown = reviewer.context.clone().unwrap();
     // Its kernel is read-only whatever the task's mode (Auto here), and it is told so.
     assert!(
-        shown.starts_with("The kernel is isolated and read-only: the network is off"),
+        shown.starts_with("The kernel is isolated and read-only. The sandbox blocks direct network connections from `run_code`"),
         "{shown}"
     );
     assert!(shown.contains("<skill name=\"review\""), "{shown}");

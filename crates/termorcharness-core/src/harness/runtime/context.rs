@@ -2,10 +2,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use termorcharness_store::journal::Event;
+use termorcharness_store::{journal::Event, turn_edits::TurnEdits};
 
 pub(super) const MAX_CHECKPOINT_CHARS: usize = 96_000;
 static TEMP: AtomicU64 = AtomicU64::new(0);
@@ -123,20 +124,24 @@ pub(super) fn boundary(events: &[Event]) -> i64 {
     events
         .iter()
         .filter(|e| {
-            matches!(
-                e.kind.as_str(),
-                "checkpoint.restored"
-                    | "runtime.compacted"
-                    | "task.rebased"
-                    | "task.engine_changed"
-                    | "task.rules_changed"
-                    | "turn.failed"
-                    | "turn.interrupted"
-            )
+            changes_history(&e.kind)
+                || matches!(e.kind.as_str(), "turn.failed" | "turn.interrupted")
         })
         .map(|e| e.seq)
         .max()
         .unwrap_or(0)
+}
+
+pub(super) fn changes_history(kind: &str) -> bool {
+    matches!(
+        kind,
+        "checkpoint.restored"
+            | "runtime.context_edited"
+            | "runtime.compacted"
+            | "task.rebased"
+            | "task.engine_changed"
+            | "task.rules_changed"
+    )
 }
 
 pub(super) fn save(path: &Path, state: &Saved) -> std::io::Result<()> {
@@ -199,7 +204,7 @@ pub(super) fn checkpoint(events: &[Event]) -> String {
 }
 
 pub(super) fn latest_compaction(events: &[Event]) -> Option<&Event> {
-    let edits = termorcharness_store::turn_edits::TurnEdits::read(events);
+    let edits = TurnEdits::read(events);
     events
         .iter()
         .rev()
@@ -211,10 +216,27 @@ pub(super) fn project(events: &[Event], after: i64) -> String {
     project_range(events, after, i64::MAX)
 }
 
+pub(super) fn output_edits<'a>(
+    events: &'a [Event],
+    edits: &TurnEdits,
+) -> BTreeMap<&'a str, &'a str> {
+    events
+        .iter()
+        .filter(|event| event.kind == "runtime.context_edited" && edits.keeps(event))
+        .filter_map(|event| event.payload["outputs"].as_object())
+        .flat_map(|outputs| {
+            outputs
+                .iter()
+                .filter_map(|(id, text)| Some((id.as_str(), text.as_str()?)))
+        })
+        .collect()
+}
+
 /// Resolve references and tool pairs against the complete journal before selecting
 /// rows for a compaction range. Mail can precede the first retained turn.
 pub(super) fn project_range(events: &[Event], after: i64, before: i64) -> String {
-    let edits = termorcharness_store::turn_edits::TurnEdits::read(events);
+    let edits = TurnEdits::read(events);
+    let replacements = output_edits(events, &edits);
     let mut rows = Vec::new();
     for event in events
         .iter()
@@ -258,6 +280,9 @@ pub(super) fn project_range(events: &[Event], after: i64, before: i64) -> String
                         .and_then(serde_json::Value::as_object_mut)
                     {
                         output.remove("turnLimit");
+                        if let Some(text) = replacements.get(r.seq.to_string().as_str()) {
+                            output.insert("stdout".into(), json!(text));
+                        }
                     }
                     payload
                 });
@@ -288,7 +313,10 @@ pub(super) fn context_usage(events: &[Event]) -> Option<(u64, u64)> {
         .rev()
         .filter(|e| edits.keeps(e))
         .take_while(|e| {
-            e.kind != "runtime.compacted" && termorcharness_store::turn_edits::change(e).is_none()
+            !matches!(
+                e.kind.as_str(),
+                "runtime.compacted" | "runtime.context_edited"
+            ) && termorcharness_store::turn_edits::change(e).is_none()
         })
         .find_map(|e| context_measurement(e.kind.strip_prefix("engine.")?, &e.payload))
 }

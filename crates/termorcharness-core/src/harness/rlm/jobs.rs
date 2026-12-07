@@ -20,7 +20,6 @@ const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 const SHOWN_COMMAND_CHARS: usize = 2000;
 const RETAINED_JOBS: usize = 32;
 const OUTPUT_LIMIT: usize = 1024 * 1024;
-const KERNEL_TRUNCATION: &str = "\n[output truncated at 1 MiB]\n";
 
 #[derive(Default)]
 struct Captured {
@@ -209,7 +208,7 @@ impl Jobs {
                 .map_err(|e| e.to_string())?;
         config.helpers.push("job_runner".into());
         // The job's output is read through its handle, never cut for a model.
-        config.keep_outputs = false;
+        config.retained_outputs = None;
         let code = format!("_termorcharness_run_job({encoded})");
         harness
             .record(
@@ -372,9 +371,9 @@ impl Jobs {
                 let complete = job
                     .completion
                     .as_ref()
-                    .is_some_and(|end| end.exit_code.is_some())
-                    && !output.truncated;
-                let (redacted, hits, redacted_found) = tail_text(values, &output.text, complete);
+                    .is_some_and(|end| end.exit_code.is_some());
+                let (redacted, hits, redacted_found) =
+                    tail_text(values, &output.text, complete, output.truncated);
                 let mut sources: Vec<_> = hits
                     .iter()
                     .map(|hit| TaintSource::masked("job", None, hit))
@@ -527,22 +526,51 @@ struct Capture {
     deadline: Instant,
 }
 
+impl Captured {
+    fn push(&mut self, text: &str) {
+        self.text.push_str(text);
+        if self.text.len() > OUTPUT_LIMIT {
+            // Evict in batches so every new output frame does not move a MiB.
+            let cut = self.text.len() - OUTPUT_LIMIT * 3 / 4;
+            let cut = self.text.ceil_char_boundary(cut);
+            // If a known-format credential crosses the cut, keep enough of
+            // its introducer to mask its suffix on this and later rotations.
+            let crossing = termorcharness_store::redact::ranges(&self.text)
+                .into_iter()
+                .find(|range| range.start < cut && cut < range.end);
+            let mut start = cut;
+            let mut prefix = "";
+            if let Some(range) = crossing {
+                if range.end < self.text.len() {
+                    start = range.end;
+                } else if self.text[range.start..].starts_with("-----BEGIN ") {
+                    prefix = "-----BEGIN PRIVATE KEY-----\n";
+                } else {
+                    prefix = "Bearer XXXXXXXXXXXXXXXXXXXX";
+                }
+            }
+            self.text.replace_range(..start, prefix);
+            self.truncated = true;
+        }
+    }
+}
+
 impl ExecHandler for Capture {
     fn on_output(&mut self, _: Stream, text: &str) {
-        let mut output = self.output.lock().unwrap_or_else(|p| p.into_inner());
-        let raw = text;
-        let text = raw.strip_suffix(KERNEL_TRUNCATION).unwrap_or(raw);
-        let remaining = OUTPUT_LIMIT.saturating_sub(output.text.len());
-        let end = (0..=remaining.min(text.len()))
-            .rev()
-            .find(|at| text.is_char_boundary(*at))
-            .unwrap_or_default();
-        output.text.push_str(&text[..end]);
-        output.truncated |= end < text.len() || raw.len() != text.len();
+        self.output
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(text);
     }
 
-    fn on_host_call(&mut self, method: &str, _: &Value) -> Result<Value, String> {
-        Err(format!("{method} is unavailable in a job"))
+    fn on_host_call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
+        if method == "job.output" {
+            let text = params["text"].as_str().ok_or("missing job output")?;
+            self.on_output(Stream::Stdout, text);
+            Ok(Value::Null)
+        } else {
+            Err(format!("{method} is unavailable in a job"))
+        }
     }
 
     fn wake_in(&self) -> Option<Duration> {
@@ -644,15 +672,57 @@ impl Harness {
 /// A log still growing stops before a value that may not be complete yet
 /// ([`stream::ready_end`]), then at its last full line: the final partial line
 /// may hold the start of a credential.
-fn tail_text(values: &SecretValues, log: &str, complete: bool) -> (String, Vec<Hit>, bool) {
+fn tail_text(
+    values: &SecretValues,
+    log: &str,
+    complete: bool,
+    truncated: bool,
+) -> (String, Vec<Hit>, bool) {
     let ready = match complete {
         true => log,
         false => &log[..stream::ready_end(values, log)],
     };
-    let sanitized = values.sanitize(ready);
+    let sanitized = if truncated {
+        values.sanitize_window(ready, values.longest().saturating_sub(1))
+    } else {
+        values.sanitize(ready)
+    };
     let mut text = sanitized.text;
     if !complete {
         text.truncate(text.rfind('\n').map_or(0, |at| at + 1));
     }
     (text, sanitized.hits, sanitized.redacted)
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn rolling_output_keeps_the_final_line_and_masks_a_credential_across_eviction() {
+        let values = SecretValues::new(&[("test".into(), vec!["local-fixture-value".into()])]);
+        let mut captured = Captured::default();
+        captured.push(&"data\n".repeat(220_000));
+        captured.push("final local-fixture-");
+        captured.push("value\npartial");
+        assert!(captured.truncated);
+        assert!(captured.text.len() <= OUTPUT_LIMIT);
+        let (live, hits, _) = tail_text(&values, &captured.text, false, captured.truncated);
+        assert!(!hits.is_empty());
+        assert!(!live.contains("local-fixture"));
+        assert!(!live.contains("partial"));
+        assert!(live.contains("final "));
+        let (finished, _, _) = tail_text(&values, &captured.text, true, captured.truncated);
+        assert!(finished.ends_with("partial"));
+        let mut private = Captured::default();
+        private.push("-----BEGIN PRIVATE KEY-----\n");
+        for _ in 0..200 {
+            private.push(&"fixture-data\n".repeat(800));
+        }
+        private.push("-----END PRIVATE KEY-----\nlast error\n");
+        let (log, _, redacted) = tail_text(&values, &private.text, true, private.truncated);
+        assert!(redacted);
+        assert!(log.ends_with("last error\n"));
+        assert!(!log.contains("fixture-data"));
+    }
 }

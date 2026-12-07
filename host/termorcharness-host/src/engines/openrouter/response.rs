@@ -21,6 +21,7 @@ pub struct Response {
     details: BTreeMap<u64, Value>,
     calls: BTreeMap<u64, Call>,
     finish: Option<String>,
+    refused: bool,
     usage: Option<Value>,
 }
 
@@ -53,6 +54,12 @@ impl Response {
             self.finish = Some(reason.into());
         }
         let delta = &choice["delta"];
+        if delta["refusal"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty())
+        {
+            self.refused = true;
+        }
         if let Some(calls) = delta["tool_calls"].as_array() {
             for call in calls {
                 let index = call["index"]
@@ -132,11 +139,21 @@ impl Response {
         self.usage.as_ref().map(|usage| token_usage(usage, model))
     }
 
+    pub fn measured_cache_read(&self) -> Option<u64> {
+        self.usage
+            .as_ref()?
+            .pointer("/prompt_tokens_details/cached_tokens")?
+            .as_u64()
+    }
+
     pub fn finish(self, capabilities: Capabilities, model: &str) -> Result<Finished, EngineError> {
         let finish = self
             .finish
             .as_deref()
             .ok_or_else(|| EngineError(format!("réponse {} sans motif de fin", self.name)))?;
+        if self.refused {
+            return Err(EngineError(format!("{} a refusé la demande", self.name)));
+        }
         if !["stop", "tool_calls"].contains(&finish) {
             return Err(EngineError(format!(
                 "{} a arrêté la réponse : {finish}",

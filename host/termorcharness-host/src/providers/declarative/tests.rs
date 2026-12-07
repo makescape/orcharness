@@ -683,18 +683,17 @@ fn contract_a_declared_output_limit_is_sent() {
 }
 
 #[test]
-fn contract_endpoint_failures_end_the_turn_with_their_status_and_no_retry() {
-    for (status, code) in [
-        ("401 Unauthorized", "401"),
-        ("429 Too Many Requests", "429"),
-        ("500 Internal Server Error", "500"),
+fn contract_permanent_endpoint_failures_end_the_turn_with_their_status_and_no_retry() {
+    for (status, code, category) in [
+        ("401 Unauthorized", "401", "invalid_api_key"),
+        ("429 Too Many Requests", "429", "insufficient_quota"),
+        ("403 Forbidden", "403", "content_policy_violation"),
     ] {
-        // A second answer would be served to a retry: none must come.
         let (url, seen) = mock(vec![
             (
                 status,
                 "application/json",
-                format!("{{\"error\":\"{KEY}\"}}"),
+                json!({"error": {"code": category, "message": KEY}}).to_string(),
             ),
             ("200 OK", "text/event-stream", sse(&[])),
         ]);

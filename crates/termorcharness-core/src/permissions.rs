@@ -200,7 +200,7 @@ impl PermissionMode {
                 Match the length to the task, with a short plan for a small change. The user accepts by switching modes or answers to refine the plan. Never ask whether to proceed. \
                 When refining a plan, replace it in full. Follow the user's or repository's format rules over this guidance.",
             Self::Ask => "Permission mode: Ask. `run_code` needs a human's approval.",
-            Self::Auto => "Permission mode: Auto. The harness runs routine `run_code` calls, web searches and fetches, and writes to `Cargo.lock` and `bun.lock` without asking. Any other host call made from a cell still follows the harness permission policy.",
+            Self::Auto => "Permission mode: Auto. The harness runs routine `run_code` calls, clean web searches and fetches when available and permitted, and writes to `Cargo.lock` and `bun.lock` without asking. Any other host call made from a cell still follows the harness permission policy.",
             Self::Full => "Permission mode: Full access. Nobody approves your commands: stay within what the request calls for.",
         }
     }
@@ -209,11 +209,11 @@ impl PermissionMode {
     /// mode and the machine's [`Confinement`]. It promises nothing the kernel does not have.
     pub fn kernel_note(self, confinement: Confinement) -> &'static str {
         match (self, confinement) {
-            (Self::Plan, Confinement::Sandbox) => "The kernel is isolated and read-only: the network is off, the home directory is unreadable and no file of the working directory can change.",
-            (Self::Ask | Self::Auto, Confinement::Sandbox) => "The kernel is isolated: the network is off and the home directory is unreadable.",
-            (Self::Full, Confinement::Sandbox) => "The kernel runs outside the sandbox with the user's rights: the network is on, files outside the working directory are reachable, and the commands of the user's PATH work.",
-            (Self::Plan, Confinement::Host) => "The kernel is not isolated on this machine and nothing holds it read-only: it runs with the rights of the user's account, the network is on and files outside the working directory are reachable. Change no file.",
-            (Self::Ask | Self::Auto | Self::Full, Confinement::Host) => "The kernel is not isolated on this machine: it runs with the rights of the user's account, the network is on and files outside the working directory are reachable.",
+            (Self::Plan, Confinement::Sandbox) => "The kernel is isolated and read-only. The sandbox blocks direct network connections from `run_code`, including SSH and remote Docker, hides the user's home directory, and prevents writes to the working directory.",
+            (Self::Ask | Self::Auto, Confinement::Sandbox) => "The kernel is isolated. The sandbox blocks direct network connections from `run_code`, including SSH and remote Docker, and hides the user's home directory.",
+            (Self::Full, Confinement::Sandbox) => "The kernel runs outside the sandbox with the user's account. The harness imposes no direct network restriction on `run_code`. Command availability, reachability and authentication depend on this machine and account.",
+            (Self::Plan, Confinement::Host) => "The kernel uses the `host` backend and runs with the user's account. The harness imposes no direct network restriction on `run_code` and cannot enforce a read-only working directory. Change no file.",
+            (Self::Ask | Self::Auto | Self::Full, Confinement::Host) => "The kernel uses the `host` backend and runs with the user's account. The harness imposes no direct network restriction on `run_code`. Command availability, reachability and authentication depend on this machine and account.",
         }
     }
 
@@ -234,6 +234,9 @@ impl PermissionMode {
     /// What the mode makes of the policy's answer: it lifts a card, never a
     /// refusal. Plan alone adds one, as it writes nothing.
     pub fn apply(self, request: &PermissionRequest, evaluation: Evaluation) -> Evaluation {
+        if request.key() == "host:command.once" && !matches!(self, Self::Ask | Self::Auto) {
+            return Evaluation::deny("one-time host commands require Ask or Auto mode".into());
+        }
         if self == Self::Plan && request.key() == "host:fs.write" {
             return Evaluation::deny("plan mode is read-only: nothing is written".into());
         }
@@ -373,6 +376,11 @@ impl CardPayload {
 pub trait Approver: Send + Sync {
     fn decide(&self, card: &Card) -> Answer;
 
+    /// A human can inspect and answer a fresh card for an individual host command.
+    fn interactive_commands(&self) -> bool {
+        false
+    }
+
     /// Interactive approvers can make the full redacted payload available on demand.
     fn decide_with_payload(&self, card: &Card, _payload: CardPayload) -> Answer {
         self.decide(card)
@@ -465,6 +473,7 @@ pub const HOST_METHODS: &[&str] = &[
     "mcp.call",
     "web.fetch",
     "web.search",
+    "command.once",
     "skill.load",
     "image.show",
     "chat.say",
@@ -481,7 +490,7 @@ pub const HOST_METHODS: &[&str] = &[
 
 /// Requests asked card by card in every mode, whatever a rule or grant says, unless
 /// a rule refuses them: what goes out with a credential the model never saw.
-pub const ALWAYS_ASKED: &[&str] = &["host:secret.call"];
+pub const ALWAYS_ASKED: &[&str] = &["host:secret.call", "host:command.once"];
 
 /// Protected paths Auto writes without a card, from the host and from its kernel: the
 /// lockfiles a package manager rewrites as routine. Ask keeps a card for each write.

@@ -185,79 +185,38 @@ The kernel's own fatal errors keep reaching the harness's stderr tail: `faulthan
 original fd 2. A `Fatal Python error` line that the interpreter writes itself goes to the pipe and may be lost with
 the process; the traceback `faulthandler` adds does not. Windows: the same code, not run there yet.
 
-### Long outputs kept whole
+### Retained cell output
 
-**Off by default (`kernel.keep_outputs`, experimental), with known defects (review of 28/11/2026).** Two rounds of
-review left these open, and the flag must stay off until they are fixed:
+The `kernel.keep_outputs` flag lets a later cell read the full captured stdout and stderr when the model receives
+a cut result. The host captures the task kernel's frames in their arrival order, with a threshold of 16 KiB
+and a cap of 1 MiB plus the kernel's truncation marker. Background jobs, sub-agents, reviewers and bench
+checks have their own output paths. The returned Python value and traceback are separate from the retained
+output.
 
-- The host approves bytes it never inspected: the kernel writes the file before stdout and stderr are framed, so a
-  known value split across the two streams can be contiguous on disk, and a background thread of the cell can change
-  the staged file after the host looked at the frames.
-- A hard stop after the raw `.part` is written, or an error before the host settles it, leaves the unmasked output on
-  disk until the task runs again or is deleted.
-- The folder check can be redirected or outrun: `realpath` follows a final link before `O_NOFOLLOW` rejects it, a link
-  left by a sandboxed cell can steer the start-up cleanup after a switch to Full access, and the folder can be moved
-  into the worktree after the check, where the next git snapshot reads the raw `.part`.
-- Also open: a rename that fails still reports a saved file; a file whose name is digits that `int()` refuses (`².txt`)
-  stops every restart; eviction runs before approval; two end-to-end tests expect retention on Windows, where none
-  is kept.
-
-The design to come back to: a place the host owns, readable by the sandbox and not writable by a cell, where the
-host writes the exact bytes it masked.
-
-28/11/2026. The model reads at most 24 KiB of a cell's result (`MODEL_OUTPUT_LIMIT`, `engine.rs`): its head and tail,
-the middle replaced by `… [N octets omis] …`. Before, the middle was lost and the model ran the cell again to see it.
-Idea taken from pi (truncated bash output saved to a file whose path the model gets), rewritten for the sandbox.
-
-- **What**: what the harness received of the cell's output, stdout and stderr interleaved as written, once over
-  16 KiB (`OUTPUT_KEEP_FROM`, below what the model reads), so at most the 1 MiB the kernel sends (`OUTPUT_LIMIT`,
-  its truncation marker included): every byte of the file went through the harness's masking and redaction. Not the
-  value of the last line nor the traceback. Only the task's own kernel keeps (`KernelConfig::keep_outputs`); a
-  sub-agent, a reviewer, a job (`termorcharness.run`, `start_job`) and a bench check do not.
-- **Who writes, where**: the kernel itself (`_KeptOutput`, `kernel/termorcharness_kernel.py`), the sandboxed process. The
-  init frame gives it `outputs`, `<KernelConfig::scratch_dir>/outputs` (`OUTPUTS_DIR`), for a task
-  `<données>/scratch/<tâche>/home/outputs`. For each cell that keeps, it resolves that path (`realpath`), refuses if
-  it and the worktree's real path overlap (either inside the other, a task in place included), opens it once with
-  `O_DIRECTORY | O_NOFOLLOW`, checks the descriptor's real path from the system (`F_GETPATH` on macOS,
-  `/proc/self/fd` on Linux) is the one expected, then creates, lists, renames and deletes only through that
-  descriptor (`dir_fd`), files with `O_CREAT | O_EXCL | O_NOFOLLOW`. The check runs again before the file is reported
-  and before it is renamed into place: a directory turned into a link, or moved into the worktree, keeps nothing
-  (`unsafe`) and its file is deleted. Without `dir_fd` or a way to read a descriptor's path (Windows), nothing is kept
-  (`unsupported`). The cell's own code has the kernel's rights and can write the worktree anyway: these checks keep
-  the kernel from doing so on its own, they do not confine the cell.
-- **Two steps**: the kernel writes `<n>.part` and reports `pending` with its number. The harness decides (`cell.rs`,
-  `settle_kept_output`) and sends `keep_output { number, keep }`; the kernel renames it `<n>.txt` or deletes it before
-  it reads the next frame. **Kept only when the masking and the redaction found nothing** in the cell's output (a
-  known value masked in a chunk, a secret format in a chunk or where two chunks meet, or in the whole result): the
-  file would hold the value in clear, and once the value changed, the masking rebuilt on the current values would no
-  longer hide it when a later cell reads the file back. Such a file is deleted and the note says so.
-- **Bounds and recovery**: one file per cell, at most 1 MiB; 64 MiB per directory (`KEPT_TASK_LIMIT`): after each
-  cell, a failed write included, the oldest `.txt` files are deleted, never the cell's own, and the note says how
-  many. A `.part` left behind (kernel killed, cell whose result the harness dropped) is deleted at the next cell, by
-  the eviction, and when a kernel starts (`sweep`). A failed write (disk full) deletes the partial file (`failed`).
-- **What the model reads**: only when the result was cut, inside the 24 KiB, `--- full output ---` and one fixed
-  sentence: the path (`<n>.txt`) and size, or that the output was not saved because it held a masked value, or that
-  it could not be saved. The kernel's report (`kept_output` in the result frame, `keptOutput` in `kernel.result`)
-  holds only a number, a size, a count and a status from a closed list (`KeptStatus`: `pending`, `unsupported`,
-  `unsafe`, `failed`; any other fails the frame): the harness composes the path from its own configuration
-  (`KernelSupervisor::kept_output_path`) and the sentence itself. No change to the instructions or the tool
-  description.
-- **What the harness does and does not do there**: it never creates, opens, writes, renames nor deletes a file of
-  `outputs` while the task lives; it only reads `KernelConfig::scratch_dir` to compose the path. Deleting a task
-  (`harness/delete.rs`, `deletion.md`) removes its whole scratch directory, `outputs` included, with
-  `std::fs::remove_dir_all` on `<données>/scratch/<tâche>`, as before this change; the kernel is stopped first.
-- **Secrets**: no file holds output the masking changed. A secret neither known nor in a known format when the cell
-  ran reaches the file as it reaches the journal. Nothing in termorcharness reads, journals, copies or archives the files;
-  a fork does not see them. What a later cell prints of one goes through the usual path (redaction, masking, taint).
-- **Limits left**: the harness's own copy for the engine stops at 256 KiB (`ENGINE_OUTPUT_LIMIT`, `host.rs`), so the
-  "tail" the model reads of a longer output is the end of those 256 KiB; the file has the end of the 1 MiB. Linux is
-  not tested: a sandbox that hides `/proc/self/fd` makes every cell `unsafe`, nothing kept.
-- **Tests**: `kept_outputs_stay_out_of_the_worktree_and_within_their_limits` (`termorcharness-kernel`: threshold, two
-  steps, abandoned and failed files, eviction, a link planted between listing and open, a directory linked to, inside,
-  around or moved into the worktree), `a_cut_result_names_the_file_that_keeps_the_whole_output` (`engine.rs`: fixed
-  sentences, within the budget), `a_cut_output_is_kept_whole_for_a_later_cell` (end to end: about 1 MB printed,
-  bounded result naming the file, read back whole by the next cell, `git status` clean) and
-  `a_long_output_holding_a_masked_value_is_not_kept` (`secret_values.rs`).
+- **Inspection**: bytes stay in host memory until a cell returns normally or reports a Python error. The host
+  checks stdout, stderr and the combined frame order against both the task's secret values and known secret
+  formats. The check covers secrets spread over several frames and values that were known earlier in the cell.
+  If masking or redaction detects a secret, the host skips the file. Interruptions, timeouts, kernel crashes and
+  output beyond the host's capture cap also skip publication.
+- **Storage**: on Unix, the host writes a numbered file under `<data>/scratch/<task>/outputs`, beside the
+  kernel's writable HOME. Later cells in a native sandbox can read the directory, and the sandbox grants them
+  no write access there. In Full access, on the host backend and in the bench container, the result marks the
+  file as modifiable by code running with the same rights. A mode change cannot establish the provenance of
+  content that an earlier unconfined cell could edit.
+- **Publication and retention**: the host checks the directory's identity and opens every path component without
+  following symbolic links. Operations on files use the pinned directory descriptor. To publish, it creates a
+  new file exclusively, evicts the oldest outputs as needed for a 64 MiB per-task quota, writes and syncs the
+  inspected bytes, then checks the directory and file still have the expected identity and length. A failure
+  leaves the result without a path. If an eviction had already happened, the result includes its count. A
+  process with the host's rights can still move or edit retained data. The checks prevent host writes from
+  following substituted links or overwriting an existing file.
+- **Result**: `kernel.result` records the host's `keptOutput` status and path if saved. When the result exceeds
+  the model's 24 KiB budget, its text includes that path or tells the model the output was withheld or saving
+  failed. Windows reports that retention is unsupported. Task deletion removes the retention directory with
+  the rest of the task scratch.
+- **Scope**: the file covers the kernel's stdout and stderr frames only. Secret detection covers known values
+  and recognized formats. Earlier versions wrote files under `home/outputs`; such legacy files can still
+  exist until their task scratch is removed. New results refer only to the host's sibling directory.
 
 ### What the macOS profile allows besides files
 

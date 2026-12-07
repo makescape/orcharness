@@ -74,6 +74,11 @@ fn web_helpers_follow_the_flag_and_journal_masked_untrusted_results() {
             assert_eq!(context.contains(helper), on, "{helper}");
         }
         assert_eq!(
+            context.contains("The harness makes public web requests"),
+            on
+        );
+        assert_eq!(context.contains("Plan mode refuses both calls"), on);
+        assert_eq!(
             cell(
                 &harness,
                 &mut task,
@@ -425,4 +430,65 @@ fn a_known_value_after_bearer_in_a_fetched_page_is_masked_whole() {
     let tail = &BASE64_SECRET[BASE64_SECRET.find('+').unwrap()..];
     let events = harness.journal().task_events("web-bearer").unwrap();
     assert!(!events.iter().any(|e| e.payload.to_string().contains(tail)));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_host_command_needs_a_new_interactive_card_even_after_task_approval() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use termorcharness::permissions::{Answer, Approver, Card};
+    struct Operator(AtomicUsize);
+    impl Approver for Operator {
+        fn interactive_commands(&self) -> bool {
+            true
+        }
+        fn decide(&self, card: &Card) -> Answer {
+            assert_eq!(card.name, "command.once");
+            assert!(!card.groupable);
+            assert_eq!(card.input["argv"], json!(["/usr/bin/printf", "fixture"]));
+            assert_eq!(card.input["reason"], "read fixture");
+            assert!(card.summary.contains(card.input["cwd"].as_str().unwrap()));
+            let decision = if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                Decision::Allow
+            } else {
+                Decision::Deny {
+                    reason: "operator declined".into(),
+                }
+            };
+            Answer {
+                decision,
+                scope: Scope::Task,
+            }
+        }
+    }
+
+    let Some(python) = python() else { return };
+    let dir = tempdir();
+    let folder = dir.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let operator = Arc::new(Operator(AtomicUsize::new(0)));
+    for interactive in [true, false] {
+        let approver: Arc<dyn Approver> = if interactive {
+            operator.clone()
+        } else {
+            Arc::new(StaticApprover(Decision::Allow))
+        };
+        let mut config = HarnessConfig::new(dir.path().join(format!("data-{interactive}")));
+        config.python = Some(python.clone());
+        let harness = Harness::open(config, approver, Arc::new(Collect::default())).unwrap();
+        let mut task = harness
+            .create_task_in_folder_with(&folder, "probe", PermissionMode::Auto, None)
+            .unwrap();
+        let call = "termorcharness.call('command.once', argv=['/usr/bin/printf','fixture'], reason='read fixture')";
+        let first = cell(&harness, &mut task, call);
+        if interactive {
+            assert!(first["value"].as_str().unwrap().contains("fixture"));
+            assert!(cell(&harness, &mut task, call)
+                .to_string()
+                .contains("operator declined"));
+            assert_eq!(operator.0.load(Ordering::SeqCst), 2);
+        } else {
+            assert!(first.to_string().contains("unavailable in this session"));
+        }
+    }
 }

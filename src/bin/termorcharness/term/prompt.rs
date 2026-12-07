@@ -2,7 +2,7 @@
 //! may cover the same request for the rest of the turn (`t`) or of the task
 //! (`T`); `--grant` sets that reach for `--yes`.
 use super::{paint, AMBER, DIM, RED};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::sync::Mutex;
 use termorcharness::permissions::{Answer, Approver, Card, Decision, Scope};
 
@@ -16,6 +16,10 @@ pub struct Prompt {
 }
 
 impl Approver for Prompt {
+    fn interactive_commands(&self) -> bool {
+        !self.yes && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+    }
+
     fn decide(&self, card: &Card) -> Answer {
         let mut header = paint(AMBER, &format!("  ● carte {} · {}", card.id, card.summary));
         // A tainted exit: no t, T nor --grant covers it.
