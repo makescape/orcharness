@@ -17,6 +17,7 @@ import {
   notesOf,
   readCatalog,
   refuseNotNewer,
+  remoteTagCommit,
   signCatalog,
   type Entry,
 } from './scripts-release'
@@ -115,6 +116,20 @@ describe('catalog rules', () => {
     expect(dropped[0]).toBe('0.1.0')
     const huge = targets.flatMap(t => Array.from({ length: 6 }, (_, at) => heavy('0.3.0', `${t}-${at}`)))
     expect(() => merge([], huge, privateKey)).toThrow('octets')
+  })
+})
+
+describe('remote tag', () => {
+  const tagObject = '9721e94e2db8b92c97050d54ab8ad3f8cd2a1bcd'
+  const commit = '7459d6a1e99a05a59bc238bb87ffe1e764fdc6b9'
+  test('an annotated tag names its peeled commit, not the tag object', () => {
+    const out = `${tagObject}\trefs/tags/v0.2.21\n${commit}\trefs/tags/v0.2.21^{}\n`
+    expect(remoteTagCommit(out, 'v0.2.21')).toBe(commit)
+  })
+  test('a lightweight tag names its own line; an absent tag, nothing', () => {
+    expect(remoteTagCommit(`${commit}\trefs/tags/v0.2.15\n`, 'v0.2.15')).toBe(commit)
+    expect(remoteTagCommit(`${commit}\trefs/tags/v0.2.15\n`, 'v0.2.1')).toBeUndefined()
+    expect(remoteTagCommit('', 'v0.2.21')).toBeUndefined()
   })
 })
 
