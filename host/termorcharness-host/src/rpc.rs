@@ -1544,7 +1544,7 @@ mod tests {
         );
         assert_eq!(
             with("model", json!(payload)),
-            "model : nom invalide (lettres, chiffres et ._:-[] seulement, 80 caractères au plus)"
+            "model : nom invalide (lettres, chiffres et ._:-[]/ seulement, 80 caractères au plus)"
         );
         assert_eq!(
             with("attachments", json!([{ "content": "data:" }])),

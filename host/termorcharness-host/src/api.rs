@@ -162,7 +162,8 @@ pub fn turn(
     })
 }
 
-/// They go to an engine's command line: a name of the catalog, nothing else.
+/// They go to an engine's command line: a name of the catalog, nothing else. A catalog name
+/// can hold a `/`: OpenCode and OpenRouter name a model `provider/model`.
 pub(crate) fn model_choice(
     model: Option<String>,
     effort: Option<String>,
@@ -178,11 +179,11 @@ pub(crate) fn model_choice(
             && !value.starts_with('-')
             && value
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "._:-[]".contains(c));
+                .all(|c| c.is_ascii_alphanumeric() || "._:-[]/".contains(c));
         match valid {
             true => Ok(()),
             false => Err(format!(
-                "{field} : nom invalide (lettres, chiffres et ._:-[] seulement, 80 caractères au plus)"
+                "{field} : nom invalide (lettres, chiffres et ._:-[]/ seulement, 80 caractères au plus)"
             )),
         }
     };
@@ -306,6 +307,8 @@ mod tests {
         let name = |value: &str| model_choice(Some(value.into()), None, None);
         assert!(name("gpt-6.1-sol").is_ok());
         assert!(name("claude-opus-5-5[1m]").is_ok());
+        assert!(name("opencode/big-pickle").is_ok());
+        assert!(name("anthropic/claude-sonnet-5.5").is_ok());
         assert!(name("--dangerous").is_err());
         assert!(name("a b").is_err());
         assert_eq!(model_choice(None, None, None), Ok(None));
