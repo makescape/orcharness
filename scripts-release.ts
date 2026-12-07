@@ -199,6 +199,13 @@ const bun = process.execPath
 
 type Spawn = { cwd?: string; env?: Record<string, string>; stdout?: 'pipe' | 'inherit'; stderr?: 'pipe' | 'inherit' }
 
+/** The commit a remote tag names, from `git ls-remote` output: an annotated tag's peeled
+ * `refs/tags/<tag>^{}` line, else a lightweight tag's own line. */
+export function remoteTagCommit(lsRemote: string, tag: string): string | undefined {
+  const refs = lsRemote.split('\n').map(line => line.split('\t'))
+  return (refs.find(([, ref]) => ref === `refs/tags/${tag}^{}`) ?? refs.find(([, ref]) => ref === `refs/tags/${tag}`))?.[0]
+}
+
 function run(cmd: string[], options: Spawn = {}): string {
   const result = Bun.spawnSync(cmd, {
     cwd: options.cwd ?? root,
@@ -391,11 +398,8 @@ async function publish(args: string[], dryRun: boolean) {
   const { privateKey, publicHex } = loadKey()
   say(`${tag} (${build}), clé publique ${publicHex}${dryRun ? ', à blanc' : ''}`)
   if (!dryRun) {
-    const refs = run(['git', 'ls-remote', '--tags', 'origin', tag])
-      .split('\n')
-      .map(line => line.split('\t'))
-    // An annotated tag's commit is its peeled line.
-    const remote = (refs.find(([, ref]) => ref === `refs/tags/${tag}^{}`) ?? refs.find(([, ref]) => ref === `refs/tags/${tag}`))?.[0]
+    // `<tag>^{}` too: `git ls-remote origin <tag>` alone does not list an annotated tag's peeled line.
+    const remote = remoteTagCommit(run(['git', 'ls-remote', '--tags', 'origin', tag, `${tag}^{}`]), tag)
     if (remote !== commit) throw new Error(`le tag ${tag} n'est pas poussé sur origin à ${commit.slice(0, 7)}`)
   }
 
