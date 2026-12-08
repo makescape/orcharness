@@ -440,10 +440,16 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
             input.get("tool").and_then(Value::as_str).unwrap_or("?"),
             input.get("server").and_then(Value::as_str).unwrap_or("?")
         ),
+        // On one line, as every text a server or the kernel wrote (the host refused one
+        // that needed escaping: this holds whatever calls it).
         (RequestKind::HostCall, "mcp.read") => format!(
             "Lire la ressource MCP {} du serveur {}",
-            input.get("uri").and_then(Value::as_str).unwrap_or("?"),
-            input.get("server").and_then(Value::as_str).unwrap_or("?")
+            termorcharness_mcp::redact::printable(
+                input.get("uri").and_then(Value::as_str).unwrap_or("?")
+            ),
+            termorcharness_mcp::redact::printable(
+                input.get("server").and_then(Value::as_str).unwrap_or("?")
+            )
         ),
         (RequestKind::HostCall, "web.fetch") => {
             format!("Consulter {}", input["url"].as_str().unwrap_or("?"),)

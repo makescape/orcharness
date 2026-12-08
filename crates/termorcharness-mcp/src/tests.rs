@@ -509,6 +509,48 @@ fn a_server_is_not_asked_for_what_it_did_not_announce() {
     assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
+/// A server whose listings page without end, each page one item of 64 KiB: the tools'
+/// and the resources' listings stop at their cumulative bound, long before their
+/// deadline, and the connection stays.
+#[cfg(unix)]
+#[test]
+fn a_listing_that_pages_without_end_stops_at_its_bound() {
+    let script = r#"
+big=$(head -c 65536 /dev/zero | tr '\0' a)
+n=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9][0-9]*\),.*/\1/p')
+  [ -z "$id" ] && continue
+  n=$((n+1))
+  case "$line" in
+    *'"method":"initialize"'*) r='{"protocolVersion":"2025-03-26","capabilities":{"tools":{},"resources":{}}}' ;;
+    *) r="{\"tools\":[{\"name\":\"t$n\",\"description\":\"$big\",\"inputSchema\":{}}],\"resources\":[{\"uri\":\"x://$n\",\"name\":\"$big\"}],\"nextCursor\":\"c$n\"}" ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done
+"#;
+    let (launcher, started) = plain_launcher();
+    let mut hub = Hub::new(
+        vec![stdio_spec("pages", script)],
+        each(Duration::from_secs(60)),
+    )
+    .with_launcher(launcher);
+    let begun = Instant::now();
+    let tools = hub.tools(Some("pages"), &|| false).unwrap_err();
+    assert!(tools.contains("tools/list : liste trop longue"), "{tools}");
+    let resources = hub.resources("pages", &|| false).unwrap_err();
+    assert!(
+        resources.contains("resources/list : liste trop longue"),
+        "{resources}"
+    );
+    assert!(
+        begun.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        begun.elapsed()
+    );
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 /// Backoffs short enough for a test: the ladders' shapes, in milliseconds.
 fn quick() -> Backoff {
     Backoff {

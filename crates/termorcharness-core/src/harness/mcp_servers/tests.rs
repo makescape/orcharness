@@ -2497,11 +2497,34 @@ fn docs_server(instructions: &str) -> u16 {
         Some("resources/list") => json!({ "resources": [
             { "uri": "docs://guide", "name": "guide", "description": "The guide" }] }),
         Some("resources/templates/list") => json!({ "resourceTemplates": [] }),
-        Some("resources/read") => json!({ "contents": [{
-            "uri": message["params"]["uri"], "mimeType": "text/plain", "text": "line one\nline two" }] }),
+        Some("resources/read") => {
+            let text = match message["params"]["uri"].as_str() {
+                Some("docs://key") => key_resource(),
+                Some("docs://big") => "a".repeat(9 * 1024 * 1024),
+                _ => "line one\nline two".to_owned(),
+            };
+            json!({ "contents": [{
+                "uri": message["params"]["uri"], "mimeType": "text/plain", "text": text }] })
+        }
         _ => json!({ "protocolVersion": "2025-03-26", "instructions": instructions,
             "capabilities": { "tools": {}, "resources": {} } }),
     })
+}
+
+/// A token whose first 10 characters fall before the journal's 2,000-byte cut of a
+/// resource's text.
+fn straddling_token() -> String {
+    format!("ghp_{}", "a".repeat(36))
+}
+
+/// A resource holding a private key, then a token straddling the journal's cut.
+fn key_resource() -> String {
+    let head = format!("{PEM}\n");
+    format!(
+        "{head}{}{}",
+        "x".repeat(1990 - head.len()),
+        straddling_token()
+    )
 }
 
 /// Runs `cell` in a task of mode `mode` attached to [`docs_server`] as `docs`, the user's
@@ -2713,5 +2736,167 @@ fn a_server_s_instructions_are_noted_quoted_masked_and_escaped() {
     task.note = None;
     harness.refresh_mcp(&mut task).unwrap();
     assert!(task.note.is_none(), "{:?}", task.note);
+    harness.close_task(task).unwrap();
+}
+
+/// A resource is masked whole before the kernel prints it escaped and before the
+/// journal cuts it: a private key never reaches the cell's output, and a token across
+/// the journal's cut leaves no prefix there.
+#[test]
+fn a_resource_is_masked_whole_before_the_kernel_and_the_journal() {
+    if !runnable() {
+        return;
+    }
+    let (events, output) = docs_run(
+        PermissionMode::Auto,
+        None,
+        "print(tools.docs.read('docs://key'))",
+    );
+    assert!(output.contains("docs://key"), "{output}");
+    assert!(!output.contains("MIIEvQIBADAN"), "{output}");
+    let journal: String = events.iter().map(|e| e.payload.to_string()).collect();
+    assert!(!journal.contains("MIIEvQIBADAN"), "{journal}");
+    assert!(!journal.contains(&straddling_token()[..10]), "{journal}");
+}
+
+/// A resource that would not fit the kernel's frame is a HostError the cell can catch,
+/// naming its size and the limit, journaled as a failure.
+#[test]
+fn a_resource_past_the_kernel_frame_is_a_clear_error() {
+    if !runnable() {
+        return;
+    }
+    let cell = "try:\n\
+        \x20   tools.docs.read('docs://big')\n\
+        except Exception as error:\n\
+        \x20   print('caught', error)\n\
+        print('after')\n";
+    let (events, output) = docs_run(PermissionMode::Auto, None, cell);
+    assert!(
+        output.contains("exceeds the kernel frame limit"),
+        "{output}"
+    );
+    assert!(output.contains("after"), "{output}");
+    let failed = events
+        .iter()
+        .find(|e| e.kind == "host.result" && e.payload["method"] == "mcp.read")
+        .unwrap();
+    assert_eq!(failed.payload["ok"], false, "{}", failed.payload);
+}
+
+/// A URI that could rewrite a line of its card or of a terminal is refused before any
+/// card, rule or server.
+#[test]
+fn a_resource_uri_with_a_control_character_is_refused() {
+    if !runnable() {
+        return;
+    }
+    let cell = "try:\n\
+        \x20   tools.docs.read('docs://x\\x1b[2J')\n\
+        except Exception as error:\n\
+        \x20   print('caught', error)\n";
+    let (events, output) = docs_run(PermissionMode::Ask, None, cell);
+    assert!(output.contains("caught"), "{output}");
+    assert!(output.contains("holds a control"), "{output}");
+    assert!(
+        !events.iter().any(|e| e.kind.starts_with("permission.")
+            && (e.payload["name"] == "mcp.read" || e.payload["key"] == "host:mcp.read")),
+        "{events:?}"
+    );
+}
+
+/// A server that announces prompts: one named like a token with an argument whose name
+/// holds a control character (its text echoes the arguments it got), and `slow`, whose
+/// get never answers.
+fn prompts_server() -> u16 {
+    json_server(move |message| match message["method"].as_str() {
+        Some("prompts/list") => json!({ "prompts": [
+            { "name": straddling_token(), "arguments": [{ "name": "to\u{7}pic", "required": true }] },
+            { "name": "slow" } ] }),
+        Some("prompts/get") if message["params"]["name"] == "slow" => {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            json!({ "messages": [] })
+        }
+        Some("prompts/get") => json!({ "messages": [{ "role": "user", "content": {
+            "type": "text", "text": message["params"]["arguments"].to_string() } }] }),
+        Some("tools/list") => json!({ "tools": [] }),
+        _ => json!({ "protocolVersion": "2025-03-26", "capabilities": { "prompts": {} } }),
+    })
+}
+
+/// A task attached to [`prompts_server`] as `docs`.
+fn prompts_task(dir: &Path) -> (Harness, Task) {
+    let (repo, data) = (repo(dir), dir.join("data"));
+    let harness = harness(&data);
+    let url = format!("http://127.0.0.1:{}/mcp", prompts_server());
+    harness.add_mcp_server("docs", &remote(&url)).unwrap();
+    let mut task = harness.create_task(&repo, "mcp-prompts", "HEAD").unwrap();
+    assert!(harness.attach_mcp(&mut task).unwrap());
+    (harness, task)
+}
+
+/// A prompt named like a token is masked in its command as in its name.
+#[test]
+fn a_prompt_command_masks_what_its_name_masks() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (harness, mut task) = prompts_task(dir.path());
+    let listed = harness.mcp_prompts(&mut task).unwrap();
+    let token = straddling_token();
+    assert!(!listed[0].name.contains(&token), "{listed:?}");
+    assert!(!listed[0].command.contains(&token[4..]), "{listed:?}");
+    harness.close_task(task).unwrap();
+}
+
+/// A client passes an argument by the name the listing showed; the server gets it under
+/// its exact name.
+#[test]
+fn a_prompt_argument_reaches_the_server_under_its_exact_name() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (harness, mut task) = prompts_task(dir.path());
+    let listed = harness.mcp_prompts(&mut task).unwrap();
+    let shown = listed[0].arguments[0].name.clone();
+    assert_eq!(shown, "to\\u{7}pic");
+    let arguments = BTreeMap::from([(shown, "x".to_owned())]);
+    let text = harness
+        .mcp_prompt(&mut task, "docs", &listed[0].name, arguments)
+        .unwrap();
+    assert_eq!(text, r#"{"to\\u0007pic":"x"}"#);
+    harness.close_task(task).unwrap();
+}
+
+/// The user's Stop (the task's interruption) ends a prompt request between turns at
+/// once, an interruption of an earlier turn not counting.
+#[test]
+fn a_stop_ends_a_prompt_request_between_turns() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (harness, mut task) = prompts_task(dir.path());
+    let control = task.turn_control();
+    control.interrupt();
+    harness.mcp_prompts(&mut task).unwrap();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        control.interrupt();
+    });
+    let begun = std::time::Instant::now();
+    let error = harness
+        .mcp_prompt(&mut task, "docs", "slow", BTreeMap::new())
+        .unwrap_err()
+        .to_string();
+    stopper.join().unwrap();
+    assert!(error.contains("interrompu"), "{error}");
+    assert!(
+        begun.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        begun.elapsed()
+    );
     harness.close_task(task).unwrap();
 }

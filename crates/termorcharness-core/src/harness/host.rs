@@ -406,12 +406,8 @@ impl TurnHandler<'_> {
                 };
                 let value = hub.read_resource(field("server")?, field("uri")?, stopped);
                 self.record_mcp_events();
-                let value = value?;
-                let journal = termorcharness_mcp::resource_summary(&value);
-                Ok(Reply {
-                    value,
-                    journal: Some(journal),
-                })
+                // Masked, bounded and summarized once its taint is known (`resource_reply`).
+                Ok(value?.into())
             }
             "mcp.call" => {
                 let hub = self.mcp.as_deref_mut().ok_or(NO_MCP)?;
@@ -447,6 +443,25 @@ impl TurnHandler<'_> {
             }
             _ => Err(format!("unknown host method: {method}")),
         }
+    }
+}
+
+impl TurnHandler<'_> {
+    /// A resource read as the kernel and the journal get it, as a web page is: masked whole
+    /// first (the task's secrets and the journal's redaction, on the server's real text, so
+    /// a private key keeps its line breaks and no cut splits a secret), then refused when
+    /// it would not fit the kernel's frame, then summarized for the journal.
+    fn resource_reply(&self, mut reply: Reply) -> Result<Reply, String> {
+        self.secrets.values().sanitize_value(&mut reply.value);
+        let bytes = serde_json::to_vec(&reply.value).map_or(0, |bytes| bytes.len());
+        let limit = termorcharness_protocol::MAX_FRAME_BYTES - 1024;
+        if bytes > limit {
+            return Err(format!(
+                "MCP resource of {bytes} bytes exceeds the kernel frame limit ({limit} bytes): it cannot reach the cell"
+            ));
+        }
+        reply.journal = Some(termorcharness_mcp::resource_summary(&reply.value));
+        Ok(reply)
     }
 }
 
@@ -575,6 +590,18 @@ impl TurnHandler<'_> {
             "image.show" => show_params_summary(params),
             _ => params.clone(),
         };
+        // A resource's server and URI reach its card, its rule's resource and the journal:
+        // one that could hide or rewrite a line there is refused before any of them.
+        if method == "mcp.read" {
+            for field in ["server", "uri"] {
+                let text = params[field].as_str().unwrap_or_default();
+                if termorcharness_mcp::redact::printable(text) != text.replace('\\', "\\\\") {
+                    return Err(format!(
+                        "MCP resource refused: its {field} holds a control, format or line-separator character"
+                    ));
+                }
+            }
+        }
         // The output that came before the call is published before it. A secret
         // file the cell wrote is masked from the call and its card, and the
         // value `termorcharness.write_file` writes is known before the call is journaled.
@@ -825,6 +852,9 @@ impl TurnHandler<'_> {
             for source in result_taint(method, &reply.value, self.secrets.values()) {
                 self.taint(source);
             }
+        }
+        if method == "mcp.read" {
+            result = result.and_then(|reply| self.resource_reply(reply));
         }
         if method == "command.once" {
             if let Ok(reply) = &mut result {

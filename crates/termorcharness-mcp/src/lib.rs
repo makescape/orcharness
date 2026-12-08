@@ -246,6 +246,49 @@ impl<'a> Wait<'a> {
     }
 }
 
+/// The most a listing (`tools/list`, `resources/list`, `prompts/list`…) keeps of all its
+/// pages: a listing reaches the kernel in one frame (8 MiB), so it stops short of it.
+const LISTING_BYTES: usize = 6 * 1024 * 1024;
+/// The most pages a listing reads, empty ones included.
+const LISTING_PAGES: usize = 1000;
+
+/// What a listing took so far, refused once past [`LISTING_BYTES`] or [`LISTING_PAGES`]:
+/// a server that pages without end, or with huge items, ends there, not at its deadline.
+struct Listing<'a> {
+    method: &'a str,
+    bytes: usize,
+    pages: usize,
+}
+
+impl<'a> Listing<'a> {
+    fn new(method: &'a str) -> Self {
+        Self {
+            method,
+            bytes: 0,
+            pages: 0,
+        }
+    }
+
+    /// Counts one page's `items`.
+    fn take(&mut self, items: &[Value]) -> Result<(), Failure> {
+        self.pages += 1;
+        self.bytes += items
+            .iter()
+            .map(|item| serde_json::to_vec(item).map_or(0, |bytes| bytes.len()))
+            .sum::<usize>();
+        if self.bytes > LISTING_BYTES || self.pages > LISTING_PAGES {
+            return Err(Failure::Rpc {
+                method: self.method.to_owned(),
+                message: format!(
+                    "liste trop longue : plus de {} Mio ou de {LISTING_PAGES} pages",
+                    LISTING_BYTES / (1024 * 1024)
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// When a server last said its tools changed (`notifications/tools/list_changed`),
 /// set by whoever reads its messages.
 type Changed = Arc<Mutex<Option<Instant>>>;
@@ -670,9 +713,10 @@ impl Client {
     }
 
     /// Every page of a listing (`prompts/list`, `resources/list`…), the items under
-    /// `key`, all within `wait`.
+    /// `key`, all within `wait` and [`Listing`]'s bounds.
     fn list_all(&mut self, method: &str, key: &str, wait: Wait) -> Result<Vec<Value>, Failure> {
         let mut items = Vec::new();
+        let mut listing = Listing::new(method);
         let mut cursor: Option<String> = None;
         loop {
             let params = match &cursor {
@@ -681,6 +725,7 @@ impl Client {
             };
             let page = self.request(method, params, wait, Vec::new())?;
             if let Some(found) = page.get(key).and_then(Value::as_array) {
+                listing.take(found)?;
                 items.extend(found.iter().cloned());
             }
             match page.get("nextCursor").and_then(Value::as_str) {
@@ -865,6 +910,7 @@ impl Client {
         let mut tools = Vec::new();
         let mut read_only = BTreeSet::new();
         let mut params_of = BTreeMap::new();
+        let mut listing = Listing::new("tools/list");
         let mut cursor: Option<String> = None;
         loop {
             let params = match &cursor {
@@ -873,6 +919,7 @@ impl Client {
             };
             let page = self.request("tools/list", params, wait, Vec::new())?;
             if let Some(items) = page.get("tools").and_then(Value::as_array) {
+                listing.take(items)?;
                 read_only.extend(
                     items
                         .iter()
@@ -1536,8 +1583,8 @@ impl Hub {
     }
 
     /// The `prompts/get` result of `prompt` with `arguments` (an object of strings),
-    /// masked, within the execution bound; refused unasked when the server did not
-    /// announce `prompts`.
+    /// masked, within the catalog bound (a read of a template, never a tool's work);
+    /// refused unasked when the server did not announce `prompts`.
     pub fn prompt(
         &mut self,
         server: &str,
@@ -1545,16 +1592,11 @@ impl Hub {
         arguments: Value,
         stop: Stop,
     ) -> Result<Value, String> {
-        let execution = self.bounds(server).execution;
+        let catalog = self.bounds(server).catalog;
         self.with_client(server, stop, |client| {
             client.require("prompts", "prompts/get")?;
             let params = json!({ "name": prompt, "arguments": arguments });
-            client.request(
-                "prompts/get",
-                params,
-                Wait::new(execution, stop),
-                Vec::new(),
-            )
+            client.request("prompts/get", params, Wait::new(catalog, stop), Vec::new())
         })
         .map(|result| self.masked(server, result))
     }
