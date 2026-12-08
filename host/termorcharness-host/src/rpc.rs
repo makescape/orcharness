@@ -996,8 +996,16 @@ fn mcp(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String>
                 /// Absent or `null`: the one row of the name, as before.
                 #[serde(default)]
                 source: Option<String>,
+                /// The probe is never a task's: a `taskId` is refused, never ignored.
+                #[serde(default, rename = "taskId")]
+                task_id: Option<Value>,
             }
             let call: Call = args(params)?;
+            if call.task_id.is_some() {
+                return Err(
+                    "harness_mcp_probe ne prend pas de taskId : la sonde se fait hors tâche".into(),
+                );
+            }
             let name = crate::mcp::server_name(&call.name)?;
             let source = crate::mcp::server_source(call.source)?;
             json(host.probe_mcp_server(&name, source.as_deref())?)
@@ -1970,6 +1978,9 @@ mod tests {
         let other = json!({ "name": "docs", "source": "elsewhere" });
         let refused = dispatch(&host, "harness_mcp_probe", other).unwrap_err();
         assert!(refused.contains("source invalide"), "{refused}");
+        let tied = json!({ "name": "docs", "taskId": "desk-none", "source": "user" });
+        let refused = dispatch(&host, "harness_mcp_probe", tied).unwrap_err();
+        assert!(refused.contains("ne prend pas de taskId"), "{refused}");
         assert!(dispatch(&host, "harness_mcp_login", json!({ "name": "absent" })).is_err());
         for (method, works) in [
             ("harness_mcp_statuses", false),

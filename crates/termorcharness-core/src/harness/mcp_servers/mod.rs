@@ -620,12 +620,20 @@ impl Harness {
     /// One of the user's servers as declared ([`Self::user_rows`]), the global bounds
     /// under its own: its source, its file, and its entry. `source` (`claude`, `codex`,
     /// `opencode`, `user`) picks among the rows of `name`; without it, a name two agents
-    /// declare differently is refused with the choice named, never picked.
+    /// declare differently is refused with the choice named, never picked. For a login or
+    /// a logout (`account`), only what the credential depends on must match: the
+    /// credential is one per name and URL whichever agent declares it.
     fn user_entry(
         &self,
         name: &str,
         source: Option<&str>,
+        account: bool,
     ) -> Result<(String, Option<String>, Entry), HarnessError> {
+        let alike = |a: &Result<Entry, String>, b: &Result<Entry, String>| match (a, b) {
+            (Ok(a), Ok(b)) if account => same_account(a, b),
+            (Ok(a), Ok(b)) => same_declaration(a, b),
+            _ => a == b,
+        };
         let mut level = self.user_level();
         if let Some((_, _, error)) = level.errors.iter().find(|(source, _, _)| *source == "user") {
             return Err(HarnessError::Mcp(error.clone()));
@@ -637,7 +645,9 @@ impl Harness {
                 HarnessError::Mcp(format!("pas de serveur {name} de la source {source}"))
             })?,
             (None, []) => return Err(HarnessError::Mcp(format!("pas de serveur {name}"))),
-            (None, [first, rest @ ..]) if rest.iter().all(|d| d.entry == first.entry) => first,
+            (None, [first, rest @ ..]) if rest.iter().all(|d| alike(&d.entry, &first.entry)) => {
+                first
+            }
             (None, _) => {
                 let each: Vec<String> = named
                     .iter()
@@ -645,7 +655,7 @@ impl Harness {
                     .collect();
                 let sources: Vec<&str> = named.iter().map(|d| d.source.as_str()).collect();
                 return Err(HarnessError::Mcp(format!(
-                    "{name} est déclaré différemment par {} : précise la source ({})",
+                    "{name} est déclaré différemment par {} : précise la source ({}) de la déclaration à utiliser",
                     each.join(" et "),
                     sources.join(" ou ")
                 )));
@@ -664,7 +674,7 @@ impl Harness {
         name: &str,
         source: Option<&str>,
     ) -> Result<ServerSpec, HarnessError> {
-        let (_, _, entry) = self.user_entry(name, source)?;
+        let (_, _, entry) = self.user_entry(name, source, true)?;
         let found = self.config.mcp_variables.lookup(&entry.variables());
         let mut spec = entry.resolve(&found).map_err(HarnessError::Mcp)?;
         spec.credential_scope = USER_SCOPE.into();
@@ -681,7 +691,7 @@ impl Harness {
         name: &str,
         source: Option<&str>,
     ) -> Result<McpProbe, HarnessError> {
-        let (source, file, entry) = self.user_entry(name, source)?;
+        let (source, file, entry) = self.user_entry(name, source, false)?;
         // A server's error may quote its stderr or a body: shown on one line.
         let probe = |tools: Vec<McpTool>, status: Status| {
             let error = match &status {
@@ -1287,6 +1297,29 @@ fn credential_scope(source: &str, task: &Task) -> String {
                 .unwrap_or_else(|_| task.worktree.path.clone());
             format!("project:{}", project.display())
         }
+    }
+}
+
+/// Two declarations of one server, their position in their files aside (Codex's carry
+/// their line, Claude Code's none).
+fn same_declaration(a: &Entry, b: &Entry) -> bool {
+    let unplaced = |entry: &Entry| Entry {
+        line: None,
+        ..entry.clone()
+    };
+    unplaced(a) == unplaced(b)
+}
+
+/// Two declarations a login or a logout treats alike: one remote URL as written and the
+/// same OAuth settings (client, scope, metadata, callback), so one credential
+/// ([`termorcharness_mcp::credential_reference`]: scope, name and URL) and one sign-in;
+/// headers do not separate accounts.
+fn same_account(a: &Entry, b: &Entry) -> bool {
+    match (&a.kind, &b.kind) {
+        (format::Kind::Remote { url: left, .. }, format::Kind::Remote { url: right, .. }) => {
+            left == right && a.oauth == b.oauth
+        }
+        _ => same_declaration(a, b),
     }
 }
 

@@ -3274,6 +3274,44 @@ fn outside_a_task_the_agents_servers_are_listed_and_a_differing_name_needs_its_s
     assert!(!own.contains("notion"), "{own}");
 }
 
+/// Claude Code and Codex declaring one server alike (Codex's entry carries its line,
+/// Claude Code's none) need no source; declaring one URL and OAuth settings with other
+/// headers, a login or a logout needs none either (one credential, one sign-in), while
+/// the probe, which sends the headers, still asks for it.
+#[test]
+fn a_name_two_agents_declare_alike_needs_no_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let (claude, codex) = (
+        dir.path().join(".claude.json"),
+        dir.path().join("config.toml"),
+    );
+    put(
+        &claude,
+        &json!({ "mcpServers": {
+            "same": { "type": "http", "url": "https://one.example/same", "disabled": true },
+            "account": { "type": "http", "url": "https://one.example/account",
+                "headers": { "X-Client": "claude" } },
+        }})
+        .to_string(),
+    );
+    put(
+        &codex,
+        "[mcp_servers.same]\nurl = \"https://one.example/same\"\nenabled = false\n\
+         [mcp_servers.account]\nurl = \"https://one.example/account\"\n\
+         http_headers = { \"X-Client\" = \"codex\" }\n",
+    );
+    let harness = agents_harness(&dir.path().join("data"), &claude, &codex, Arc::default());
+    let probe = harness.probe_mcp_server("same", None).unwrap();
+    assert_eq!(probe.status, Status::Disabled);
+    assert!(!harness.mcp_logout("same", None, None).unwrap());
+    assert!(!harness.mcp_logout("account", None, None).unwrap());
+    let refused = harness
+        .probe_mcp_server("account", None)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("précise la source"), "{refused}");
+}
+
 /// A server only Claude Code's file declares, signed in outside a task: the credential
 /// is stored under the key a task on Claude computes for it (scope `user`), and such a
 /// task then connects with it.
