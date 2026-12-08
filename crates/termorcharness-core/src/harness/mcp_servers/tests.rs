@@ -1132,6 +1132,55 @@ fn an_action_two_declared_servers_could_bear_takes_no_allow() {
     harness.close_task(task).unwrap();
 }
 
+/// A trusted project's `permissions` entry that is no rule (here an unknown effect) stops
+/// the turn as one of the user's does, naming the project's file: no turn starts.
+#[test]
+fn a_trusted_projects_unreadable_rule_stops_the_turn() {
+    if !runnable() {
+        return;
+    }
+    for declared in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+        std::fs::remove_file(repo.join(".mcp.json")).unwrap();
+        let rules = json!({ "permissions": [
+            { "action": "ro_writes", "resource": "*", "effect": "Deny" },
+        ] });
+        put(&repo.join("opencode.json"), &rules.to_string());
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "rules"]);
+        let mut config = HarnessConfig::new(&data);
+        config.declared_mcp = declared;
+        let harness = Harness::open(config, Arc::new(Allow), Arc::new(NullSink)).unwrap();
+        let mut task = harness
+            .create_task(&repo, "mcp-project-rule", "HEAD")
+            .unwrap();
+        assert_eq!(harness.settle_trust(&mut task).unwrap(), Settled::Trusted);
+        let error = match declared {
+            true => harness.refresh_mcp(&mut task).unwrap_err(),
+            false => {
+                let mut engine = crate::engine::ScriptedEngine::from_cells(&["print(1)"]);
+                harness.run_turn(&mut task, "MCP", &mut engine).unwrap_err()
+            }
+        }
+        .to_string();
+        assert!(
+            error.contains("règle de permission MCP illisible")
+                && error.contains("opencode.json : permissions[0]"),
+            "{error}"
+        );
+        let started = harness
+            .journal()
+            .task_events("mcp-project-rule")
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == "turn.started")
+            .count();
+        assert_eq!(started, 0);
+        harness.close_task(task).unwrap();
+    }
+}
+
 /// Answers every card for the whole turn.
 struct ForTheTurn;
 

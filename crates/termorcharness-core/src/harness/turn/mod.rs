@@ -305,7 +305,9 @@ impl Harness {
         if masked {
             started["secretInMessage"] = json!(true);
         }
-        if let Some(goal) = task.goal_turn.take() {
+        // The marker stays until `turn.started` is written: a goal turn that fails before
+        // (its checkpoint included) is one that did not start (`Harness::goal_turn_unstarted`).
+        if let Some(goal) = task.goal_turn.clone() {
             started["goal"] = goal;
         }
         if !jobs.is_empty() {
@@ -330,6 +332,7 @@ impl Harness {
             json!({"commit":before.commit, "base":task.worktree.base}),
         )?;
         self.record(&task.id, Some(turn), "turn.started", started)?;
+        task.goal_turn = None;
         // A turn waits for a place of its engine; it holds it to its end.
         let mut accepted = false;
         let ran = self.budget_left(task).and_then(|()| {
