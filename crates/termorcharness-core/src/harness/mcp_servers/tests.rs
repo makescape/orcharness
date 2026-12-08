@@ -1132,6 +1132,59 @@ fn an_action_two_declared_servers_could_bear_takes_no_allow() {
     harness.close_task(task).unwrap();
 }
 
+/// Answers every card for the whole turn.
+struct ForTheTurn;
+
+impl Approver for ForTheTurn {
+    fn decide(&self, _: &Card) -> Answer {
+        Answer {
+            decision: Decision::Allow,
+            scope: crate::permissions::Scope::Turn,
+        }
+    }
+}
+
+/// An ambiguous call a turn's grant covers says why it took no `allow` too.
+#[test]
+fn a_grant_journals_why_an_ambiguous_call_took_no_allow() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    let mut config = HarnessConfig::new(&data);
+    config.declared_mcp = true;
+    let harness = Harness::open(config, Arc::new(ForTheTurn), Arc::new(NullSink)).unwrap();
+    let schema = json!({ "type": "object" });
+    let a = tools_server(json!([{ "name": "b_c", "inputSchema": schema }]));
+    harness
+        .add_mcp_server("a", &remote(&format!("http://127.0.0.1:{a}/mcp")))
+        .unwrap();
+    harness
+        .add_mcp_server("a_b", &remote("http://127.0.0.1:9/mcp"))
+        .unwrap();
+    let file = data.join("mcp.json");
+    let mut written: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    written["permissions"] = json!([{ "action": "a_b_c", "resource": "*", "effect": "allow" }]);
+    std::fs::write(&file, written.to_string()).unwrap();
+    let mut task = harness.create_task(&repo, "mcp-granted", "HEAD").unwrap();
+    assert!(harness.attach_mcp(&mut task).unwrap());
+    harness.set_mode(&mut task, PermissionMode::Ask).unwrap();
+    let mut engine = crate::engine::ScriptedEngine::from_cells(&["tools.a.b_c()\ntools.a.b_c()\n"]);
+    harness.run_turn(&mut task, "MCP", &mut engine).unwrap();
+    let decided: Vec<Value> = harness
+        .journal()
+        .task_events("mcp-granted")
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "permission.decided" && e.payload.get("ambiguous").is_some())
+        .map(|e| e.payload)
+        .collect();
+    let by: Vec<&str> = decided.iter().map(|d| d["by"].as_str().unwrap()).collect();
+    assert_eq!(by, ["human", "grant"], "{decided:?}");
+    harness.close_task(task).unwrap();
+}
+
 /// Of a listing, two tools of one OpenCode name are said so on their line; both run.
 #[test]
 fn the_listing_says_which_tools_share_a_name() {
@@ -1433,32 +1486,50 @@ fn a_permission_file_that_does_not_read_stops_the_turn() {
     if !runnable() {
         return;
     }
+    // Not JSON; `permissions` no list; an entry with an unknown effect; one with no action.
+    let broken = [
+        ("{ \"permissions\": [", "fichier de permissions illisible"),
+        (
+            r#"{ "permissions": { "action": "ro_writes", "resource": "*", "effect": "deny" } }"#,
+            "permissions n'est pas une liste",
+        ),
+        (
+            r#"{ "permissions": [{ "action": "ro_writes", "resource": "*", "effect": "Deny" }] }"#,
+            "permissions[0]",
+        ),
+        (
+            r#"{ "permissions": [{ "resource": "*", "effect": "deny" }] }"#,
+            "permissions[0]",
+        ),
+    ];
     for declared in [true, false] {
-        let dir = tempfile::tempdir().unwrap();
-        let (repo, data) = (repo(dir.path()), dir.path().join("data"));
-        let mut config = HarnessConfig::new(&data);
-        config.declared_mcp = declared;
-        let harness = Harness::open(config, Arc::new(Allow), Arc::new(NullSink)).unwrap();
-        let mut task = harness.create_task(&repo, "mcp-unread", "HEAD").unwrap();
-        let turn = |harness: &Harness, task: &mut Task| {
-            let mut engine = crate::engine::ScriptedEngine::from_cells(&["print(1)"]);
-            harness.run_turn(task, "MCP", &mut engine)
-        };
-        // No file: nothing to read, the turn runs.
-        harness.refresh_mcp(&mut task).unwrap();
-        turn(&harness, &mut task).unwrap();
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(data.join("mcp.json"), "{ \"permissions\": [").unwrap();
-        let error = match declared {
-            true => harness.refresh_mcp(&mut task).unwrap_err(),
-            false => turn(&harness, &mut task).unwrap_err(),
+        for (text, said) in broken {
+            let dir = tempfile::tempdir().unwrap();
+            let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+            let mut config = HarnessConfig::new(&data);
+            config.declared_mcp = declared;
+            let harness = Harness::open(config, Arc::new(Allow), Arc::new(NullSink)).unwrap();
+            let mut task = harness.create_task(&repo, "mcp-unread", "HEAD").unwrap();
+            let turn = |harness: &Harness, task: &mut Task| {
+                let mut engine = crate::engine::ScriptedEngine::from_cells(&["print(1)"]);
+                harness.run_turn(task, "MCP", &mut engine)
+            };
+            // No file: nothing to read, the turn runs.
+            harness.refresh_mcp(&mut task).unwrap();
+            turn(&harness, &mut task).unwrap();
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(data.join("mcp.json"), text).unwrap();
+            let error = match declared {
+                true => harness.refresh_mcp(&mut task).unwrap_err(),
+                false => turn(&harness, &mut task).unwrap_err(),
+            }
+            .to_string();
+            assert!(
+                error.contains(said) && error.contains("mcp.json") && error.contains("aucun tour"),
+                "{error}"
+            );
+            harness.close_task(task).unwrap();
         }
-        .to_string();
-        assert!(
-            error.contains("fichier de permissions illisible") && error.contains("mcp.json"),
-            "{error}"
-        );
-        harness.close_task(task).unwrap();
     }
 }
 

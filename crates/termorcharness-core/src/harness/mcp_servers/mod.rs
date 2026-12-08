@@ -167,11 +167,19 @@ struct UserLevel {
 
 impl UserLevel {
     /// A file that is there but does not read may hold a `deny`: no turn starts without
-    /// its rules. A file that is not there holds none.
+    /// its rules. A file that is not there holds none. So for a `permissions` that is no
+    /// list, and for an entry of it that is no rule (an unknown `effect`, no `action`):
+    /// OpenCode drops either with a diagnostic (`packages/core/src/config/normalize.ts`,
+    /// `decodeList`), but a dropped `deny` would let a call run, so the turn stops.
     fn readable(&self) -> Result<(), HarnessError> {
-        match self.errors.first() {
-            Some((_, _, reason)) => Err(HarnessError::Mcp(format!(
+        if let Some((_, _, reason)) = self.errors.first() {
+            return Err(HarnessError::Mcp(format!(
                 "fichier de permissions illisible, aucun tour ne part sans ses règles (corrige-le ou retire-le) : {reason}"
+            )));
+        }
+        match self.rule_errors.first() {
+            Some(reason) => Err(HarnessError::Mcp(format!(
+                "règle de permission MCP illisible, aucun tour ne part sans elle (corrige-la ou retire-la) : {reason}"
             ))),
             None => Ok(()),
         }
@@ -597,10 +605,15 @@ impl Harness {
             let current = trusted.iter().find(|d| d.same(&kept));
             let read = current.map(|declared| project_rules(root, declared));
             match read {
-                Some(Ok((found, skipped))) => {
-                    rules.extend(found);
-                    reasons.extend(skipped);
+                // An entry that is no rule stops the turn, as in the user's files
+                // ([`UserLevel::readable`]).
+                Some(Ok((_, skipped))) if !skipped.is_empty() => {
+                    return Err(HarnessError::Mcp(format!(
+                        "règle de permission MCP illisible, aucun tour ne part sans elle (corrige-la ou retire-la) : {}",
+                        skipped[0]
+                    )))
                 }
+                Some(Ok((found, _))) => rules.extend(found),
                 _ => {
                     let (found, _) =
                         crate::mcp_permissions::parse(kept.rules.as_ref(), &kept.source);
@@ -678,7 +691,7 @@ impl Harness {
         }
         let trusted = self.trusted_declarations(task)?;
         let (rules, reasons) = self.permission_rules(task, level.rules, &trusted)?;
-        for reason in level.rule_errors.into_iter().chain(reasons) {
+        for reason in reasons {
             skip("", "permissions", reason);
         }
         let root = task.worktree.path.as_path();

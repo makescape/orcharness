@@ -149,6 +149,7 @@ impl Harness {
         task_id: &str,
         turn: u32,
         candidate: &Candidate,
+        ambiguous: Option<&str>,
     ) -> Result<bool, HarnessError> {
         let _guard = self.project_grants_guard();
         let Some(rule) = self
@@ -158,9 +159,13 @@ impl Harness {
         else {
             return Ok(false);
         };
-        self.record(task_id, Some(turn), "permission.decided", json!({
+        let mut receipt = json!({
             "key": "host:mcp.call", "by": "project_rule", "decision": Decision::Allow, "ruleId": rule.id,
-        }))?;
+        });
+        if let Some(reason) = ambiguous {
+            receipt["ambiguous"] = json!(reason);
+        }
+        self.record(task_id, Some(turn), "permission.decided", receipt)?;
         Ok(true)
     }
 }

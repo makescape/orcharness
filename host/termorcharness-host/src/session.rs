@@ -1435,6 +1435,13 @@ fn run(
             queue::release(&spec.data_dir, &task.id, id);
         }
         let failed = error.is_some();
+        // A goal turn that could not start pauses its goal: `goal_step` below would
+        // otherwise ask for the same turn again, failing at the same place.
+        if let Some(error) = &error {
+            if let Err(journal) = harness.goal_turn_unstarted(&mut task, error) {
+                eprintln!("[termorcharness] objectif de {} : {journal}", task.id);
+            }
+        }
         shared.end_turn(error);
         if let Some(postman) = &spec.postman {
             postman.turn_ended(&task.id, failed);

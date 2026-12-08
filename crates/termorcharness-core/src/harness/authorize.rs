@@ -187,8 +187,10 @@ impl Harness {
                         && sanitize(&candidate.rule.server) == candidate.rule.server
                         && sanitize(&candidate.rule.tool) == candidate.rule.tool
                 });
+                // Why an `allow` did not decide this call, journaled whoever decides it.
+                let ambiguous = mcp.as_ref().and_then(|v| v.ambiguous.as_deref());
                 if let Some(candidate) = &project_rule {
-                    if self.use_project_grant(task_id, turn, candidate)? {
+                    if self.use_project_grant(task_id, turn, candidate, ambiguous)? {
                         return Ok(Decision::Allow);
                     }
                 }
@@ -197,18 +199,18 @@ impl Harness {
                     .then(|| self.grants().covering(task_id, turn, &grouping).cloned())
                     .flatten();
                 if let Some(grant) = covering {
+                    let mut receipt = json!({
+                        "key": key, "by": "grant", "decision": Decision::Allow,
+                        "grant": { "cardId": grant.card_id, "scope": grant.scope, "turn": grant.turn },
+                    });
+                    if let Some(reason) = ambiguous {
+                        receipt["ambiguous"] = json!(reason);
+                    }
                     self.record(
                         task_id,
                         Some(turn),
                         "permission.decided",
-                        marked(
-                            json!({
-                                "key": key, "by": "grant", "decision": Decision::Allow,
-                                "grant": { "cardId": grant.card_id, "scope": grant.scope, "turn": grant.turn },
-                            }),
-                            &None,
-                            native_exit,
-                        ),
+                        marked(receipt, &None, native_exit),
                     )?;
                     return Ok(Decision::Allow);
                 }
@@ -268,8 +270,7 @@ impl Harness {
                     decision => decision,
                 };
                 let mut receipt = json!({ "cardId": card.id, "by": "human", "decision": decision, "scope": scope });
-                // Why an `allow` did not spare this card.
-                if let Some(reason) = mcp.as_ref().and_then(|v| v.ambiguous.as_ref()) {
+                if let Some(reason) = ambiguous {
                     receipt["ambiguous"] = json!(reason);
                 }
                 if card.name == crate::engine_tools::PLAN_TOOL && engine_prompt && !card.groupable {

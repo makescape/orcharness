@@ -655,6 +655,31 @@ impl Harness {
         Ok(GoalStep::Continue(prompt))
     }
 
+    /// A driver's goal turn that failed before it started (`error`: an unreadable
+    /// permission file, a trust or rule that does not load). No `turn.failed` tells
+    /// [`Self::goal_next`] of it, which would ask for the same turn again: the goal
+    /// pauses here, with the error as its reason. A turn that started, or no goal turn
+    /// pending, changes nothing: the journal already says how it ended. Whether it paused.
+    pub fn goal_turn_unstarted(&self, task: &mut Task, error: &str) -> Result<bool, HarnessError> {
+        if task.goal_turn.take().is_none() {
+            return Ok(false);
+        }
+        let events = self.journal.task_events(&task.id)?;
+        let Some(goal) = GoalState::fold(&events).filter(|g| g.status == GoalStatus::Active) else {
+            return Ok(false);
+        };
+        let reason = format!("le tour n'a pas pu partir : {}", cut(error, REASON_CHARS));
+        self.goal_status(
+            &task.id,
+            None,
+            &goal.id,
+            GoalStatus::Paused,
+            Some(&reason),
+            json!({}),
+        )?;
+        Ok(true)
+    }
+
     /// `termorcharness.goal.*`, from a cell of `task_id`.
     pub(super) fn goal_call(
         &self,

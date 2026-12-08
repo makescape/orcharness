@@ -159,9 +159,16 @@ fn goal_loop(
     loop {
         match harness.goal_next(task).map_err(|e| e.to_string())? {
             GoalStep::Continue(prompt) => {
-                // A failed turn pauses the goal at the next decision, with its reason.
+                // A failed turn pauses the goal at the next decision, with its reason; one
+                // that could not start pauses it now, rather than being asked again, and the
+                // goal's reason below says why.
                 if let Err(error) = harness.run_turn(task, &prompt, engine) {
-                    eprintln!("{} {error}", paint(AMBER, "tour en échec :"));
+                    let paused = harness
+                        .goal_turn_unstarted(task, &error.to_string())
+                        .map_err(|e| e.to_string())?;
+                    if !paused {
+                        eprintln!("{} {error}", paint(AMBER, "tour en échec :"));
+                    }
                 }
             }
             GoalStep::Wait(Some(delay)) => std::thread::sleep(delay),
