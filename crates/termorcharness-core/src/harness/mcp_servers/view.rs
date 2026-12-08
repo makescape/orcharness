@@ -56,10 +56,11 @@ impl McpVariables {
 #[serde(rename_all = "camelCase")]
 pub struct McpServerView {
     pub name: String,
-    /// `user` (the user's `mcp.json`), `opencode` (OpenCode's own file), or the
-    /// project's file that declares it.
+    /// `user` (the user's `mcp.json`), `opencode` (OpenCode's own file), `claude` or
+    /// `codex` (that agent's own file, for a task of that engine only), or the project's
+    /// file that declares it.
     pub source: String,
-    /// The file of a `user` or `opencode` server, whole; a project's is its `source`.
+    /// The file of a user's server, whole; a project's is its `source`.
     pub file: Option<String>,
     /// `stdio`, `http` or `sse`; empty when the declaration does not read.
     pub transport: String,
@@ -143,7 +144,8 @@ pub struct McpSettings {
     /// The user's file, where the window writes.
     pub file: String,
     /// OpenCode's global servers, then the user's file's, one per name: the one a task
-    /// and the probe reach, a shadowed one left out.
+    /// and the probe reach, a shadowed one left out; then the agents' own under a name
+    /// none of those holds, one per agent.
     pub servers: Vec<McpServerView>,
     /// The file does not read: nothing of it is loaded, nothing is written over it.
     pub error: Option<String>,
@@ -164,7 +166,7 @@ pub struct McpTool {
 #[derive(Debug, Clone, Serialize)]
 pub struct McpProbe {
     pub name: String,
-    /// `user` or `opencode`, and its file.
+    /// `user`, `opencode`, `claude` or `codex`, and its file.
     pub source: String,
     pub file: Option<String>,
     pub tools: Vec<McpTool>,
