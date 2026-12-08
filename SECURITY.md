@@ -252,6 +252,19 @@ untouched. Engine-owned delegation stays outside this RPC.
   there. A trusted project's OpenCode file can send its server the text of any file the user can read
   (`{file:path}`), as a `${VAR}` sends a variable: project trust is the only gate. The trust card names each
   variable and file a server reads, and the text of each referenced file is part of the trusted digest.
+- **Remote MCP servers** (issue #136, as OpenCode does): every `tools/call` carries the task's id in its `_meta`
+  under `termorcharness/taskId` (`SESSION_META_KEY`, `crates/termorcharness-mcp/src/lib.rs`): a remote server, and
+  anything on its path, learns which task calls it and can link its calls together. An OAuth credential (access
+  and refresh tokens, the registered client and its secret) lives in the machine's vault, the one of the instances'
+  API keys: the macOS login keychain, else one private file per server in `<data>/secrets/` (folder 0700, file
+  0600, not encrypted, as safe as the user's account), under `mcp-oauth-` and 16 hexadecimal digits of
+  SHA-256(name, NUL, URL); never in `mcp.json`, a project file, the journal, an error or a listing, and every
+  token sent is masked in what the server answers. A connection never starts a login; only a client's
+  `harness_mcp_login` does, on a loopback port of `127.0.0.1` closed after one return or 10 minutes, with PKCE S256
+  and a random `state` checked. Every OAuth URL is `https://` (`http://` on a loopback host only), the metadata's
+  `issuer` must be the authorization server it was fetched for, and a refresh refuses an authorization server
+  whose issuer is not the credential's. A server declared with headers keeps sending them; with `oauth: false` no
+  credential is ever sent.
 
 ## Reporting a vulnerability
 
