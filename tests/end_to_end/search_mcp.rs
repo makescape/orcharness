@@ -420,11 +420,17 @@ fn a_user_stop_ends_a_hung_mcp_call_and_the_journal_says_interrupted() {
         result.payload["error"],
         format!("MCP server local: {}", termorcharness::mcp::INTERRUPTED)
     );
-    // Connected, never failed (an interrupted call is no failure).
-    assert!(journal
+    // Connected, then `pending` once the stop dropped its connection, never failed (an
+    // interrupted call is no failure).
+    let statuses: Vec<&Value> = journal
         .iter()
         .filter(|e| e.kind.starts_with("mcp."))
-        .all(|e| e.kind == "mcp.status" && e.payload["status"] == "connected"));
+        .map(|e| {
+            assert_eq!(e.kind, "mcp.status");
+            &e.payload["status"]
+        })
+        .collect();
+    assert_eq!(statuses, ["connected", "pending"]);
     harness.close_task(task).unwrap();
 }
 

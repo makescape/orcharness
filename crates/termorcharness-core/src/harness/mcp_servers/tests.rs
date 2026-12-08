@@ -2517,6 +2517,100 @@ fn connecting_at_once_answers_needs_auth_or_failed() {
     harness.close_task(task).unwrap();
 }
 
+/// A task attached to the user's remote server `slow` served by `answer`
+/// ([`json_server`]).
+fn slow_task(
+    dir: &Path,
+    task: &str,
+    answer: impl Fn(&Value) -> Value + Send + 'static,
+) -> (Harness, Task) {
+    let (repo, data) = (repo(dir), dir.join("data"));
+    let harness = harness(&data);
+    let url = format!("http://127.0.0.1:{}/mcp", json_server(answer));
+    harness.add_mcp_server("slow", &remote(&url)).unwrap();
+    let mut task = harness.create_task(&repo, task, "HEAD").unwrap();
+    assert!(harness.attach_mcp(&mut task).unwrap());
+    (harness, task)
+}
+
+/// The last `mcp.status` journaled for `task`.
+fn last_mcp_status(harness: &Harness, task: &str) -> Value {
+    let events = harness.journal().task_events(task).unwrap();
+    let last = events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "mcp.status")
+        .unwrap();
+    last.payload["status"].clone()
+}
+
+/// A Stop that lands on the tools listing, once the handshake is over, leaves no
+/// `connected` without a connection: the answer, the status and the journal say
+/// `pending`, and no failure is counted.
+#[test]
+fn a_stop_during_the_catalog_leaves_the_server_pending() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (harness, mut task) = slow_task(dir.path(), "mcp-catalog-stop", |message| {
+        match message["method"].as_str() {
+            Some("tools/list") => {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                json!({ "tools": [] })
+            }
+            _ => json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
+        }
+    });
+    let control = task.turn_control();
+    let accepted = control.interruptions();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        control.interrupt();
+    });
+    let status = harness
+        .mcp_connect_now(&mut task, Some(accepted), "slow")
+        .unwrap();
+    stopper.join().unwrap();
+    assert_eq!(status, Status::Pending);
+    let statuses = harness.mcp_statuses("mcp-catalog-stop").unwrap();
+    assert_eq!(statuses[0].status, Status::Pending);
+    assert_eq!(last_mcp_status(&harness, "mcp-catalog-stop"), "pending");
+    harness.close_task(task).unwrap();
+}
+
+/// A disconnect that lands while the server connects wins: the connection obtained is
+/// dropped, and the answer, the status and the journal stay `disabled`.
+#[test]
+fn a_disconnect_during_the_connection_wins() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (harness, mut task) = slow_task(dir.path(), "mcp-connect-off", |message| {
+        if message["method"] == "initialize" {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        }
+        match message["method"].as_str() {
+            Some("tools/list") => json!({ "tools": [] }),
+            _ => json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
+        }
+    });
+    let status = std::thread::scope(|scope| {
+        let harness = &harness;
+        scope.spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            harness.mcp_disconnect("mcp-connect-off", "slow").unwrap();
+        });
+        harness.mcp_connect_now(&mut task, None, "slow").unwrap()
+    });
+    assert_eq!(status, Status::Disabled);
+    let statuses = harness.mcp_statuses("mcp-connect-off").unwrap();
+    assert_eq!(statuses[0].status, Status::Disabled);
+    assert_eq!(last_mcp_status(&harness, "mcp-connect-off"), "disabled");
+    harness.close_task(task).unwrap();
+}
+
 /// The listing and the probe say where a user's server stands outside a task: off is
 /// `disabled`; a server that answers 401 with no credential to send is `needs_auth`,
 /// and nothing logs in by itself.

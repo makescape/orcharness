@@ -1071,8 +1071,13 @@ fn a_stop_ends_a_hung_stdio_call_at_once_and_the_next_call_reconnects() {
     let called = hub.call("fake", "echo", json!({}), &|| false).unwrap();
     assert_eq!(called["content"][0]["text"], "echoed");
     assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 2);
-    // Connected twice, no failure in between: an interruption is none.
-    assert_eq!(statuses(&mut hub), ["connected"], "no failure journaled");
+    // Connected twice, no failure in between: an interruption is none. Its connection
+    // gone, the server is `pending` until the next call connects it.
+    assert_eq!(
+        statuses(&mut hub),
+        ["connected", "pending", "connected"],
+        "no failure journaled"
+    );
 }
 
 /// A Stop while a stdio server is still in its handshake ends `mcp.tools` at once,
