@@ -29,6 +29,16 @@ impl Harness {
             let (output, images) = self.run_code(task, &id, &code, messages, engine)?;
             return Ok((ToolResult::Completed { id, output, images }, None));
         }
+        // OpenCode's resource tools run as `tools[server].resources()` and `.read(uri)`.
+        let resource_tools = [
+            super::super::mcp_servers::LIST_RESOURCES_TOOL,
+            super::super::mcp_servers::READ_RESOURCE_TOOL,
+        ];
+        if task.native_resources && resource_tools.contains(&name.as_str()) {
+            let code = super::super::mcp_servers::native_resource_cell(&name, &input);
+            let (output, images) = self.run_code(task, &id, &code, messages, engine)?;
+            return Ok((ToolResult::Completed { id, output, images }, None));
+        }
         let request = PermissionRequest {
             kind: RequestKind::Tool,
             name: name.clone(),

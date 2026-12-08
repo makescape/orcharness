@@ -386,6 +386,29 @@ impl TurnHandler<'_> {
                 }
                 Ok(listing.into())
             }
+            "mcp.resources" => {
+                let hub = self.mcp.as_deref_mut().ok_or(NO_MCP)?;
+                let server = params
+                    .get("server")
+                    .and_then(Value::as_str)
+                    .ok_or("missing `server` parameter")?;
+                let listing = hub.resources(server, stopped);
+                self.record_mcp_events();
+                Ok(listing?.into())
+            }
+            "mcp.read" => {
+                let hub = self.mcp.as_deref_mut().ok_or(NO_MCP)?;
+                let field = |name: &str| {
+                    params
+                        .get(name)
+                        .and_then(Value::as_str)
+                        .ok_or(format!("missing `{name}` parameter"))
+                };
+                let value = hub.read_resource(field("server")?, field("uri")?, stopped);
+                self.record_mcp_events();
+                // Masked, bounded and summarized once its taint is known (`resource_reply`).
+                Ok(value?.into())
+            }
             "mcp.call" => {
                 let hub = self.mcp.as_deref_mut().ok_or(NO_MCP)?;
                 let field = |name: &str| {
@@ -420,6 +443,25 @@ impl TurnHandler<'_> {
             }
             _ => Err(format!("unknown host method: {method}")),
         }
+    }
+}
+
+impl TurnHandler<'_> {
+    /// A resource read as the kernel and the journal get it, as a web page is: masked whole
+    /// first (the task's secrets and the journal's redaction, on the server's real text, so
+    /// a private key keeps its line breaks and no cut splits a secret), then refused when
+    /// it would not fit the kernel's frame, then summarized for the journal.
+    fn resource_reply(&self, mut reply: Reply) -> Result<Reply, String> {
+        self.secrets.values().sanitize_value(&mut reply.value);
+        let bytes = serde_json::to_vec(&reply.value).map_or(0, |bytes| bytes.len());
+        let limit = termorcharness_protocol::MAX_FRAME_BYTES - 1024;
+        if bytes > limit {
+            return Err(format!(
+                "MCP resource of {bytes} bytes exceeds the kernel frame limit ({limit} bytes): it cannot reach the cell"
+            ));
+        }
+        reply.journal = Some(termorcharness_mcp::resource_summary(&reply.value));
+        Ok(reply)
     }
 }
 
@@ -548,6 +590,18 @@ impl TurnHandler<'_> {
             "image.show" => show_params_summary(params),
             _ => params.clone(),
         };
+        // A resource's server and URI reach its card, its rule's resource and the journal:
+        // one that could hide or rewrite a line there is refused before any of them.
+        if method == "mcp.read" {
+            for field in ["server", "uri"] {
+                let text = params[field].as_str().unwrap_or_default();
+                if termorcharness_mcp::redact::printable(text) != text.replace('\\', "\\\\") {
+                    return Err(format!(
+                        "MCP resource refused: its {field} holds a control, format or line-separator character"
+                    ));
+                }
+            }
+        }
         // The output that came before the call is published before it. A secret
         // file the cell wrote is masked from the call and its card, and the
         // value `termorcharness.write_file` writes is known before the call is journaled.
@@ -732,6 +786,28 @@ impl TurnHandler<'_> {
                 },
                 project_rule,
             )
+        } else if method == "mcp.read" {
+            // As OpenCode asks it: its own action, the resource `<server>:<uri>`; a grant
+            // covers that resource alone.
+            let (server, uri) = (
+                params["server"].as_str().unwrap_or_default(),
+                params["uri"].as_str().unwrap_or_default(),
+            );
+            let rule = crate::mcp_permissions::resource_matching(self.mcp_rules, server, uri);
+            self.harness.authorize_mcp_call(
+                &self.task_id,
+                self.turn,
+                self.mode,
+                request,
+                super::authorize::McpVerdict {
+                    server: server.to_owned(),
+                    tool: uri.to_owned(),
+                    action: crate::mcp_permissions::READ_RESOURCE.to_owned(),
+                    rule: rule.cloned(),
+                    ambiguous: None,
+                },
+                None,
+            )
         } else {
             self.harness.authorize(
                 &self.task_id,
@@ -776,6 +852,9 @@ impl TurnHandler<'_> {
             for source in result_taint(method, &reply.value, self.secrets.values()) {
                 self.taint(source);
             }
+        }
+        if method == "mcp.read" {
+            result = result.and_then(|reply| self.resource_reply(reply));
         }
         if method == "command.once" {
             if let Ok(reply) = &mut result {

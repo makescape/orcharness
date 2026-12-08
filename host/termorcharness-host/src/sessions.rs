@@ -99,6 +99,8 @@ pub(crate) enum Hold {
     Publish,
     /// Its session goes on with another engine (`harness_send` with `engine`).
     EngineSwitch,
+    /// Its MCP servers' prompts are being read (issue #146).
+    McpPrompt,
 }
 
 impl Hold {
@@ -125,6 +127,9 @@ impl Hold {
             ),
             Self::EngineSwitch => {
                 format!("la tâche {task_id} change de moteur : réessaie dans un instant")
+            }
+            Self::McpPrompt => {
+                format!("la tâche {task_id} lit un prompt MCP : réessaie dans un instant")
             }
         }
     }
@@ -934,6 +939,67 @@ impl HarnessHost {
             .expect("a reserved compaction has an answer")
             .recv()
             .map_err(|_| "la tâche s’est fermée pendant la compaction".to_string())?
+    }
+
+    /// The prompts of the MCP servers of the open task `task_id` (issue #146), read by its
+    /// thread between two turns.
+    pub fn mcp_prompts(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<termorcharness_rpc::mcp::McpPrompt>, String> {
+        use termorcharness_rpc::mcp::{McpPrompt, McpPromptArgument};
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        let mut answer = None;
+        let _held = self.hold(task_id, Hold::McpPrompt, |session| {
+            let session =
+                session.ok_or("les prompts MCP exigent une session ouverte et inactive")?;
+            answer = Some(session.mcp_prompts()?);
+            Ok(())
+        })?;
+        let listed = answer
+            .expect("a reserved prompt listing has an answer")
+            .recv()
+            .map_err(|_| "la tâche s’est fermée pendant la lecture des prompts".to_string())??;
+        Ok(listed
+            .into_iter()
+            .map(|prompt| McpPrompt {
+                server: prompt.server,
+                name: prompt.name,
+                command: prompt.command,
+                description: prompt.description,
+                arguments: prompt
+                    .arguments
+                    .into_iter()
+                    .map(|a| McpPromptArgument {
+                        name: a.name,
+                        description: a.description,
+                        required: a.required,
+                    })
+                    .collect(),
+            })
+            .collect())
+    }
+
+    /// The text of one prompt of `task_id`'s MCP servers, with its arguments.
+    pub(crate) fn mcp_prompt(
+        &self,
+        task_id: &str,
+        ask: crate::session::McpPromptAsk,
+    ) -> Result<String, String> {
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        let mut answer = None;
+        let _held = self.hold(task_id, Hold::McpPrompt, |session| {
+            let session =
+                session.ok_or("les prompts MCP exigent une session ouverte et inactive")?;
+            answer = Some(session.mcp_prompt(ask)?);
+            Ok(())
+        })?;
+        answer
+            .expect("a reserved prompt has an answer")
+            .recv()
+            .map_err(|_| "la tâche s’est fermée pendant la lecture du prompt".to_string())?
     }
 
     fn with_session<T>(&self, task_id: &str, act: impl FnOnce(&Session) -> T) -> Result<T, String> {

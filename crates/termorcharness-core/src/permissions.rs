@@ -471,6 +471,7 @@ pub const READ_ONLY_HOST_METHODS: &[&str] = &[
     "env.info",
     "search.grep",
     "mcp.tools",
+    "mcp.resources",
     "skill.load",
     "image.show",
     "chat.say",
@@ -482,14 +483,17 @@ pub const READ_ONLY_HOST_METHODS: &[&str] = &[
     "goal.block",
 ];
 /// Allowlist: any other method is refused before reaching the policy.
-/// `mcp.call` acts on a server outside the kernel: decided by [`PermissionMode::apply_mcp`].
+/// `mcp.call` and `mcp.read` act on a server outside the kernel: decided by
+/// [`PermissionMode::apply_mcp`].
 /// `secret.call` (the secret broker) sends a credential out: a card of its own, always.
 pub const HOST_METHODS: &[&str] = &[
     "env.info",
     "fs.write",
     "search.grep",
     "mcp.tools",
+    "mcp.resources",
     "mcp.call",
+    "mcp.read",
     "web.fetch",
     "web.search",
     "command.once",

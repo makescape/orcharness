@@ -276,6 +276,8 @@ Plan changes instructions only; Ask is the harness's own "ask for everything", t
 | Auto | runs, no card | runs | card | refused |
 | Full access | runs, no card | runs | card | refused |
 
+A resource read (`mcp.read`, issue #146) follows the same table, with OpenCode's action `opencode_read_mcp_resource`
+and the resource `<server>:<uri>` ([MCP servers](mcp-servers.md#instructions-resources-and-prompts)).
 A refusal of the harness's own policy (`host:mcp.call` set to `deny` in `HarnessConfig::policy`) stands over any
 rule. A server's annotations (`readOnlyHint`) change no decision, as in OpenCode, and
 the server is not reached before the decision. The taint plays no part: an MCP call is no exit any more

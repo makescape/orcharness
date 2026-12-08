@@ -270,6 +270,9 @@ impl Start {
 #[derive(Clone, Default)]
 pub struct TurnControl {
     interrupted: Arc<AtomicBool>,
+    /// How many interruptions were ever raised: a request taken between turns counts
+    /// those after it was accepted ([`Self::interruptions`]), whatever reset came since.
+    interruptions: Arc<std::sync::atomic::AtomicU64>,
     stop: Arc<std::sync::Mutex<Option<String>>>,
     admitted: Arc<std::sync::Mutex<Admitted>>,
     steering: super::Steering,
@@ -344,6 +347,14 @@ impl TurnControl {
     pub fn interrupt(&self) {
         self.interrupted
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.interruptions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The interruptions raised so far ([`Self::interrupt`]): a host takes it when it
+    /// accepts a request, which then ends on any interruption raised after.
+    pub fn interruptions(&self) -> u64 {
+        self.interruptions.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Ends the running turn at its next step, before the engine does: nothing more is
@@ -458,9 +469,17 @@ pub struct Task {
     /// The native tools of servers with `codemode: false` the engine was given, by name:
     /// `(server, tool)` ([`Harness::native_mcp_tools`]).
     pub(super) native_mcp: std::collections::BTreeMap<String, (String, String)>,
+    /// Whether the engine was given OpenCode's two resource tools with them.
+    pub(super) native_resources: bool,
     /// Every server name declared for the task, on or off, read or not, as last read: what
     /// makes an action ambiguous ([`crate::mcp_permissions::ambiguous`]).
     pub(super) mcp_declared: std::collections::BTreeSet<String>,
+    /// Each server's instructions as the engine was last told them, projected
+    /// ([`Harness::note_mcp_instructions`]): told again only when they change.
+    pub(super) mcp_instructed: std::collections::BTreeMap<String, String>,
+    /// The prompt collisions last journaled (`mcp.collision`), as their payloads: one is
+    /// journaled again only once it went and came back, as `mcp.servers` on a change.
+    pub(super) mcp_prompt_collisions: std::collections::BTreeSet<String>,
     /// What may have put a secret in the kernel or the model's context.
     pub(super) taint: super::taint::Taint,
     /// Images already sent to the model in the turn that runs.
@@ -1529,7 +1548,10 @@ impl Harness {
             mcp_journaled: None,
             mcp_rules: Vec::new(),
             native_mcp: Default::default(),
+            native_resources: false,
             mcp_declared: Default::default(),
+            mcp_instructed: Default::default(),
+            mcp_prompt_collisions: Default::default(),
             taint: Default::default(),
             image_budget: Default::default(),
             spend: Default::default(),

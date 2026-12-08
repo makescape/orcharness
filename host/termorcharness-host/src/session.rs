@@ -43,7 +43,23 @@ enum Command {
     Goal,
     /// Another engine for the session, between two turns ([`Session::switch_engine`]).
     SwitchEngine(Box<EngineSwitch>, Sender<Result<(), String>>),
+    /// The prompts of the task's MCP servers, between two turns (issue #146), with the
+    /// task's interruptions when the request was accepted: one raised after ends it.
+    McpPrompts(
+        Option<u64>,
+        Sender<Result<Vec<termorcharness_core::harness::McpPromptView>, String>>,
+    ),
+    /// One of them with its arguments: its joined text.
+    McpPrompt(Option<u64>, McpPromptAsk, Sender<Result<String, String>>),
     Close,
+}
+
+/// A prompt a client asks for ([`Session::mcp_prompt`]): its server, its name as listed,
+/// and its arguments by name.
+pub(crate) struct McpPromptAsk {
+    pub server: String,
+    pub name: String,
+    pub arguments: std::collections::BTreeMap<String, String>,
 }
 
 /// What a message that names another engine asks of the session's thread
@@ -820,6 +836,34 @@ impl Session {
         self.between_turns(Command::Compact)
     }
 
+    /// The prompts of the task's MCP servers, read by its thread between two turns, on
+    /// the task's own connections. A Stop or a close raised once it is accepted (here)
+    /// ends it, even before the thread takes it.
+    pub(crate) fn mcp_prompts(
+        &self,
+    ) -> Result<Receiver<Result<Vec<termorcharness_core::harness::McpPromptView>, String>>, String>
+    {
+        let since = self.accepted_interruptions();
+        self.between_turns(|answer| Command::McpPrompts(since, answer))
+    }
+
+    /// One prompt's text, as [`Self::mcp_prompts`] reads.
+    pub(crate) fn mcp_prompt(
+        &self,
+        ask: McpPromptAsk,
+    ) -> Result<Receiver<Result<String, String>>, String> {
+        let since = self.accepted_interruptions();
+        self.between_turns(|answer| Command::McpPrompt(since, ask, answer))
+    }
+
+    /// The task's interruptions as a request is accepted; `None` before its thread shared
+    /// its control, which then reads them as it takes the request.
+    fn accepted_interruptions(&self) -> Option<u64> {
+        self.turn_control()
+            .as_ref()
+            .map(termorcharness_core::harness::TurnControl::interruptions)
+    }
+
     pub(crate) fn user_shell(
         &self,
         command: String,
@@ -1329,6 +1373,30 @@ fn run(
                     .between_turns = false;
                 shared.end_turn(None);
                 let _ = answer.send(result);
+                continue;
+            }
+            Ok(Command::McpPrompts(since, answer)) => {
+                let listed = harness
+                    .mcp_prompts(&mut task, since)
+                    .map_err(|e| e.to_string());
+                shared
+                    .admission
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .between_turns = false;
+                let _ = answer.send(listed);
+                continue;
+            }
+            Ok(Command::McpPrompt(since, ask, answer)) => {
+                let text = harness
+                    .mcp_prompt(&mut task, since, &ask.server, &ask.name, ask.arguments)
+                    .map_err(|e| e.to_string());
+                shared
+                    .admission
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .between_turns = false;
+                let _ = answer.send(text);
                 continue;
             }
             Ok(Command::Rebase(with_conflicts, answer)) => {

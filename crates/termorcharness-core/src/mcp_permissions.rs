@@ -44,6 +44,13 @@ pub fn tool_name(server: &str, tool: &str) -> String {
     )
 }
 
+/// The command OpenCode registers for the prompt `prompt` of `server`
+/// (`plugin/command.ts`, `mcpCommandName`): both sanitized as [`tool_name`]'s parts,
+/// joined by `:`.
+pub fn prompt_command(server: &str, prompt: &str) -> String {
+    format!("{}:{}", normalized(server), normalized(prompt))
+}
+
 /// A declared server other than `server` whose tools could bear the action of `tool` of
 /// `server` too, decided from the servers' names alone (`declared`: every server
 /// declared for the task, on or off, reachable or not): the action starts with that
@@ -145,6 +152,21 @@ pub fn parse(value: Option<&Value>, source: &str) -> (Vec<McpRule>, Vec<String>)
 /// it, the resource being `"*"`; `None` when none does.
 pub fn matching<'a>(rules: &'a [McpRule], action: &str) -> Option<&'a McpRule> {
     rules.iter().rev().find(|rule| matches(rule, action))
+}
+
+/// The action of reading an MCP resource, OpenCode's own (`tool/plugin/mcp-resource.ts`),
+/// so that a rule written for OpenCode holds here too; its resource is
+/// `<server>:<uri>` ([`resource_matching`]).
+pub const READ_RESOURCE: &str = "opencode_read_mcp_resource";
+
+/// The rule that decides reading `uri` of `server`: the last whose action matches
+/// [`READ_RESOURCE`] and whose resource matches `<server>:<uri>`, as OpenCode asks it.
+pub fn resource_matching<'a>(rules: &'a [McpRule], server: &str, uri: &str) -> Option<&'a McpRule> {
+    let resource = format!("{server}:{uri}");
+    rules
+        .iter()
+        .rev()
+        .find(|rule| wildcard(READ_RESOURCE, &rule.action) && wildcard(&resource, &rule.resource))
 }
 
 /// The rule that decides an [`ambiguous`] `action`: one that narrows applies to every

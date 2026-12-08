@@ -25,6 +25,7 @@ mod codex;
 mod connect;
 mod format;
 mod opencode;
+mod prompts;
 mod user;
 mod view;
 
@@ -40,6 +41,7 @@ pub use opencode::global_files as opencode_mcp_files;
 pub(crate) use opencode::project_permissions as opencode_project_permissions;
 pub(crate) use opencode::project_servers as opencode_project_servers;
 use opencode::Timeout;
+pub use prompts::{McpPromptArgument, McpPromptView};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -77,6 +79,9 @@ const PROJECT_LIMIT: u64 = 256 * 1024;
 const NATIVE_NAME_LIMIT: usize = 64 - "mcp__kernel__".len();
 /// Of a tool's description, what the window shows.
 pub(super) const DESCRIPTION_LIMIT: usize = 300;
+/// Of a server's instructions, the characters of their escaped form the engine's note
+/// keeps (the kernel's bound for a server's error, `MCP_HOST_ERROR_CHARS`).
+const INSTRUCTIONS_CHARS: usize = 4000;
 
 /// One change of the user's file at a time, from any window or machine client.
 static USER_FILE: Mutex<()> = Mutex::new(());
@@ -112,6 +117,50 @@ pub(super) fn native_cell(server: &str, tool: &str, input: &Value) -> String {
         quoted(server),
         quoted(tool),
         quoted(&arguments.to_string())
+    )
+}
+
+/// OpenCode's native tools for MCP resources (`tool/plugin/mcp-resource.ts`), given to the
+/// engine beside the tools of servers with `codemode: false` once one of them announced
+/// resources ([`Harness::native_mcp_tools`]).
+pub(super) const LIST_RESOURCES_TOOL: &str = "list_mcp_resources";
+pub(super) const READ_RESOURCE_TOOL: &str = "read_mcp_resource";
+
+fn resource_tools() -> [crate::engine::ToolSpec; 2] {
+    let server = json!({ "type": "string", "description": "MCP server name as configured." });
+    [
+        crate::engine::ToolSpec {
+            name: LIST_RESOURCES_TOOL.into(),
+            description: "List documents, records, and other data exposed by an MCP server. Use \
+                this when the user refers to something that is not a local file, such as a URI with \
+                a custom scheme, then load a match with read_mcp_resource. Templates are resources \
+                addressed by a parameter such as a record ID; fill in the uriTemplate placeholders \
+                before reading."
+                .into(),
+            input_schema: json!({ "type": "object", "properties": { "server": server },
+                "required": ["server"] }),
+        },
+        crate::engine::ToolSpec {
+            name: READ_RESOURCE_TOOL.into(),
+            description: "Read one MCP resource by server and URI. Not for local files."
+                .into(),
+            input_schema: json!({ "type": "object", "properties": {
+                "server": server,
+                "uri": { "type": "string", "description":
+                    "Exact resource URI from discovery, an expanded uriTemplate, or the user." },
+            }, "required": ["server", "uri"] }),
+        },
+    ]
+}
+
+/// The kernel cell a native resource tool's call runs as: `tools[server].resources()` or
+/// `.read(uri)`, the engine's arguments as a JSON string, its result printed.
+pub(super) fn native_resource_cell(tool: &str, input: &Value) -> String {
+    let quoted = |text: &str| serde_json::to_string(text).unwrap_or_default();
+    format!(
+        "print(_termorcharness_native_resources({}, {}))",
+        quoted(tool),
+        quoted(&input.to_string())
     )
 }
 
@@ -925,6 +974,7 @@ impl Harness {
         task: &mut Task,
     ) -> Result<Vec<crate::engine::ToolSpec>, HarnessError> {
         task.native_mcp.clear();
+        task.native_resources = false;
         let control = &task.turn_control;
         let Some(hub) = task.mcp.as_mut() else {
             return Ok(Vec::new());
@@ -959,12 +1009,20 @@ impl Harness {
         for (kind, payload) in self.shown_mcp_events(&task.id, hub) {
             self.record(&task.id, None, kind, payload)?;
         }
+        // OpenCode's two resource tools, once such a server announced resources.
+        let resources = servers.iter().any(|s| hub.offers(s, "resources"));
         let pairs: Vec<(String, String)> = offered
             .iter()
             .map(|(s, t, _)| (s.clone(), t.clone()))
             .collect();
         let collisions = crate::mcp_permissions::collisions(&pairs);
-        let ours = ["run_code", "propose_plan", crate::engine::DELEGATE_TOOL];
+        let ours = [
+            "run_code",
+            "propose_plan",
+            crate::engine::DELEGATE_TOOL,
+            LIST_RESOURCES_TOOL,
+            READ_RESOURCE_TOOL,
+        ];
         let mut tools: Vec<crate::engine::ToolSpec> = Vec::new();
         let mut collided = Vec::new();
         for (server, name, tool) in offered {
@@ -1002,6 +1060,12 @@ impl Harness {
         for payload in collided {
             self.record(&task.id, None, "mcp.collision", payload)?;
         }
+        if resources {
+            tools.extend(resource_tools());
+            task.native_resources = true;
+        }
+        // Reached now, before the first message: their instructions come with it.
+        self.note_mcp_instructions(task);
         Ok(tools)
     }
 
@@ -1035,14 +1099,43 @@ impl Harness {
     /// has any, which the engine's instructions say. Journaled (`mcp.servers`) when
     /// the list changes; the servers already reached are kept if it does not.
     pub fn attach_mcp(&self, task: &mut Task) -> Result<bool, HarnessError> {
-        self.sync_mcp(task, false)
+        let attached = self.sync_mcp(task, false)?;
+        self.note_mcp_instructions(task);
+        Ok(attached)
     }
 
     /// Before each turn: a server declared, trusted or turned off since reaches the
     /// task from the next message. The engine hears of servers that were not there
     /// when it started, by a note ahead of the message.
     pub fn refresh_mcp(&self, task: &mut Task) -> Result<bool, HarnessError> {
-        self.sync_mcp(task, true)
+        let attached = self.sync_mcp(task, true)?;
+        self.note_mcp_instructions(task);
+        Ok(attached)
+    }
+
+    /// Gives the engine, with its next message, the `instructions` of each server
+    /// connected since it last heard them, or whose instructions changed: under
+    /// [`crate::engine::MCP_SERVER_INSTRUCTIONS`], one line per server, its text quoted
+    /// and bounded ([`shown::quoted`], [`INSTRUCTIONS_CHARS`]), as OpenCode adds them to
+    /// its session's context. A server connects on its first use, so its instructions
+    /// come with the message after it; one never used, failed or turned off gives none.
+    pub(super) fn note_mcp_instructions(&self, task: &mut Task) {
+        let Some(hub) = task.mcp.as_mut() else {
+            return;
+        };
+        let values = self.secret_values(&task.id);
+        let mut lines = Vec::new();
+        for (server, text) in hub.instructions() {
+            let shown = shown::quoted(&text, values.as_deref(), INSTRUCTIONS_CHARS);
+            if task.mcp_instructed.get(&server) != Some(&shown) {
+                lines.push(format!("- {}: {shown}", shown::identifier(&server)));
+                task.mcp_instructed.insert(server, shown);
+            }
+        }
+        if !lines.is_empty() {
+            let head = crate::engine::MCP_SERVER_INSTRUCTIONS;
+            task.add_note(format!("{head}\n{}", lines.join("\n")));
+        }
     }
 
     fn sync_mcp(&self, task: &mut Task, started: bool) -> Result<bool, HarnessError> {

@@ -217,6 +217,10 @@ fn contract() -> String {
     declare::<mcp::McpLoginState>(&cfg, &mut out);
     declare::<mcp::McpLogin>(&cfg, &mut out);
     declare::<mcp::McpLogout>(&cfg, &mut out);
+    declare::<mcp::McpPromptCall>(&cfg, &mut out);
+    declare::<mcp::McpPromptArgument>(&cfg, &mut out);
+    declare::<mcp::McpPrompt>(&cfg, &mut out);
+    declare::<mcp::McpPromptText>(&cfg, &mut out);
 
     section(&mut out, "providers");
     declare::<providers::AuthMethod>(&cfg, &mut out);
