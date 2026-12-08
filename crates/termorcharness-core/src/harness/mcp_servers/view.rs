@@ -7,7 +7,7 @@ use crate::harness::shown;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use termorcharness_mcp::Protocol;
+use termorcharness_mcp::{Protocol, Status};
 
 /// Values for `${VAR}`: the machine's, or fixed ones (tests). Never printed.
 #[derive(Clone, Default)]
@@ -82,6 +82,9 @@ pub struct McpServerView {
     pub oauth: Option<Value>,
     /// A declaration that does not read: never reached.
     pub error: Option<String>,
+    /// Outside a task nothing is connected: `disabled` when off, `failed` when it does
+    /// not read, else `pending`. A task's own are `harness_mcp_statuses`.
+    pub status: Status,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -165,6 +168,8 @@ pub struct McpProbe {
     pub source: String,
     pub file: Option<String>,
     pub tools: Vec<McpTool>,
+    /// Where the probe left it: `connected`, `failed`, `needs_auth`, `disabled`.
+    pub status: Status,
     pub error: Option<String>,
 }
 
@@ -195,6 +200,7 @@ pub(super) fn view(
         protocol: None,
         oauth: None,
         error: None,
+        status: Status::Pending,
     };
     match read {
         Ok(entry) => {
@@ -219,6 +225,13 @@ pub(super) fn view(
         }
         Err(error) => view.error = Some(error.to_owned()),
     }
+    view.status = match (&view.error, view.disabled) {
+        (Some(error), _) => Status::Failed {
+            error: error.clone(),
+        },
+        (None, true) => Status::Disabled,
+        (None, false) => Status::Pending,
+    };
     view.shown()
 }
 
@@ -237,6 +250,9 @@ impl McpServerView {
             .flatten()
         {
             *text = shown::text(text);
+        }
+        if let Status::Failed { error } = &mut self.status {
+            *error = shown::text(error);
         }
         all(&mut self.headers);
         all(&mut self.env);

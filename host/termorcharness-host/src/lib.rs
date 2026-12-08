@@ -211,6 +211,10 @@ impl HarnessHost {
         config.secret_store = Some(Arc::new(secret_identities::VaultStore(
             providers::vault::Vault::for_machine(&data_dir),
         )));
+        // Remote MCP servers' OAuth credentials, in the same vault.
+        config.mcp_credentials = Some(Arc::new(mcp::McpVault(
+            providers::vault::Vault::for_machine(&data_dir),
+        )));
         let harness =
             Harness::open(config, approver.clone(), hub.clone()).map_err(|e| e.to_string())?;
         // Preseeded termorcharness configuration now has its journal; claim it only after

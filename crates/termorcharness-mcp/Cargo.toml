@@ -14,6 +14,11 @@ serde_json.workspace = true
 # Unicode's general category Mark (`\p{M}`) for `redact::printable`: already a workspace
 # dependency, no new crate.
 regex.workspace = true
+# OAuth of remote servers (PKCE S256, base64url, form and query encoding): already
+# workspace dependencies, no new crate. Random bytes come from rustls's ring provider.
+base64.workspace = true
+sha2.workspace = true
+url.workspace = true
 
 # Stops the whole process group of a stdio server.
 [target.'cfg(unix)'.dependencies]

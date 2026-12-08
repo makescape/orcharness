@@ -93,7 +93,7 @@ impl From<Value> for Reply {
 }
 
 impl TurnHandler<'_> {
-    /// Restarts and disablings of stdio MCP servers (`mcp.restarted`, `mcp.disabled`).
+    /// Changes of status of MCP servers (`mcp.status`: connected, failed, needs_auth…).
     fn record_mcp_events(&mut self) {
         let events = self
             .mcp

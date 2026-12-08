@@ -44,10 +44,18 @@ pub struct ServerSpec {
     pub timeouts: PhaseTimeouts,
     /// OpenCode's `codemode`, carried for step 3; nothing reads it yet.
     pub codemode: Option<bool>,
-    /// OpenCode's `protocol`, carried for step 4; nothing reads it yet.
+    /// OpenCode's `protocol`: the revision negotiated with the server (`crate::protocol`);
+    /// `None` is `auto`.
     pub protocol: Option<Protocol>,
-    /// OpenCode's `oauth` of a remote server, carried for step 4; nothing reads it yet.
+    /// OpenCode's `oauth` of a remote server (`crate::oauth`): `None` logs in with the
+    /// discovered defaults, `Off` never sends or asks for a credential.
     pub oauth: Option<OAuth>,
+    /// Who declared it, for its OAuth credential: the vault reference covers it, so a
+    /// project's server never reads the credential of a user's server of the same name
+    /// and URL, nor the reverse ([`crate::credential_reference`]). `user` for the
+    /// user's own files, `project:<path>` for a trusted project's, `system` for a
+    /// package's; `cli` until the harness says (`--mcp`, a driver).
+    pub credential_scope: String,
 }
 
 /// Bounds a server sets for itself, each phase on its own (OpenCode's `timeout`).
@@ -122,13 +130,16 @@ impl std::fmt::Debug for ServerSpec {
 const SYNTAX: &str = "nom=sse:URL, nom=http:URL ou nom=stdio:[\"commande\",\"argument\"]";
 
 /// Header names the client sets itself: a declaration may not replace them.
-const RESERVED_HEADERS: [&str; 6] = [
+const RESERVED_HEADERS: [&str; 9] = [
     "host",
     "content-length",
     "connection",
     "transfer-encoding",
     "content-type",
     "mcp-session-id",
+    "mcp-protocol-version",
+    "mcp-method",
+    "mcp-name",
 ];
 
 /// A server's name: what `termorcharness.mcp(server, …)` and the journal call it.
@@ -189,6 +200,7 @@ impl ServerSpec {
             codemode: None,
             protocol: None,
             oauth: None,
+            credential_scope: "cli".into(),
         })
     }
 
@@ -227,6 +239,7 @@ impl ServerSpec {
             codemode: None,
             protocol: None,
             oauth: None,
+            credential_scope: "cli".into(),
         })
     }
 

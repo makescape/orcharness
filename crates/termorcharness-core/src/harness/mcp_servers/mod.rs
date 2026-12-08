@@ -20,6 +20,7 @@
 //! checked by the policy (a card by default) and journaled. Values of variables
 //! are secrets: neither the journal nor the window ever gets one.
 mod codex;
+mod connect;
 mod format;
 mod opencode;
 mod user;
@@ -29,6 +30,8 @@ use super::fs::read_beneath;
 use super::trust::{mcp_server_digest, sha256, DeclarationKind};
 use super::{Harness, HarnessError, RulesFor, Task};
 use crate::harness::shown;
+pub(crate) use connect::McpRuntime;
+pub use connect::{McpLoginView, McpServerStatus};
 use format::Entry;
 pub use opencode::global_files as opencode_mcp_files;
 pub(crate) use opencode::project_servers as opencode_project_servers;
@@ -37,7 +40,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use termorcharness_mcp::{Hub, ServerSpec, Timeouts};
+use termorcharness_mcp::{Hub, ServerSpec, Status, Timeouts};
 pub use user::{native_mcp_files, NativeMcp};
 use view::{tool, variables_of, view, McpTimeoutView};
 pub use view::{
@@ -436,11 +439,9 @@ impl Harness {
         Ok(())
     }
 
-    /// Reaches one of the user's servers outside any task, as a session would (its
-    /// variables, its startup and catalog bounds, its own over the global ones), and
-    /// lists its tools: of the user's file, else of OpenCode's global files. With no
-    /// task, a stdio server works in the user's home.
-    pub fn probe_mcp_server(&self, name: &str) -> Result<McpProbe, HarnessError> {
+    /// One of the user's servers as declared (the user's file's, else OpenCode's), the
+    /// global bounds under its own: its source, its file, and its entry.
+    fn user_entry(&self, name: &str) -> Result<(String, Option<String>, Entry), HarnessError> {
         let level = self.user_level();
         if let Some((_, _, error)) = level.errors.iter().find(|(source, _, _)| *source == "user") {
             return Err(HarnessError::Mcp(error.clone()));
@@ -452,42 +453,94 @@ impl Harness {
             .find(|d| d.name == name)
             .ok_or_else(|| HarnessError::Mcp(format!("pas de serveur {name}")))?;
         let mut entry = declared.entry.clone().map_err(HarnessError::Mcp)?;
+        entry.timeout = level.timeout.then(entry.timeout);
+        Ok((declared.source.clone(), declared.file.clone(), entry))
+    }
+
+    /// One of the user's servers, built with this machine's variables.
+    pub(super) fn user_server(&self, name: &str) -> Result<ServerSpec, HarnessError> {
+        let (_, _, entry) = self.user_entry(name)?;
+        let found = self.config.mcp_variables.lookup(&entry.variables());
+        let mut spec = entry.resolve(&found).map_err(HarnessError::Mcp)?;
+        spec.credential_scope = USER_SCOPE.into();
+        Ok(spec)
+    }
+
+    /// Reaches one of the user's servers outside any task, as a session would (its
+    /// variables, its startup and catalog bounds, its own over the global ones, its OAuth
+    /// credential), and lists its tools: of the user's file, else of OpenCode's global
+    /// files. With no task, a stdio server works in the user's home.
+    pub fn probe_mcp_server(&self, name: &str) -> Result<McpProbe, HarnessError> {
+        let (source, file, entry) = self.user_entry(name)?;
         // A server's error may quote its stderr or a body: shown on one line.
-        let probe = |tools: Vec<McpTool>, error: Option<String>| McpProbe {
-            name: name.to_owned(),
-            source: declared.source.clone(),
-            file: declared.file.as_deref().map(shown::text),
-            tools,
-            error: error.as_deref().map(shown::text),
+        let probe = |tools: Vec<McpTool>, status: Status| {
+            let error = match &status {
+                Status::Failed { error } | Status::NeedsAuth { error } => Some(shown::text(error)),
+                Status::Disabled => Some("serveur coupé".to_owned()),
+                _ => None,
+            };
+            McpProbe {
+                name: name.to_owned(),
+                source: source.clone(),
+                file: file.as_deref().map(shown::text),
+                tools,
+                status: connect::projected(status),
+                error,
+            }
         };
         if entry.disabled {
-            return Ok(probe(Vec::new(), Some("serveur coupé".into())));
+            return Ok(probe(Vec::new(), Status::Disabled));
         }
-        entry.timeout = level.timeout.then(entry.timeout);
         let found = self.config.mcp_variables.lookup(&entry.variables());
         let spec = match entry.resolve(&found) {
-            Ok(spec) => spec,
-            Err(error) => return Ok(probe(Vec::new(), Some(error))),
+            Ok(mut spec) => {
+                spec.credential_scope = USER_SCOPE.into();
+                spec
+            }
+            Err(error) => return Ok(probe(Vec::new(), Status::Failed { error })),
         };
-        let mut hub = self.hub(vec![spec], termorcharness_platform::home_dir());
-        Ok(match hub.tools(Some(name), &|| false) {
+        let mut hub = self.hub(vec![spec], termorcharness_platform::home_dir(), None);
+        let listed = hub.tools(Some(name), &|| false);
+        let status = hub.controls().status(name).unwrap_or(Status::Pending);
+        Ok(match listed {
             Ok(listing) => probe(
                 listing[name]
                     .as_array()
                     .map(|tools| tools.iter().map(tool).collect())
                     .unwrap_or_default(),
-                None,
+                status,
             ),
-            Err(error) => probe(Vec::new(), Some(error)),
+            Err(error) => probe(
+                Vec::new(),
+                match status {
+                    Status::Connected | Status::Pending => Status::Failed { error },
+                    other => other,
+                },
+            ),
         })
     }
 
     /// A hub whose stdio servers work in `folder` (a task's worktree), each phase
-    /// within its default bound ([`Timeouts`]).
-    pub(super) fn hub(&self, servers: Vec<ServerSpec>, folder: Option<PathBuf>) -> Hub {
-        Hub::new(servers, Timeouts::default())
+    /// within its default bound ([`Timeouts`]), its remote servers' credentials in the
+    /// machine's vault. Of `task`: its id goes with each tool call, and a client reaches
+    /// its statuses and switches ([`McpRuntime`]).
+    pub(super) fn hub(
+        &self,
+        servers: Vec<ServerSpec>,
+        folder: Option<PathBuf>,
+        task: Option<&str>,
+    ) -> Hub {
+        let mut hub = Hub::new(servers, Timeouts::default())
             .with_tls(self.config.mcp_tls.clone())
-            .with_launcher(crate::mcp::stdio_launcher(folder))
+            .with_launcher(crate::mcp::stdio_launcher(folder));
+        if let Some(store) = &self.config.mcp_credentials {
+            hub = hub.with_credentials(store.clone());
+        }
+        if let Some(task) = task {
+            hub = hub.with_session(task);
+            self.mcp.register(task, &hub.controls());
+        }
+        hub
     }
 
     /// The servers `task` may reach now, each source replacing a lower one's server of
@@ -633,7 +686,10 @@ impl Harness {
         let mut servers: Vec<Found> = Vec::new();
         for (source, file, entry) in entries {
             match entry.resolve(&values) {
-                Ok(spec) => servers.push(Found { source, file, spec }),
+                Ok(mut spec) => {
+                    spec.credential_scope = credential_scope(&source, task);
+                    servers.push(Found { source, file, spec })
+                }
                 Err(reason) => skip(&entry.name, &source, reason),
             }
         }
@@ -661,16 +717,22 @@ impl Harness {
         }
         let mut all: Vec<ServerSpec> = task.mcp.as_ref().map_or(&[][..], Hub::servers).to_vec();
         all.retain(|kept| !servers.iter().any(|added| added.name == kept.name));
-        let shown: Vec<Value> = servers
+        let added: Vec<String> = servers.iter().map(|s| s.name.clone()).collect();
+        all.extend(servers);
+        let hub = self.hub(all, Some(task.worktree.path.clone()), Some(&task.id));
+        let statuses = hub.controls();
+        let shown: Vec<Value> = hub
+            .servers()
             .iter()
+            .filter(|spec| added.contains(&spec.name))
             .map(|spec| {
                 let mut view = spec.journal();
                 view["source"] = json!("driver");
+                with_status(&mut view, Some(&statuses), &spec.name);
                 view
             })
             .collect();
-        all.extend(servers);
-        task.mcp = Some(self.hub(all, Some(task.worktree.path.clone())));
+        task.mcp = Some(hub);
         let mut payload = json!({ "servers": shown, "skipped": [] });
         // A server's name is an identifier, kept as it is ([`shown::identifier`]).
         let values = self.secret_values(&task.id);
@@ -707,8 +769,8 @@ impl Harness {
         let current = task.mcp.as_ref().map_or(&[][..], Hub::servers);
         if current != servers.as_slice() {
             let had = task.mcp.is_some();
-            task.mcp =
-                (!servers.is_empty()).then(|| self.hub(servers, Some(task.worktree.path.clone())));
+            let folder = Some(task.worktree.path.clone());
+            task.mcp = (!servers.is_empty()).then(|| self.hub(servers, folder, Some(&task.id)));
             if started && !had && task.mcp.is_some() {
                 let note = crate::engine::MCP_INSTRUCTIONS;
                 task.note = Some(match task.note.take() {
@@ -717,6 +779,7 @@ impl Harness {
                 });
             }
         }
+        let statuses = task.mcp.as_ref().map(Hub::controls);
         let shown: Vec<Value> = found
             .iter()
             .map(|f| {
@@ -725,6 +788,7 @@ impl Harness {
                 if let Some(file) = &f.file {
                     view["file"] = json!(file);
                 }
+                with_status(&mut view, statuses.as_ref(), &f.spec.name);
                 view
             })
             .collect();
@@ -744,6 +808,33 @@ impl Harness {
             task.mcp_journaled = Some(payload);
         }
         Ok(task.mcp.is_some())
+    }
+}
+
+/// The OAuth credential scope of every server of the user's own files (agents', OpenCode's,
+/// termorcharness's): one account per name and URL for all of them.
+const USER_SCOPE: &str = "user";
+
+/// Who declared a server of `source` for `task`, for its OAuth credential
+/// ([`ServerSpec::credential_scope`]): the user, the trusted project (by its folder), or
+/// a package. A project's server never reads a user's credential, nor the reverse.
+fn credential_scope(source: &str, task: &Task) -> String {
+    match source {
+        "claude" | "codex" | "opencode" | "user" => USER_SCOPE.into(),
+        "system" => "system".into(),
+        _ => {
+            let project = super::trust::project_of(&task.worktree)
+                .unwrap_or_else(|_| task.worktree.path.clone());
+            format!("project:{}", project.display())
+        }
+    }
+}
+
+/// `view` with the status its hub gives `name` (`connected`, `pending`, `failed`…),
+/// projected with the rest of the payload.
+fn with_status(view: &mut Value, controls: Option<&termorcharness_mcp::Controls>, name: &str) {
+    if let Some(status) = controls.and_then(|c| c.status(name)) {
+        view["status"] = status.view();
     }
 }
 

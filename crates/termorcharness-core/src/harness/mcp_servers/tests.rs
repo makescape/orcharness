@@ -132,6 +132,7 @@ fn user_and_trusted_project_servers_reach_the_task_in_that_order() {
         .collect();
     assert_eq!(lists.len(), 4, "{lists:?}");
     assert_eq!(lists[0]["servers"][0]["source"], "user");
+    assert_eq!(lists[0]["servers"][0]["status"]["status"], "pending");
     assert_eq!(lists[0]["servers"][0]["headers"], json!(["Authorization"]));
     assert_eq!(lists[1]["servers"][0]["source"], ".mcp.json");
     assert_eq!(lists[3]["servers"], json!([]));
@@ -1507,7 +1508,7 @@ const TABBED: &str = "tab\tsecret-0123456789";
 
 /// Every masking runs on the text as written, before the escaping: a private key (its
 /// real line breaks) and a known secret holding a tab, in a server's arguments and on
-/// its stderr, never reach the journal (`mcp.servers`, `host.result`, `mcp.restarted`),
+/// its stderr, never reach the journal (`mcp.servers`, `host.result`, `mcp.status`),
 /// the listing or the probe.
 #[cfg(unix)]
 #[test]
@@ -1537,7 +1538,7 @@ fn a_private_key_or_a_secret_with_a_tab_is_masked_before_it_is_escaped() {
     harness.run_turn(&mut task, "MCP", &mut engine).unwrap();
     let events = harness.journal().task_events("mcp-masked").unwrap();
     assert!(
-        events.iter().any(|e| e.kind == "mcp.restarted"),
+        events.iter().any(|e| e.kind == "mcp.status"),
         "the stderr path ran: {:?}",
         events.iter().map(|e| &e.kind).collect::<Vec<_>>()
     );
@@ -1589,4 +1590,94 @@ fn a_name_like_a_secret_is_listed_as_it_is_and_managed_by_it() {
     assert!(harness.mcp_settings(&[]).unwrap().servers[0].disabled);
     harness.remove_mcp_server(&listed).unwrap();
     assert!(harness.mcp_settings(&[]).unwrap().servers.is_empty());
+}
+
+/// A task's hub is reachable by its id while it lives: its statuses, a server turned
+/// off (no call reaches it) and on again; gone with the hub.
+#[test]
+fn a_task_s_servers_are_switched_by_its_id_while_its_hub_lives() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = harness(&dir.path().join("data"));
+    let port = echo_server();
+    let spec = ServerSpec::remote(
+        "echo",
+        termorcharness_mcp::TransportKind::StreamableHttp,
+        &format!("http://127.0.0.1:{port}/mcp"),
+    )
+    .unwrap();
+    let mut hub = harness.hub(vec![spec], None, Some("desk-mcp"));
+    let names = |harness: &Harness| -> Vec<String> {
+        harness
+            .mcp_statuses("desk-mcp")
+            .unwrap()
+            .iter()
+            .map(|s| format!("{}={}", s.name, s.status.view()["status"].as_str().unwrap()))
+            .collect()
+    };
+    assert_eq!(names(&harness), ["echo=pending"]);
+    hub.call("echo", "echo", json!({}), &|| false).unwrap();
+    assert_eq!(names(&harness), ["echo=connected"]);
+    assert_eq!(
+        harness.mcp_disconnect("desk-mcp", "echo").unwrap(),
+        Status::Disabled
+    );
+    let refused = hub.call("echo", "echo", json!({}), &|| false).unwrap_err();
+    assert!(refused.contains("coupé"), "{refused}");
+    assert_eq!(
+        harness.mcp_connect("desk-mcp", "echo").unwrap(),
+        Status::Pending
+    );
+    hub.call("echo", "echo", json!({}), &|| false).unwrap();
+    assert!(harness.mcp_connect("desk-mcp", "absent").is_err());
+    drop(hub);
+    assert!(harness.mcp_statuses("desk-mcp").is_err());
+}
+
+/// The listing and the probe say where a user's server stands outside a task: off is
+/// `disabled`; a server that answers 401 with no credential to send is `needs_auth`,
+/// and nothing logs in by itself.
+#[test]
+fn the_listing_and_the_probe_carry_a_status() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let Ok(mut socket) = socket else { break };
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            let _ = write!(
+                socket,
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"
+            );
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let harness = harness(&dir.path().join("data"));
+    let locked = remote(&format!("http://127.0.0.1:{port}/mcp"));
+    harness.add_mcp_server("locked", &locked).unwrap();
+    harness
+        .add_mcp_server("off", &remote("https://h.example/mcp"))
+        .unwrap();
+    harness.enable_mcp_server("off", false).unwrap();
+    let listed = harness.mcp_settings(&[]).unwrap();
+    let status = |name: &str| {
+        let server = listed.servers.iter().find(|s| s.name == name).unwrap();
+        server.status.clone()
+    };
+    assert_eq!(status("off"), Status::Disabled);
+    assert_eq!(status("locked"), Status::Pending);
+    assert_eq!(
+        harness.probe_mcp_server("off").unwrap().status,
+        Status::Disabled
+    );
+    let probe = harness.probe_mcp_server("locked").unwrap();
+    assert!(
+        matches!(&probe.status, Status::NeedsAuth { error } if error.contains("401")),
+        "{:?}",
+        probe.status
+    );
 }

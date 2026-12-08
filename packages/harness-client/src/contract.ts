@@ -22,7 +22,7 @@ export type Event<T> = { event: T, };
 // ---------- methods ----------
 
 /** A method of the harness (`METHODS`), served by `harness_call`, `termorcharnessd` and `termorcharness-server`. */
-export type HarnessMethod = "harness_factory_reset" | "harness_system_import" | "harness_systems" | "harness_system_inspect" | "harness_system_revoke" | "harness_status" | "harness_kernels" | "harness_activity" | "harness_usage_summary" | "harness_engines" | "harness_driver_enable" | "harness_provider_instances" | "harness_provider_instance_add" | "harness_provider_instance_update" | "harness_provider_instance_remove" | "harness_models" | "harness_model_catalog" | "harness_session_folder" | "harness_browse" | "harness_folder_kind" | "harness_catalog" | "harness_transcript" | "harness_sessions" | "harness_changes" | "harness_read_file" | "harness_list_dir" | "harness_journal" | "harness_card_payload" | "harness_project_rules" | "harness_project_rule_revoke" | "harness_start" | "harness_prepare" | "harness_resume" | "harness_send" | "harness_steer" | "harness_user_shell" | "harness_wake_set" | "harness_goal_set" | "harness_goal_control" | "harness_goal_get" | "harness_plan_control" | "harness_plan_state" | "harness_interrupt" | "harness_interrupt_agent" | "harness_stop" | "harness_close" | "harness_delete" | "harness_answer" | "harness_answer_question" | "harness_apply_changes" | "harness_restore_checkpoint" | "harness_undo_turn" | "harness_redo_turn" | "harness_compact" | "harness_session_title_set" | "harness_session_archive_set" | "harness_fork_task" | "harness_account" | "harness_install_codex" | "harness_install_cancel" | "harness_login" | "harness_login_url" | "harness_login_device_code" | "harness_login_code" | "harness_login_cancel" | "harness_logout" | "harness_engine_accounts" | "harness_engine_account_add" | "harness_engine_account_rename" | "harness_engine_account_remove" | "harness_engine_install" | "harness_engine_login_terminal" | "harness_engine_sign_out" | "harness_engine_maintenance" | "harness_engine_runtime_remove" | "harness_project_trust" | "harness_trust_project" | "harness_distrust_project" | "harness_trusted_projects" | "harness_mcp_servers" | "harness_mcp_add" | "harness_mcp_remove" | "harness_mcp_enable" | "harness_mcp_probe" | "harness_engine_update" | "harness_engine_places" | "harness_set_engine_limit" | "harness_flags" | "harness_flag_set" | "harness_secret_identities" | "harness_secret_identities_save" | "harness_secret_value_set" | "harness_secret_value_remove" | "harness_provider_endpoint_add" | "harness_publish_changes" | "harness_rebase_task";
+export type HarnessMethod = "harness_factory_reset" | "harness_system_import" | "harness_systems" | "harness_system_inspect" | "harness_system_revoke" | "harness_status" | "harness_kernels" | "harness_activity" | "harness_usage_summary" | "harness_engines" | "harness_driver_enable" | "harness_provider_instances" | "harness_provider_instance_add" | "harness_provider_instance_update" | "harness_provider_instance_remove" | "harness_models" | "harness_model_catalog" | "harness_session_folder" | "harness_browse" | "harness_folder_kind" | "harness_catalog" | "harness_transcript" | "harness_sessions" | "harness_changes" | "harness_read_file" | "harness_list_dir" | "harness_journal" | "harness_card_payload" | "harness_project_rules" | "harness_project_rule_revoke" | "harness_start" | "harness_prepare" | "harness_resume" | "harness_send" | "harness_steer" | "harness_user_shell" | "harness_wake_set" | "harness_goal_set" | "harness_goal_control" | "harness_goal_get" | "harness_plan_control" | "harness_plan_state" | "harness_interrupt" | "harness_interrupt_agent" | "harness_stop" | "harness_close" | "harness_delete" | "harness_answer" | "harness_answer_question" | "harness_apply_changes" | "harness_restore_checkpoint" | "harness_undo_turn" | "harness_redo_turn" | "harness_compact" | "harness_session_title_set" | "harness_session_archive_set" | "harness_fork_task" | "harness_account" | "harness_install_codex" | "harness_install_cancel" | "harness_login" | "harness_login_url" | "harness_login_device_code" | "harness_login_code" | "harness_login_cancel" | "harness_logout" | "harness_engine_accounts" | "harness_engine_account_add" | "harness_engine_account_rename" | "harness_engine_account_remove" | "harness_engine_install" | "harness_engine_login_terminal" | "harness_engine_sign_out" | "harness_engine_maintenance" | "harness_engine_runtime_remove" | "harness_project_trust" | "harness_trust_project" | "harness_distrust_project" | "harness_trusted_projects" | "harness_mcp_servers" | "harness_mcp_add" | "harness_mcp_remove" | "harness_mcp_enable" | "harness_mcp_probe" | "harness_mcp_statuses" | "harness_mcp_connect" | "harness_mcp_disconnect" | "harness_mcp_login" | "harness_mcp_login_status" | "harness_mcp_login_paste" | "harness_mcp_login_cancel" | "harness_mcp_logout" | "harness_engine_update" | "harness_engine_places" | "harness_set_engine_limit" | "harness_flags" | "harness_flag_set" | "harness_secret_identities" | "harness_secret_identities_save" | "harness_secret_value_set" | "harness_secret_value_remove" | "harness_provider_endpoint_add" | "harness_publish_changes" | "harness_rebase_task";
 
 /** Served by the connection or the daemon itself, never by `harness_call`. */
 export type ConnectionMethod = "subscribe" | "server_version" | "server_shutdown";
@@ -636,6 +636,72 @@ export type RebaseCall = { taskId: string,
  * Lay a conflict out in the task's folder (markers) instead of changing nothing.
  */
 withConflicts: boolean, };
+
+// ---------- mcp ----------
+
+/**
+ * `harness_mcp_login`, `harness_mcp_logout`: a server of the task `taskId` when given,
+ * else one of the user's (its file's, else OpenCode's).
+ */
+export type McpServerRef = { name: string, taskId?: string | null, };
+
+/**
+ * `harness_mcp_connect`, `harness_mcp_disconnect`: one server of an open task.
+ */
+export type McpTaskServer = { taskId: string, name: string, };
+
+/**
+ * `harness_mcp_statuses`: the servers of an open task.
+ */
+export type McpTaskServers = { taskId: string, };
+
+/**
+ * `harness_mcp_login_status`, `harness_mcp_login_cancel`.
+ */
+export type McpLoginRef = { login: number, };
+
+/**
+ * `harness_mcp_login_paste`: the URL the browser landed on, pasted by the user when it
+ * could not reach this machine.
+ */
+export type McpLoginPaste = { login: number, url: string, };
+
+/**
+ * A server's status, as OpenCode names them.
+ */
+export type McpStatus = { "status": "connected" } | { "status": "pending" } | { "status": "disabled" } | { "status": "failed", error: string, } | { "status": "needs_auth", error: string, };
+
+/**
+ * One server of a task (`harness_mcp_statuses`).
+ */
+export type McpServerStatus = { name: string, status: McpStatus, };
+
+/**
+ * Where a login stands.
+ */
+export type McpLoginState = { "status": "waiting" } | { "status": "done" } | { "status": "failed", error: string, };
+
+/**
+ * A login (`harness_mcp_login` and the methods that follow it).
+ */
+export type McpLogin = { login: number, server: string,
+/**
+ * The authorization URL: the client opens or shows it, the harness never does.
+ */
+url: string,
+/**
+ * Where the browser comes back to (a loopback port of the harness's machine).
+ */
+redirectUri: string,
+/**
+ * How the OAuth client was chosen, in OpenCode's order.
+ */
+registration: "static" | "document" | "reused" | "registered", state: McpLoginState, };
+
+/**
+ * `harness_mcp_logout`: whether a credential was stored.
+ */
+export type McpLogout = { removed: boolean, };
 
 // ---------- providers ----------
 

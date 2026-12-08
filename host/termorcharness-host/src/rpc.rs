@@ -993,6 +993,58 @@ fn mcp(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String>
             let call: Name = args(params)?;
             json(host.probe_mcp_server(&crate::mcp::server_name(&call.name)?)?)
         }
+        _ => mcp_task(host, method, params),
+    }
+}
+
+/// A task's MCP servers and the OAuth login of a remote one (issue #136).
+fn mcp_task(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
+    use termorcharness_rpc::mcp::{
+        McpLoginPaste, McpLoginRef, McpServerRef, McpTaskServer, McpTaskServers,
+    };
+    let server = |call: McpTaskServer| -> Result<(String, String), String> {
+        Ok((
+            task_id(&call.task_id)?,
+            crate::mcp::server_name(&call.name)?,
+        ))
+    };
+    let named = |call: McpServerRef| -> Result<(String, Option<String>), String> {
+        let task = call.task_id.as_deref().map(task_id).transpose()?;
+        Ok((crate::mcp::server_name(&call.name)?, task))
+    };
+    match method {
+        "harness_mcp_statuses" => {
+            let call: McpTaskServers = args(params)?;
+            json(host.mcp_statuses(&task_id(&call.task_id)?)?)
+        }
+        "harness_mcp_connect" => {
+            let (task, name) = server(args(params)?)?;
+            json(host.mcp_connect(&task, &name)?)
+        }
+        "harness_mcp_disconnect" => {
+            let (task, name) = server(args(params)?)?;
+            json(host.mcp_disconnect(&task, &name)?)
+        }
+        "harness_mcp_login" => {
+            let (name, task) = named(args(params)?)?;
+            json(host.mcp_login(&name, task.as_deref())?)
+        }
+        "harness_mcp_logout" => {
+            let (name, task) = named(args(params)?)?;
+            json(host.mcp_logout(&name, task.as_deref())?)
+        }
+        "harness_mcp_login_status" => {
+            let call: McpLoginRef = args(params)?;
+            json(host.mcp_login_status(call.login)?)
+        }
+        "harness_mcp_login_paste" => {
+            let call: McpLoginPaste = args(params)?;
+            json(host.mcp_login_paste(call.login, &call.url)?)
+        }
+        "harness_mcp_login_cancel" => {
+            let call: McpLoginRef = args(params)?;
+            json(host.mcp_login_cancel(call.login)?)
+        }
         other => Err(format!("méthode inconnue : {other}")),
     }
 }
@@ -1316,7 +1368,15 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_mcp_add"
         | "harness_mcp_remove"
         | "harness_mcp_enable"
-        | "harness_mcp_probe" => mcp(host, method, params),
+        | "harness_mcp_probe"
+        | "harness_mcp_statuses"
+        | "harness_mcp_connect"
+        | "harness_mcp_disconnect"
+        | "harness_mcp_login"
+        | "harness_mcp_login_status"
+        | "harness_mcp_login_paste"
+        | "harness_mcp_login_cancel"
+        | "harness_mcp_logout" => mcp(host, method, params),
         // Updates an engine's program with the tool that installed it (DEV-ESC-82): on an
         // SSH machine and in `termorcharnessd` too, so that a window or a phone triggers it remotely.
         "harness_engine_update" => crate::maintenance::rpc(host, method, params),
@@ -1769,6 +1829,123 @@ mod tests {
         let unknown = json!({ "driver": "gemini", "enabled": false });
         assert!(dispatch(&host, "harness_driver_enable", unknown).is_err());
         assert!(dispatch(&host, "harness_driver_enable", json!({})).is_err());
+    }
+
+    /// A protected MCP server and its authorization server on one loopback port, as far
+    /// as a login goes before the browser: a 401 challenge, RFC 9728 and RFC 8414
+    /// metadata, dynamic registration.
+    fn protected_mcp_server() -> u16 {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { break };
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let base = format!("http://127.0.0.1:{port}");
+                let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                let (status, extra, body) = match path.as_str() {
+                    "/mcp" => (
+                        "401 Unauthorized",
+                        format!("WWW-Authenticate: Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\"\r\n"),
+                        String::new(),
+                    ),
+                    "/.well-known/oauth-protected-resource/mcp" => ("200 OK", String::new(), json!({
+                        "resource": format!("{base}/mcp"), "authorization_servers": [base.clone()] }).to_string()),
+                    "/.well-known/oauth-authorization-server" => ("200 OK", String::new(), json!({
+                        "issuer": base, "authorization_endpoint": format!("{base}/authorize"),
+                        "token_endpoint": format!("{base}/token"), "registration_endpoint": format!("{base}/register"),
+                        "response_types_supported": ["code"] }).to_string()),
+                    "/register" => ("200 OK", String::new(), json!({ "client_id": "dyn-1" }).to_string()),
+                    _ => ("404 Not Found", String::new(), String::new()),
+                };
+                let _ = write!(socket, "HTTP/1.1 {status}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            }
+        });
+        port
+    }
+
+    /// The MCP methods a terminal client drives (issue #136): a task's statuses and
+    /// switches refuse a task without servers; a login of a user's server returns its URL
+    /// and waits, refuses a return URL of another login, ends when cancelled; a logout
+    /// says whether a credential was stored. Each is classified for a reserved shutdown.
+    #[test]
+    fn mcp_logins_and_task_switches_by_their_rpc_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().join("data"));
+        let port = protected_mcp_server();
+        let config = json!({ "type": "remote", "url": format!("http://127.0.0.1:{port}/mcp") });
+        dispatch(
+            &host,
+            "harness_mcp_add",
+            json!({ "name": "docs", "config": config }),
+        )
+        .unwrap();
+        let none = json!({ "taskId": "desk-none" });
+        let refused = dispatch(&host, "harness_mcp_statuses", none).unwrap_err();
+        assert!(refused.contains("pas de serveur MCP"), "{refused}");
+        let one = json!({ "taskId": "desk-none", "name": "docs" });
+        assert!(dispatch(&host, "harness_mcp_connect", one.clone()).is_err());
+        assert!(dispatch(&host, "harness_mcp_disconnect", one).is_err());
+
+        let login = dispatch(&host, "harness_mcp_login", json!({ "name": "docs" })).unwrap();
+        assert_eq!(login["server"], "docs");
+        assert_eq!(login["registration"], "registered");
+        assert_eq!(login["state"]["status"], "waiting");
+        let url = login["url"].as_str().unwrap();
+        assert!(
+            url.starts_with(&format!("http://127.0.0.1:{port}/authorize?")),
+            "{url}"
+        );
+        assert!(url.contains("code_challenge_method=S256") && url.contains("client_id=dyn-1"));
+        let id = login["login"].clone();
+        let status = dispatch(&host, "harness_mcp_login_status", json!({ "login": id })).unwrap();
+        assert_eq!(status["state"]["status"], "waiting");
+        let forged = format!(
+            "{}?code=c&state=forged",
+            login["redirectUri"].as_str().unwrap()
+        );
+        let paste = json!({ "login": id, "url": forged });
+        let refused = dispatch(&host, "harness_mcp_login_paste", paste).unwrap_err();
+        assert!(refused.contains("state"), "{refused}");
+        let cancelled =
+            dispatch(&host, "harness_mcp_login_cancel", json!({ "login": id })).unwrap();
+        assert_eq!(cancelled["state"]["status"], "failed");
+        assert!(dispatch(&host, "harness_mcp_login_status", json!({ "login": 999 })).is_err());
+        let gone = dispatch(&host, "harness_mcp_logout", json!({ "name": "docs" })).unwrap();
+        assert_eq!(gone, json!({ "removed": false }));
+        assert!(dispatch(&host, "harness_mcp_login", json!({ "name": "absent" })).is_err());
+        for (method, works) in [
+            ("harness_mcp_statuses", false),
+            ("harness_mcp_connect", true),
+            ("harness_mcp_disconnect", false),
+            ("harness_mcp_login", true),
+            ("harness_mcp_login_status", false),
+            ("harness_mcp_login_paste", true),
+            ("harness_mcp_login_cancel", false),
+            ("harness_mcp_logout", true),
+        ] {
+            assert_eq!(
+                crate::daemon::STARTS_WORK.contains(&method),
+                works,
+                "{method}"
+            );
+        }
     }
 
     /// « Réglages → MCP » by the console's names: a server added, turned off,

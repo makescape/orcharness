@@ -1,0 +1,259 @@
+//! A client's hold on MCP connections (step 4, issue #136): the status of each server of
+//! a task, connecting or disconnecting one, and the OAuth login of a remote server,
+//! started only by an explicit request (`harness_mcp_login`) and followed until done.
+//!
+//! A task's hub lives with its task (on its session's thread); the harness keeps a weak
+//! handle on its [`Controls`] by task, so a client reads statuses and turns servers on or
+//! off without waiting for a turn: the hub reads its switches on its next use. A login
+//! is the harness's, not a task's: its credential is the server's (its name and URL),
+//! for every task, in the store the host gave (`HarnessConfig::mcp_credentials`).
+use super::super::{Harness, HarnessError};
+use crate::harness::shown;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use termorcharness_mcp::{
+    Controls, Login, LoginOptions, LoginState, Registration, ServerSpec, Status, WeakControls,
+};
+
+/// Logins kept after they ended, for a client that asks how one went.
+const ENDED_LOGINS_KEPT: Duration = Duration::from_secs(10 * 60);
+
+/// The MCP connections of open tasks and the logins under way.
+#[derive(Default)]
+pub(crate) struct McpRuntime {
+    tasks: Mutex<HashMap<String, WeakControls>>,
+    logins: Mutex<BTreeMap<u64, Started>>,
+    next_login: AtomicU64,
+}
+
+struct Started {
+    server: String,
+    registration: Registration,
+    /// Shared: a paste waits for its exchange outside the lock.
+    login: Arc<Login>,
+    at: Instant,
+}
+
+impl McpRuntime {
+    /// `controls` are now `task`'s (its hub was built again).
+    pub(crate) fn register(&self, task: &str, controls: &Controls) {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        tasks.retain(|_, weak| weak.upgrade().is_some());
+        tasks.insert(task.to_owned(), controls.downgrade());
+    }
+
+    fn controls(&self, task: &str) -> Result<Controls, HarnessError> {
+        self.tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(task)
+            .and_then(WeakControls::upgrade)
+            .ok_or_else(|| {
+                HarnessError::Mcp(format!("la tâche {task} n'a pas de serveur MCP ouvert"))
+            })
+    }
+}
+
+/// A server of a task and its status, projected for a display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct McpServerStatus {
+    pub name: String,
+    pub status: Status,
+}
+
+/// A login as a client follows it: the URL to open, then its state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpLoginView {
+    pub login: u64,
+    pub server: String,
+    /// The authorization URL: the client opens it (or shows it); the harness never does.
+    pub url: String,
+    /// Where the browser comes back; a user whose browser cannot reach this machine
+    /// pastes the URL it lands on (`harness_mcp_login_paste`).
+    pub redirect_uri: String,
+    pub registration: Registration,
+    pub state: LoginState,
+}
+
+/// `status` with its error projected: masked then on one line.
+pub(super) fn projected(status: Status) -> Status {
+    match status {
+        Status::Failed { error } => Status::Failed {
+            error: shown::text(&error),
+        },
+        Status::NeedsAuth { error } => Status::NeedsAuth {
+            error: shown::text(&error),
+        },
+        other => other,
+    }
+}
+
+fn view(id: u64, started: &Started) -> McpLoginView {
+    let state = match started.login.state() {
+        LoginState::Failed { error } => LoginState::Failed {
+            error: shown::text(&error),
+        },
+        other => other,
+    };
+    McpLoginView {
+        login: id,
+        server: started.server.clone(),
+        url: started.login.url().to_owned(),
+        redirect_uri: started.login.redirect_uri().to_owned(),
+        registration: started.registration,
+        state,
+    }
+}
+
+impl Harness {
+    /// The status of each MCP server of `task`.
+    pub fn mcp_statuses(&self, task: &str) -> Result<Vec<McpServerStatus>, HarnessError> {
+        Ok(self
+            .mcp
+            .controls(task)?
+            .statuses()
+            .into_iter()
+            .map(|(name, status)| McpServerStatus {
+                name: shown::identifier(&name),
+                status: projected(status),
+            })
+            .collect())
+    }
+
+    /// Turns `server` of `task` on again and clears its failures: the next call connects
+    /// it at once.
+    pub fn mcp_connect(&self, task: &str, server: &str) -> Result<Status, HarnessError> {
+        let status = self
+            .mcp
+            .controls(task)?
+            .connect(server)
+            .map_err(HarnessError::Mcp)?;
+        Ok(projected(status))
+    }
+
+    /// Turns `server` of `task` off for the task: its connection is dropped on the hub's
+    /// next use, and no call reaches it until `mcp_connect`.
+    pub fn mcp_disconnect(&self, task: &str, server: &str) -> Result<Status, HarnessError> {
+        let status = self
+            .mcp
+            .controls(task)?
+            .disconnect(server)
+            .map_err(HarnessError::Mcp)?;
+        Ok(projected(status))
+    }
+
+    /// The remote server `name`: of `task` when given, else one of the user's (as the
+    /// probe finds it).
+    fn remote_server(&self, name: &str, task: Option<&str>) -> Result<ServerSpec, HarnessError> {
+        let spec = match task {
+            Some(task) => self.mcp.controls(task)?.server(name).ok_or_else(|| {
+                HarnessError::Mcp(format!("pas de serveur {name} dans cette tâche"))
+            })?,
+            None => self.user_server(name)?,
+        };
+        match spec.url {
+            Some(_) => Ok(spec),
+            None => Err(HarnessError::Mcp(format!(
+                "{name} : un serveur stdio n'a pas de connexion OAuth"
+            ))),
+        }
+    }
+
+    fn credentials(&self) -> Result<&Arc<dyn termorcharness_mcp::CredentialStore>, HarnessError> {
+        self.config.mcp_credentials.as_ref().ok_or_else(|| {
+            HarnessError::Mcp("aucun coffre d'identifiants : connexion OAuth impossible ici".into())
+        })
+    }
+
+    /// Starts the OAuth login of the remote server `name` (of `task`, or the user's):
+    /// returns the URL to open. Nothing else starts a login.
+    pub fn mcp_login(&self, name: &str, task: Option<&str>) -> Result<McpLoginView, HarnessError> {
+        let spec = self.remote_server(name, task)?;
+        let store = self.credentials()?.clone();
+        let options = LoginOptions {
+            client_metadata_url: self.config.mcp_client_metadata_url.clone(),
+            ..LoginOptions::default()
+        };
+        let (login, registration) =
+            Login::start(&spec, store, self.config.mcp_tls.clone(), options)
+                .map_err(|e| HarnessError::Mcp(shown::text(&e)))?;
+        let id = self.mcp.next_login.fetch_add(1, Ordering::SeqCst) + 1;
+        let started = Started {
+            server: spec.name.clone(),
+            registration,
+            login: Arc::new(login),
+            at: Instant::now(),
+        };
+        let shown = view(id, &started);
+        let mut logins = self.mcp.logins.lock().unwrap_or_else(|e| e.into_inner());
+        logins.retain(|_, kept| {
+            kept.login.state() == LoginState::Waiting || kept.at.elapsed() < ENDED_LOGINS_KEPT
+        });
+        logins.insert(id, started);
+        drop(logins);
+        self.journal.append(
+            "",
+            None,
+            "mcp.login",
+            serde_json::json!({ "server": shown.server }),
+        )?;
+        Ok(shown)
+    }
+
+    fn with_login<T>(
+        &self,
+        id: u64,
+        act: impl FnOnce(&Started) -> Result<T, HarnessError>,
+    ) -> Result<T, HarnessError> {
+        let logins = self.mcp.logins.lock().unwrap_or_else(|e| e.into_inner());
+        let started = logins
+            .get(&id)
+            .ok_or_else(|| HarnessError::Mcp(format!("pas de connexion {id}")))?;
+        act(started)
+    }
+
+    pub fn mcp_login_status(&self, id: u64) -> Result<McpLoginView, HarnessError> {
+        self.with_login(id, |started| Ok(view(id, started)))
+    }
+
+    /// Takes the return URL a user pasted: held to the callback's checks. A URL of
+    /// another login is refused, and the login keeps waiting.
+    pub fn mcp_login_paste(&self, id: u64, url: &str) -> Result<McpLoginView, HarnessError> {
+        // The exchange may take a while: done outside the lock.
+        let login = self.with_login(id, |started| Ok(started.login.clone()))?;
+        login
+            .paste(url)
+            .map_err(|e| HarnessError::Mcp(shown::text(&e)))?;
+        self.mcp_login_status(id)
+    }
+
+    pub fn mcp_login_cancel(&self, id: u64) -> Result<McpLoginView, HarnessError> {
+        self.with_login(id, |started| {
+            started.login.cancel();
+            Ok(())
+        })?;
+        // The login's thread writes its end within its next pass.
+        std::thread::sleep(Duration::from_millis(60));
+        self.mcp_login_status(id)
+    }
+
+    /// Removes the stored credential of the remote server `name` (of `task`, or the
+    /// user's): whether there was one. Connected tasks keep their connection until the
+    /// server refuses it.
+    pub fn mcp_logout(&self, name: &str, task: Option<&str>) -> Result<bool, HarnessError> {
+        let spec = self.remote_server(name, task)?;
+        let removed = termorcharness_mcp::logout(&**self.credentials()?, &spec)
+            .map_err(|e| HarnessError::Mcp(shown::text(&e)))?;
+        self.journal.append(
+            "",
+            None,
+            "mcp.logout",
+            serde_json::json!({ "server": spec.name, "removed": removed }),
+        )?;
+        Ok(removed)
+    }
+}
