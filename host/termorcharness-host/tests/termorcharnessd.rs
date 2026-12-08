@@ -1007,6 +1007,63 @@ fn a_prepared_task_runs_its_first_message_and_an_unused_one_leaves_nothing() {
     assert!(at("task.mode_changed").is_some(), "{kinds:?}");
 }
 
+/// `mcpDisabled` of `harness_start` on the wire (issue #159): an invalid name is refused
+/// before anything starts, with the check every MCP method makes; a valid one leaves the
+/// task's server off after its first turn.
+#[test]
+fn harness_start_turns_off_the_mcp_servers_it_names() {
+    let Some(python) = ready() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    let agent = agent(dir.path(), &python, "tool", &[]);
+    let folder = folder(dir.path());
+    let _daemon = spawn(&data, &agent);
+    let (window, _updates) = window(&data);
+    let config = json!({ "type": "remote", "url": "http://127.0.0.1:9/mcp" });
+    let added = json!({ "name": "docs", "config": config });
+    window.call("harness_mcp_add", added).unwrap();
+    let start = |task: &str, off: Value| {
+        window.call(
+            "harness_start",
+            json!({
+                "taskId": task,
+                "repo": folder,
+                "engine": "codex",
+                "placement": "folder",
+                "permissionMode": "auto",
+                "consigne": "Travaille.",
+                "attachments": [],
+                "mcpDisabled": off,
+            }),
+        )
+    };
+    let refused = start("desk-mcp-off-wire-1", json!(["a b"])).unwrap_err();
+    assert!(
+        refused.contains("nom de serveur invalide « a b »"),
+        "{refused}"
+    );
+    assert!(events(&data, "desk-mcp-off-wire-1").is_empty());
+    let task = "desk-mcp-off-wire-2";
+    start(task, json!(["docs"])).unwrap();
+    until("le premier tour ne s’est pas terminé", || {
+        !turn_ends(&data, task).is_empty()
+    });
+    let statuses = window
+        .call("harness_mcp_statuses", json!({ "taskId": task }))
+        .unwrap();
+    let docs = statuses
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "docs");
+    let docs = docs.unwrap_or_else(|| panic!("{statuses}"));
+    assert_eq!(
+        docs["status"],
+        json!({ "status": "disabled" }),
+        "{statuses}"
+    );
+}
+
 /// A daemon the test starts itself ([`spawn_from`]) watches the test process, so that it
 /// ends with it where no parent death signal holds (macOS, the window between fork and
 /// `prctl`). Linux only: it reads the daemon's environment in `/proc`.

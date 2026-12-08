@@ -1243,7 +1243,16 @@ impl Harness {
         if current != servers.as_slice() {
             let had = task.mcp.is_some();
             let folder = Some(task.worktree.path.clone());
+            // What a client turned off stays off in the new hub, by name (issue #159).
+            let off = task
+                .mcp
+                .as_ref()
+                .map(|hub| hub.controls().turned_off())
+                .unwrap_or_default();
             task.mcp = (!servers.is_empty()).then(|| self.hub(servers, folder, Some(&task.id)));
+            if let Some(hub) = &task.mcp {
+                hub.controls().keep_off(&off);
+            }
             if started && !had && task.mcp.is_some() {
                 let note = crate::engine::MCP_INSTRUCTIONS;
                 task.note = Some(match task.note.take() {

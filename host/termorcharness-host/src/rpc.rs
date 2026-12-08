@@ -2286,10 +2286,13 @@ mod tests {
         );
         assert!(!journaled(host, task, "host.result", "écho"));
         let statuses = dispatch(host, "harness_mcp_statuses", json!({ "taskId": task }));
-        assert_eq!(
-            statuses.unwrap(),
-            json!([{ "name": "docs", "status": { "status": "disabled" } }])
-        );
+        let statuses = statuses.unwrap();
+        let docs = statuses
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "docs");
+        assert_eq!(docs.unwrap()["status"], json!({ "status": "disabled" }));
         assert_eq!(mcp_statuses_journaled(host, task, "disabled"), 1);
         let one = json!({ "taskId": task, "name": "docs" });
         let on = dispatch(host, "harness_mcp_connect", one).unwrap();
@@ -2341,6 +2344,64 @@ mod tests {
         start_off(&host, engine, dir.path(), "desk-mcp-off-4", &["docs"]);
         assert!(!journaled(&host, "desk-mcp-off-4", "session.prepared", ""));
         assert_off_then_back_on(&host, "desk-mcp-off-4");
+    }
+
+    /// Another server declared: the task's hub is built again at its next turn.
+    fn declare_another(host: &HarnessHost) {
+        let config = json!({ "type": "remote", "url": "http://127.0.0.1:9/mcp" });
+        let added = json!({ "name": "other", "config": config });
+        dispatch(host, "harness_mcp_add", added).unwrap();
+    }
+
+    /// A server turned off stays off when the task's hub is built again (its servers
+    /// changed): `mcpDisabled` on a reused preparation whose first turn sees another
+    /// server, and a plain `harness_mcp_disconnect` followed by such a change.
+    #[test]
+    fn a_server_turned_off_stays_off_when_the_task_s_servers_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((host, engine, _)) = off_host(dir.path(), false) else {
+            return;
+        };
+        let task = "desk-mcp-off-8";
+        prepare_off(&host, engine, dir.path(), task, None);
+        declare_another(&host);
+        start_off(&host, engine, dir.path(), task, &["docs"]);
+        assert!(journaled(&host, task, "session.prepared", ""));
+        assert!(journaled(&host, task, "mcp.servers", "other"));
+        assert_off_then_back_on(&host, task);
+
+        let task = "desk-mcp-off-9";
+        start_off(&host, engine, dir.path(), task, &[]);
+        let one = json!({ "taskId": task, "name": "docs" });
+        dispatch(&host, "harness_mcp_disconnect", one).unwrap();
+        dispatch(&host, "harness_mcp_remove", json!({ "name": "other" })).unwrap();
+        let finished = || {
+            let harness = &host.ready_ref().unwrap().harness;
+            let events = harness.journal().task_events(task).unwrap();
+            events.iter().filter(|e| e.kind == "turn.finished").count()
+        };
+        host.send(task, bonjour()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while finished() < 2 {
+            assert!(std::time::Instant::now() < deadline, "le tour ne finit pas");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let servers = |e: &termorcharness_store::journal::Event| e.kind == "mcp.servers";
+        let harness = &host.ready_ref().unwrap().harness;
+        let lists = harness.journal().task_events(task).unwrap();
+        assert!(
+            lists.iter().filter(|e| servers(e)).count() >= 2,
+            "hub inchangé"
+        );
+        assert!(journaled(
+            &host,
+            task,
+            "host.result",
+            "coupé pour cette tâche"
+        ));
+        let statuses = dispatch(&host, "harness_mcp_statuses", json!({ "taskId": task }));
+        let disabled = json!([{ "name": "docs", "status": { "status": "disabled" } }]);
+        assert_eq!(statuses.unwrap(), disabled);
     }
 
     /// The native tools of the last engine the scripted agent started.
