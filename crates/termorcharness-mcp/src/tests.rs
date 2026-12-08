@@ -551,6 +551,50 @@ done
     assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
+/// A server whose pages hold only a new `nextCursor`, never the expected list: each
+/// such page counts, so every catalog stops at its page bound, not at its deadline.
+#[cfg(unix)]
+#[test]
+fn pages_without_their_list_count_toward_the_page_bound() {
+    let script = r#"
+n=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9][0-9]*\),.*/\1/p')
+  [ -z "$id" ] && continue
+  n=$((n+1))
+  case "$line" in
+    *'"method":"initialize"'*) r='{"protocolVersion":"2025-03-26","capabilities":{"tools":{},"resources":{},"prompts":{}}}' ;;
+    *) r="{\"nextCursor\":\"c$n\"}" ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done
+"#;
+    let (launcher, _) = plain_launcher();
+    let mut hub = Hub::new(
+        vec![stdio_spec("pages", script)],
+        each(Duration::from_secs(60)),
+    )
+    .with_launcher(launcher);
+    let begun = Instant::now();
+    let tools = hub.tools(Some("pages"), &|| false).unwrap_err();
+    assert!(tools.contains("tools/list : liste trop longue"), "{tools}");
+    let resources = hub.resources("pages", &|| false).unwrap_err();
+    assert!(
+        resources.contains("resources/list : liste trop longue"),
+        "{resources}"
+    );
+    let prompts = hub.prompts(Some("pages"), &|| false).unwrap_err();
+    assert!(
+        prompts.contains("prompts/list : liste trop longue"),
+        "{prompts}"
+    );
+    assert!(
+        begun.elapsed() < Duration::from_secs(45),
+        "{:?}",
+        begun.elapsed()
+    );
+}
+
 /// Backoffs short enough for a test: the ladders' shapes, in milliseconds.
 fn quick() -> Backoff {
     Backoff {

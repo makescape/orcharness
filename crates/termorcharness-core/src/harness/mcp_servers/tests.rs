@@ -2805,31 +2805,45 @@ fn a_resource_uri_with_a_control_character_is_refused() {
     );
 }
 
-/// A server that announces prompts: one named like a token with an argument whose name
-/// holds a control character (its text echoes the arguments it got), and `slow`, whose
-/// get never answers.
-fn prompts_server() -> u16 {
+/// The prompts of [`prompts_server`] by default: one named like a token with an argument
+/// whose name holds a control character, and `slow`, whose get never answers.
+fn default_prompts() -> Value {
+    json!([
+        { "name": straddling_token(), "arguments": [{ "name": "to\u{7}pic", "required": true }] },
+        { "name": "slow" },
+    ])
+}
+
+/// A server that announces `prompts`: a get of `slow` never answers; a get that names
+/// the argument `key-<SECRET>` exactly answers `exact`; any other echoes its arguments.
+fn prompts_server(prompts: Value) -> u16 {
     json_server(move |message| match message["method"].as_str() {
-        Some("prompts/list") => json!({ "prompts": [
-            { "name": straddling_token(), "arguments": [{ "name": "to\u{7}pic", "required": true }] },
-            { "name": "slow" } ] }),
+        Some("prompts/list") => json!({ "prompts": prompts }),
         Some("prompts/get") if message["params"]["name"] == "slow" => {
             std::thread::sleep(std::time::Duration::from_secs(60));
             json!({ "messages": [] })
         }
-        Some("prompts/get") => json!({ "messages": [{ "role": "user", "content": {
-            "type": "text", "text": message["params"]["arguments"].to_string() } }] }),
+        Some("prompts/get") => {
+            let arguments = &message["params"]["arguments"];
+            let text = match arguments.get(format!("key-{SECRET}")) {
+                Some(_) => "exact".to_owned(),
+                None => arguments.to_string(),
+            };
+            json!({ "messages": [{ "role": "user", "content": { "type": "text", "text": text } }] })
+        }
         Some("tools/list") => json!({ "tools": [] }),
         _ => json!({ "protocolVersion": "2025-03-26", "capabilities": { "prompts": {} } }),
     })
 }
 
-/// A task attached to [`prompts_server`] as `docs`.
-fn prompts_task(dir: &Path) -> (Harness, Task) {
+/// A task attached to [`prompts_server`] as `docs`, whose header holds the variable
+/// `TOKEN` ([`SECRET`]): a secret of that server, masked in what it says.
+fn prompts_task(dir: &Path, prompts: Value) -> (Harness, Task) {
     let (repo, data) = (repo(dir), dir.join("data"));
     let harness = harness(&data);
-    let url = format!("http://127.0.0.1:{}/mcp", prompts_server());
-    harness.add_mcp_server("docs", &remote(&url)).unwrap();
+    let mut server = remote(&format!("http://127.0.0.1:{}/mcp", prompts_server(prompts)));
+    server["headers"] = json!({ "X-Key": "{env:TOKEN}" });
+    harness.add_mcp_server("docs", &server).unwrap();
     let mut task = harness.create_task(&repo, "mcp-prompts", "HEAD").unwrap();
     assert!(harness.attach_mcp(&mut task).unwrap());
     (harness, task)
@@ -2842,8 +2856,8 @@ fn a_prompt_command_masks_what_its_name_masks() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let (harness, mut task) = prompts_task(dir.path());
-    let listed = harness.mcp_prompts(&mut task).unwrap();
+    let (harness, mut task) = prompts_task(dir.path(), default_prompts());
+    let listed = harness.mcp_prompts(&mut task, None).unwrap();
     let token = straddling_token();
     assert!(!listed[0].name.contains(&token), "{listed:?}");
     assert!(!listed[0].command.contains(&token[4..]), "{listed:?}");
@@ -2858,15 +2872,90 @@ fn a_prompt_argument_reaches_the_server_under_its_exact_name() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let (harness, mut task) = prompts_task(dir.path());
-    let listed = harness.mcp_prompts(&mut task).unwrap();
+    let (harness, mut task) = prompts_task(dir.path(), default_prompts());
+    let listed = harness.mcp_prompts(&mut task, None).unwrap();
     let shown = listed[0].arguments[0].name.clone();
     assert_eq!(shown, "to\\u{7}pic");
     let arguments = BTreeMap::from([(shown, "x".to_owned())]);
     let text = harness
-        .mcp_prompt(&mut task, "docs", &listed[0].name, arguments)
+        .mcp_prompt(&mut task, None, "docs", &listed[0].name, arguments)
         .unwrap();
     assert_eq!(text, r#"{"to\\u0007pic":"x"}"#);
+    harness.close_task(task).unwrap();
+}
+
+/// An argument named with a secret of its server shows masked, and still reaches the
+/// server under its exact name: the listing the harness keeps is not the masked one.
+#[test]
+fn a_prompt_argument_holding_a_server_secret_reaches_the_server_exact() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let prompts = json!([{ "name": "p", "arguments": [{ "name": format!("key-{SECRET}") }] }]);
+    let (harness, mut task) = prompts_task(dir.path(), prompts);
+    let listed = harness.mcp_prompts(&mut task, None).unwrap();
+    let shown = listed[0].arguments[0].name.clone();
+    assert!(!shown.contains(SECRET), "{shown}");
+    let arguments = BTreeMap::from([(shown, "x".to_owned())]);
+    let text = harness
+        .mcp_prompt(&mut task, None, "docs", "p", arguments)
+        .unwrap();
+    assert_eq!(text, "exact");
+    harness.close_task(task).unwrap();
+}
+
+/// A prompt two of whose arguments show alike is left out and journaled, and refused
+/// when asked: one value could not tell them apart.
+#[test]
+fn a_prompt_whose_arguments_show_alike_is_refused() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (
+        format!("ghp_{}", "a".repeat(36)),
+        format!("ghp_{}", "b".repeat(36)),
+    );
+    let prompts = json!([{ "name": "p", "arguments": [
+        { "name": a, "required": true }, { "name": b, "required": true } ] }]);
+    let (harness, mut task) = prompts_task(dir.path(), prompts);
+    assert!(harness.mcp_prompts(&mut task, None).unwrap().is_empty());
+    let collisions = journal_text(&harness, "mcp-prompts");
+    assert!(
+        collisions.contains("deux arguments du prompt"),
+        "{collisions}"
+    );
+    let error = harness
+        .mcp_prompt(&mut task, None, "docs", "p", BTreeMap::new())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("deux arguments du prompt"), "{error}");
+    harness.close_task(task).unwrap();
+}
+
+/// Two prompts whose names show alike would share a command: both are left out and
+/// journaled, neither silently reached in place of the other.
+#[test]
+fn two_prompts_of_one_command_are_both_refused() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (
+        format!("ghp_{}", "a".repeat(36)),
+        format!("ghp_{}", "b".repeat(36)),
+    );
+    let prompts = json!([{ "name": a }, { "name": b }, { "name": "other" }]);
+    let (harness, mut task) = prompts_task(dir.path(), prompts);
+    let listed = harness.mcp_prompts(&mut task, None).unwrap();
+    let names: Vec<&str> = listed.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["other"]);
+    let journal = journal_text(&harness, "mcp-prompts");
+    assert!(
+        journal.contains("partagée avec un autre prompt"),
+        "{journal}"
+    );
     harness.close_task(task).unwrap();
 }
 
@@ -2878,20 +2967,46 @@ fn a_stop_ends_a_prompt_request_between_turns() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let (harness, mut task) = prompts_task(dir.path());
+    let (harness, mut task) = prompts_task(dir.path(), default_prompts());
     let control = task.turn_control();
     control.interrupt();
-    harness.mcp_prompts(&mut task).unwrap();
+    harness.mcp_prompts(&mut task, None).unwrap();
     let stopper = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(300));
         control.interrupt();
     });
     let begun = std::time::Instant::now();
     let error = harness
-        .mcp_prompt(&mut task, "docs", "slow", BTreeMap::new())
+        .mcp_prompt(&mut task, None, "docs", "slow", BTreeMap::new())
         .unwrap_err()
         .to_string();
     stopper.join().unwrap();
+    assert!(error.contains("interrompu"), "{error}");
+    assert!(
+        begun.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        begun.elapsed()
+    );
+    harness.close_task(task).unwrap();
+}
+
+/// A Stop that comes after the host accepted a request, before its thread takes it,
+/// still ends it: nothing forgets it as the request starts.
+#[test]
+fn a_stop_between_acceptance_and_start_still_ends_a_prompt_request() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (harness, mut task) = prompts_task(dir.path(), default_prompts());
+    let control = task.turn_control();
+    let accepted = control.interruptions();
+    control.interrupt();
+    let begun = std::time::Instant::now();
+    let error = harness
+        .mcp_prompt(&mut task, Some(accepted), "docs", "slow", BTreeMap::new())
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("interrompu"), "{error}");
     assert!(
         begun.elapsed() < std::time::Duration::from_secs(10),

@@ -7,6 +7,7 @@ use crate::harness::shown;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use termorcharness_mcp::Hub;
 
 /// Of a prompt's joined text, the characters a client gets.
 const PROMPT_CHARS: usize = 100_000;
@@ -39,66 +40,129 @@ struct Listed {
     name: String,
     /// The exact name of each argument, by the name `view` shows.
     arguments: BTreeMap<String, String>,
+    /// Why no client can use it: two of its arguments, or two prompts, show alike.
+    refused: Option<String>,
 }
 
-/// The prompts `listing` (`Hub::prompts`) holds for `server`.
+/// The prompts `listing` (`Hub::prompts`, exact) holds for `server`: each name shown
+/// masked by the server's secrets (`hub`) then by the task's (`values`), on one line. A
+/// prompt two of whose arguments show alike is refused: one value could not tell them
+/// apart. Two prompts of one command are both refused ([`refuse_shared_commands`]).
 fn listed(
+    hub: &mut Hub,
     listing: &Value,
     server: &str,
     values: Option<&crate::secret_values::SecretValues>,
 ) -> Vec<Listed> {
-    let text = |value: &Value| value.as_str().map(|text| shown::line(text, values));
+    let mut show = |text: &str| shown::line(&hub.mask_text(server, text), values);
     let prompts = listing[server].as_array().into_iter().flatten();
-    prompts
-        .filter_map(|prompt| {
-            let name = prompt["name"].as_str()?;
-            let mut exact = BTreeMap::new();
-            let arguments = prompt["arguments"].as_array().into_iter().flatten();
-            let arguments = arguments
-                .filter_map(|argument| {
-                    let raw = argument["name"].as_str()?;
-                    let shown = shown::line(raw, values);
-                    exact.insert(shown.clone(), raw.to_owned());
-                    Some(McpPromptArgument {
-                        name: shown,
-                        description: text(&argument["description"]),
-                        required: argument["required"] == true,
-                    })
-                })
-                .collect();
-            let shown_name = shown::line(name, values);
-            let view = McpPromptView {
-                server: shown::identifier(server),
-                command: crate::mcp_permissions::prompt_command(server, &shown_name),
-                name: shown_name,
-                description: text(&prompt["description"]),
-                arguments,
+    let mut all = Vec::new();
+    for prompt in prompts {
+        let Some(name) = prompt["name"].as_str() else {
+            continue;
+        };
+        let mut exact = BTreeMap::new();
+        let mut arguments = Vec::new();
+        let mut refused = None;
+        for argument in prompt["arguments"].as_array().into_iter().flatten() {
+            let Some(raw) = argument["name"].as_str() else {
+                continue;
             };
-            Some(Listed {
-                view,
-                name: name.to_owned(),
-                arguments: exact,
-            })
-        })
-        .collect()
+            let shown = show(raw);
+            if exact.insert(shown.clone(), raw.to_owned()).is_some() {
+                refused = Some(format!(
+                    "deux arguments du prompt s'affichent « {shown} » : aucune valeur ne peut les distinguer"
+                ));
+            }
+            arguments.push(McpPromptArgument {
+                name: shown,
+                description: argument["description"].as_str().map(&mut show),
+                required: argument["required"] == true,
+            });
+        }
+        let shown_name = show(name);
+        let view = McpPromptView {
+            server: shown::identifier(server),
+            command: crate::mcp_permissions::prompt_command(server, &shown_name),
+            name: shown_name,
+            description: prompt["description"].as_str().map(&mut show),
+            arguments,
+        };
+        all.push(Listed {
+            view,
+            name: name.to_owned(),
+            arguments: exact,
+            refused,
+        });
+    }
+    all
 }
 
-/// Whether a prompt request of `task` must end: the user's Stop and the task closing
-/// both raise the task's interruption (`harness_stop`, a close), and a stop for good
-/// holds. The interruption of an earlier turn is forgotten as the request starts.
-fn request_stop(task: &Task) -> impl Fn() -> bool {
+/// Refuses every prompt whose command another prompt shares, as two tools of one
+/// OpenCode name are both left out ([`crate::mcp_permissions::collisions`]): never
+/// merged, never the first one silently.
+fn refuse_shared_commands(all: &mut [Listed]) {
+    let mut count: BTreeMap<String, usize> = BTreeMap::new();
+    for listed in all.iter() {
+        *count.entry(listed.view.command.clone()).or_default() += 1;
+    }
+    for listed in all.iter_mut() {
+        if count[&listed.view.command] > 1 && listed.refused.is_none() {
+            listed.refused = Some(format!(
+                "commande « {} » partagée avec un autre prompt : aucun des deux n'est proposé",
+                listed.view.command
+            ));
+        }
+    }
+}
+
+/// Whether a prompt request of `task` must end: an interruption raised after the host
+/// accepted it (`since`, [`crate::harness::TurnControl::interruptions`] read then; the
+/// user's Stop and a close both raise one), or a stop for good. An interruption of an
+/// earlier turn, raised before, does not count; nothing is reset, so none is lost.
+fn request_stop(task: &Task, since: Option<u64>) -> impl Fn() -> bool {
     let control = task.turn_control.clone();
-    control.reset();
-    move || control.interrupted() || control.stopped().is_some()
+    let since = since.unwrap_or_else(|| control.interruptions());
+    move || control.interruptions() > since || control.stopped().is_some()
 }
 
 impl Harness {
+    /// Every prompt of the hub's servers, the shared commands refused; each refusal
+    /// journaled (`mcp.collision`).
+    fn all_prompts(
+        &self,
+        task_id: &str,
+        hub: &mut Hub,
+        listing: &Value,
+        servers: &[String],
+    ) -> Result<Vec<Listed>, HarnessError> {
+        let values = self.secret_values(task_id);
+        let mut all: Vec<Listed> = servers
+            .iter()
+            .flat_map(|server| listed(hub, listing, server, values.as_deref()))
+            .collect();
+        refuse_shared_commands(&mut all);
+        for listed in &all {
+            if let Some(reason) = &listed.refused {
+                let payload = json!({ "server": listed.view.server, "prompt": listed.view.name,
+                    "name": listed.view.command, "reason": reason });
+                self.record(task_id, None, "mcp.collision", payload)?;
+            }
+        }
+        Ok(all)
+    }
+
     /// The prompts of `task`'s servers, in their order: a server is reached if it was not
     /// yet (within its startup and catalog bounds); one out of reach lists none (its
-    /// status says why), one that did not announce prompts is not asked.
-    pub fn mcp_prompts(&self, task: &mut Task) -> Result<Vec<McpPromptView>, HarnessError> {
-        let stopped = request_stop(task);
-        let values = self.secret_values(&task.id);
+    /// status says why), one that did not announce prompts is not asked. A prompt no
+    /// client could use (two arguments, or two prompts, shown alike) is left out and
+    /// journaled. `since`: the task's interruptions when the host accepted the request.
+    pub fn mcp_prompts(
+        &self,
+        task: &mut Task,
+        since: Option<u64>,
+    ) -> Result<Vec<McpPromptView>, HarnessError> {
+        let stopped = request_stop(task, since);
         let Some(hub) = task.mcp.as_mut() else {
             return Ok(Vec::new());
         };
@@ -108,9 +172,10 @@ impl Harness {
         }
         let listing = listing.map_err(HarnessError::Mcp)?;
         let servers: Vec<String> = hub.servers().iter().map(|s| s.name.clone()).collect();
-        Ok(servers
-            .iter()
-            .flat_map(|server| listed(&listing, server, values.as_deref()))
+        let all = self.all_prompts(&task.id, hub, &listing, &servers)?;
+        Ok(all
+            .into_iter()
+            .filter(|listed| listed.refused.is_none())
             .map(|listed| listed.view)
             .collect())
     }
@@ -121,32 +186,48 @@ impl Harness {
     /// optional one is not sent; each goes out under the exact name the server gave it.
     /// Its messages' text parts and embedded text resources, joined by line breaks
     /// ([`termorcharness_mcp::prompt_text`]), masked, each line escaped ([`shown::lines`]),
-    /// cut to [`PROMPT_CHARS`]. Journaled (`mcp.prompt`) with names and a size, never the text.
+    /// cut to [`PROMPT_CHARS`]. Journaled (`mcp.prompt`) with names and a size, never the
+    /// text. `since`: as for [`Harness::mcp_prompts`].
     pub fn mcp_prompt(
         &self,
         task: &mut Task,
+        since: Option<u64>,
         server: &str,
         name: &str,
         arguments: BTreeMap<String, String>,
     ) -> Result<String, HarnessError> {
-        let stopped = request_stop(task);
+        let stopped = request_stop(task, since);
         let values = self.secret_values(&task.id);
         let hub = task.mcp.as_mut().ok_or_else(|| {
             HarnessError::Mcp(format!("la tâche {} n'a pas de serveur MCP", task.id))
         })?;
-        let listing = hub.prompts(Some(server), &stopped);
-        let found = listing.map(|listing| {
-            listed(&listing, server, values.as_deref())
+        // Every server: a command it shares with another server's prompt refuses both.
+        let servers: Vec<String> = hub.servers().iter().map(|s| s.name.clone()).collect();
+        let listing = hub.prompts(None, &stopped);
+        let found = match listing {
+            // The server asked is out of reach: its own error.
+            Ok(listing) if listing[server]["error"].is_string() => Err(listing[server]["error"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()),
+            Ok(listing) => Ok(self
+                .all_prompts(&task.id, hub, &listing, &servers)?
                 .into_iter()
-                .find(|listed| listed.view.name == name)
-        });
+                .find(|listed| listed.view.server == server && listed.view.name == name)),
+            Err(error) => Err(error),
+        };
         let text = match found {
             Err(error) => Err(error),
             Ok(None) => Err(format!("pas de prompt « {name} » sur le serveur {server}")),
             Ok(Some(Listed {
+                refused: Some(reason),
+                ..
+            })) => Err(reason),
+            Ok(Some(Listed {
                 view,
                 name: exact,
                 arguments: exact_arguments,
+                refused: None,
             })) => {
                 let usage = || {
                     let shown: Vec<String> = view

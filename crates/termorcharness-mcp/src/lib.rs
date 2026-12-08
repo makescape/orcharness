@@ -724,8 +724,10 @@ impl Client {
                 None => json!({}),
             };
             let page = self.request(method, params, wait, Vec::new())?;
-            if let Some(found) = page.get(key).and_then(Value::as_array) {
-                listing.take(found)?;
+            // Every page counts, one without the expected list too.
+            let found = page.get(key).and_then(Value::as_array);
+            listing.take(found.map_or(&[][..], Vec::as_slice))?;
+            if let Some(found) = found {
                 items.extend(found.iter().cloned());
             }
             match page.get("nextCursor").and_then(Value::as_str) {
@@ -918,8 +920,10 @@ impl Client {
                 None => json!({}),
             };
             let page = self.request("tools/list", params, wait, Vec::new())?;
-            if let Some(items) = page.get("tools").and_then(Value::as_array) {
-                listing.take(items)?;
+            // Every page counts, one without `tools` too.
+            let tools_of = page.get("tools").and_then(Value::as_array);
+            listing.take(tools_of.map_or(&[][..], Vec::as_slice))?;
+            if let Some(items) = tools_of {
                 read_only.extend(
                     items
                         .iter()
@@ -1559,7 +1563,9 @@ impl Hub {
     /// `{server: [{name, description, arguments}…]}` (`prompts/list`, every page, within
     /// the catalog bound), or `{server: {"error": …}}` for a server out of reach; one
     /// server asked, its error as `Err`. A server that did not announce `prompts` lists
-    /// none and is not asked.
+    /// none and is not asked. Unlike every other listing, the prompts are NOT masked:
+    /// their exact names go back to the server; whatever shows them masks them first
+    /// ([`Hub::mask_text`]). An error is masked as always.
     pub fn prompts(&mut self, server: Option<&str>, stop: Stop) -> Result<Value, String> {
         let names: Vec<String> = match server {
             Some(name) => vec![name.to_string()],
@@ -1573,13 +1579,19 @@ impl Hub {
                 false => Ok(Vec::new()),
             };
             let entry = match self.with_client(&name, stop, listed) {
-                Ok(prompts) => self.masked(&name, Value::Array(prompts)),
+                Ok(prompts) => Value::Array(prompts),
                 Err(error) if server.is_some() || stop() => return Err(error),
                 Err(error) => json!({ "error": error }),
             };
             listing.insert(name, entry);
         }
         Ok(Value::Object(listing))
+    }
+
+    /// `text` with `server`'s secrets masked: what [`Hub::prompts`] leaves to its caller,
+    /// which keeps the exact names for the server and shows them masked.
+    pub fn mask_text(&mut self, server: &str, text: &str) -> String {
+        self.mask(server, text)
     }
 
     /// The `prompts/get` result of `prompt` with `arguments` (an object of strings),

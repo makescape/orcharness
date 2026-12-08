@@ -270,6 +270,9 @@ impl Start {
 #[derive(Clone, Default)]
 pub struct TurnControl {
     interrupted: Arc<AtomicBool>,
+    /// How many interruptions were ever raised: a request taken between turns counts
+    /// those after it was accepted ([`Self::interruptions`]), whatever reset came since.
+    interruptions: Arc<std::sync::atomic::AtomicU64>,
     stop: Arc<std::sync::Mutex<Option<String>>>,
     admitted: Arc<std::sync::Mutex<Admitted>>,
     steering: super::Steering,
@@ -344,6 +347,14 @@ impl TurnControl {
     pub fn interrupt(&self) {
         self.interrupted
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.interruptions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The interruptions raised so far ([`Self::interrupt`]): a host takes it when it
+    /// accepts a request, which then ends on any interruption raised after.
+    pub fn interruptions(&self) -> u64 {
+        self.interruptions.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Ends the running turn at its next step, before the engine does: nothing more is
