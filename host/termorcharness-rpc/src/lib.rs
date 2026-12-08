@@ -10,13 +10,14 @@
 //! - [`envelope`]: `Request`, `Response` and the event frame
 //! - [`methods`]: each method and whether it starts work
 //! - the DTOs by domain: [`session`], [`files`], [`changes`], [`accounts`], [`programs`],
-//!   [`providers`], [`models`], [`activity`], [`usage`], [`modules`]
+//!   [`providers`], [`models`], [`activity`], [`usage`], [`modules`], [`mcp`]
 
 pub mod accounts;
 pub mod activity;
 pub mod changes;
 pub mod envelope;
 pub mod files;
+pub mod mcp;
 pub mod methods;
 pub mod models;
 pub mod modules;

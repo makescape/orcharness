@@ -157,6 +157,17 @@ pub const METHODS: &[Method] = &[
     works("harness_mcp_remove"),
     works("harness_mcp_enable"),
     works("harness_mcp_probe"),
+    // A task's servers (issue #136): their statuses; connecting one, or turning it off
+    // as a stop does; an OAuth login started, followed, pasted or cancelled; a logout.
+    // A login and a logout write the vault, a connection starts a server.
+    reads("harness_mcp_statuses"),
+    works("harness_mcp_connect"),
+    reads("harness_mcp_disconnect"),
+    works("harness_mcp_login"),
+    reads("harness_mcp_login_status"),
+    works("harness_mcp_login_paste"),
+    reads("harness_mcp_login_cancel"),
+    works("harness_mcp_logout"),
     // Updates an engine's program on the machine (DEV-ESC-82).
     works("harness_engine_update"),
     // Places of the engines of the machine; writing a limit frees places (DEV-ESC-45).
@@ -303,6 +314,10 @@ mod tests {
             "harness_mcp_remove",
             "harness_mcp_enable",
             "harness_mcp_probe",
+            "harness_mcp_connect",
+            "harness_mcp_login",
+            "harness_mcp_login_paste",
+            "harness_mcp_logout",
             "harness_set_engine_limit",
             // The modules (13/11/2026): everything of them that writes.
             "harness_flag_set",
