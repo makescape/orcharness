@@ -144,7 +144,7 @@ Options
                         ajouté à son PATH et journalisé ; refusé s'il ouvrirait le dossier personnel (répétable)
   --mcp <nom>=<sse|http>:<URL> | <nom>=stdio:<tableau JSON>
                         Serveur MCP de la tâche, joint par le harness et appelé depuis le kernel avec
-                        termorcharness.mcp(...) ; chaque appel passe par la politique (répétable). URL en http:// ou
+                        tools.<nom>.<outil>(...) ; chaque appel passe par la politique (répétable). URL en http:// ou
                         https:// (certificats du système). stdio : commande en tableau JSON de chaînes, ex.
                         --mcp 'fs=stdio:[\"npx\",\"-y\",\"serveur\"]', lancée hors sandbox avec tes droits
                         (ton environnement, dans le dossier de la tâche) ; refusé sous Windows

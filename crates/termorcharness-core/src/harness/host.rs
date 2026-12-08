@@ -46,6 +46,10 @@ pub(super) struct TurnHandler<'a> {
     pub search: Option<&'a WorktreeSearch>,
     /// `None` when the task has no MCP server.
     pub mcp: Option<&'a mut termorcharness_mcp::Hub>,
+    /// The user's MCP permission rules, in order ([`crate::mcp_permissions`]).
+    pub mcp_rules: &'a [crate::mcp_permissions::McpRule],
+    /// Every server declared for the task, on or off ([`crate::mcp_permissions::ambiguous`]).
+    pub mcp_declared: &'a std::collections::BTreeSet<String>,
     /// What `termorcharness.skill` may load: the skills the engine was given.
     pub skills: &'a Skills,
     /// The task's contamination, which this cell may add to.
@@ -95,24 +99,12 @@ impl From<Value> for Reply {
 impl TurnHandler<'_> {
     /// Changes of status of MCP servers (`mcp.status`: connected, failed, needs_auth…).
     fn record_mcp_events(&mut self) {
-        let events = self
-            .mcp
-            .as_deref_mut()
-            .map(termorcharness_mcp::Hub::take_events)
-            .unwrap_or_default();
-        // A server's stderr: masked on its real lines first, then journaled on one line.
-        let values = self.harness.secret_values(&self.task_id);
-        for mut event in events {
-            // The server's name is an identifier: kept as it is ([`super::shown::identifier`]).
-            let server = event
-                .payload
-                .as_object_mut()
-                .and_then(|p| p.remove("server"));
-            super::shown::value(&mut event.payload, values.as_deref());
-            if let Some(Value::String(server)) = server {
-                event.payload["server"] = Value::String(super::shown::identifier(&server));
-            }
-            self.record(event.kind, event.payload);
+        let events = match self.mcp.as_deref_mut() {
+            Some(hub) => self.harness.shown_mcp_events(&self.task_id, hub),
+            None => Vec::new(),
+        };
+        for (kind, payload) in events {
+            self.record(kind, payload);
         }
     }
 
@@ -370,7 +362,29 @@ impl TurnHandler<'_> {
                 let server = params.get("server").and_then(Value::as_str);
                 let listing = hub.tools(server, stopped);
                 self.record_mcp_events();
-                Ok(listing?.into())
+                let mut listing = listing?;
+                // A tool whose OpenCode name another tool of this listing shares is said
+                // so where it is listed.
+                let pairs: Vec<(String, String)> = listing
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|(server, tools)| {
+                        let names = tools.as_array().into_iter().flatten();
+                        names.filter_map(|t| Some((server.clone(), t["name"].as_str()?.to_owned())))
+                    })
+                    .collect();
+                let collided = crate::mcp_permissions::collisions(&pairs);
+                for (server, tools) in listing.as_object_mut().into_iter().flatten() {
+                    for tool in tools.as_array_mut().into_iter().flatten() {
+                        let name = tool["name"].as_str().unwrap_or_default().to_owned();
+                        if let Some(other) = collided.get(&(server.clone(), name.clone())) {
+                            tool["collision"] =
+                                json!(crate::mcp_permissions::collision_note(server, &name, other));
+                        }
+                    }
+                }
+                Ok(listing.into())
             }
             "mcp.call" => {
                 let hub = self.mcp.as_deref_mut().ok_or(NO_MCP)?;
@@ -674,46 +688,50 @@ impl TurnHandler<'_> {
                 &self.worktree,
             )
         } else if method == "mcp.call" {
-            // From the server's own listing, never from the call. Only Auto uses it:
-            // asking a server for it in another mode would start it for nothing.
-            let read_only = match (self.mcp.as_deref_mut(), params["server"].as_str()) {
-                (Some(hub), Some(server)) if self.mode == PermissionMode::Auto => {
-                    match params["tool"].as_str() {
-                        Some(tool) => hub.read_only(server, tool, &stopped),
-                        None => Ok(false),
-                    }
-                }
-                _ => Ok(false),
-            };
-            self.record_mcp_events();
-            match read_only {
-                // Stopped while the server was asked: the call ends here, before any
-                // card, which the Stop already refused.
-                Err(interrupted) => Ok(Decision::Deny {
-                    reason: interrupted,
-                }),
-                Ok(read_only) => {
-                    let project_rule = (self.mode == PermissionMode::Ask
-                        && self.taint.sources().is_empty())
-                    .then(|| {
-                        super::project_grants::candidate(
-                            self.placement,
-                            self.mcp.as_deref()?,
-                            &request.input,
-                        )
-                    })
-                    .flatten();
-                    self.harness.authorize_mcp_call(
-                        &self.task_id,
-                        self.turn,
-                        self.mode,
-                        self.taint.sources(),
-                        request,
-                        read_only,
-                        project_rule,
-                    )
-                }
+            let (server, tool) = (
+                params["server"].as_str().unwrap_or_default(),
+                params["tool"].as_str().unwrap_or_default(),
+            );
+            let action = crate::mcp_permissions::tool_name(server, tool);
+            // Decided by the user's rules and the mode alone; what the server says of its
+            // tools changes nothing. An action another declared server could also bear
+            // takes no `allow` (a rule written for the other pair), its `deny` and `ask` only.
+            let hub_names = self.mcp.as_deref().map_or(&[][..], |hub| hub.servers());
+            let declared = self
+                .mcp_declared
+                .iter()
+                .map(String::as_str)
+                .chain(hub_names.iter().map(|spec| spec.name.as_str()));
+            let ambiguous = crate::mcp_permissions::ambiguous(declared, server, tool)
+                .map(|other| crate::mcp_permissions::ambiguity_note(server, tool, &other));
+            let rule = match ambiguous {
+                Some(_) => crate::mcp_permissions::narrowing(self.mcp_rules, &action),
+                None => crate::mcp_permissions::matching(self.mcp_rules, &action),
             }
+            .cloned();
+            let project_rule = (self.mode == PermissionMode::Ask)
+                .then(|| {
+                    super::project_grants::candidate(
+                        self.placement,
+                        self.mcp.as_deref()?,
+                        &request.input,
+                    )
+                })
+                .flatten();
+            self.harness.authorize_mcp_call(
+                &self.task_id,
+                self.turn,
+                self.mode,
+                request,
+                super::authorize::McpVerdict {
+                    server: server.to_owned(),
+                    tool: tool.to_owned(),
+                    action,
+                    rule,
+                    ambiguous,
+                },
+                project_rule,
+            )
         } else {
             self.harness.authorize(
                 &self.task_id,

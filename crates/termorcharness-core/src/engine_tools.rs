@@ -27,55 +27,58 @@ pub const MAX_WAIT_SECS: u64 = 600;
 pub(crate) const ORCHESTRATION_MATRIX: &str = "Choose the smallest justified orchestration: work solo while the diagnosis is open or edits overlap, and provide a reproducible diagnosis or tested fix. Delegate a precise independent question read-only and require a finding with a file, reproduction or test. Use isolated workers only for distinct write scopes, then integrate accepted checkpoints and test their combined candidate. A conflict, uncertain attempt or insufficient authority must remain on hold until resolved. State the observable signal, scope and expected evidence for each choice; do not claim independent scopes or successful checks without evidence.";
 
 /// One tool of the engine: what `tools/list` (MCP) or `dynamicTools` (Codex) give it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolSpec {
-    pub name: &'static str,
+    pub name: String,
     pub description: String,
     pub input_schema: Value,
 }
 
 impl Capabilities {
-    /// The tools beside `run_code`, in the order the engine lists them.
-    pub fn tools(self) -> Vec<ToolSpec> {
+    /// The tools beside `run_code`, in the order the engine lists them: termorcharness's,
+    /// then the native MCP tools of the task ([`Capabilities::mcp_tools`]).
+    pub fn tools(&self) -> Vec<ToolSpec> {
         let mut tools = Vec::new();
         if self.agents {
             tools.push(ToolSpec {
-                name: DELEGATE_TOOL,
+                name: DELEGATE_TOOL.into(),
                 description: DELEGATE_DESCRIPTION.to_owned(),
                 input_schema: delegate_input_schema(self.agent_engines),
             });
         }
         if self.workers {
             tools.push(ToolSpec {
-                name: SPAWN_TASK_TOOL,
+                name: SPAWN_TASK_TOOL.into(),
                 description: SPAWN_TASK_DESCRIPTION.to_owned(),
                 input_schema: spawn_task_input_schema(self.agent_engines),
             });
             tools.push(ToolSpec {
-                name: PLAN_TOOL,
+                name: PLAN_TOOL.into(),
                 description: PLAN_DESCRIPTION.replace("{max}", &MAX_WORKERS.to_string()),
                 input_schema: plan_input_schema(self.agent_engines),
             });
             tools.push(ToolSpec {
-                name: WAIT_TOOL,
+                name: WAIT_TOOL.into(),
                 description: WAIT_DESCRIPTION.replace("{max}", &MAX_WAIT_SECS.to_string()),
                 input_schema: wait_input_schema(),
             });
             tools.push(ToolSpec {
-                name: RESULT_TOOL,
+                name: RESULT_TOOL.into(),
                 description: RESULT_DESCRIPTION.to_owned(),
                 input_schema: result_input_schema(),
             });
         }
+        tools.extend(self.mcp_tools.iter().cloned());
         tools
     }
 
     /// Whether a call of `name` is served: `run_code` always, the others when announced.
     /// A call of a tool the engine was not given is refused before the harness sees it.
-    pub fn offers(self, name: &str) -> bool {
+    pub fn offers(&self, name: &str) -> bool {
         name == "run_code"
             || (self.agents && name == DELEGATE_TOOL)
             || (self.workers && WORKER_TOOLS.contains(&name))
+            || self.mcp_tools.iter().any(|tool| tool.name == name)
     }
 }
 
@@ -212,8 +215,8 @@ pub(crate) fn texts_for_the_model() -> Vec<String> {
 mod tests {
     use super::*;
 
-    fn names(capabilities: Capabilities) -> Vec<&'static str> {
-        capabilities.tools().iter().map(|t| t.name).collect()
+    fn names(capabilities: &Capabilities) -> Vec<String> {
+        capabilities.tools().into_iter().map(|t| t.name).collect()
     }
 
     #[test]
@@ -237,18 +240,18 @@ mod tests {
 
     #[test]
     fn the_worker_tools_come_only_with_workers() {
-        assert!(names(Capabilities::default()).is_empty());
+        assert!(names(&Capabilities::default()).is_empty());
         let delegates = Capabilities {
             agents: true,
             ..Capabilities::default()
         };
-        assert_eq!(names(delegates), ["delegate"]);
+        assert_eq!(names(&delegates), ["delegate"]);
         let both = Capabilities {
             workers: true,
-            ..delegates
+            ..delegates.clone()
         };
         assert_eq!(
-            names(both),
+            names(&both),
             ["delegate", "spawn_task", "plan_tasks", "wait", "result"]
         );
         assert!(both

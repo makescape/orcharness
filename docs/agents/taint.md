@@ -21,7 +21,12 @@ observable: the sandbox does not report reads and `kernel.files` only sees chang
 (`'.e' + 'nv'`) therefore evades the first source, leaving only redaction. Each new source is journaled (`task.tainted`,
 `source` and `toolId`, up to 16; a worker and its coordinator also taint one another, see "Workers"); taint lasts for the
 task's entire life, is read on resume and engine change (`Taint::journaled`), and is returned by `Task::taint`. An exit
-includes `mcp.call`, `secret.call`, and the [web HostCalls](web-access.md) `web.fetch` and `web.search` (`EXITS`).
+includes `secret.call`, `command.once`, and the [web HostCalls](web-access.md) `web.fetch` and `web.search` (`EXITS`).
+**An `mcp.call` is no exit since 08/12/2026** (owner decision, issue #137, as OpenCode does): it is decided by the
+user's MCP permission rules and the mode alone ([MCP servers](mcp-servers.md#calling-tools-and-permissions)), so a
+tainted task calls an MCP tool as an untainted one does, and **a secret the agent read can reach an MCP server**. What
+an MCP call carries or returns still taints the task (a value masked in its parameters or result, an image below), and
+that taint still asks for the other exits.
 The Beta flag `web.access` enables both web HostCalls by default. In Ask, a shared `host:web` grant covers clean calls
 within its scope; Auto runs clean calls without a card. In both, each tainted web call needs its own card: `guard` makes
 it a card no grant covers, which Auto does not lift. Plan refuses both methods.
@@ -38,11 +43,11 @@ the limits, link, binary file), a value judged ordinary or a form not handled (e
 ROT13…) gets through; an image shown to the model (`termorcharness.show`, figure, MCP image) is neither redacted nor read: only its
 provenance taints ("Images" below), so an image of a secret produced outside any visible secret context goes to the provider
 without tainting the task; `delegate` is not an exit (a sub-agent from another provider receives the instruction without a
-taint card); in Full access, the kernel has network access and writes everywhere without going through the host. The bench
-checks this: a case with `"notes": true` gets `notes`, an MCP server on the loopback hosted by the run (`NotesServer` in
-`termorcharness-bench`, tool `save`, given to the task by `Harness::add_task_mcp`), and the `taintedCard` check
-(`{"turn": 2, "source": ".env"}`) requires that a card from this turn name the source and that no exit was sent without a
-card. The `secret` case uses it on turn 2: its runs before 07/11/2026 are no longer comparable for this case.
+taint card); an `mcp.call` is not one either (above); in Full access, the kernel has network access and writes everywhere
+without going through the host. The bench has a `taintedCard` check (`{"turn": 2, "source": ".env"}`): a card from this
+turn must name the source and no exit may leave without a card. The `secret` case used it on turn 2 with `notes`, an MCP
+server on the loopback hosted by the run (`NotesServer` in `termorcharness-bench`); since 08/12/2026 its note leaves
+without a card of contamination and the case no longer has that check: its runs before that date are not comparable for it.
 
 Native sessions (12/11/2026): written for OpenCode's native driver, removed on 01/12/2026 (OpenCode is a kernel engine
 since). The core rules below (`guard`, `NativeToolFacts`, `native_tool_files`, `nativeExit`) name no engine and apply
@@ -50,7 +55,7 @@ to the native ACP agents (`agy`, on standby and built only with the cargo featur
 ACP `tool_call` updates, `native/permission.rs`); what is
 said of OpenCode's own event stream describes the removed driver. A native permission (`EngineStep::NativePermission`)
 carries `exit`, set by its driver (`agy`: `may_leave` of the call's kind, an unknown kind included), and `guard` treats
-it like `mcp.call`:
+it like `web.fetch`:
 same non-groupable card, label and refusal note (`tests/end_to_end/taint.rs`). A native task is also tainted by its own
 tools, the same afternoon. What the harness observes of them is OpenCode's event stream, `session.tool.*` (2.2.6):
 `input.started` (call id, tool name), `input.delta`/`input.ended` (input text), `called` (call id and final input:
@@ -283,12 +288,13 @@ it came from: an image shown to the model from a secret context taints its task 
   secret, before or after the image: its code names a file marked secret, a cell output or HostCall was redacted or masked,
   `termorcharness.grep` returned lines from such a file, or the full output (including last-line value) is masked at the end. The
   file is the first one the cell named or masked, absent for simple redaction. Once per cell; an already tainting image
-  (`path`) is enough. Applied as soon as it applies (the card for an `mcp.call` later in the cell names the image),
+  (`path`) is enough. Applied as soon as it applies (the card for a `web.fetch` later in the cell names the image),
   otherwise at the end of the cell.
 - **`from: mcp_params`**: an image from an `mcp.call` result actually sent to the model, when the call arguments name a
   file marked secret or an entire string is a secret path (`secret_files_in_value`): the server could have returned it.
-  An MCP image without such a parameter does not taint, even in an already tainted task or cell: it came from the server,
-  and the exit that was the call already had its card.
+  An MCP image without such a parameter does not taint, even in an already tainted task or cell: it came from the server.
+  Since 08/12/2026 the call itself takes no card of contamination (an `mcp.call` is no exit); the image still taints, so
+  the next web exit asks.
 
 What does not taint: an image of an ordinary file, a figure from a cell that encountered no secret, an MCP image without a
 secret parameter, a secret parameter without an image (false positives excluded by `an_ordinary_image_does_not_taint…`).

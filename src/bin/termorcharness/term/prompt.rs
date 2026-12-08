@@ -6,6 +6,10 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::sync::Mutex;
 use termorcharness::permissions::{Answer, Approver, Card, Decision, Scope};
 
+/// Why a card is refused when no terminal can answer it, for the model and the journal.
+const NO_TERMINAL: &str =
+    "carte refusée : aucun terminal pour y répondre (relancer dans un terminal, ou avec --yes)";
+
 /// Held while a card waits for its answer in the terminal.
 static ASKING: Mutex<()> = Mutex::new(());
 
@@ -40,6 +44,15 @@ impl Approver for Prompt {
                 decision: Decision::Allow,
                 scope,
             };
+        }
+        // No terminal to answer in (a pipe, a script): refused at once, never left
+        // waiting, as OpenCode refuses what would ask in a run without a prompt.
+        if !std::io::stdin().is_terminal() {
+            println!("{header} {}", paint(DIM, "(refusée : pas de terminal)"));
+            return Decision::Deny {
+                reason: NO_TERMINAL.into(),
+            }
+            .into();
         }
         // The cards of `--workers` come from several threads: one question at a time.
         let _asking = ASKING.lock().unwrap_or_else(|p| p.into_inner());

@@ -92,6 +92,13 @@ impl ToolSet {
 
     /// Tools outside the allowlists; empty when the set is acceptable.
     pub fn unexpected(&self) -> Vec<String> {
+        self.unexpected_beside(&[])
+    }
+
+    /// [`Self::unexpected`], `native` being accepted in Code Mode too: the native MCP
+    /// tools the harness itself gave the thread (`codemode: false`,
+    /// `Capabilities::mcp_tools`), by the names it gave them.
+    fn unexpected_beside(&self, native: &[String]) -> Vec<String> {
         let top = self
             .tools
             .iter()
@@ -100,7 +107,7 @@ impl ToolSet {
         let nested = self
             .code_mode
             .iter()
-            .filter(|t| !ALLOWED_CODE_MODE_TOOLS.contains(&t.as_str()))
+            .filter(|t| !ALLOWED_CODE_MODE_TOOLS.contains(&t.as_str()) && !native.contains(t))
             .map(|t| format!("exec:{t}"));
         top.chain(nested).collect()
     }
@@ -136,9 +143,11 @@ impl ToolSet {
         }
     }
 
-    /// Accepts the set of a thread that must reach `run_code` and nothing else.
-    pub fn check(&self) -> Result<(), String> {
-        let unexpected = self.unexpected();
+    /// Accepts the set of a thread that must reach `run_code` and nothing else but the
+    /// `native` MCP tools the harness gave it. A name Codex would change is not one of
+    /// them: the thread stops, as for any tool outside the harness.
+    pub fn check(&self, native: &[String]) -> Result<(), String> {
+        let unexpected = self.unexpected_beside(native);
         if !unexpected.is_empty() {
             return Err(format!(
                 "Codex expose des outils hors du harness : {}",
@@ -217,7 +226,7 @@ mod tests {
             ToolSet::from_item(&item(json!([functions(&["apply_patch", "run_code"])]))).unwrap();
         assert_eq!(set.tools, ["functions.exec", "functions.wait"]);
         assert_eq!(set.code_mode, ["apply_patch", "run_code"]);
-        assert_eq!(set.check(), Ok(()));
+        assert_eq!(set.check(&[]), Ok(()));
     }
 
     #[test]
@@ -245,7 +254,7 @@ mod tests {
             "result"
         ])])))
         .unwrap();
-        assert_eq!(set.check(), Ok(()));
+        assert_eq!(set.check(&[]), Ok(()));
         for removed in [
             "send_task",
             "ask_coordinator",
@@ -254,7 +263,7 @@ mod tests {
         ] {
             let set =
                 ToolSet::from_item(&item(json!([functions(&["run_code", removed])]))).unwrap();
-            assert!(set.check().is_err(), "{removed}");
+            assert!(set.check(&[]).is_err(), "{removed}");
         }
     }
 
@@ -266,16 +275,27 @@ mod tests {
         let set =
             ToolSet::from_item(&item(json!([functions(&["run_code"]), collaboration]))).unwrap();
         assert_eq!(set.unexpected(), ["collaboration.spawn_agent"]);
-        assert!(set.check().unwrap_err().contains("spawn_agent"));
+        assert!(set.check(&[]).unwrap_err().contains("spawn_agent"));
 
         let set = ToolSet::from_item(&item(json!([functions(&["run_code", "fetch"])]))).unwrap();
         assert_eq!(set.unexpected(), ["exec:fetch"]);
     }
 
+    /// A native MCP tool (`codemode: false`) the harness gave the thread is accepted,
+    /// by the name it gave and only for a thread it gave it to.
+    #[test]
+    fn a_native_mcp_tool_the_harness_gave_is_accepted_by_its_name_only() {
+        let set =
+            ToolSet::from_item(&item(json!([functions(&["run_code", "gh_get-issue"])]))).unwrap();
+        assert!(set.check(&[]).unwrap_err().contains("exec:gh_get-issue"));
+        assert_eq!(set.check(&["gh_get-issue".to_owned()]), Ok(()));
+        assert!(set.check(&["gh_get_issue".to_owned()]).is_err());
+    }
+
     #[test]
     fn a_thread_without_run_code_or_another_item_is_not_accepted() {
         let set = ToolSet::from_item(&item(json!([functions(&["apply_patch"])]))).unwrap();
-        assert!(set.check().unwrap_err().contains("run_code"));
+        assert!(set.check(&[]).unwrap_err().contains("run_code"));
         assert!(ToolSet::from_item(&json!({ "type": "message", "role": "developer" })).is_none());
     }
 }

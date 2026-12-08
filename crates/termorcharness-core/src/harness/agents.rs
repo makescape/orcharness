@@ -862,7 +862,8 @@ impl ExecHandler for AgentHandler<'_> {
             "skill.load" => load_skill(self.skills, params).map(|reply| reply.value),
             // Its report is text: the model that called it reads no image of its cells.
             "image.show" => Err("a sub-agent sends no image: report what matters in words".into()),
-            // Every MCP call asks the user, which a sub-agent cannot do.
+            // Refused in this step (issue #137): a call's card would ask the user, which a
+            // sub-agent cannot do. OpenCode gives its sub-agents the tools its rules allow.
             "mcp.tools" | "mcp.call" => Err(
                 "MCP servers are not reachable from a sub-agent: say in your report what to ask them".into(),
             ),

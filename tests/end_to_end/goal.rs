@@ -430,3 +430,94 @@ fn a_reopened_session_pauses_its_goal() {
     assert_eq!(goal.status, GoalStatus::Paused);
     h.close_task(t).unwrap();
 }
+
+/// A goal turn that cannot start (here a permission file that does not read) pauses the
+/// goal with the error, once, as `run --goal` drives it: no turn is asked for again.
+#[test]
+fn a_goal_turn_that_cannot_start_pauses_the_goal() {
+    let directory = tempdir();
+    let h = harness_with_flags(directory.path(), &["runtime.goal"], Arc::default());
+    let root = repo(directory.path());
+    let mut task = h.create_task(&root, "goal-unstarted", "HEAD").unwrap();
+    h.set_goal(&task.id, spec("Do the work.", &[])).unwrap();
+    std::fs::write(
+        directory.path().join("data/mcp.json"),
+        "{ \"permissions\": {} }",
+    )
+    .unwrap();
+    let (mut engine, prompts) = Turns::new(vec![]);
+    let mut attempts = 0;
+    // The CLI's loop (`goal_loop` in `src/bin/termorcharness/runs.rs`).
+    loop {
+        match h.goal_next(&mut task).unwrap() {
+            GoalStep::Continue(prompt) => {
+                attempts += 1;
+                assert!(
+                    attempts < 3,
+                    "the goal asked again for a turn that cannot start"
+                );
+                let error = h.run_turn(&mut task, &prompt, &mut engine).unwrap_err();
+                assert!(h
+                    .goal_turn_unstarted(&mut task, &error.to_string())
+                    .unwrap());
+            }
+            GoalStep::Wait(_) => panic!("nothing to wait for"),
+            GoalStep::Idle => break,
+        }
+    }
+    assert_eq!(attempts, 1);
+    assert!(prompts.lock().unwrap().is_empty());
+    let goal = h.goal(&task.id).unwrap().unwrap();
+    assert_eq!(goal.status, GoalStatus::Paused);
+    let reason = goal.reason.unwrap();
+    assert!(
+        reason.starts_with("le tour n'a pas pu partir") && reason.contains("mcp.json"),
+        "{reason}"
+    );
+    assert!(kinds(&h, &task, "turn.started").is_empty());
+    // A turn that started and failed is the journal's to tell: nothing pending here.
+    assert!(!h.goal_turn_unstarted(&mut task, "x").unwrap());
+}
+
+/// A goal turn whose checkpoint fails (a leftover lock of its private index) has not
+/// started either, though it got past the turn's other preparations: the goal pauses
+/// after one attempt, with no `turn.started`.
+#[test]
+fn a_goal_turn_whose_checkpoint_fails_pauses_the_goal() {
+    let directory = tempdir();
+    let h = harness_with_flags(directory.path(), &["runtime.goal"], Arc::default());
+    let root = repo(directory.path());
+    let mut task = h.create_task(&root, "goal-locked", "HEAD").unwrap();
+    h.set_goal(&task.id, spec("Do the work.", &[])).unwrap();
+    let scratch = directory.path().join("data/scratch/goal-locked");
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::write(scratch.join("checkpoint.index.lock"), "").unwrap();
+    let (mut engine, prompts) = Turns::new(vec![]);
+    let mut attempts = 0;
+    loop {
+        match h.goal_next(&mut task).unwrap() {
+            GoalStep::Continue(prompt) => {
+                attempts += 1;
+                assert!(
+                    attempts < 3,
+                    "the goal asked again for a turn that cannot start"
+                );
+                let error = h.run_turn(&mut task, &prompt, &mut engine).unwrap_err();
+                assert!(h
+                    .goal_turn_unstarted(&mut task, &error.to_string())
+                    .unwrap());
+            }
+            GoalStep::Wait(_) => panic!("nothing to wait for"),
+            GoalStep::Idle => break,
+        }
+    }
+    assert_eq!(attempts, 1);
+    assert!(prompts.lock().unwrap().is_empty());
+    let goal = h.goal(&task.id).unwrap().unwrap();
+    assert_eq!(goal.status, GoalStatus::Paused);
+    assert!(goal
+        .reason
+        .unwrap()
+        .starts_with("le tour n'a pas pu partir"));
+    assert!(kinds(&h, &task, "turn.started").is_empty());
+}

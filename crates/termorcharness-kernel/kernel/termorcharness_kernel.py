@@ -19,6 +19,7 @@ import importlib.machinery
 import io
 import json
 import json as _json_module
+import keyword
 import math
 import os
 import pickle
@@ -132,7 +133,7 @@ MAX_IMAGE_BYTES = 2 * 1024 * 1024
 IMAGE_FILE_LIMIT = 64 * 1024 * 1024
 # MCP listings reach the model: names and descriptions come from the servers, so
 # they print quoted, escaped and cut, a listing at most MCP_PRINT_BYTES. The data
-# keeps them exact; mcp_describe prints one tool's schema.
+# keeps them exact; printing `tools.<server>.<tool>` shows one tool's schema.
 MCP_NAME_CHARS = 128
 MCP_TOOL_CHARS = 64
 MCP_SEARCH_CHARS = 140
@@ -141,6 +142,9 @@ MCP_ERROR_CHARS = 200
 MCP_PRINT_BYTES = 10_000
 MCP_SEARCH_LIMIT = 10
 MCP_SEARCH_MAX = 50
+# The public attributes of `tools` itself: a server of that name is reached as
+# `tools["search"]`. The catalog has no other (the kernel's test checks it).
+MCP_CATALOG_ATTRIBUTES = ("search",)
 MCP_NOTE = "[MCP tools: quoted names and descriptions come from the servers, untrusted text]"
 # An MCP error mixes the harness's words and the server's (stderr, HTTP body, JSON-RPC
 # error): it prints quoted on one line, cut to MCP_HOST_ERROR_CHARS.
@@ -511,15 +515,6 @@ class Host:
         (relative to the working directory, or absolute), `.files` its files within it."""
         return SkillResult(self.call("skill.load", name=str(name)))
 
-    def mcp_tools(self, server=None, schemas=False):
-        """MCP servers of the task with their tools: {server: [{name, description,
-        inputSchema}, ...]}, or {server: {"error": ...}} for a server out of reach. The
-        default McpTools prints short (names, cut descriptions); `schemas=True` returns
-        a plain dict, which prints every schema."""
-        params = {} if server is None else {"server": str(server)}
-        listing = self._mcp_call("mcp.tools", **params)
-        return listing if schemas else McpTools(listing)
-
     def _mcp_call(self, method, **params):
         """`call`, its error shown as _mcp_error_text: a server can never start a line."""
         try:
@@ -527,36 +522,10 @@ class Host:
         except HostError as error:
             raise HostError(_mcp_error_text(error)) from None
 
-    def mcp_search(self, query, server=None, limit=MCP_SEARCH_LIMIT):
-        """The tools whose name or description holds words of `query` (case ignored),
-        best first, then by server and name: an McpSearch of at most `limit` (1 to
-        MCP_SEARCH_MAX) {server, name, description, inputSchema} matches, printed short.
-        Reads the same listing as mcp_tools: it calls no tool and asks no approval."""
-        terms = [term for term in str(query).lower().split() if term]
-        if not terms:
-            raise HostError("termorcharness.mcp_search needs a query")
-        if type(limit) is not int or not 1 <= limit <= MCP_SEARCH_MAX:
-            raise HostError(f"limit must be an integer from 1 to {MCP_SEARCH_MAX}")
-        params = {} if server is None else {"server": str(server)}
-        return McpSearch(self._mcp_call("mcp.tools", **params), terms, limit)
-
-    def mcp_describe(self, server, tool):
-        """The tool `tool` of the MCP server `server`: an McpTool {server, name,
-        description, inputSchema}, its inputSchema exactly as the server sent it."""
-        server, tool = str(server), str(tool)
-        tools = self._mcp_call("mcp.tools", server=server).get(server)
-        for entry in tools if isinstance(tools, list) else []:
-            if isinstance(entry, dict) and entry.get("name") == tool:
-                return McpTool(server, entry)
-        raise HostError(f"no tool {tool!r} on the MCP server {server!r}: "
-                        "termorcharness.mcp_search(query) finds one")
-
-    def mcp(self, server, tool, **arguments):
-        """Call `tool` of the MCP server `server` with `arguments`; the harness reaches
-        the server, after its policy. Returns an McpResult (`.text`, `.is_error`,
-        `["content"]`)."""
-        return McpResult(self._mcp_call("mcp.call", server=str(server), tool=str(tool),
-                                        arguments=arguments))
+    def _native_mcp(self, server, tool, arguments):
+        """A native MCP tool the engine called (`codemode: false`): the same call as
+        `tools[server][tool](...)`, its JSON arguments as the engine sent them."""
+        return McpServer(self, server)[tool](_json_module.loads(arguments))
 
     def show(self, image, label=None):
         """Show an image to the model: a file path, image bytes (PNG, JPEG, GIF, WebP), a
@@ -582,8 +551,7 @@ class Host:
 
     def __repr__(self):
         return ("<termorcharness host: write_file(path, text), info(), grep(pattern, path=None, ...), "
-                "skill(name), mcp_tools(server=None), mcp_search(query), mcp_describe(server, tool), "
-                "mcp(server, tool, **arguments), "
+                "skill(name), tools (MCP), "
                 "show(image, label=None), call(method, **params)>")
 
 
@@ -775,7 +743,7 @@ def _mcp_bounded(lines, hidden, what):
         size += cost
     if hidden:
         out.append(f"[{hidden} more {what} not shown: output cut at {MCP_PRINT_BYTES} bytes; "
-                   "narrow it with termorcharness.mcp_search(query, server=...)]")
+                   "narrow it with tools.search(query, server=...)]")
     return "\n".join(out)
 
 
@@ -802,82 +770,232 @@ def _mcp_error_text(error):
     return _mcp_quoted(str(error), MCP_HOST_ERROR_CHARS)
 
 
-class McpTools(dict):
-    """Result of termorcharness.mcp_tools(): the listing as the harness gives it,
-    {server: [{name, description, inputSchema}, ...]} or {server: {"error": ...}}.
-    Prints short: one line per tool under its server, quoted name and description cut
-    to MCP_TOOL_CHARS, MCP_PRINT_BYTES in all; mcp_describe prints a tool's schema."""
+def _mcp_segment(name, reserved=()):
+    """One step of a tool's path as the model writes it: `.name` for a short ASCII
+    identifier, else `["name"]`, quoted and escaped as _mcp_quoted does (a valid Python
+    string until it is cut). A name starting with `_` or in `reserved` takes brackets:
+    as an attribute it would reach the object's own."""
+    name = str(name)
+    if (name.isascii() and name.isidentifier() and not keyword.iskeyword(name)
+            and not name.startswith("_") and name not in reserved
+            and len(name) <= MCP_NAME_CHARS):
+        return "." + name
+    return "[" + _mcp_quoted(name, MCP_NAME_CHARS) + "]"
 
-    def __str__(self):
-        lines, errors = [], {}
-        for server, tools in self.items():
-            if not isinstance(tools, list):
-                errors[server] = tools.get("error") if isinstance(tools, dict) else tools
-                continue
-            lines.append(f"{_mcp_quoted(server, MCP_NAME_CHARS)}: {len(tools)} tools")
-            lines.extend(f"  {_mcp_quoted(tool.get('name'), MCP_NAME_CHARS)}: "
-                         f"{_mcp_quoted(tool.get('description'), MCP_TOOL_CHARS)}"
-                         for tool in tools if isinstance(tool, dict))
-        return _mcp_bounded(lines + _mcp_error_lines(errors), 0,
-                            "lines")
 
-    __repr__ = __str__
+def _mcp_path(server, tool=None):
+    """How the model calls `tool` of `server` (`tools.gh.search`, `tools["a-b"]["c-d"]`),
+    or reaches the server itself."""
+    path = "tools" + _mcp_segment(server, MCP_CATALOG_ATTRIBUTES)
+    return path if tool is None else path + _mcp_segment(tool)
+
+
+class McpCatalog:
+    """`tools` in a cell: the task's MCP servers as OpenCode's code mode shows them.
+    `tools.<server>.<tool>(...)`, or `tools["my-server"]["my-tool"](...)` for a name
+    that is not an identifier; `print(tools)` lists the servers with their tool
+    counts, no signature; `tools.search(query)` finds tools with their schemas. The
+    harness reaches every server, after its policy."""
+
+    def __init__(self, host):
+        self._host = host
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return McpServer(self._host, name)
+
+    def __getitem__(self, name):
+        return McpServer(self._host, str(name))
+
+    def search(self, query="", server=None, limit=MCP_SEARCH_LIMIT, offset=0):
+        """The tools whose name or description holds words of `query` (case ignored),
+        best first, then by server and name; an exact path (`tools.gh.search_issues` or
+        `gh.search_issues`) gives that tool alone, and an empty query every tool.
+        `server` keeps one server's. An McpSearch of at most `limit` (1 to
+        MCP_SEARCH_MAX) {path, server, name, description, inputSchema} items from
+        `offset`, with `remaining` and `next` ({"offset": n} or None) as OpenCode's.
+        Reads the servers' listings: it calls no tool and asks no approval."""
+        if type(limit) is not int or not 1 <= limit <= MCP_SEARCH_MAX:
+            raise HostError(f"limit must be an integer from 1 to {MCP_SEARCH_MAX}")
+        if type(offset) is not int or offset < 0:
+            raise HostError("offset must be an integer from 0")
+        params = {} if server is None else {"server": str(server)}
+        listing = self._host._mcp_call("mcp.tools", **params)
+        return McpSearch(listing, str(query or ""), limit, offset)
+
+    def __repr__(self):
+        tools, errors = _mcp_entries(self._host._mcp_call("mcp.tools"))
+        counts = {}
+        for server, _ in tools:
+            counts[server] = counts.get(server, 0) + 1
+        for server in errors:
+            counts.pop(server, None)
+        lines = [f"- {_mcp_path(server)} ({_mcp_count(n)}, none shown)"
+                 for server, n in sorted(counts.items())]
+        if not lines and not errors:
+            lines.append("no MCP tool is available")
+        else:
+            lines.append("Find a tool and its input schema with tools.search(query); "
+                         "do not guess tool names.")
+        return _mcp_bounded(lines + _mcp_error_lines(errors), 0, "lines")
+
+    __str__ = __repr__
+
+
+def _mcp_collision(tool):
+    """What the harness says of a tool whose OpenCode name another shares: it is not
+    offered, its calls are refused. Quoted: it names tools of the servers."""
+    note = tool.get("collision")
+    return f" [{_mcp_quoted(note, MCP_DESCRIBE_CHARS)}]" if note else ""
+
+
+def _mcp_count(n):
+    return "1 tool" if n == 1 else f"{n} tools"
+
+
+class McpServer:
+    """`tools.<server>`: its tools as attributes or items; prints one line per tool."""
+
+    def __init__(self, host, server):
+        self._host = host
+        self._server = server
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return McpTool(self._host, self._server, name)
+
+    def __getitem__(self, name):
+        return McpTool(self._host, self._server, str(name))
+
+    def __repr__(self):
+        listing = self._host._mcp_call("mcp.tools", server=self._server)
+        tools, errors = _mcp_entries(listing)
+        lines = [f"{_mcp_path(self._server)}: {_mcp_count(len(tools))}"]
+        # Under its server's line: each tool by the step that reaches it from there.
+        lines.extend(f"  {_mcp_segment(tool.get('name'))}: "
+                     f"{_mcp_quoted(tool.get('description'), MCP_TOOL_CHARS)}"
+                     f"{_mcp_collision(tool)}"
+                     for _, tool in tools)
+        return _mcp_bounded(lines + _mcp_error_lines(errors), 0, "lines")
+
+    __str__ = __repr__
+
+
+class McpTool:
+    """`tools.<server>.<tool>`: call it with the tool's arguments, as keywords
+    (`tools.gh.search(query="x")`) or as one dict (`tools.gh.search({"from": 1})`).
+    Returns an McpResult. Prints the tool's description and input schema."""
+
+    def __init__(self, host, server, name):
+        self._host = host
+        self._server = server
+        self._name = name
+
+    def __call__(self, *args, **arguments):
+        if args:
+            if len(args) > 1 or arguments or not isinstance(args[0], dict):
+                raise HostError(f"{_mcp_path(self._server, self._name)} takes its arguments "
+                                "as keywords or as one dict")
+            arguments = args[0]
+        return McpResult(self._host._mcp_call("mcp.call", server=str(self._server),
+                                              tool=str(self._name), arguments=arguments))
+
+    def __repr__(self):
+        listing = self._host._mcp_call("mcp.tools", server=self._server)
+        tools, _ = _mcp_entries(listing)
+        for _, tool in tools:
+            if tool.get("name") == self._name:
+                return (f"{MCP_NOTE}\n{_mcp_path(self._server, self._name)}: "
+                        f"{_mcp_quoted(tool.get('description'), MCP_DESCRIBE_CHARS)}\n"
+                        f"inputSchema: {json.dumps(tool.get('inputSchema'))}")
+        raise HostError(f"no tool {_mcp_path(self._server, self._name)}: "
+                        "tools.search(query) finds one")
+
+    __str__ = __repr__
+
+
+def _mcp_exact(query):
+    """(server, tool) an exact path names (`tools.gh.x`, `gh.x`, `tools["a"]["b"]`), or None."""
+    text = query.strip()
+    if text.startswith("tools"):
+        try:
+            node = ast.parse(text, mode="eval").body
+        except SyntaxError:
+            node = None
+        steps = []
+        while isinstance(node, (ast.Attribute, ast.Subscript)):
+            if isinstance(node, ast.Attribute):
+                steps.append(node.attr)
+            elif isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+                steps.append(node.slice.value)
+            else:
+                return None
+            node = node.value
+        if isinstance(node, ast.Name) and node.id == "tools" and len(steps) == 2:
+            return steps[1], steps[0]
+        return None
+    parts = text.split(".")
+    return (parts[0], parts[1]) if len(parts) == 2 and all(parts) else None
 
 
 class McpSearch(list):
-    """Result of termorcharness.mcp_search: [{server, name, description, inputSchema}, ...]
-    as the servers sent them, best match first; `truncated` when more tools matched
-    than `limit`, `unavailable` {server: error} for the servers out of reach. Prints
-    one quoted line per match, MCP_PRINT_BYTES in all."""
+    """Result of tools.search: [{path, server, name, description, inputSchema}, ...] as
+    the servers sent them, best match first; `remaining` matches after these, `next`
+    ({"offset": n} or None), `unavailable` {server: error} for the servers out of
+    reach. Prints one quoted line per match and its schema, MCP_PRINT_BYTES in all."""
 
-    def __init__(self, listing, terms, limit):
+    def __init__(self, listing, query, limit, offset):
         tools, self.unavailable = _mcp_entries(listing)
-        scored = []
-        for server, tool in tools:
-            name = str(tool.get("name") or "").lower()
-            text = str(tool.get("description") or "").lower()
-            score = sum(2 if term in name else 1 if term in text else 0 for term in terms)
-            if score:
-                scored.append((-score, server, name, tool))
-        scored.sort(key=lambda item: item[:3])
-        self.truncated = len(scored) > limit
-        super().__init__({"server": server, **tool} for _, server, _, tool in scored[:limit])
+        exact = _mcp_exact(query)
+        found = [(server, tool) for server, tool in tools
+                 if exact is not None and (server, tool.get("name")) == exact]
+        if found:
+            ranked = found[:1]
+        else:
+            terms = [term for term in query.lower().split() if term]
+            scored = []
+            for server, tool in tools:
+                name = str(tool.get("name") or "").lower()
+                text = str(tool.get("description") or "").lower()
+                score = sum(2 if term in name else 1 if term in text else 0 for term in terms)
+                if score or not terms:
+                    scored.append((-score, server, name, tool))
+            scored.sort(key=lambda item: item[:3])
+            ranked = [(server, tool) for _, server, _, tool in scored]
+        page = ranked[offset:offset + limit]
+        self.remaining = max(0, len(ranked) - offset - len(page))
+        self.next = {"offset": offset + len(page)} if self.remaining else None
+        super().__init__({"path": _mcp_path(server, tool.get("name")), "server": server,
+                          **tool} for server, tool in page)
 
     def __str__(self):
-        lines = [f"{_mcp_quoted(t['server'], MCP_NAME_CHARS)} / "
-                 f"{_mcp_quoted(t.get('name'), MCP_NAME_CHARS)}: "
-                 f"{_mcp_quoted(t.get('description'), MCP_SEARCH_CHARS)}" for t in self]
+        lines = []
+        for t in self:
+            lines.append(f"{t['path']}: {_mcp_quoted(t.get('description'), MCP_SEARCH_CHARS)}"
+                         f"{_mcp_collision(t)}")
+            lines.append(f"  inputSchema: {_mcp_schema(t.get('inputSchema'))}")
         if not self:
-            lines.append("no tool matches: try other words, or termorcharness.mcp_tools()")
-        if self.truncated:
-            lines.append(f"[more tools match: narrow the query or raise limit, up to {MCP_SEARCH_MAX}]")
-        return _mcp_bounded(lines + _mcp_error_lines(self.unavailable), 0,
-                            "lines")
+            lines.append("no tool matches: try other words, or print(tools)")
+        if self.remaining:
+            lines.append(f"[{self.remaining} more match: tools.search(..., "
+                         f"offset={self.next['offset']}) or a narrower query]")
+        return _mcp_bounded(lines + _mcp_error_lines(self.unavailable), 0, "lines")
 
     __repr__ = __str__
 
 
-class McpTool(dict):
-    """Result of termorcharness.mcp_describe: `server`, `name`, `description` and
-    `inputSchema`, as the server sent them. Prints the quoted name, the description
-    cut to MCP_DESCRIBE_CHARS and the schema as ASCII JSON on one line."""
-
-    def __init__(self, server, tool):
-        super().__init__(server=server, name=tool.get("name"),
-                         description=tool.get("description"),
-                         inputSchema=tool.get("inputSchema"))
-
-    def __str__(self):
-        return (f"{MCP_NOTE}\n{_mcp_quoted(self['server'], MCP_NAME_CHARS)} / "
-                f"{_mcp_quoted(self['name'], MCP_NAME_CHARS)}: "
-                f"{_mcp_quoted(self['description'], MCP_DESCRIBE_CHARS)}\n"
-                f"inputSchema: {json.dumps(self['inputSchema'])}")
-
-    __repr__ = __str__
+def _mcp_schema(schema):
+    """A schema as ASCII JSON on one line, cut to MCP_DESCRIBE_CHARS on screen."""
+    text = json.dumps(schema)
+    if len(text) > MCP_DESCRIBE_CHARS:
+        return text[:MCP_DESCRIBE_CHARS] + "… [cut: print the tool for its whole schema]"
+    return text
 
 
 class McpResult(dict):
-    """Result of termorcharness.mcp, as the server sent it: `content` (text, image, resource
+    """Result of a call of tools.<server>.<tool>, as the server sent it: `content` (text, image, resource
     parts), `isError`, and `structuredContent` when the tool returns one. Prints
     its text parts; binary parts are only named, their base64 stays in `content`."""
 
@@ -1445,7 +1563,9 @@ def _size_hint(value):
 
 def _snapshot(message, namespace):
     global _slow_snapshot
-    names = [(name, value) for name, value in list(namespace.items()) if _state_name(name)]
+    # `tools` is the kernel's own unless a cell bound the name to something else.
+    names = [(name, value) for name, value in list(namespace.items())
+             if _state_name(name) and not isinstance(value, McpCatalog)]
     key = tuple((name, id(value)) for name, value in names)
     if key == _slow_snapshot:
         return {"failed": True, "slow": True}
@@ -1708,7 +1828,11 @@ def main():
     if "goal" in helpers:
         host.goal = Goal(host)
     _prepare_images(host)
-    namespace = {"__name__": "__main__", "termorcharness": host, "HostError": HostError}
+    host.tools = McpCatalog(host)
+    namespace = {"__name__": "__main__", "termorcharness": host, "HostError": HostError,
+                 "tools": host.tools,
+                 # A native MCP tool's call (`codemode: false`), as the harness writes it.
+                 "_termorcharness_native_mcp": host._native_mcp}
     if "job_runner" in helpers:
         namespace["_termorcharness_run_job"] = lambda encoded: _run_job(encoded, host)
     sys.stdout, sys.stderr = _capture_fds((_Output("stdout"), _Output("stderr")))

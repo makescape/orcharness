@@ -148,8 +148,12 @@ impl AcpEngine {
         let command = config.command().map_err(err)?;
         let withheld_env = crate::withheld_env(&command);
         let (sender, receiver) = rpc::channel();
-        let bridge =
-            Bridge::start(&config.work_dir, config.capabilities, sender.clone()).map_err(err)?;
+        let bridge = Bridge::start(
+            &config.work_dir,
+            config.capabilities.clone(),
+            sender.clone(),
+        )
+        .map_err(err)?;
         let (process, init) = {
             let _one_at_a_time = crate::starting();
             let mut process = AgentProcess::spawn(command, sender, receiver).map_err(err)?;

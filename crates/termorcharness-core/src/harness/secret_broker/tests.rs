@@ -1332,13 +1332,16 @@ fn a_broker_value_a_cell_wrote_into_the_change_is_never_published() {
 /// Every combination of the other helpers in `capabilities_off.json`, based on the code
 /// at 319c157 before the broker existed, with the current `run_code` title guidance.
 fn engine_view(flags: &crate::flags::Flags) -> Value {
-    // MCP search and describe are an intentional addition, independent of the flag.
-    const MCP_SEARCH_SENTENCE: &str =
-        "with its tools, briefly; `termorcharness.mcp_search(query)` finds tools by words, \
-        and `termorcharness.mcp_describe(server, tool)` gives one tool's input schema. Call";
-    const MCP_LISTING_SENTENCE: &str = "with its tools and their input schemas; call";
-    const MCP_SEARCH_HELPERS: &str =
-        " termorcharness.mcp_search(query), termorcharness.mcp_describe(server, tool),";
+    // The MCP surface (OpenCode's `tools.<server>.<tool>`, 08/12/2026) is an intentional
+    // change, independent of the flag: compared as the historical text.
+    const MCP_HISTORICAL: &str = "MCP servers are attached to this task. `termorcharness.mcp_tools()` lists each server \
+        with its tools and their input schemas; call a tool with `termorcharness.mcp(server, tool, **arguments)`. It returns the MCP \
+        result: `.text` joins its text parts, `['content']` holds every part (images as base64 `data`, also shown to you with the result of the cell), and \
+        `.is_error` tells whether the tool failed. A server keeps its state (a browser page, a session) across calls and cells.";
+    const MCP_HELPERS: &str =
+        " MCP tools as tools.<server>.<tool>(**arguments), print(tools), tools.search(query)";
+    const MCP_HISTORICAL_HELPERS: &str =
+        " termorcharness.mcp_tools(), termorcharness.mcp(server, tool, **arguments)";
     use crate::engine::Capabilities;
     let mut out = Vec::new();
     for bits in 0..16u8 {
@@ -1364,8 +1367,8 @@ fn engine_view(flags: &crate::flags::Flags) -> Value {
                 .replace(&format!(" {}", crate::engine_tools::ORCHESTRATION_MATRIX), "")
                 .replace("When a question is independently answerable, give it to the sub-agent promptly.", "Delegate at once, without reading the code first: a sub-agent finds its way by itself.")
                 .replace("Use them when the user asks for workers or when a change has distinct writing scopes:", "Use them when the user asks for workers or for a change split into parts:")
-                .replace(MCP_SEARCH_SENTENCE, MCP_LISTING_SENTENCE),
-            "toolDescription": caps.tool_description().replace(MCP_SEARCH_HELPERS, ""),
+                .replace(crate::engine::MCP_INSTRUCTIONS, MCP_HISTORICAL),
+            "toolDescription": caps.tool_description().replace(MCP_HELPERS, MCP_HISTORICAL_HELPERS),
             "tools": tools,
         }));
     }

@@ -13,7 +13,7 @@ network edge, `tests.rs`).
   `ServiceResponse` (`.status`, `.ok`, `.headers` with lower-case names, `.text`, `.json()`); a refusal raises
   `HostError` with its reason. The host call is `secret.call` with `identity`, `url`, `http_method`, `headers`, `body`
   (`method` is taken by the kernel protocol itself).
-- Same path as `termorcharness.mcp`: `host.call` journaled, checks, permission, execution, `host.result`. No new RPC method,
+- Same path as an MCP call (`tools.<server>.<tool>`): `host.call` journaled, checks, permission, execution, `host.result`. No new RPC method,
   card kind or TypeScript contract change: the card is an ordinary `host_call` card named `secret.call`, summary
   "Appeler GET https://… sous l'identité gh", input = the call's parameters (never the credential).
 - Flag off: `secret.call` (reachable only through `termorcharness.call`) is refused exactly as an unknown host method:

@@ -154,6 +154,7 @@ impl Harness {
         task_id: &str,
         turn: u32,
         candidate: &Candidate,
+        ambiguous: Option<&str>,
     ) -> Result<bool, HarnessError> {
         let _guard = self.project_grants_guard();
         let Some(rule) = self
@@ -163,9 +164,13 @@ impl Harness {
         else {
             return Ok(false);
         };
-        self.record(task_id, Some(turn), "permission.decided", json!({
+        let mut receipt = json!({
             "key": "host:mcp.call", "by": "project_rule", "decision": Decision::Allow, "ruleId": rule.id,
-        }))?;
+        });
+        if let Some(reason) = ambiguous {
+            receipt["ambiguous"] = json!(reason);
+        }
+        self.record(task_id, Some(turn), "permission.decided", receipt)?;
         Ok(true)
     }
 }
@@ -235,50 +240,50 @@ mod tests {
                 },
             )
             .unwrap();
-        let authorize =
-            |harness: &Harness, taint: &[crate::taint::TaintSource], candidate: &Candidate| {
-                harness
+        let authorize = |harness: &Harness, candidate: &Candidate| {
+            harness
                 .authorize_mcp_call(
                     "different-task",
                     1,
                     PermissionMode::Ask,
-                    taint,
                     PermissionRequest {
                         kind: RequestKind::HostCall,
                         name: "mcp.call".into(),
                         input: json!({"server":candidate.rule.server,"tool":candidate.rule.tool}),
                     },
-                    false,
+                    super::super::authorize::McpVerdict {
+                        server: candidate.rule.server.clone(),
+                        tool: candidate.rule.tool.clone(),
+                        action: crate::mcp_permissions::tool_name(
+                            &candidate.rule.server,
+                            &candidate.rule.tool,
+                        ),
+                        rule: None,
+                        ambiguous: None,
+                    },
                     Some(Candidate {
                         project: candidate.project.clone(),
                         rule: candidate.rule.clone(),
                     }),
                 )
                 .unwrap()
-            };
+        };
         let harness = open(false);
         assert_eq!(harness.project_grants(&project).unwrap()[0].id, "card-1");
-        assert_eq!(authorize(&harness, &[], &candidate), Decision::Allow);
+        assert_eq!(authorize(&harness, &candidate), Decision::Allow);
         assert!(matches!(
-            authorize(&open(true), &[], &candidate),
-            Decision::Deny { .. }
-        ));
-        let tainted = [crate::taint::TaintSource::File {
-            path: ".env".into(),
-        }];
-        assert!(matches!(
-            authorize(&harness, &tainted, &candidate),
+            authorize(&open(true), &candidate),
             Decision::Deny { .. }
         ));
         candidate.rule.endpoint_sha256 = "b".repeat(64);
         assert!(matches!(
-            authorize(&harness, &[], &candidate),
+            authorize(&harness, &candidate),
             Decision::Deny { .. }
         ));
         candidate.rule.endpoint_sha256 = "a".repeat(64);
         assert!(harness.revoke_project_grant(&project, "card-1").unwrap());
         assert!(matches!(
-            authorize(&open(false), &[], &candidate),
+            authorize(&open(false), &candidate),
             Decision::Deny { .. }
         ));
     }

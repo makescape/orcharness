@@ -32,32 +32,31 @@ impl Harness {
         self.authorize_grouped(task_id, turn, mode, taint, request, grouping, exit, false)
     }
 
-    /// [`Self::authorize`] for an `mcp.call`. `read_only`: its server listed the tool as
-    /// read-only ([`termorcharness_mcp::Hub::read_only`]), which Auto lets run without a
-    /// card unless the task is tainted ([`PermissionMode::apply_read_only_mcp`]).
-    #[allow(clippy::too_many_arguments)]
+    /// [`Self::authorize`] for an `mcp.call`, decided by the user's rules then the mode
+    /// ([`PermissionMode::apply_mcp`]). The task's taint plays no part: an MCP call is no
+    /// exit (owner decision, 08/12/2026, as OpenCode does). A grant covers the same tool
+    /// only, by its exact server and tool: two tools of one OpenCode name never share one.
     pub(super) fn authorize_mcp_call(
         &self,
         task_id: &str,
         turn: u32,
         mode: PermissionMode,
-        taint: &[TaintSource],
         request: PermissionRequest,
-        read_only: bool,
+        verdict: McpVerdict,
         project_rule: Option<Candidate>,
     ) -> Result<Decision, HarnessError> {
-        let grouping = Some(request.key());
-        let exit = crate::taint::is_exit(&request);
+        let pair = json!([verdict.server, verdict.tool]);
+        let grouping = Some(format!("{}:{pair}", request.key()));
         self.decide(
             task_id,
             turn,
             mode,
-            taint,
+            &[],
             request,
             grouping,
-            exit,
             false,
-            read_only,
+            false,
+            Some(verdict),
             None,
             project_rule,
         )
@@ -83,7 +82,7 @@ impl Harness {
             grouping,
             false,
             false,
-            false,
+            None,
             Some(worktree),
             None,
         )
@@ -116,13 +115,13 @@ impl Harness {
             grouping,
             exit,
             engine_prompt,
-            false,
+            None,
             None,
             None,
         )
     }
 
-    /// [`Self::authorize_grouped`]; `read_only`: an `mcp.call` its server listed as read-only.
+    /// [`Self::authorize_grouped`]; `mcp`: what decides an `mcp.call`.
     #[allow(clippy::too_many_arguments)]
     fn decide(
         &self,
@@ -134,27 +133,29 @@ impl Harness {
         grouping: Option<String>,
         exit: bool,
         engine_prompt: bool,
-        read_only: bool,
+        mcp: Option<McpVerdict>,
         write_root: Option<&std::path::Path>,
         project_rule: Option<Candidate>,
     ) -> Result<Decision, HarnessError> {
         let key = request.key();
         let tainted = !taint.is_empty() && exit;
-        let evaluation = if self.unknown_host_method(&request) {
+        let mut evaluation = if self.unknown_host_method(&request) {
             // Refused as the policy refuses a method it does not know, word for word.
             Evaluation {
                 rule: Rule::Deny,
                 reason: Some(format!("unknown host method: {}", request.name)),
                 groupable: false,
             }
+        } else if let Some(verdict) = &mcp {
+            let policy = self.config.policy.evaluate(&request);
+            mode.apply_mcp(policy, verdict.rule.as_ref())
         } else {
-            crate::taint::guard(exit, self.config.policy.evaluate(&request), taint)
+            let guarded = crate::taint::guard(exit, self.config.policy.evaluate(&request), taint);
+            mode.apply(&request, guarded)
         };
-        let mut evaluation = mode.apply(&request, evaluation);
-        // A tainted task's exit keeps the card `guard` gave it, read-only or not.
-        if read_only && !tainted {
-            evaluation = mode.apply_read_only_mcp(evaluation);
-        }
+        // Who decides when no human does: for an MCP call, the user's rule or the mode's
+        // default; otherwise the policy.
+        let by = mcp_decider(&mcp, &self.config.policy.evaluate(&request), mode);
         if evaluation.rule != Rule::Deny && engine_prompt {
             evaluation.rule = Rule::Ask;
             evaluation.groupable = false;
@@ -186,8 +187,10 @@ impl Harness {
                         && sanitize(&candidate.rule.server) == candidate.rule.server
                         && sanitize(&candidate.rule.tool) == candidate.rule.tool
                 });
+                // Why an `allow` did not decide this call, journaled whoever decides it.
+                let ambiguous = mcp.as_ref().and_then(|v| v.ambiguous.as_deref());
                 if let Some(candidate) = &project_rule {
-                    if self.use_project_grant(task_id, turn, candidate)? {
+                    if self.use_project_grant(task_id, turn, candidate, ambiguous)? {
                         return Ok(Decision::Allow);
                     }
                 }
@@ -196,18 +199,18 @@ impl Harness {
                     .then(|| self.grants().covering(task_id, turn, &grouping).cloned())
                     .flatten();
                 if let Some(grant) = covering {
+                    let mut receipt = json!({
+                        "key": key, "by": "grant", "decision": Decision::Allow,
+                        "grant": { "cardId": grant.card_id, "scope": grant.scope, "turn": grant.turn },
+                    });
+                    if let Some(reason) = ambiguous {
+                        receipt["ambiguous"] = json!(reason);
+                    }
                     self.record(
                         task_id,
                         Some(turn),
                         "permission.decided",
-                        marked(
-                            json!({
-                                "key": key, "by": "grant", "decision": Decision::Allow,
-                                "grant": { "cardId": grant.card_id, "scope": grant.scope, "turn": grant.turn },
-                            }),
-                            &None,
-                            native_exit,
-                        ),
+                        marked(receipt, &None, native_exit),
                     )?;
                     return Ok(Decision::Allow);
                 }
@@ -267,6 +270,9 @@ impl Harness {
                     decision => decision,
                 };
                 let mut receipt = json!({ "cardId": card.id, "by": "human", "decision": decision, "scope": scope });
+                if let Some(reason) = ambiguous {
+                    receipt["ambiguous"] = json!(reason);
+                }
                 if card.name == crate::engine_tools::PLAN_TOOL && engine_prompt && !card.groupable {
                     if let Some(proposal) = card.input["proposalId"].as_str() {
                         receipt["proposalId"] = json!(proposal);
@@ -294,18 +300,55 @@ impl Harness {
                 return Ok(decision);
             }
         };
+        let mut receipt = json!({ "key": key, "by": by.0, "decision": decision });
+        if let Some((name, value)) = by.1 {
+            receipt[name] = value;
+        }
         self.record(
             task_id,
             Some(turn),
             "permission.decided",
-            marked(
-                json!({ "key": key, "by": "policy", "decision": decision }),
-                &label,
-                native_exit,
-            ),
+            marked(receipt, &label, native_exit),
         )?;
         Ok(decision)
     }
+}
+
+/// What decides an `mcp.call` besides its card: its permission action
+/// ([`crate::mcp_permissions::tool_name`]) and the user's rule that matches it; the exact
+/// tool, which keys a grant.
+pub(super) struct McpVerdict {
+    pub server: String,
+    pub tool: String,
+    pub action: String,
+    pub rule: Option<crate::mcp_permissions::McpRule>,
+    /// Why another declared server could bear the same action, which then takes no
+    /// `allow` ([`crate::mcp_permissions::ambiguous`]); journaled with the decision.
+    pub ambiguous: Option<String>,
+}
+
+/// `by` of a decision no human took, and what names it: `rule` (the rule), `default`
+/// (the mode) for an `mcp.call`; `policy` otherwise, and for a refusal of the policy.
+fn mcp_decider(
+    mcp: &Option<McpVerdict>,
+    policy: &Evaluation,
+    mode: PermissionMode,
+) -> (&'static str, Option<(&'static str, Value)>) {
+    let (by, mut named) = match mcp {
+        Some(_) if policy.rule == Rule::Deny => return ("policy", None),
+        None => return ("policy", None),
+        Some(McpVerdict {
+            rule: Some(rule), ..
+        }) => ("rule", ("rule", json!(rule))),
+        Some(verdict) => (
+            "default",
+            ("default", json!({ "mode": mode, "action": verdict.action })),
+        ),
+    };
+    if let Some(reason) = mcp.as_ref().and_then(|v| v.ambiguous.as_ref()) {
+        named.1["ambiguous"] = json!(reason);
+    }
+    (by, Some(named))
 }
 
 impl Harness {

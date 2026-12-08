@@ -787,7 +787,7 @@ impl ClaudeConfig {
                     .arg("--safe-mode")
                     .args(["--permission-mode", "default"])
                     .args(["--permission-prompt-tool", "stdio"]);
-                let allowed = engine::allowed_tools(self.capabilities);
+                let allowed = engine::allowed_tools(&self.capabilities);
                 if !allowed.is_empty() {
                     command.args(["--allowedTools", &allowed]);
                 }

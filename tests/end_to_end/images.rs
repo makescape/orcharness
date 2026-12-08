@@ -345,8 +345,7 @@ fn the_images_of_an_mcp_result_follow_the_same_path() {
     )
     .unwrap();
     let mut task = harness.create_task(&repo, "img-5", "HEAD").unwrap();
-    let (mut engine, results) =
-        Recording::new(&["print(termorcharness.mcp('db', 'shot'))".to_owned()]);
+    let (mut engine, results) = Recording::new(&["print(tools.db.shot())".to_owned()]);
     harness.run_turn(&mut task, "Capture", &mut engine).unwrap();
 
     let shown = images(&results.lock().unwrap()[0]);

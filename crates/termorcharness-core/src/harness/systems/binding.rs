@@ -24,6 +24,7 @@ impl BoundSystem {
 
     pub(crate) fn declaration(&self) -> Declaration {
         Declaration {
+            rules: None,
             kind: DeclarationKind::System,
             name: self.binding.id.clone(),
             source: format!("systems/{}/system.json", self.binding.id),

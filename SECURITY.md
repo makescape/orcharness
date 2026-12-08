@@ -11,7 +11,7 @@ is described in detail. When a detail page and this page disagree, the detail pa
 | Code the model writes and runs in the kernel | No | The kernel sandbox and the host's permission policy on every HostCall ([permission modes](docs/agents/permission-modes.md)). |
 | The engine (Codex, Claude Code, OpenCode) | No | Its own sandbox profile, on by default ([engine sandbox](docs/agents/permission-modes.md#engine-sandbox-enginesandbox)). OpenCode's local server gets a loopback of its own: a network namespace on Linux, the machine's loopback on macOS; it is refused on Windows. Not covered: `agy` (native ACP agent, on trial) runs outside any sandbox, with the user's rights; it is on standby, absent from the default build and compiled only with the cargo feature `agy` ([native ACP agents](docs/agents/acp-native-agents.md#standby-the-cargo-feature-agy)). |
 | Repository content: rules, skills, MCP servers, agents | Rules (`AGENTS.md`) are read regardless; the rest only after the user trusts the project | Declarations are fingerprinted; a changed one is dropped until trusted again ([project trust](docs/agents/project-trust.md)). |
-| MCP servers | No | Not covered: since the owner's decision of 08/12/2026 (as OpenCode does), a stdio server runs outside any sandbox, as a plain process with the user's rights, whatever declared it (the user's `mcp.json`, OpenCode's, Claude Code's or Codex's own file, a trusted project, an orchestration package, `--mcp`): it reads and writes whatever the user can (home, worktree, termorcharness's data and the accounts' logins included), has the network, and inherits the daemon's whole environment. What holds is the call path: the model reaches a server only through `mcp.call`, which has a card in Ask and Auto, none in Full access, and its results are masked and tainted as before ([MCP servers](docs/agents/mcp-servers.md)). |
+| MCP servers | No | Not covered: since the owner's decision of 08/12/2026 (as OpenCode does), a stdio server runs outside any sandbox, as a plain process with the user's rights, whatever declared it (the user's `mcp.json`, OpenCode's, Claude Code's or Codex's own file, a trusted project, an orchestration package, `--mcp`): it reads and writes whatever the user can (home, worktree, termorcharness's data and the accounts' logins included), has the network, and inherits the daemon's whole environment. What holds is the call path: the model reaches a server only through `mcp.call` (the kernel's `tools`, or a native tool of a server with `codemode: false`), decided as OpenCode decides it since 08/12/2026 (issue #137): the user's permission rules, then the mode, a card by default in Ask only, none by default in Plan, Auto and Full access ([permission modes](docs/agents/permission-modes.md#mcp-tools)); its results are masked and taint the task as before. **A secret the agent read can now reach an MCP server**: an `mcp.call` is no taint exit any more, so a tainted task calls MCP tools as an untainted one does ([MCP servers](docs/agents/mcp-servers.md#calling-tools-and-permissions), [taint](docs/agents/taint.md)). |
 | Web content | No | `termorcharness.fetch` connects only to addresses it has checked as public; search results are only checked to be HTTP(S) URLs with a host and may name any address, private ones included. Returned text and URLs are untrusted ([web access](docs/agents/web-access.md), `crates/termorcharness-core/src/harness/web.rs`). |
 
 ## What the kernel sandbox prevents
@@ -25,8 +25,9 @@ modes](docs/agents/permission-modes.md)):
   paths (`.env`, `.github`, `Cargo.lock`, `bun.lock`) are read-only in the kernel profile, with the platform
   differences below; `termorcharness.write_file` writes them through the host, after its card. Auto waives the
   routine `run_code` card, the card of a clean web HostCall, and the lockfiles' protection: `Cargo.lock` and
-  `bun.lock` are writable by its kernel and by `termorcharness.write_file` without a card. `.env`, `.github`,
-  `mcp.call` and a tainted web HostCall keep theirs.
+  `bun.lock` are writable by its kernel and by `termorcharness.write_file` without a card. `.env`, `.github`
+  and a tainted web HostCall keep theirs; an `mcp.call` follows the user's MCP rules, with no card by default
+  in Plan, Auto and Full access, a card by default in Ask.
 - **One-time host commands on Linux**: in an interactive Ask or Auto task, the operator can explicitly approve
   an executable and argument vector to run outside the kernel sandbox in the task directory. The process has the
   host account's rights, including access to its files and network. Approving a Python cell or a previous command
@@ -242,8 +243,9 @@ untouched. Engine-owned delegation stays outside this RPC.
   agent's own tools (`agy`) go to the model as the engine sends them, unmasked; only the journal's copy is masked, and the task is
   tainted instead ([taint](docs/agents/taint.md), `crates/termorcharness-core/src/harness/turn/native.rs`).
 - **Taint**: a task that may have seen a secret, as far as the harness observes it, is tainted for its whole life. In
-  Ask and Auto, each recognized exit (`mcp.call`, `secret.call`, web HostCalls, native exits) then needs its own
-  non-groupable card. Exceptions: Full access lifts these cards; `delegate` is not an exit, so a sub-agent from
+  Ask and Auto, each recognized exit (`secret.call`, web HostCalls, `command.once`, native exits) then needs its own
+  non-groupable card. Exceptions: Full access lifts these cards; an `mcp.call` is no exit since 08/12/2026 (as
+  OpenCode does), so a secret the agent read can reach an MCP server with no card of contamination; `delegate` is not an exit, so a sub-agent from
   another provider receives its instruction without a taint card; a native command already granted in the task can
   read and send a secret in one call before its event taints the task ([taint](docs/agents/taint.md)).
 - **Limits**: an unknown secret (an environment variable, a file outside the task folder or with an unknown name, a

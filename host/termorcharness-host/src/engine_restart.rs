@@ -156,6 +156,8 @@ impl Launch {
         // Each engine with the rules it reads natively (its user file, its project file).
         let rules_for = termorcharness_core::harness::RulesFor::of(self.engine.id());
         let context = task.project_context(rules_for);
+        // Servers with `codemode: false` are reached now: their tools are the engine's own.
+        let mcp_tools = harness.native_mcp_tools(task).map_err(|e| e.to_string())?;
         let mut engine = engines::connect_ahead(
             self.engine,
             &identity,
@@ -171,6 +173,7 @@ impl Launch {
             self.delegates,
             self.workers,
             task.has_mcp(),
+            mcp_tools,
             program,
             ahead,
             true,

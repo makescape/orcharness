@@ -47,10 +47,11 @@ fn text(result: &ToolResult) -> String {
 
 const NOTE_END: &str = "every request that sends data out of the machine needs its own approval]";
 
-/// Turn 1 allows `run_code` and `mcp.call` for the task. Turn 2 shows `.env.png`
-/// under a name built at run time (the code names no secret file): the image
-/// taints the task, the model reads why, and the `mcp.call` of the same cell
-/// takes its own card, which no grant covers.
+/// Turn 1 allows `run_code` and the MCP tool `db_query` for the task. Turn 2 shows
+/// `.env.png` under a name built at run time (the code names no secret file): the image
+/// taints the task, the model reads why, the MCP call of the same cell still runs by
+/// its grant (an MCP call is no exit), and the `web.fetch` after it takes its own card,
+/// which no grant covers.
 #[test]
 fn termorcharness_show_of_a_secret_file_taints_the_task_and_the_next_exit_takes_its_own_card() {
     if python().is_none() {
@@ -61,11 +62,11 @@ fn termorcharness_show_of_a_secret_file_taints_the_task_and_the_next_exit_takes_
     let approver = Scripted::new(vec![
         allow(Scope::Task), // run_code, for the task
         allow(Scope::Task), // mcp.call, for the task
-        allow(Scope::Task), // the tainted mcp.call: once, whatever was answered
+        allow(Scope::Task), // the tainted web.fetch: once, whatever was answered
     ]);
     let harness = harness_with_mcp(dir.path(), approver.clone());
     let mut task = harness.create_task(&repo, "img-taint-1", "HEAD").unwrap();
-    let send = "termorcharness.mcp('db', 'query', sql='select 1')".to_owned();
+    let send = "tools.db.query(sql='select 1')".to_owned();
     let (mut engine, _) = Recording::new(&[send]);
     harness
         .run_turn(&mut task, "Interroge", &mut engine)
@@ -73,7 +74,8 @@ fn termorcharness_show_of_a_secret_file_taints_the_task_and_the_next_exit_takes_
     assert!(task.taint().is_empty(), "nothing secret shown yet");
 
     let show = "name = '.e' + 'nv.png'\nprint(termorcharness.show(name))\n\
-                termorcharness.mcp('db', 'query', sql='select 2')"
+                tools.db.query(sql='select 2')\n\
+                termorcharness.fetch('https://example.test')"
         .to_owned();
     let (mut engine, results) = Recording::new(&[show]);
     harness.run_turn(&mut task, "Montre", &mut engine).unwrap();
@@ -101,7 +103,7 @@ fn termorcharness_show_of_a_secret_file_taints_the_task_and_the_next_exit_takes_
             ("run_code", true, None),
             ("mcp.call", true, None),
             (
-                "mcp.call",
+                "web.fetch",
                 false,
                 Some("contexte contaminé par une image de `.env.png` montrée au modèle")
             ),
@@ -196,8 +198,8 @@ fn an_ordinary_image_does_not_taint_and_an_mcp_image_asked_for_a_secret_file_doe
     let mut task = harness.create_task(&repo, "img-taint-4", "HEAD").unwrap();
     let clean = [
         cell("termorcharness.show('shot.png')\ntermorcharness.show(png(6, 6), label='plot of env.rs')"),
-        "print(termorcharness.mcp('db', 'shot'))".to_owned(),
-        "print(termorcharness.mcp('db', 'query', sql='.e' + 'nv'))".to_owned(),
+        "print(tools.db.shot())".to_owned(),
+        "print(tools.db.query(sql='.e' + 'nv'))".to_owned(),
     ];
     let (mut engine, results) = Recording::new(&clean);
     harness.run_turn(&mut task, "Montre", &mut engine).unwrap();
@@ -211,7 +213,7 @@ fn an_ordinary_image_does_not_taint_and_an_mcp_image_asked_for_a_secret_file_doe
     }
     drop(results);
 
-    let asked = "print(termorcharness.mcp('db', 'shot', path='.e' + 'nv'))".to_owned();
+    let asked = "print(tools.db.shot(path='.e' + 'nv'))".to_owned();
     let (mut engine, results) = Recording::new(&[asked]);
     harness.run_turn(&mut task, "Capture", &mut engine).unwrap();
     assert_eq!(

@@ -281,7 +281,7 @@ impl Direct {
                     let response = std::mem::replace(&mut self.response, fresh);
                     let cached_input = response.measured_cache_read();
                     let response =
-                        response.finish(self.capabilities, &self.models[self.selected].id)?;
+                        response.finish(&self.capabilities, &self.models[self.selected].id)?;
 
                     self.response_index += 1;
                     if self.capabilities.meter {
@@ -745,7 +745,10 @@ mod tests {
         };
         let mut checked = 0;
         for (output, expected) in [(8192, 8192), (0, 0), (100_000, 32768)] {
-            for capabilities in [Capabilities::from_flags(&Default::default()), with_tools] {
+            for capabilities in [
+                Capabilities::from_flags(&Default::default()),
+                with_tools.clone(),
+            ] {
                 let mut engine = Direct::new(
                     Service::openrouter(),
                     SecretValue::new("test-only".into()),
@@ -756,7 +759,7 @@ mod tests {
                         output,
                         images: false,
                     }],
-                    capabilities,
+                    capabilities.clone(),
                     Some("Project rules"),
                     None,
                 )

@@ -1104,7 +1104,7 @@ fn run(
     // asked by a card: no engine starts before the answer.
     // Then the skills, MCP servers and declared agents, the project's only once trusted:
     // the engine's instructions list the skills and the agents, and say whether
-    // `termorcharness.mcp` has servers. The agents come last: they keep to the task's skills and
+    // `tools` has servers. The agents come last: they keep to the task's skills and
     // servers.
     // Each engine reads the user's own skills and MCP servers of its agent.
     task.set_engine(spec.engine.id());
@@ -1435,6 +1435,13 @@ fn run(
             queue::release(&spec.data_dir, &task.id, id);
         }
         let failed = error.is_some();
+        // A goal turn that could not start pauses its goal: `goal_step` below would
+        // otherwise ask for the same turn again, failing at the same place.
+        if let Some(error) = &error {
+            if let Err(journal) = harness.goal_turn_unstarted(&mut task, error) {
+                eprintln!("[termorcharness] objectif de {} : {journal}", task.id);
+            }
+        }
         shared.end_turn(error);
         if let Some(postman) = &spec.postman {
             postman.turn_ended(&task.id, failed);

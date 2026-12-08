@@ -281,7 +281,7 @@ impl ClaudeEngine {
                         Some("tool_use")
                             if block["name"]
                                 .as_str()
-                                .is_some_and(|name| is_ours(self.config.capabilities, name) || self.question_tool(name) || name == PROPOSE_PLAN_ID) => {}
+                                .is_some_and(|name| is_ours(&self.config.capabilities, name) || self.question_tool(name) || name == PROPOSE_PLAN_ID) => {}
                         Some("tool_use") => self.steps.push_back(EngineStep::Event {
                             kind: "claude.tool".into(),
                             payload: json!({ "id": block["id"], "name": block["name"], "input": block["input"], "parent": parent }),

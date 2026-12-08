@@ -21,6 +21,14 @@ impl Harness {
             "tool.requested",
             json!({ "toolId": id, "name": name, "input": input }),
         )?;
+        // A native MCP tool (`codemode: false`) runs as the kernel's `tools[server][tool]`
+        // would: the same host call, its rules and card, journal, Stop and timeouts. Its
+        // own permission is that call's, never `tool:<name>`.
+        if let Some((server, tool)) = task.native_mcp.get(&name).cloned() {
+            let code = super::super::mcp_servers::native_cell(&server, &tool, &input);
+            let (output, images) = self.run_code(task, &id, &code, messages, engine)?;
+            return Ok((ToolResult::Completed { id, output, images }, None));
+        }
         let request = PermissionRequest {
             kind: RequestKind::Tool,
             name: name.clone(),

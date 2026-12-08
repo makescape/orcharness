@@ -1,8 +1,14 @@
 import { describe, expect, test } from 'bun:test'
 import { PassThrough } from 'node:stream'
-import { argumentsFor, frameReader, InputQueue, userMessage } from '../src/protocol'
+import { argumentsFor, frameReader, InputQueue, toolDefinition, userMessage } from '../src/protocol'
 
 describe('SDK transport boundaries', () => {
+  test('takes a native MCP tool named as OpenCode names it, and no other name', () => {
+    const tool = (name: string) => toolDefinition.safeParse({ name, description: '', inputSchema: { type: 'object' } }).success
+    for (const name of ['run_code', 'gh_get-issue', 'GitHub_search_Issues', 'a'.repeat(64)]) expect(tool(name)).toBe(true)
+    for (const name of ['', 'gh.get', 'gh get', 'é', 'a'.repeat(65)]) expect(tool(name)).toBe(false)
+  })
+
   test('accepts the Termorcharness bridge arguments emitted by the Rust adapter', () => {
     const base = ['--termorcharness-sdk-cli', '/bin/claude', '--tools', '']
     for (const option of ['--termorcharness-sdk-session', '--termorcharness-sdk-resume']) {

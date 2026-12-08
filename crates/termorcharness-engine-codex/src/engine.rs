@@ -27,7 +27,7 @@ pub use termorcharness_core::engine::{
     TOOL_DESCRIPTION,
 };
 
-pub fn tool_spec(capabilities: Capabilities) -> Value {
+pub fn tool_spec(capabilities: &Capabilities) -> Value {
     json!({
         "type": "function",
         "name": TOOL_NAME,
@@ -37,7 +37,7 @@ pub fn tool_spec(capabilities: Capabilities) -> Value {
 }
 
 /// `dynamicTools` of a termorcharness thread.
-fn tool_specs(capabilities: Capabilities) -> Value {
+fn tool_specs(capabilities: &Capabilities) -> Value {
     let mut tools = vec![tool_spec(capabilities)];
     // `delegate`, then the worker tools, as the task has them.
     for tool in capabilities.tools() {
@@ -63,7 +63,7 @@ fn thread_start_params(config: &CodexConfig, cwd: &std::path::Path) -> Value {
             "approvalPolicy": "untrusted",
             "sandbox": "read-only",
             "environments": [],
-            "dynamicTools": tool_specs(config.capabilities),
+            "dynamicTools": tool_specs(&config.capabilities),
             "developerInstructions": compose_instructions(
                 &config.capabilities.instructions(),
                 config.rules.as_deref(),
@@ -665,7 +665,14 @@ impl CodexEngine {
                 let checked = if self.web_search.is_some() {
                     tools.check_web_search()
                 } else {
-                    tools.check()
+                    let native: Vec<String> = self
+                        .config
+                        .capabilities
+                        .mcp_tools
+                        .iter()
+                        .map(|tool| tool.name.clone())
+                        .collect();
+                    tools.check(&native)
                 };
                 checked.map_err(|reason| self.refuse_tools(reason))?;
                 let payload = json!({ "version": self.version, "tools": tools });
@@ -1499,6 +1506,31 @@ impl Drop for CodexEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server with `codemode: false`: its tools are dynamic tools of the thread, after
+    /// `run_code`, and their calls are served.
+    #[test]
+    fn a_native_mcp_tool_is_a_dynamic_tool_of_the_thread() {
+        let capabilities = Capabilities {
+            mcp: true,
+            mcp_tools: vec![termorcharness_core::engine::ToolSpec {
+                name: "gh_get-issue".into(),
+                description: "Get one issue".into(),
+                input_schema: json!({ "type": "object" }),
+            }]
+            .into(),
+            ..Capabilities::default()
+        };
+        let specs = tool_specs(&capabilities);
+        assert_eq!(specs[0]["name"], TOOL_NAME);
+        assert_eq!(
+            specs[1],
+            json!({ "type": "function", "name": "gh_get-issue",
+                    "description": "Get one issue", "inputSchema": { "type": "object" } })
+        );
+        assert!(capabilities.offers("gh_get-issue"));
+        assert!(!Capabilities::default().offers("gh_get-issue"));
+    }
 
     #[test]
     fn codex_plan_updates_use_todowrite_statuses_and_allow_an_empty_list() {

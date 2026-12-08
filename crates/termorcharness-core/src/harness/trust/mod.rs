@@ -212,6 +212,20 @@ impl Harness {
         self.trusted_of(task_declarations(task), || project_of(&task.worktree))
     }
 
+    /// The declarations of `task`'s project the user last trusted, whatever its folder
+    /// holds now: none without a decision kept (or a folder in no project).
+    pub(crate) fn approved_declarations(
+        &self,
+        task: &Task,
+    ) -> Result<Vec<Declaration>, HarnessError> {
+        let Ok(project) = project_of(&task.worktree) else {
+            return Ok(Vec::new());
+        };
+        Ok(store::read(&self.config.data_dir, &project)?
+            .map(|record| record.declarations)
+            .unwrap_or_default())
+    }
+
     /// Of `found`, what the project's decision allows: all of them when the user trusted
     /// every one as it is, none otherwise. `project` is asked only when there is any.
     pub(super) fn trusted_of(
@@ -311,7 +325,8 @@ impl Harness {
 
     /// Keeps what was trusted before beside `found`: the skills of another folder of the
     /// project, read by its own sessions, stay trusted. A declaration read again replaces
-    /// its earlier content.
+    /// its earlier content. MCP permissions are replaced whole, a removed one included:
+    /// the restrictions an approved file kept after it changed last until this decision.
     fn keep_trust(&self, project: &Path, found: &Declarations) -> Result<(), HarnessError> {
         let _write = TRUST_WRITES
             .lock()
@@ -321,10 +336,11 @@ impl Harness {
             .into_iter()
             .flat_map(|r| r.declarations)
             .filter(|old| {
-                !found.items.iter().any(|d| {
-                    (d.kind, &d.source, &d.name) == (old.kind, &old.source, &old.name)
-                        && (d.kind != DeclarationKind::System || d.sha256 == old.sha256)
-                })
+                old.kind != DeclarationKind::McpPermissions
+                    && !found.items.iter().any(|d| {
+                        (d.kind, &d.source, &d.name) == (old.kind, &old.source, &old.name)
+                            && (d.kind != DeclarationKind::System || d.sha256 == old.sha256)
+                    })
             });
         let record = TrustRecord {
             project: project.to_path_buf(),
@@ -383,6 +399,7 @@ fn trust_card(
     let (servers, skills) = (count(DeclarationKind::Mcp), count(DeclarationKind::Skill));
     let agents = count(DeclarationKind::Agent);
     let systems = count(DeclarationKind::System);
+    let permissions = count(DeclarationKind::McpPermissions);
     let plural = |n: usize, one: &str, many: &str| match n {
         1 => format!("1 {one}"),
         n => format!("{n} {many}"),
@@ -398,6 +415,8 @@ fn trust_card(
                 "systèmes d’orchestration",
             )
         }),
+        // They can let MCP tools run without a card in Ask and Plan: said apart.
+        (permissions > 0).then(|| "des règles de permission MCP".to_owned()),
     ]
     .into_iter()
     .flatten()

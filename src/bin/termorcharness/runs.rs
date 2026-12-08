@@ -17,6 +17,9 @@ pub fn harness(options: &Options) -> Result<Harness, String> {
     config.flags = options.flags()?;
     config.toolchains = options.toolchains.clone();
     config.mcp_servers = options.mcp.clone();
+    // Servers come from `--mcp` alone, but the user's MCP permission rules hold: those of
+    // `mcp.json` in the data folder and of OpenCode's global files.
+    config.opencode_mcp = termorcharness::harness::opencode_mcp_files();
     config.exec_timeout = options.cell_timeout();
     config.kernel_memory = options.kernel_memory;
     config.cell_cpu = options.cell_cpu;
@@ -156,9 +159,16 @@ fn goal_loop(
     loop {
         match harness.goal_next(task).map_err(|e| e.to_string())? {
             GoalStep::Continue(prompt) => {
-                // A failed turn pauses the goal at the next decision, with its reason.
+                // A failed turn pauses the goal at the next decision, with its reason; one
+                // that could not start pauses it now, rather than being asked again, and the
+                // goal's reason below says why.
                 if let Err(error) = harness.run_turn(task, &prompt, engine) {
-                    eprintln!("{} {error}", paint(AMBER, "tour en échec :"));
+                    let paused = harness
+                        .goal_turn_unstarted(task, &error.to_string())
+                        .map_err(|e| e.to_string())?;
+                    if !paused {
+                        eprintln!("{} {error}", paint(AMBER, "tour en échec :"));
+                    }
                 }
             }
             GoalStep::Wait(Some(delay)) => std::thread::sleep(delay),

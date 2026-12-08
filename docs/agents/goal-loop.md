@@ -101,6 +101,10 @@ Order of the rules:
 7. **Limits.** Continuations, wall time or tokens spent → `budget_limited`, after one last turn with
    `GOAL_WRAP_UP` (no new work, report progress and next step).
 8. **Engine failure.** A turn that failed after its own continuations (`MAX_CONTINUED`) → `paused` with the error.
+   A goal turn that fails before it starts (no `turn.started`, no `turn.failed`: a permission file that does not
+   read, a trust or rule that does not load) → `paused` at once with « le tour n'a pas pu partir : … », by
+   `Harness::goal_turn_unstarted`, which the CLI and the host's session thread call after the failed attempt;
+   otherwise the next decision would ask for the same turn again.
    A quota refusal with a reset time → `Wait(reset + 30 s)`, recorded as `goal.status` `active` with `parkedUntil`;
    the host timer resumes it. Without a reset time → `paused`.
 9. Otherwise → `Continue(GOAL_CONTINUE)`.

@@ -40,15 +40,9 @@ orchestration-bound tasks and workers cannot use it. Engine-native execution req
 
 **Auto** (`auto`): the harness waives its routine `tool:run_code` card and keeps the kernel sandboxed. As in Claude Code's
 auto mode, a clean `web.fetch` or `web.search` and a write to `Cargo.lock` or `bun.lock` (`AUTO_WRITTEN`) run without a
-card (05/12/2026). So does an `mcp.call` to a tool its server listed with `annotations.readOnlyHint: true`. The hint
-comes only from the server's `tools/list` as the harness received it on the current connection (`Hub::read_only` in
-`termorcharness-mcp`, which lists the server first when that connection has not), never from the call: a tool not
-listed, listed without the annotation or with `false` keeps its card (`PermissionMode::apply_read_only_mcp`, applied by
-`Harness::authorize_mcp_call`). A tainted web or MCP call keeps its own card ([taint](taint.md)), and an explicit `Deny`
-rule still refuses. `.env`, `.github`, the skill folders, other `mcp.call` and `secret.call` keep their card; `.git`
-stays refused. Tests: `auto_runs_a_tool_its_server_marks_read_only_and_asks_for_the_rest` and
-`ask_keeps_the_card_of_a_read_only_mcp_tool` (`harness/mcp_servers/tests.rs`, need the kernel sandbox),
-`a_tool_is_read_only_only_when_its_server_lists_it_so`, `auto_alone_lifts_the_card_of_a_read_only_mcp_tool`.
+card (05/12/2026). A tainted web call keeps its own card ([taint](taint.md)), and an explicit `Deny` rule still
+refuses. `.env`, `.github`, the skill folders and `secret.call` keep their card; `.git` stays refused. An `mcp.call`
+follows the MCP rules below ([MCP tools](#mcp-tools)).
 For `claude@termorcharness` with the SDK bridge, `claude.auto_classifier` is experimental and off by default. With a kernel
 confined by Seatbelt, AppContainer or Landlock, the bridge uses Claude Code's `default` permission mode and allows
 registered kernel tools locally. The harness policy and sandbox are the only filters for `run_code`. The harness still
@@ -266,3 +260,33 @@ nested: the flag still applies only to termorcharness mode.
     `engine.sandbox` is on and the probe fails, saying to turn the flag off.
 - Neither the managed Python environment (DEV-ESC-83, owned by the kernel) nor value masking (DEV-ESC-84, on the
   harness side) uses the engine profile.
+
+### MCP tools
+
+Owner decision, 08/12/2026 (issue #137): an `mcp.call`, from the kernel's `tools` or a native tool, is decided as
+OpenCode and Codex CLI decide it, by the user's MCP permission rules ([MCP servers](mcp-servers.md#calling-tools-and-permissions))
+then the mode, in place of the policy's card (`PermissionMode::apply_mcp`, applied by `Harness::authorize_mcp_call`).
+OpenCode lets an MCP tool through in every built-in mode, Plan included (its Plan only denies edits), and Codex CLI's
+Plan changes instructions only; Ask is the harness's own "ask for everything", the equivalent of a blanket `ask` rule.
+
+| Mode | No rule matches | `allow` | `ask` | `deny` |
+| --- | --- | --- | --- | --- |
+| Plan | runs, no card | runs | card | refused |
+| Ask | card | runs | card | refused |
+| Auto | runs, no card | runs | card | refused |
+| Full access | runs, no card | runs | card | refused |
+
+A refusal of the harness's own policy (`host:mcp.call` set to `deny` in `HarnessConfig::policy`) stands over any
+rule. A server's annotations (`readOnlyHint`) change no decision, as in OpenCode, and
+the server is not reached before the decision. The taint plays no part: an MCP call is no exit any more
+([taint](taint.md)). A card's answer for the turn or the task covers the same tool only (grant key
+`host:mcp.call:["<server>","<tool>"]`, the exact pair). An action another declared server could also bear takes no `allow`:
+its `deny` or `ask` applies, else the mode's default ([MCP servers](mcp-servers.md#calling-tools-and-permissions)). « Pour le projet » on a card covers only what it covered before: an argument-free call to an
+unauthenticated HTTPS server (`harness/project_grants.rs`); OpenCode's « always » saves an allow for any MCP tool of the
+project, which the harness does not. A card no one can answer is refused, never left waiting: the CLI without `--yes`
+and without a terminal refuses it at once (« carte refusée : aucun terminal pour y répondre (relancer dans un terminal,
+ou avec --yes) », `src/bin/termorcharness/term/prompt.rs`), as OpenCode rejects an `ask` in a run without a prompt;
+the app's card is refused when no one answers within its timeout (`host/termorcharness-host/src/approver.rs`). Tests:
+`an_mcp_tool_is_decided_by_its_rule_then_by_the_modes_default` (`permissions.rs`),
+`with_no_rule_the_mode_decides_an_mcp_tool` and `a_rule_file_decides_in_every_mode_and_the_last_match_wins`
+(`harness/mcp_servers/tests.rs`, need the kernel sandbox).

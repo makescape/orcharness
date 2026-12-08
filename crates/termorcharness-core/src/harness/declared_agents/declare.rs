@@ -49,6 +49,7 @@ impl Declarations {
                             .map(|agent| cut(&agent.description))
                             .unwrap_or_default();
                         self.items.push(Declaration {
+                            rules: None,
                             kind: DeclarationKind::Agent,
                             name: name.to_owned(),
                             source,

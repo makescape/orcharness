@@ -62,7 +62,7 @@ pub fn models(config: ClaudeConfig, cwd: &Path) -> Result<Vec<ModelInfo>, Engine
         .control(
             request,
             config.request_timeout,
-            &mut answer_outside_turn(config.capabilities),
+            &mut answer_outside_turn(config.capabilities.clone()),
         )
         .map_err(err)?;
     let models = answer["models"].as_array().map_or(&[][..], Vec::as_slice);

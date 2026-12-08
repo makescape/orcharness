@@ -62,13 +62,13 @@ pub const DELEGATE_ID: &str = "mcp__kernel__delegate";
 
 /// Whether Claude Code's `id` is a tool of termorcharness's server that this session offers:
 /// `run_code`, and `delegate` or the worker tools when the task has them.
-pub fn is_ours(capabilities: termorcharness_core::engine::Capabilities, id: &str) -> bool {
+pub fn is_ours(capabilities: &termorcharness_core::engine::Capabilities, id: &str) -> bool {
     id.strip_prefix(&format!("mcp__{}__", crate::MCP_SERVER))
         .is_some_and(|name| capabilities.offers(name))
 }
 
 /// `--allowedTools`: leave run_code for Claude's Auto classifier on every turn.
-pub fn allowed_tools(capabilities: termorcharness_core::engine::Capabilities) -> String {
+pub fn allowed_tools(capabilities: &termorcharness_core::engine::Capabilities) -> String {
     capabilities
         .tools()
         .iter()
@@ -436,7 +436,7 @@ fn launch_with(
     let initialized = process.control_watched(
         request,
         config.request_timeout,
-        &mut answer_outside_turn(config.capabilities),
+        &mut answer_outside_turn(config.capabilities.clone()),
         &mut || stop.check().map_err(|error| error.0),
     );
     let initialized = match initialized {
@@ -684,7 +684,7 @@ impl ClaudeEngine {
                     let _ = process.control(
                         json!({ "subtype": "interrupt" }),
                         wait,
-                        &mut answer_during_interrupt(self.config.capabilities),
+                        &mut answer_during_interrupt(self.config.capabilities.clone()),
                     );
                 }
             }
@@ -788,7 +788,7 @@ impl ClaudeEngine {
     /// A receipt acknowledges the command. Only the active prompt's terminal result settles it.
     /// New frames are read until `until`; past it, only a result already buffered.
     fn interrupt_request(&mut self, reason: &str, until: Instant) -> Result<bool, EngineError> {
-        let mut answer = answer_during_interrupt(self.config.capabilities);
+        let mut answer = answer_during_interrupt(self.config.capabilities.clone());
         let confirmed = self
             .process
             .as_mut()
@@ -974,14 +974,14 @@ impl ClaudeEngine {
         if std::mem::replace(&mut self.context_read, true) {
             return None;
         }
-        let capabilities = self.config.capabilities;
+        let capabilities = self.config.capabilities.clone();
         let report = self
             .process
             .as_mut()?
             .control(
                 json!({ "subtype": "get_context_usage" }),
                 CONTEXT_TIMEOUT,
-                &mut answer_outside_turn(capabilities),
+                &mut answer_outside_turn(capabilities.clone()),
             )
             .ok()?;
         Some(EngineStep::Event {
@@ -1230,13 +1230,20 @@ impl Engine for ClaudeEngine {
     fn set_model(&mut self, choice: &ModelChoice) -> Result<(), EngineError> {
         let model = choice.model.clone().filter(|name| name != DEFAULT_MODEL);
         let fast = choice.fast.is_some();
-        let (timeout, capabilities) = (self.config.request_timeout, self.config.capabilities);
+        let (timeout, capabilities) = (
+            self.config.request_timeout,
+            self.config.capabilities.clone(),
+        );
         if let Some(process) = self.process.as_mut() {
             if model != self.config.model {
                 let name = model.as_deref().unwrap_or(DEFAULT_MODEL);
                 let request = json!({ "subtype": "set_model", "model": name });
                 process
-                    .control(request, timeout, &mut answer_outside_turn(capabilities))
+                    .control(
+                        request,
+                        timeout,
+                        &mut answer_outside_turn(capabilities.clone()),
+                    )
                     .map_err(err)?;
                 self.config.model = model.clone();
                 // Claude can leave Auto when the selected model changes.
@@ -1248,7 +1255,11 @@ impl Engine for ClaudeEngine {
                 let settings = json!({ "effortLevel": choice.effort });
                 let request = json!({ "subtype": "apply_flag_settings", "settings": settings });
                 process
-                    .control(request, timeout, &mut answer_outside_turn(capabilities))
+                    .control(
+                        request,
+                        timeout,
+                        &mut answer_outside_turn(capabilities.clone()),
+                    )
                     .map_err(err)?;
                 self.config.effort = choice.effort.clone();
             }
@@ -1256,7 +1267,11 @@ impl Engine for ClaudeEngine {
                 let settings = json!({ "fastMode": fast.then_some(true) });
                 let request = json!({ "subtype": "apply_flag_settings", "settings": settings });
                 process
-                    .control(request, timeout, &mut answer_outside_turn(capabilities))
+                    .control(
+                        request,
+                        timeout,
+                        &mut answer_outside_turn(capabilities.clone()),
+                    )
                     .map_err(err)?;
             }
         }
@@ -1333,7 +1348,10 @@ impl Engine for ClaudeEngine {
         }
         let session = self.session_id.clone().unwrap_or_default();
         let (mode, applied) = (self.permission_mode, self.applied_permission_mode);
-        let (timeout, capabilities) = (self.config.request_timeout, self.config.capabilities);
+        let (timeout, capabilities) = (
+            self.config.request_timeout,
+            self.config.capabilities.clone(),
+        );
         let stop = self.stop_probe.clone();
         let kernel_plan = self.sdk_kernel_plan();
         let consigne = if kernel_plan {
@@ -1355,7 +1373,7 @@ impl Engine for ClaudeEngine {
                 .control_watched(
                     request,
                     timeout,
-                    &mut answer_outside_turn(capabilities),
+                    &mut answer_outside_turn(capabilities.clone()),
                     &mut || stop.check().map_err(|error| error.0),
                 )
                 .map_err(err)?;

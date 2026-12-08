@@ -260,6 +260,11 @@ impl Harness {
             self.settle_trust(task)?;
             self.refresh_mcp(task)?;
         }
+        // Without declared servers (the CLI's `--mcp`, the bench), the user's MCP
+        // permission rules still hold: read before each turn, as a host reads them.
+        if !self.config.declared_mcp && task.system.is_none() {
+            self.refresh_mcp(task)?;
+        }
         // Before the message it applies to, like a change of mode.
         let rules_for = super::RulesFor::of(engine.id());
         self.refresh_rules(task, engine.takes_rules(), rules_for)?;
@@ -300,7 +305,9 @@ impl Harness {
         if masked {
             started["secretInMessage"] = json!(true);
         }
-        if let Some(goal) = task.goal_turn.take() {
+        // The marker stays until `turn.started` is written: a goal turn that fails before
+        // (its checkpoint included) is one that did not start (`Harness::goal_turn_unstarted`).
+        if let Some(goal) = task.goal_turn.clone() {
             started["goal"] = goal;
         }
         if !jobs.is_empty() {
@@ -325,6 +332,7 @@ impl Harness {
             json!({"commit":before.commit, "base":task.worktree.base}),
         )?;
         self.record(&task.id, Some(turn), "turn.started", started)?;
+        task.goal_turn = None;
         // A turn waits for a place of its engine; it holds it to its end.
         let mut accepted = false;
         let ran = self.budget_left(task).and_then(|()| {

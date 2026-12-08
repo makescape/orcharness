@@ -32,6 +32,7 @@ pub mod harness;
 pub mod image;
 pub mod jsonc;
 pub mod mcp;
+pub mod mcp_permissions;
 pub mod permissions;
 pub mod questions;
 pub mod refusal;

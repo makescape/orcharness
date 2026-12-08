@@ -99,11 +99,13 @@ impl Timeout {
 }
 
 /// The `mcp` section of one file: its global bounds and its servers, in order, each as
-/// OpenCode's current form (the older one converted), not checked yet.
+/// OpenCode's current form (the older one converted), not checked yet; and the file's
+/// `permissions`, as written ([`crate::mcp_permissions::parse`] reads it).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Document {
     pub timeout: Timeout,
     pub servers: Vec<(String, Value)>,
+    pub permissions: Option<Value>,
 }
 
 /// JSON or JSONC text as a value; why not by position only, never a value of the file.
@@ -118,7 +120,10 @@ pub fn parse_text(text: &str) -> Result<Value, String> {
 /// older form, as OpenCode does in its own files.
 pub fn document(root: &Value, legacy: bool) -> Result<Document, String> {
     let root = root.as_object().ok_or("un objet JSON est attendu")?;
-    let mut document = Document::default();
+    let mut document = Document {
+        permissions: root.get("permissions").cloned(),
+        ..Document::default()
+    };
     if legacy {
         if let Some(value) = root.get("experimental").and_then(|e| e.get("mcp_timeout")) {
             let ms = value
@@ -226,6 +231,17 @@ pub fn project_servers(text: &str) -> Result<Vec<(String, Value)>, String> {
             (name, server)
         })
         .collect())
+}
+
+/// The `permissions` of a project's OpenCode file, as written: what the user's trust is
+/// given to ([`crate::harness::trust`]), and what the loader reads again.
+pub fn project_permissions(text: &str) -> Result<Option<Value>, String> {
+    let root = parse_text(text)?;
+    let root = root.as_object().ok_or("un objet JSON est attendu")?;
+    Ok(root
+        .get("permissions")
+        .filter(|value| !value.is_null())
+        .cloned())
 }
 
 /// OpenCode's global files, the later winning: `opencode.json` then `opencode.jsonc` of

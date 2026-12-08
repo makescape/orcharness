@@ -339,6 +339,7 @@ fn the_skills_of_a_subfolder_count_for_its_sessions_and_stay_trusted_beside_the_
 #[test]
 fn a_package_label_is_shown_escaped_on_the_card() {
     let system = Declaration {
+        rules: None,
         kind: DeclarationKind::System,
         name: "pkg".into(),
         source: "systems/pkg/system.json".into(),

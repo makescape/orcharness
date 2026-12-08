@@ -179,11 +179,17 @@ adds that identity's credential to the request, so the secret is never visible t
 identity's declared hosts are reachable, and each call waits for a human's approval. It returns `.status`, \
 `.headers`, `.text` and `.json()`.";
 
-pub(crate) const MCP_INSTRUCTIONS: &str = "MCP servers are attached to this task. `termorcharness.mcp_tools()` lists each server \
-with its tools, briefly; `termorcharness.mcp_search(query)` finds tools by words, and `termorcharness.mcp_describe(server, tool)` \
-gives one tool's input schema. Call a tool with `termorcharness.mcp(server, tool, **arguments)`. It returns the MCP \
-result: `.text` joins its text parts, `['content']` holds every part (images as base64 `data`, also shown to you with the result of the cell), and \
-`.is_error` tells whether the tool failed. A server keeps its state (a browser page, a session) across calls and cells.";
+pub(crate) const MCP_INSTRUCTIONS: &str = "MCP servers are attached to this task. Their tools are called from \
+`run_code` through `tools`, as Python: `tools.<server>.<tool>(**arguments)`, or with brackets for a name that is not \
+an identifier, exactly as written: `tools[\"my-server\"][\"my-tool\"](...)`; a single dict also works as the \
+arguments. `print(tools)` gives the catalog: each server with its tool count, no tool shown. Before calling a tool, \
+find it with `tools.search(query)`, which returns matching tools with their exact `path` and `inputSchema` \
+(`tools.search(query, server=None, limit=10, offset=0)`; an exact path finds that tool alone). Do not guess tool \
+names. Printing `tools.<server>` lists its tools; printing `tools.<server>.<tool>` gives its description and input \
+schema. A call returns the MCP result: `.text` joins its text parts, `['content']` holds every part (images as base64 \
+`data`, also shown to you with the result of the cell), and `.is_error` tells whether the tool failed. A server keeps \
+its state (a browser page, a session) across calls and cells. If a cell rebinds `tools`, `termorcharness.tools` is the \
+same catalog.";
 
 /// Added when the task can delegate (`Capabilities::agents`); `{engines}` names the engines it may pick.
 const AGENTS_INSTRUCTIONS: &str = "The `delegate` tool runs sub-agents in parallel and returns their reports. Each one \
@@ -235,7 +241,7 @@ stdout, the value of the last expression and the error traceback, if any. Give t
 (a file whose lines end with CRLF keeps CRLF), termorcharness.info().";
 
 /// Optional helpers announced to the model; the harness refuses the others.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Capabilities {
     pub generic_prompt: bool,
     pub meter: bool,
@@ -243,8 +249,12 @@ pub struct Capabilities {
     /// `Some(cell timeout in s)`: the kernel runs in a container made for the
     /// run, and the instructions say what that allows.
     pub container: Option<u64>,
-    /// The task has MCP servers: `termorcharness.mcp_tools()` and `termorcharness.mcp(...)`.
+    /// The task has MCP servers: `tools.<server>.<tool>(...)` in the kernel.
     pub mcp: bool,
+    /// The tools of its servers with `codemode: false`, given to the engine as native
+    /// tools named as OpenCode names them (`Harness::native_mcp_tools`); a call runs
+    /// through the kernel's `tools`, as a code mode call does.
+    pub mcp_tools: std::sync::Arc<[ToolSpec]>,
     /// The engine also gets the `delegate` tool: sub-agents, read-only.
     pub agents: bool,
     /// The engine also gets `spawn_task`, `plan_tasks`, `wait` and `result`: workers
@@ -277,6 +287,7 @@ impl Capabilities {
             grep: flags.on(Flag::SearchGrep) || flags.on(Flag::SearchIndex),
             container: None,
             mcp: false,
+            mcp_tools: Default::default(),
             agents: false,
             workers: false,
             agent_engines: &[],
@@ -285,7 +296,7 @@ impl Capabilities {
     }
 
     /// Termorcharness-mode instructions: [`INSTRUCTIONS`], plus the helpers enabled.
-    pub fn instructions(self) -> String {
+    pub fn instructions(&self) -> String {
         let base = match self.container {
             Some(timeout) => container_instructions(timeout),
             None => INSTRUCTIONS.to_owned(),
@@ -330,7 +341,7 @@ impl Capabilities {
         }
     }
 
-    pub fn tool_description(self) -> String {
+    pub fn tool_description(&self) -> String {
         let mut helpers = String::from("termorcharness.info()");
         if self.grep {
             helpers.push_str(
@@ -339,8 +350,7 @@ impl Capabilities {
         }
         if self.mcp {
             helpers.push_str(
-                ", termorcharness.mcp_tools(), termorcharness.mcp_search(query), \
-                 termorcharness.mcp_describe(server, tool), termorcharness.mcp(server, tool, **arguments)",
+                ", MCP tools as tools.<server>.<tool>(**arguments), print(tools), tools.search(query)",
             );
         }
         if self.service {
@@ -1312,6 +1322,7 @@ mod tests {
                 workers: bits & 4 != 0,
                 agent_engines: &["codex", "claude"],
                 service: bits & 2 != 0,
+                mcp_tools: Default::default(),
             };
             texts.push(capabilities.instructions());
             texts.push(capabilities.tool_description());
@@ -1404,23 +1415,27 @@ mod tests {
 
     #[test]
     fn mcp_helpers_are_announced_only_for_a_task_with_mcp_servers() {
-        assert!(!Capabilities::default()
-            .instructions()
-            .contains("termorcharness.mcp"));
+        assert!(!Capabilities::default().instructions().contains("MCP"));
         let on = Capabilities {
             mcp: true,
             ..Capabilities::default()
         };
-        assert!(on.instructions().contains("termorcharness.mcp_tools()"));
-        assert!(on
-            .instructions()
-            .contains("termorcharness.mcp_search(query)"));
+        // OpenCode's shape: the catalog by `print(tools)`, discovery by `tools.search`.
+        let text = on.instructions();
+        assert!(
+            text.contains("`tools.<server>.<tool>(**arguments)`"),
+            "{text}"
+        );
+        assert!(text.contains("`tools[\"my-server\"][\"my-tool\"](...)`"));
+        assert!(text.contains("`print(tools)` gives the catalog: each server with its tool count"));
+        assert!(text.contains("find it with `tools.search(query)`"));
+        assert!(!text.contains("termorcharness.mcp"), "{text}");
         assert!(on.tool_description().contains(
-            "termorcharness.mcp_describe(server, tool), termorcharness.mcp(server, tool, **arguments)"
+            "MCP tools as tools.<server>.<tool>(**arguments), print(tools), tools.search(query)"
         ));
         assert!(!Capabilities::default()
             .tool_description()
-            .contains("mcp_search"));
+            .contains("tools.search"));
     }
 
     #[test]
@@ -1455,6 +1470,7 @@ mod tests {
             workers: false,
             agent_engines: &[],
             service: false,
+            mcp_tools: Default::default(),
         };
         let text = container.instructions();
         assert!(text.contains(
