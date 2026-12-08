@@ -615,47 +615,81 @@ fn finish_cleanups_waits_for_a_server_stopped_aside() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A stdio server that answers its handshake, then never reads its input again.
+/// A stdio server that answers its handshake and its listing, then never reads its
+/// input again.
 #[cfg(unix)]
 const DEAF_STDIO: &str = r#"
 IFS= read -r line
 printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}\n'
 IFS= read -r line
+IFS= read -r line
+printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"t","inputSchema":{"type":"object"}}]}}\n'
 exec sleep 30
 "#;
 
-/// Arguments far larger than a pipe holds: writing them blocks on a server that does
-/// not read.
+/// When a stop was first asked, and when it first said stop.
 #[cfg(unix)]
-fn large_arguments() -> Value {
-    json!({ "text": "x".repeat(4 * 1024 * 1024) })
+type Asked = Arc<Mutex<(Option<Instant>, Option<Instant>)>>;
+
+/// A stop for a call whose handshake is done: it is first asked once the request is
+/// handed to the writer, then says stop 100 ms later, when the write has long been
+/// blocked on a full pipe. When it said so, for timing the reaction alone.
+#[cfg(unix)]
+fn stop_on_blocked_write() -> (impl Fn() -> bool, Asked) {
+    let seen = Arc::new(Mutex::new((None, None)));
+    let state = seen.clone();
+    let stop = move || {
+        let mut state = state.lock().unwrap();
+        let first = *state.0.get_or_insert_with(Instant::now);
+        let stopping = first.elapsed() >= Duration::from_millis(100);
+        if stopping {
+            state.1.get_or_insert_with(Instant::now);
+        }
+        stopping
+    };
+    (stop, seen)
 }
 
 /// Writing a large request to a server that never reads it is cut by a Stop, and by
-/// the call's deadline, not left blocked.
+/// the call's deadline, not left blocked. The arguments are built and the handshake
+/// done before anything is timed.
 #[cfg(unix)]
 #[test]
 fn a_server_that_never_reads_a_large_request_is_cut_by_stop_and_by_deadline() {
+    // Far more than a pipe holds (64 KiB on Linux, less on macOS).
+    let arguments = json!({ "text": "x".repeat(1024 * 1024) });
     let (launcher, _) = plain_launcher();
     let mut hub = Hub::new(vec![stdio_spec("deaf", DEAF_STDIO)], Timeouts::default())
         .with_launcher(launcher.clone());
-    let begun = Instant::now();
-    let stop = stop_after(Duration::from_millis(300));
-    let error = hub.call("deaf", "t", large_arguments(), &stop).unwrap_err();
+    hub.tools(None, &|| false).unwrap();
+    let (stop, seen) = stop_on_blocked_write();
+    let error = hub.call("deaf", "t", arguments.clone(), &stop).unwrap_err();
+    let returned = Instant::now();
     assert_eq!(error, format!("MCP server deaf: {INTERRUPTED}"));
-    assert!(begun.elapsed() < STOPPED_WITHIN, "{:?}", begun.elapsed());
+    let stopped = seen.lock().unwrap().1.expect("the stop was asked");
+    let reaction = returned - stopped;
+    assert!(reaction < Duration::from_millis(400), "{reaction:?}");
 
+    let execution = Duration::from_millis(300);
     let timeouts = Timeouts {
-        execution: Duration::from_millis(300),
+        execution,
         ..Timeouts::default()
     };
     let mut hub = Hub::new(vec![stdio_spec("deaf", DEAF_STDIO)], timeouts).with_launcher(launcher);
-    let begun = Instant::now();
-    let error = hub
-        .call("deaf", "t", large_arguments(), &|| false)
-        .unwrap_err();
+    hub.tools(None, &|| false).unwrap();
+    let first_wait = Mutex::new(None);
+    let never = || {
+        first_wait.lock().unwrap().get_or_insert_with(Instant::now);
+        false
+    };
+    let error = hub.call("deaf", "t", arguments, &never).unwrap_err();
+    let returned = Instant::now();
     assert!(error.contains("pas de réponse en 0 s"), "{error}");
-    assert!(begun.elapsed() < STOPPED_WITHIN, "{:?}", begun.elapsed());
+    let waited = returned - first_wait.lock().unwrap().expect("the write was waited on");
+    assert!(
+        waited < execution + Duration::from_millis(400),
+        "{waited:?}"
+    );
 }
 
 /// A server that floods notifications while it works on a call: neither the Stop

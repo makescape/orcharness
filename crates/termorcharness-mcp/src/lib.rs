@@ -635,7 +635,12 @@ impl Hub {
             match client.handshake(wait) {
                 Ok(()) => return Ok(client),
                 Err(Failure::Interrupted) => return Err(self.interrupted(name, client)),
-                Err(failure) => self.supervisor.failed(name, &failure.message())?,
+                Err(failure) => {
+                    // Stopped aside before anything else, as for a call, so that what
+                    // its group leaves behind never holds this thread.
+                    stop_aside(client);
+                    self.supervisor.failed(name, &failure.message())?
+                }
             }
         }
     }

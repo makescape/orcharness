@@ -103,9 +103,6 @@ pub struct Daemon {
     socket: Option<PathBuf>,
 }
 
-/// Binds `path` for this user only: 0600, in a directory that is already private.
-/// A socket left by a dead daemon is removed first; only the lock holder calls this.
-#[cfg(unix)]
 /// Exits once the stdio MCP servers a stop left to end aside got their whole shutdown
 /// sequence (bounded): one that ignores the end of its input, and what it started,
 /// would otherwise outlive the daemon.
@@ -115,6 +112,9 @@ pub(crate) fn exit_after_cleanups() -> ! {
     std::process::exit(0);
 }
 
+/// Binds `path` for this user only: 0600, in a directory that is already private.
+/// A socket left by a dead daemon is removed first; only the lock holder calls this.
+#[cfg(unix)]
 pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path)?;

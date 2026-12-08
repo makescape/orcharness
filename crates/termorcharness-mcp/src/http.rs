@@ -140,9 +140,8 @@ impl<T: Read + Write + Send> Stream for T {}
 /// the phase's bound (12 h for a call): a host out of reach fails, and an exchange
 /// whose caller left ends, within it.
 const CONNECT_LIMIT: Duration = Duration::from_secs(30);
-/// How often a resolution or a connection in progress looks whether it was abandoned.
+/// How often a resolution in progress looks whether it was abandoned.
 const POLL: Duration = Duration::from_millis(50);
-const CONNECT_SLICE: Duration = Duration::from_secs(1);
 
 /// The socket of an exchange its caller may leave (a stop, the phase's deadline):
 /// closing it ends a read or write blocked on it at once, and an exchange not
@@ -299,33 +298,39 @@ fn connect(url: &Url, limit: Duration, hangup: &Hangup) -> io::Result<TcpStream>
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(late()),
         }
     };
+    connect_to(addresses, deadline, hangup, &url.host)
+}
+
+/// In the resolver's order, one attempt per address, each given an equal share of
+/// what is left before `deadline`: a silent first address (an IPv6 one, say) leaves
+/// time for the next, and a slow but reachable one keeps its whole share. An abandoned
+/// exchange tries no further address; the attempt under way ends within its share.
+fn connect_to(
+    addresses: Vec<std::net::SocketAddr>,
+    deadline: Instant,
+    hangup: &Hangup,
+    host: &str,
+) -> io::Result<TcpStream> {
+    let abandoned = || io::Error::new(io::ErrorKind::Interrupted, "échange abandonné");
+    let late = || io::Error::new(io::ErrorKind::TimedOut, format!("{host} : injoignable"));
     let mut last = None;
-    for address in addresses {
-        // In slices, an attempt that times out starting again, so that an abandoned
-        // exchange stops connecting within one slice.
-        loop {
-            if hangup.closed() {
-                return Err(abandoned());
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(last.unwrap_or_else(late));
-            }
-            match TcpStream::connect_timeout(&address, left.min(CONNECT_SLICE)) {
-                Ok(socket) => return Ok(socket),
-                Err(error) if error.kind() == io::ErrorKind::TimedOut => last = Some(error),
-                Err(error) => {
-                    last = Some(error);
-                    break;
-                }
-            }
+    let count = addresses.len();
+    for (tried, address) in addresses.into_iter().enumerate() {
+        if hangup.closed() {
+            return Err(abandoned());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(last.unwrap_or_else(late));
+        }
+        let share = left / u32::try_from(count - tried).unwrap_or(u32::MAX);
+        match TcpStream::connect_timeout(&address, share.max(Duration::from_millis(1))) {
+            Ok(socket) => return Ok(socket),
+            Err(error) => last = Some(error),
         }
     }
     Err(last.unwrap_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("{} : aucune adresse", url.host),
-        )
+        io::Error::new(io::ErrorKind::NotFound, format!("{host} : aucune adresse"))
     }))
 }
 
@@ -427,6 +432,24 @@ pub fn next_event(reader: &mut impl BufRead) -> io::Result<Option<Event>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A first address that never answers (a non-routable one: silent, or refused at
+    /// once where no route exists) leaves the second its share of the budget.
+    #[test]
+    fn a_silent_first_address_leaves_time_for_the_next() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live = listener.local_addr().unwrap();
+        let silent: std::net::SocketAddr = "10.255.255.1:9".parse().unwrap();
+        let begun = Instant::now();
+        let deadline = begun + Duration::from_secs(4);
+        let socket = connect_to(vec![silent, live], deadline, &Hangup::default(), "h");
+        assert_eq!(socket.unwrap().peer_addr().unwrap(), live);
+        assert!(
+            begun.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            begun.elapsed()
+        );
+    }
 
     #[test]
     fn a_refused_url_never_shows_its_credentials() {
