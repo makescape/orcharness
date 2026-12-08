@@ -672,7 +672,14 @@ impl Harness {
         all.extend(servers);
         task.mcp = Some(self.hub(all, Some(task.worktree.path.clone())));
         let mut payload = json!({ "servers": shown, "skipped": [] });
-        shown::value(&mut payload, self.secret_values(&task.id).as_deref());
+        // A server's name is an identifier, kept as it is ([`shown::identifier`]).
+        let values = self.secret_values(&task.id);
+        shown::value_with_names(
+            &mut payload,
+            values.as_deref(),
+            &["servers", "skipped"],
+            "name",
+        );
         self.record(&task.id, None, "mcp.servers", payload)?;
         Ok(())
     }
@@ -723,7 +730,14 @@ impl Harness {
             .collect();
         let mut payload = json!({ "servers": shown, "skipped": skipped });
         // What files wrote: masked, then on one line, nothing hidden; projected once.
-        shown::value(&mut payload, self.secret_values(&task.id).as_deref());
+        // A server's name is an identifier, kept as it is ([`shown::identifier`]).
+        let values = self.secret_values(&task.id);
+        shown::value_with_names(
+            &mut payload,
+            values.as_deref(),
+            &["servers", "skipped"],
+            "name",
+        );
         let empty = shown.is_empty() && skipped.is_empty() && task.mcp_journaled.is_none();
         if !empty && task.mcp_journaled.as_ref() != Some(&payload) {
             self.record(&task.id, None, "mcp.servers", payload.clone())?;

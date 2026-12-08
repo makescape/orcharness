@@ -227,7 +227,9 @@ impl McpServerView {
     /// each, nothing hidden.
     fn shown(mut self) -> Self {
         let all = |texts: &mut Vec<String>| texts.iter_mut().for_each(|t| *t = shown::text(t));
-        for text in [&mut self.name, &mut self.source, &mut self.target] {
+        // Its name is the identifier a client sends back: kept as it is when valid.
+        self.name = shown::identifier(&self.name);
+        for text in [&mut self.source, &mut self.target] {
             *text = shown::text(text);
         }
         for text in [&mut self.file, &mut self.cwd, &mut self.error]

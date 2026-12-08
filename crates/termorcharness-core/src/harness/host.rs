@@ -103,7 +103,15 @@ impl TurnHandler<'_> {
         // A server's stderr: masked on its real lines first, then journaled on one line.
         let values = self.harness.secret_values(&self.task_id);
         for mut event in events {
+            // The server's name is an identifier: kept as it is ([`super::shown::identifier`]).
+            let server = event
+                .payload
+                .as_object_mut()
+                .and_then(|p| p.remove("server"));
             super::shown::value(&mut event.payload, values.as_deref());
+            if let Some(Value::String(server)) = server {
+                event.payload["server"] = Value::String(super::shown::identifier(&server));
+            }
             self.record(event.kind, event.payload);
         }
     }

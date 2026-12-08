@@ -1562,3 +1562,31 @@ fn a_private_key_or_a_secret_with_a_tab_is_masked_before_it_is_escaped() {
     let error = probe.error.unwrap();
     assert!(!error.contains("MIIEvQIBADANBgkq"), "{error}");
 }
+
+/// A server's name is an identifier: one that reads like a secret (`sk-` and 32 more
+/// characters) is listed under its exact name, then probed, turned off and removed by
+/// that name. (The journal's own redaction, applied to every event as it is written,
+/// still masks it there, as before.)
+#[test]
+fn a_name_like_a_secret_is_listed_as_it_is_and_managed_by_it() {
+    let name = "sk-configuration-development-server";
+    assert_eq!(
+        termorcharness_store::redact::redact(name),
+        termorcharness_store::redact::REDACTED,
+        "a name the journal's redaction would take for a token"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let harness = harness(&dir.path().join("data"));
+    harness
+        .add_mcp_server(name, &remote("http://127.0.0.1:9/mcp"))
+        .unwrap();
+    let listed = harness.mcp_settings(&[]).unwrap().servers[0].name.clone();
+    assert_eq!(listed, name);
+    let probe = harness.probe_mcp_server(&listed).unwrap();
+    assert_eq!(probe.name, name);
+    assert!(probe.error.is_some(), "nothing answers on that port");
+    harness.enable_mcp_server(&listed, false).unwrap();
+    assert!(harness.mcp_settings(&[]).unwrap().servers[0].disabled);
+    harness.remove_mcp_server(&listed).unwrap();
+    assert!(harness.mcp_settings(&[]).unwrap().servers.is_empty());
+}
