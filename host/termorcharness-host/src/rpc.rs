@@ -2402,6 +2402,8 @@ mod tests {
         let statuses = dispatch(&host, "harness_mcp_statuses", json!({ "taskId": task }));
         let disabled = json!([{ "name": "docs", "status": { "status": "disabled" } }]);
         assert_eq!(statuses.unwrap(), disabled);
+        // The disconnect's change, journaled once, though its hub went before its next use.
+        assert_eq!(mcp_statuses_journaled(&host, task, "disabled"), 1);
     }
 
     /// The native tools of the last engine the scripted agent started.
