@@ -5,18 +5,35 @@
 //! Transports: legacy SSE (`GET` event stream + `POST` to the announced
 //! endpoint) and streamable HTTP (`POST`, JSON or event-stream answer, session
 //! header), each over `http://` or `https://` ([`Tls`]); and stdio, a plain process
-//! started by the harness's [`Launcher`], restarted at most [`MAX_RESTARTS`] times,
-//! then disabled ([`Hub::take_events`]). One connection per server, opened on first
+//! started by the harness's [`Launcher`]. One connection per server, opened on first
 //! use and kept for the task, so server-side state (a browser page) survives across
 //! cells. Each phase has its own bound ([`Timeouts`]), as in OpenCode.
+//!
+//! As OpenCode does (step 4, 08/12/2026): the protocol revision is negotiated per server
+//! ([`protocol`], `protocol` of its configuration), a remote server may ask for an OAuth
+//! login ([`oauth`]), each server has a [`Status`] and a failed one is reconnected by the
+//! next call after its backoff ([`lifecycle`]), a `notifications/tools/list_changed`
+//! makes the next catalog list the tools again, and each `tools/call` names the task in
+//! its `_meta` ([`SESSION_META_KEY`]).
 mod http;
+mod lifecycle;
+mod oauth;
+mod protocol;
 pub mod redact;
 mod spec;
 mod stdio;
-mod supervise;
 mod tls;
 
 use http::{next_event, request, Hangup, Response, Url};
+use lifecycle::Outcome;
+pub use lifecycle::{Backoff, Controls, HubEvent, Status, WeakControls};
+pub use oauth::{
+    check_redirect, credential_reference, logout, CredentialStore, Login, LoginOptions, LoginState,
+    Registration, LOGIN_TIMEOUT, REFRESH_AHEAD,
+};
+use oauth::{Auth, Seen};
+use protocol::{envelope, modern_headers, Era, HeaderParam};
+pub use protocol::{LEGACY_VERSION, LEGACY_VERSIONS, MODERN_VERSION, PROBE_TIMEOUT};
 pub use rustls::pki_types::CertificateDer;
 use serde_json::{json, Value};
 pub use spec::{
@@ -24,15 +41,15 @@ pub use spec::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 pub use stdio::Launcher;
 use stdio::StdioServer;
-use supervise::Supervisor;
-pub use supervise::{HubEvent, MAX_RESTARTS};
 pub use tls::Tls;
 
-/// Protocol version termorcharness asks for; servers answer with the one they speak.
-pub const PROTOCOL_VERSION: &str = "2025-03-26";
+/// The key of `tools/call`'s `_meta` that names the task calling (its id), as OpenCode
+/// sends `ai.opencode/sessionID`: a remote server receives it.
+pub const SESSION_META_KEY: &str = "termorcharness/taskId";
 
 /// Longest wait to open a connection and finish the MCP handshake (`initialize`).
 pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -40,6 +57,14 @@ pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 pub const CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest wait for one tool call (`tools/call`); a server's progress does not extend it.
 pub const EXECUTION_TIMEOUT: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// How long the catalog waits after the last `notifications/tools/list_changed` before
+/// it lists again (OpenCode's debounce, `tool/mcp.ts`).
+pub const LIST_CHANGED_DEBOUNCE: Duration = Duration::from_millis(100);
+
+/// Waits between the attempts to open a remote connection on a transient failure, while
+/// the startup deadline holds (OpenCode's `retrying`: 250 ms, then 1 s).
+const CONNECT_RETRIES: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(1)];
 
 /// The bound of each phase of a server's life, for every transport: OpenCode's
 /// defaults (`packages/core/src/mcp/client.ts`). Each one bounds connecting, writing
@@ -67,7 +92,7 @@ impl Default for Timeouts {
 pub type Stop<'a> = &'a dyn Fn() -> bool;
 
 /// Why a call ended when its caller stopped it: neither a timeout nor a failure of
-/// the server. The call is never replayed, and does not count as a restart.
+/// the server. The call is never replayed, and is no failure of the server.
 pub const INTERRUPTED: &str =
     "appel interrompu par l'arrêt demandé (ni délai dépassé, ni panne du serveur), non rejoué";
 
@@ -78,15 +103,29 @@ const STOP_POLL: Duration = Duration::from_millis(50);
 /// `ping`), within the phase it comes in.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Transport failure: the connection is dropped and reopened on next use.
-/// Server errors (JSON-RPC `error`) keep the connection.
+/// Why a request failed. A transport failure drops the connection, reopened by a later
+/// call; a JSON-RPC error from the server keeps it.
 #[derive(Debug)]
 enum Failure {
+    /// The connection broke, or could not be made.
     Transport(String),
-    Server(String),
+    /// A wait passed its deadline.
+    Timeout(String),
+    /// The server answered with an HTTP error; `challenge` is its `WWW-Authenticate`.
+    Http {
+        status: u16,
+        message: String,
+        challenge: Option<String>,
+    },
+    /// The server's JSON-RPC error.
+    Rpc { method: String, message: String },
+    /// The server speaks no revision this connection may use.
+    Protocol(String),
     /// A stdio server that could not be started at all (no launcher, missing
-    /// program): not a crash, so not restarted.
+    /// program or folder): gone, not restarted.
     Launch(String),
+    /// The server wants a login no stored credential answers.
+    NeedsAuth(String),
     /// The caller stopped the wait ([`Stop`]): the request may still run on the
     /// server, so the connection is dropped, never read again.
     Interrupted,
@@ -95,8 +134,40 @@ enum Failure {
 impl Failure {
     fn message(self) -> String {
         match self {
-            Failure::Transport(m) | Failure::Server(m) | Failure::Launch(m) => m,
+            Failure::Transport(m)
+            | Failure::Timeout(m)
+            | Failure::Protocol(m)
+            | Failure::Launch(m)
+            | Failure::NeedsAuth(m) => m,
+            Failure::Http { message, .. } => message,
+            Failure::Rpc {
+                method, message, ..
+            } => format!("{method} : {message}"),
             Failure::Interrupted => INTERRUPTED.to_owned(),
+        }
+    }
+
+    /// May work a moment later (OpenCode's `isTransient`): a dropped connection, or an
+    /// overloaded or restarting server.
+    fn transient(&self) -> bool {
+        match self {
+            Failure::Transport(_) => true,
+            Failure::Http { status, .. } => {
+                *status == 408 || *status == 429 || (*status >= 500 && *status != 501)
+            }
+            _ => false,
+        }
+    }
+
+    /// What a failed first connection means for the next ones.
+    fn outcome(&self) -> Outcome {
+        match self {
+            Failure::NeedsAuth(_) => Outcome::NeedsAuth,
+            Failure::Launch(_) => Outcome::Gone,
+            Failure::Http { status, .. } if *status == 404 || *status == 410 => Outcome::Gone,
+            failure if failure.transient() => Outcome::Failed,
+            Failure::Http { .. } | Failure::Rpc { .. } | Failure::Protocol(_) => Outcome::Refused,
+            _ => Outcome::Failed,
         }
     }
 }
@@ -141,7 +212,7 @@ impl<'a> Wait<'a> {
         }
         let left = self.deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(transport(format!(
+            return Err(Failure::Timeout(format!(
                 "pas de réponse en {} s",
                 self.timeout.as_secs()
             )));
@@ -160,15 +231,48 @@ impl<'a> Wait<'a> {
             }
         }
     }
+
+    /// Sleeps `pause` within this wait: a stop or the deadline ends it first.
+    fn pause(&self, pause: Duration) -> Result<(), Failure> {
+        let until = Instant::now() + pause;
+        loop {
+            let left = self.left()?;
+            let rest = until.saturating_duration_since(Instant::now());
+            if rest.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(rest.min(left).min(STOP_POLL));
+        }
+    }
+}
+
+/// When a server last said its tools changed (`notifications/tools/list_changed`),
+/// set by whoever reads its messages.
+type Changed = Arc<Mutex<Option<Instant>>>;
+
+/// Notes `message` if it says the tools changed.
+fn note_change(changed: &Changed, message: &Value) {
+    let says = |m: &Value| {
+        m.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed")
+    };
+    let any = match message {
+        Value::Array(items) => items.iter().any(says),
+        one => says(one),
+    };
+    if any {
+        *changed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
 }
 
 trait Transport: Send {
-    /// Sends one JSON-RPC message; with `id`, waits for its response, within `wait`.
+    /// Sends one JSON-RPC message with `headers` (HTTP only); with `id`, waits for its
+    /// response, within `wait`.
     fn send(
         &mut self,
         message: &Value,
         id: Option<u64>,
         wait: Wait,
+        headers: &[(String, String)],
     ) -> Result<Option<Value>, Failure>;
 }
 
@@ -214,11 +318,21 @@ fn json_post(
     let response =
         request(url, "POST", &headers, Some(&body), timeout, tls, hangup).map_err(transport)?;
     if !(200..300).contains(&response.status) {
-        let status = response.status;
-        let text = response.text(2000).unwrap_or_default();
-        return Err(transport(format!("HTTP {status} : {}", text.trim())));
+        return Err(http_error(response));
     }
     Ok(response)
+}
+
+/// An HTTP error answer: its status, the start of its body, and its challenge.
+fn http_error(response: Response) -> Failure {
+    let status = response.status;
+    let challenge = response.header("www-authenticate").map(str::to_owned);
+    let text = response.text(2000).unwrap_or_default();
+    Failure::Http {
+        status,
+        message: format!("HTTP {status} : {}", text.trim()),
+        challenge,
+    }
 }
 
 /// The response to `id` among messages (a single object or a batch).
@@ -260,21 +374,29 @@ fn await_reply(
     }
 }
 
+/// The declared headers of a server with `extra` over them (a name in `extra` replaces
+/// a declared one), as `request` takes them.
+fn merged<'a>(
+    declared: &'a [(String, String)],
+    extra: &'a [(String, String)],
+) -> Vec<(&'a str, &'a str)> {
+    declared
+        .iter()
+        .filter(|(name, _)| !extra.iter().any(|(e, _)| e.eq_ignore_ascii_case(name)))
+        .chain(extra)
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect()
+}
+
 /// Legacy SSE transport: a reader thread forwards the stream's messages.
 struct Sse {
+    /// The URL of the stream: the access token goes to its origin only.
+    base: Url,
     endpoint: Url,
     inbox: Receiver<Value>,
     socket: std::net::TcpStream,
     tls: Tls,
     headers: Vec<(String, String)>,
-}
-
-/// The declared headers of a server, as `request` takes them.
-fn header_refs(headers: &[(String, String)]) -> Vec<(&str, &str)> {
-    headers
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect()
 }
 
 impl Sse {
@@ -283,18 +405,28 @@ impl Sse {
         url: &Url,
         tls: Tls,
         headers: Vec<(String, String)>,
+        extra: &[(String, String)],
         wait: Wait,
+        changed: Changed,
     ) -> Result<Self, Failure> {
-        let (get, get_tls, get_headers) = (url.clone(), tls.clone(), headers.clone());
+        let (get, get_tls) = (url.clone(), tls.clone());
+        let mut sent: Vec<(String, String)> = vec![("Accept".into(), "text/event-stream".into())];
+        sent.extend(
+            merged(&headers, extra)
+                .into_iter()
+                .map(|(n, v)| (n.to_owned(), v.to_owned())),
+        );
         let response = off_thread(wait, move |hangup, left| {
-            let mut sent = vec![("Accept", "text/event-stream")];
-            sent.extend(header_refs(&get_headers));
+            let sent: Vec<(&str, &str)> =
+                sent.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
             request(&get, "GET", &sent, None, left, &get_tls, hangup).map_err(transport)
         })?;
-        if response.status != 200 || !response.is_event_stream() {
-            let status = response.status;
+        if response.status != 200 {
+            return Err(http_error(response));
+        }
+        if !response.is_event_stream() {
             return Err(transport(format!(
-                "GET {} : HTTP {status}, flux d'événements attendu",
+                "GET {} : flux d'événements attendu",
                 url.path
             )));
         }
@@ -312,6 +444,7 @@ impl Sse {
                     }
                     "message" => {
                         if let Ok(value) = serde_json::from_str::<Value>(&event.data) {
+                            note_change(&changed, &value);
                             if tx.send(value).is_err() {
                                 break;
                             }
@@ -332,6 +465,7 @@ impl Sse {
             }
         };
         Ok(Self {
+            base: url.clone(),
             endpoint: url.join(&endpoint).map_err(transport)?,
             inbox,
             socket,
@@ -340,8 +474,19 @@ impl Sse {
         })
     }
 
-    /// Posts one message to the endpoint, within `wait`.
-    fn post(&self, message: &Value, wait: Wait) -> Result<(), Failure> {
+    /// Posts one message to the endpoint, within `wait`. The access token goes only
+    /// to the stream's own origin.
+    fn post(&self, message: &Value, wait: Wait, extra: &[(String, String)]) -> Result<(), Failure> {
+        let same_origin = (
+            self.endpoint.secure,
+            &self.endpoint.host,
+            self.endpoint.port,
+        ) == (self.base.secure, &self.base.host, self.base.port);
+        let extra: Vec<(String, String)> = extra
+            .iter()
+            .filter(|(name, _)| same_origin || !name.eq_ignore_ascii_case("authorization"))
+            .cloned()
+            .collect();
         let (endpoint, tls, headers) = (
             self.endpoint.clone(),
             self.tls.clone(),
@@ -349,7 +494,7 @@ impl Sse {
         );
         let posted = message.clone();
         off_thread(wait, move |hangup, left| {
-            let headers = header_refs(&headers);
+            let headers = merged(&headers, &extra);
             let response = json_post(&endpoint, &posted, &headers, left, &tls, hangup)?;
             let _ = response.text(64 * 1024);
             Ok(())
@@ -363,13 +508,14 @@ impl Transport for Sse {
         message: &Value,
         id: Option<u64>,
         wait: Wait,
+        headers: &[(String, String)],
     ) -> Result<Option<Value>, Failure> {
-        self.post(message, wait)?;
+        self.post(message, wait, headers)?;
         let Some(id) = id else { return Ok(None) };
         let inbox = std::mem::replace(&mut self.inbox, mpsc::channel().1);
         // Our answer to a `ping` goes through the same path, with its own short bound.
         let reply = await_reply(&inbox, id, wait, |reply, wait| {
-            self.post(reply, wait.within(REPLY_TIMEOUT))
+            self.post(reply, wait.within(REPLY_TIMEOUT), headers)
         });
         self.inbox = inbox;
         reply.map(Some)
@@ -388,6 +534,7 @@ struct Streamable {
     session: Option<String>,
     tls: Tls,
     headers: Vec<(String, String)>,
+    changed: Changed,
 }
 
 impl Transport for Streamable {
@@ -396,27 +543,37 @@ impl Transport for Streamable {
         message: &Value,
         id: Option<u64>,
         wait: Wait,
+        headers: &[(String, String)],
     ) -> Result<Option<Value>, Failure> {
-        let (url, tls, headers) = (self.url.clone(), self.tls.clone(), self.headers.clone());
-        let (session, posted) = (self.session.clone(), message.clone());
+        let (url, tls, declared) = (self.url.clone(), self.tls.clone(), self.headers.clone());
+        // The session is the one `initialize` answered: it goes with every request after
+        // it, never with the handshake itself (the SDK's `isHandshake`).
+        let handshake = message.get("method").and_then(Value::as_str) == Some("initialize");
+        let mut extra = headers.to_vec();
+        if let (false, Some(session)) = (handshake, &self.session) {
+            extra.push(("Mcp-Session-Id".into(), session.clone()));
+        }
+        let (posted, changed) = (message.clone(), self.changed.clone());
         let (session, reply) = off_thread(wait, move |hangup, left| {
-            let mut extra = header_refs(&headers);
-            if let Some(session) = session.as_deref() {
-                extra.push(("Mcp-Session-Id", session));
-            }
-            let response = json_post(&url, &posted, &extra, left, &tls, hangup)?;
+            let sent = merged(&declared, &extra);
+            let response = json_post(&url, &posted, &sent, left, &tls, hangup)?;
             let session = response.header("mcp-session-id").map(str::to_string);
-            Ok((session, answer(response, id)))
+            Ok((session, answer(response, id, &changed)))
         })?;
-        if session.is_some() {
+        if handshake {
             self.session = session;
         }
         reply
     }
 }
 
-/// The answer to `id` in a streamable HTTP response, JSON or event stream.
-fn answer(mut response: Response, id: Option<u64>) -> Result<Option<Value>, Failure> {
+/// The answer to `id` in a streamable HTTP response, JSON or event stream; a
+/// notification on the way is noted ([`note_change`]).
+fn answer(
+    mut response: Response,
+    id: Option<u64>,
+    changed: &Changed,
+) -> Result<Option<Value>, Failure> {
     let Some(id) = id else {
         let _ = response.text(64 * 1024);
         return Ok(None);
@@ -424,6 +581,7 @@ fn answer(mut response: Response, id: Option<u64>) -> Result<Option<Value>, Fail
     if response.is_event_stream() {
         while let Some(event) = next_event(&mut response.body).map_err(transport)? {
             if let Ok(value) = serde_json::from_str::<Value>(&event.data) {
+                note_change(changed, &value);
                 if let Some(found) = response_to(value, id) {
                     return Ok(Some(found));
                 }
@@ -434,6 +592,7 @@ fn answer(mut response: Response, id: Option<u64>) -> Result<Option<Value>, Fail
     let text = response.text(64 * 1024 * 1024).map_err(transport)?;
     let value: Value = serde_json::from_str(&text)
         .map_err(|e| transport(format!("réponse JSON invalide : {e}")))?;
+    note_change(changed, &value);
     response_to(value, id)
         .map(Some)
         .ok_or_else(|| transport("réponse sans l'identifiant de la requête"))
@@ -442,65 +601,209 @@ fn answer(mut response: Response, id: Option<u64>) -> Result<Option<Value>, Fail
 pub struct Client {
     transport: Box<dyn Transport>,
     next_id: u64,
+    /// The negotiated revision; `Legacy("")` until the handshake answered.
+    era: Era,
+    /// The bearer token of an OAuth server; `None` for stdio and `oauth: false`.
+    auth: Option<Auth>,
+    changed: Changed,
+    /// The tools of the last `tools/list`, kept until the server says they changed.
+    tools: Option<Vec<Value>>,
     /// The tools this connection's last `tools/list` marked `readOnlyHint: true`;
     /// `None` before any listing. Only the server says it, never a call.
     read_only: Option<BTreeSet<String>>,
+    /// The arguments each tool mirrors in `Mcp-Param-*` headers (2026-07-28).
+    params: BTreeMap<String, Vec<HeaderParam>>,
 }
 
 impl Client {
-    fn new(transport: Box<dyn Transport>) -> Self {
+    fn new(transport: Box<dyn Transport>, auth: Option<Auth>, changed: Changed) -> Self {
         Self {
             transport,
             next_id: 0,
+            era: Era::Legacy(String::new()),
+            auth,
+            changed,
+            tools: None,
             read_only: None,
+            params: BTreeMap::new(),
         }
     }
 
-    /// The MCP handshake over a transport just opened, within the startup `wait`.
-    fn handshake(&mut self, wait: Wait) -> Result<(), Failure> {
-        self.request(
+    /// The legacy handshake: `initialize`, the server's `protocolVersion` checked, then
+    /// `notifications/initialized`.
+    fn initialize(&mut self, wait: Wait) -> Result<(), Failure> {
+        self.era = Era::Legacy(String::new());
+        let result = self.request(
             "initialize",
             json!({
-                "protocolVersion": PROTOCOL_VERSION,
+                "protocolVersion": LEGACY_VERSION,
                 "capabilities": {},
-                "clientInfo": { "name": "termorcharness", "version": env!("CARGO_PKG_VERSION") },
+                "clientInfo": protocol::client_info(),
             }),
             wait,
+            Vec::new(),
         )?;
-        let notification = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-        self.transport.send(&notification, None, wait)?;
+        let version = result
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !LEGACY_VERSIONS.contains(&version) {
+            return Err(Failure::Protocol(format!(
+                "le serveur répond avec la version de protocole {:?}, que termorcharness ne parle pas ({})",
+                redact::printable(&version.chars().take(40).collect::<String>()),
+                LEGACY_VERSIONS.join(", ")
+            )));
+        }
+        self.era = Era::Legacy(version.to_owned());
+        self.notify("notifications/initialized", wait)
+    }
+
+    /// `server/discover` with the 2026-07-28 envelope: whether the server speaks it.
+    fn discover(&mut self, wait: Wait) -> Result<bool, Failure> {
+        let mut params = json!({});
+        envelope(&mut params, MODERN_VERSION);
+        let headers = modern_headers("server/discover", &params);
+        let result = self.exchange("server/discover", params, wait, headers)?;
+        Ok(protocol::speaks_modern(&result))
+    }
+
+    fn notify(&mut self, method: &str, wait: Wait) -> Result<(), Failure> {
+        let mut headers = self.era.headers(method, &Value::Null);
+        if let Some(token) = self.bearer(wait)? {
+            headers.push(token);
+        }
+        let message = json!({ "jsonrpc": "2.0", "method": method });
+        self.transport.send(&message, None, wait, &headers)?;
         Ok(())
     }
 
-    fn request(&mut self, method: &str, params: Value, wait: Wait) -> Result<Value, Failure> {
+    fn bearer(&mut self, wait: Wait) -> Result<Option<(String, String)>, Failure> {
+        Ok(match &mut self.auth {
+            Some(auth) => auth
+                .token(wait)?
+                .map(|token| ("Authorization".to_owned(), format!("Bearer {token}"))),
+            None => None,
+        })
+    }
+
+    /// One request in the connection's revision (its envelope and headers), `extra`
+    /// headers added.
+    fn request(
+        &mut self,
+        method: &str,
+        mut params: Value,
+        wait: Wait,
+        extra: Vec<(String, String)>,
+    ) -> Result<Value, Failure> {
+        let mut headers = self.era.headers(method, &params);
+        headers.extend(extra);
+        self.era.envelop(&mut params);
+        let result = self.exchange(method, params, wait, headers)?;
+        if self.era == Era::Modern {
+            match result.get("resultType").and_then(Value::as_str) {
+                None | Some("complete") => {}
+                Some(kind) => {
+                    return Err(Failure::Rpc {
+                        method: method.to_owned(),
+                        message: format!(
+                            "le serveur répond {:?} (une saisie ou une suite), que termorcharness ne gère pas",
+                            redact::printable(&kind.chars().take(40).collect::<String>())
+                        ),
+                    })
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Sends a request and reads its result; a 401 refreshes the token once and sends
+    /// again (the server ran nothing), else is `needs_auth`.
+    fn exchange(
+        &mut self,
+        method: &str,
+        params: Value,
+        wait: Wait,
+        headers: Vec<(String, String)>,
+    ) -> Result<Value, Failure> {
         self.next_id += 1;
         let id = self.next_id;
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        let reply = self
-            .transport
-            .send(&message, Some(id), wait)?
-            .ok_or_else(|| transport("aucune réponse"))?;
+        let mut refreshed = false;
+        let reply = loop {
+            let mut sent = headers.clone();
+            if let Some(token) = self.bearer(wait)? {
+                sent.push(token);
+            }
+            match self.transport.send(&message, Some(id), wait, &sent) {
+                Err(Failure::Http {
+                    status: 401,
+                    challenge,
+                    ..
+                }) => match &mut self.auth {
+                    Some(auth) if !refreshed => {
+                        auth.unauthorized(challenge.as_deref(), wait)?;
+                        refreshed = true;
+                    }
+                    Some(_) => {
+                        return Err(Failure::NeedsAuth(
+                            "le serveur refuse le jeton OAuth même rafraîchi (HTTP 401) : reconnecte-toi depuis l'application (harness_mcp_login)".into(),
+                        ))
+                    }
+                    None => {
+                        return Err(Failure::NeedsAuth(
+                            "le serveur demande une autorisation (HTTP 401) et aucune connexion OAuth n'est possible ici (oauth: false, ou pas de coffre d'identifiants)".into(),
+                        ))
+                    }
+                },
+                other => break other?.ok_or_else(|| transport("aucune réponse"))?,
+            }
+        };
         if let Some(error) = reply.get("error") {
             let text = error
                 .get("message")
                 .and_then(Value::as_str)
                 .map_or_else(|| error.to_string(), str::to_string);
-            return Err(Failure::Server(format!("{method} : {text}")));
+            return Err(Failure::Rpc {
+                method: method.to_owned(),
+                message: text,
+            });
         }
         Ok(reply.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    /// The tools, listed again only when the server said they changed, once it has been
+    /// quiet for [`LIST_CHANGED_DEBOUNCE`], or never listed on this connection.
+    fn tools(&mut self, wait: Wait) -> Result<Vec<Value>, Failure> {
+        loop {
+            let last = *self.changed.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(last) = last else { break };
+            let quiet = last + LIST_CHANGED_DEBOUNCE;
+            let now = Instant::now();
+            if now >= quiet {
+                *self.changed.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.tools = None;
+                break;
+            }
+            wait.pause(quiet - now)?;
+        }
+        match &self.tools {
+            Some(tools) => Ok(tools.clone()),
+            None => self.list_tools(wait),
+        }
     }
 
     /// Every page of `tools/list`, all within the catalog `wait`.
     fn list_tools(&mut self, wait: Wait) -> Result<Vec<Value>, Failure> {
         let mut tools = Vec::new();
         let mut read_only = BTreeSet::new();
+        let mut params_of = BTreeMap::new();
         let mut cursor: Option<String> = None;
         loop {
             let params = match &cursor {
                 Some(cursor) => json!({ "cursor": cursor }),
                 None => json!({}),
             };
-            let page = self.request("tools/list", params, wait)?;
+            let page = self.request("tools/list", params, wait, Vec::new())?;
             if let Some(items) = page.get("tools").and_then(Value::as_array) {
                 read_only.extend(
                     items
@@ -508,6 +811,14 @@ impl Client {
                         .filter(|tool| tool["annotations"]["readOnlyHint"] == Value::Bool(true))
                         .filter_map(|tool| tool["name"].as_str().map(str::to_owned)),
                 );
+                for tool in items {
+                    if let Some(name) = tool["name"].as_str() {
+                        let params = protocol::header_params(&tool["inputSchema"]);
+                        if !params.is_empty() {
+                            params_of.insert(name.to_owned(), params);
+                        }
+                    }
+                }
                 tools.extend(items.iter().map(|tool| {
                     json!({
                         "name": tool.get("name"),
@@ -522,32 +833,90 @@ impl Client {
                 }
                 _ => {
                     self.read_only = Some(read_only);
+                    self.params = params_of;
+                    self.tools = Some(tools.clone());
                     return Ok(tools);
                 }
             }
         }
+    }
+
+    /// The `Mcp-Param-*` headers of a call to `tool` (2026-07-28 only).
+    fn call_headers(&self, tool: &str, arguments: &Value) -> Vec<(String, String)> {
+        match (&self.era, self.params.get(tool)) {
+            (Era::Modern, Some(params)) => protocol::param_headers(params, arguments),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// How a negotiation went wrong in a way the caller handles: a stdio server that died
+/// on `server/discover` is started again for `initialize` (OpenCode, `client.ts`).
+enum Negotiated {
+    Done,
+    Relaunch,
+}
+
+/// One server's secrets: its own, and every OAuth token its connections read or received
+/// (`seen`, filled before a token is first sent), sorted again when one is added.
+struct ServerMasks {
+    secrets: Vec<String>,
+    seen: Seen,
+    masks: redact::Masks,
+}
+
+impl ServerMasks {
+    fn new(secrets: Vec<String>) -> Self {
+        Self {
+            masks: redact::Masks::new(&secrets),
+            secrets,
+            seen: Seen::default(),
+        }
+    }
+
+    /// The masks, with the tokens seen since the last look.
+    fn current(&mut self) -> &redact::Masks {
+        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let before = self.secrets.len();
+        for token in seen {
+            if !self.secrets.contains(&token) {
+                self.secrets.push(token);
+            }
+        }
+        if self.secrets.len() != before {
+            self.masks = redact::Masks::new(&self.secrets);
+        }
+        &self.masks
     }
 }
 
 /// The task's MCP servers and their open connections.
 pub struct Hub {
     servers: Vec<ServerSpec>,
-    /// Each server's secrets, sorted once ([`redact::Masks`]).
-    masks: BTreeMap<String, redact::Masks>,
+    /// Each server's secrets, sorted once ([`ServerMasks`]).
+    masks: BTreeMap<String, ServerMasks>,
     clients: BTreeMap<String, Client>,
     timeouts: Timeouts,
     tls: Tls,
     /// `None`: stdio servers are refused, nothing could start them.
     launcher: Option<Launcher>,
-    supervisor: Supervisor,
+    controls: Controls,
+    backoff: Backoff,
+    /// Where OAuth credentials live; `None`: a 401 is `needs_auth` at once.
+    credentials: Option<Arc<dyn CredentialStore>>,
+    /// The task's id, sent in each `tools/call`'s `_meta`.
+    session: Option<String>,
+    /// How long `auto` waits for `server/discover` ([`PROBE_TIMEOUT`]).
+    probe: Duration,
 }
 
 impl Hub {
     pub fn new(servers: Vec<ServerSpec>, timeouts: Timeouts) -> Self {
         let masks = servers
             .iter()
-            .map(|spec| (spec.name.clone(), redact::Masks::new(&spec.secrets)))
+            .map(|spec| (spec.name.clone(), ServerMasks::new(spec.secrets.clone())))
             .collect();
+        let controls = Controls::new(&servers);
         Self {
             servers,
             masks,
@@ -555,7 +924,11 @@ impl Hub {
             timeouts,
             tls: Tls::default(),
             launcher: None,
-            supervisor: Supervisor::default(),
+            controls,
+            backoff: Backoff::default(),
+            credentials: None,
+            session: None,
+            probe: PROBE_TIMEOUT,
         }
     }
 
@@ -571,8 +944,38 @@ impl Hub {
         self
     }
 
+    /// Where remote servers' OAuth credentials are read and refreshed.
+    pub fn with_credentials(mut self, store: Arc<dyn CredentialStore>) -> Self {
+        self.credentials = Some(store);
+        self
+    }
+
+    /// The task's id, sent with each tool call ([`SESSION_META_KEY`]).
+    pub fn with_session(mut self, id: impl Into<String>) -> Self {
+        self.session = Some(id.into());
+        self
+    }
+
+    /// How long `auto` waits for its probe before taking a server for a legacy one;
+    /// [`PROBE_TIMEOUT`] unless a test shortens it.
+    pub fn with_probe_timeout(mut self, probe: Duration) -> Self {
+        self.probe = probe;
+        self
+    }
+
+    /// The waits before a failed server is tried again ([`Backoff`]).
+    pub fn with_backoff(mut self, backoff: Backoff) -> Self {
+        self.backoff = backoff;
+        self
+    }
+
     pub fn servers(&self) -> &[ServerSpec] {
         &self.servers
+    }
+
+    /// The statuses and switches of this hub's servers, shared with the clients.
+    pub fn controls(&self) -> Controls {
+        self.controls.clone()
     }
 
     /// The bounds of `name`: its own phases over the hub's.
@@ -583,87 +986,204 @@ impl Hub {
             .map_or(self.timeouts, |spec| spec.timeouts.over(self.timeouts))
     }
 
-    /// Restarts and disablings of stdio servers since the last call, for the journal.
+    /// Changes of status since the last call (`mcp.status`), for the journal. The
+    /// connections of servers turned off are dropped here.
     pub fn take_events(&mut self) -> Vec<HubEvent> {
-        let mut events = self.supervisor.take_events();
+        self.sweep();
+        let mut events = self.controls.take_events();
         for event in &mut events {
             let server = event.payload["server"]
                 .as_str()
                 .unwrap_or_default()
                 .to_owned();
-            if let Some(reason) = event.payload["reason"].as_str() {
-                event.payload["reason"] = Value::String(self.mask(&server, reason));
+            if let Some(error) = event.payload["error"].as_str() {
+                event.payload["error"] = Value::String(self.mask(&server, error));
             }
         }
         events
     }
 
-    fn open(&self, spec: &ServerSpec, wait: Wait) -> Result<Box<dyn Transport>, Failure> {
+    /// Drops the connections of the servers a client turned off.
+    fn sweep(&mut self) {
+        let off: Vec<String> = self
+            .clients
+            .keys()
+            .filter(|name| self.controls.off(name))
+            .cloned()
+            .collect();
+        for name in off {
+            if let Some(client) = self.clients.remove(&name) {
+                stop_aside(client);
+            }
+        }
+    }
+
+    fn open(
+        &self,
+        spec: &ServerSpec,
+        wait: Wait,
+        auth: &mut Option<Auth>,
+        changed: &Changed,
+    ) -> Result<Box<dyn Transport>, Failure> {
         let url = || Url::parse(spec.url.as_deref().unwrap_or_default()).map_err(transport);
         Ok(match spec.transport {
-            TransportKind::Sse => Box::new(Sse::connect(
-                &url()?,
-                self.tls.clone(),
-                spec.headers.clone(),
-                wait,
-            )?),
+            TransportKind::Sse => {
+                let mut refreshed = false;
+                loop {
+                    let token = match auth {
+                        Some(auth) => auth.token(wait)?,
+                        None => None,
+                    };
+                    let extra: Vec<(String, String)> = token
+                        .map(|t| ("Authorization".to_owned(), format!("Bearer {t}")))
+                        .into_iter()
+                        .collect();
+                    let opened = Sse::connect(
+                        &url()?,
+                        self.tls.clone(),
+                        spec.headers.clone(),
+                        &extra,
+                        wait,
+                        changed.clone(),
+                    );
+                    match (opened, auth.as_mut()) {
+                        (Err(Failure::Http { status: 401, challenge, .. }), Some(auth))
+                            if !refreshed =>
+                        {
+                            auth.unauthorized(challenge.as_deref(), wait)?;
+                            refreshed = true;
+                        }
+                        (Err(Failure::Http { status: 401, .. }), _) => {
+                            return Err(Failure::NeedsAuth(
+                                "le serveur demande une autorisation (HTTP 401) : connecte-le depuis l'application (harness_mcp_login)".into(),
+                            ))
+                        }
+                        (opened, _) => break Box::new(opened?),
+                    }
+                }
+            }
             TransportKind::StreamableHttp => Box::new(Streamable {
                 url: url()?,
                 session: None,
                 tls: self.tls.clone(),
                 headers: spec.headers.clone(),
+                changed: changed.clone(),
             }),
             TransportKind::Stdio => {
                 let launcher = self.launcher.as_ref().ok_or_else(|| {
                     Failure::Launch("no launcher: this harness starts no stdio server".into())
                 })?;
                 let command = launcher(spec).map_err(Failure::Launch)?;
-                Box::new(StdioServer::spawn(command)?)
+                Box::new(StdioServer::spawn(command, changed.clone())?)
             }
         })
     }
 
-    /// Opens a connection, opening and handshake within one startup deadline; a stdio
-    /// server is started again after a failure of its handshake, within its restarts.
-    /// A launch error is not retried, nor a start the caller stopped.
-    fn connect(&mut self, spec: &ServerSpec, stop: Stop) -> Result<Client, String> {
-        let name = spec.name.as_str();
-        let error = |failure: Failure| format!("MCP server {name}: {}", failure.message());
-        let startup = spec.timeouts.over(self.timeouts).startup;
-        if spec.transport != TransportKind::Stdio {
-            let wait = Wait::new(startup, stop);
-            let mut client = Client::new(self.open(spec, wait).map_err(error)?);
-            return match client.handshake(wait) {
-                Ok(()) => Ok(client),
-                Err(failure) => Err(error(failure)),
-            };
-        }
-        loop {
-            self.supervisor.before_launch(name)?;
-            let wait = Wait::new(startup, stop);
-            let mut client = Client::new(self.open(spec, wait).map_err(error)?);
-            self.supervisor.launched(name);
-            match client.handshake(wait) {
-                Ok(()) => return Ok(client),
-                Err(Failure::Interrupted) => return Err(self.interrupted(name, client)),
-                Err(failure) => {
-                    // Stopped aside before anything else, as for a call, so that what
-                    // its group leaves behind never holds this thread.
-                    stop_aside(client);
-                    self.supervisor.failed(name, &failure.message())?
+    /// The protocol of `client`, as `spec` asks ([`protocol`]).
+    fn negotiate(
+        client: &mut Client,
+        spec: &ServerSpec,
+        wait: Wait,
+        probe: Duration,
+    ) -> Result<Negotiated, Failure> {
+        let pinned = || {
+            Failure::Protocol(
+                "le serveur ne propose pas la révision 2026-07-28 (server/discover) : règle protocol sur \"legacy\" ou \"auto\"".into(),
+            )
+        };
+        match (spec.protocol.unwrap_or(Protocol::Auto), spec.transport) {
+            (Protocol::Legacy, _) | (Protocol::Auto, TransportKind::Sse) => client.initialize(wait)?,
+            (Protocol::Revision20260728, TransportKind::Sse) => {
+                return Err(Failure::Protocol(
+                    "le transport SSE ne porte pas la révision 2026-07-28 : règle protocol sur \"legacy\" ou \"auto\"".into(),
+                ))
+            }
+            (Protocol::Revision20260728, _) => match client.discover(wait) {
+                Ok(true) => client.era = Era::Modern,
+                Ok(false) => return Err(pinned()),
+                Err(Failure::Rpc { .. }) => return Err(pinned()),
+                Err(other) => return Err(other),
+            },
+            (Protocol::Auto, kind) => match client.discover(wait.within(probe)) {
+                Ok(true) => client.era = Era::Modern,
+                // No 2026-07-28, an error answer, no answer in time, or a server error:
+                // a legacy server, on what is left of the startup deadline.
+                Ok(false) | Err(Failure::Rpc { .. }) | Err(Failure::Timeout(_)) => {
+                    client.initialize(wait)?
                 }
+                Err(Failure::Http { status, .. })
+                    if status >= 500 || (status != 403 && status >= 400) =>
+                {
+                    client.initialize(wait)?
+                }
+                Err(Failure::Transport(_)) if kind == TransportKind::Stdio => {
+                    return Ok(Negotiated::Relaunch)
+                }
+                Err(other) => return Err(other),
+            },
+        }
+        Ok(Negotiated::Done)
+    }
+
+    /// One attempt to connect `spec`, within the startup `wait`. A connection that
+    /// failed is stopped aside, so that what it leaves never holds this thread.
+    fn attempt(&self, spec: &ServerSpec, wait: Wait) -> Result<Client, Failure> {
+        let start = |hub: &Self| -> Result<Client, Failure> {
+            let changed = Changed::default();
+            let seen = hub
+                .masks
+                .get(&spec.name)
+                .map_or_else(Seen::default, |m| m.seen.clone());
+            let mut auth = Auth::of(spec, hub.credentials.as_ref(), &hub.tls, seen);
+            let transport = hub.open(spec, wait, &mut auth, &changed)?;
+            Ok(Client::new(transport, auth, changed))
+        };
+        let mut client = start(self)?;
+        match Self::negotiate(&mut client, spec, wait, self.probe) {
+            Ok(Negotiated::Done) => Ok(client),
+            Ok(Negotiated::Relaunch) => {
+                stop_aside(client);
+                let mut client = start(self)?;
+                match client.initialize(wait) {
+                    Ok(()) => Ok(client),
+                    Err(failure) => {
+                        stop_aside(client);
+                        Err(failure)
+                    }
+                }
+            }
+            Err(failure) => {
+                stop_aside(client);
+                Err(failure)
             }
         }
     }
 
-    /// The caller stopped a wait on `client`: the request may still run on the
-    /// server, so the connection is never read again. It is stopped aside
-    /// ([`stop_aside`]), so the caller is not held. The next call opens a new
-    /// connection, which is no restart.
-    fn interrupted(&mut self, name: &str, client: Client) -> String {
-        self.supervisor.interrupted(name);
-        stop_aside(client);
-        format!("MCP server {name}: {INTERRUPTED}")
+    /// Opens a connection within one startup deadline; a remote one is tried again
+    /// after 250 ms then 1 s on a transient failure, while the deadline holds.
+    fn connect(&self, spec: &ServerSpec, stop: Stop) -> Result<Client, Failure> {
+        let wait = Wait::new(spec.timeouts.over(self.timeouts).startup, stop);
+        let mut retries = CONNECT_RETRIES.iter();
+        loop {
+            match self.attempt(spec, wait) {
+                Err(failure) if spec.transport != TransportKind::Stdio && failure.transient() => {
+                    match retries.next() {
+                        Some(pause) if wait.left().is_ok_and(|left| left > *pause) => {
+                            wait.pause(*pause)?
+                        }
+                        _ => return Err(failure),
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// The digest of `spec`'s stored credential, if any.
+    fn credential(&self, spec: &ServerSpec) -> Option<[u8; 32]> {
+        let store = self.credentials.as_ref()?;
+        let url = spec.url.as_deref()?;
+        oauth::credential_digest(&**store, &credential_reference(spec), url)
     }
 
     /// [`Hub::reach`], its error with the server's secrets masked: a server may
@@ -678,9 +1198,9 @@ impl Hub {
             .map_err(|error| self.mask(name, &error))
     }
 
-    fn mask(&self, name: &str, text: &str) -> String {
-        match self.masks.get(name) {
-            Some(masks) => masks.text(text).into_owned(),
+    fn mask(&mut self, name: &str, text: &str) -> String {
+        match self.masks.get_mut(name) {
+            Some(masks) => masks.current().text(text).into_owned(),
             None => text.to_owned(),
         }
     }
@@ -703,17 +1223,61 @@ impl Hub {
                 )
             })?
             .clone();
+        let remote = spec.transport != TransportKind::Stdio;
+        self.sweep();
         if !self.clients.contains_key(name) {
-            let client = self.connect(&spec, stop)?;
-            self.clients.insert(name.into(), client);
+            self.controls.admit(name, self.credential(&spec))?;
+            match self.connect(&spec, stop) {
+                Ok(client) => {
+                    self.clients.insert(name.into(), client);
+                    self.controls.connected(name);
+                }
+                // No failure: its status stays, and the next call connects at once.
+                Err(Failure::Interrupted) => {
+                    return Err(format!("MCP server {name}: {INTERRUPTED}"))
+                }
+                Err(failure) => {
+                    let outcome = failure.outcome();
+                    let error = format!("MCP server {name}: {}", failure.message());
+                    let error = self.mask(name, &error);
+                    let credential = self.credential(&spec);
+                    return Err(self.controls.failed(
+                        name,
+                        outcome,
+                        remote,
+                        &error,
+                        credential,
+                        &self.backoff,
+                    ));
+                }
+            }
         }
         let client = self.clients.get_mut(name).expect("connected above");
-        match action(client) {
+        let result = action(client);
+        match result {
             Ok(value) => Ok(value),
-            Err(Failure::Server(message)) => Err(format!("MCP server {name}: {message}")),
+            // The server's answer to this request: the connection stays, as OpenCode
+            // keeps its client after an HTTP error that is no lost session (404, 410).
+            Err(failure @ (Failure::Rpc { .. } | Failure::Http { .. }))
+                if !matches!(
+                    failure,
+                    Failure::Http {
+                        status: 404 | 410,
+                        ..
+                    }
+                ) =>
+            {
+                let error = format!("MCP server {name}: {}", failure.message());
+                Err(self.mask(name, &error))
+            }
             Err(Failure::Interrupted) => {
-                let client = self.clients.remove(name).expect("used above");
-                Err(self.interrupted(name, client))
+                // The request may still run on the server: its connection is never
+                // read again, stopped aside so the caller is not held. No failure: its
+                // status stays, and the next call connects at once.
+                if let Some(client) = self.clients.remove(name) {
+                    stop_aside(client);
+                }
+                Err(format!("MCP server {name}: {INTERRUPTED}"))
             }
             Err(failure) => {
                 // Dropping the client stops a stdio process, aside so that the error
@@ -722,23 +1286,24 @@ impl Hub {
                 if let Some(client) = self.clients.remove(name) {
                     stop_aside(client);
                 }
-                let message = failure.message();
-                if spec.transport == TransportKind::Stdio {
-                    return Err(match self.supervisor.failed(name, &message) {
-                        Ok(()) => {
-                            format!("MCP server {name}: {message}; it restarts on the next call")
-                        }
-                        Err(disabled) => disabled,
-                    });
-                }
-                Err(format!("MCP server {name}: {message}"))
+                let outcome = match failure {
+                    Failure::NeedsAuth(_) => Outcome::NeedsAuth,
+                    _ => Outcome::Failed,
+                };
+                let error = format!("MCP server {name}: {}", failure.message());
+                let error = self.mask(name, &error);
+                let credential = self.credential(&spec);
+                Err(self
+                    .controls
+                    .failed(name, outcome, remote, &error, credential, &self.backoff))
             }
         }
     }
 
     /// `{server: [{name, description, inputSchema}…]}`, or `{server: {"error": …}}`
     /// for a server that cannot be reached. One server asked: its error as `Err`.
-    /// Stopped (`stop`), the whole listing ends with [`INTERRUPTED`].
+    /// Stopped (`stop`), the whole listing ends with [`INTERRUPTED`]. A connection's
+    /// listing is kept until the server says its tools changed.
     pub fn tools(&mut self, server: Option<&str>, stop: Stop) -> Result<Value, String> {
         let names: Vec<String> = match server {
             Some(name) => vec![name.to_string()],
@@ -747,7 +1312,7 @@ impl Hub {
         let mut listing = serde_json::Map::new();
         for name in names {
             let catalog = self.bounds(&name).catalog;
-            let listed = |client: &mut Client| client.list_tools(Wait::new(catalog, stop));
+            let listed = |client: &mut Client| client.tools(Wait::new(catalog, stop));
             let entry = match self.with_client(&name, stop, listed) {
                 Ok(tools) => self.masked(&name, Value::Array(tools)),
                 Err(error) if server.is_some() || stop() => return Err(error),
@@ -765,11 +1330,10 @@ impl Hub {
     /// were not read-only.
     pub fn read_only(&mut self, server: &str, tool: &str, stop: Stop) -> Result<bool, String> {
         let catalog = self.bounds(server).catalog;
-        let listed = |client: &mut Client| match &client.read_only {
-            Some(names) => Ok(names.contains(tool)),
-            None => client
-                .list_tools(Wait::new(catalog, stop))
-                .map(|_| client.read_only.as_ref().is_some_and(|n| n.contains(tool))),
+        let listed = |client: &mut Client| {
+            client
+                .tools(Wait::new(catalog, stop))
+                .map(|_| client.read_only.as_ref().is_some_and(|n| n.contains(tool)))
         };
         match self.with_client(server, stop, listed) {
             Ok(read_only) => Ok(read_only),
@@ -789,17 +1353,31 @@ impl Hub {
         arguments: Value,
         stop: Stop,
     ) -> Result<Value, String> {
-        let params = json!({ "name": tool, "arguments": arguments });
-        let execution = self.bounds(server).execution;
+        let mut params = json!({ "name": tool, "arguments": arguments });
+        if let Some(session) = &self.session {
+            params["_meta"] = json!({ SESSION_META_KEY: session });
+        }
+        let bounds = self.bounds(server);
         self.with_client(server, stop, |client| {
-            client.request("tools/call", params, Wait::new(execution, stop))
+            // 2026-07-28: a tool's `Mcp-Param-*` come from its schema, so a connection
+            // that has not listed its tools lists them first, within the catalog's bound.
+            if client.era == Era::Modern && client.tools.is_none() {
+                client.tools(Wait::new(bounds.catalog, stop))?;
+            }
+            let extra = client.call_headers(tool, &params["arguments"]);
+            client.request(
+                "tools/call",
+                params,
+                Wait::new(bounds.execution, stop),
+                extra,
+            )
         })
         .map(|result| self.masked(server, result))
     }
 
-    fn masked(&self, name: &str, mut value: Value) -> Value {
-        if let Some(masks) = self.masks.get(name) {
-            masks.value(&mut value);
+    fn masked(&mut self, name: &str, mut value: Value) -> Value {
+        if let Some(masks) = self.masks.get_mut(name) {
+            masks.current().value(&mut value);
         }
         value
     }
@@ -865,5 +1443,7 @@ pub fn journal_summary(result: &Value) -> Value {
     json!({ "isError": result.get("isError"), "content": content })
 }
 
+#[cfg(test)]
+mod remote_tests;
 #[cfg(test)]
 mod tests;

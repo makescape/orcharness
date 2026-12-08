@@ -1492,8 +1492,10 @@ impl Harness {
             })
             .flatten();
         let search = self.search_for(&worktree, common_dir, task_id);
-        let mcp = (!self.config.mcp_servers.is_empty())
-            .then(|| self.hub(self.config.mcp_servers.clone(), Some(worktree.path.clone())));
+        let mcp = (!self.config.mcp_servers.is_empty()).then(|| {
+            let folder = Some(worktree.path.clone());
+            self.hub(self.config.mcp_servers.clone(), folder, Some(task_id))
+        });
         let mut task = Task {
             runtime: super::RuntimeOptions::from_flags(&self.config.flags),
             id: task_id.into(),

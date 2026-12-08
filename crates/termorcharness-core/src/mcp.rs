@@ -13,6 +13,9 @@ use std::sync::Arc;
 pub use termorcharness_mcp::finish_cleanups;
 /// A server's name, for a driver that checks it at its border (`termorcharness-host`).
 pub use termorcharness_mcp::valid_name as valid_server_name;
+/// Remote servers' OAuth and statuses, for a host that keeps credentials and shows
+/// them to a client.
+pub use termorcharness_mcp::{CredentialStore, LoginState, Registration, Status};
 
 /// How long an exiting daemon waits for [`finish_cleanups`]: one stdio server's whole
 /// sequence (2 s of grace, 2 s after SIGTERM) and a margin.

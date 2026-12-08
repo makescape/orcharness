@@ -137,6 +137,13 @@ pub struct HarnessConfig {
     pub mcp_servers: Vec<termorcharness_mcp::ServerSpec>,
     /// Roots of `https://` MCP servers: the system's, unless a test trusts its own.
     pub mcp_tls: termorcharness_mcp::Tls,
+    /// Where remote MCP servers' OAuth credentials live: the machine's vault, set by
+    /// `termorcharness-host`. `None` (the CLI, the bench): no login, and a server that
+    /// answers 401 is `needs_auth`.
+    pub mcp_credentials: Option<std::sync::Arc<dyn termorcharness_mcp::CredentialStore>>,
+    /// The Client ID Metadata Document termorcharness publishes for OAuth, used as the
+    /// `client_id` where an authorization server takes one; `None` until one is hosted.
+    pub mcp_client_metadata_url: Option<String>,
     /// MCP servers declared in files (DEV-ESC-64): the user's `mcp.json` of the data
     /// directory and a trusted project's `.mcp.json`, read for each task by
     /// [`super::Harness::attach_mcp`]. Off for the CLI and the bench, which take `--mcp`.
@@ -300,6 +307,8 @@ impl HarnessConfig {
             toolchains: Vec::new(),
             mcp_servers: Vec::new(),
             mcp_tls: termorcharness_mcp::Tls::default(),
+            mcp_credentials: None,
+            mcp_client_metadata_url: None,
             declared_mcp: false,
             mcp_variables: super::McpVariables::default(),
             user_rules: None,

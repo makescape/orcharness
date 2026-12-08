@@ -13,7 +13,7 @@ use ts_rs::{Config, TS};
 
 use crate::methods::{SERVER_SHUTDOWN, SERVER_VERSION, SUBSCRIBE};
 use crate::{
-    accounts, activity, changes, envelope, files, models, modules, programs, providers, reset,
+    accounts, activity, changes, envelope, files, mcp, models, modules, programs, providers, reset,
     session, systems, usage, METHODS, PROTOCOL_VERSION,
 };
 
@@ -205,6 +205,18 @@ fn contract() -> String {
     declare::<modules::EndpointAdd>(&cfg, &mut out);
     declare::<modules::PublishCall>(&cfg, &mut out);
     declare::<modules::RebaseCall>(&cfg, &mut out);
+
+    section(&mut out, "mcp");
+    declare::<mcp::McpServerRef>(&cfg, &mut out);
+    declare::<mcp::McpTaskServer>(&cfg, &mut out);
+    declare::<mcp::McpTaskServers>(&cfg, &mut out);
+    declare::<mcp::McpLoginRef>(&cfg, &mut out);
+    declare::<mcp::McpLoginPaste>(&cfg, &mut out);
+    declare::<mcp::McpStatus>(&cfg, &mut out);
+    declare::<mcp::McpServerStatus>(&cfg, &mut out);
+    declare::<mcp::McpLoginState>(&cfg, &mut out);
+    declare::<mcp::McpLogin>(&cfg, &mut out);
+    declare::<mcp::McpLogout>(&cfg, &mut out);
 
     section(&mut out, "providers");
     declare::<providers::AuthMethod>(&cfg, &mut out);

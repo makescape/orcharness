@@ -306,7 +306,11 @@ fn an_https_and_a_stdio_server_answer_mcp_tools() {
     let created = journal.iter().find(|e| e.kind == "task.created").unwrap();
     assert_eq!(created.payload["mcpServers"][1]["transport"], "stdio");
     assert_eq!(created.payload["mcpServers"][1]["command"][0], "/bin/sh");
-    assert!(!journal.iter().any(|e| e.kind.starts_with("mcp.")));
+    // Connected, never failed (an interrupted call is no failure).
+    assert!(journal
+        .iter()
+        .filter(|e| e.kind.starts_with("mcp."))
+        .all(|e| e.kind == "mcp.status" && e.payload["status"] == "connected"));
     harness.close_task(task).unwrap();
 }
 
@@ -364,18 +368,23 @@ fn a_user_stop_ends_a_hung_mcp_call_and_the_journal_says_interrupted() {
         result.payload["error"],
         format!("MCP server local: {}", termorcharness::mcp::INTERRUPTED)
     );
-    assert!(!journal.iter().any(|e| e.kind.starts_with("mcp.")));
+    // Connected, never failed (an interrupted call is no failure).
+    assert!(journal
+        .iter()
+        .filter(|e| e.kind.starts_with("mcp."))
+        .all(|e| e.kind == "mcp.status" && e.payload["status"] == "connected"));
     harness.close_task(task).unwrap();
 }
 
-/// A stdio server that dies at once is started six times in all, then
-/// disabled: each restart and the disabling are in the journal.
+/// A stdio server that dies at once fails its first start, journaled with its wait
+/// (`mcp.status`, 2 s: the first step of the ladder of a server that never answered),
+/// and a call within that wait fails at once without starting it again.
 #[test]
 #[cfg_attr(
     windows,
     ignore = "stdio MCP servers are refused on Windows (ServerSpec::parse), and the server is in sh"
 )]
-fn a_stdio_server_that_keeps_dying_is_journaled_then_disabled() {
+fn a_stdio_server_that_dies_at_once_is_journaled_with_its_backoff() {
     if python().is_none() {
         return;
     }
@@ -400,12 +409,10 @@ fn a_stdio_server_that_keeps_dying_is_journaled_then_disabled() {
         .filter(|e| e.kind.starts_with("mcp."))
         .collect();
     let kinds: Vec<&str> = supervision.iter().map(|e| e.kind.as_str()).collect();
-    assert_eq!(
-        kinds,
-        [vec!["mcp.restarted"; 5], vec!["mcp.disabled"]].concat()
-    );
-    assert_eq!(supervision[4].payload["restart"], 5);
-    assert!(supervision[5].payload["reason"]
+    assert_eq!(kinds, ["mcp.status"]);
+    assert_eq!(supervision[0].payload["status"], "failed");
+    assert_eq!(supervision[0].payload["retryInMs"], 2000);
+    assert!(supervision[0].payload["error"]
         .as_str()
         .unwrap()
         .contains("boom"));
@@ -415,9 +422,10 @@ fn a_stdio_server_that_keeps_dying_is_journaled_then_disabled() {
         .filter(|e| e.kind == "kernel.output")
         .map(|e| e.payload["text"].as_str().unwrap_or("").to_string())
         .collect();
+    assert_eq!(output.matches("boom").count(), 2, "{output}");
     assert_eq!(
-        output.matches("disabled for this task").count(),
-        2,
+        output.matches("nouvel essai possible dans").count(),
+        1,
         "{output}"
     );
     harness.close_task(task).unwrap();

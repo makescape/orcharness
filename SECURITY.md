@@ -254,6 +254,26 @@ untouched. Engine-owned delegation stays outside this RPC.
   there. A trusted project's OpenCode file can send its server the text of any file the user can read
   (`{file:path}`), as a `${VAR}` sends a variable: project trust is the only gate. The trust card names each
   variable and file a server reads, and the text of each referenced file is part of the trusted digest.
+- **Remote MCP servers** (issue #136, as OpenCode does): every `tools/call` carries the task's id in its `_meta`
+  under `termorcharness/taskId` (`SESSION_META_KEY`, `crates/termorcharness-mcp/src/lib.rs`): a remote server, and
+  anything on its path, learns which task calls it and can link its calls together. An OAuth credential (access and
+  refresh tokens, the registered client and its secret) lives in the machine's vault, the one of the instances' API
+  keys: the macOS login keychain, else one private file per server in `<data>/secrets/` (folder 0700, file 0600, not
+  encrypted, as safe as the user's account), under `mcp-oauth-` and 16 hexadecimal digits of SHA-256(scope, NUL,
+  name, NUL, URL), the scope saying who declared the server (`user`, `project:<folder>`, `system`, `cli`): a
+  project's server never reads a user's credential of the same name and URL; never in `mcp.json`, a project file,
+  the journal, an error or a listing, and every token is masked in what the server answers from before its first
+  send. A connection never starts a login; only a client's `harness_mcp_login` does, on a loopback port of
+  `127.0.0.1` closed after one return or 10 minutes, with PKCE S256 and a random `state` checked. Every OAuth URL is
+  `https://` (`http://` on a loopback host only), the metadata's `issuer` must be the authorization server it was
+  fetched for, a refresh refuses an authority that is not the credential's (its issuer, its token endpoint's origin,
+  its configured metadata document): the refresh token and a client secret never go elsewhere. A registered client
+  is reused only with the whole authority it was registered with (issuer, token endpoint origin, configured metadata
+  document). Every text the OAuth code shows leaves through one function: no answer's bytes (a transport or parse
+  error is a fixed reason, an authorization server's error a standard OAuth code), and the code, verifier, `state`,
+  client secret and tokens masked whatever their length, a secret equal to an error code included. A persistent
+  project grant covers only a server declared `oauth: false`: one the vault may authenticate after a login asks
+  again. A server declared with headers keeps sending them; with `oauth: false` no credential is ever sent.
 
 ## Reporting a vulnerability
 

@@ -114,8 +114,9 @@ pub use fs::{
 };
 pub use goal::{GoalAction, GoalLimits, GoalMessage, GoalSpec, GoalState, GoalStatus, GoalStep};
 pub use mcp_servers::{
-    native_mcp_files, opencode_mcp_files, McpFileView, McpProbe, McpServerView, McpSettings,
-    McpTool, McpVariables, NativeMcp, ProjectMcpServer, ProjectMcpServers,
+    native_mcp_files, opencode_mcp_files, McpFileView, McpLoginView, McpProbe, McpServerStatus,
+    McpServerView, McpSettings, McpTool, McpVariables, NativeMcp, ProjectMcpServer,
+    ProjectMcpServers,
 };
 pub use places::{EnginePlaces, QueuedTurn};
 #[cfg(feature = "orchestration")]
@@ -190,6 +191,8 @@ pub struct Harness {
     session_metadata: Mutex<()>,
     /// The prompt cache of each task's conversations, for `cache.miss`.
     cache_watch: Mutex<usage_summary::cache::CacheWatch>,
+    /// The MCP connections of open tasks and the logins under way ([`mcp_servers`]).
+    mcp: mcp_servers::McpRuntime,
 }
 
 impl Harness {
@@ -228,6 +231,7 @@ impl Harness {
             mail: Mutex::default(),
             session_metadata: Mutex::default(),
             cache_watch: Mutex::default(),
+            mcp: mcp_servers::McpRuntime::default(),
         })
     }
 

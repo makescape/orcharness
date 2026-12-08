@@ -2,10 +2,14 @@
 //! `termorcharness-core` in `mcp.json` of its data directory (OpenCode's shape) or read
 //! from OpenCode's own files, and those its projects declare, read only with their trust. A session
 //! reaches them from its kernel by `tools.<server>.<tool>(...)`, under the user's MCP permission rules.
+use crate::providers::vault::Vault;
 use crate::HarnessHost;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use termorcharness_core::harness::{McpProbe, McpSettings};
+use termorcharness_core::engine_env::SecretValue;
+use termorcharness_core::harness::{McpLoginView, McpProbe, McpSettings};
+use termorcharness_core::mcp::{CredentialStore, LoginState, Registration, Status};
+use termorcharness_rpc::mcp::{McpLogin, McpLoginState, McpLogout, McpServerStatus, McpStatus};
 
 /// Projects the window names (its recent folders), at most this many.
 pub const MAX_FOLDERS: usize = 64;
@@ -72,5 +76,133 @@ impl HarnessHost {
     pub fn probe_mcp_server(&self, name: &str) -> Result<McpProbe, String> {
         let harness = &self.ready_ref()?.harness;
         harness.probe_mcp_server(name).map_err(|e| e.to_string())
+    }
+}
+
+/// Remote MCP servers' OAuth credentials in the machine's vault (the instances' API keys'
+/// and the secret broker's): the macOS keychain, else private files of `<data>/secrets/`
+/// (0700 folder, 0600 files, not encrypted), one JSON value per server under
+/// `mcp-oauth-<16 hex>` ([`termorcharness_mcp::credential_reference`]).
+#[derive(Debug)]
+pub(crate) struct McpVault(pub(crate) Vault);
+
+impl CredentialStore for McpVault {
+    fn get(&self, reference: &str) -> Result<Option<String>, String> {
+        Ok(self
+            .0
+            .get(reference)?
+            .map(|value| value.expose().to_owned()))
+    }
+
+    fn put(&self, reference: &str, value: &str) -> Result<(), String> {
+        self.0.put(reference, &SecretValue::new(value.to_owned()))
+    }
+
+    fn remove(&self, reference: &str) -> Result<bool, String> {
+        self.0.remove(reference)
+    }
+}
+
+fn status(status: Status) -> McpStatus {
+    match status {
+        Status::Connected => McpStatus::Connected,
+        Status::Pending => McpStatus::Pending,
+        Status::Disabled => McpStatus::Disabled,
+        Status::Failed { error } => McpStatus::Failed { error },
+        Status::NeedsAuth { error } => McpStatus::NeedsAuth { error },
+    }
+}
+
+fn login(view: McpLoginView) -> McpLogin {
+    let registration = match view.registration {
+        Registration::Static => "static",
+        Registration::Document => "document",
+        Registration::Reused => "reused",
+        Registration::Registered => "registered",
+    };
+    McpLogin {
+        login: view.login,
+        server: view.server,
+        url: view.url,
+        redirect_uri: view.redirect_uri,
+        registration: registration.to_owned(),
+        state: match view.state {
+            LoginState::Waiting => McpLoginState::Waiting,
+            LoginState::Done => McpLoginState::Done,
+            LoginState::Failed { error } => McpLoginState::Failed { error },
+        },
+    }
+}
+
+impl HarnessHost {
+    pub fn mcp_statuses(&self, task: &str) -> Result<Vec<McpServerStatus>, String> {
+        let harness = &self.ready_ref()?.harness;
+        let statuses = harness.mcp_statuses(task).map_err(|e| e.to_string())?;
+        Ok(statuses
+            .into_iter()
+            .map(|s| McpServerStatus {
+                name: s.name,
+                status: status(s.status),
+            })
+            .collect())
+    }
+
+    pub fn mcp_connect(&self, task: &str, name: &str) -> Result<McpStatus, String> {
+        let harness = &self.ready_ref()?.harness;
+        harness
+            .mcp_connect(task, name)
+            .map(status)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn mcp_disconnect(&self, task: &str, name: &str) -> Result<McpStatus, String> {
+        let harness = &self.ready_ref()?.harness;
+        harness
+            .mcp_disconnect(task, name)
+            .map(status)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn mcp_login(&self, name: &str, task: Option<&str>) -> Result<McpLogin, String> {
+        let harness = &self.ready_ref()?.harness;
+        harness
+            .mcp_login(name, task)
+            .map(login)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn mcp_login_status(&self, id: u64) -> Result<McpLogin, String> {
+        let harness = &self.ready_ref()?.harness;
+        harness
+            .mcp_login_status(id)
+            .map(login)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn mcp_login_paste(&self, id: u64, url: &str) -> Result<McpLogin, String> {
+        if url.len() > MAX_CONFIG || url.contains('\0') {
+            return Err("adresse de retour invalide".into());
+        }
+        let harness = &self.ready_ref()?.harness;
+        harness
+            .mcp_login_paste(id, url)
+            .map(login)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn mcp_login_cancel(&self, id: u64) -> Result<McpLogin, String> {
+        let harness = &self.ready_ref()?.harness;
+        harness
+            .mcp_login_cancel(id)
+            .map(login)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn mcp_logout(&self, name: &str, task: Option<&str>) -> Result<McpLogout, String> {
+        let harness = &self.ready_ref()?.harness;
+        harness
+            .mcp_logout(name, task)
+            .map(|removed| McpLogout { removed })
+            .map_err(|e| e.to_string())
     }
 }

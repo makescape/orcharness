@@ -2,7 +2,7 @@
 //! per line on its stdin and stdout. The command comes from a [`Launcher`]
 //! given by the harness, which owns how a server starts (a plain process, with the
 //! user's rights): this crate never starts a process on its own.
-use crate::{await_reply, transport, Failure, ServerSpec, Transport, Wait};
+use crate::{await_reply, note_change, transport, Changed, Failure, ServerSpec, Transport, Wait};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -37,8 +37,10 @@ pub(crate) struct StdioServer {
 }
 
 impl StdioServer {
-    /// Starts the server; a failure here is [`Failure::Launch`]: nothing ran.
-    pub(crate) fn spawn(mut command: Command) -> Result<Self, Failure> {
+    /// Starts the server; a failure here is [`Failure::Launch`]: nothing ran. A
+    /// `notifications/tools/list_changed` it prints, even between calls, is noted in
+    /// `changed`.
+    pub(crate) fn spawn(mut command: Command, changed: Changed) -> Result<Self, Failure> {
         command
             .stdin(Pipe::piped())
             .stdout(Pipe::piped())
@@ -73,6 +75,7 @@ impl StdioServer {
                 }
                 // Anything that is not JSON-RPC (a stray log line) is skipped.
                 if let Ok(value) = serde_json::from_slice::<Value>(&line) {
+                    note_change(&changed, &value);
                     if tx.send(value).is_err() {
                         break;
                     }
@@ -109,8 +112,10 @@ impl StdioServer {
         })
     }
 
-    /// Why the server stopped answering: its exit status and its last words.
-    fn ended(&mut self, what: &str) -> Failure {
+    /// Why the server stopped answering: its exit status and its last words. Still
+    /// running past a deadline (`late`), it stays a timeout: a server slow to answer
+    /// `auto`'s probe is a legacy one, never relaunched for it.
+    fn ended(&mut self, what: &str, late: bool) -> Failure {
         // The reader thread may see the end before the process is reaped.
         let mut status = None;
         for _ in 0..20 {
@@ -137,7 +142,10 @@ impl StdioServer {
         if !tail.trim().is_empty() {
             message.push_str(&format!(" ; stderr : {}", tail.trim()));
         }
-        transport(message)
+        match (status, late) {
+            (None, true) => Failure::Timeout(message),
+            _ => transport(message),
+        }
     }
 }
 
@@ -150,6 +158,7 @@ impl Transport for StdioServer {
         message: &Value,
         id: Option<u64>,
         wait: Wait,
+        _headers: &[(String, String)],
     ) -> Result<Option<Value>, Failure> {
         let writer = self.writer.clone();
         let reply = write_line(&writer, message, wait).and_then(|()| match id {
@@ -160,7 +169,8 @@ impl Transport for StdioServer {
             .map(Some),
         });
         match reply {
-            Err(Failure::Transport(what)) => Err(self.ended(&what)),
+            Err(Failure::Transport(what)) => Err(self.ended(&what, false)),
+            Err(Failure::Timeout(what)) => Err(self.ended(&what, true)),
             other => other,
         }
     }

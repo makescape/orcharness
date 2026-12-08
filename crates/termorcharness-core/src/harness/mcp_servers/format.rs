@@ -360,6 +360,10 @@ impl Entry {
                         redirect_uri: field(&client.redirect_uri)?,
                         auth_server_metadata_url: field(&client.auth_server_metadata_url)?,
                     };
+                    // A redirect URI the loopback callback cannot receive is refused here,
+                    // where the configuration is read, not at the login.
+                    termorcharness_mcp::check_redirect(&resolved)
+                        .map_err(|e| format!("{} : {e}", self.name))?;
                     client_secret = resolved.client_secret.clone();
                     OAuth::Client(resolved)
                 }
