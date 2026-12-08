@@ -314,6 +314,58 @@ fn an_https_and_a_stdio_server_answer_mcp_tools() {
     harness.close_task(task).unwrap();
 }
 
+/// Issue #143: `tools` and `tools.<server>` iterate their names, as print shows them,
+/// instead of looping forever through `__getitem__(0), (1), ...`. The cell checks a
+/// bounded `islice` first, so a regression fails at once instead of hanging 60 s.
+#[test]
+fn tools_and_a_server_iterate_their_names_and_end() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let listed = json!([
+        { "name": "query", "inputSchema": { "type": "object" } },
+        { "name": "other", "inputSchema": { "type": "object" } },
+    ]);
+    let db = fake_mcp_server_listing("db", None, listed, Arc::default());
+    let mut config = HarnessConfig::new(dir.path().join("data"));
+    config.mcp_servers = [db.as_str(), "gone=http:http://127.0.0.1:1/mcp"]
+        .iter()
+        .map(|spec| termorcharness::mcp::ServerSpec::parse(spec).unwrap())
+        .collect();
+    let approver = Scripted::new(vec![Decision::Allow.into()]);
+    let harness = Harness::open(config, approver, Arc::new(Collect::default())).unwrap();
+    let mut task = harness.create_task(&repo, "mcp-iter", "HEAD").unwrap();
+    let mut engine = ScriptedEngine::from_cells(&[
+        "import itertools\n\
+         assert list(itertools.islice(tools, 5)) == ['db', 'gone']\n\
+         assert list(itertools.islice(tools.db, 5)) == ['query', 'other']\n\
+         print('ITER', sorted(tools), len(tools), 'db' in tools, 'nope' in tools)\n\
+         print('SERVER', [t for t in tools.db], len(tools.db), 'query' in tools.db, 'nope' in tools.db)\n\
+         try:\n\
+         \x20   list(tools.gone)\n\
+         except Exception as error:\n\
+         \x20   print('GONE', error)",
+    ]);
+    harness
+        .run_turn(&mut task, "Liste les outils MCP", &mut engine)
+        .unwrap();
+    let journal = harness.journal().events("mcp-iter", 0, 1000).unwrap();
+    let output: String = journal
+        .iter()
+        .filter(|e| e.kind == "kernel.output")
+        .map(|e| e.payload["text"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert!(
+        output.contains("ITER ['db', 'gone'] 2 True False")
+            && output.contains("SERVER ['query', 'other'] 2 True False")
+            && output.contains("GONE \"MCP server gone"),
+        "{output}"
+    );
+    harness.close_task(task).unwrap();
+}
+
 /// A user's Stop while a cell waits on a hung MCP tool (its bound is 12 h): the call
 /// ends at once with the interrupted error, journaled in `host.result` as
 /// `interrupted`, told apart from a failure, and the turn stops.
