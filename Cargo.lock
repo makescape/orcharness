@@ -2288,6 +2288,7 @@ dependencies = [
 name = "termorcharness-mcp"
 version = "0.2.24"
 dependencies = [
+ "base64",
  "libc",
  "rcgen",
  "regex",
@@ -2295,6 +2296,8 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "sha2",
+ "url",
 ]
 
 [[package]]

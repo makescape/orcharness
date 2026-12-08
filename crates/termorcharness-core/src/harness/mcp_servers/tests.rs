@@ -1507,7 +1507,7 @@ const TABBED: &str = "tab\tsecret-0123456789";
 
 /// Every masking runs on the text as written, before the escaping: a private key (its
 /// real line breaks) and a known secret holding a tab, in a server's arguments and on
-/// its stderr, never reach the journal (`mcp.servers`, `host.result`, `mcp.restarted`),
+/// its stderr, never reach the journal (`mcp.servers`, `host.result`, `mcp.status`),
 /// the listing or the probe.
 #[cfg(unix)]
 #[test]
@@ -1537,7 +1537,7 @@ fn a_private_key_or_a_secret_with_a_tab_is_masked_before_it_is_escaped() {
     harness.run_turn(&mut task, "MCP", &mut engine).unwrap();
     let events = harness.journal().task_events("mcp-masked").unwrap();
     assert!(
-        events.iter().any(|e| e.kind == "mcp.restarted"),
+        events.iter().any(|e| e.kind == "mcp.status"),
         "the stderr path ran: {:?}",
         events.iter().map(|e| &e.kind).collect::<Vec<_>>()
     );

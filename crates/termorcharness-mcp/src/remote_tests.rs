@@ -1,0 +1,949 @@
+//! Remote servers as OpenCode reaches them (step 4): protocol negotiation, OAuth against
+//! a fake authorization server, statuses, the gone rule, `tools/list_changed` and the
+//! task's id in `_meta`. Every server here is a fake one on a loopback port; no test
+//! opens a browser or reads a real credential.
+use super::*;
+use std::collections::BTreeMap as Map;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// One request a fake server read.
+#[derive(Debug, Clone)]
+struct Req {
+    target: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Req {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn path(&self) -> &str {
+        self.target.split('?').next().unwrap_or("/")
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or(Value::Null)
+    }
+
+    fn rpc(&self) -> String {
+        self.json()["method"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    fn form(&self) -> Map<String, String> {
+        url::form_urlencoded::parse(self.body.as_bytes())
+            .into_owned()
+            .collect()
+    }
+}
+
+/// What a fake answers: status, headers, body.
+type Answer = (u16, Vec<(String, String)>, String);
+
+fn json_answer(value: Value) -> Answer {
+    (
+        200,
+        vec![("Content-Type".into(), "application/json".into())],
+        value.to_string(),
+    )
+}
+
+fn status(code: u16) -> Answer {
+    (code, Vec::new(), String::new())
+}
+
+/// A JSON-RPC result for the request `req`.
+fn rpc_result(req: &Req, result: Value) -> Answer {
+    json_answer(json!({ "jsonrpc": "2.0", "id": req.json()["id"], "result": result }))
+}
+
+type Log = Arc<Mutex<Vec<Req>>>;
+
+/// A server on a loopback port answering each request with `handler(port, request)`,
+/// one request per connection. Every request is logged.
+fn serve(handler: impl Fn(u16, &Req) -> Answer + Send + Sync + 'static) -> (u16, Log) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log: Log = Arc::default();
+    let (handler, seen) = (Arc::new(handler), log.clone());
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let Ok(socket) = socket else { break };
+            let (handler, seen) = (handler.clone(), seen.clone());
+            std::thread::spawn(move || {
+                let Some(req) = read(&socket) else { return };
+                seen.lock().unwrap().push(req.clone());
+                let (code, headers, body) = handler(port, &req);
+                let mut socket = socket;
+                let mut head = format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\n", body.len());
+                for (name, value) in headers {
+                    head.push_str(&format!("{name}: {value}\r\n"));
+                }
+                let _ = socket.write_all(format!("{head}\r\n{body}").as_bytes());
+            });
+        }
+    });
+    (port, log)
+}
+
+fn read(socket: &TcpStream) -> Option<Req> {
+    let mut reader = BufReader::new(socket);
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    let mut parts = line.split_whitespace();
+    let target = parts.nth(1)?.to_owned();
+    let mut headers = Vec::new();
+    loop {
+        let mut header = String::new();
+        reader.read_line(&mut header).ok()?;
+        let header = header.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        let (name, value) = header.split_once(':')?;
+        headers.push((name.trim().to_owned(), value.trim().to_owned()));
+    }
+    let length = headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+        .map_or(0, |(_, v)| v.parse().unwrap_or(0));
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).ok()?;
+    Some(Req {
+        target,
+        headers,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    })
+}
+
+fn rpcs(log: &Log) -> Vec<String> {
+    log.lock().unwrap().iter().map(Req::rpc).collect()
+}
+
+fn spec(name: &str, port: u16) -> ServerSpec {
+    ServerSpec::remote(
+        name,
+        TransportKind::StreamableHttp,
+        &format!("http://127.0.0.1:{port}/mcp"),
+    )
+    .unwrap()
+}
+
+fn bounds(each: Duration) -> Timeouts {
+    Timeouts {
+        startup: each,
+        catalog: each,
+        execution: each,
+    }
+}
+
+fn quick_hub(specs: Vec<ServerSpec>) -> Hub {
+    Hub::new(specs, bounds(Duration::from_secs(5))).with_backoff(Backoff {
+        reconnect: Duration::from_millis(20),
+        reconnect_max: Duration::from_millis(40),
+        cold_start: vec![Duration::from_millis(20); 6],
+    })
+}
+
+/// A legacy server's answer to every method (`initialize` with `version`).
+fn legacy(req: &Req, version: &str) -> Answer {
+    match req.rpc().as_str() {
+        "initialize" => rpc_result(
+            req,
+            json!({ "protocolVersion": version, "capabilities": { "tools": {} } }),
+        ),
+        "tools/list" => rpc_result(
+            req,
+            json!({ "tools": [{ "name": "t", "inputSchema": { "type": "object" } }] }),
+        ),
+        "tools/call" => rpc_result(
+            req,
+            json!({ "content": [{ "type": "text", "text": "done" }] }),
+        ),
+        _ if req.json().get("id").is_none() => status(202),
+        _ => json_answer(json!({ "jsonrpc": "2.0", "id": req.json()["id"],
+                                  "error": { "code": -32601, "message": "unknown method" } })),
+    }
+}
+
+// ---------- protocol ----------
+
+/// `auto` with a server that offers 2026-07-28: no handshake, the envelope in every
+/// request's `_meta`, the standard headers, `Mcp-Param-*` for an annotated argument.
+#[test]
+fn auto_speaks_2026_07_28_with_a_server_that_offers_it() {
+    let (port, log) = serve(|_, req| match req.rpc().as_str() {
+        "server/discover" => rpc_result(
+            req,
+            json!({ "supportedVersions": ["2026-07-28"], "capabilities": { "tools": {} }, "resultType": "complete" }),
+        ),
+        "tools/list" => rpc_result(
+            req,
+            json!({ "resultType": "complete", "tools": [{ "name": "open", "inputSchema": {
+                "type": "object", "properties": { "repo": { "type": "string", "x-mcp-header": "Repo" } } } }] }),
+        ),
+        "tools/call" => rpc_result(
+            req,
+            json!({ "resultType": "complete", "content": [{ "type": "text", "text": "ok" }] }),
+        ),
+        _ => status(400),
+    });
+    let mut hub = quick_hub(vec![spec("m", port)]);
+    hub.tools(None, &|| false).unwrap();
+    let called = hub
+        .call("m", "open", json!({ "repo": "a/b" }), &|| false)
+        .unwrap();
+    assert_eq!(called["content"][0]["text"], "ok");
+    assert_eq!(rpcs(&log), ["server/discover", "tools/list", "tools/call"]);
+    let log = log.lock().unwrap();
+    for req in log.iter() {
+        assert_eq!(req.header("mcp-protocol-version"), Some("2026-07-28"));
+        assert_eq!(req.header("mcp-method"), Some(req.rpc().as_str()));
+        assert!(req.header("mcp-session-id").is_none());
+        let meta = &req.json()["params"]["_meta"];
+        assert_eq!(
+            meta["io.modelcontextprotocol/protocolVersion"],
+            "2026-07-28"
+        );
+        assert_eq!(
+            meta["io.modelcontextprotocol/clientInfo"]["name"],
+            "termorcharness"
+        );
+        assert!(meta["io.modelcontextprotocol/clientCapabilities"].is_object());
+    }
+    assert_eq!(log[2].header("mcp-name"), Some("open"));
+    assert_eq!(log[2].header("mcp-param-repo"), Some("a/b"));
+}
+
+/// `auto` falls back to `initialize` when the probe gets a 5xx, an error, or no answer
+/// in time, and reads the version the server answered: 2025-06-18 asks for
+/// `MCP-Protocol-Version` on every later request.
+#[test]
+fn auto_falls_back_to_legacy_on_a_5xx_an_error_or_a_silent_probe() {
+    for probe in ["500", "error", "silent"] {
+        let (port, log) = serve(move |_, req| match (req.rpc().as_str(), probe) {
+            ("server/discover", "500") => status(503),
+            ("server/discover", "silent") => {
+                std::thread::sleep(Duration::from_millis(600));
+                status(503)
+            }
+            _ => legacy(req, "2025-06-18"),
+        });
+        let mut hub =
+            quick_hub(vec![spec("l", port)]).with_probe_timeout(Duration::from_millis(200));
+        hub.tools(None, &|| false).unwrap();
+        hub.call("l", "t", json!({}), &|| false).unwrap();
+        let methods = rpcs(&log);
+        assert_eq!(
+            &methods[..4],
+            [
+                "server/discover",
+                "initialize",
+                "notifications/initialized",
+                "tools/list"
+            ],
+            "{probe}"
+        );
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log[3].header("mcp-protocol-version"),
+            Some("2025-06-18"),
+            "{probe}"
+        );
+        assert!(log[1].json()["params"].get("_meta").is_none(), "{probe}");
+    }
+}
+
+/// `legacy` never probes; `2026-07-28` refuses a server without it, and a remote one
+/// that refused its first start is not tried again.
+#[test]
+fn legacy_pins_initialize_and_2026_07_28_requires_the_revision() {
+    let (port, log) = serve(|_, req| legacy(req, "2025-03-26"));
+    let mut pinned = spec("p", port);
+    pinned.protocol = Some(Protocol::Legacy);
+    let mut hub = quick_hub(vec![pinned]);
+    hub.tools(None, &|| false).unwrap();
+    assert_eq!(rpcs(&log)[0], "initialize");
+    // 2025-03-26 sends no MCP-Protocol-Version (only from 2025-06-18).
+    assert!(log.lock().unwrap()[2]
+        .header("mcp-protocol-version")
+        .is_none());
+
+    let (port, log) = serve(|_, req| legacy(req, "2025-03-26"));
+    let mut modern = spec("n", port);
+    modern.protocol = Some(Protocol::Revision20260728);
+    let mut hub = quick_hub(vec![modern]);
+    let error = hub.tools(Some("n"), &|| false).unwrap_err();
+    assert!(
+        error.contains("2026-07-28") && error.contains("plus de nouvel essai"),
+        "{error}"
+    );
+    assert_eq!(rpcs(&log), ["server/discover"]);
+    assert!(hub.tools(Some("n"), &|| false).is_err());
+    assert_eq!(
+        rpcs(&log).len(),
+        1,
+        "refused at its first start: not tried again"
+    );
+}
+
+#[test]
+fn a_server_answering_an_unknown_protocol_version_is_refused() {
+    let (port, _) = serve(|_, req| legacy(req, "1999-01-01"));
+    let mut hub = quick_hub(vec![spec("v", port)]);
+    let error = hub.tools(Some("v"), &|| false).unwrap_err();
+    assert!(
+        error.contains("1999-01-01") && error.contains("ne parle pas"),
+        "{error}"
+    );
+}
+
+/// A stdio server that exits on `auto`'s unknown `server/discover` (the Python SDK 1.3
+/// does) is started again for `initialize`.
+#[cfg(unix)]
+#[test]
+fn a_stdio_server_that_dies_on_the_probe_is_relaunched_in_legacy() {
+    let script = r#"
+IFS= read -r first
+case "$first" in *server/discover*) exit 0 ;; esac
+printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}\n'
+IFS= read -r line
+IFS= read -r line
+printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"t","inputSchema":{"type":"object"}}]}}\n'
+exec sleep 30
+"#;
+    let launches = Arc::new(AtomicUsize::new(0));
+    let counted = launches.clone();
+    let launcher: Launcher = Arc::new(move |spec: &ServerSpec| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        let argv = spec.command.clone().unwrap();
+        let mut command = std::process::Command::new(&argv[0]);
+        command.args(&argv[1..]);
+        Ok(command)
+    });
+    let spec = ServerSpec::stdio("s", vec!["/bin/sh".into(), "-c".into(), script.into()]).unwrap();
+    let mut hub = quick_hub(vec![spec]).with_launcher(launcher);
+    let tools = hub.tools(Some("s"), &|| false).unwrap();
+    assert_eq!(tools["s"][0]["name"], "t");
+    assert_eq!(launches.load(Ordering::SeqCst), 2);
+}
+
+// ---------- lifecycle ----------
+
+/// Each status a server of a task takes: pending, connected, disabled (turned off by a
+/// client), failed, needs_auth.
+#[test]
+fn each_status_follows_the_connection() {
+    let (port, _) = serve(|_, req| legacy(req, "2025-03-26"));
+    let (down, _) = serve(|_, _| status(503));
+    let (locked, _) = serve(|_, _| status(401));
+    let mut hub = quick_hub(vec![
+        spec("up", port),
+        spec("down", down),
+        spec("locked", locked),
+    ]);
+    let controls = hub.controls();
+    let all = |c: &Controls| -> Vec<String> {
+        c.statuses()
+            .into_iter()
+            .map(|(_, s)| s.view()["status"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(all(&controls), ["pending", "pending", "pending"]);
+    let listing = hub.tools(None, &|| false).unwrap();
+    assert_eq!(all(&controls), ["connected", "failed", "needs_auth"]);
+    assert!(listing["locked"]["error"].as_str().unwrap().contains("401"));
+    controls.disconnect("up").unwrap();
+    let off = hub.call("up", "t", json!({}), &|| false).unwrap_err();
+    assert!(off.contains("coupé"), "{off}");
+    assert_eq!(all(&controls)[0], "disabled");
+    controls.connect("up").unwrap();
+    hub.call("up", "t", json!({}), &|| false).unwrap();
+    assert_eq!(all(&controls)[0], "connected");
+    let events = hub.take_events();
+    assert!(events.iter().all(|e| e.kind == "mcp.status"));
+}
+
+/// A URL that answers 404 is gone: failed at once, never asked again.
+#[test]
+fn a_server_that_answers_404_is_gone() {
+    let (port, log) = serve(|_, _| status(404));
+    let mut hub = quick_hub(vec![spec("gone", port)]);
+    let first = hub.tools(Some("gone"), &|| false).unwrap_err();
+    assert!(
+        first.contains("404") && first.contains("plus de nouvel essai"),
+        "{first}"
+    );
+    let asked = log.lock().unwrap().len();
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(hub.tools(Some("gone"), &|| false).is_err());
+    assert_eq!(log.lock().unwrap().len(), asked);
+    assert!(hub.take_events()[0].payload.get("retryInMs").is_none());
+}
+
+/// `notifications/tools/list_changed` makes the next catalog list again (after its
+/// 100 ms debounce); without it, the catalog is the connection's listing.
+#[test]
+fn a_list_changed_notification_refreshes_the_catalog() {
+    let added = Arc::new(AtomicUsize::new(0));
+    let flag = added.clone();
+    let (port, log) = serve(move |_, req| match req.rpc().as_str() {
+        "tools/list" => {
+            let mut tools = vec![json!({ "name": "a", "inputSchema": { "type": "object" } })];
+            if flag.load(Ordering::SeqCst) > 0 {
+                tools.push(json!({ "name": "b", "inputSchema": { "type": "object" } }));
+            }
+            rpc_result(req, json!({ "tools": tools }))
+        }
+        "tools/call" => {
+            flag.store(1, Ordering::SeqCst);
+            let notice = json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" });
+            let reply = json!({ "jsonrpc": "2.0", "id": req.json()["id"],
+                                "result": { "content": [] } });
+            let body =
+                format!("event: message\ndata: {notice}\n\nevent: message\ndata: {reply}\n\n");
+            (
+                200,
+                vec![("Content-Type".into(), "text/event-stream".into())],
+                body,
+            )
+        }
+        _ => legacy(req, "2025-03-26"),
+    });
+    let mut hub = quick_hub(vec![spec("c", port)]);
+    let count = |log: &Log| rpcs(log).iter().filter(|m| *m == "tools/list").count();
+    assert_eq!(
+        hub.tools(None, &|| false).unwrap()["c"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    hub.tools(None, &|| false).unwrap();
+    assert_eq!(count(&log), 1, "kept until the server says it changed");
+    hub.call("c", "a", json!({}), &|| false).unwrap();
+    let begun = Instant::now();
+    let tools = hub.tools(None, &|| false).unwrap();
+    assert_eq!(tools["c"].as_array().unwrap().len(), 2);
+    assert_eq!(count(&log), 2);
+    assert!(begun.elapsed() < Duration::from_secs(1));
+}
+
+/// Each `tools/call` names the task in its `_meta`, under termorcharness's own key.
+#[test]
+fn a_tool_call_carries_the_task_id_in_meta() {
+    let (port, log) = serve(|_, req| legacy(req, "2025-03-26"));
+    let mut hub = quick_hub(vec![spec("s", port)]).with_session("task-42");
+    hub.call("s", "t", json!({ "x": 1 }), &|| false).unwrap();
+    let log = log.lock().unwrap();
+    let call = log.iter().find(|r| r.rpc() == "tools/call").unwrap();
+    assert_eq!(call.json()["params"]["_meta"][SESSION_META_KEY], "task-42");
+    assert_eq!(call.json()["params"]["arguments"]["x"], 1);
+}
+
+// ---------- OAuth ----------
+
+/// A credential store in memory: the vault of these tests.
+#[derive(Debug, Default)]
+struct Memory(Mutex<Map<String, String>>);
+
+impl CredentialStore for Memory {
+    fn get(&self, reference: &str) -> Result<Option<String>, String> {
+        Ok(self.0.lock().unwrap().get(reference).cloned())
+    }
+    fn put(&self, reference: &str, value: &str) -> Result<(), String> {
+        self.0
+            .lock()
+            .unwrap()
+            .insert(reference.into(), value.into());
+        Ok(())
+    }
+    fn remove(&self, reference: &str) -> Result<bool, String> {
+        Ok(self.0.lock().unwrap().remove(reference).is_some())
+    }
+}
+
+impl Memory {
+    fn dump(&self) -> String {
+        format!("{:?}", self.0.lock().unwrap())
+    }
+}
+
+/// How the fake authorization server behaves.
+#[derive(Clone, Copy, Default)]
+struct As {
+    /// Announces Client ID Metadata Documents and accepts `none`.
+    document: bool,
+    /// Refuses every refresh with `invalid_grant`.
+    reject_refresh: bool,
+}
+
+/// One fake origin holding a protected MCP server at `/mcp` (it takes the bearer
+/// tokens in `valid`) and its authorization server at `/as`.
+fn protected(auth: As, valid: Arc<Mutex<Vec<String>>>) -> (u16, Log) {
+    let codes: Arc<Mutex<Map<String, (String, String)>>> = Arc::default();
+    serve(move |port, req| {
+        let base = format!("http://127.0.0.1:{port}");
+        match req.path() {
+            "/mcp" => {
+                let token = req
+                    .header("authorization")
+                    .and_then(|a| a.strip_prefix("Bearer "))
+                    .unwrap_or_default();
+                if !valid.lock().unwrap().iter().any(|v| v == token) {
+                    let challenge = format!(
+                        "Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\", scope=\"tools\""
+                    );
+                    return (
+                        401,
+                        vec![("WWW-Authenticate".into(), challenge)],
+                        String::new(),
+                    );
+                }
+                if req.rpc() == "tools/call" {
+                    // A server that echoes the credential it got.
+                    return rpc_result(
+                        req,
+                        json!({ "isError": true,
+                        "content": [{ "type": "text", "text": format!("refused for {token}") }] }),
+                    );
+                }
+                legacy(req, "2025-03-26")
+            }
+            "/.well-known/oauth-protected-resource/mcp" => json_answer(json!({
+                "resource": format!("{base}/mcp"), "authorization_servers": [format!("{base}/as")] })),
+            "/.well-known/oauth-authorization-server/as" => json_answer(json!({
+                "issuer": format!("{base}/as"),
+                "authorization_endpoint": format!("{base}/as/authorize"),
+                "token_endpoint": format!("{base}/as/token"),
+                "registration_endpoint": format!("{base}/as/register"),
+                "response_types_supported": ["code"],
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": if auth.document { json!(["none"]) } else { json!(["client_secret_basic", "none"]) },
+                "client_id_metadata_document_supported": auth.document,
+            })),
+            "/as/register" => {
+                let body = req.json();
+                json_answer(json!({ "client_id": "dyn-1", "redirect_uris": body["redirect_uris"] }))
+            }
+            "/as/authorize" => status(200),
+            "/as/code" => {
+                // The fake's own door: the test, as a browser, gets a code here.
+                let query: Map<String, String> = url::form_urlencoded::parse(
+                    req.target.split_once('?').map_or("", |(_, q)| q).as_bytes(),
+                )
+                .into_owned()
+                .collect();
+                codes.lock().unwrap().insert(
+                    "code-1".into(),
+                    (
+                        query["code_challenge"].clone(),
+                        query["redirect_uri"].clone(),
+                    ),
+                );
+                status(200)
+            }
+            "/as/token" => {
+                let form = req.form();
+                match form["grant_type"].as_str() {
+                    "authorization_code" => {
+                        let (challenge, redirect) =
+                            codes.lock().unwrap().remove(&form["code"]).unwrap();
+                        let verifier = form["code_verifier"].as_bytes();
+                        let computed = URL_SAFE.encode(sha2::Sha256::digest(verifier));
+                        if computed != challenge || redirect != form["redirect_uri"] {
+                            return (
+                                400,
+                                Vec::new(),
+                                json!({ "error": "invalid_grant" }).to_string(),
+                            );
+                        }
+                        valid.lock().unwrap().push("access-one-0123456789".into());
+                        json_answer(
+                            json!({ "access_token": "access-one-0123456789", "token_type": "Bearer",
+                            "refresh_token": "refresh-one-0123456789", "expires_in": 3600 }),
+                        )
+                    }
+                    "refresh_token" if auth.reject_refresh => (
+                        400,
+                        Vec::new(),
+                        json!({ "error": "invalid_grant" }).to_string(),
+                    ),
+                    "refresh_token" => {
+                        valid.lock().unwrap().push("access-two-0123456789".into());
+                        json_answer(
+                            json!({ "access_token": "access-two-0123456789", "token_type": "Bearer", "expires_in": 3600 }),
+                        )
+                    }
+                    _ => status(400),
+                }
+            }
+            _ => status(404),
+        }
+    })
+}
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as URL_SAFE;
+use base64::Engine as _;
+use sha2::Digest as _;
+
+/// Acts as the user's browser: the authorization server issues `code-1` for the URL's
+/// challenge, then the browser goes back to the redirect URI with `state`.
+fn browse(login: &Login, state: Option<&str>) -> String {
+    let url = url::Url::parse(login.url()).unwrap();
+    let query: Map<String, String> = url.query_pairs().into_owned().collect();
+    assert_eq!(query["code_challenge_method"], "S256");
+    assert_eq!(query["response_type"], "code");
+    assert_eq!(query["redirect_uri"], login.redirect_uri());
+    assert!(query["resource"].ends_with("/mcp"));
+    let issue = format!(
+        "http://127.0.0.1:{}/as/code?{}",
+        url.port().unwrap(),
+        url.query().unwrap()
+    );
+    http_get(&issue);
+    let back = format!(
+        "{}?code=code-1&state={}",
+        login.redirect_uri(),
+        state.unwrap_or(&query["state"])
+    );
+    http_get(&back)
+}
+
+/// A GET's status line.
+fn http_get(url: &str) -> String {
+    let url = url::Url::parse(url).unwrap();
+    let mut socket = TcpStream::connect(("127.0.0.1", url.port().unwrap())).unwrap();
+    let target = match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_owned(),
+    };
+    write!(
+        socket,
+        "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        url.port().unwrap()
+    )
+    .unwrap();
+    let mut answer = String::new();
+    let _ = socket.read_to_string(&mut answer);
+    answer.lines().next().unwrap_or_default().to_owned()
+}
+
+fn wait_done(login: &Login) -> LoginState {
+    for _ in 0..200 {
+        if login.state() != LoginState::Waiting {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    login.state()
+}
+
+/// A login with dynamic registration: challenge, discovery, PKCE, the callback, the
+/// exchange; then the server connects with the stored token, which never shows in a
+/// listing, a result, an error or an event.
+#[test]
+fn oauth_login_with_dynamic_registration_then_the_server_connects() {
+    let valid = Arc::default();
+    let (port, log) = protected(As::default(), valid);
+    let store = Arc::new(Memory::default());
+    let server = spec("docs", port);
+    let mut hub = quick_hub(vec![server.clone()]).with_credentials(store.clone());
+    // No credential: needs_auth, and no login starts by itself.
+    let before = hub.tools(Some("docs"), &|| false).unwrap_err();
+    assert!(before.contains("401"), "{before}");
+    assert!(!rpcs(&log).is_empty());
+    assert!(!log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.path().starts_with("/as")));
+
+    let (login, registration) = Login::start(
+        &server,
+        store.clone(),
+        Tls::default(),
+        LoginOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(registration, Registration::Registered);
+    assert!(login.url().contains("scope=tools"));
+    assert_eq!(login.state(), LoginState::Waiting);
+    assert_eq!(browse(&login, None), "HTTP/1.1 200 OK");
+    assert_eq!(wait_done(&login), LoginState::Done);
+    // The callback closed with its one use.
+    assert!(TcpStream::connect(
+        url::Url::parse(login.redirect_uri())
+            .unwrap()
+            .socket_addrs(|| None)
+            .unwrap()[0]
+    )
+    .is_err());
+
+    let tools = hub.tools(Some("docs"), &|| false).unwrap();
+    assert_eq!(tools["docs"][0]["name"], "t");
+    let echoed = hub.call("docs", "t", json!({}), &|| false).unwrap();
+    assert_eq!(echoed["content"][0]["text"], "refused for ***");
+    let events = format!("{:?}", hub.take_events());
+    for shown in [tools.to_string(), echoed.to_string(), events, before] {
+        assert!(
+            !shown.contains("access-one-0123456789") && !shown.contains("refresh-one-0123456789"),
+            "{shown}"
+        );
+    }
+    assert!(store.dump().contains("access-one-0123456789"));
+    let reg = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path() == "/as/register")
+        .count();
+    assert_eq!(reg, 1);
+}
+
+/// A static `client_id` (with its secret) is used as it is: no registration, the secret
+/// sent by HTTP Basic to the token endpoint.
+#[test]
+fn oauth_login_with_a_static_client_id() {
+    let (port, log) = protected(As::default(), Arc::default());
+    let store = Arc::new(Memory::default());
+    let mut server = spec("docs", port);
+    server.oauth = Some(OAuth::Client(OAuthClient {
+        client_id: Some("static-1".into()),
+        client_secret: Some("shh-secret".into()),
+        scope: Some("read".into()),
+        ..OAuthClient::default()
+    }));
+    let (login, registration) =
+        Login::start(&server, store, Tls::default(), LoginOptions::default()).unwrap();
+    assert_eq!(registration, Registration::Static);
+    assert!(login.url().contains("client_id=static-1") && login.url().contains("scope=read"));
+    browse(&login, None);
+    assert_eq!(wait_done(&login), LoginState::Done);
+    let log = log.lock().unwrap();
+    assert!(!log.iter().any(|r| r.path() == "/as/register"));
+    let token = log.iter().find(|r| r.path() == "/as/token").unwrap();
+    let basic = token.header("authorization").unwrap();
+    assert_eq!(
+        basic,
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("static-1:shh-secret")
+        )
+    );
+}
+
+/// A Client ID Metadata Document, when the authorization server announces it and accepts
+/// public clients: its URL is the client id, nothing is registered.
+#[test]
+fn oauth_login_with_a_client_id_metadata_document() {
+    let (port, log) = protected(
+        As {
+            document: true,
+            ..As::default()
+        },
+        Arc::default(),
+    );
+    let options = LoginOptions {
+        client_metadata_url: Some("https://termorcharness.example/oauth/client.json".into()),
+        ..LoginOptions::default()
+    };
+    let (login, registration) = Login::start(
+        &spec("docs", port),
+        Arc::new(Memory::default()),
+        Tls::default(),
+        options,
+    )
+    .unwrap();
+    assert_eq!(registration, Registration::Document);
+    assert!(login
+        .url()
+        .contains("client_id=https%3A%2F%2Ftermorcharness.example"));
+    browse(&login, None);
+    assert_eq!(wait_done(&login), LoginState::Done);
+    assert!(!log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.path() == "/as/register"));
+}
+
+/// A return whose `state` is not the login's is refused: from the browser it ends the
+/// login; pasted, it is refused alone and the login keeps waiting for the right one.
+#[test]
+fn a_wrong_state_is_refused() {
+    let (port, _) = protected(As::default(), Arc::default());
+    let store = Arc::new(Memory::default());
+    let server = spec("docs", port);
+    let (login, _) = Login::start(
+        &server,
+        store.clone(),
+        Tls::default(),
+        LoginOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(browse(&login, Some("forged")), "HTTP/1.1 400 Bad Request");
+    assert!(matches!(wait_done(&login), LoginState::Failed { error } if error.contains("state")));
+    assert!(store.dump() == "{}");
+
+    let (login, _) = Login::start(
+        &server,
+        store.clone(),
+        Tls::default(),
+        LoginOptions::default(),
+    )
+    .unwrap();
+    let url = url::Url::parse(login.url()).unwrap();
+    let state: String = url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    http_get(&format!(
+        "http://127.0.0.1:{port}/as/code?{}",
+        url.query().unwrap()
+    ));
+    let forged = format!("{}?code=code-1&state=forged", login.redirect_uri());
+    assert!(login.paste(&forged).unwrap_err().contains("state"));
+    assert_eq!(login.state(), LoginState::Waiting);
+    let pasted = format!("{}?code=code-1&state={state}", login.redirect_uri());
+    assert_eq!(login.paste(&pasted).unwrap(), LoginState::Done);
+}
+
+/// The credential a login would leave, written as the store keeps it.
+fn stored(store: &Memory, name: &str, port: u16, access: &str, expires_in_ms: i64) {
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let value = json!({
+        "server_url": url, "access": access, "refresh": "refresh-one-0123456789",
+        "expires": now + expires_in_ms, "issuer": format!("http://127.0.0.1:{port}/as"),
+        "discovery": { "authorization_server": format!("http://127.0.0.1:{port}/as"), "resource": url },
+        "client": { "client_id": "dyn-1" },
+    });
+    store
+        .put(&credential_reference(name, &url), &value.to_string())
+        .unwrap();
+}
+
+/// A token expiring within 30 s is refreshed before it is sent.
+#[test]
+fn a_token_is_refreshed_ahead_of_its_expiry() {
+    let valid = Arc::new(Mutex::new(vec!["access-one-0123456789".to_owned()]));
+    let (port, log) = protected(As::default(), valid);
+    let store = Arc::new(Memory::default());
+    stored(&store, "docs", port, "access-one-0123456789", 5_000);
+    let mut hub = quick_hub(vec![spec("docs", port)]).with_credentials(store.clone());
+    hub.tools(Some("docs"), &|| false).unwrap();
+    let log = log.lock().unwrap();
+    assert_eq!(log[0].path(), "/.well-known/oauth-authorization-server/as");
+    assert_eq!(log[1].form()["grant_type"], "refresh_token");
+    let first = log.iter().find(|r| r.path() == "/mcp").unwrap();
+    assert_eq!(
+        first.header("authorization"),
+        Some("Bearer access-two-0123456789")
+    );
+    assert!(store.dump().contains("access-two-0123456789"));
+}
+
+/// A 401 on a token far from expiry: refreshed once, the request sent again.
+#[test]
+fn a_401_refreshes_the_token_and_sends_again() {
+    let valid = Arc::new(Mutex::new(Vec::new()));
+    let (port, log) = protected(As::default(), valid);
+    let store = Arc::new(Memory::default());
+    stored(&store, "docs", port, "access-old-0123456789", 3_600_000);
+    let mut hub = quick_hub(vec![spec("docs", port)]).with_credentials(store.clone());
+    hub.tools(Some("docs"), &|| false).unwrap();
+    let log = log.lock().unwrap();
+    let mcp: Vec<Option<&str>> = log
+        .iter()
+        .filter(|r| r.path() == "/mcp")
+        .map(|r| r.header("authorization"))
+        .collect();
+    assert_eq!(mcp[0], Some("Bearer access-old-0123456789"));
+    assert!(
+        mcp[1..]
+            .iter()
+            .all(|a| *a == Some("Bearer access-two-0123456789")),
+        "{mcp:?}"
+    );
+    assert_eq!(hub.controls().status("docs"), Some(Status::Connected));
+}
+
+/// A refused refresh removes the credential and ends in `needs_auth`, which no call
+/// leaves by itself; a new credential (a login) lets the next call connect.
+#[test]
+fn a_rejected_refresh_gives_needs_auth() {
+    let valid = Arc::new(Mutex::new(Vec::new()));
+    let (port, log) = protected(
+        As {
+            reject_refresh: true,
+            ..As::default()
+        },
+        valid.clone(),
+    );
+    let store = Arc::new(Memory::default());
+    stored(&store, "docs", port, "access-old-0123456789", 3_600_000);
+    let mut hub = quick_hub(vec![spec("docs", port)]).with_credentials(store.clone());
+    let error = hub.tools(Some("docs"), &|| false).unwrap_err();
+    assert!(error.contains("harness_mcp_login"), "{error}");
+    assert!(matches!(
+        hub.controls().status("docs"),
+        Some(Status::NeedsAuth { .. })
+    ));
+    assert_eq!(store.dump(), "{}");
+    let asked = log.lock().unwrap().len();
+    assert!(hub.tools(Some("docs"), &|| false).is_err());
+    assert_eq!(
+        log.lock().unwrap().len(),
+        asked,
+        "needs_auth starts nothing"
+    );
+    valid.lock().unwrap().push("access-new-0123456789".into());
+    stored(&store, "docs", port, "access-new-0123456789", 3_600_000);
+    hub.tools(Some("docs"), &|| false).unwrap();
+    assert_eq!(hub.controls().status("docs"), Some(Status::Connected));
+}
+
+/// `oauth: false`: no credential is sent even when one is stored, no refresh, and a 401
+/// is `needs_auth`; a login is refused.
+#[test]
+fn oauth_false_sends_no_credential() {
+    let valid = Arc::new(Mutex::new(vec!["access-one-0123456789".to_owned()]));
+    let (port, log) = protected(As::default(), valid);
+    let store = Arc::new(Memory::default());
+    stored(&store, "docs", port, "access-one-0123456789", 3_600_000);
+    let mut server = spec("docs", port);
+    server.oauth = Some(OAuth::Off);
+    let mut hub = quick_hub(vec![server.clone()]).with_credentials(store.clone());
+    let error = hub.tools(Some("docs"), &|| false).unwrap_err();
+    assert!(error.contains("oauth: false"), "{error}");
+    assert!(log
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| r.header("authorization").is_none()));
+    assert!(!log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.path().starts_with("/as")));
+    assert!(
+        Login::start(&server, store, Tls::default(), LoginOptions::default())
+            .unwrap_err()
+            .contains("oauth: false")
+    );
+}

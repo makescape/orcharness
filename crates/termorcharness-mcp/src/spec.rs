@@ -44,9 +44,11 @@ pub struct ServerSpec {
     pub timeouts: PhaseTimeouts,
     /// OpenCode's `codemode`, carried for step 3; nothing reads it yet.
     pub codemode: Option<bool>,
-    /// OpenCode's `protocol`, carried for step 4; nothing reads it yet.
+    /// OpenCode's `protocol`: the revision negotiated with the server (`crate::protocol`);
+    /// `None` is `auto`.
     pub protocol: Option<Protocol>,
-    /// OpenCode's `oauth` of a remote server, carried for step 4; nothing reads it yet.
+    /// OpenCode's `oauth` of a remote server (`crate::oauth`): `None` logs in with the
+    /// discovered defaults, `Off` never sends or asks for a credential.
     pub oauth: Option<OAuth>,
 }
 
@@ -122,13 +124,16 @@ impl std::fmt::Debug for ServerSpec {
 const SYNTAX: &str = "nom=sse:URL, nom=http:URL ou nom=stdio:[\"commande\",\"argument\"]";
 
 /// Header names the client sets itself: a declaration may not replace them.
-const RESERVED_HEADERS: [&str; 6] = [
+const RESERVED_HEADERS: [&str; 9] = [
     "host",
     "content-length",
     "connection",
     "transfer-encoding",
     "content-type",
     "mcp-session-id",
+    "mcp-protocol-version",
+    "mcp-method",
+    "mcp-name",
 ];
 
 /// A server's name: what `termorcharness.mcp(server, …)` and the journal call it.

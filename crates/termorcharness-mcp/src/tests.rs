@@ -105,7 +105,7 @@ fn chunk(socket: &mut Conn, text: &str) {
 fn result(id: &Value, method: &str) -> Value {
     let result = match method {
         "initialize" => {
-            json!({ "protocolVersion": PROTOCOL_VERSION, "capabilities": { "tools": {} } })
+            json!({ "protocolVersion": LEGACY_VERSION, "capabilities": { "tools": {} } })
         }
         "tools/list" => {
             json!({ "tools": [{ "name": "browser_navigate", "inputSchema": { "type": "object" } }] })
@@ -239,9 +239,11 @@ fn streamable_round_trip(ca: Option<&TestCa>) {
     let called = hub.call("db", "query", json!({}), &|| false).unwrap();
     assert_eq!(called["content"][0]["text"], "navigated");
     let sessions = sessions.lock().unwrap();
-    assert_eq!(sessions[0], ("initialize".into(), None));
+    // `auto` probes first; the session is the one `initialize` answered.
+    assert_eq!(sessions[0], ("server/discover".into(), None));
+    assert_eq!(sessions[1], ("initialize".into(), None));
     assert!(
-        sessions[1..]
+        sessions[2..]
             .iter()
             .all(|(_, s)| s.as_deref() == Some("s-42")),
         "{sessions:?}"
@@ -412,39 +414,68 @@ fn a_stdio_server_lists_and_calls_tools_and_its_ping_is_answered() {
     let pinged = hub.call("fake", "ping_me", json!({}), &|| false).unwrap();
     assert_eq!(pinged["content"][0]["text"], "pinged");
     assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(hub.take_events().is_empty());
+    assert_eq!(statuses(&mut hub), ["connected"]);
 }
 
+/// Backoffs short enough for a test: the ladders' shapes, in milliseconds.
+fn quick() -> Backoff {
+    Backoff {
+        reconnect: Duration::from_millis(20),
+        reconnect_max: Duration::from_millis(80),
+        cold_start: [20, 40, 60, 80, 100, 120]
+            .map(Duration::from_millis)
+            .to_vec(),
+    }
+}
+
+/// The `mcp.status` events since the last look, as `status` names.
+fn statuses(hub: &mut Hub) -> Vec<String> {
+    hub.take_events()
+        .iter()
+        .map(|e| {
+            assert_eq!(e.kind, "mcp.status");
+            e.payload["status"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+/// A server that crashes during a call: the call fails and is not repeated, a call
+/// within the backoff fails at once, and the first call after it reconnects.
 #[cfg(unix)]
 #[test]
-fn a_crashed_stdio_server_restarts_on_its_next_use_and_the_restart_is_an_event() {
+fn a_crashed_stdio_server_reconnects_on_a_call_after_its_backoff() {
     let (launcher, started) = plain_launcher();
     let mut hub = Hub::new(
         vec![stdio_spec("fake", FAKE_STDIO)],
         each(Duration::from_secs(5)),
     )
-    .with_launcher(launcher);
+    .with_launcher(launcher)
+    .with_backoff(Backoff {
+        reconnect: Duration::from_millis(300),
+        reconnect_max: Duration::from_millis(600),
+        ..quick()
+    });
+    hub.call("fake", "echo", json!({}), &|| false).unwrap();
+    assert_eq!(statuses(&mut hub), ["connected"]);
     let crashed = hub.call("fake", "crash", json!({}), &|| false).unwrap_err();
     assert!(
         crashed.contains("exit status: 3")
             && crashed.contains("crashing on purpose")
-            && crashed.contains("restarts on the next call"),
+            && crashed.contains("nouvel essai au prochain appel"),
         "{crashed}"
     );
-    // The call is not repeated: only the next one starts the server again.
+    let events = hub.take_events();
+    assert_eq!(events[0].payload["status"], "failed");
+    assert_eq!(events[0].payload["retryInMs"], 300);
     assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(hub.take_events().is_empty());
+    let early = hub.call("fake", "echo", json!({}), &|| false).unwrap_err();
+    assert!(early.contains("nouvel essai possible dans"), "{early}");
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+    std::thread::sleep(Duration::from_millis(350));
     let called = hub.call("fake", "echo", json!({}), &|| false).unwrap();
     assert_eq!(called["content"][0]["text"], "echoed");
-    let events = hub.take_events();
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(events[0].kind, "mcp.restarted");
-    assert_eq!(events[0].payload["restart"], 1);
-    assert_eq!(events[0].payload["maxRestarts"], MAX_RESTARTS);
-    assert!(events[0].payload["reason"]
-        .as_str()
-        .unwrap()
-        .contains("crashing on purpose"));
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(statuses(&mut hub), ["connected"]);
 }
 
 /// A server that stops answering a call: the call fails once its bound passed, and the
@@ -461,7 +492,7 @@ fn a_stdio_server_that_stops_answering_fails_the_call_and_restarts() {
     let error = hub.call("fake", "hang", json!({}), &|| false).unwrap_err();
     assert_eq!(
         error,
-        "MCP server fake: le serveur stdio ne répond plus : pas de réponse en 1 s; it restarts on the next call"
+        "MCP server fake: le serveur stdio ne répond plus : pas de réponse en 1 s ; nouvel essai au prochain appel, dans 1 s au plus tôt"
     );
 }
 
@@ -533,42 +564,48 @@ fn a_server_s_own_bound_replaces_the_hub_s() {
     assert!(started.elapsed() < Duration::from_secs(10));
 }
 
-/// The restarts and the disabling of a silent server count as for any other failure,
-/// and its reasons say it stopped answering.
+/// A server that was connected, dropped, then fails to come back waits 1 s doubled at
+/// each failure up to 10 s (here 20, 40, then 80 ms at most), with no limit; a
+/// successful reconnection starts the ladder over.
 #[cfg(unix)]
 #[test]
-fn a_silent_server_is_restarted_then_disabled() {
-    let (launcher, started) = plain_launcher();
+fn a_dropped_server_waits_on_the_doubling_ladder_without_limit() {
+    let dir =
+        std::env::temp_dir().join(format!("termorcharness-mcp-ladder-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let broken = dir.join("broken");
+    // Starts once; while `broken` exists, every later start fails.
+    let script = format!(
+        "if [ -e '{0}' ]; then echo 'still broken' >&2; exit 1; fi\ntouch '{0}'\n{FAKE_STDIO}",
+        broken.display()
+    );
+    let (launcher, _) = plain_launcher();
     let mut hub = Hub::new(
-        vec![stdio_spec("fake", FAKE_STDIO)],
+        vec![stdio_spec("fake", &script)],
         each(Duration::from_millis(300)),
     )
-    .with_launcher(launcher);
-    let errors: Vec<String> = (0..=MAX_RESTARTS)
-        .map(|_| hub.call("fake", "hang", json!({}), &|| false).unwrap_err())
-        .collect();
-    assert!(errors[..5]
-        .iter()
-        .all(|e| e.ends_with("restarts on the next call")));
-    let last = &errors[5];
-    assert!(
-        last.ends_with("disabled for this task after 5 restarts"),
-        "{last}"
-    );
-    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 6);
-    let events = hub.take_events();
-    let kinds: Vec<&str> = events.iter().map(|e| e.kind).collect();
-    assert_eq!(
-        kinds,
-        [vec!["mcp.restarted"; 5], vec!["mcp.disabled"]].concat()
-    );
-    for event in &events {
-        let reason = event.payload["reason"].as_str().unwrap();
-        assert!(reason.contains("ne répond plus"), "{reason}");
+    .with_launcher(launcher)
+    .with_backoff(quick());
+    hub.call("fake", "echo", json!({}), &|| false).unwrap();
+    hub.take_events();
+    let dropped = hub.call("fake", "hang", json!({}), &|| false).unwrap_err();
+    assert!(dropped.contains("ne répond plus"), "{dropped}");
+    let mut waits = Vec::new();
+    for _ in 0..5 {
+        let events = hub.take_events();
+        let failed = events.last().unwrap();
+        assert_eq!(failed.payload["status"], "failed");
+        waits.push(failed.payload["retryInMs"].as_u64().unwrap());
+        std::thread::sleep(Duration::from_millis(100));
+        let error = hub.call("fake", "echo", json!({}), &|| false).unwrap_err();
+        assert!(error.contains("still broken"), "{error}");
     }
-    let refused = hub.call("fake", "echo", json!({}), &|| false).unwrap_err();
-    assert!(refused.contains("disabled"), "{refused}");
-    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 6);
+    assert_eq!(waits, [20, 40, 80, 80, 80]);
+    std::fs::remove_file(&broken).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    hub.call("fake", "echo", json!({}), &|| false).unwrap();
+    assert_eq!(statuses(&mut hub).last().unwrap(), "connected");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An error the server returned is its answer: the connection stays.
@@ -635,10 +672,12 @@ fn finish_cleanups_waits_for_a_server_stopped_aside() {
 #[cfg(unix)]
 const DEAF_STDIO: &str = r#"
 IFS= read -r line
-printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}\n'
+printf '{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"unknown method"}}\n'
+IFS= read -r line
+printf '{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}\n'
 IFS= read -r line
 IFS= read -r line
-printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"t","inputSchema":{"type":"object"}}]}}\n'
+printf '{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"t","inputSchema":{"type":"object"}}]}}\n'
 exec sleep 30
 "#;
 
@@ -854,7 +893,8 @@ fn a_stop_ends_a_hung_stdio_call_at_once_and_the_next_call_reconnects() {
     let called = hub.call("fake", "echo", json!({}), &|| false).unwrap();
     assert_eq!(called["content"][0]["text"], "echoed");
     assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 2);
-    assert!(hub.take_events().is_empty(), "no restart journaled");
+    // Connected twice, no failure in between: an interruption is none.
+    assert_eq!(statuses(&mut hub), ["connected"], "no failure journaled");
 }
 
 /// A Stop while a stdio server is still in its handshake ends `mcp.tools` at once,
@@ -963,44 +1003,54 @@ fn a_silent_http_call_fails_at_its_execution_bound() {
     assert!(started.elapsed() < Duration::from_secs(30));
 }
 
+/// A server that never answered waits 2, 8, 32, 128, 512 then 2048 s (here 20 to
+/// 120 ms), then is given up for the task: no call starts it again, until
+/// `harness_mcp_connect` clears it.
 #[cfg(unix)]
 #[test]
-fn a_stdio_server_that_keeps_dying_is_disabled_after_five_restarts() {
+fn a_server_that_never_answered_waits_on_the_cold_ladder_then_is_given_up() {
     let (launcher, started) = plain_launcher();
     let dying = stdio_spec("dying", "echo 'cannot start' >&2; exit 1");
-    let mut hub = Hub::new(vec![dying], each(Duration::from_secs(5))).with_launcher(launcher);
-    let error = hub.tools(Some("dying"), &|| false).unwrap_err();
-    assert!(
-        error.contains("disabled") && error.contains("cannot start"),
-        "{error}"
-    );
-    let events = hub.take_events();
-    let kinds: Vec<&str> = events.iter().map(|e| e.kind).collect();
+    let mut hub = Hub::new(vec![dying], each(Duration::from_secs(5)))
+        .with_launcher(launcher)
+        .with_backoff(quick());
+    let mut waits = Vec::new();
+    for _ in 0..7 {
+        let error = hub.tools(Some("dying"), &|| false).unwrap_err();
+        assert!(error.contains("cannot start"), "{error}");
+        let events = hub.take_events();
+        waits.push(events.last().and_then(|e| e.payload["retryInMs"].as_u64()));
+        std::thread::sleep(Duration::from_millis(130));
+    }
     assert_eq!(
-        kinds,
-        [vec!["mcp.restarted"; 5], vec!["mcp.disabled"]].concat()
+        waits,
+        [
+            Some(20),
+            Some(40),
+            Some(60),
+            Some(80),
+            Some(100),
+            Some(120),
+            None
+        ]
     );
-    let restarts: Vec<&Value> = events[..5].iter().map(|e| &e.payload["restart"]).collect();
-    assert_eq!(
-        restarts,
-        [1, 2, 3, 4, 5].map(|n| json!(n)).iter().collect::<Vec<_>>()
-    );
-    assert_eq!(events[5].payload["server"], "dying");
-    assert_eq!(events[5].payload["restarts"], 5);
-    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 6);
-    // Disabled for the rest of the task: refused without starting anything.
+    // Each attempt starts it twice: it dies on `auto`'s probe, and is started again for
+    // `initialize` (OpenCode, `client.ts`).
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 14);
     let again = hub.call("dying", "t", json!({}), &|| false).unwrap_err();
-    assert!(again.contains("disabled"), "{again}");
+    assert!(again.contains("plus de nouvel essai"), "{again}");
     let listing = hub.tools(None, &|| false).unwrap();
     assert!(listing["dying"]["error"]
         .as_str()
         .unwrap()
-        .contains("disabled"));
-    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 6);
-    assert!(hub.take_events().is_empty());
+        .contains("cannot start"));
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 14);
+    hub.controls().connect("dying").unwrap();
+    assert!(hub.tools(Some("dying"), &|| false).is_err());
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 16);
 }
 
-/// A server that cannot start at all is not a crash: no restart, no disabling,
+/// A server that cannot start at all is gone (OpenCode's `missing`): never tried again,
 /// and nothing runs without the harness's launcher.
 #[test]
 fn a_stdio_server_without_launcher_or_whose_launch_fails_never_runs() {
@@ -1023,16 +1073,27 @@ fn a_stdio_server_without_launcher_or_whose_launch_fails_never_runs() {
         .tools(Some("fs"), &|| false)
         .unwrap_err()
         .contains("no launcher"));
-    let refused: Launcher = Arc::new(|_: &ServerSpec| Err("command not found: server".into()));
-    let mut hub = Hub::new(vec![spec], each(Duration::from_secs(5))).with_launcher(refused);
+    let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = tries.clone();
+    let refused: Launcher = Arc::new(move |_: &ServerSpec| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err("command not found: server".into())
+    });
+    let mut hub = Hub::new(vec![spec], each(Duration::from_secs(5)))
+        .with_launcher(refused)
+        .with_backoff(quick());
     for _ in 0..3 {
         let error = hub.call("fs", "t", json!({}), &|| false).unwrap_err();
         assert!(
-            error.contains("not found") && !error.contains("disabled"),
+            error.contains("not found") && error.contains("plus de nouvel essai"),
             "{error}"
         );
+        std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(hub.take_events().is_empty());
+    assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let events = hub.take_events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0].payload.get("retryInMs").is_none());
 }
 
 /// Closing the task's hub stops the server and what it started.
@@ -1082,11 +1143,14 @@ fn a_server_is_stopped_by_its_stdin_then_sigterm_then_sigkill() {
     let stop = |name: &str, script: &str| {
         let said = dir.join(name);
         let script = script.replace("SAID", &said.display().to_string());
-        let server = StdioServer::spawn({
-            let mut command = std::process::Command::new("/bin/sh");
-            command.args(["-c", &script]);
-            command
-        })
+        let server = StdioServer::spawn(
+            {
+                let mut command = std::process::Command::new("/bin/sh");
+                command.args(["-c", &script]);
+                command
+            },
+            Changed::default(),
+        )
         .unwrap();
         // Long enough for the shell to set its trap.
         std::thread::sleep(Duration::from_millis(200));
