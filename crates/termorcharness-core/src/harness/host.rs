@@ -48,8 +48,8 @@ pub(super) struct TurnHandler<'a> {
     pub mcp: Option<&'a mut termorcharness_mcp::Hub>,
     /// The user's MCP permission rules, in order ([`crate::mcp_permissions`]).
     pub mcp_rules: &'a [crate::mcp_permissions::McpRule],
-    /// The tools each server listed for the task ([`crate::mcp_permissions::Known`]).
-    pub mcp_known: &'a mut crate::mcp_permissions::Known,
+    /// Every server declared for the task, on or off ([`crate::mcp_permissions::ambiguous`]).
+    pub mcp_declared: &'a std::collections::BTreeSet<String>,
     /// What `termorcharness.skill` may load: the skills the engine was given.
     pub skills: &'a Skills,
     /// The task's contamination, which this cell may add to.
@@ -375,17 +375,24 @@ impl TurnHandler<'_> {
                 let listing = hub.tools(server, stopped);
                 self.record_mcp_events();
                 let mut listing = listing?;
-                crate::mcp_permissions::learn(self.mcp_known, &listing);
-                // A tool whose OpenCode name another shares is said so where it is listed.
+                // A tool whose OpenCode name another tool of this listing shares is said
+                // so where it is listed.
+                let pairs: Vec<(String, String)> = listing
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|(server, tools)| {
+                        let names = tools.as_array().into_iter().flatten();
+                        names.filter_map(|t| Some((server.clone(), t["name"].as_str()?.to_owned())))
+                    })
+                    .collect();
+                let collided = crate::mcp_permissions::collisions(&pairs);
                 for (server, tools) in listing.as_object_mut().into_iter().flatten() {
                     for tool in tools.as_array_mut().into_iter().flatten() {
                         let name = tool["name"].as_str().unwrap_or_default().to_owned();
-                        if let Some(other) =
-                            crate::mcp_permissions::collision(self.mcp_known, server, &name)
-                        {
-                            tool["collision"] = json!(crate::mcp_permissions::collision_note(
-                                server, &name, &other
-                            ));
+                        if let Some(other) = collided.get(&(server.clone(), name.clone())) {
+                            tool["collision"] =
+                                json!(crate::mcp_permissions::collision_note(server, &name, other));
                         }
                     }
                 }
@@ -699,50 +706,44 @@ impl TurnHandler<'_> {
             );
             let action = crate::mcp_permissions::tool_name(server, tool);
             // Decided by the user's rules and the mode alone; what the server says of its
-            // tools changes nothing. Its listing only tells whether another tool shares
-            // this one's name, which neither a rule nor a grant could tell apart.
-            let learned = match self.mcp.as_deref_mut() {
-                Some(hub) => {
-                    crate::mcp_permissions::learn_for(self.mcp_known, hub, server, tool, &stopped)
-                }
-                None => Ok(()),
-            };
-            self.record_mcp_events();
-            let collided = crate::mcp_permissions::collision(self.mcp_known, server, tool);
-            match (learned, collided) {
-                // Stopped while a server was listed: the call ends there, before any card.
-                (Err(interrupted), _) => Ok(Decision::Deny {
-                    reason: interrupted,
-                }),
-                (Ok(()), Some(other)) => Ok(Decision::Deny {
-                    reason: crate::mcp_permissions::collision_note(server, tool, &other),
-                }),
-                (Ok(()), None) => {
-                    let rule = crate::mcp_permissions::matching(self.mcp_rules, &action).cloned();
-                    let project_rule = (self.mode == PermissionMode::Ask)
-                        .then(|| {
-                            super::project_grants::candidate(
-                                self.placement,
-                                self.mcp.as_deref()?,
-                                &request.input,
-                            )
-                        })
-                        .flatten();
-                    self.harness.authorize_mcp_call(
-                        &self.task_id,
-                        self.turn,
-                        self.mode,
-                        request,
-                        super::authorize::McpVerdict {
-                            server: server.to_owned(),
-                            tool: tool.to_owned(),
-                            action,
-                            rule,
-                        },
-                        project_rule,
-                    )
-                }
+            // tools changes nothing. An action another declared server could also bear
+            // takes no `allow` (a rule written for the other pair), its `deny` and `ask` only.
+            let hub_names = self.mcp.as_deref().map_or(&[][..], |hub| hub.servers());
+            let declared = self
+                .mcp_declared
+                .iter()
+                .map(String::as_str)
+                .chain(hub_names.iter().map(|spec| spec.name.as_str()));
+            let ambiguous = crate::mcp_permissions::ambiguous(declared, server, tool)
+                .map(|other| crate::mcp_permissions::ambiguity_note(server, tool, &other));
+            let rule = match ambiguous {
+                Some(_) => crate::mcp_permissions::narrowing(self.mcp_rules, &action),
+                None => crate::mcp_permissions::matching(self.mcp_rules, &action),
             }
+            .cloned();
+            let project_rule = (self.mode == PermissionMode::Ask)
+                .then(|| {
+                    super::project_grants::candidate(
+                        self.placement,
+                        self.mcp.as_deref()?,
+                        &request.input,
+                    )
+                })
+                .flatten();
+            self.harness.authorize_mcp_call(
+                &self.task_id,
+                self.turn,
+                self.mode,
+                request,
+                super::authorize::McpVerdict {
+                    server: server.to_owned(),
+                    tool: tool.to_owned(),
+                    action,
+                    rule,
+                    ambiguous,
+                },
+                project_rule,
+            )
         } else {
             self.harness.authorize(
                 &self.task_id,

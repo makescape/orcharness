@@ -9,6 +9,7 @@
 use crate::permissions::Rule;
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// One rule, as a file wrote it, and the file (`source`) it came from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -43,76 +44,62 @@ pub fn tool_name(server: &str, tool: &str) -> String {
     )
 }
 
-/// The tools each server of a task listed, by server, as last listed.
-pub type Known = std::collections::BTreeMap<String, Vec<String>>;
+/// A declared server other than `server` whose tools could bear the action of `tool` of
+/// `server` too, decided from the servers' names alone (`declared`: every server
+/// declared for the task, on or off, reachable or not): the action starts with that
+/// server's sanitized name and `_` (`(a, b_c)` and `(a_b, c)` are both `a_b_c`), which
+/// covers two names sanitized alike. A rule written for one pair could mean the other:
+/// [`narrowing`] decides such an action.
+pub fn ambiguous<'a>(
+    declared: impl IntoIterator<Item = &'a str>,
+    server: &str,
+    tool: &str,
+) -> Option<String> {
+    let action = tool_name(server, tool);
+    declared
+        .into_iter()
+        .find(|other| *other != server && action.starts_with(&format!("{}_", normalized(other))))
+        .map(str::to_owned)
+}
 
-/// Keeps what `listing` (`{server: [{name…}]}`, a server out of reach as an object)
-/// says of each server's tools.
-pub fn learn(known: &mut Known, listing: &Value) {
-    for (server, tools) in listing.as_object().into_iter().flatten() {
-        if let Some(tools) = tools.as_array() {
-            let names = tools.iter().filter_map(|t| t["name"].as_str());
-            known.insert(server.clone(), names.map(str::to_owned).collect());
+/// What the journal reads of an action [`ambiguous`] finds.
+pub fn ambiguity_note(server: &str, tool: &str, other: &str) -> String {
+    format!(
+        "action « {} » ambiguë : le serveur déclaré {other} peut avoir un outil du même nom ; \
+         une règle allow ne s'y applique pas, deny et ask si",
+        tool_name(server, tool)
+    )
+}
+
+/// Of `pairs` (server, tool), each pair whose OpenCode name another, different pair
+/// has, with that other: neither a native tool nor a rule could tell them apart.
+pub fn collisions(pairs: &[(String, String)]) -> BTreeMap<(String, String), (String, String)> {
+    let mut by_name: BTreeMap<String, Vec<&(String, String)>> = BTreeMap::new();
+    for pair in pairs {
+        let same = by_name.entry(tool_name(&pair.0, &pair.1)).or_default();
+        if !same.contains(&pair) {
+            same.push(pair);
         }
     }
+    let mut found = BTreeMap::new();
+    for same in by_name.values().filter(|same| same.len() > 1) {
+        for (index, pair) in same.iter().enumerate() {
+            let other = same[usize::from(index == 0)];
+            found.insert((*pair).clone(), other.clone());
+        }
+    }
+    found
 }
 
-/// Another known tool whose OpenCode name is the one of `tool` of `server`: `(a, b_c)`
-/// and `(a_b, c)`, or `a.b` and `a_b` of one server. A rule names a tool by that name,
-/// and a native tool is that name: two tools of one name could not be told apart, so
-/// neither is offered ([`collision_note`]).
-pub fn collision(known: &Known, server: &str, tool: &str) -> Option<(String, String)> {
-    let name = tool_name(server, tool);
-    known.iter().find_map(|(other, tools)| {
-        tools
-            .iter()
-            .find(|t| (other.as_str(), t.as_str()) != (server, tool) && tool_name(other, t) == name)
-            .map(|t| (other.clone(), t.clone()))
-    })
-}
-
-/// What the model, the catalog and the journal read of a tool [`collision`] keeps out.
+/// What the model, the catalog and the journal read of a pair [`collisions`] finds.
 pub fn collision_note(server: &str, tool: &str, other: &(String, String)) -> String {
     format!(
-        "outil MCP {server}/{tool} non proposé : son nom « {} » est aussi celui de l'outil {}/{} ; \
-         ni les règles de permission ni un outil natif ne pourraient les distinguer",
+        "nom OpenCode « {} » partagé avec l'outil {}/{} : pas d'outil natif pour {server}/{tool}, \
+         appelé par tools seulement ; une règle de permission sur ce nom vise les deux",
         tool_name(server, tool),
         other.0,
         other.1
     )
-}
-
-/// Lists, for a call of `tool` of `server` on `hub`, each server that could hold a tool
-/// of the same OpenCode name and that the task has not listed yet (`server` itself also
-/// when it did not list `tool`), into `known`. A server out of reach is left out. Stopped
-/// (`stop`), the interrupted error.
-pub fn learn_for(
-    known: &mut Known,
-    hub: &mut termorcharness_mcp::Hub,
-    server: &str,
-    tool: &str,
-    stop: termorcharness_mcp::Stop,
-) -> Result<(), String> {
-    let name = tool_name(server, tool);
-    let wanted: Vec<String> = hub
-        .servers()
-        .iter()
-        .map(|spec| spec.name.clone())
-        .filter(|other| match other == server {
-            true => !known
-                .get(other)
-                .is_some_and(|t| t.iter().any(|t| t == tool)),
-            false => name.starts_with(&format!("{other}_")) && !known.contains_key(other),
-        })
-        .collect();
-    for other in wanted {
-        match hub.tools(Some(&other), stop) {
-            Ok(listing) => learn(known, &listing),
-            Err(error) if stop() => return Err(error),
-            Err(_) => {}
-        }
-    }
-    Ok(())
 }
 
 /// The rules of a file's `permissions` value, `source` naming the file; each entry that
@@ -157,10 +144,24 @@ pub fn parse(value: Option<&Value>, source: &str) -> (Vec<McpRule>, Vec<String>)
 /// The rule that decides the MCP tool `action`: the last whose action and resource match
 /// it, the resource being `"*"`; `None` when none does.
 pub fn matching<'a>(rules: &'a [McpRule], action: &str) -> Option<&'a McpRule> {
-    rules
-        .iter()
-        .rev()
-        .find(|rule| wildcard(action, &rule.action) && wildcard("*", &rule.resource))
+    rules.iter().rev().find(|rule| matches(rule, action))
+}
+
+/// The rule that decides an [`ambiguous`] `action`: one that narrows applies to every
+/// pair it could mean, so the last matching `deny`, else the last matching `ask`; an
+/// `allow` never, the mode's default deciding instead.
+pub fn narrowing<'a>(rules: &'a [McpRule], action: &str) -> Option<&'a McpRule> {
+    let last = |effect: Rule| {
+        rules
+            .iter()
+            .rev()
+            .find(|rule| rule.effect == effect && matches(rule, action))
+    };
+    last(Rule::Deny).or_else(|| last(Rule::Ask))
+}
+
+fn matches(rule: &McpRule, action: &str) -> bool {
+    wildcard(action, &rule.action) && wildcard("*", &rule.resource)
 }
 
 /// OpenCode's `Wildcard.match` (`packages/core/src/util/wildcard.ts`): `*` any run of
@@ -268,5 +269,45 @@ mod tests {
         assert_eq!(matching(&rules[1..], "slack_post"), None);
         assert_eq!(parse(Some(&json!({})), "f").1.len(), 1);
         assert!(parse(None, "f").0.is_empty());
+    }
+
+    #[test]
+    fn an_action_is_ambiguous_by_the_declared_names_alone() {
+        let declared = ["a", "a_b", "my.srv", "other"];
+        // `(a, b_c)` and `(a_b, c)` are both `a_b_c`: each could be meant.
+        assert_eq!(ambiguous(declared, "a", "b_c").as_deref(), Some("a_b"));
+        assert_eq!(ambiguous(declared, "a_b", "c").as_deref(), Some("a"));
+        assert_eq!(ambiguous(declared, "a", "x"), None);
+        // Two names sanitized alike.
+        assert_eq!(
+            ambiguous(["my.srv", "my_srv"], "my_srv", "t").as_deref(),
+            Some("my.srv")
+        );
+        assert_eq!(ambiguous(["other"], "other", "x"), None);
+        let (rules, _) = parse(
+            Some(&json!([
+                { "action": "a_*", "resource": "*", "effect": "deny" },
+                { "action": "a_b_*", "resource": "*", "effect": "ask" },
+                { "action": "a_b_c", "resource": "*", "effect": "allow" },
+            ])),
+            "f",
+        );
+        assert_eq!(narrowing(&rules, "a_b_c").unwrap().effect, Rule::Deny);
+        assert_eq!(narrowing(&rules[1..], "a_b_c").unwrap().effect, Rule::Ask);
+        assert_eq!(narrowing(&rules[2..], "a_b_c"), None);
+    }
+
+    #[test]
+    fn two_pairs_of_one_name_collide_and_a_repeated_pair_does_not() {
+        let pair = |s: &str, t: &str| (s.to_owned(), t.to_owned());
+        let found = collisions(&[
+            pair("gh", "get.issue"),
+            pair("gh", "get_issue"),
+            pair("gh", "list"),
+            pair("gh", "list"),
+        ]);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[&pair("gh", "get.issue")], pair("gh", "get_issue"));
+        assert_eq!(found[&pair("gh", "get_issue")], pair("gh", "get.issue"));
     }
 }

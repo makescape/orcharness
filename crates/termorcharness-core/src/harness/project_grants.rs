@@ -232,6 +232,7 @@ mod tests {
                             &candidate.rule.tool,
                         ),
                         rule: None,
+                        ambiguous: None,
                     },
                     Some(Candidate {
                         project: candidate.project.clone(),

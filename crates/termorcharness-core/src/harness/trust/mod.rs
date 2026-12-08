@@ -325,7 +325,8 @@ impl Harness {
 
     /// Keeps what was trusted before beside `found`: the skills of another folder of the
     /// project, read by its own sessions, stay trusted. A declaration read again replaces
-    /// its earlier content.
+    /// its earlier content. MCP permissions are replaced whole, a removed one included:
+    /// the restrictions an approved file kept after it changed last until this decision.
     fn keep_trust(&self, project: &Path, found: &Declarations) -> Result<(), HarnessError> {
         let _write = TRUST_WRITES
             .lock()
@@ -335,10 +336,11 @@ impl Harness {
             .into_iter()
             .flat_map(|r| r.declarations)
             .filter(|old| {
-                !found.items.iter().any(|d| {
-                    (d.kind, &d.source, &d.name) == (old.kind, &old.source, &old.name)
-                        && (d.kind != DeclarationKind::System || d.sha256 == old.sha256)
-                })
+                old.kind != DeclarationKind::McpPermissions
+                    && !found.items.iter().any(|d| {
+                        (d.kind, &d.source, &d.name) == (old.kind, &old.source, &old.name)
+                            && (d.kind != DeclarationKind::System || d.sha256 == old.sha256)
+                    })
             });
         let record = TrustRecord {
             project: project.to_path_buf(),

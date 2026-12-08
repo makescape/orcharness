@@ -280,8 +280,8 @@ A refusal of the harness's own policy (`host:mcp.call` set to `deny` in `Harness
 rule. A server's annotations (`readOnlyHint`) change no decision, as in OpenCode, and
 the server is not reached before the decision. The taint plays no part: an MCP call is no exit any more
 ([taint](taint.md)). A card's answer for the turn or the task covers the same tool only (grant key
-`host:mcp.call:["<server>","<tool>"]`, the exact pair). Two tools of one OpenCode name are refused before
-any rule ([MCP servers](mcp-servers.md#calling-tools-and-permissions)), so no rule or grant can reach the wrong one. « Pour le projet » on a card covers only what it covered before: an argument-free call to an
+`host:mcp.call:["<server>","<tool>"]`, the exact pair). An action another declared server could also bear takes no `allow`:
+its `deny` or `ask` applies, else the mode's default ([MCP servers](mcp-servers.md#calling-tools-and-permissions)). « Pour le projet » on a card covers only what it covered before: an argument-free call to an
 unauthenticated HTTPS server (`harness/project_grants.rs`); OpenCode's « always » saves an allow for any MCP tool of the
 project, which the harness does not. A card no one can answer is refused, never left waiting: the CLI without `--yes`
 and without a terminal refuses it at once (« carte refusée : aucun terminal pour y répondre (relancer dans un terminal,

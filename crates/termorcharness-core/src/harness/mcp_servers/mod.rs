@@ -118,6 +118,8 @@ struct Declaration {
     servers: Vec<Found>,
     skipped: Vec<Value>,
     rules: Vec<crate::mcp_permissions::McpRule>,
+    /// Every server name declared, on or off, read or not.
+    names: std::collections::BTreeSet<String>,
 }
 
 /// The rules of a project's `permissions` the user trusted (`declared`), read again
@@ -161,6 +163,19 @@ struct UserLevel {
     /// Their `permissions`, in the same order, and why an entry was left out.
     rules: Vec<crate::mcp_permissions::McpRule>,
     rule_errors: Vec<String>,
+}
+
+impl UserLevel {
+    /// A file that is there but does not read may hold a `deny`: no turn starts without
+    /// its rules. A file that is not there holds none.
+    fn readable(&self) -> Result<(), HarnessError> {
+        match self.errors.first() {
+            Some((_, _, reason)) => Err(HarnessError::Mcp(format!(
+                "fichier de permissions illisible, aucun tour ne part sans ses règles (corrige-le ou retire-le) : {reason}"
+            ))),
+            None => Ok(()),
+        }
+    }
 }
 
 /// `mcpServers[name]` of a project's file read beneath `root`, without following a
@@ -606,6 +621,7 @@ impl Harness {
     /// holds there too.
     fn rules_alone(&self, task: &mut Task) -> Result<(), HarnessError> {
         let level = self.user_level();
+        level.readable()?;
         let trusted = self.trusted_declarations(task)?;
         task.mcp_rules = self.permission_rules(task, level.rules, &trusted)?.0;
         Ok(())
@@ -656,9 +672,7 @@ impl Harness {
         // OpenCode's global files, then termorcharness's own: a name there is its own,
         // even off or not reading.
         let level = self.user_level();
-        for (source, _, reason) in level.errors {
-            skip("", source, reason);
-        }
+        level.readable()?;
         for slot in level.servers {
             place(&mut slots, slot);
         }
@@ -740,6 +754,9 @@ impl Harness {
                 }
             }
         }
+        let mut names: std::collections::BTreeSet<String> =
+            slots.iter().map(|slot| slot.name.clone()).collect();
+        names.extend(self.config.mcp_servers.iter().map(|spec| spec.name.clone()));
         let mut entries = Vec::new();
         for slot in slots {
             match slot.entry {
@@ -751,10 +768,11 @@ impl Harness {
                 Err(reason) => skip(&slot.name, &slot.source, reason),
             }
         }
-        let mut names: Vec<String> = entries.iter().flat_map(|(_, _, e)| e.variables()).collect();
-        names.sort();
-        names.dedup();
-        let values = self.config.mcp_variables.lookup(&names);
+        let mut variables: Vec<String> =
+            entries.iter().flat_map(|(_, _, e)| e.variables()).collect();
+        variables.sort();
+        variables.dedup();
+        let values = self.config.mcp_variables.lookup(&variables);
         let mut servers: Vec<Found> = Vec::new();
         for (source, file, entry) in entries {
             match entry.resolve(&values) {
@@ -774,6 +792,7 @@ impl Harness {
             servers,
             skipped,
             rules,
+            names,
         })
     }
 
@@ -817,12 +836,12 @@ impl Harness {
     /// it starts (OpenCode registers such a server's tools as direct tools): each named as
     /// OpenCode names it ([`crate::mcp_permissions::tool_name`]), with its server's
     /// description and input schema, masked as every listing is. Those servers are
-    /// reached now, within their startup and catalog bounds, and so is any server whose
-    /// tools could share a name with theirs; one out of reach gives no native tool and
-    /// stays reachable from the kernel's `tools`. A name taken by one of termorcharness's
-    /// own tools, or longer than [`NATIVE_NAME_LIMIT`], is left out; a tool whose name
-    /// another tool of the task shares is left out too, journaled (`mcp.collision`), as
-    /// its calls are refused ([`crate::mcp_permissions::collision`]). A schema that is not
+    /// reached now, within their startup and catalog bounds; one out of reach gives no
+    /// native tool and stays reachable from the kernel's `tools`. A name taken by one of
+    /// termorcharness's own tools, or longer than [`NATIVE_NAME_LIMIT`], is left out. A
+    /// tool a server lists twice is offered once; two different tools of one name among
+    /// all those offered are both left out, journaled (`mcp.collision`), and stay
+    /// reachable from `tools` ([`crate::mcp_permissions::collisions`]). A schema that is not
     /// an object's is given as `{"type": "object"}`. A server that appears after the
     /// engine started is reached from the kernel until its engine starts again.
     /// Remembered for [`Harness::turn_tool`].
@@ -842,60 +861,63 @@ impl Harness {
             .filter(|spec| spec.codemode == Some(false))
             .map(|spec| spec.name.clone())
             .collect();
-        let known = &mut task.mcp_known;
-        let mut listings = Vec::new();
+        // Each tool once, as its server first lists it.
+        let mut offered: Vec<(String, String, Value)> = Vec::new();
         for server in &servers {
-            if let Ok(listing) = hub.tools(Some(server), &stopped) {
-                crate::mcp_permissions::learn(known, &listing);
-                listings.push((server.clone(), listing));
-            }
-        }
-        for (server, _) in &listings {
-            for tool in known.get(server).cloned().unwrap_or_default() {
-                // Interrupted: what was listed stays, and the engine starts with it.
-                let _ = crate::mcp_permissions::learn_for(known, hub, server, &tool, &stopped);
-            }
-        }
-        let ours = ["run_code", "propose_plan", crate::engine::DELEGATE_TOOL];
-        let mut tools: Vec<crate::engine::ToolSpec> = Vec::new();
-        let mut collided = Vec::new();
-        for (server, listing) in listings {
-            for tool in listing[&server].as_array().into_iter().flatten() {
+            let Ok(listing) = hub.tools(Some(server), &stopped) else {
+                continue;
+            };
+            for tool in listing[server].as_array().into_iter().flatten() {
                 let Some(name) = tool["name"].as_str() else {
                     continue;
                 };
-                let native = crate::mcp_permissions::tool_name(&server, name);
-                if ours.contains(&native.as_str())
-                    || crate::engine::WORKER_TOOLS.contains(&native.as_str())
-                    || native.len() > NATIVE_NAME_LIMIT
+                if !offered
+                    .iter()
+                    .any(|(s, t, _)| (s, t.as_str()) == (server, name))
                 {
-                    continue;
+                    offered.push((server.clone(), name.to_owned(), tool.clone()));
                 }
-                if let Some(other) = crate::mcp_permissions::collision(known, &server, name) {
-                    let reason = crate::mcp_permissions::collision_note(&server, name, &other);
-                    collided.push(
-                        json!({ "server": server, "tool": name, "name": native, "reason": reason }),
-                    );
-                    continue;
-                }
-                // Every engine takes an object's schema: one that says no type gets it.
-                let schema = match &tool["inputSchema"] {
-                    Value::Object(object) if object.get("type").is_none() => {
-                        let mut object = object.clone();
-                        object.insert("type".into(), json!("object"));
-                        Value::Object(object)
-                    }
-                    schema @ Value::Object(object) if object["type"] == "object" => schema.clone(),
-                    _ => json!({ "type": "object" }),
-                };
-                tools.push(crate::engine::ToolSpec {
-                    name: native.clone(),
-                    description: tool["description"].as_str().unwrap_or_default().to_owned(),
-                    input_schema: schema,
-                });
-                task.native_mcp
-                    .insert(native, (server.clone(), name.to_owned()));
             }
+        }
+        let pairs: Vec<(String, String)> = offered
+            .iter()
+            .map(|(s, t, _)| (s.clone(), t.clone()))
+            .collect();
+        let collisions = crate::mcp_permissions::collisions(&pairs);
+        let ours = ["run_code", "propose_plan", crate::engine::DELEGATE_TOOL];
+        let mut tools: Vec<crate::engine::ToolSpec> = Vec::new();
+        let mut collided = Vec::new();
+        for (server, name, tool) in offered {
+            let native = crate::mcp_permissions::tool_name(&server, &name);
+            if ours.contains(&native.as_str())
+                || crate::engine::WORKER_TOOLS.contains(&native.as_str())
+                || native.len() > NATIVE_NAME_LIMIT
+            {
+                continue;
+            }
+            if let Some(other) = collisions.get(&(server.clone(), name.clone())) {
+                let reason = crate::mcp_permissions::collision_note(&server, &name, other);
+                collided.push(
+                    json!({ "server": server, "tool": name, "name": native, "reason": reason }),
+                );
+                continue;
+            }
+            // Every engine takes an object's schema: one that says no type gets it.
+            let schema = match &tool["inputSchema"] {
+                Value::Object(object) if object.get("type").is_none() => {
+                    let mut object = object.clone();
+                    object.insert("type".into(), json!("object"));
+                    Value::Object(object)
+                }
+                schema @ Value::Object(object) if object["type"] == "object" => schema.clone(),
+                _ => json!({ "type": "object" }),
+            };
+            tools.push(crate::engine::ToolSpec {
+                name: native.clone(),
+                description: tool["description"].as_str().unwrap_or_default().to_owned(),
+                input_schema: schema,
+            });
+            task.native_mcp.insert(native, (server.clone(), name));
         }
         for payload in collided {
             self.record(&task.id, None, "mcp.collision", payload)?;
@@ -926,8 +948,10 @@ impl Harness {
             servers: found,
             skipped,
             rules,
+            names,
         } = self.declared_servers(task)?;
         task.mcp_rules = rules;
+        task.mcp_declared = names;
         let servers: Vec<ServerSpec> = found.iter().map(|f| f.spec.clone()).collect();
         let current = task.mcp.as_ref().map_or(&[][..], Hub::servers);
         if current != servers.as_slice() {

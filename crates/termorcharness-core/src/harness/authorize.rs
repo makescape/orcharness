@@ -268,6 +268,10 @@ impl Harness {
                     decision => decision,
                 };
                 let mut receipt = json!({ "cardId": card.id, "by": "human", "decision": decision, "scope": scope });
+                // Why an `allow` did not spare this card.
+                if let Some(reason) = mcp.as_ref().and_then(|v| v.ambiguous.as_ref()) {
+                    receipt["ambiguous"] = json!(reason);
+                }
                 if card.name == crate::engine_tools::PLAN_TOOL && engine_prompt && !card.groupable {
                     if let Some(proposal) = card.input["proposalId"].as_str() {
                         receipt["proposalId"] = json!(proposal);
@@ -317,6 +321,9 @@ pub(super) struct McpVerdict {
     pub tool: String,
     pub action: String,
     pub rule: Option<crate::mcp_permissions::McpRule>,
+    /// Why another declared server could bear the same action, which then takes no
+    /// `allow` ([`crate::mcp_permissions::ambiguous`]); journaled with the decision.
+    pub ambiguous: Option<String>,
 }
 
 /// `by` of a decision no human took, and what names it: `rule` (the rule), `default`
@@ -326,17 +333,21 @@ fn mcp_decider(
     policy: &Evaluation,
     mode: PermissionMode,
 ) -> (&'static str, Option<(&'static str, Value)>) {
-    match mcp {
-        Some(_) if policy.rule == Rule::Deny => ("policy", None),
+    let (by, mut named) = match mcp {
+        Some(_) if policy.rule == Rule::Deny => return ("policy", None),
+        None => return ("policy", None),
         Some(McpVerdict {
             rule: Some(rule), ..
-        }) => ("rule", Some(("rule", json!(rule)))),
+        }) => ("rule", ("rule", json!(rule))),
         Some(verdict) => (
             "default",
-            Some(("default", json!({ "mode": mode, "action": verdict.action }))),
+            ("default", json!({ "mode": mode, "action": verdict.action })),
         ),
-        None => ("policy", None),
+    };
+    if let Some(reason) = mcp.as_ref().and_then(|v| v.ambiguous.as_ref()) {
+        named.1["ambiguous"] = json!(reason);
     }
+    (by, Some(named))
 }
 
 impl Harness {
