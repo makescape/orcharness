@@ -297,24 +297,41 @@ mod unsandboxed_tests {
         assert!(command.output().unwrap().status.success());
     }
 
+    /// Set in the process the credential test starts again, with the credential.
+    const CHILD: &str = "TERMORCHARNESS_TEST_UNSANDBOXED_CHILD";
+    const CREDENTIAL: &str = "ANTHROPIC_TERMORCHARNESS_TEST_UNSANDBOXED_KEY";
+
     /// A credential of the daemon's environment never reaches the server; a variable
-    /// declared for it does.
+    /// declared for it does. The environment cannot be changed here while other tests
+    /// run: the test runs again in a process started with the credential.
     #[test]
     fn an_unsandboxed_server_gets_its_declared_env_but_no_daemon_credential() {
-        let credential = "ANTHROPIC_TERMORCHARNESS_TEST_UNSANDBOXED_KEY";
-        // Only this test reads or writes this name.
-        std::env::set_var(credential, "sk-ant-daemon-secret");
+        let test = "mcp::unsandboxed_tests::an_unsandboxed_server_gets_its_declared_env_but_no_daemon_credential";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([test, "--exact", "--nocapture"])
+                .env(CHILD, "1")
+                .env(CREDENTIAL, "sk-ant-daemon-secret")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && said.contains("1 passed"),
+                "{said}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        assert!(std::env::var_os(CREDENTIAL).is_some());
         let dir = tempfile::tempdir().unwrap();
         let mut spec = spec(true);
         spec.command = Some(vec![
             "sh".into(),
             "-c".into(),
-            format!("test -z \"${{{credential}+set}}\" && test \"$PROBE_TOKEN\" = given"),
+            format!("test -z \"${{{CREDENTIAL}+set}}\" && test \"$PROBE_TOKEN\" = given"),
         ]);
         let mut command = stdio_server_command(dir.path(), &spec).unwrap();
-        let status = command.status().unwrap();
-        std::env::remove_var(credential);
-        assert!(status.success());
+        assert!(command.status().unwrap().success());
     }
 
     /// Without the grant, the server still gets its sandbox and its own HOME.
