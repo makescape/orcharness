@@ -138,7 +138,8 @@ pub struct ProjectMcpServer {
 pub struct McpSettings {
     /// The user's file, where the window writes.
     pub file: String,
-    /// OpenCode's global servers, then the user's file's, the later winning a name.
+    /// OpenCode's global servers, then the user's file's, one per name: the one a task
+    /// and the probe reach, a shadowed one left out.
     pub servers: Vec<McpServerView>,
     /// The file does not read: nothing of it is loaded, nothing is written over it.
     pub error: Option<String>,

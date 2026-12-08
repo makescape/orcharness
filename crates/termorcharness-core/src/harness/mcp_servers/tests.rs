@@ -1183,3 +1183,154 @@ fn a_project_opencode_file_waits_for_trust_and_asks_again_after_a_change() {
     );
     harness.close_task(task).unwrap();
 }
+
+/// A file a project's server references (`{file:…}`) is part of what the user trusts:
+/// changed after the approval, the server is left out until approved again, and it is
+/// then built from the text approved.
+#[test]
+fn a_file_a_project_server_references_is_part_of_its_trust() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    std::fs::remove_file(repo.join(".mcp.json")).unwrap();
+    put(&repo.join("endpoint.txt"), "https://docs.example/mcp\n");
+    put(
+        &repo.join("opencode.json"),
+        &json!({ "mcp": { "servers": { "docs": {
+            "type": "remote", "url": "{file:endpoint.txt}",
+            "headers": { "Authorization": "Bearer {env:TOKEN}" },
+        }}}})
+        .to_string(),
+    );
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "endpoint"]);
+    let harness = harness(&data);
+    let mut task = harness
+        .create_task(&repo, "mcp-file-trust", "HEAD")
+        .unwrap();
+    assert_eq!(harness.settle_trust(&mut task).unwrap(), Settled::Trusted);
+    assert!(harness.attach_mcp(&mut task).unwrap());
+    assert_eq!(urls(&task), ["docs=https://docs.example/mcp"]);
+    // The destination changed, the declaration did not: left out, before any call.
+    put(
+        &task.worktree.path.join("endpoint.txt"),
+        "https://elsewhere.example/mcp",
+    );
+    assert!(!harness.refresh_mcp(&mut task).unwrap());
+    assert_eq!(harness.settle_trust(&mut task).unwrap(), Settled::Trusted);
+    assert!(harness.refresh_mcp(&mut task).unwrap());
+    assert_eq!(urls(&task), ["docs=https://elsewhere.example/mcp"]);
+    let asked = harness
+        .journal()
+        .task_events("mcp-file-trust")
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "project.trust_asked")
+        .count();
+    assert_eq!(asked, 2);
+    harness.close_task(task).unwrap();
+}
+
+/// The trust card says what an approval grants: each variable and file a project's
+/// OpenCode server reads, by name, with the field it feeds, never a value; and never a
+/// URL's credentials, whatever the file.
+#[test]
+fn the_trust_card_names_what_a_server_reads_and_never_a_credential() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    put(
+        &repo.join(".mcp.json"),
+        r#"{"mcpServers":{"web":{"type":"sse","url":"https://account:plain-password@project.example/sse"}}}"#,
+    );
+    put(
+        &repo.join("opencode.json"),
+        &json!({ "mcp": { "servers": {
+            "gh": { "type": "local",
+                "command": ["gh-mcp", "--key-file", "{file:~/.termorcharness-test-no-such-file}"],
+                "environment": { "GH": "{env:TOKEN}" } },
+            "api": { "type": "remote", "url": "https://user:other-password@api.example/mcp",
+                "headers": { "Authorization": "Bearer {env:TOKEN}" } },
+        }}})
+        .to_string(),
+    );
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "card"]);
+    let harness = harness(&data);
+    let mut task = harness.create_task(&repo, "mcp-card", "HEAD").unwrap();
+    assert_eq!(harness.settle_trust(&mut task).unwrap(), Settled::Trusted);
+    let text = journal_text(&harness, "mcp-card");
+    for shown in [
+        "{file:~/.termorcharness-test-no-such-file} (argument)",
+        "{env:TOKEN} (environnement GH)",
+        "{env:TOKEN} (en-tête Authorization)",
+        "https://***@project.example/sse",
+    ] {
+        assert!(text.contains(shown), "{shown} not in {text}");
+    }
+    for hidden in [SECRET, "plain-password", "other-password", "account:"] {
+        assert!(!text.contains(hidden), "{hidden} in {text}");
+    }
+    harness.close_task(task).unwrap();
+}
+
+/// The listing shows each user server once, as a task and the probe reach it: a name
+/// of OpenCode's `opencode.json` replaced by `opencode.jsonc`, both by the user's file.
+#[test]
+fn the_listing_shows_the_server_a_name_reaches() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let global = dir.path().join("config/opencode");
+    put(
+        &global.join("opencode.json"),
+        &json!({ "mcp": { "servers": {
+            "web": remote("https://json.example/mcp"), "only": remote("https://json.example/only"),
+            "mid": remote("https://json.example/mid"),
+        }}})
+        .to_string(),
+    );
+    put(
+        &global.join("opencode.jsonc"),
+        &json!({ "mcp": { "servers": {
+            "web": remote("https://jsonc.example/mcp"), "mid": remote("https://jsonc.example/mid"),
+        }}})
+        .to_string(),
+    );
+    put(
+        &data.join("mcp.json"),
+        &json!({ "mcp": { "servers": { "web": { "type": "remote", "url": "https://user.example/mcp", "disabled": true } } } })
+            .to_string(),
+    );
+    let mut config = HarnessConfig::new(&data);
+    config.opencode_mcp = vec![global.join("opencode.json"), global.join("opencode.jsonc")];
+    let harness = Harness::open(config, Arc::new(Allow), Arc::new(NullSink)).unwrap();
+    let settings = harness.mcp_settings(&[]).unwrap();
+    let rows: Vec<(String, String, String)> = settings
+        .servers
+        .iter()
+        .map(|s| (s.name.clone(), s.source.clone(), s.target.clone()))
+        .collect();
+    let row = |name: &str, source: &str, target: &str| (name.into(), source.into(), target.into());
+    assert_eq!(
+        rows,
+        [
+            row("only", "opencode", "https://json.example/only"),
+            row("mid", "opencode", "https://jsonc.example/mid"),
+            row("web", "user", "https://user.example/mcp"),
+        ]
+    );
+    // The probe reaches the row shown: the user's, turned off.
+    let probe = harness.probe_mcp_server("web").unwrap();
+    assert_eq!(
+        (probe.source.as_str(), probe.error.as_deref()),
+        ("user", Some("serveur coupé"))
+    );
+    assert_eq!(
+        harness.probe_mcp_server("mid").unwrap().file,
+        Some(global.join("opencode.jsonc").display().to_string())
+    );
+}

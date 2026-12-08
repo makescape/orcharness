@@ -17,7 +17,7 @@
 //! and `{file:path}` ([`Syntax::OpenCode`]).
 use super::opencode::Timeout;
 use serde_json::{Map, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use termorcharness_mcp::{redact, OAuth, OAuthClient, Protocol, ServerSpec, TransportKind};
 
@@ -45,8 +45,14 @@ pub enum Syntax {
     Variables,
     /// OpenCode's `{env:NAME}` (a missing variable reads as the empty string) and
     /// `{file:path}` (`~/` expanded, relative to `base`, the folder of the file that
-    /// declares it; a file that does not read is the empty string).
-    OpenCode { base: PathBuf },
+    /// declares it; a file that does not read is the empty string). `files`, for a
+    /// project's server: the text of each `{file:…}` as read once for its trust digest
+    /// ([`referenced_files`]), so the server is built from the very bytes the user
+    /// trusted; without it, each file is read when the server is built.
+    OpenCode {
+        base: PathBuf,
+        files: Option<BTreeMap<String, String>>,
+    },
 }
 
 /// A server as declared, its variables not resolved yet.
@@ -230,12 +236,22 @@ impl Entry {
             line: None,
             syntax: Syntax::OpenCode {
                 base: base.to_owned(),
+                files: None,
             },
             timeout,
             codemode: flag("codemode")?,
             protocol,
             oauth,
         })
+    }
+
+    /// The same server built from `files`, the text of its `{file:…}` as read once for
+    /// its trust digest ([`referenced_files`]), never read again.
+    pub fn with_files(mut self, read: BTreeMap<String, String>) -> Self {
+        if let Syntax::OpenCode { files, .. } = &mut self.syntax {
+            *files = Some(read);
+        }
+        self
     }
 
     /// Every string of the server that may hold a variable.
@@ -317,7 +333,13 @@ impl Entry {
         let mut secrets = Vec::new();
         let mut expand = |field: &str, text: &str| match &self.syntax {
             Syntax::Variables => expand(&self.name, field, text, found, &mut secrets),
-            Syntax::OpenCode { base } => Ok(expand_opencode(text, found, base, &mut secrets)),
+            Syntax::OpenCode { base, files } => Ok(expand_opencode(
+                text,
+                found,
+                base,
+                files.as_ref(),
+                &mut secrets,
+            )),
         };
         let mut client_secret = None;
         let mut oauth = None;
@@ -577,15 +599,17 @@ fn expand_opencode(
     text: &str,
     found: &HashMap<String, String>,
     base: &Path,
+    files: Option<&BTreeMap<String, String>>,
     secrets: &mut Vec<String>,
 ) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     for located in opencode_tokens(text) {
         out.push_str(&text[last..located.start]);
-        let value = match located.token {
-            Token::Env(name) => found.get(name).cloned().unwrap_or_default(),
-            Token::File(path) => read_reference(base, path),
+        let value = match (located.token, files) {
+            (Token::Env(name), _) => found.get(name).cloned().unwrap_or_default(),
+            (Token::File(path), Some(files)) => files.get(path).cloned().unwrap_or_default(),
+            (Token::File(path), None) => read_reference(base, path),
         };
         if !value.is_empty() && !secrets.contains(&value) {
             secrets.push(value.clone());
@@ -598,7 +622,7 @@ fn expand_opencode(
 }
 
 /// The text of `{file:path}`: `~/` from the home, relative to `base`; empty when it
-/// does not read, is larger than [`FILE_LIMIT`] or is not UTF-8.
+/// does not read, is not a plain file, is larger than [`FILE_LIMIT`] or is not UTF-8.
 fn read_reference(base: &Path, path: &str) -> String {
     use std::io::Read;
     let path = match path.strip_prefix("~/") {
@@ -607,20 +631,94 @@ fn read_reference(base: &Path, path: &str) -> String {
             .join(rest),
         None => PathBuf::from(path),
     };
-    let path = base.join(path);
-    // A plain file only: a pipe or a device could hold the task's opening forever.
-    if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Opening a pipe waits for a writer: never, so it can hold the task's opening
+    // forever. Opened without waiting, then judged on the very descriptor opened.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let Ok(file) = options.open(base.join(path)) else {
+        return String::new();
+    };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
         return String::new();
     }
     let mut data = Vec::new();
-    let read =
-        std::fs::File::open(path).and_then(|file| file.take(FILE_LIMIT + 1).read_to_end(&mut data));
-    match read {
+    match file.take(FILE_LIMIT + 1).read_to_end(&mut data) {
         Ok(size) if size as u64 <= FILE_LIMIT => String::from_utf8(data)
             .map(|text| text.trim().to_owned())
             .unwrap_or_default(),
         _ => String::new(),
     }
+}
+
+/// Every string of one of OpenCode's servers that a substitution may feed, with the
+/// field it feeds, in the user's words: `commande`, `argument`, `cwd`, `url`,
+/// `environnement NAME`, `en-tête NAME`, `oauth KEY`.
+fn fed_strings(server: &Value) -> Vec<(String, &str)> {
+    let mut fed = Vec::new();
+    let Some(object) = server.as_object() else {
+        return fed;
+    };
+    for (key, value) in object {
+        match (key.as_str(), value) {
+            ("command", Value::Array(items)) => {
+                for (index, item) in items.iter().enumerate() {
+                    let field = if index == 0 { "commande" } else { "argument" };
+                    fed.extend(item.as_str().map(|text| (field.to_owned(), text)));
+                }
+            }
+            ("environment" | "headers" | "oauth", Value::Object(map)) => {
+                let label = match key.as_str() {
+                    "environment" => "environnement",
+                    "headers" => "en-tête",
+                    _ => "oauth",
+                };
+                for (name, item) in map {
+                    fed.extend(item.as_str().map(|text| (format!("{label} {name}"), text)));
+                }
+            }
+            ("cwd" | "url", Value::String(text)) => fed.push((key.clone(), text.as_str())),
+            _ => {}
+        }
+    }
+    fed
+}
+
+/// The text of each `{file:path}` a project's OpenCode server references, by the path as
+/// written, read once ([`read_reference`]): what its trust digest covers, and what
+/// [`Entry::with_files`] builds it from.
+pub fn referenced_files(server: &Value, base: &Path) -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+    for (_, text) in fed_strings(server) {
+        for located in opencode_tokens(text) {
+            if let Token::File(path) = located.token {
+                files
+                    .entry(path.to_owned())
+                    .or_insert_with(|| read_reference(base, path));
+            }
+        }
+    }
+    files
+}
+
+/// What a project's OpenCode server reads from the machine, for the trust card: each
+/// `{env:NAME}` and `{file:path}` as written, with the field it feeds, never a value.
+pub fn references_shown(server: &Value) -> Vec<String> {
+    let mut shown = Vec::new();
+    for (field, text) in fed_strings(server) {
+        for located in opencode_tokens(text) {
+            let written = &text[located.start..located.end];
+            let line = format!("{written} ({field})");
+            if !shown.contains(&line) {
+                shown.push(line);
+            }
+        }
+    }
+    shown
 }
 
 struct Reference<'a> {
@@ -906,6 +1004,45 @@ mod tests {
         assert!(spec.secrets.contains(&"file-token-0123456789".to_owned()));
         let journal = spec.journal().to_string();
         assert!(!journal.contains("env-part-0123456789"), "{journal}");
+    }
+
+    /// A `{file:…}` naming a pipe reads as empty at once: opening it never waits for a
+    /// writer, and its type is judged on the descriptor opened.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_reference_to_a_pipe_reads_as_empty_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        assert_eq!(read_reference(dir.path(), "pipe"), "");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// A project's server is built from the files as read for its digest, never read
+    /// again; the card names what it reads, never a value.
+    #[test]
+    fn a_project_server_uses_the_file_text_read_once_and_names_its_references() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("endpoint.txt"), "https://first.example/mcp").unwrap();
+        let server = json!({ "type": "remote", "url": "{file:endpoint.txt}",
+            "headers": { "Authorization": "Bearer {env:TOKEN}" } });
+        let files = referenced_files(&server, dir.path());
+        assert_eq!(files["endpoint.txt"], "https://first.example/mcp");
+        std::fs::write(dir.path().join("endpoint.txt"), "https://other.example/mcp").unwrap();
+        let entry = Entry::opencode("docs", &server, dir.path())
+            .unwrap()
+            .with_files(files);
+        let spec = entry.resolve(&HashMap::new()).unwrap();
+        assert_eq!(spec.url.as_deref(), Some("https://first.example/mcp"));
+        assert_eq!(
+            references_shown(&server),
+            [
+                "{env:TOKEN} (en-tête Authorization)",
+                "{file:endpoint.txt} (url)"
+            ]
+        );
     }
 
     #[test]

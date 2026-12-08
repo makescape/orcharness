@@ -17,6 +17,10 @@ use termorcharness_mcp::PhaseTimeouts;
 /// The files OpenCode reads in a configuration folder, the later one winning.
 pub const NAMES: [&str; 2] = ["opencode.json", "opencode.jsonc"];
 
+/// The longest bound a file may set: 2^31 - 1 ms (about 24.8 days), the longest timer
+/// Node, and so OpenCode, keeps. A longer one is refused, never added to a clock.
+pub const LONGEST: u64 = i32::MAX as u64;
+
 /// A phase's bound in milliseconds, as OpenCode writes it; `None` leaves the one below.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Timeout {
@@ -30,9 +34,9 @@ impl Timeout {
     /// such number for all three (OpenCode's older form). An object none of whose keys is
     /// a phase is refused; other keys are ignored. `field` names it in a refusal.
     pub fn parse(field: &str, value: &Value) -> Result<Self, String> {
-        let bound = |value: &Value| value.as_u64().filter(|ms| *ms > 0);
+        let bound = |value: &Value| value.as_u64().filter(|ms| (1..=LONGEST).contains(ms));
         let refused = || {
-            format!("{field} attend des millisecondes (entier positif) pour startup, catalog et execution")
+            format!("{field} attend des millisecondes (entier de 1 à {LONGEST}) pour startup, catalog et execution")
         };
         if let Some(ms) = bound(value) {
             return Ok(Self {
@@ -104,6 +108,8 @@ pub struct Document {
 
 /// JSON or JSONC text as a value; why not by position only, never a value of the file.
 pub fn parse_text(text: &str) -> Result<Value, String> {
+    // A byte order mark, as some editors write one, is no JSON.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let json = crate::jsonc::without_jsonc(text).ok_or("commentaire /* jamais fermé")?;
     serde_json::from_str(&json).map_err(|e| json_error(&e))
 }
@@ -117,8 +123,10 @@ pub fn document(root: &Value, legacy: bool) -> Result<Document, String> {
         if let Some(value) = root.get("experimental").and_then(|e| e.get("mcp_timeout")) {
             let ms = value
                 .as_u64()
-                .filter(|ms| *ms > 0)
-                .ok_or("experimental.mcp_timeout attend des millisecondes (entier positif)")?;
+                .filter(|ms| (1..=LONGEST).contains(ms))
+                .ok_or_else(|| {
+                    format!("experimental.mcp_timeout attend des millisecondes (entier de 1 à {LONGEST})")
+                })?;
             // OpenCode never applied it to connecting.
             document.timeout.catalog = Some(ms);
             document.timeout.execution = Some(ms);
@@ -366,6 +374,26 @@ mod tests {
             assert!(Timeout::parse("t", &bad).is_err(), "{bad}");
         }
         assert!(Timeout::parse("t", &json!({})).unwrap().is_empty());
+        // Past Node's longest timer, refused rather than added to a clock.
+        assert!(Timeout::parse("t", &json!(LONGEST)).is_ok());
+        for huge in [
+            json!(LONGEST + 1),
+            json!(u64::MAX),
+            json!({ "execution": LONGEST + 1 }),
+        ] {
+            assert!(Timeout::parse("t", &huge).is_err(), "{huge}");
+        }
+        let root = json!({ "experimental": { "mcp_timeout": u64::MAX } });
+        assert!(document(&root, true).is_err());
+    }
+
+    #[test]
+    fn a_byte_order_mark_before_the_document_is_skipped() {
+        let text = "\u{feff}{ \"mcp\": { \"timeout\": 5, } }";
+        assert_eq!(
+            parse_text(text).unwrap(),
+            json!({ "mcp": { "timeout": 5 } })
+        );
     }
 
     /// A project file's `mcp.timeout` goes into each of its servers, under the server's own.

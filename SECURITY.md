@@ -250,7 +250,8 @@ untouched. Engine-owned delegation stays outside this RPC.
   form not handled such as encrypted or split by code) reaches the provider unmasked. Images are not read (no OCR). A
   value the model writes itself is journaled in clear. A value written in clear in an MCP configuration file stays
   there. A trusted project's OpenCode file can send its server the text of any file the user can read
-  (`{file:path}`), as a `${VAR}` sends a variable: project trust is the only gate.
+  (`{file:path}`), as a `${VAR}` sends a variable: project trust is the only gate. The trust card names each
+  variable and file a server reads, and the text of each referenced file is part of the trusted digest.
 
 ## Reporting a vulnerability
 

@@ -26,13 +26,14 @@ mod user;
 mod view;
 
 use super::fs::read_beneath;
-use super::trust::{mcp_server_digest, DeclarationKind};
+use super::trust::{mcp_server_digest, sha256, DeclarationKind};
 use super::{Harness, HarnessError, RulesFor, Task};
 use format::Entry;
 pub use opencode::global_files as opencode_mcp_files;
 pub(crate) use opencode::project_servers as opencode_project_servers;
 use opencode::Timeout;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use termorcharness_mcp::{Hub, ServerSpec, Timeouts};
@@ -127,12 +128,63 @@ fn project_server(root: &Path, source: &str, name: &str) -> Result<Value, String
         .ok_or_else(gone)
 }
 
-/// A project's server checked in the format of its file `source` under `root`.
-fn project_entry(root: &Path, source: &str, name: &str, server: &Value) -> Result<Entry, String> {
+/// The digest a project's server of `source` under `root` is trusted by. For one of
+/// OpenCode's, it covers the text of every `{file:…}` it references too, read once here
+/// and returned: the server is built from these same bytes ([`project_entry`]), so a
+/// referenced file changed after the user's approval asks again. `{env:NAME}` counts by
+/// its name only (it is in the declaration): a variable's value is a secret that may
+/// change (a token renewed), as `${VAR}` in `.mcp.json`.
+pub(crate) fn project_digest(
+    root: &Path,
+    source: &str,
+    server: &Value,
+) -> (String, Option<BTreeMap<String, String>>) {
+    if !OPENCODE_PROJECT_FILES.contains(&source) {
+        return (mcp_server_digest(server), None);
+    }
+    let base = root.join(source);
+    let files = format::referenced_files(server, base.parent().unwrap_or(root));
+    if files.is_empty() {
+        return (mcp_server_digest(server), Some(files));
+    }
+    let texts: BTreeMap<&String, String> = files
+        .iter()
+        .map(|(path, text)| (path, sha256(text.as_bytes())))
+        .collect();
+    let digest = mcp_server_digest(&json!({ "server": server, "files": texts }));
+    (digest, Some(files))
+}
+
+/// What the trust card says of a project's server: its command or URL (`summary`), then
+/// for one of OpenCode's each `{env:…}` and `{file:…}` it reads, by name, with its field.
+pub(crate) fn project_detail(source: &str, server: &Value, summary: String) -> String {
+    let read = match OPENCODE_PROJECT_FILES.contains(&source) {
+        true => format::references_shown(server),
+        false => Vec::new(),
+    };
+    match read.is_empty() {
+        true => summary,
+        false => format!("{summary} ; lit {}", read.join(", ")),
+    }
+}
+
+/// A project's server checked in the format of its file `source` under `root`; one of
+/// OpenCode's built from `files`, its referenced files as [`project_digest`] read them.
+fn project_entry(
+    root: &Path,
+    source: &str,
+    name: &str,
+    server: &Value,
+    files: Option<BTreeMap<String, String>>,
+) -> Result<Entry, String> {
     match OPENCODE_PROJECT_FILES.contains(&source) {
         true => {
             let base = root.join(source);
-            Entry::opencode(name, server, base.parent().unwrap_or(root))
+            let entry = Entry::opencode(name, server, base.parent().unwrap_or(root))?;
+            Ok(match files {
+                Some(files) => entry.with_files(files),
+                None => entry,
+            })
         }
         false => Entry::parse(name, server),
     }
@@ -264,8 +316,10 @@ impl Harness {
                 .iter()
                 .map(|d| {
                     let entry = match PROJECT_FILES.contains(&d.source.as_str()) {
-                        true => project_server(root, &d.source, &d.name)
-                            .and_then(|server| project_entry(root, &d.source, &d.name, &server)),
+                        true => project_server(root, &d.source, &d.name).and_then(|server| {
+                            let (_, files) = project_digest(root, &d.source, &server);
+                            project_entry(root, &d.source, &d.name, &server, files)
+                        }),
                         false => Err(format!(
                             "{} : soumis à ta confiance, mais termorcharness ne charge pas ce format (Codex)",
                             d.source
@@ -277,7 +331,14 @@ impl Harness {
                 .collect();
             projects.push((trust, read));
         }
-        let user_entries = level.servers.iter().filter_map(|d| d.entry.as_ref().ok());
+        // A server of a higher file replaces one of the same name whole, as a task and
+        // the probe see it: the listing shows the one they reach, never a shadowed one.
+        let mut effective: Vec<&Declared> = Vec::new();
+        for declared in &level.servers {
+            effective.retain(|kept| kept.name != declared.name);
+            effective.push(declared);
+        }
+        let user_entries = effective.iter().filter_map(|d| d.entry.as_ref().ok());
         let project_entries = projects
             .iter()
             .flat_map(|(_, read)| read.iter().filter_map(|(_, _, e, _)| e.as_ref().ok()));
@@ -286,8 +347,7 @@ impl Harness {
         let global = level.timeout;
         Ok(McpSettings {
             file: own,
-            servers: level
-                .servers
+            servers: effective
                 .iter()
                 .map(|d| {
                     let read = d.entry.as_ref().map_err(String::as_str);
@@ -497,8 +557,10 @@ impl Harness {
                 false => Err("format Codex : termorcharness ne le charge pas".to_owned()),
                 true => {
                     project_server(root, source, name).and_then(|server| {
-                        match mcp_server_digest(&server) == declared.sha256 {
-                            true => project_entry(root, source, name, &server),
+                        // The referenced files are read once, for the digest and the server.
+                        let (digest, files) = project_digest(root, source, &server);
+                        match digest == declared.sha256 {
+                            true => project_entry(root, source, name, &server, files),
                             false => Err("changé depuis la confiance de l'utilisateur".into()),
                         }
                     })

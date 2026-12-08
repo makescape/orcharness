@@ -108,7 +108,7 @@ impl Declarations {
         }
         for source in crate::harness::mcp_servers::OPENCODE_PROJECT_FILES {
             if let Some(text) = found.config(root, source) {
-                found.opencode(source, &text);
+                found.opencode(root, source, &text);
             }
         }
         if let Some(text) = found.config(root, CODEX_CONFIG) {
@@ -190,17 +190,23 @@ impl Declarations {
         }
     }
 
-    /// OpenCode's servers of `source`: what the loader reads again, digest for digest.
-    fn opencode(&mut self, source: &str, text: &str) {
-        match crate::harness::mcp_servers::opencode_project_servers(text) {
+    /// OpenCode's servers of `source` under `root`: what the loader reads again, digest
+    /// for digest, the text of the files they reference included; the card names each
+    /// variable and file they read.
+    fn opencode(&mut self, root: &Path, source: &str, text: &str) {
+        use crate::harness::mcp_servers::{
+            opencode_project_servers, project_detail, project_digest,
+        };
+        match opencode_project_servers(text) {
             Ok(servers) => {
                 for (name, server) in servers {
+                    let (sha256, _) = project_digest(root, source, &server);
                     self.items.push(Declaration {
                         kind: DeclarationKind::Mcp,
                         name,
                         source: source.to_owned(),
-                        sha256: mcp_server_digest(&server),
-                        detail: server_detail(&server),
+                        sha256,
+                        detail: project_detail(source, &server, server_detail(&server)),
                     });
                 }
             }
@@ -398,7 +404,8 @@ fn first_key(rest: &str) -> Option<String> {
 
 /// `command args…` of a local server (`command` and `args`, or OpenCode's `command`
 /// array), the URL of a remote one: never its environment or headers, where tokens
-/// live, and an argument that reads as a token is masked.
+/// live, an argument that reads as a token masked, and a URL's credentials
+/// (`user:password@`) masked by [`termorcharness_mcp::redact::url`] before it is cut.
 fn server_detail(server: &Value) -> String {
     let text = |key: &str| server.get(key).and_then(Value::as_str);
     let strings = |key: &str| {
@@ -420,7 +427,10 @@ fn server_detail(server: &Value) -> String {
         return cut(&termorcharness_mcp::redact::command(&argv, &[]).join(" "));
     }
     text("url")
-        .map(|url| cut(url.split(['?', '#']).next().unwrap_or(url)))
+        .map(|url| {
+            let address = url.split(['?', '#']).next().unwrap_or(url);
+            cut(&termorcharness_mcp::redact::url(address, &[]))
+        })
         .unwrap_or_default()
 }
 
