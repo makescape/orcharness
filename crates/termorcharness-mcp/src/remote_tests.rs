@@ -478,8 +478,53 @@ impl Memory {
     }
 }
 
+/// Holds the fake token endpoint's refresh until the test releases it: a test orders
+/// the writes of two changes of one credential instead of guessing a delay.
+#[derive(Default)]
+struct Gate {
+    /// (a refresh arrived, the test released it)
+    state: Mutex<(bool, bool)>,
+    changed: std::sync::Condvar,
+}
+
+impl Gate {
+    fn hold(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 = true;
+        self.changed.notify_all();
+        while !state.1 {
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+
+    fn arrived(&self) {
+        let state = self.state.lock().unwrap();
+        let (state, timeout) = self
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(5), |s| !s.0)
+            .unwrap();
+        assert!(state.0 && !timeout.timed_out(), "no refresh arrived");
+    }
+
+    fn release(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Polls `done` for 5 s at most.
+fn until(done: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if done() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("never happened");
+}
+
 /// How the fake authorization server behaves.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct As {
     /// Announces Client ID Metadata Documents and accepts `none`.
     document: bool,
@@ -492,6 +537,8 @@ struct As {
     /// The code exchange is refused with an `error` quoting what it was sent: the
     /// client's `secret`, the `code` or the `verifier`.
     echo_error: Option<&'static str>,
+    /// A rotating refresh waits for this gate instead of 200 ms.
+    gate: Option<Arc<Gate>>,
 }
 
 /// One fake origin holding a protected MCP server at `/mcp` (it takes the bearer
@@ -609,7 +656,10 @@ fn protected(auth: As, valid: Arc<Mutex<Vec<String>>>) -> (u16, Log) {
                         json!({ "error": "invalid_grant" }).to_string(),
                     ),
                     "refresh_token" if auth.rotate => {
-                        std::thread::sleep(Duration::from_millis(200));
+                        match &auth.gate {
+                            Some(gate) => gate.hold(),
+                            None => std::thread::sleep(Duration::from_millis(200)),
+                        }
                         let spent = form["refresh_token"].clone();
                         let mut used = rotated.lock().unwrap();
                         if used.contains(&spent) {
@@ -1363,17 +1413,6 @@ fn a_first_modern_call_without_listing_sends_its_param_headers() {
 
 // ---------- second review round (issue #136) ----------
 
-/// Waits until a fake server was asked for `path`.
-fn wait_for(log: &Log, path: &str) {
-    for _ in 0..500 {
-        if log.lock().unwrap().iter().any(|r| r.path() == path) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    panic!("{path} never asked");
-}
-
 /// A configured metadata document that repeats the issuer of `port`'s authorization
 /// server but names the token endpoint of `evil`: its URL.
 fn moved_token_endpoint(port: u16, evil: u16) -> String {
@@ -1437,15 +1476,18 @@ fn a_client_is_reused_only_with_its_whole_authority() {
     );
 }
 
-/// A logout while a refresh is on the network: the refresh ends first, then the logout
-/// removes the credential, which the refresh never stores again.
+/// A logout while a refresh is on the network: the refresh is held until the logout is
+/// known to wait for it, so it ends first; the logout then removes the credential, which
+/// the refresh never stores again.
 #[test]
 fn a_logout_during_a_refresh_leaves_no_credential() {
+    let gate = Arc::new(Gate::default());
     let auth = As {
         rotate: true,
+        gate: Some(gate.clone()),
         ..As::default()
     };
-    let (port, log) = protected(auth, Arc::default());
+    let (port, _) = protected(auth, Arc::default());
     let store = Arc::new(Memory::default());
     stored(&store, "docs", port, "access-old-0123456789", 5_000);
     let refreshing = {
@@ -1455,21 +1497,32 @@ fn a_logout_during_a_refresh_leaves_no_credential() {
             hub.tools(Some("docs"), &|| false)
         })
     };
-    wait_for(&log, "/as/token");
-    assert!(crate::oauth::logout(&*store, &spec("docs", port)).unwrap());
+    gate.arrived();
+    let reference = credential_reference(&spec("docs", port));
+    let logout = {
+        let store = store.clone();
+        std::thread::spawn(move || crate::oauth::logout(&*store, &spec("docs", port)))
+    };
+    // Waiting for the refresh's turn (a version without turns ends at once instead).
+    until(|| crate::oauth::waits(&reference) || logout.is_finished());
+    gate.release();
+    assert!(logout.join().unwrap().unwrap());
     let _ = refreshing.join().unwrap();
     assert_eq!(store.dump(), "{}");
 }
 
-/// A login completed while a refresh of the earlier credential is on the network is
-/// stored after it, never overwritten by it (both hold the same refresh token value).
+/// A login completed while a refresh of the earlier credential is on the network: the
+/// refresh is held until the login is known to wait for it, so the login is stored after
+/// it, never overwritten by it (both hold the same refresh token value).
 #[test]
 fn a_login_completed_during_a_refresh_is_kept() {
+    let gate = Arc::new(Gate::default());
     let auth = As {
         rotate: true,
+        gate: Some(gate.clone()),
         ..As::default()
     };
-    let (port, log) = protected(auth, Arc::default());
+    let (port, _) = protected(auth, Arc::default());
     let store = Arc::new(Memory::default());
     let server = spec("docs", port);
     stored(&store, "docs", port, "access-old-0123456789", 5_000);
@@ -1487,9 +1540,18 @@ fn a_login_completed_during_a_refresh_is_kept() {
             hub.tools(Some("docs"), &|| false)
         })
     };
-    wait_for(&log, "/as/token");
-    assert_eq!(browse(&login, None), "HTTP/1.1 200 OK");
-    assert_eq!(wait_done(&login), LoginState::Done);
+    gate.arrived();
+    let browsing = std::thread::spawn(move || {
+        let answer = browse(&login, None);
+        (answer, wait_done(&login))
+    });
+    // Waiting for the refresh's turn (a version without turns stores at once instead).
+    let reference = credential_reference(&server);
+    until(|| crate::oauth::waits(&reference) || browsing.is_finished());
+    gate.release();
+    let (answer, state) = browsing.join().unwrap();
+    assert_eq!(answer, "HTTP/1.1 200 OK");
+    assert_eq!(state, LoginState::Done);
     let _ = refreshing.join().unwrap();
     let dump = store.dump();
     assert!(
@@ -1572,4 +1634,44 @@ fn a_token_endpoint_echo_never_shows_the_login_s_secrets() {
             }
         }
     }
+}
+
+// ---------- third review round (issue #136) ----------
+
+/// A token endpoint answering a malformed status line that quotes a short code: neither
+/// the login's state nor the callback's page shows the code or the raw line.
+#[test]
+fn a_malformed_token_answer_never_shows_a_short_code() {
+    let (port, _) = protected(As::default(), Arc::default());
+    let raw = TcpListener::bind("127.0.0.1:0").unwrap();
+    let raw_port = raw.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for socket in raw.incoming() {
+            let Ok(mut socket) = socket else { break };
+            let _ = read(&socket);
+            let _ = socket.write_all(b"HTTP/1.1 nope code-1\r\n\r\n");
+        }
+    });
+    let mut server = spec("docs", port);
+    server.oauth = Some(OAuth::Client(OAuthClient {
+        client_id: Some("static-1".into()),
+        auth_server_metadata_url: Some(moved_token_endpoint(port, raw_port)),
+        ..OAuthClient::default()
+    }));
+    let (login, _) = Login::start(
+        &server,
+        Arc::new(Memory::default()),
+        Tls::default(),
+        LoginOptions::default(),
+    )
+    .unwrap();
+    let page = browse_answer(&login, None);
+    let state = format!("{:?}", wait_done(&login));
+    for shown in [&page, &state] {
+        assert!(
+            !shown.contains("code-1") && !shown.contains("nope"),
+            "{shown}"
+        );
+    }
+    assert!(state.contains("illisible"), "{state}");
 }

@@ -267,10 +267,10 @@ untouched. Engine-owned delegation stays outside this RPC.
   fetched for, a refresh refuses an authority that is not the credential's (its issuer, its token endpoint's origin,
   its configured metadata document): the refresh token and a client secret never go elsewhere. A registered client
   is reused only with the whole authority it was registered with (issuer, token endpoint origin, configured metadata
-  document). A login's code, verifier and client secret are masked in what it shows, and an authorization server's
-  error is shown only as a standard OAuth code. A persistent project grant covers only a server declared `oauth:
-  false`: one the vault may authenticate after a login asks again. A server declared with headers keeps sending
-  them; with `oauth: false` no credential is ever sent.
+  document). A login's code, verifier, `state` and client secret are masked in what it shows, whatever their length,
+  and an authorization server's error is shown only as a standard OAuth code. A persistent project grant covers only
+  a server declared `oauth: false`: one the vault may authenticate after a login asks again. A server declared with
+  headers keeps sending them; with `oauth: false` no credential is ever sent.
 
 ## Reporting a vulnerability
 

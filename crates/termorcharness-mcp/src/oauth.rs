@@ -88,9 +88,48 @@ impl Turn {
                     return Ok(Self(reference.to_owned()));
                 }
             }
+            #[cfg(test)]
+            let _waiting = Waiting::enter(reference);
             wait.pause(Duration::from_millis(20))?;
         }
     }
+}
+
+/// Who waits for a [`Turn`], so a test can hold an exchange until the other change is
+/// known to wait.
+#[cfg(test)]
+static WAITING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+struct Waiting(String);
+
+#[cfg(test)]
+impl Waiting {
+    fn enter(reference: &str) -> Self {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        waiting.push(reference.to_owned());
+        Self(reference.to_owned())
+    }
+}
+
+#[cfg(test)]
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = waiting.iter().position(|r| *r == self.0) {
+            waiting.remove(at);
+        }
+    }
+}
+
+/// Whether a change of `reference` waits for its turn.
+#[cfg(test)]
+pub(crate) fn waits(reference: &str) -> bool {
+    WAITING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|r| r == reference)
 }
 
 impl Drop for Turn {
@@ -625,6 +664,8 @@ fn token_request(
     let body = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(form.iter().map(|(k, v)| (*k, v.as_str())))
         .finish();
+    // A transport or parse error may quote the answer's bytes (an echoed code or secret):
+    // only a generic reason is shown.
     let fetched = fetch(
         &endpoint,
         "POST",
@@ -632,7 +673,11 @@ fn token_request(
         Some(body.into_bytes()),
         tls,
         wait,
-    )?;
+    )
+    .map_err(|e| match e {
+        Fail::Interrupted => Fail::Interrupted,
+        _ => Fail::Failed("token_endpoint : injoignable ou réponse HTTP illisible".into()),
+    })?;
     if fetched.status == 429 || fetched.status >= 500 {
         return Err(Fail::Failed(format!(
             "token_endpoint : HTTP {}",
@@ -1771,13 +1816,21 @@ fn finish(
         _ => pending.registered[0].clone(),
     };
     // What the exchange sends is masked in anything shown of it (the login's state, the
-    // callback page, the journal) before it is sent.
-    let masks = crate::redact::Masks::new(&[
-        code.to_owned(),
-        pending.verifier.clone(),
-        pending.client.client_secret.clone().unwrap_or_default(),
-    ]);
-    let shown = |text: String| masks.text(&text).into_owned();
+    // callback page, the journal) before it is sent: each exact value, however short (no
+    // length is set for a code), unlike the general masks.
+    let mut known: Vec<&str> = vec![
+        code,
+        &pending.verifier,
+        &pending.state,
+        pending.client.client_secret.as_deref().unwrap_or_default(),
+    ];
+    known.retain(|value| !value.is_empty());
+    known.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    let shown = |text: String| {
+        known
+            .iter()
+            .fold(text, |text, value| text.replace(value, crate::redact::MASK))
+    };
     let stop = || cancel.load(Ordering::SeqCst);
     let wait = Wait::new(STEP_TIMEOUT, &stop);
     let form = vec![
