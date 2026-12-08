@@ -38,7 +38,8 @@ const NETWORK_MACH_SERVICES: &[&str] = &[
     "com.apple.logd",
 ];
 
-/// The kernel and stdio MCP servers see only the processes of their own sandbox:
+/// The kernel sees only the processes of its own sandbox (and so would a profile with
+/// `Services::Network`, which none asks for since stdio MCP servers run unsandboxed):
 /// without it, a cell read the command line of every process of the user (a
 /// `--token`, an `Authorization` header passed to curl). `deny default` does not
 /// cover `process-info` (libproc's `proc_pidinfo`, `proc_pidpath`,

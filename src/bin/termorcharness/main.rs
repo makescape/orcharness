@@ -142,12 +142,12 @@ Options
                         aussi TERMORCHARNESS_FLAGS=nom=on,autre=off ; ordre : défaut < fichier < env < option)
   --toolchain <dossier> Dossier d'outils (ex. ~/.config/herd-lite/bin pour php) que le kernel peut lire et lancer,
                         ajouté à son PATH et journalisé ; refusé s'il ouvrirait le dossier personnel (répétable)
-  --mcp <nom>=<sse|http>:<URL> | <nom>=<stdio|stdio+net>:<tableau JSON>
+  --mcp <nom>=<sse|http>:<URL> | <nom>=stdio:<tableau JSON>
                         Serveur MCP de la tâche, joint par le harness et appelé depuis le kernel avec
                         termorcharness.mcp(...) ; chaque appel passe par la politique (répétable). URL en http:// ou
                         https:// (certificats du système). stdio : commande en tableau JSON de chaînes, ex.
-                        --mcp 'fs=stdio:[\"npx\",\"-y\",\"serveur\"]', lancée sous sandbox (son dossier dans les
-                        données, sans réseau ; stdio+net lui ouvre le réseau sortant) ; refusé sous Windows
+                        --mcp 'fs=stdio:[\"npx\",\"-y\",\"serveur\"]', lancée hors sandbox avec tes droits
+                        (ton environnement, dans le dossier de la tâche) ; refusé sous Windows
   --since <durée>       journal check : 30m, 24h, 7d ou all (défaut 24h)
   --task <id>           journal check : une seule tâche
   --json                journal check : rapport JSON ; journal transcript : NDJSON ; search : réponse ;

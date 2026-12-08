@@ -190,7 +190,8 @@ CLI directly. A bridge that is missing or does not start is an error that names 
 never a silent return to `claude -p`: `termorcharness` run from a build tree needs `TERMORCHARNESS_CLAUDE_SDK`. Not yet run on
 Windows, desktop Linux or an SSH machine; an SSH machine whose server predates the change keeps `claude -p`. Under the
 SDK no tool-call timeout is set on Claude Code's side (the CLI path passes one in `--mcp-config`): the kernel's cell
-timeout and the turn deadline, both in Rust, bound a call on either path. A stopped turn is drained on both paths the
+timeout and the turn deadline, both in Rust, bound a call on either path, except the time a cell waits on a host call
+(the cell's clock is paused): an MCP `tools/call` is bounded by its own 12 h, and by a stop. A stopped turn is drained on both paths the
 same way, until its own `result`, before the next prompt ([Stopping a turn](#stopping-a-turn)).
 
 ## History and resume
@@ -593,8 +594,8 @@ turn boundary.*
   (`kernel.jobs_noticed` is journaled before the reply is withheld): the command's status still shows its end when
   the model asks.
 - What is not the turn loop or the engine's receive loop does not hear of the stop, only of the interruption: a
-  coordinator in `wait`, a sub-agent, a web fetch, a turn in line for its engine's
-  place end or go on as `harness_interrupt` makes them today; the turn ends by the stopped path, with its checkpoint,
+  coordinator in `wait`, a sub-agent, a web fetch, an MCP call (`mcp.call`, `mcp.tools`, since 08/12/2026), a turn
+  in line for its engine's place end or go on as `harness_interrupt` makes them today; the turn ends by the stopped path, with its checkpoint,
   at the loop's next step after them.
 - The checkpoint is the stopped path's, which a turn reaches once its engine was asked. A turn stopped before that
   (in line for its engine's place, or while its engine is started again) ends as a turn that never began, as it does
@@ -714,8 +715,8 @@ result provided" (`agent-loop.ts`, `transform-messages.ts`). Unharnessed stops t
 - the kernel's start handshake (15 s); a reviewer's and the compaction summary's waits on their engine (their requests,
   30 s each, their receive loops until the turn timeout, which their model's activity extends) and a reviewer's cell
   (the cell timeout, 60 s);
-- calls nested in a cell: an MCP server request (`mcp_timeout`: the cell timeout, at most 300 s) and the secret
-  broker's service (30 s);
+- calls nested in a cell: the secret broker's service (30 s); an MCP call, by contrast, ends within 50 ms of the
+  interruption, its writes and the answers it posts to a server included ([MCP servers](mcp-servers.md));
 - Claude Code's web search start (its request timeout);
 - the direct API engine's stream, which can stay in `next` while frames come that make no step.
 

@@ -254,7 +254,13 @@ impl TurnHandler<'_> {
         })
     }
 
-    fn execute(&mut self, method: &str, params: &Value) -> Result<Reply, String> {
+    /// `stopped` ends the wait of an MCP call (a Stop, the task or daemon closing).
+    fn execute(
+        &mut self,
+        method: &str,
+        params: &Value,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Reply, String> {
         match method {
             "chat.say" => self.say(params),
             "env.info" => Ok(json!({
@@ -351,7 +357,7 @@ impl TurnHandler<'_> {
             "mcp.tools" => {
                 let hub = self.mcp.as_deref_mut().ok_or(NO_MCP)?;
                 let server = params.get("server").and_then(Value::as_str);
-                let listing = hub.tools(server);
+                let listing = hub.tools(server, stopped);
                 self.record_mcp_events();
                 Ok(listing?.into())
             }
@@ -366,7 +372,7 @@ impl TurnHandler<'_> {
                 let (server, tool) = (field("server")?, field("tool")?);
                 let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
                 let named = crate::taint::secret_files_in_value(&arguments);
-                let value = hub.call(server, tool, arguments);
+                let value = hub.call(server, tool, arguments, stopped);
                 self.record_mcp_events();
                 let mut value = value?;
                 self.attach_mcp_images(server, tool, &mut value);
@@ -487,6 +493,10 @@ impl ExecHandler for TurnHandler<'_> {
         interrupted: &dyn Fn() -> bool,
     ) -> Option<Result<Value, String>> {
         let reply = self.process_host_call(method, params, interrupted);
+        // A web call or a job wait cut by the interruption gets no reply: the cell is
+        // interrupted. An MCP call (`mcp.call`, `mcp.tools`) cut the same way
+        // (`termorcharness_mcp::Stop`) does get its reply, the interrupted error, so
+        // that the kernel and the journal say it was stopped, not failed.
         ((!super::is_web_method(method) && method != "rlm.job_wait") || !interrupted())
             .then_some(reply)
     }
@@ -499,6 +509,9 @@ impl TurnHandler<'_> {
         params: &Value,
         interrupted: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
+        // Whatever stops the cell stops its wait on an MCP server too, as for the web.
+        let control = self.turn_control;
+        let stopped = || interrupted() || control.interrupted() || control.stopped().is_some();
         // What the journal, the scan and the policy see of an image: never its bytes.
         let seen = match method {
             "command.once" => {
@@ -652,33 +665,44 @@ impl TurnHandler<'_> {
         } else if method == "mcp.call" {
             // From the server's own listing, never from the call. Only Auto uses it:
             // asking a server for it in another mode would start it for nothing.
-            let read_only = self.mode == PermissionMode::Auto
-                && match (self.mcp.as_deref_mut(), params["server"].as_str()) {
-                    (Some(hub), Some(server)) => params["tool"]
-                        .as_str()
-                        .is_some_and(|tool| hub.read_only(server, tool)),
-                    _ => false,
-                };
+            let read_only = match (self.mcp.as_deref_mut(), params["server"].as_str()) {
+                (Some(hub), Some(server)) if self.mode == PermissionMode::Auto => {
+                    match params["tool"].as_str() {
+                        Some(tool) => hub.read_only(server, tool, &stopped),
+                        None => Ok(false),
+                    }
+                }
+                _ => Ok(false),
+            };
             self.record_mcp_events();
-            let project_rule = (self.mode == PermissionMode::Ask
-                && self.taint.sources().is_empty())
-            .then(|| {
-                super::project_grants::candidate(
-                    self.placement,
-                    self.mcp.as_deref()?,
-                    &request.input,
-                )
-            })
-            .flatten();
-            self.harness.authorize_mcp_call(
-                &self.task_id,
-                self.turn,
-                self.mode,
-                self.taint.sources(),
-                request,
-                read_only,
-                project_rule,
-            )
+            match read_only {
+                // Stopped while the server was asked: the call ends here, before any
+                // card, which the Stop already refused.
+                Err(interrupted) => Ok(Decision::Deny {
+                    reason: interrupted,
+                }),
+                Ok(read_only) => {
+                    let project_rule = (self.mode == PermissionMode::Ask
+                        && self.taint.sources().is_empty())
+                    .then(|| {
+                        super::project_grants::candidate(
+                            self.placement,
+                            self.mcp.as_deref()?,
+                            &request.input,
+                        )
+                    })
+                    .flatten();
+                    self.harness.authorize_mcp_call(
+                        &self.task_id,
+                        self.turn,
+                        self.mode,
+                        self.taint.sources(),
+                        request,
+                        read_only,
+                        project_rule,
+                    )
+                }
+            }
         } else {
             self.harness.authorize(
                 &self.task_id,
@@ -712,12 +736,12 @@ impl TurnHandler<'_> {
                 self.rlm
                     .jobs
                     .wait(params, &|| interrupted() || control.stopped().is_some())
-                    .and_then(|()| self.execute(method, params))
+                    .and_then(|()| self.execute(method, params, &stopped))
             }
             Decision::Allow if super::is_web_method(method) => {
                 self.execute_web(method, params, interrupted, &mut answer_excerpt)
             }
-            Decision::Allow => self.execute(method, params),
+            Decision::Allow => self.execute(method, params, &stopped),
         };
         if let Ok(reply) = &mut result {
             for source in result_taint(method, &reply.value, self.secrets.values()) {
@@ -767,6 +791,11 @@ impl TurnHandler<'_> {
                 let mut payload = json!({ "method": method, "ok": false, "error": error });
                 if let Some(excerpt) = answer_excerpt {
                     payload["answerExcerpt"] = json!(excerpt);
+                }
+                // Told apart from a failure by the stop itself, never by the text,
+                // which a server writes in part.
+                if method.starts_with("mcp.") && stopped() {
+                    payload["interrupted"] = json!(true);
                 }
                 payload
             }

@@ -17,20 +17,6 @@ impl Approver for Allow {
     }
 }
 
-/// The kernel finds the hint at the end of an MCP error by its exact text: the same
-/// in both crates, written in the kernel as a JSON string is (a valid Python literal).
-#[test]
-fn the_kernel_script_holds_the_sandbox_hint_of_the_hub() {
-    let line = format!(
-        "\nMCP_SANDBOX_HINT = {}\n",
-        serde_json::json!(termorcharness_mcp::SANDBOX_HINT)
-    );
-    assert!(
-        termorcharness_kernel::KERNEL_SOURCE.contains(&line),
-        "{line}"
-    );
-}
-
 fn runnable() -> bool {
     termorcharness_sandbox::backend().is_some() && termorcharness_kernel::find_python().is_some()
 }
@@ -534,11 +520,11 @@ fn echo_declaration(port: u16) -> Value {
 fn an_echoed_token_is_masked_in_results_errors_and_tool_lists() {
     let entry = Entry::parse("echo", &echo_declaration(echo_server())).unwrap();
     let values = std::collections::HashMap::from([("TOKEN".to_owned(), SECRET.to_owned())]);
-    let mut hub = Hub::new(
-        vec![entry.resolve(&values).unwrap()],
-        Duration::from_secs(10),
-    );
-    let result = hub.call("echo", "echo", json!({})).unwrap().to_string();
+    let mut hub = Hub::new(vec![entry.resolve(&values).unwrap()], Timeouts::default());
+    let result = hub
+        .call("echo", "echo", json!({}), &|| false)
+        .unwrap()
+        .to_string();
     assert!(
         result.contains("isError") && result.contains("token"),
         "{result}"
@@ -547,13 +533,13 @@ fn an_echoed_token_is_masked_in_results_errors_and_tool_lists() {
         !result.contains(LITERAL) && !result.contains(SECRET),
         "{result}"
     );
-    let error = hub.call("echo", "boom", json!({})).unwrap_err();
+    let error = hub.call("echo", "boom", json!({}), &|| false).unwrap_err();
     assert!(error.contains("500"), "{error}");
     assert!(
         !error.contains(LITERAL) && !error.contains(SECRET),
         "{error}"
     );
-    let tools = hub.tools(Some("echo")).unwrap().to_string();
+    let tools = hub.tools(Some("echo"), &|| false).unwrap().to_string();
     assert!(tools.contains("\"production_status\""), "{tools}");
     assert!(
         !tools.contains(LITERAL) && !tools.contains(SECRET),
@@ -795,145 +781,55 @@ fn a_tool_is_read_only_only_when_its_server_lists_it_so() {
     let url = format!("http://127.0.0.1:{}/mcp", annotated_server());
     let entry = Entry::parse("ro", &json!({ "url": url })).unwrap();
     let values = std::collections::HashMap::new();
-    let mut hub = Hub::new(
-        vec![entry.resolve(&values).unwrap()],
-        Duration::from_secs(10),
-    );
-    assert!(hub.read_only("ro", "reads"));
+    let mut hub = Hub::new(vec![entry.resolve(&values).unwrap()], Timeouts::default());
+    assert!(hub.read_only("ro", "reads", &|| false).unwrap());
     for tool in ["writes", "claims", "absent"] {
-        assert!(!hub.read_only("ro", tool), "{tool}");
+        assert!(!hub.read_only("ro", tool, &|| false).unwrap(), "{tool}");
     }
-    assert!(!hub.read_only("other", "reads"));
+    assert!(!hub.read_only("other", "reads", &|| false).unwrap());
 }
 
-/// A stdio server declared with `"termorcharness": {"unsandboxed": true}`.
-fn unsandboxed_server() -> Value {
-    json!({ "command": "/bin/true", "termorcharness": { "unsandboxed": true } })
-}
-
-/// The user's own `mcp.json` starts a server outside the sandbox, and says so in the
-/// window and the journal; a server without the field stays sandboxed.
+/// A stdio server of a task works in the task's folder; checked from the window, in
+/// the user's home. Either way it gets its declared variables.
+#[cfg(unix)]
 #[test]
-fn the_user_s_file_alone_unsandboxes_a_stdio_server() {
+fn a_stdio_server_works_in_the_task_folder_and_a_probe_in_the_home() {
     if !runnable() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    let said = dir.path().join("said");
+    let script = format!(
+        "printf '%s|%s' \"$(pwd -P)\" \"$PROBE\" > '{}'",
+        said.display()
+    );
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(
         data.join("mcp.json"),
-        json!({ "mcpServers": {
-            "ghost": unsandboxed_server(),
-            "plain": { "command": "/bin/true" },
-        }})
+        json!({ "mcpServers": { "where": {
+            "command": "/bin/sh", "args": ["-c", script], "env": { "PROBE": "given" },
+        }}})
         .to_string(),
     )
     .unwrap();
     let harness = harness(&data);
-    let mut task = harness
-        .create_task(&repo, "mcp-unsandboxed", "HEAD")
-        .unwrap();
+    let mut task = harness.create_task(&repo, "mcp-cwd", "HEAD").unwrap();
     assert!(harness.attach_mcp(&mut task).unwrap());
-    let servers = task.mcp.as_ref().unwrap().servers();
-    let granted = |name: &str| servers.iter().find(|s| s.name == name).unwrap().unsandboxed;
-    assert!(granted("ghost"));
-    assert!(!granted("plain"));
-
-    let settings = harness.mcp_settings(&[]).unwrap();
-    let shown = |name: &str| {
-        settings
-            .servers
-            .iter()
-            .find(|s| s.name == name)
-            .unwrap()
-            .unsandboxed
-    };
-    assert!(shown("ghost") && !shown("plain"));
-    let events = harness.journal().task_events("mcp-unsandboxed").unwrap();
-    let listed = &events
-        .iter()
-        .find(|e| e.kind == "mcp.servers")
+    // The server says where it runs and exits: the listing fails, the file stays.
+    assert!(task
+        .mcp
+        .as_mut()
         .unwrap()
-        .payload;
-    let journaled = listed["servers"].as_array().unwrap();
-    let entry = |name: &str| journaled.iter().find(|s| s["name"] == name).unwrap();
-    assert_eq!(entry("ghost")["unsandboxed"], json!(true));
-    assert!(entry("plain").get("unsandboxed").is_none());
+        .tools(Some("where"), &|| false)
+        .is_err());
+    let folder = termorcharness_platform::canonicalize(&task.worktree.path).unwrap();
+    let read = || std::fs::read_to_string(&said).unwrap();
+    assert_eq!(read(), format!("{}|given", folder.display()));
     harness.close_task(task).unwrap();
-}
 
-/// A trusted project, the agent's own file, the window and an orchestration package
-/// cannot unsandbox a server: each declaration is refused, with its reason.
-#[test]
-fn no_other_source_unsandboxes_a_stdio_server() {
-    if !runnable() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
-    std::fs::write(
-        repo.join(".mcp.json"),
-        json!({ "mcpServers": { "proj": unsandboxed_server() } }).to_string(),
-    )
-    .unwrap();
-    git(&repo, &["commit", "-q", "-am", "unsandboxed"]);
-    let claude = dir.path().join("home/.claude.json");
-    std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
-    std::fs::write(
-        &claude,
-        json!({ "mcpServers": { "nat": unsandboxed_server() } }).to_string(),
-    )
-    .unwrap();
-    let codex = dir.path().join("codex/config.toml");
-    std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
-    std::fs::write(
-        &codex,
-        "[mcp_servers.cdx]\ncommand = \"/bin/true\"\ntermorcharness = { unsandboxed = true }\n",
-    )
-    .unwrap();
-    let mut config = HarnessConfig::new(&data);
-    config.declared_mcp = true;
-    config.native_mcp = vec![
-        NativeMcp {
-            engine: RulesFor::Claude,
-            file: claude,
-        },
-        NativeMcp {
-            engine: RulesFor::Codex,
-            file: codex,
-        },
-    ];
-    let harness = Harness::open(config, Arc::new(Allow), Arc::new(NullSink)).unwrap();
-
-    let refused = "ne s'accorde que dans le mcp.json de l'utilisateur";
-    let added = harness.add_mcp_server("win", &unsandboxed_server());
-    assert!(added.unwrap_err().to_string().contains(refused));
-    let package = json!({ "mcpServers": { "pkg": unsandboxed_server() } }).to_string();
-    assert!(parse_system(&package).unwrap_err().contains(refused));
-
-    let mut task = harness.create_task(&repo, "mcp-refused", "HEAD").unwrap();
-    task.set_engine("claude");
-    assert_eq!(harness.settle_trust(&mut task).unwrap(), Settled::Trusted);
-    assert!(!harness.attach_mcp(&mut task).unwrap());
-    task.set_engine("codex");
-    assert!(!harness.refresh_mcp(&mut task).unwrap());
-    let events = harness.journal().task_events("mcp-refused").unwrap();
-    let mut skipped: Vec<(String, bool)> = events
-        .iter()
-        .filter(|e| e.kind == "mcp.servers")
-        .flat_map(|e| e.payload["skipped"].as_array().unwrap().clone())
-        .map(|s| {
-            let reason = s["reason"].as_str().unwrap();
-            (
-                s["name"].as_str().unwrap().to_owned(),
-                reason.contains(refused),
-            )
-        })
-        .collect();
-    skipped.sort();
-    skipped.dedup();
-    let expected = [("cdx", true), ("nat", true), ("proj", true)];
-    assert_eq!(skipped, expected.map(|(name, ok)| (name.to_owned(), ok)));
-    harness.close_task(task).unwrap();
+    assert!(harness.probe_mcp_server("where").unwrap().error.is_some());
+    let home = termorcharness_platform::home_dir().unwrap();
+    let home = termorcharness_platform::canonicalize(&home).unwrap();
+    assert_eq!(read(), format!("{}|given", home.display()));
 }

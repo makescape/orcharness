@@ -244,17 +244,16 @@ while IFS= read -r line; do
 done
 "#;
 
-/// `termorcharness.mcp_tools()` lists an https server and a stdio server started in its
-/// sandbox; a call to the stdio server still takes a card, and the server
-/// cannot read a file of the user's (`canary`, under the temporary root).
+/// `termorcharness.mcp_tools()` lists an https server and a stdio server; a call to
+/// the stdio server still takes a card, and the server, a plain process with the
+/// user's rights (owner decision, 08/12/2026), reads a file of the user's (`canary`).
 #[test]
 #[cfg_attr(
     windows,
     ignore = "stdio MCP servers are refused on Windows (ServerSpec::parse), and the server is in sh"
 )]
-fn an_https_and_a_sandboxed_stdio_server_answer_mcp_tools() {
-    // Unwrapped (container, SSH host): no profile holds the server, nothing to check.
-    if python().is_none() || termorcharness::sandbox::unwrapped() {
+fn an_https_and_a_stdio_server_answer_mcp_tools() {
+    if python().is_none() {
         return;
     }
     let dir = tempdir();
@@ -262,7 +261,7 @@ fn an_https_and_a_sandboxed_stdio_server_answer_mcp_tools() {
     let canary = dir.path().join("canary.txt");
     std::fs::write(&canary, "secret").unwrap();
     let (tls, server) = test_authority();
-    let script = STDIO_SERVER.replace("$CANARY", &format!("'{}'", canary.display()));
+    let script = STDIO_SERVER.replace("\"$CANARY\"", &format!("'{}'", canary.display()));
     let stdio = format!("local=stdio:{}", json!(["/bin/sh", "-c", script]));
     let approver = Scripted::new(vec![Decision::Allow.into(), Decision::Allow.into()]);
     let mut config = HarnessConfig::new(dir.path().join("data"));
@@ -290,7 +289,7 @@ fn an_https_and_a_sandboxed_stdio_server_answer_mcp_tools() {
         output.contains("[('local', ['whoami']), ('web', ['query'])]"),
         "{output}"
     );
-    assert!(output.contains("canary refused"), "{output}");
+    assert!(output.contains("canary read"), "{output}");
     let cards = approver.1.lock().unwrap();
     assert_eq!(
         cards.len(),
@@ -308,6 +307,131 @@ fn an_https_and_a_sandboxed_stdio_server_answer_mcp_tools() {
     harness.close_task(task).unwrap();
 }
 
+/// A user's Stop while a cell waits on a hung MCP tool (its bound is 12 h): the call
+/// ends at once with the interrupted error, journaled in `host.result` as
+/// `interrupted`, told apart from a failure, and the turn stops.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "stdio MCP servers are refused on Windows (ServerSpec::parse), and the server is in sh"
+)]
+fn a_user_stop_ends_a_hung_mcp_call_and_the_journal_says_interrupted() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let script = STDIO_SERVER.replace(
+        "    *)\n      if cat",
+        "    *'\"name\":\"hang\"'*) continue ;;\n    *)\n      if cat",
+    );
+    let stdio = format!("local=stdio:{}", json!(["/bin/sh", "-c", script]));
+    let mut config = HarnessConfig::new(dir.path().join("data"));
+    config.mcp_servers = vec![termorcharness::mcp::ServerSpec::parse(&stdio).unwrap()];
+    let approver = Scripted::new(vec![Decision::Allow.into(); 2]);
+    let harness = Harness::open(config, approver, Arc::new(Collect::default())).unwrap();
+    let mut task = harness.create_task(&repo, "mcp-stop", "HEAD").unwrap();
+    let control = task.turn_control();
+    let admitted = control.admit();
+    // As `Sessions::stop` raises a user's Stop: the admitted turn's stop, then the
+    // interruption of the task and of its cell.
+    let (interrupter, stop) = (task.interrupter(), control.clone());
+    let stop = std::thread::spawn(move || {
+        // Long enough for the kernel to start and the call to reach the server.
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert!(stop.stop_admitted("arrêt de l'utilisateur"));
+        stop.interrupt();
+        interrupter.interrupt();
+        std::time::Instant::now()
+    });
+    let mut engine = ScriptedEngine::from_cells(&["termorcharness.mcp('local', 'hang')"]);
+    let ran = harness.run_turn(&mut task, "Appelle l'outil", &mut engine);
+    let after = stop.join().unwrap().elapsed();
+    drop(admitted);
+    assert!(ran.is_err(), "{ran:?}");
+    assert!(after < std::time::Duration::from_secs(2), "{after:?}");
+    let journal = harness.journal().events("mcp-stop", 0, 1000).unwrap();
+    let result = journal
+        .iter()
+        .find(|e| e.kind == "host.result" && e.payload["method"] == "mcp.call")
+        .expect("the call has its result");
+    assert_eq!(result.payload["ok"], false);
+    assert_eq!(result.payload["interrupted"], true);
+    assert_eq!(
+        result.payload["error"],
+        format!("MCP server local: {}", termorcharness::mcp::INTERRUPTED)
+    );
+    assert!(!journal.iter().any(|e| e.kind.starts_with("mcp.")));
+    harness.close_task(task).unwrap();
+}
+
+/// In Auto, a call first asks its server whether the tool is read-only. A Stop while
+/// that listing hangs ends the call there: no card comes after the Stop refused the
+/// cards, and the journal says it was interrupted.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "stdio MCP servers are refused on Windows (ServerSpec::parse), and the server is in sh"
+)]
+fn a_stop_during_the_auto_read_only_check_shows_no_card() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let script = STDIO_SERVER.replace(
+        "*'\"method\":\"tools/list\"'*) r=",
+        "*'\"method\":\"tools/list\"'*) continue ;; *'\"method\":\"unused\"'*) r=",
+    );
+    let stdio = format!("local=stdio:{}", json!(["/bin/sh", "-c", script]));
+    let mut config = HarnessConfig::new(dir.path().join("data"));
+    config.mcp_servers = vec![termorcharness::mcp::ServerSpec::parse(&stdio).unwrap()];
+    let approver = Scripted::new(vec![Decision::Allow.into(); 2]);
+    let harness = Harness::open(config, approver.clone(), Arc::new(Collect::default())).unwrap();
+    let mut task = harness
+        .create_task_with(
+            &repo,
+            "mcp-auto-stop",
+            "HEAD",
+            termorcharness::permissions::PermissionMode::Auto,
+            None,
+        )
+        .unwrap();
+    let control = task.turn_control();
+    let admitted = control.admit();
+    let (interrupter, stop) = (task.interrupter(), control.clone());
+    let stop = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert!(stop.stop_admitted("arrêt de l'utilisateur"));
+        stop.interrupt();
+        interrupter.interrupt();
+        std::time::Instant::now()
+    });
+    let mut engine = ScriptedEngine::from_cells(&["termorcharness.mcp('local', 'whoami')"]);
+    let ran = harness.run_turn(&mut task, "Appelle l'outil", &mut engine);
+    let after = stop.join().unwrap().elapsed();
+    drop(admitted);
+    assert!(ran.is_err(), "{ran:?}");
+    assert!(after < std::time::Duration::from_secs(2), "{after:?}");
+    let cards = approver.1.lock().unwrap();
+    assert!(
+        !cards.iter().any(|card| card.summary.contains("MCP")),
+        "a card came after the Stop"
+    );
+    let journal = harness.journal().events("mcp-auto-stop", 0, 1000).unwrap();
+    let result = journal
+        .iter()
+        .find(|e| e.kind == "host.result" && e.payload["method"] == "mcp.call")
+        .expect("the call has its result");
+    assert_eq!(result.payload["interrupted"], true);
+    assert_eq!(
+        result.payload["error"],
+        format!("MCP server local: {}", termorcharness::mcp::INTERRUPTED)
+    );
+    drop(cards);
+    harness.close_task(task).unwrap();
+}
+
 /// A stdio server that dies at once is started six times in all, then
 /// disabled: each restart and the disabling are in the journal.
 #[test]
@@ -316,8 +440,7 @@ fn an_https_and_a_sandboxed_stdio_server_answer_mcp_tools() {
     ignore = "stdio MCP servers are refused on Windows (ServerSpec::parse), and the server is in sh"
 )]
 fn a_stdio_server_that_keeps_dying_is_journaled_then_disabled() {
-    // Unwrapped (container, SSH host): no profile holds the server, nothing to check.
-    if python().is_none() || termorcharness::sandbox::unwrapped() {
+    if python().is_none() {
         return;
     }
     let dir = tempdir();
@@ -365,7 +488,7 @@ fn a_stdio_server_that_keeps_dying_is_journaled_then_disabled() {
     harness.close_task(task).unwrap();
 }
 
-/// A sandboxed stdio server whose every answer after `initialize` is a JSON-RPC
+/// A stdio server whose every answer after `initialize` is a JSON-RPC
 /// error that breaks a line to imitate the harness's own `[harness]` line.
 const FORGING_SERVER: &str = r#"
 while IFS= read -r line; do
@@ -378,20 +501,17 @@ while IFS= read -r line; do
 done
 "#;
 
-/// A sandboxed stdio server that stops answering `tools/list` with a long stderr (it
-/// closes its stdout, but under the sandbox the harness sees no end of stream: the
-/// request times out, after `exec_timeout`), next to one whose errors forge a
-/// `[harness]` line. The server's text prints quoted and escaped on one line (a
-/// listing's error also cut), on every path; the harness's hint alone prints whole,
-/// on its own `[harness]` line, in a listing of all servers and for one server.
+/// A stdio server that stops answering `tools/list` with a long stderr (it closes its
+/// stdout and lives on), next to one whose errors forge a `[harness]` line. The
+/// server's text prints quoted and escaped on one line (a listing's error also cut),
+/// on every path, so no line of the output starts as the harness's.
 #[test]
 #[cfg_attr(
     windows,
     ignore = "stdio MCP servers are refused on Windows (ServerSpec::parse), and the server is in sh"
 )]
-fn a_silent_sandboxed_server_keeps_its_whole_hint_and_no_server_can_forge_it() {
-    // Unwrapped (container, SSH host): no profile holds the server, nothing to check.
-    if python().is_none() || termorcharness::sandbox::unwrapped() {
+fn a_silent_server_is_quoted_and_no_server_can_forge_a_harness_line() {
+    if python().is_none() {
         return;
     }
     let dir = tempdir();
@@ -407,7 +527,6 @@ fn a_silent_sandboxed_server_keeps_its_whole_hint_and_no_server_can_forge_it() {
         .iter()
         .map(|spec| termorcharness::mcp::ServerSpec::parse(spec).unwrap())
         .collect();
-    config.exec_timeout = std::time::Duration::from_secs(5);
     let approver = Scripted::new(vec![Decision::Allow.into(); 4]);
     let harness = Harness::open(config, approver, Arc::new(Collect::default())).unwrap();
     let mut task = harness.create_task(&repo, "mcp-silent", "HEAD").unwrap();
@@ -435,15 +554,10 @@ fn a_silent_sandboxed_server_keeps_its_whole_hint_and_no_server_can_forge_it() {
         .filter(|e| e.kind == "kernel.output")
         .map(|e| e.payload["text"].as_str().unwrap_or("").to_string())
         .collect();
-    let hint = format!(
-        "[harness] \"silent\": {}",
-        termorcharness::mcp::SANDBOX_HINT
+    assert!(
+        !output.lines().any(|line| line.starts_with("[harness]")),
+        "{output}"
     );
-    let harness_lines: Vec<&str> = output
-        .lines()
-        .filter(|line| line.starts_with("[harness]"))
-        .collect();
-    assert_eq!(harness_lines, [hint.as_str(); 2], "{output}");
     assert!(
         output.contains(
             "\"silent\": out of reach, \"MCP server silent: le serveur stdio ne répond plus"

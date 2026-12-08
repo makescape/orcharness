@@ -181,15 +181,6 @@ pub(super) static PLACEMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Under the data directory: one folder per task kernel whose variables are kept (gap 14).
 const KERNEL_STATE_DIR: &str = "kernel-state";
 
-/// What `task.created` says of a new task beyond its folder.
-/// Longest wait for one MCP request (connection, answer).
-const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// A request never outlives the cell that made it.
-pub(super) fn mcp_timeout(config: &super::HarnessConfig) -> Duration {
-    config.exec_timeout.min(MCP_REQUEST_TIMEOUT)
-}
-
 /// Who a task runs as, journaled in `task.created`: the engine account, for an engine
 /// with several, and the provider instance (`docs/agents/provider-instances.md`). termorcharness
 /// knows no engine here: the host names both, the instance as an opaque id. `None`
@@ -1492,6 +1483,8 @@ impl Harness {
             })
             .flatten();
         let search = self.search_for(&worktree, common_dir, task_id);
+        let mcp = (!self.config.mcp_servers.is_empty())
+            .then(|| self.hub(self.config.mcp_servers.clone(), Some(worktree.path.clone())));
         let mut task = Task {
             runtime: super::RuntimeOptions::from_flags(&self.config.flags),
             id: task_id.into(),
@@ -1506,8 +1499,7 @@ impl Harness {
             note: None,
             search,
             last_tree: None,
-            mcp: (!self.config.mcp_servers.is_empty())
-                .then(|| self.hub(self.config.mcp_servers.clone(), mcp_timeout(&self.config))),
+            mcp,
             agents: None,
             agents_stop: Arc::default(),
             turn_control: TurnControl::default(),

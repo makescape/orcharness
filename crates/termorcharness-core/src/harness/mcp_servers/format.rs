@@ -3,12 +3,11 @@
 //!
 //! - stdio: `command`, `args` (strings), `env` (strings); `"type": "stdio"` optional;
 //! - remote: `url`, `type` (`http`, the default, `streamable-http` or `sse`), `headers`;
-//! - `disabled: true` turns a server off (the user's file);
-//! - `"termorcharness": {"network": true}` gives a stdio server outbound network: termorcharness's own
-//!   key, which other clients ignore. Without it, a stdio server has none.
-//! - `"termorcharness": {"unsandboxed": true}` starts a stdio server outside the sandbox,
-//!   with the user's own environment: read from the user's `mcp.json` only
-//!   ([`Entry::parse_user`]); any other source declaring it is refused.
+//! - `disabled: true` turns a server off (the user's file).
+//!
+//! Other keys are ignored, as other clients ignore those they do not know: the
+//! `termorcharness` key (`network`, `unsandboxed`) went with the stdio sandbox
+//! (owner decision, 08/12/2026), and a file that still holds it reads as if it did not.
 //!
 //! Any string may hold `${VAR}` or `${VAR:-default}`, resolved on the machine of the
 //! session when the task opens; a value that came from a variable is a secret.
@@ -22,8 +21,6 @@ pub enum Kind {
         command: String,
         args: Vec<String>,
         env: Vec<(String, String)>,
-        network: bool,
-        unsandboxed: bool,
     },
     Remote {
         transport: TransportKind,
@@ -74,19 +71,7 @@ fn pairs(name: &str, key: &str, value: Option<&Value>) -> Result<Vec<(String, St
 
 impl Entry {
     /// `server`, one value of `mcpServers`, checked; nothing resolved, nothing run.
-    /// A server asking to run outside the sandbox is refused: only the user's own
-    /// file grants it ([`Entry::parse_user`]).
     pub fn parse(name: &str, server: &Value) -> Result<Self, String> {
-        Self::read(name, server, false)
-    }
-
-    /// A server of the user's `mcp.json`, the one source that may start it outside the
-    /// sandbox (`"termorcharness": {"unsandboxed": true}`).
-    pub fn parse_user(name: &str, server: &Value) -> Result<Self, String> {
-        Self::read(name, server, true)
-    }
-
-    fn read(name: &str, server: &Value, user: bool) -> Result<Self, String> {
         if !termorcharness_mcp::valid_name(name) {
             return Err("nom de serveur invalide (lettres, chiffres, - et _, 64 au plus)".into());
         }
@@ -94,16 +79,6 @@ impl Entry {
             .as_object()
             .ok_or_else(|| format!("{name} : un objet est attendu"))?;
         let text = |key: &str| object.get(key).and_then(Value::as_str);
-        let unsandboxed = object
-            .get("termorcharness")
-            .and_then(|e| e.get("unsandboxed"))
-            .and_then(Value::as_bool)
-            == Some(true);
-        if unsandboxed && !user {
-            return Err(format!(
-                "{name} : termorcharness.unsandboxed (hors bac à sable) ne s'accorde que dans le mcp.json de l'utilisateur, écrit par lui-même"
-            ));
-        }
         let disabled = object.get("disabled").and_then(Value::as_bool) == Some(true);
         let declared_type = text("type");
         let kind = if let Some(command) = text("command") {
@@ -113,17 +88,10 @@ impl Entry {
             if command.trim().is_empty() {
                 return Err(format!("{name} : commande vide"));
             }
-            let network = object
-                .get("termorcharness")
-                .and_then(|e| e.get("network"))
-                .and_then(Value::as_bool)
-                == Some(true);
             Kind::Stdio {
                 command: command.to_owned(),
                 args: strings(name, "args", object.get("args"))?,
                 env: pairs(name, "env", object.get("env"))?,
-                network,
-                unsandboxed,
             }
         } else if let Some(url) = text("url") {
             let transport = match declared_type.unwrap_or("http") {
@@ -201,13 +169,7 @@ impl Entry {
         let mut expand =
             |field: &str, text: &str| expand(&self.name, field, text, found, &mut secrets);
         let mut spec = match &self.kind {
-            Kind::Stdio {
-                command,
-                args,
-                env,
-                network,
-                unsandboxed,
-            } => {
+            Kind::Stdio { command, args, env } => {
                 let mut argv = vec![expand("command", command)?];
                 for arg in args {
                     argv.push(expand("args", arg)?);
@@ -216,9 +178,7 @@ impl Entry {
                     .iter()
                     .map(|(k, v)| Ok((k.clone(), expand("env", v)?)))
                     .collect::<Result<Vec<_>, String>>()?;
-                let mut spec = ServerSpec::stdio(&self.name, argv, *network)?.with_env(env)?;
-                spec.unsandboxed = *unsandboxed;
-                spec
+                ServerSpec::stdio(&self.name, argv)?.with_env(env)?
             }
             Kind::Remote {
                 transport,
@@ -279,20 +239,6 @@ impl Entry {
                 redact::url(url, &[]),
             ),
         }
-    }
-
-    pub fn network(&self) -> bool {
-        matches!(self.kind, Kind::Stdio { network: true, .. })
-    }
-
-    pub fn unsandboxed(&self) -> bool {
-        matches!(
-            self.kind,
-            Kind::Stdio {
-                unsandboxed: true,
-                ..
-            }
-        )
     }
 
     /// Names of its headers (remote) or variables (stdio), never their values.
@@ -421,13 +367,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stdio.variables(), ["GH"]);
-        assert!(!stdio.network());
-        let net = Entry::parse(
-            "fetch",
-            &json!({ "type": "stdio", "command": "uvx", "termorcharness": { "network": true } }),
-        )
-        .unwrap();
-        assert!(net.network());
         let remote = Entry::parse(
             "api",
             &json!({ "type": "sse", "url": "https://h/sse", "headers": { "Authorization": "Bearer ${T:-none}" } }),
@@ -456,6 +395,28 @@ mod tests {
             assert!(Entry::parse("x", &bad).is_err(), "{bad}");
         }
         assert!(Entry::parse("a b", &json!({ "command": "x" })).is_err());
+    }
+
+    /// A declaration written for the stdio sandbox (`network`, `unsandboxed`) reads as
+    /// one without them, from any source, as any key the format does not know.
+    #[cfg(unix)]
+    #[test]
+    fn the_keys_of_the_removed_sandbox_are_ignored() {
+        let old =
+            json!({ "command": "srv", "termorcharness": { "network": true, "unsandboxed": true } });
+        let plain = json!({ "command": "srv" });
+        let read = |server: &Value| {
+            let entry = Entry::parse("srv", server).unwrap();
+            (entry.clone(), entry.resolve(&HashMap::new()).unwrap())
+        };
+        let ((old_entry, old_spec), (plain_entry, plain_spec)) = (read(&old), read(&plain));
+        assert_eq!(old_entry, plain_entry);
+        assert!(old_spec == plain_spec);
+        assert_eq!(
+            old_spec.journal(),
+            json!({ "name": "srv", "transport": "stdio", "command": ["srv"] })
+        );
+        assert_eq!(added("srv", &old).unwrap(), old, "kept as written");
     }
 
     #[test]

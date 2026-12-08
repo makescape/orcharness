@@ -302,7 +302,7 @@ fn watch_pid() {
             && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         if gone {
             eprintln!("termorcharnessd : processus {pid} terminé, arrêt");
-            std::process::exit(0);
+            super::serve::exit_after_cleanups();
         }
         std::thread::sleep(Duration::from_millis(200));
     });
@@ -328,6 +328,8 @@ pub fn run_if_asked() {
             1
         }
     };
+    use termorcharness_core::mcp::{finish_cleanups, EXIT_CLEANUP_LIMIT};
+    finish_cleanups(EXIT_CLEANUP_LIMIT);
     std::process::exit(code);
 }
 

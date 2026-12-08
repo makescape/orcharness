@@ -25,10 +25,9 @@ use super::trust::{mcp_server_digest, DeclarationKind};
 use super::{Harness, HarnessError, RulesFor, Task};
 use format::Entry;
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
-use termorcharness_mcp::{Hub, ServerSpec};
+use termorcharness_mcp::{Hub, ServerSpec, Timeouts};
 pub use user::{native_mcp_files, NativeMcp};
 use view::{tool, variables_of, view};
 pub use view::{
@@ -40,8 +39,6 @@ pub use view::{
 /// `.codex/config.toml` takes the user's trust too, but termorcharness does not load it.
 const PROJECT_FILES: [&str; 2] = [".mcp.json", ".claude/settings.json"];
 const PROJECT_LIMIT: u64 = 256 * 1024;
-/// Longest wait of a check from the window, handshake and `tools/list` each.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Of a tool's description, what the window shows.
 pub(super) const DESCRIPTION_LIMIT: usize = 300;
 
@@ -245,18 +242,17 @@ impl Harness {
     }
 
     /// Reaches one of the user's servers outside any task, as a session would (its
-    /// sandbox, its variables), and lists its tools.
+    /// variables, its startup and catalog bounds), and lists its tools. With no task,
+    /// a stdio server works in the user's home.
     pub fn probe_mcp_server(&self, name: &str) -> Result<McpProbe, HarnessError> {
         let servers = self.user_servers().map_err(HarnessError::Mcp)?;
         let (_, server) = servers
             .iter()
             .find(|(n, _)| n == name)
             .ok_or_else(|| HarnessError::Mcp(format!("pas de serveur {name}")))?;
-        let entry = Entry::parse_user(name, server).map_err(HarnessError::Mcp)?;
-        let unsandboxed = entry.unsandboxed();
+        let entry = Entry::parse(name, server).map_err(HarnessError::Mcp)?;
         let failed = |error: String| McpProbe {
             name: name.to_owned(),
-            unsandboxed,
             tools: Vec::new(),
             error: Some(error),
         };
@@ -268,11 +264,10 @@ impl Harness {
             Ok(spec) => spec,
             Err(error) => return Ok(failed(error)),
         };
-        let mut hub = self.hub(vec![spec], PROBE_TIMEOUT);
-        Ok(match hub.tools(Some(name)) {
+        let mut hub = self.hub(vec![spec], termorcharness_platform::home_dir());
+        Ok(match hub.tools(Some(name), &|| false) {
             Ok(listing) => McpProbe {
                 name: name.to_owned(),
-                unsandboxed,
                 tools: listing[name]
                     .as_array()
                     .map(|tools| tools.iter().map(tool).collect())
@@ -283,10 +278,12 @@ impl Harness {
         })
     }
 
-    pub(super) fn hub(&self, servers: Vec<ServerSpec>, timeout: Duration) -> Hub {
-        Hub::new(servers, timeout)
+    /// A hub whose stdio servers work in `folder` (a task's worktree), each phase
+    /// within its default bound ([`Timeouts`]).
+    pub(super) fn hub(&self, servers: Vec<ServerSpec>, folder: Option<PathBuf>) -> Hub {
+        Hub::new(servers, Timeouts::default())
             .with_tls(self.config.mcp_tls.clone())
-            .with_launcher(crate::mcp::stdio_launcher(self.config.data_dir.clone()))
+            .with_launcher(crate::mcp::stdio_launcher(folder))
     }
 
     /// The servers `task` may reach now: those given to the harness (`--mcp`), the
@@ -310,8 +307,7 @@ impl Harness {
             Ok(servers) => {
                 for (name, server) in servers {
                     reserved.push(name.clone());
-                    // The one source that may start a server outside the sandbox.
-                    match Entry::parse_user(&name, &server) {
+                    match Entry::parse(&name, &server) {
                         Ok(entry) => entries.push(("user".into(), entry)),
                         Err(reason) => skip(&name, "user", reason),
                     }
@@ -430,7 +426,7 @@ impl Harness {
             })
             .collect();
         all.extend(servers);
-        task.mcp = Some(self.hub(all, super::task::mcp_timeout(&self.config)));
+        task.mcp = Some(self.hub(all, Some(task.worktree.path.clone())));
         self.record(
             &task.id,
             None,
@@ -463,8 +459,8 @@ impl Harness {
         let current = task.mcp.as_ref().map_or(&[][..], Hub::servers);
         if current != servers.as_slice() {
             let had = task.mcp.is_some();
-            task.mcp = (!servers.is_empty())
-                .then(|| self.hub(servers, super::task::mcp_timeout(&self.config)));
+            task.mcp =
+                (!servers.is_empty()).then(|| self.hub(servers, Some(task.worktree.path.clone())));
             if started && !had && task.mcp.is_some() {
                 let note = crate::engine::MCP_INSTRUCTIONS;
                 task.note = Some(match task.note.take() {
