@@ -620,9 +620,10 @@ impl Harness {
     /// One of the user's servers as declared ([`Self::user_rows`]), the global bounds
     /// under its own: its source, its file, and its entry. `source` (`claude`, `codex`,
     /// `opencode`, `user`) picks among the rows of `name`; without it, a name two agents
-    /// declare differently is refused with the choice named, never picked. For a login or
-    /// a logout (`account`), only what the credential depends on must match: the
-    /// credential is one per name and URL whichever agent declares it.
+    /// declare differently is refused with the choice named, never picked. For a logout
+    /// (`account`), only what the credential depends on must match: the credential is one
+    /// per name and URL whichever agent declares it. A login sends the declaration's
+    /// headers to the challenge its discovery and scope depend on, so it is no `account`.
     fn user_entry(
         &self,
         name: &str,
@@ -668,13 +669,15 @@ impl Harness {
 
     /// One of the user's servers, built with this machine's variables, under the scope a
     /// task gives every server of the user's own files ([`credential_scope`]): a login
-    /// here is the credential a later task of any engine reaching it uses.
+    /// here is the credential a later task of any engine reaching it uses. `account`: for
+    /// a logout ([`Self::user_entry`]).
     pub(super) fn user_server(
         &self,
         name: &str,
         source: Option<&str>,
+        account: bool,
     ) -> Result<ServerSpec, HarnessError> {
-        let (_, _, entry) = self.user_entry(name, source, true)?;
+        let (_, _, entry) = self.user_entry(name, source, account)?;
         let found = self.config.mcp_variables.lookup(&entry.variables());
         let mut spec = entry.resolve(&found).map_err(HarnessError::Mcp)?;
         spec.credential_scope = USER_SCOPE.into();
@@ -1310,10 +1313,10 @@ fn same_declaration(a: &Entry, b: &Entry) -> bool {
     unplaced(a) == unplaced(b)
 }
 
-/// Two declarations a login or a logout treats alike: one remote URL as written and the
-/// same OAuth settings (client, scope, metadata, callback), so one credential
-/// ([`termorcharness_mcp::credential_reference`]: scope, name and URL) and one sign-in;
-/// headers do not separate accounts.
+/// Two declarations a logout treats alike: one remote URL as written and the same OAuth
+/// settings (client, scope, metadata, callback), so one credential
+/// ([`termorcharness_mcp::credential_reference`]: scope, name and URL); headers do not
+/// separate accounts. Not for a login: it sends the declaration's headers.
 fn same_account(a: &Entry, b: &Entry) -> bool {
     match (&a.kind, &b.kind) {
         (format::Kind::Remote { url: left, .. }, format::Kind::Remote { url: right, .. }) => {

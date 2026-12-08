@@ -148,12 +148,14 @@ impl Harness {
 
     /// The remote server `name`: of `task` when given, else one of the user's (as the
     /// probe finds it, `source` picking among the rows of one name). A task holds one
-    /// server per name: a source there is refused.
+    /// server per name: a source there is refused. `logout`: only the credential's key
+    /// must match among the rows of one name ([`Harness::user_server`]).
     fn remote_server(
         &self,
         name: &str,
         task: Option<&str>,
         source: Option<&str>,
+        logout: bool,
     ) -> Result<ServerSpec, HarnessError> {
         let spec =
             match (task, source) {
@@ -164,7 +166,7 @@ impl Harness {
                 (Some(task), None) => self.mcp.controls(task)?.server(name).ok_or_else(|| {
                     HarnessError::Mcp(format!("pas de serveur {name} dans cette tâche"))
                 })?,
-                (None, source) => self.user_server(name, source)?,
+                (None, source) => self.user_server(name, source, logout)?,
             };
         match spec.url {
             Some(_) => Ok(spec),
@@ -188,7 +190,7 @@ impl Harness {
         task: Option<&str>,
         source: Option<&str>,
     ) -> Result<McpLoginView, HarnessError> {
-        let spec = self.remote_server(name, task, source)?;
+        let spec = self.remote_server(name, task, source, false)?;
         let store = self.credentials()?.clone();
         let options = LoginOptions {
             client_metadata_url: self.config.mcp_client_metadata_url.clone(),
@@ -266,7 +268,7 @@ impl Harness {
         task: Option<&str>,
         source: Option<&str>,
     ) -> Result<bool, HarnessError> {
-        let spec = self.remote_server(name, task, source)?;
+        let spec = self.remote_server(name, task, source, true)?;
         let removed = termorcharness_mcp::logout(&**self.credentials()?, &spec)
             .map_err(|e| HarnessError::Mcp(shown::text(&e)))?;
         self.journal.append(

@@ -3275,41 +3275,49 @@ fn outside_a_task_the_agents_servers_are_listed_and_a_differing_name_needs_its_s
 }
 
 /// Claude Code and Codex declaring one server alike (Codex's entry carries its line,
-/// Claude Code's none) need no source; declaring one URL and OAuth settings with other
-/// headers, a login or a logout needs none either (one credential, one sign-in), while
-/// the probe, which sends the headers, still asks for it.
+/// Claude Code's none) need no source. Declaring one URL and OAuth settings with other
+/// headers, a logout needs none (one credential), while the probe and a login, which
+/// send the headers (a login to the challenge its discovery and scope depend on), ask
+/// for it; given, the login starts.
 #[test]
 fn a_name_two_agents_declare_alike_needs_no_source() {
+    let (port, _) = oauth_server();
     let dir = tempfile::tempdir().unwrap();
     let (claude, codex) = (
         dir.path().join(".claude.json"),
         dir.path().join("config.toml"),
     );
+    let url = format!("http://127.0.0.1:{port}/mcp");
     put(
         &claude,
         &json!({ "mcpServers": {
             "same": { "type": "http", "url": "https://one.example/same", "disabled": true },
-            "account": { "type": "http", "url": "https://one.example/account",
-                "headers": { "X-Client": "claude" } },
+            "account": { "type": "http", "url": url, "headers": { "X-Tenant": "A" } },
         }})
         .to_string(),
     );
     put(
         &codex,
-        "[mcp_servers.same]\nurl = \"https://one.example/same\"\nenabled = false\n\
-         [mcp_servers.account]\nurl = \"https://one.example/account\"\n\
-         http_headers = { \"X-Client\" = \"codex\" }\n",
+        &format!(
+            "[mcp_servers.same]\nurl = \"https://one.example/same\"\nenabled = false\n\
+             [mcp_servers.account]\nurl = \"{url}\"\nhttp_headers = {{ \"X-Tenant\" = \"B\" }}\n"
+        ),
     );
     let harness = agents_harness(&dir.path().join("data"), &claude, &codex, Arc::default());
     let probe = harness.probe_mcp_server("same", None).unwrap();
     assert_eq!(probe.status, Status::Disabled);
     assert!(!harness.mcp_logout("same", None, None).unwrap());
     assert!(!harness.mcp_logout("account", None, None).unwrap());
-    let refused = harness
-        .probe_mcp_server("account", None)
-        .unwrap_err()
-        .to_string();
-    assert!(refused.contains("précise la source"), "{refused}");
+    for refused in [
+        harness.probe_mcp_server("account", None).unwrap_err(),
+        harness.mcp_login("account", None, None).unwrap_err(),
+    ] {
+        let refused = refused.to_string();
+        assert!(refused.contains("précise la source"), "{refused}");
+    }
+    let login = harness.mcp_login("account", None, Some("codex")).unwrap();
+    assert_eq!(login.state, termorcharness_mcp::LoginState::Waiting);
+    harness.mcp_login_cancel(login.login).unwrap();
 }
 
 /// A server only Claude Code's file declares, signed in outside a task: the credential
