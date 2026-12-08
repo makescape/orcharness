@@ -435,13 +435,17 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
                 format!("Lancer en arrière-plan : {short}{more}")
             }
         }
-        (RequestKind::HostCall, "mcp.call") => format!(
-            "Appeler l'outil MCP {} du serveur {}",
-            input.get("tool").and_then(Value::as_str).unwrap_or("?"),
-            input.get("server").and_then(Value::as_str).unwrap_or("?")
-        ),
         // On one line, as every text a server or the kernel wrote (the host refused one
         // that needed escaping: this holds whatever calls it).
+        (RequestKind::HostCall, "mcp.call") => format!(
+            "Appeler l'outil MCP {} du serveur {}",
+            termorcharness_mcp::redact::printable(
+                input.get("tool").and_then(Value::as_str).unwrap_or("?")
+            ),
+            termorcharness_mcp::redact::printable(
+                input.get("server").and_then(Value::as_str).unwrap_or("?")
+            )
+        ),
         (RequestKind::HostCall, "mcp.read") => format!(
             "Lire la ressource MCP {} du serveur {}",
             termorcharness_mcp::redact::printable(

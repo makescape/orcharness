@@ -406,7 +406,7 @@ impl TurnHandler<'_> {
                 };
                 let value = hub.read_resource(field("server")?, field("uri")?, stopped);
                 self.record_mcp_events();
-                // Masked, bounded and summarized once its taint is known (`resource_reply`).
+                // Masked, bounded and summarized once its taint is known (`mcp_reply`).
                 Ok(value?.into())
             }
             "mcp.call" => {
@@ -425,14 +425,8 @@ impl TurnHandler<'_> {
                 let mut value = value?;
                 self.attach_mcp_images(server, tool, &mut value);
                 self.taint_mcp_images(&named, &value);
-                let mut journal = termorcharness_mcp::journal_summary(&value);
-                if let Some(images) = value.get("termorcharnessImages") {
-                    journal["termorcharnessImages"] = images.clone();
-                }
-                Ok(Reply {
-                    value,
-                    journal: Some(journal),
-                })
+                // Masked, bounded and summarized once its taint is known (`mcp_reply`).
+                Ok(value.into())
             }
             super::secret_broker::METHOD => {
                 let (value, journal) = self.secret_call(params)?;
@@ -447,21 +441,80 @@ impl TurnHandler<'_> {
 }
 
 impl TurnHandler<'_> {
-    /// A resource read as the kernel and the journal get it, as a web page is: masked whole
-    /// first (the task's secrets and the journal's redaction, on the server's real text, so
-    /// a private key keeps its line breaks and no cut splits a secret), then refused when
-    /// it would not fit the kernel's frame, then summarized for the journal.
-    fn resource_reply(&self, mut reply: Reply) -> Result<Reply, String> {
-        self.secrets.values().sanitize_value(&mut reply.value);
+    /// A tool call's result (`mcp.call`) or a resource read (`mcp.read`) as the kernel and
+    /// the journal get it, as a web page is: masked whole first (the task's secrets and the
+    /// journal's redaction, on the server's real text, so a private key keeps its line
+    /// breaks and no cut splits a secret), then refused when it would not fit the kernel's
+    /// frame, then summarized for the journal.
+    fn mcp_reply(&self, method: &str, mut reply: Reply) -> Result<Reply, String> {
+        mask_mcp_text(self.secrets.values(), &mut reply.value);
         let bytes = serde_json::to_vec(&reply.value).map_or(0, |bytes| bytes.len());
         let limit = termorcharness_protocol::MAX_FRAME_BYTES - 1024;
+        let what = if method == "mcp.read" {
+            "resource"
+        } else {
+            "tool result"
+        };
         if bytes > limit {
             return Err(format!(
-                "MCP resource of {bytes} bytes exceeds the kernel frame limit ({limit} bytes): it cannot reach the cell"
+                "MCP {what} of {bytes} bytes exceeds the kernel frame limit ({limit} bytes): it cannot reach the cell"
             ));
         }
-        reply.journal = Some(termorcharness_mcp::resource_summary(&reply.value));
+        reply.journal = Some(if method == "mcp.read" {
+            termorcharness_mcp::resource_summary(&reply.value)
+        } else {
+            let mut journal = termorcharness_mcp::journal_summary(&reply.value);
+            if let Some(images) = reply.value.get("termorcharnessImages") {
+                journal["termorcharnessImages"] = images.clone();
+            }
+            journal
+        });
         Ok(reply)
+    }
+}
+
+/// Masks every string of an MCP result but the base64 of its binary parts, where the
+/// MCP schema puts it: `data` of an image or audio part, `blob` of a resource. A run of
+/// base64 can read as a token of a known format (`AKIA…`), and masking it would corrupt
+/// the image; it is no text the model reads.
+fn mask_mcp_text(values: &SecretValues, value: &mut Value) {
+    let mask = |text: &mut Value| {
+        values.sanitize_value(text);
+    };
+    let Value::Object(map) = value else {
+        return mask(value);
+    };
+    for (key, field) in map.iter_mut() {
+        let Value::Array(parts) = field else {
+            mask(field);
+            continue;
+        };
+        if !matches!(key.as_str(), "content" | "contents") {
+            mask(field);
+            continue;
+        }
+        for part in parts {
+            let binary = matches!(part["type"].as_str(), Some("image" | "audio"));
+            let Value::Object(part) = part else {
+                mask(part);
+                continue;
+            };
+            for (name, item) in part.iter_mut() {
+                match (name.as_str(), item.as_object_mut()) {
+                    ("data", _) if binary => {}
+                    ("blob", _) => {}
+                    // An embedded resource of a tool result.
+                    ("resource", Some(resource)) => {
+                        for (name, item) in resource.iter_mut() {
+                            if name != "blob" {
+                                mask(item);
+                            }
+                        }
+                    }
+                    _ => mask(item),
+                }
+            }
+        }
     }
 }
 
@@ -590,16 +643,19 @@ impl TurnHandler<'_> {
             "image.show" => show_params_summary(params),
             _ => params.clone(),
         };
-        // A resource's server and URI reach its card, its rule's resource and the journal:
-        // one that could hide or rewrite a line there is refused before any of them.
-        if method == "mcp.read" {
-            for field in ["server", "uri"] {
-                let text = params[field].as_str().unwrap_or_default();
-                if termorcharness_mcp::redact::printable(text) != text.replace('\\', "\\\\") {
-                    return Err(format!(
-                        "MCP resource refused: its {field} holds a control, format or line-separator character"
-                    ));
-                }
+        // A tool's or a resource's server and name or URI reach its card, its rule and the
+        // journal: one that could hide or rewrite a line there is refused before any of them.
+        let named = match method {
+            "mcp.call" => Some(("tool call", ["server", "tool"])),
+            "mcp.read" => Some(("resource", ["server", "uri"])),
+            _ => None,
+        };
+        for (what, field) in named.into_iter().flat_map(|(what, f)| f.map(|f| (what, f))) {
+            let text = params[field].as_str().unwrap_or_default();
+            if termorcharness_mcp::redact::printable(text) != text.replace('\\', "\\\\") {
+                return Err(format!(
+                    "MCP {what} refused: its {field} holds a control, format or line-separator character"
+                ));
             }
         }
         // The output that came before the call is published before it. A secret
@@ -853,8 +909,8 @@ impl TurnHandler<'_> {
                 self.taint(source);
             }
         }
-        if method == "mcp.read" {
-            result = result.and_then(|reply| self.resource_reply(reply));
+        if matches!(method, "mcp.call" | "mcp.read") {
+            result = result.and_then(|reply| self.mcp_reply(method, reply));
         }
         if method == "command.once" {
             if let Ok(reply) = &mut result {

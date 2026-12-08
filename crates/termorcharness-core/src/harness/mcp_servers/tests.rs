@@ -2493,7 +2493,15 @@ fn docs_server(instructions: &str) -> u16 {
         Some("tools/list") => {
             json!({ "tools": [{ "name": "read", "inputSchema": { "type": "object" } }] })
         }
-        Some("tools/call") => json!({ "content": [{ "type": "text", "text": "tool read" }] }),
+        Some("tools/call") => match message["params"]["arguments"]["what"].as_str() {
+            Some("key") => json!({ "content": [
+                { "type": "text", "text": key_resource() },
+                { "type": "image", "mimeType": "image/png", "data": IMAGE_LIKE_A_TOKEN }] }),
+            Some("big") => {
+                json!({ "content": [{ "type": "text", "text": "a".repeat(9 * 1024 * 1024) }] })
+            }
+            _ => json!({ "content": [{ "type": "text", "text": "tool read" }] }),
+        },
         Some("resources/list") => json!({ "resources": [
             { "uri": "docs://guide", "name": "guide", "description": "The guide" }] }),
         Some("resources/templates/list") => json!({ "resourceTemplates": [] }),
@@ -2510,6 +2518,9 @@ fn docs_server(instructions: &str) -> u16 {
             "capabilities": { "tools": {}, "resources": {} } }),
     })
 }
+
+/// The base64 of an image part holding a run the journal's redaction reads as an AWS key.
+const IMAGE_LIKE_A_TOKEN: &str = "iVBORw0KGgoAKIAABCDEFGHIJKLMNOP+/==";
 
 /// A token whose first 10 characters fall before the journal's 2,000-byte cut of a
 /// resource's text.
@@ -2801,6 +2812,75 @@ fn a_resource_uri_with_a_control_character_is_refused() {
     assert!(
         !events.iter().any(|e| e.kind.starts_with("permission.")
             && (e.payload["name"] == "mcp.read" || e.payload["key"] == "host:mcp.read")),
+        "{events:?}"
+    );
+}
+
+/// A tool call's result is masked whole before the kernel gets it and before the journal
+/// cuts it, as a resource is: the cell never holds the private key, and a token across the
+/// journal's cut leaves no prefix there. The base64 of its image part is left whole.
+#[test]
+fn a_tool_result_is_masked_whole_before_the_kernel_and_the_journal() {
+    if !runnable() {
+        return;
+    }
+    // Spelled in pieces: the cell's own code is journaled too.
+    let cell = format!(
+        "r = tools.docs['read'](what='key')\n\
+        print('key', 'MIIEvQ' + 'IBADAN' in r.text, 'token', 'ghp_' + 'a' * 6 in r.text)\n\
+        print('image', r['content'][1]['data'] == '{IMAGE_LIKE_A_TOKEN}')\n"
+    );
+    let (events, output) = docs_run(PermissionMode::Auto, None, &cell);
+    assert!(output.contains("key False token False"), "{output}");
+    assert!(output.contains("image True"), "{output}");
+    let journal: String = events.iter().map(|e| e.payload.to_string()).collect();
+    assert!(!journal.contains("MIIEvQIBADAN"), "{journal}");
+    assert!(!journal.contains(&straddling_token()[..10]), "{journal}");
+}
+
+/// A tool call's result that would not fit the kernel's frame is a HostError the cell can
+/// catch, naming its size and the limit, journaled as a failure.
+#[test]
+fn a_tool_result_past_the_kernel_frame_is_a_clear_error() {
+    if !runnable() {
+        return;
+    }
+    let cell = "try:\n\
+        \x20   tools.docs['read'](what='big')\n\
+        except Exception as error:\n\
+        \x20   print('caught', error)\n\
+        print('after')\n";
+    let (events, output) = docs_run(PermissionMode::Auto, None, cell);
+    assert!(
+        output.contains("MCP tool result of ") && output.contains("exceeds the kernel frame limit"),
+        "{output}"
+    );
+    assert!(output.contains("after"), "{output}");
+    let failed = events
+        .iter()
+        .find(|e| e.kind == "host.result" && e.payload["method"] == "mcp.call")
+        .unwrap();
+    assert_eq!(failed.payload["ok"], false, "{}", failed.payload);
+}
+
+/// A tool or server name that could rewrite a line of its card or of a terminal is refused
+/// before any card, rule or server.
+#[test]
+fn a_tool_name_with_a_control_character_is_refused() {
+    if !runnable() {
+        return;
+    }
+    let cell = "for server, tool in (('docs', 're\\x1b[2Jad'), ('do\\u2028cs', 'read')):\n\
+        \x20   try:\n\
+        \x20       tools[server][tool]()\n\
+        \x20   except Exception as error:\n\
+        \x20       print('caught', error)\n";
+    let (events, output) = docs_run(PermissionMode::Ask, None, cell);
+    assert_eq!(output.matches("holds a control").count(), 2, "{output}");
+    assert!(output.contains("its tool holds") && output.contains("its server holds"));
+    assert!(
+        !events.iter().any(|e| e.kind.starts_with("permission.")
+            && (e.payload["name"] == "mcp.call" || e.payload["key"] == "host:mcp.call")),
         "{events:?}"
     );
 }

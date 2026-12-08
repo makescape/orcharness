@@ -104,11 +104,11 @@ fn a_tainted_task_still_calls_mcp_while_web_fetch_keeps_its_own_card() {
         .iter()
         .map(|c| (c.name.as_str(), c.groupable, c.taint.as_deref()))
         .collect();
-    // The value went to the server, which echoed it: its result taints too.
+    // The value went to the server, which echoed it: its result taints too. The result
+    // reaches the cell masked (issue #150), so the cell's output holds no value of `.env`.
     const LABEL: &str = "contexte contaminé par `.env`, une valeur de `.env` (en base64) \
-                         masquée dans les paramètres de mcp.call, une valeur de `.env` (en base64) \
-                         masquée dans le résultat de mcp.call et une valeur de `.env` (en base64) \
-                         masquée dans la sortie d'une cellule";
+                         masquée dans les paramètres de mcp.call et une valeur de `.env` (en base64) \
+                         masquée dans le résultat de mcp.call";
     assert_eq!(
         asked,
         [
@@ -121,7 +121,7 @@ fn a_tainted_task_still_calls_mcp_while_web_fetch_keeps_its_own_card() {
 
     let events = harness.journal().task_events("taint-1").unwrap();
     let tainted: Vec<&Event> = events.iter().filter(|e| e.kind == "task.tainted").collect();
-    assert_eq!(tainted.len(), 4, "four sources, each journaled once");
+    assert_eq!(tainted.len(), 3, "three sources, each journaled once");
     assert_eq!(tainted[0].turn, Some(2));
     assert_eq!(tainted[0].payload["source"]["path"], ".env");
     assert_eq!(
@@ -163,7 +163,7 @@ fn a_tainted_task_still_calls_mcp_while_web_fetch_keeps_its_own_card() {
     // The task stays tainted once reopened.
     harness.close_task(task).unwrap();
     let reopened = harness.reopen_task("taint-1").unwrap().task;
-    assert_eq!(reopened.taint().len(), 4);
+    assert_eq!(reopened.taint().len(), 3);
     harness.close_task(reopened).unwrap();
 }
 
