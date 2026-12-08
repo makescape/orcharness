@@ -6,7 +6,10 @@
 //! user's home, and gets none of the harness's environment variables (keys,
 //! tokens): only `PATH`, the locale and the variables declared for it (`env`). It is sandboxed whatever the task's
 //! permission mode, like an engine: the server is the user's, not the model's,
-//! but the model drives it.
+//! but the model drives it. One exception, granted by the user alone in their own
+//! `mcp.json` (`"termorcharness": {"unsandboxed": true}`, [`ServerSpec::unsandboxed`]):
+//! that server starts as the user would start it, outside the sandbox, with the
+//! user's environment and home. Its calls keep their card and their taint.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -84,8 +87,9 @@ fn install_dirs(program: &Path, data_dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// The command of a stdio server, wrapped in its sandbox: what `termorcharness-mcp`
-/// starts. An error (unknown program, no sandbox here) starts nothing.
+/// The command of a stdio server, wrapped in its sandbox (unless the user unsandboxed
+/// it): what `termorcharness-mcp` starts. An error (unknown program, no sandbox here)
+/// starts nothing.
 pub fn stdio_server_command(data_dir: &Path, spec: &ServerSpec) -> Result<Command, String> {
     let argv = spec
         .command
@@ -98,6 +102,15 @@ pub fn stdio_server_command(data_dir: &Path, spec: &ServerSpec) -> Result<Comman
             spec.name, argv[0]
         )
     })?;
+    if spec.unsandboxed {
+        let mut command = Command::new(&found);
+        command.args(&argv[1..]);
+        command.envs(spec.env.iter().map(|(name, value)| (name, value)));
+        if let Some(home) = termorcharness_platform::home_dir() {
+            command.current_dir(home);
+        }
+        return Ok(command);
+    }
     let program = termorcharness_platform::canonicalize(&found)
         .map_err(|e| format!("serveur MCP {} : {} : {e}", spec.name, found.display()))?;
     let (profile, own) = stdio_server_sandbox(data_dir, spec, &found)?;
@@ -231,5 +244,63 @@ mod tests {
             let file = home.join(".termorcharness-test-no-such-program");
             assert!(install_dirs(&file, &data).is_empty());
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unsandboxed_tests {
+    use super::*;
+
+    fn spec(unsandboxed: bool) -> ServerSpec {
+        let mut spec = ServerSpec::stdio(
+            "probe",
+            vec!["sh".into(), "-c".into(), "true".into()],
+            false,
+        )
+        .unwrap()
+        .with_env(vec![("PROBE_TOKEN".into(), "given".into())])
+        .unwrap();
+        spec.unsandboxed = unsandboxed;
+        spec
+    }
+
+    fn env(command: &Command, name: &str) -> Option<Option<std::ffi::OsString>> {
+        command
+            .get_envs()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.map(ToOwned::to_owned))
+    }
+
+    /// The user's grant starts the program itself, outside the sandbox, with the
+    /// harness's environment untouched (HOME, TMPDIR) plus its declared variables.
+    #[test]
+    fn an_unsandboxed_server_runs_its_own_command_with_the_user_s_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = stdio_server_command(dir.path(), &spec(true)).unwrap();
+        let program = sandbox::find_program("sh".as_ref()).unwrap();
+        assert_eq!(command.get_program(), program.as_os_str());
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, ["-c", "true"]);
+        assert_eq!(env(&command, "HOME"), None);
+        assert_eq!(env(&command, "TMPDIR"), None);
+        assert_eq!(env(&command, "PROBE_TOKEN"), Some(Some("given".into())));
+        assert!(!dir.path().join(SERVERS_DIR).exists());
+        assert!(command.output().unwrap().status.success());
+    }
+
+    /// Without the grant, the server still gets its sandbox and its own HOME.
+    #[test]
+    fn a_server_without_the_grant_stays_sandboxed() {
+        if sandbox::testing::backend_or_skip().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let command = stdio_server_command(dir.path(), &spec(false)).unwrap();
+        let own = dir.path().join(SERVERS_DIR).join("probe");
+        assert_eq!(env(&command, "HOME"), Some(Some(own.join("home").into())));
+        assert_ne!(
+            command.get_program(),
+            sandbox::find_program("sh".as_ref()).unwrap().as_os_str()
+        );
     }
 }

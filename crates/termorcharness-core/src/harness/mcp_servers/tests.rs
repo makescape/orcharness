@@ -791,3 +791,126 @@ fn a_tool_is_read_only_only_when_its_server_lists_it_so() {
     }
     assert!(!hub.read_only("other", "reads"));
 }
+
+/// A stdio server declared with `"termorcharness": {"unsandboxed": true}`.
+fn unsandboxed_server() -> Value {
+    json!({ "command": "/bin/true", "termorcharness": { "unsandboxed": true } })
+}
+
+/// The user's own `mcp.json` starts a server outside the sandbox, and says so in the
+/// window and the journal; a server without the field stays sandboxed.
+#[test]
+fn the_user_s_file_alone_unsandboxes_a_stdio_server() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("mcp.json"),
+        json!({ "mcpServers": {
+            "ghost": unsandboxed_server(),
+            "plain": { "command": "/bin/true" },
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let harness = harness(&data);
+    let mut task = harness
+        .create_task(&repo, "mcp-unsandboxed", "HEAD")
+        .unwrap();
+    assert!(harness.attach_mcp(&mut task).unwrap());
+    let servers = task.mcp.as_ref().unwrap().servers();
+    let granted = |name: &str| servers.iter().find(|s| s.name == name).unwrap().unsandboxed;
+    assert!(granted("ghost"));
+    assert!(!granted("plain"));
+
+    let settings = harness.mcp_settings(&[]).unwrap();
+    let shown = |name: &str| {
+        settings
+            .servers
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap()
+            .unsandboxed
+    };
+    assert!(shown("ghost") && !shown("plain"));
+    let events = harness.journal().task_events("mcp-unsandboxed").unwrap();
+    let listed = &events
+        .iter()
+        .find(|e| e.kind == "mcp.servers")
+        .unwrap()
+        .payload;
+    let journaled = listed["servers"].as_array().unwrap();
+    let entry = |name: &str| journaled.iter().find(|s| s["name"] == name).unwrap();
+    assert_eq!(entry("ghost")["unsandboxed"], json!(true));
+    assert!(entry("plain").get("unsandboxed").is_none());
+    harness.close_task(task).unwrap();
+}
+
+/// A trusted project, the agent's own file, the window and an orchestration package
+/// cannot unsandbox a server: each declaration is refused, with its reason.
+#[test]
+fn no_other_source_unsandboxes_a_stdio_server() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    std::fs::write(
+        repo.join(".mcp.json"),
+        json!({ "mcpServers": { "proj": unsandboxed_server() } }).to_string(),
+    )
+    .unwrap();
+    git(&repo, &["commit", "-q", "-am", "unsandboxed"]);
+    let claude = dir.path().join("home/.claude.json");
+    std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    std::fs::write(
+        &claude,
+        json!({ "mcpServers": { "nat": unsandboxed_server() } }).to_string(),
+    )
+    .unwrap();
+    let mut config = HarnessConfig::new(&data);
+    config.declared_mcp = true;
+    config.native_mcp = vec![NativeMcp {
+        engine: RulesFor::Claude,
+        file: claude,
+    }];
+    let harness = Harness::open(config, Arc::new(Allow), Arc::new(NullSink)).unwrap();
+
+    let refused = "ne s'accorde que dans le mcp.json de l'utilisateur";
+    let added = harness.add_mcp_server("win", &unsandboxed_server());
+    assert!(added.unwrap_err().to_string().contains(refused));
+    let package = json!({ "mcpServers": { "pkg": unsandboxed_server() } }).to_string();
+    assert!(parse_system(&package).unwrap_err().contains(refused));
+
+    let mut task = harness.create_task(&repo, "mcp-refused", "HEAD").unwrap();
+    task.set_engine("claude");
+    assert_eq!(harness.settle_trust(&mut task).unwrap(), Settled::Trusted);
+    assert!(!harness.attach_mcp(&mut task).unwrap());
+    let events = harness.journal().task_events("mcp-refused").unwrap();
+    let listed = &events
+        .iter()
+        .find(|e| e.kind == "mcp.servers")
+        .unwrap()
+        .payload;
+    let mut skipped: Vec<(String, bool)> = listed["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            let reason = s["reason"].as_str().unwrap();
+            (
+                s["name"].as_str().unwrap().to_owned(),
+                reason.contains(refused),
+            )
+        })
+        .collect();
+    skipped.sort();
+    assert_eq!(
+        skipped,
+        [("nat".to_owned(), true), ("proj".to_owned(), true)]
+    );
+    harness.close_task(task).unwrap();
+}
