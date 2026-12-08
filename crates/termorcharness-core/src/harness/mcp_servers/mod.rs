@@ -265,7 +265,7 @@ impl Harness {
             Err(error) => return Ok(failed(error)),
         };
         let mut hub = self.hub(vec![spec], termorcharness_platform::home_dir());
-        Ok(match hub.tools(Some(name)) {
+        Ok(match hub.tools(Some(name), &|| false) {
             Ok(listing) => McpProbe {
                 name: name.to_owned(),
                 tools: listing[name]

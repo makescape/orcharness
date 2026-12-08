@@ -137,6 +137,7 @@ impl<T: Read + Write + Send> Stream for T {}
 
 /// One request on a new connection. `timeout` bounds connecting, the TLS
 /// handshake, writing and each read; an event stream clears the read timeout itself.
+/// `opened` gets the socket as soon as it is connected, so that a caller can close it.
 pub fn request(
     url: &Url,
     method: &str,
@@ -144,8 +145,10 @@ pub fn request(
     body: Option<&[u8]>,
     timeout: Duration,
     tls: &Tls,
+    opened: &dyn Fn(&TcpStream),
 ) -> io::Result<Response> {
     let socket = connect(url, timeout)?;
+    opened(&socket);
     socket.set_read_timeout(Some(timeout))?;
     socket.set_write_timeout(Some(timeout))?;
     let mut stream: Box<dyn Stream> = if url.secure {

@@ -162,15 +162,20 @@ fn sse_round_trip(ca: Option<&TestCa>) {
     if let Some(ca) = ca {
         hub = hub.with_tls(ca.client());
     }
-    let tools = hub.tools(None).unwrap();
+    let tools = hub.tools(None, &|| false).unwrap();
     assert_eq!(tools["browser"][0]["name"], "browser_navigate");
     let called = hub
-        .call("browser", "browser_navigate", json!({ "url": "http://x" }))
+        .call(
+            "browser",
+            "browser_navigate",
+            json!({ "url": "http://x" }),
+            &|| false,
+        )
         .unwrap();
     assert_eq!(called["content"][0]["text"], "navigated");
     assert!(*pinged.lock().unwrap());
     assert!(hub
-        .call("other", "t", json!({}))
+        .call("other", "t", json!({}), &|| false)
         .unwrap_err()
         .contains("unknown MCP server"));
 }
@@ -231,7 +236,7 @@ fn streamable_round_trip(ca: Option<&TestCa>) {
     if let Some(ca) = ca {
         hub = hub.with_tls(ca.client());
     }
-    let called = hub.call("db", "query", json!({})).unwrap();
+    let called = hub.call("db", "query", json!({}), &|| false).unwrap();
     assert_eq!(called["content"][0]["text"], "navigated");
     let sessions = sessions.lock().unwrap();
     assert_eq!(sessions[0], ("initialize".into(), None));
@@ -274,7 +279,7 @@ fn an_https_server_whose_certificate_is_not_trusted_is_refused() {
     // The system's roots never signed the test authority; nor did another one.
     for tls in [Tls::default(), TestCa::new().client()] {
         let mut hub = Hub::new(vec![spec.clone()], each(Duration::from_secs(5))).with_tls(tls);
-        let error = hub.call("db", "query", json!({})).unwrap_err();
+        let error = hub.call("db", "query", json!({}), &|| false).unwrap_err();
         assert!(error.to_lowercase().contains("certificate"), "{error}");
     }
     assert_eq!(
@@ -284,7 +289,7 @@ fn an_https_server_whose_certificate_is_not_trusted_is_refused() {
     );
     // A plain http client on the https port gets no MCP answer either.
     let mut hub = Hub::new(vec![spec_http(port)], each(Duration::from_secs(2)));
-    assert!(hub.call("db", "query", json!({})).is_err());
+    assert!(hub.call("db", "query", json!({}), &|| false).is_err());
 }
 
 /// The same bound for every phase.
@@ -398,11 +403,13 @@ fn a_stdio_server_lists_and_calls_tools_and_its_ping_is_answered() {
         each(Duration::from_secs(5)),
     )
     .with_launcher(launcher);
-    let tools = hub.tools(None).unwrap();
+    let tools = hub.tools(None, &|| false).unwrap();
     assert_eq!(tools["fake"][0]["name"], "echo");
-    let called = hub.call("fake", "echo", json!({ "text": "a b" })).unwrap();
+    let called = hub
+        .call("fake", "echo", json!({ "text": "a b" }), &|| false)
+        .unwrap();
     assert_eq!(called["content"][0]["text"], "echoed");
-    let pinged = hub.call("fake", "ping_me", json!({})).unwrap();
+    let pinged = hub.call("fake", "ping_me", json!({}), &|| false).unwrap();
     assert_eq!(pinged["content"][0]["text"], "pinged");
     assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(hub.take_events().is_empty());
@@ -417,7 +424,7 @@ fn a_crashed_stdio_server_restarts_on_its_next_use_and_the_restart_is_an_event()
         each(Duration::from_secs(5)),
     )
     .with_launcher(launcher);
-    let crashed = hub.call("fake", "crash", json!({})).unwrap_err();
+    let crashed = hub.call("fake", "crash", json!({}), &|| false).unwrap_err();
     assert!(
         crashed.contains("exit status: 3")
             && crashed.contains("crashing on purpose")
@@ -427,7 +434,7 @@ fn a_crashed_stdio_server_restarts_on_its_next_use_and_the_restart_is_an_event()
     // The call is not repeated: only the next one starts the server again.
     assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(hub.take_events().is_empty());
-    let called = hub.call("fake", "echo", json!({})).unwrap();
+    let called = hub.call("fake", "echo", json!({}), &|| false).unwrap();
     assert_eq!(called["content"][0]["text"], "echoed");
     let events = hub.take_events();
     assert_eq!(events.len(), 1, "{events:?}");
@@ -451,7 +458,7 @@ fn a_stdio_server_that_stops_answering_fails_the_call_and_restarts() {
         each(Duration::from_secs(1)),
     )
     .with_launcher(launcher);
-    let error = hub.call("fake", "hang", json!({})).unwrap_err();
+    let error = hub.call("fake", "hang", json!({}), &|| false).unwrap_err();
     assert_eq!(
         error,
         "MCP server fake: le serveur stdio ne répond plus : pas de réponse en 1 s; it restarts on the next call"
@@ -495,8 +502,8 @@ fn each_phase_of_a_server_waits_its_own_bound() {
                 Hub::new(vec![stdio_spec("fake", &slow)], timeouts).with_launcher(launcher);
             let started = Instant::now();
             let reached = hub
-                .tools(Some("fake"))
-                .and_then(|_| hub.call("fake", "echo", json!({})));
+                .tools(Some("fake"), &|| false)
+                .and_then(|_| hub.call("fake", "echo", json!({}), &|| false));
             (reached, started.elapsed())
         };
         let (failed, took) = reach(bounds(short, long));
@@ -523,7 +530,7 @@ fn a_silent_server_is_restarted_then_disabled() {
     )
     .with_launcher(launcher);
     let errors: Vec<String> = (0..=MAX_RESTARTS)
-        .map(|_| hub.call("fake", "hang", json!({})).unwrap_err())
+        .map(|_| hub.call("fake", "hang", json!({}), &|| false).unwrap_err())
         .collect();
     assert!(errors[..5]
         .iter()
@@ -544,7 +551,7 @@ fn a_silent_server_is_restarted_then_disabled() {
         let reason = event.payload["reason"].as_str().unwrap();
         assert!(reason.contains("ne répond plus"), "{reason}");
     }
-    let refused = hub.call("fake", "echo", json!({})).unwrap_err();
+    let refused = hub.call("fake", "echo", json!({}), &|| false).unwrap_err();
     assert!(refused.contains("disabled"), "{refused}");
     assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 6);
 }
@@ -559,10 +566,107 @@ fn a_json_rpc_error_from_a_stdio_server_is_quoted_as_it_is() {
         each(Duration::from_secs(5)),
     )
     .with_launcher(launcher);
-    let error = hub.call("fake", "refuse", json!({})).unwrap_err();
+    let error = hub
+        .call("fake", "refuse", json!({}), &|| false)
+        .unwrap_err();
     assert_eq!(error, "MCP server fake: tools/call : refused by the server");
-    hub.call("fake", "echo", json!({})).unwrap();
+    hub.call("fake", "echo", json!({}), &|| false).unwrap();
     assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A stop that comes `after` from now, as a user's Stop comes from another thread.
+fn stop_after(after: Duration) -> impl Fn() -> bool {
+    let at = Instant::now() + after;
+    move || Instant::now() >= at
+}
+
+/// A Stop while a stdio tool call hangs (its bound is 12 h): the call ends at once
+/// with the interrupted error, never replayed; the next call reaches a new process,
+/// which is no restart.
+#[cfg(unix)]
+#[test]
+fn a_stop_ends_a_hung_stdio_call_at_once_and_the_next_call_reconnects() {
+    let (launcher, started) = plain_launcher();
+    let mut hub =
+        Hub::new(vec![stdio_spec("fake", FAKE_STDIO)], Timeouts::default()).with_launcher(launcher);
+    hub.tools(None, &|| false).unwrap();
+    let begun = Instant::now();
+    let error = hub
+        .call(
+            "fake",
+            "hang",
+            json!({}),
+            &stop_after(Duration::from_millis(300)),
+        )
+        .unwrap_err();
+    let took = begun.elapsed();
+    assert_eq!(error, format!("MCP server fake: {INTERRUPTED}"));
+    assert!(took < Duration::from_millis(900), "{took:?}");
+    let called = hub.call("fake", "echo", json!({}), &|| false).unwrap();
+    assert_eq!(called["content"][0]["text"], "echoed");
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(hub.take_events().is_empty(), "no restart journaled");
+}
+
+/// A Stop while a stdio server is still in its handshake ends `mcp.tools` at once,
+/// and its next start is no restart either.
+#[cfg(unix)]
+#[test]
+fn a_stop_ends_a_listing_while_the_server_starts() {
+    let (launcher, _) = plain_launcher();
+    let slow = FAKE_STDIO.replace(
+        "*'\"method\":\"initialize\"'*) r=",
+        "*'\"method\":\"initialize\"'*) sleep 30; r=",
+    );
+    let mut hub =
+        Hub::new(vec![stdio_spec("fake", &slow)], Timeouts::default()).with_launcher(launcher);
+    let begun = Instant::now();
+    let error = hub
+        .tools(None, &stop_after(Duration::from_millis(300)))
+        .unwrap_err();
+    assert_eq!(error, format!("MCP server fake: {INTERRUPTED}"));
+    assert!(begun.elapsed() < Duration::from_millis(900));
+    assert!(hub.take_events().is_empty());
+}
+
+/// The same Stop on a streamable HTTP call the server holds: its socket is closed
+/// and the call ends at once.
+#[test]
+fn a_stop_ends_a_held_http_call_at_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for mut socket in accept(listener, None) {
+            let (_, _, body) = read_request(&mut socket);
+            let method = body["method"].as_str().unwrap_or("").to_string();
+            match body.get("id") {
+                _ if method == "tools/call" => held.push(socket),
+                None => send(
+                    &mut socket,
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n",
+                ),
+                Some(id) => {
+                    let reply = result(id, &method).to_string();
+                    send(&mut socket, &format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()));
+                }
+            }
+        }
+    });
+    let mut hub = Hub::new(vec![spec_http(port)], Timeouts::default());
+    hub.tools(None, &|| false).unwrap();
+    let begun = Instant::now();
+    let error = hub
+        .call(
+            "db",
+            "query",
+            json!({}),
+            &stop_after(Duration::from_millis(300)),
+        )
+        .unwrap_err();
+    assert_eq!(error, format!("MCP server db: {INTERRUPTED}"));
+    assert!(begun.elapsed() < Duration::from_millis(900));
+    hub.tools(None, &|| false).unwrap();
 }
 
 /// A remote server that never answers a call: the call fails once its execution
@@ -595,7 +699,7 @@ fn a_silent_http_call_fails_at_its_execution_bound() {
     };
     let mut hub = Hub::new(vec![spec_http(port)], timeouts);
     let started = Instant::now();
-    let error = hub.call("db", "query", json!({})).unwrap_err();
+    let error = hub.call("db", "query", json!({}), &|| false).unwrap_err();
     assert!(error.starts_with("MCP server db: "), "{error}");
     assert!(started.elapsed() < Duration::from_secs(30));
 }
@@ -606,7 +710,7 @@ fn a_stdio_server_that_keeps_dying_is_disabled_after_five_restarts() {
     let (launcher, started) = plain_launcher();
     let dying = stdio_spec("dying", "echo 'cannot start' >&2; exit 1");
     let mut hub = Hub::new(vec![dying], each(Duration::from_secs(5))).with_launcher(launcher);
-    let error = hub.tools(Some("dying")).unwrap_err();
+    let error = hub.tools(Some("dying"), &|| false).unwrap_err();
     assert!(
         error.contains("disabled") && error.contains("cannot start"),
         "{error}"
@@ -626,9 +730,9 @@ fn a_stdio_server_that_keeps_dying_is_disabled_after_five_restarts() {
     assert_eq!(events[5].payload["restarts"], 5);
     assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 6);
     // Disabled for the rest of the task: refused without starting anything.
-    let again = hub.call("dying", "t", json!({})).unwrap_err();
+    let again = hub.call("dying", "t", json!({}), &|| false).unwrap_err();
     assert!(again.contains("disabled"), "{again}");
-    let listing = hub.tools(None).unwrap();
+    let listing = hub.tools(None, &|| false).unwrap();
     assert!(listing["dying"]["error"]
         .as_str()
         .unwrap()
@@ -651,11 +755,14 @@ fn a_stdio_server_without_launcher_or_whose_launch_fails_never_runs() {
         secrets: Vec::new(),
     };
     let mut bare = Hub::new(vec![spec.clone()], each(Duration::from_secs(5)));
-    assert!(bare.tools(Some("fs")).unwrap_err().contains("no launcher"));
+    assert!(bare
+        .tools(Some("fs"), &|| false)
+        .unwrap_err()
+        .contains("no launcher"));
     let refused: Launcher = Arc::new(|_: &ServerSpec| Err("command not found: server".into()));
     let mut hub = Hub::new(vec![spec], each(Duration::from_secs(5))).with_launcher(refused);
     for _ in 0..3 {
-        let error = hub.call("fs", "t", json!({})).unwrap_err();
+        let error = hub.call("fs", "t", json!({}), &|| false).unwrap_err();
         assert!(
             error.contains("not found") && !error.contains("disabled"),
             "{error}"
@@ -681,7 +788,7 @@ fn dropping_the_hub_stops_the_server_and_its_children() {
         each(Duration::from_secs(5)),
     )
     .with_launcher(launcher);
-    hub.tools(None).unwrap();
+    hub.tools(None, &|| false).unwrap();
     let child: i32 = std::fs::read_to_string(&pid_file)
         .unwrap()
         .trim()
@@ -790,7 +897,7 @@ fn declared_headers_are_sent_and_never_quoted_back() {
     assert_eq!(spec.journal()["headers"], json!(["Authorization"]));
     assert!(!format!("{spec:?}").contains(&token));
     let mut hub = Hub::new(vec![spec], each(Duration::from_secs(5)));
-    let error = hub.call("db", "query", json!({})).unwrap_err();
+    let error = hub.call("db", "query", json!({}), &|| false).unwrap_err();
     assert!(error.contains("403") && error.contains("***"), "{error}");
     assert!(!error.contains(&token), "{error}");
     let seen = seen.lock().unwrap();

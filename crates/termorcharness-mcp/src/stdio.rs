@@ -2,7 +2,7 @@
 //! per line on its stdin and stdout. The command comes from a [`Launcher`]
 //! given by the harness, which owns how a server starts (a plain process, with the
 //! user's rights): this crate never starts a process on its own.
-use crate::{await_reply, transport, Failure, ServerSpec, Transport};
+use crate::{await_reply, transport, Failure, ServerSpec, Stop, Transport};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -155,10 +155,11 @@ impl Transport for StdioServer {
         message: &Value,
         id: Option<u64>,
         timeout: Duration,
+        stop: Stop,
     ) -> Result<Option<Value>, Failure> {
         let reply = write_line(&mut self.stdin, message).and_then(|()| match id {
             None => Ok(None),
-            Some(id) => await_reply(&self.inbox, id, timeout, |answer| {
+            Some(id) => await_reply(&self.inbox, id, timeout, stop, |answer| {
                 write_line(&mut self.stdin, answer)
             })
             .map(Some),

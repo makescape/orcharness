@@ -521,7 +521,10 @@ fn an_echoed_token_is_masked_in_results_errors_and_tool_lists() {
     let entry = Entry::parse("echo", &echo_declaration(echo_server())).unwrap();
     let values = std::collections::HashMap::from([("TOKEN".to_owned(), SECRET.to_owned())]);
     let mut hub = Hub::new(vec![entry.resolve(&values).unwrap()], Timeouts::default());
-    let result = hub.call("echo", "echo", json!({})).unwrap().to_string();
+    let result = hub
+        .call("echo", "echo", json!({}), &|| false)
+        .unwrap()
+        .to_string();
     assert!(
         result.contains("isError") && result.contains("token"),
         "{result}"
@@ -530,13 +533,13 @@ fn an_echoed_token_is_masked_in_results_errors_and_tool_lists() {
         !result.contains(LITERAL) && !result.contains(SECRET),
         "{result}"
     );
-    let error = hub.call("echo", "boom", json!({})).unwrap_err();
+    let error = hub.call("echo", "boom", json!({}), &|| false).unwrap_err();
     assert!(error.contains("500"), "{error}");
     assert!(
         !error.contains(LITERAL) && !error.contains(SECRET),
         "{error}"
     );
-    let tools = hub.tools(Some("echo")).unwrap().to_string();
+    let tools = hub.tools(Some("echo"), &|| false).unwrap().to_string();
     assert!(tools.contains("\"production_status\""), "{tools}");
     assert!(
         !tools.contains(LITERAL) && !tools.contains(SECRET),
@@ -779,11 +782,11 @@ fn a_tool_is_read_only_only_when_its_server_lists_it_so() {
     let entry = Entry::parse("ro", &json!({ "url": url })).unwrap();
     let values = std::collections::HashMap::new();
     let mut hub = Hub::new(vec![entry.resolve(&values).unwrap()], Timeouts::default());
-    assert!(hub.read_only("ro", "reads"));
+    assert!(hub.read_only("ro", "reads", &|| false));
     for tool in ["writes", "claims", "absent"] {
-        assert!(!hub.read_only("ro", tool), "{tool}");
+        assert!(!hub.read_only("ro", tool, &|| false), "{tool}");
     }
-    assert!(!hub.read_only("other", "reads"));
+    assert!(!hub.read_only("other", "reads", &|| false));
 }
 
 /// A stdio server of a task works in the task's folder; checked from the window, in
@@ -814,7 +817,12 @@ fn a_stdio_server_works_in_the_task_folder_and_a_probe_in_the_home() {
     let mut task = harness.create_task(&repo, "mcp-cwd", "HEAD").unwrap();
     assert!(harness.attach_mcp(&mut task).unwrap());
     // The server says where it runs and exits: the listing fails, the file stays.
-    assert!(task.mcp.as_mut().unwrap().tools(Some("where")).is_err());
+    assert!(task
+        .mcp
+        .as_mut()
+        .unwrap()
+        .tools(Some("where"), &|| false)
+        .is_err());
     let folder = termorcharness_platform::canonicalize(&task.worktree.path).unwrap();
     let read = || std::fs::read_to_string(&said).unwrap();
     assert_eq!(read(), format!("{}|given", folder.display()));

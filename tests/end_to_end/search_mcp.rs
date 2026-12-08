@@ -307,6 +307,64 @@ fn an_https_and_a_stdio_server_answer_mcp_tools() {
     harness.close_task(task).unwrap();
 }
 
+/// A user's Stop while a cell waits on a hung MCP tool (its bound is 12 h): the call
+/// ends at once with the interrupted error, journaled in `host.result` as
+/// `interrupted`, told apart from a failure, and the turn stops.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "stdio MCP servers are refused on Windows (ServerSpec::parse), and the server is in sh"
+)]
+fn a_user_stop_ends_a_hung_mcp_call_and_the_journal_says_interrupted() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let script = STDIO_SERVER.replace(
+        "    *)\n      if cat",
+        "    *'\"name\":\"hang\"'*) continue ;;\n    *)\n      if cat",
+    );
+    let stdio = format!("local=stdio:{}", json!(["/bin/sh", "-c", script]));
+    let mut config = HarnessConfig::new(dir.path().join("data"));
+    config.mcp_servers = vec![termorcharness::mcp::ServerSpec::parse(&stdio).unwrap()];
+    let approver = Scripted::new(vec![Decision::Allow.into(); 2]);
+    let harness = Harness::open(config, approver, Arc::new(Collect::default())).unwrap();
+    let mut task = harness.create_task(&repo, "mcp-stop", "HEAD").unwrap();
+    let control = task.turn_control();
+    let admitted = control.admit();
+    // As `Sessions::stop` raises a user's Stop: the admitted turn's stop, then the
+    // interruption of the task and of its cell.
+    let (interrupter, stop) = (task.interrupter(), control.clone());
+    let stop = std::thread::spawn(move || {
+        // Long enough for the kernel to start and the call to reach the server.
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert!(stop.stop_admitted("arrêt de l'utilisateur"));
+        stop.interrupt();
+        interrupter.interrupt();
+        std::time::Instant::now()
+    });
+    let mut engine = ScriptedEngine::from_cells(&["termorcharness.mcp('local', 'hang')"]);
+    let ran = harness.run_turn(&mut task, "Appelle l'outil", &mut engine);
+    let after = stop.join().unwrap().elapsed();
+    drop(admitted);
+    assert!(ran.is_err(), "{ran:?}");
+    assert!(after < std::time::Duration::from_secs(2), "{after:?}");
+    let journal = harness.journal().events("mcp-stop", 0, 1000).unwrap();
+    let result = journal
+        .iter()
+        .find(|e| e.kind == "host.result" && e.payload["method"] == "mcp.call")
+        .expect("the call has its result");
+    assert_eq!(result.payload["ok"], false);
+    assert_eq!(result.payload["interrupted"], true);
+    assert_eq!(
+        result.payload["error"],
+        format!("MCP server local: {}", termorcharness::mcp::INTERRUPTED)
+    );
+    assert!(!journal.iter().any(|e| e.kind.starts_with("mcp.")));
+    harness.close_task(task).unwrap();
+}
+
 /// A stdio server that dies at once is started six times in all, then
 /// disabled: each restart and the disabling are in the journal.
 #[test]

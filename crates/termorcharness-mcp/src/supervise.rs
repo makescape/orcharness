@@ -22,6 +22,9 @@ struct State {
     launches: u32,
     last_failure: Option<String>,
     disabled: Option<String>,
+    /// Its last process was stopped by the caller, not by a failure: the next
+    /// start replaces it without waiting and is no restart.
+    interrupted: bool,
 }
 
 #[derive(Default)]
@@ -40,15 +43,19 @@ impl Supervisor {
                 "MCP server {server} is disabled for this task after {MAX_RESTARTS} restarts (last failure: {reason})"
             ));
         }
-        if state.launches > 0 {
+        if state.launches > 0 && !state.interrupted {
             std::thread::sleep(Duration::from_millis(100 * u64::from(state.launches)));
         }
         Ok(())
     }
 
-    /// The process is running: a start after the first is a restart, journaled.
+    /// The process is running: a start after the first is a restart, journaled,
+    /// unless it replaces one the caller stopped ([`Supervisor::interrupted`]).
     pub(crate) fn launched(&mut self, server: &str) {
         let state = self.states.entry(server.into()).or_default();
+        if std::mem::take(&mut state.interrupted) {
+            return;
+        }
         if state.launches > 0 {
             self.events.push(HubEvent {
                 kind: "mcp.restarted",
@@ -77,6 +84,12 @@ impl Supervisor {
         Err(format!(
             "MCP server {server}: {reason}; disabled for this task after {MAX_RESTARTS} restarts"
         ))
+    }
+
+    /// The caller stopped a wait on `server` and its process goes: no failure, and
+    /// the next start is no restart.
+    pub(crate) fn interrupted(&mut self, server: &str) {
+        self.states.entry(server.into()).or_default().interrupted = true;
     }
 
     pub(crate) fn take_events(&mut self) -> Vec<HubEvent> {

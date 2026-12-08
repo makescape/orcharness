@@ -59,6 +59,19 @@ impl Default for Timeouts {
     }
 }
 
+/// Asked by the caller while it waits on a server (a user's Stop, the task or the
+/// daemon closing): true ends the wait with [`INTERRUPTED`], as OpenCode aborts a tool
+/// call with its session.
+pub type Stop<'a> = &'a dyn Fn() -> bool;
+
+/// Why a call ended when its caller stopped it: neither a timeout nor a failure of
+/// the server. The call is never replayed, and does not count as a restart.
+pub const INTERRUPTED: &str =
+    "appel interrompu par l'arrêt demandé (ni délai dépassé, ni panne du serveur), non rejoué";
+
+/// How often a wait looks at its [`Stop`].
+const STOP_POLL: Duration = Duration::from_millis(50);
+
 /// Transport failure: the connection is dropped and reopened on next use.
 /// Server errors (JSON-RPC `error`) keep the connection.
 #[derive(Debug)]
@@ -68,12 +81,16 @@ enum Failure {
     /// A stdio server that could not be started at all (no launcher, missing
     /// program): not a crash, so not restarted.
     Launch(String),
+    /// The caller stopped the wait ([`Stop`]): the request may still run on the
+    /// server, so the connection is dropped, never read again.
+    Interrupted,
 }
 
 impl Failure {
     fn message(self) -> String {
         match self {
             Failure::Transport(m) | Failure::Server(m) | Failure::Launch(m) => m,
+            Failure::Interrupted => INTERRUPTED.to_owned(),
         }
     }
 }
@@ -83,13 +100,62 @@ fn transport(error: impl std::fmt::Display) -> Failure {
 }
 
 trait Transport: Send {
-    /// Sends one JSON-RPC message; with `id`, waits for its response.
+    /// Sends one JSON-RPC message; with `id`, waits for its response, until `stop`.
     fn send(
         &mut self,
         message: &Value,
         id: Option<u64>,
         timeout: Duration,
+        stop: Stop,
     ) -> Result<Option<Value>, Failure>;
+}
+
+/// The socket of an HTTP exchange run on its own thread ([`off_thread`]): closing it
+/// ends that thread's wait at once, before or after the socket is opened.
+#[derive(Clone, Default)]
+struct Hangup(std::sync::Arc<std::sync::Mutex<(bool, Option<std::net::TcpStream>)>>);
+
+impl Hangup {
+    fn opened(&self, socket: &std::net::TcpStream) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match state.0 {
+            true => drop(socket.shutdown(std::net::Shutdown::Both)),
+            false => state.1 = socket.try_clone().ok(),
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 = true;
+        if let Some(socket) = state.1.take() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// Runs one HTTP exchange on a thread of its own while `stop` is looked at: a stop
+/// closes its socket, so the thread ends and its answer, if any, is never read.
+fn off_thread<T: Send + 'static>(
+    stop: Stop,
+    work: impl FnOnce(&Hangup) -> Result<T, Failure> + Send + 'static,
+) -> Result<T, Failure> {
+    let hangup = Hangup::default();
+    let (done, result) = mpsc::channel();
+    let socket = hangup.clone();
+    std::thread::spawn(move || {
+        let _ = done.send(work(&socket));
+    });
+    loop {
+        match result.recv_timeout(STOP_POLL) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Disconnected) => return Err(transport("échange HTTP perdu")),
+            Err(RecvTimeoutError::Timeout) if stop() => {
+                hangup.close();
+                return Err(Failure::Interrupted);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
 }
 
 fn json_post(
@@ -98,6 +164,7 @@ fn json_post(
     extra: &[(&str, &str)],
     timeout: Duration,
     tls: &Tls,
+    hangup: &Hangup,
 ) -> Result<Response, Failure> {
     let mut headers = vec![
         ("Content-Type", "application/json"),
@@ -105,7 +172,16 @@ fn json_post(
     ];
     headers.extend_from_slice(extra);
     let body = serde_json::to_vec(message).map_err(transport)?;
-    let response = request(url, "POST", &headers, Some(&body), timeout, tls).map_err(transport)?;
+    let response = request(
+        url,
+        "POST",
+        &headers,
+        Some(&body),
+        timeout,
+        tls,
+        &|socket| hangup.opened(socket),
+    )
+    .map_err(transport)?;
     if !(200..300).contains(&response.status) {
         let status = response.status;
         let text = response.text(2000).unwrap_or_default();
@@ -131,13 +207,16 @@ fn await_reply(
     inbox: &Receiver<Value>,
     id: u64,
     timeout: Duration,
+    stop: Stop,
     mut answer: impl FnMut(&Value) -> Result<(), Failure>,
 ) -> Result<Value, Failure> {
     let deadline = Instant::now() + timeout;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        let incoming = match inbox.recv_timeout(left) {
+        let incoming = match inbox.recv_timeout(left.min(STOP_POLL)) {
             Ok(value) => value,
+            Err(RecvTimeoutError::Timeout) if stop() => return Err(Failure::Interrupted),
+            Err(RecvTimeoutError::Timeout) if !left.is_zero() => continue,
             Err(RecvTimeoutError::Timeout) => {
                 return Err(transport(format!(
                     "pas de réponse en {} s",
@@ -185,10 +264,17 @@ impl Sse {
         timeout: Duration,
         tls: Tls,
         headers: Vec<(String, String)>,
+        stop: Stop,
     ) -> Result<Self, Failure> {
-        let mut sent = vec![("Accept", "text/event-stream")];
-        sent.extend(header_refs(&headers));
-        let response = request(url, "GET", &sent, None, timeout, &tls).map_err(transport)?;
+        let (get, get_tls, get_headers) = (url.clone(), tls.clone(), headers.clone());
+        let response = off_thread(stop, move |hangup| {
+            let mut sent = vec![("Accept", "text/event-stream")];
+            sent.extend(header_refs(&get_headers));
+            request(&get, "GET", &sent, None, timeout, &get_tls, &|socket| {
+                hangup.opened(socket)
+            })
+            .map_err(transport)
+        })?;
         if response.status != 200 || !response.is_event_stream() {
             let status = response.status;
             return Err(transport(format!(
@@ -219,9 +305,22 @@ impl Sse {
                 }
             }
         });
-        let endpoint = endpoint_rx
-            .recv_timeout(timeout)
-            .map_err(|_| transport("le serveur SSE n'a pas annoncé d'endpoint"))?;
+        let deadline = Instant::now() + timeout;
+        let endpoint = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match endpoint_rx.recv_timeout(left.min(STOP_POLL)) {
+                Ok(endpoint) => break endpoint,
+                Err(RecvTimeoutError::Timeout) if stop() => {
+                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                    return Err(Failure::Interrupted);
+                }
+                Err(RecvTimeoutError::Timeout) if !left.is_zero() => {}
+                Err(_) => {
+                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                    return Err(transport("le serveur SSE n'a pas annoncé d'endpoint"));
+                }
+            }
+        };
         Ok(Self {
             endpoint: url.join(&endpoint).map_err(transport)?,
             inbox,
@@ -238,13 +337,26 @@ impl Transport for Sse {
         message: &Value,
         id: Option<u64>,
         timeout: Duration,
+        stop: Stop,
     ) -> Result<Option<Value>, Failure> {
-        let headers = header_refs(&self.headers);
-        let _ = json_post(&self.endpoint, message, &headers, timeout, &self.tls)?.text(64 * 1024);
+        let (endpoint, tls, headers) = (
+            self.endpoint.clone(),
+            self.tls.clone(),
+            self.headers.clone(),
+        );
+        let posted = message.clone();
+        off_thread(stop, move |hangup| {
+            let headers = header_refs(&headers);
+            let response = json_post(&endpoint, &posted, &headers, timeout, &tls, hangup)?;
+            let _ = response.text(64 * 1024);
+            Ok(())
+        })?;
         let Some(id) = id else { return Ok(None) };
+        let headers = header_refs(&self.headers);
         let (endpoint, tls) = (&self.endpoint, &self.tls);
-        await_reply(&self.inbox, id, timeout, |reply| {
-            json_post(endpoint, reply, &headers, timeout, tls)?
+        // A ping's answer is short: posted here, not stopped half way.
+        await_reply(&self.inbox, id, timeout, stop, |reply| {
+            json_post(endpoint, reply, &headers, timeout, tls, &Hangup::default())?
                 .text(64 * 1024)
                 .map(drop)
                 .map_err(transport)
@@ -273,37 +385,48 @@ impl Transport for Streamable {
         message: &Value,
         id: Option<u64>,
         timeout: Duration,
+        stop: Stop,
     ) -> Result<Option<Value>, Failure> {
-        let session = self.session.clone();
-        let mut extra = header_refs(&self.headers);
-        if let Some(session) = session.as_deref() {
-            extra.push(("Mcp-Session-Id", session));
+        let (url, tls, headers) = (self.url.clone(), self.tls.clone(), self.headers.clone());
+        let (session, posted) = (self.session.clone(), message.clone());
+        let (session, reply) = off_thread(stop, move |hangup| {
+            let mut extra = header_refs(&headers);
+            if let Some(session) = session.as_deref() {
+                extra.push(("Mcp-Session-Id", session));
+            }
+            let response = json_post(&url, &posted, &extra, timeout, &tls, hangup)?;
+            let session = response.header("mcp-session-id").map(str::to_string);
+            Ok((session, answer(response, id)))
+        })?;
+        if session.is_some() {
+            self.session = session;
         }
-        let mut response = json_post(&self.url, message, &extra, timeout, &self.tls)?;
-        if let Some(session) = response.header("mcp-session-id") {
-            self.session = Some(session.to_string());
-        }
-        let Some(id) = id else {
-            let _ = response.text(64 * 1024);
-            return Ok(None);
-        };
-        if response.is_event_stream() {
-            while let Some(event) = next_event(&mut response.body).map_err(transport)? {
-                if let Ok(value) = serde_json::from_str::<Value>(&event.data) {
-                    if let Some(found) = response_to(value, id) {
-                        return Ok(Some(found));
-                    }
+        reply
+    }
+}
+
+/// The answer to `id` in a streamable HTTP response, JSON or event stream.
+fn answer(mut response: Response, id: Option<u64>) -> Result<Option<Value>, Failure> {
+    let Some(id) = id else {
+        let _ = response.text(64 * 1024);
+        return Ok(None);
+    };
+    if response.is_event_stream() {
+        while let Some(event) = next_event(&mut response.body).map_err(transport)? {
+            if let Ok(value) = serde_json::from_str::<Value>(&event.data) {
+                if let Some(found) = response_to(value, id) {
+                    return Ok(Some(found));
                 }
             }
-            return Err(transport("flux fermé sans réponse"));
         }
-        let text = response.text(64 * 1024 * 1024).map_err(transport)?;
-        let value: Value = serde_json::from_str(&text)
-            .map_err(|e| transport(format!("réponse JSON invalide : {e}")))?;
-        response_to(value, id)
-            .map(Some)
-            .ok_or_else(|| transport("réponse sans l'identifiant de la requête"))
+        return Err(transport("flux fermé sans réponse"));
     }
+    let text = response.text(64 * 1024 * 1024).map_err(transport)?;
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|e| transport(format!("réponse JSON invalide : {e}")))?;
+    response_to(value, id)
+        .map(Some)
+        .ok_or_else(|| transport("réponse sans l'identifiant de la requête"))
 }
 
 pub struct Client {
@@ -315,14 +438,17 @@ pub struct Client {
 }
 
 impl Client {
-    /// The MCP handshake over a transport just opened, within `startup`.
-    fn connect(transport: Box<dyn Transport>, startup: Duration) -> Result<Self, Failure> {
-        let mut client = Self {
+    fn new(transport: Box<dyn Transport>) -> Self {
+        Self {
             transport,
             next_id: 0,
             read_only: None,
-        };
-        client.request(
+        }
+    }
+
+    /// The MCP handshake over a transport just opened, within `startup`.
+    fn handshake(&mut self, startup: Duration, stop: Stop) -> Result<(), Failure> {
+        self.request(
             "initialize",
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
@@ -330,10 +456,11 @@ impl Client {
                 "clientInfo": { "name": "termorcharness", "version": env!("CARGO_PKG_VERSION") },
             }),
             startup,
+            stop,
         )?;
         let notification = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-        client.transport.send(&notification, None, startup)?;
-        Ok(client)
+        self.transport.send(&notification, None, startup, stop)?;
+        Ok(())
     }
 
     fn request(
@@ -341,13 +468,14 @@ impl Client {
         method: &str,
         params: Value,
         timeout: Duration,
+        stop: Stop,
     ) -> Result<Value, Failure> {
         self.next_id += 1;
         let id = self.next_id;
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let reply = self
             .transport
-            .send(&message, Some(id), timeout)?
+            .send(&message, Some(id), timeout, stop)?
             .ok_or_else(|| transport("aucune réponse"))?;
         if let Some(error) = reply.get("error") {
             let text = error
@@ -360,7 +488,7 @@ impl Client {
     }
 
     /// Every page of `tools/list`, each within `catalog`.
-    fn list_tools(&mut self, catalog: Duration) -> Result<Vec<Value>, Failure> {
+    fn list_tools(&mut self, catalog: Duration, stop: Stop) -> Result<Vec<Value>, Failure> {
         let mut tools = Vec::new();
         let mut read_only = BTreeSet::new();
         let mut cursor: Option<String> = None;
@@ -369,7 +497,7 @@ impl Client {
                 Some(cursor) => json!({ "cursor": cursor }),
                 None => json!({}),
             };
-            let page = self.request("tools/list", params, catalog)?;
+            let page = self.request("tools/list", params, catalog, stop)?;
             if let Some(items) = page.get("tools").and_then(Value::as_array) {
                 read_only.extend(
                     items
@@ -459,7 +587,7 @@ impl Hub {
         events
     }
 
-    fn open(&self, spec: &ServerSpec) -> Result<Box<dyn Transport>, Failure> {
+    fn open(&self, spec: &ServerSpec, stop: Stop) -> Result<Box<dyn Transport>, Failure> {
         let url = || Url::parse(spec.url.as_deref().unwrap_or_default()).map_err(transport);
         Ok(match spec.transport {
             TransportKind::Sse => Box::new(Sse::connect(
@@ -467,6 +595,7 @@ impl Hub {
                 self.timeouts.startup,
                 self.tls.clone(),
                 spec.headers.clone(),
+                stop,
             )?),
             TransportKind::StreamableHttp => Box::new(Streamable {
                 url: url()?,
@@ -485,25 +614,38 @@ impl Hub {
     }
 
     /// Opens a connection; a stdio server is started again after a failure of
-    /// its handshake, within its restarts. A launch error is not retried.
-    fn connect(&mut self, spec: &ServerSpec) -> Result<Client, String> {
+    /// its handshake, within its restarts. A launch error is not retried, nor a
+    /// handshake the caller stopped.
+    fn connect(&mut self, spec: &ServerSpec, stop: Stop) -> Result<Client, String> {
         let name = spec.name.as_str();
         let error = |failure: Failure| format!("MCP server {name}: {}", failure.message());
         if spec.transport != TransportKind::Stdio {
-            return self
-                .open(spec)
-                .and_then(|transport| Client::connect(transport, self.timeouts.startup))
-                .map_err(error);
+            let mut client = Client::new(self.open(spec, stop).map_err(error)?);
+            return match client.handshake(self.timeouts.startup, stop) {
+                Ok(()) => Ok(client),
+                Err(failure) => Err(error(failure)),
+            };
         }
         loop {
             self.supervisor.before_launch(name)?;
-            let transport = self.open(spec).map_err(error)?;
+            let mut client = Client::new(self.open(spec, stop).map_err(error)?);
             self.supervisor.launched(name);
-            match Client::connect(transport, self.timeouts.startup) {
-                Ok(client) => return Ok(client),
+            match client.handshake(self.timeouts.startup, stop) {
+                Ok(()) => return Ok(client),
+                Err(Failure::Interrupted) => return Err(self.interrupted(name, client)),
                 Err(failure) => self.supervisor.failed(name, &failure.message())?,
             }
         }
+    }
+
+    /// The caller stopped a wait on `client`: the request may still run on the
+    /// server, so the connection is never read again. Stopping a stdio process takes
+    /// up to [`stdio::CLOSE_GRACE`] and [`stdio::FORCE_KILL_AFTER`]: done aside, so the
+    /// caller is not held. The next call opens a new connection, which is no restart.
+    fn interrupted(&mut self, name: &str, client: Client) -> String {
+        self.supervisor.interrupted(name);
+        std::thread::spawn(move || drop(client));
+        format!("MCP server {name}: {INTERRUPTED}")
     }
 
     /// [`Hub::reach`], its error with the server's secrets masked: a server may
@@ -511,9 +653,10 @@ impl Hub {
     fn with_client<T>(
         &mut self,
         name: &str,
+        stop: Stop,
         action: impl FnOnce(&mut Client) -> Result<T, Failure>,
     ) -> Result<T, String> {
-        self.reach(name, action)
+        self.reach(name, stop, action)
             .map_err(|error| self.mask(name, &error))
     }
 
@@ -527,6 +670,7 @@ impl Hub {
     fn reach<T>(
         &mut self,
         name: &str,
+        stop: Stop,
         action: impl FnOnce(&mut Client) -> Result<T, Failure>,
     ) -> Result<T, String> {
         let spec = self
@@ -542,13 +686,17 @@ impl Hub {
             })?
             .clone();
         if !self.clients.contains_key(name) {
-            let client = self.connect(&spec)?;
+            let client = self.connect(&spec, stop)?;
             self.clients.insert(name.into(), client);
         }
         let client = self.clients.get_mut(name).expect("connected above");
         match action(client) {
             Ok(value) => Ok(value),
             Err(Failure::Server(message)) => Err(format!("MCP server {name}: {message}")),
+            Err(Failure::Interrupted) => {
+                let client = self.clients.remove(name).expect("used above");
+                Err(self.interrupted(name, client))
+            }
             Err(failure) => {
                 // Dropping the client stops a stdio process; never retried here,
                 // since a tool call may not be safe to repeat.
@@ -569,7 +717,8 @@ impl Hub {
 
     /// `{server: [{name, description, inputSchema}…]}`, or `{server: {"error": …}}`
     /// for a server that cannot be reached. One server asked: its error as `Err`.
-    pub fn tools(&mut self, server: Option<&str>) -> Result<Value, String> {
+    /// Stopped (`stop`), the whole listing ends with [`INTERRUPTED`].
+    pub fn tools(&mut self, server: Option<&str>, stop: Stop) -> Result<Value, String> {
         let names: Vec<String> = match server {
             Some(name) => vec![name.to_string()],
             None => self.servers.iter().map(|s| s.name.clone()).collect(),
@@ -577,11 +726,12 @@ impl Hub {
         let mut listing = serde_json::Map::new();
         for name in names {
             let catalog = self.timeouts.catalog;
-            let entry = match self.with_client(&name, |client| client.list_tools(catalog)) {
-                Ok(tools) => self.masked(&name, Value::Array(tools)),
-                Err(error) if server.is_some() => return Err(error),
-                Err(error) => json!({ "error": error }),
-            };
+            let entry =
+                match self.with_client(&name, stop, |client| client.list_tools(catalog, stop)) {
+                    Ok(tools) => self.masked(&name, Value::Array(tools)),
+                    Err(error) if server.is_some() || stop() => return Err(error),
+                    Err(error) => json!({ "error": error }),
+                };
             listing.insert(name, entry);
         }
         Ok(Value::Object(listing))
@@ -590,24 +740,31 @@ impl Hub {
     /// Whether `server` listed `tool` with `annotations.readOnlyHint: true` on its
     /// current connection, listing its tools first if this connection has not. A server
     /// out of reach, or a tool it did not mark, is not read-only.
-    pub fn read_only(&mut self, server: &str, tool: &str) -> bool {
+    pub fn read_only(&mut self, server: &str, tool: &str, stop: Stop) -> bool {
         let catalog = self.timeouts.catalog;
         let listed = |client: &mut Client| match &client.read_only {
             Some(names) => Ok(names.contains(tool)),
             None => client
-                .list_tools(catalog)
+                .list_tools(catalog, stop)
                 .map(|_| client.read_only.as_ref().is_some_and(|n| n.contains(tool))),
         };
-        self.with_client(server, listed).unwrap_or(false)
+        self.with_client(server, stop, listed).unwrap_or(false)
     }
 
     /// The MCP `tools/call` result as the server sent it (`content`, `isError`…), the
     /// server's secrets masked in it: a result with `isError` may echo a header.
-    pub fn call(&mut self, server: &str, tool: &str, arguments: Value) -> Result<Value, String> {
+    /// Stopped (`stop`), it ends with [`INTERRUPTED`] and is never replayed.
+    pub fn call(
+        &mut self,
+        server: &str,
+        tool: &str,
+        arguments: Value,
+        stop: Stop,
+    ) -> Result<Value, String> {
         let params = json!({ "name": tool, "arguments": arguments });
         let execution = self.timeouts.execution;
-        self.with_client(server, |client| {
-            client.request("tools/call", params, execution)
+        self.with_client(server, stop, |client| {
+            client.request("tools/call", params, execution, stop)
         })
         .map(|result| self.masked(server, result))
     }
