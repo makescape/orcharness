@@ -29,6 +29,10 @@ pub struct ServerSpec {
     pub command: Option<Vec<String>>,
     /// Stdio: outbound network allowed to the server (`stdio+net:`).
     pub network: bool,
+    /// Stdio: started outside the sandbox, with the user's own environment. Only the
+    /// user's `mcp.json` grants it (`"termorcharness": {"unsandboxed": true}`); `--mcp`
+    /// has no syntax for it.
+    pub unsandboxed: bool,
     /// SSE and streamable HTTP: sent with every request (`Authorization`…).
     pub headers: Vec<(String, String)>,
     /// Stdio: variables given to the server, besides `PATH` and the locale.
@@ -108,6 +112,7 @@ impl ServerSpec {
             url: Some(url.into()),
             command: None,
             network: false,
+            unsandboxed: false,
             headers: Vec::new(),
             env: Vec::new(),
             secrets: Vec::new(),
@@ -116,7 +121,7 @@ impl ServerSpec {
 
     /// A stdio server started by the harness under its sandbox. Refused on Windows:
     /// the AppContainer launcher does not start them yet (a `.cmd` such as `npx`
-    /// cannot read its parents there), and nothing starts outside the sandbox.
+    /// cannot read its parents there), and a server is unsandboxed only by the user.
     pub fn stdio(name: &str, command: Vec<String>, network: bool) -> Result<Self, String> {
         if !valid_name(name) {
             return Err(format!("nom de serveur invalide « {name} »"));
@@ -142,6 +147,7 @@ impl ServerSpec {
             url: None,
             command: Some(command),
             network,
+            unsandboxed: false,
             headers: Vec::new(),
             env: Vec::new(),
             secrets: Vec::new(),
@@ -212,6 +218,9 @@ impl ServerSpec {
         }
         if self.network {
             value["network"] = json!(true);
+        }
+        if self.unsandboxed {
+            value["unsandboxed"] = json!(true);
         }
         if !self.headers.is_empty() {
             let names: Vec<&str> = self.headers.iter().map(|(n, _)| n.as_str()).collect();

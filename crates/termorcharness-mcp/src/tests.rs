@@ -467,6 +467,7 @@ fn a_stdio_server_without_launcher_or_whose_launch_fails_never_runs() {
         url: None,
         command: Some(vec!["server".into()]),
         network: false,
+        unsandboxed: false,
         headers: Vec::new(),
         env: Vec::new(),
         secrets: Vec::new(),

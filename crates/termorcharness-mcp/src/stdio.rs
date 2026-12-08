@@ -1,7 +1,8 @@
 //! Stdio transport: a server process the harness starts, one JSON-RPC message
 //! per line on its stdin and stdout. The command comes from a [`Launcher`]
-//! given by the harness, which wraps it in the sandbox and owns its profile:
-//! this crate never starts a process on its own.
+//! given by the harness, which wraps it in the sandbox and owns its profile (or,
+//! for a server the user unsandboxed, leaves it out): this crate never starts a
+//! process on its own.
 use crate::{await_reply, transport, Failure, ServerSpec, Transport};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -11,7 +12,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Builds the sandboxed command of a stdio server; an error starts nothing.
+/// Builds the command of a stdio server, sandboxed unless the user unsandboxed it;
+/// an error starts nothing.
 pub type Launcher = Arc<dyn Fn(&ServerSpec) -> Result<Command, String> + Send + Sync>;
 
 /// Longest message line kept from a server (a screenshot in base64 fits).

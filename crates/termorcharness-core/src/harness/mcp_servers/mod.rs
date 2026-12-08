@@ -252,9 +252,11 @@ impl Harness {
             .iter()
             .find(|(n, _)| n == name)
             .ok_or_else(|| HarnessError::Mcp(format!("pas de serveur {name}")))?;
-        let entry = Entry::parse(name, server).map_err(HarnessError::Mcp)?;
+        let entry = Entry::parse_user(name, server).map_err(HarnessError::Mcp)?;
+        let unsandboxed = entry.unsandboxed();
         let failed = |error: String| McpProbe {
             name: name.to_owned(),
+            unsandboxed,
             tools: Vec::new(),
             error: Some(error),
         };
@@ -270,6 +272,7 @@ impl Harness {
         Ok(match hub.tools(Some(name)) {
             Ok(listing) => McpProbe {
                 name: name.to_owned(),
+                unsandboxed,
                 tools: listing[name]
                     .as_array()
                     .map(|tools| tools.iter().map(tool).collect())
@@ -307,7 +310,8 @@ impl Harness {
             Ok(servers) => {
                 for (name, server) in servers {
                     reserved.push(name.clone());
-                    match Entry::parse(&name, &server) {
+                    // The one source that may start a server outside the sandbox.
+                    match Entry::parse_user(&name, &server) {
                         Ok(entry) => entries.push(("user".into(), entry)),
                         Err(reason) => skip(&name, "user", reason),
                     }
