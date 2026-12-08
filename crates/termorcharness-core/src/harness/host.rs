@@ -474,10 +474,10 @@ impl TurnHandler<'_> {
 }
 
 /// Masks an MCP result: every string with the task's secrets and the journal's redaction,
-/// but the base64 of binary content where the MCP schema puts it (`data` of an image or
-/// audio part, `blob` of a resource, [`mask_blob`]). There, only the task's known values
-/// are masked, in every form they take (base64 included): the redaction of token formats
-/// can match a run of base64 by chance (`AKIA…`) and corrupt an image.
+/// but the base64 fields where the MCP schema puts them (`data` of an image or audio part,
+/// `blob` of a resource, [`mask_base64`]). In binary content there, only the task's known
+/// values are masked, in every form they take (base64 included): the redaction of token
+/// formats can match a run of base64 by chance (`AKIA…`) and corrupt an image.
 fn mask_mcp_text(values: &SecretValues, value: &mut Value) {
     let Value::Object(map) = value else {
         values.sanitize_value(value);
@@ -510,9 +510,18 @@ fn mask_mcp_part(values: &SecretValues, part: &mut Value, resource: bool) {
     for (name, item) in map.iter_mut() {
         match name.as_str() {
             "data" if matches!(kind.as_deref(), Some("image" | "audio")) && !resource => {
-                mask_known(values, item);
+                mask_base64(values, true, item);
             }
-            "blob" if resource => mask_blob(values, mime.as_deref(), item),
+            "blob" if resource => {
+                // An SVG's `+xml` is text.
+                let binary = mime.as_deref().is_some_and(|mime| {
+                    ["image/", "audio/", "video/"]
+                        .iter()
+                        .any(|kind| mime.starts_with(kind))
+                        && !mime.ends_with("+xml")
+                });
+                mask_base64(values, binary, item);
+            }
             "resource" if kind.as_deref() == Some("resource") && !resource => {
                 mask_mcp_part(values, item, true);
             }
@@ -523,15 +532,16 @@ fn mask_mcp_part(values: &SecretValues, part: &mut Value, resource: bool) {
     }
 }
 
-/// A resource's `blob`. Its raw text first: a known value found there as it is (one that
-/// is itself base64, say) is masked in place, and the cell gets that text, no longer
-/// valid base64. Then decoded as a lenient decoder would ([`lenient_base64`]): text when
-/// it decodes to UTF-8 and its MIME type is not an image, audio or video one (an SVG's
-/// `+xml` is text), masked whole and encoded again, valid base64; binary otherwise, its
-/// base64 masked of the known values only when it is the standard, padded base64 MCP
-/// specifies, else masked as a plain string too. A blob that does not decode is a plain
-/// string.
-fn mask_blob(values: &SecretValues, mime: Option<&str>, item: &mut Value) {
+/// Every base64 field of an MCP result: a resource's `blob`, an image or audio part's
+/// `data` (`binary`, as a blob of an image, audio or video type). Its raw text first: a
+/// known value found there as it is (one that is itself base64, say) is masked in place,
+/// and the cell gets that text, no longer valid base64. Then decoded as a lenient decoder
+/// would ([`lenient_base64`]): text when it decodes to UTF-8 and is not `binary`, masked
+/// whole and encoded again, valid base64; binary otherwise, the standard base64 of its
+/// bytes searched for the known values, and masked as a plain string too when the field
+/// is not the standard, padded base64 MCP specifies. A field that does not decode is a
+/// plain string.
+fn mask_base64(values: &SecretValues, binary: bool, item: &mut Value) {
     let Value::String(raw) = item else {
         values.sanitize_value(item);
         return;
@@ -545,12 +555,6 @@ fn mask_blob(values: &SecretValues, mime: Option<&str>, item: &mut Value) {
         values.sanitize_value(item);
         return;
     };
-    let binary = mime.is_some_and(|mime| {
-        ["image/", "audio/", "video/"]
-            .iter()
-            .any(|kind| mime.starts_with(kind))
-            && !mime.ends_with("+xml")
-    });
     match String::from_utf8(bytes) {
         Ok(text) if !binary => {
             let sanitized = values.sanitize(&text);
@@ -594,20 +598,6 @@ fn lenient_base64(text: &str) -> Option<Vec<u8>> {
         canonical.push('=');
     }
     crate::image::decode_base64(&canonical).ok()
-}
-
-/// The task's known values masked in a string of base64, in every form, base64 included.
-fn mask_known(values: &SecretValues, item: &mut Value) {
-    match item {
-        Value::String(text) => {
-            if let Some((masked, _)) = values.mask(text) {
-                *text = masked;
-            }
-        }
-        other => {
-            values.sanitize_value(other);
-        }
-    }
 }
 
 /// What a host call handed to the kernel that taints its task: lines of a file

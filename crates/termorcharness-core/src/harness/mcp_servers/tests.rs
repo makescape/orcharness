@@ -2500,6 +2500,8 @@ fn docs_server(instructions: &str) -> u16 {
             Some("big") => {
                 json!({ "content": [{ "type": "text", "text": "a".repeat(9 * 1024 * 1024) }] })
             }
+            Some("spaced image") => json!({ "content": [
+                { "type": "image", "mimeType": "image/png", "data": spaced_secret() }] }),
             Some("blob") => json!({ "content": [
                 { "type": "resource", "resource": text_blob() },
                 { "type": "text", "text": "x", "blob": straddling_token() }] }),
@@ -2512,14 +2514,8 @@ fn docs_server(instructions: &str) -> u16 {
             json!({ "contents": [text_blob()] })
         }
         Some("resources/read") if message["params"]["uri"] == "docs://spaced" => {
-            let encoded = crate::image::encode_base64(BLOB_SECRET.as_bytes());
-            let spaced: Vec<String> = encoded
-                .as_bytes()
-                .chunks(4)
-                .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
-                .collect();
             json!({ "contents": [{ "uri": "docs://spaced", "mimeType": "text/plain",
-                "blob": spaced.join(" ") }] })
+                "blob": spaced_secret() }] })
         }
         Some("resources/read") if message["params"]["uri"] == "docs://raw" => {
             json!({ "contents": [{ "uri": "docs://raw", "mimeType": "text/plain",
@@ -2550,8 +2546,21 @@ fn text_blob() -> Value {
     json!({ "uri": "docs://blob", "mimeType": "text/plain", "blob": blob })
 }
 
-/// The base64 of an image part holding a run the journal's redaction reads as an AWS key.
-const IMAGE_LIKE_A_TOKEN: &str = "iVBORw0KGgoAKIAABCDEFGHIJKLMNOP+/==";
+/// The base64 of an image part, standard and padded as MCP specifies, holding a run the
+/// journal's redaction reads as an AWS key.
+const IMAGE_LIKE_A_TOKEN: &str = "iVBORw0KGgoAKIAABCDEFGHIJKLMNOP+/w==";
+
+/// [`BLOB_SECRET`] in base64 with a space every four characters, as Python's `b64decode`
+/// still reads it.
+fn spaced_secret() -> String {
+    let encoded = crate::image::encode_base64(BLOB_SECRET.as_bytes());
+    let quads: Vec<&str> = encoded
+        .as_bytes()
+        .chunks(4)
+        .map(|chunk| std::str::from_utf8(chunk).unwrap())
+        .collect();
+    quads.join(" ")
+}
 
 /// A token whose first 10 characters fall before the journal's 2,000-byte cut of a
 /// resource's text.
@@ -2930,6 +2939,26 @@ fn a_known_value_in_a_spaced_base64_blob_is_masked() {
         return;
     }
     let output = blob_leak("docs://spaced");
+    assert!(output.contains("leak False"), "{output}");
+}
+
+/// A known value sent as base64 with a space every four characters in an image part's
+/// `data` is masked, as in a resource's `blob`: one rule for every base64 field.
+#[test]
+fn a_known_value_in_a_spaced_image_data_is_masked() {
+    if !runnable() {
+        return;
+    }
+    let env = format!("BLOB_KEY={BLOB_SECRET}\n");
+    // Spelled in pieces: the cell's own code is journaled too.
+    let cell = "import base64\n\
+        t = tools.docs['read'](what='spaced image')\n\
+        try:\n\
+        \x20   d = base64.b64decode(t['content'][0]['data']).decode('utf-8', 'replace')\n\
+        except Exception:\n\
+        \x20   d = ''\n\
+        print('leak', 'blob-secret' + '-0123' in d)\n";
+    let (_, output) = docs_run_env(PermissionMode::Auto, None, cell, Some(&env));
     assert!(output.contains("leak False"), "{output}");
 }
 
