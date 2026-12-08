@@ -133,7 +133,7 @@ pub struct HarnessConfig {
     pub flags: Flags,
     /// Toolchain directories the kernel may read and run (see [`toolchain`]).
     pub toolchains: Vec<PathBuf>,
-    /// MCP servers of every task, reached by the harness for `termorcharness.mcp`.
+    /// MCP servers of every task, reached by the harness for the kernel's `tools`.
     pub mcp_servers: Vec<termorcharness_mcp::ServerSpec>,
     /// Roots of `https://` MCP servers: the system's, unless a test trusts its own.
     pub mcp_tls: termorcharness_mcp::Tls,

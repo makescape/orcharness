@@ -23,7 +23,7 @@ pub fn tool_result(result: &ToolResult) -> Value {
 }
 
 /// JSON-RPC answer of termorcharness's MCP server to everything except `tools/call`.
-pub fn mcp_reply(message: &Value, capabilities: Capabilities) -> Value {
+pub fn mcp_reply(message: &Value, capabilities: &Capabilities) -> Value {
     let id = message.get("id").cloned();
     let method = message["method"].as_str().unwrap_or_default();
     let result = match method {
@@ -64,7 +64,7 @@ pub fn mcp_reply(message: &Value, capabilities: Capabilities) -> Value {
 pub(super) fn answer_outside_turn(
     capabilities: Capabilities,
 ) -> impl FnMut(&mut ClaudeProcess, &Value) -> Result<bool, StreamError> {
-    move |process, message| answer_mcp(process, message, capabilities)
+    move |process, message| answer_mcp(process, message, &capabilities)
 }
 
 /// What a tool call or a permission request still open when a turn is interrupted gets back:
@@ -75,7 +75,7 @@ pub(super) fn answer_during_interrupt(
     capabilities: Capabilities,
 ) -> impl FnMut(&mut ClaudeProcess, &Value) -> Result<bool, StreamError> {
     move |process, message| {
-        if answer_mcp(process, message, capabilities)? {
+        if answer_mcp(process, message, &capabilities)? {
             return Ok(true);
         }
         let request = &message["request"];
@@ -98,7 +98,7 @@ pub(super) fn answer_during_interrupt(
 fn answer_mcp(
     process: &mut ClaudeProcess,
     message: &Value,
-    capabilities: Capabilities,
+    capabilities: &Capabilities,
 ) -> Result<bool, StreamError> {
     let request = &message["request"];
     let id = &message["request_id"];
@@ -124,16 +124,16 @@ mod tests {
             workers: true,
             ..Default::default()
         };
-        let list = mcp_reply(&json!({"id":1,"method":"tools/list"}), caps);
+        let list = mcp_reply(&json!({"id":1,"method":"tools/list"}), &caps);
         let listed = list["result"]["tools"].as_array().unwrap();
         assert!(listed.iter().any(|t| t["name"] == "spawn_task"));
-        assert!(super::super::is_ours(caps, "mcp__kernel__spawn_task"));
+        assert!(super::super::is_ours(&caps, "mcp__kernel__spawn_task"));
         for removed in ["send_task", "answer", "ask_coordinator"] {
             assert!(!listed.iter().any(|t| t["name"] == removed), "{removed}");
             let tool = format!("mcp__kernel__{removed}");
-            assert!(!super::super::is_ours(caps, &tool), "{removed}");
+            assert!(!super::super::is_ours(&caps, &tool), "{removed}");
             assert!(
-                !super::super::allowed_tools(caps).contains(&tool),
+                !super::super::allowed_tools(&caps).contains(&tool),
                 "{removed}"
             );
         }
@@ -143,25 +143,25 @@ mod tests {
     fn the_mcp_server_lists_run_code_only_and_rejects_unknown_methods() {
         let init = mcp_reply(
             &json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": "2025-11-25" } }),
-            Capabilities::default(),
+            &Capabilities::default(),
         );
         assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
         assert_eq!(init["result"]["serverInfo"]["name"], "kernel");
         let list = mcp_reply(
             &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
-            Capabilities::default(),
+            &Capabilities::default(),
         );
         let tools = list["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["name"], "run_code");
         let other = mcp_reply(
             &json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/list" }),
-            Capabilities::default(),
+            &Capabilities::default(),
         );
         assert_eq!(other["error"]["code"], -32601);
         let note = mcp_reply(
             &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-            Capabilities::default(),
+            &Capabilities::default(),
         );
         assert_eq!(note["id"], 0);
     }

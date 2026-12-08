@@ -4,7 +4,7 @@
 //! sandbox, whatever declared it (the user's `mcp.json`, an agent's own file, a
 //! trusted project, an orchestration package, `--mcp`, a driver). It gets the
 //! daemon's whole environment plus its declared `env`, and works in the task's
-//! folder. Its calls keep their card and their taint.
+//! folder. Its calls follow the user's MCP permission rules ([`crate::mcp_permissions`]).
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;

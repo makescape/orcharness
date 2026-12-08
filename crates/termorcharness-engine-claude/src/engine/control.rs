@@ -71,7 +71,7 @@ impl ClaudeEngine {
             };
         }
         check_tools(init, |name| {
-            is_ours(self.config.capabilities, name)
+            is_ours(&self.config.capabilities, name)
                 || self.question_tool(name)
                 || (self.sdk_kernel_plan() && name == PROPOSE_PLAN_ID)
         })
@@ -144,7 +144,7 @@ impl ClaudeEngine {
                 process
                     .respond(
                         &id,
-                        json!({ "mcp_response": mcp_reply(&request["message"], self.config.capabilities) }),
+                        json!({ "mcp_response": mcp_reply(&request["message"], &self.config.capabilities) }),
                     )
                     .map_err(err)?;
             }
@@ -174,7 +174,7 @@ impl ClaudeEngine {
                     && self.permission_mode == ClaudePermissionMode::Auto
                     && request["tool_name"]
                         .as_str()
-                        .is_some_and(|name| is_ours(self.config.capabilities, name))
+                        .is_some_and(|name| is_ours(&self.config.capabilities, name))
                     && request["input"].is_object()
                     && request["tool_use_id"]
                         .as_str()
@@ -205,7 +205,7 @@ impl ClaudeEngine {
                     && self.permission_mode != ClaudePermissionMode::Auto
                     && request["tool_name"].as_str().is_some_and(|tool| {
                         (kernel_plan && tool == PROPOSE_PLAN_ID)
-                            || (is_ours(self.config.capabilities, tool)
+                            || (is_ours(&self.config.capabilities, tool)
                                 && (tool == TOOL_ID
                                     || self.permission_mode == ClaudePermissionMode::KernelPlan
                                     || self.config.sdk_bridge.is_some()))
@@ -279,24 +279,20 @@ mod tests {
     use super::*;
     use termorcharness_core::engine::{Capabilities, DELEGATE_TOOL};
 
-    const NONE: Capabilities = Capabilities {
-        generic_prompt: false,
-        meter: false,
-        grep: false,
-        container: None,
-        mcp: false,
-        agents: false,
-        workers: false,
-        agent_engines: &[],
-        service: false,
-    };
+    fn none() -> Capabilities {
+        Capabilities::default()
+    }
 
     #[test]
     fn any_version_runs_but_never_with_another_tool() {
         let init = |tools: Value| json!({ "claude_code_version": "9.9.9", "tools": tools });
-        assert!(check_tools(&init(json!([TOOL_ID])), |name| is_ours(NONE, name)).is_ok());
-        assert!(check_tools(&init(json!([TOOL_ID, "Bash"])), |name| is_ours(NONE, name)).is_err());
-        assert!(check_tools(&init(json!([])), |name| is_ours(NONE, name)).is_err());
+        assert!(check_tools(&init(json!([TOOL_ID])), |name| is_ours(&none(), name)).is_ok());
+        assert!(check_tools(&init(json!([TOOL_ID, "Bash"])), |name| is_ours(
+            &none(),
+            name
+        ))
+        .is_err());
+        assert!(check_tools(&init(json!([])), |name| is_ours(&none(), name)).is_err());
     }
 
     #[test]
@@ -307,30 +303,32 @@ mod tests {
         let init = |tools: Value| json!({ "tools": tools });
         let delegates = Capabilities {
             agents: true,
-            ..NONE
+            ..none()
         };
         assert!(
             check_tools(&init(json!([TOOL_ID, DELEGATE_ID])), |name| is_ours(
-                delegates, name
+                &delegates, name
             ))
             .is_ok()
         );
         assert!(
             check_tools(&init(json!([TOOL_ID, DELEGATE_ID])), |name| is_ours(
-                NONE, name
+                &none(),
+                name
             ))
             .is_err()
         );
         // The name of the journals before DEV-ESC-60 is another server: stopped.
         assert!(
             check_tools(&init(json!(["mcp__escape__run_code"])), |name| is_ours(
-                NONE, name
+                &none(),
+                name
             ))
             .is_err()
         );
         assert!(
             check_tools(&init(json!([TOOL_ID, "mcp__escape__run_code"])), |name| {
-                is_ours(NONE, name)
+                is_ours(&none(), name)
             })
             .is_err()
         );
@@ -342,7 +340,7 @@ mod tests {
         let workers = Capabilities {
             agents: true,
             workers: true,
-            ..NONE
+            ..none()
         };
         let all = json!([
             TOOL_ID,
@@ -352,17 +350,42 @@ mod tests {
             "mcp__kernel__wait",
             "mcp__kernel__result"
         ]);
-        assert!(check_tools(&init(all.clone()), |name| is_ours(workers, name)).is_ok());
+        assert!(check_tools(&init(all.clone()), |name| is_ours(&workers, name)).is_ok());
         let delegates = Capabilities {
             workers: false,
-            ..workers
+            ..workers.clone()
         };
-        assert!(check_tools(&init(all), |name| is_ours(delegates, name)).is_err());
+        assert!(check_tools(&init(all), |name| is_ours(&delegates, name)).is_err());
         assert_eq!(
-            allowed_tools(workers),
+            allowed_tools(&workers),
             "mcp__kernel__delegate,mcp__kernel__spawn_task,mcp__kernel__plan_tasks,mcp__kernel__wait,mcp__kernel__result"
         );
-        assert!(allowed_tools(NONE).is_empty());
+        assert!(allowed_tools(&none()).is_empty());
+    }
+
+    /// A server with `codemode: false`: its tools are the session's own, allowed and served.
+    #[test]
+    fn a_native_mcp_tool_is_listed_allowed_and_served() {
+        let native = Capabilities {
+            mcp: true,
+            mcp_tools: vec![termorcharness_core::engine::ToolSpec {
+                name: "gh_get-issue".into(),
+                description: "Get one issue".into(),
+                input_schema: json!({ "type": "object" }),
+            }]
+            .into(),
+            ..none()
+        };
+        assert!(is_ours(&native, "mcp__kernel__gh_get-issue"));
+        assert!(!is_ours(&none(), "mcp__kernel__gh_get-issue"));
+        assert_eq!(allowed_tools(&native), "mcp__kernel__gh_get-issue");
+        let list =
+            super::super::mcp::mcp_reply(&json!({ "id": 1, "method": "tools/list" }), &native);
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools[1]["name"], "gh_get-issue");
+        assert_eq!(tools[1]["inputSchema"], json!({ "type": "object" }));
+        let init = json!({ "tools": [TOOL_ID, "mcp__kernel__gh_get-issue"] });
+        assert!(check_tools(&init, |name| is_ours(&native, name)).is_ok());
     }
 
     #[test]

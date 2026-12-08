@@ -273,6 +273,7 @@ mod tests {
             false,
             false,
             false,
+            Vec::new(),
             Some(chosen),
         )
         .unwrap();
@@ -378,6 +379,7 @@ mod tests {
             false,
             false,
             false,
+            Vec::new(),
             None,
         )
         .unwrap();

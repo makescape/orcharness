@@ -222,6 +222,7 @@ mod tests {
             false,
             false,
             false,
+            Vec::new(),
             None,
         )
         .unwrap();

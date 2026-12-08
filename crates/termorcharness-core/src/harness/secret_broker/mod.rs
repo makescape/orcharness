@@ -3,7 +3,7 @@
 //! harness adds the identity's credential to the request. The value never reaches
 //! the kernel process, its argv or environment, the journal, a card or an error.
 //!
-//! Path of a call, the same as `termorcharness.mcp`'s: `termorcharness.service(...)` in the kernel
+//! Path of a call, the same as an MCP call's: `termorcharness.service(...)` in the kernel
 //! sends the host call [`METHOD`]; [`super::host`] journals it (`host.call`), checks
 //! it here before any card ([`Broker::prepare`]: flag, identities file, identity,
 //! URL, host, headers, sizes, credential present), then asks the policy. The call is

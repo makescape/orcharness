@@ -24,8 +24,10 @@
 //!   Its driver forwards what the tool returned to the model itself: the
 //!   journal gets the redacted copy, the model never did.
 //!
-//! What counts as leaving ([`EXITS`]): `mcp.call`, `web.fetch`, `web.search` and `secret.call` (the secret
-//! broker, `termorcharness.service`). The network of a
+//! What counts as leaving ([`EXITS`]): `web.fetch`, `web.search`, `secret.call` (the secret
+//! broker, `termorcharness.service`) and `command.once`. An `mcp.call` no longer does (owner
+//! decision, 08/12/2026, as OpenCode does): it follows the user's MCP permission rules
+//! alone, and a secret the task read can reach an MCP server. The network of a
 //! sandboxed kernel is off, and `termorcharness.write_file` writes under the task's
 //! folder only. A native engine's own tools act outside the kernel: their
 //! permissions say whether they can leave (network, MCP, sub-agents), and
@@ -40,7 +42,6 @@ use serde_json::Value;
 
 /// Requests that send data out of the machine through the host.
 pub const EXITS: &[&str] = &[
-    "host:mcp.call",
     "host:secret.call",
     "host:web.fetch",
     "host:command.once",
@@ -645,7 +646,9 @@ mod tests {
     #[test]
     fn a_tainted_exit_is_asked_card_by_card_and_full_access_still_lifts_it() {
         let policy = Policy::default();
-        let call = host("mcp.call");
+        let call = host("web.fetch");
+        // An MCP call is no exit: the user's rules decide it alone.
+        assert!(!is_exit(&host("mcp.call")));
         let sources = [TaintSource::File {
             path: ".env".into(),
         }];
@@ -654,7 +657,7 @@ mod tests {
         assert!(!evaluation.groupable, "no grant covers a tainted exit");
         // A policy that allows the method outright asks again.
         let mut open = Policy::default();
-        open.rules.insert("host:mcp.call".into(), Rule::Allow);
+        open.rules.insert("host:web.fetch".into(), Rule::Allow);
         assert_eq!(
             guard(is_exit(&call), open.evaluate(&call), &sources).rule,
             Rule::Ask
@@ -672,7 +675,7 @@ mod tests {
         );
         // A refusal stays one.
         let mut closed = Policy::default();
-        closed.rules.insert("host:mcp.call".into(), Rule::Deny);
+        closed.rules.insert("host:web.fetch".into(), Rule::Deny);
         assert_eq!(
             guard(is_exit(&call), closed.evaluate(&call), &sources).rule,
             Rule::Deny
@@ -685,7 +688,11 @@ mod tests {
             )
             .rule
         };
-        assert_eq!(asked(PermissionMode::Plan), Rule::Ask);
+        assert_eq!(
+            asked(PermissionMode::Plan),
+            Rule::Deny,
+            "Plan refuses the web"
+        );
         assert_eq!(asked(PermissionMode::Auto), Rule::Ask);
         assert_eq!(asked(PermissionMode::Full), Rule::Allow);
     }

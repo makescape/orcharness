@@ -225,7 +225,7 @@ mod unix {
                         base: Arc::clone(&self.base),
                         stop: Arc::clone(&self.stop),
                         live: Arc::clone(&self.live),
-                        capabilities: self.capabilities,
+                        capabilities: self.capabilities.clone(),
                         calls: self.calls.clone(),
                     };
                     std::thread::spawn(move || connection.run());
@@ -302,7 +302,7 @@ mod unix {
                     }
                     continue;
                 }
-                if let Some(reply) = crate::mcp::reply(&message, self.capabilities) {
+                if let Some(reply) = crate::mcp::reply(&message, &self.capabilities) {
                     let mut text = serde_json::to_vec(&reply).expect("JSON values serialize");
                     text.push(b'\n');
                     let mut out = out.lock().unwrap_or_else(|e| e.into_inner());

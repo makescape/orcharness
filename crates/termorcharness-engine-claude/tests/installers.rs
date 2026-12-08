@@ -58,7 +58,7 @@ fn claude_code_installed_by_each_package_manager_starts_under_the_engine_sandbox
                         if request["subtype"] != "mcp_message" {
                             return Ok(false);
                         }
-                        let reply = mcp_reply(&request["message"], Default::default());
+                        let reply = mcp_reply(&request["message"], &Default::default());
                         process
                             .respond(&message["request_id"], json!({ "mcp_response": reply }))?;
                         Ok(true)

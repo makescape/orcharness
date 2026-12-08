@@ -4,7 +4,7 @@ use crate::engine::Capabilities;
 use crate::flags::Flags;
 use serde_json::{json, Value};
 
-fn tools(capabilities: Capabilities) -> Value {
+fn tools(capabilities: &Capabilities) -> Value {
     let tools: Vec<Value> = capabilities
         .tools()
         .into_iter()
@@ -22,9 +22,9 @@ fn the_engines_get_the_tools_they_always_got() {
         ..Capabilities::from_flags(&Flags::default())
     };
     let before: Value = serde_json::from_str(include_str!("tools_off.json")).unwrap();
-    assert_eq!(tools(off), before);
+    assert_eq!(tools(&off), before);
     assert_eq!(
-        serde_json::to_string_pretty(&tools(off)).unwrap(),
+        serde_json::to_string_pretty(&tools(&off)).unwrap(),
         include_str!("tools_off.json"),
         "byte for byte"
     );

@@ -85,7 +85,7 @@ spending is in the collected cost.
 
 Task MCP servers (`capabilities.mcp_servers`): each one is passed as
 `--mcp name=sse:URL` or `--mcp name=http:URL`. termorcharness's harness connects to
-it and the model calls its tools from the kernel (`termorcharness.mcp(...)`), each
+it and the model calls its tools from the kernel (`tools.<server>.<tool>(...)`), each
 call checked and journaled. A stdio server is refused (it would run outside
 termorcharness's sandbox), and so is an https URL (no TLS in termorcharness's MCP client).
 """

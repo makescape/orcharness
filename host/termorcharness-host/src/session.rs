@@ -1104,7 +1104,7 @@ fn run(
     // asked by a card: no engine starts before the answer.
     // Then the skills, MCP servers and declared agents, the project's only once trusted:
     // the engine's instructions list the skills and the agents, and say whether
-    // `termorcharness.mcp` has servers. The agents come last: they keep to the task's skills and
+    // `tools` has servers. The agents come last: they keep to the task's skills and
     // servers.
     // Each engine reads the user's own skills and MCP servers of its agent.
     task.set_engine(spec.engine.id());

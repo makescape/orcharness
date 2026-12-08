@@ -383,6 +383,7 @@ fn trust_card(
     let (servers, skills) = (count(DeclarationKind::Mcp), count(DeclarationKind::Skill));
     let agents = count(DeclarationKind::Agent);
     let systems = count(DeclarationKind::System);
+    let permissions = count(DeclarationKind::McpPermissions);
     let plural = |n: usize, one: &str, many: &str| match n {
         1 => format!("1 {one}"),
         n => format!("{n} {many}"),
@@ -398,6 +399,8 @@ fn trust_card(
                 "systèmes d’orchestration",
             )
         }),
+        // They can let MCP tools run without a card in Ask and Plan: said apart.
+        (permissions > 0).then(|| "des règles de permission MCP".to_owned()),
     ]
     .into_iter()
     .flatten()

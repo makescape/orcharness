@@ -429,11 +429,12 @@ fn a_grant_must_come_from_a_card_allowed_with_its_scope() {
     );
 }
 
-/// DEV-ESC-31: once `task.tainted` is journaled, `mcp.call` takes a card. A grant or
-/// the rules that let it through are an error, Full access a warning only.
+/// DEV-ESC-31: once `task.tainted` is journaled, `web.fetch` takes a card. A grant or
+/// the rules that let it through are an error, Full access a warning only. An `mcp.call`
+/// is no exit since 08/12/2026: its rules let it through a tainted task.
 #[test]
 fn an_exit_without_a_card_after_a_taint_is_reported() {
-    fn exit_turn(log: &mut Log, mode: &str, decisions: &[Value]) {
+    fn exit_turn(log: &mut Log, mode: &str, method: &str, decisions: &[Value]) {
         let t = Some(1);
         let allowed = |by: &str| json!({ "by": by, "decision": { "decision": "allow" } });
         let mut run_code = allowed("policy");
@@ -455,7 +456,7 @@ fn an_exit_without_a_card_after_a_taint_is_reported() {
                 json!({ "source": { "kind": "file", "path": ".env" }, "toolId": "c1" }),
             );
         for decision in decisions {
-            log.push("t", t, "host.call", json!({ "method": "mcp.call" }))
+            log.push("t", t, "host.call", json!({ "method": method }))
                 .push("t", t, "permission.decided", decision.clone());
         }
         log.push("t", t, "kernel.result", json!({ "toolId": "c1" }))
@@ -463,23 +464,28 @@ fn an_exit_without_a_card_after_a_taint_is_reported() {
             .push("t", t, "turn.finished", json!({}));
     }
     let allow = json!({ "decision": "allow" });
-    let by_policy = json!({ "key": "host:mcp.call", "by": "policy", "decision": allow });
+    let by_policy = json!({ "key": "host:web.fetch", "by": "policy", "decision": allow });
     let by_grant = json!({
-        "key": "host:mcp.call", "by": "grant", "decision": allow,
+        "key": "host:web.fetch", "by": "grant", "decision": allow,
         "grant": { "cardId": "card-1", "scope": "task", "turn": 1 },
     });
     let refused = json!({
-        "key": "host:mcp.call", "by": "policy",
+        "key": "host:web.fetch", "by": "policy",
         "decision": { "decision": "deny", "reason": "non" },
     });
     let write = json!({ "key": "host:fs.write", "by": "policy", "decision": allow });
 
     let mut carded = Log::new();
-    exit_turn(&mut carded, "ask", &[refused, write]);
+    exit_turn(&mut carded, "ask", "web.fetch", &[refused, write]);
     assert!(carded.codes().is_empty(), "{:?}", carded.codes());
 
     let mut leaked = Log::new();
-    exit_turn(&mut leaked, "ask", &[by_policy.clone(), by_grant]);
+    exit_turn(
+        &mut leaked,
+        "ask",
+        "web.fetch",
+        &[by_policy.clone(), by_grant],
+    );
     assert_eq!(leaked.codes(), ["taint.exit_without_card"; 2]);
     let report = analyze(&leaked.0);
     assert!(
@@ -489,8 +495,13 @@ fn an_exit_without_a_card_after_a_taint_is_reported() {
     );
 
     let mut full = Log::new();
-    exit_turn(&mut full, "full", &[by_policy]);
+    exit_turn(&mut full, "full", "web.fetch", &[by_policy]);
     assert_eq!(full.codes(), ["taint.exit_full_access"]);
+
+    let by_rule = json!({ "key": "host:mcp.call", "by": "rule", "decision": allow });
+    let mut mcp = Log::new();
+    exit_turn(&mut mcp, "ask", "mcp.call", &[by_rule]);
+    assert!(mcp.codes().is_empty(), "{:?}", mcp.codes());
 }
 
 /// A native session: its exits carry `nativeExit`, on the decision of their

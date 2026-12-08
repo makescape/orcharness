@@ -1,5 +1,5 @@
 //! MCP servers of a task, reached by the harness (host side), never by the
-//! engine: the model calls them from the kernel with `termorcharness.mcp(...)`, and
+//! engine: the model calls them from the kernel with `tools.<server>.<tool>(...)`, and
 //! each call goes through the policy and the journal like any host call.
 //!
 //! Transports: legacy SSE (`GET` event stream + `POST` to the announced

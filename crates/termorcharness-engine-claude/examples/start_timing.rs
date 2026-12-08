@@ -184,7 +184,7 @@ fn main() {
                 if request["subtype"] == "mcp_message" {
                     process.respond(
                         &message["request_id"],
-                        json!({ "mcp_response": mcp_reply(&request["message"], Default::default()) }),
+                        json!({ "mcp_response": mcp_reply(&request["message"], &Default::default()) }),
                     )?;
                     return Ok(true);
                 }
@@ -244,7 +244,7 @@ fn end_gracefully(mut command: std::process::Command, start: Instant) {
         if frame["type"] == "control_request" && frame["request"]["subtype"] == "mcp_message" {
             let reply = json!({ "type": "control_response", "response": {
                 "subtype": "success", "request_id": frame["request_id"],
-                "response": { "mcp_response": mcp_reply(&frame["request"]["message"], Default::default()) },
+                "response": { "mcp_response": mcp_reply(&frame["request"]["message"], &Default::default()) },
             } });
             writeln!(stdin, "{reply}").unwrap();
         }

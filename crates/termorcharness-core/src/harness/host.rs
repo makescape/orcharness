@@ -46,6 +46,8 @@ pub(super) struct TurnHandler<'a> {
     pub search: Option<&'a WorktreeSearch>,
     /// `None` when the task has no MCP server.
     pub mcp: Option<&'a mut termorcharness_mcp::Hub>,
+    /// The user's MCP permission rules, in order ([`crate::mcp_permissions`]).
+    pub mcp_rules: &'a [crate::mcp_permissions::McpRule],
     /// What `termorcharness.skill` may load: the skills the engine was given.
     pub skills: &'a Skills,
     /// The task's contamination, which this cell may add to.
@@ -674,46 +676,31 @@ impl TurnHandler<'_> {
                 &self.worktree,
             )
         } else if method == "mcp.call" {
-            // From the server's own listing, never from the call. Only Auto uses it:
-            // asking a server for it in another mode would start it for nothing.
-            let read_only = match (self.mcp.as_deref_mut(), params["server"].as_str()) {
-                (Some(hub), Some(server)) if self.mode == PermissionMode::Auto => {
-                    match params["tool"].as_str() {
-                        Some(tool) => hub.read_only(server, tool, &stopped),
-                        None => Ok(false),
-                    }
-                }
-                _ => Ok(false),
-            };
-            self.record_mcp_events();
-            match read_only {
-                // Stopped while the server was asked: the call ends here, before any
-                // card, which the Stop already refused.
-                Err(interrupted) => Ok(Decision::Deny {
-                    reason: interrupted,
-                }),
-                Ok(read_only) => {
-                    let project_rule = (self.mode == PermissionMode::Ask
-                        && self.taint.sources().is_empty())
-                    .then(|| {
-                        super::project_grants::candidate(
-                            self.placement,
-                            self.mcp.as_deref()?,
-                            &request.input,
-                        )
-                    })
-                    .flatten();
-                    self.harness.authorize_mcp_call(
-                        &self.task_id,
-                        self.turn,
-                        self.mode,
-                        self.taint.sources(),
-                        request,
-                        read_only,
-                        project_rule,
+            let (server, tool) = (
+                params["server"].as_str().unwrap_or_default(),
+                params["tool"].as_str().unwrap_or_default(),
+            );
+            let action = crate::mcp_permissions::tool_name(server, tool);
+            // Decided by the user's rules and the mode alone: the server is not reached
+            // before its card, whatever it says of its tools.
+            let rule = crate::mcp_permissions::matching(self.mcp_rules, &action).cloned();
+            let project_rule = (self.mode == PermissionMode::Ask)
+                .then(|| {
+                    super::project_grants::candidate(
+                        self.placement,
+                        self.mcp.as_deref()?,
+                        &request.input,
                     )
-                }
-            }
+                })
+                .flatten();
+            self.harness.authorize_mcp_call(
+                &self.task_id,
+                self.turn,
+                self.mode,
+                request,
+                super::authorize::McpVerdict { action, rule },
+                project_rule,
+            )
         } else {
             self.harness.authorize(
                 &self.task_id,

@@ -816,7 +816,8 @@ impl fmt::Debug for EngineChoice {
 /// recap of a reopened task), after `rules`, the project rules termorcharness read for the
 /// task. `delegates`: it also gets `delegate`, which a sub-agent never does. `workers`:
 /// it also gets `spawn_task`, `wait` and `result`, which a worker never does. `mcp`: the
-/// task has MCP servers, which its kernel reaches by `termorcharness.mcp` (never the engine).
+/// task has MCP servers, which its kernel reaches by `tools`; `mcp_tools`: the native tools
+/// of those with `codemode: false` ([`termorcharness_core::harness::Harness::native_mcp_tools`]).
 /// `program`: the one [`EngineChoice::program`] chose and the session journaled; `None`
 /// chooses it here (a sub-agent).
 // One argument per thing a session decides.
@@ -832,11 +833,12 @@ pub fn connect(
     delegates: bool,
     workers: bool,
     mcp: bool,
+    mcp_tools: Vec<termorcharness_core::engine::ToolSpec>,
     program: Option<Choice>,
 ) -> Result<Box<dyn Engine>, String> {
     connect_ahead(
         choice, identity, data_dir, flags, worktree, notes, rules, delegates, workers, mcp,
-        program, false, false,
+        mcp_tools, program, false, false,
     )
 }
 
@@ -852,6 +854,7 @@ pub(crate) fn connect_ahead(
     delegates: bool,
     workers: bool,
     mcp: bool,
+    mcp_tools: Vec<termorcharness_core::engine::ToolSpec>,
     program: Option<Choice>,
     ahead: bool,
     sessions: bool,
@@ -861,6 +864,7 @@ pub(crate) fn connect_ahead(
         agents: delegates,
         workers,
         mcp,
+        mcp_tools: mcp_tools.into(),
         // A kernel-isolated session is never offered a native engine.
         agent_engines: choice.agent_engines(),
         ..Capabilities::from_flags(flags)
@@ -973,7 +977,7 @@ pub(crate) fn claude_identity_config(
 fn connect_codex(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
     let mut config = codex_identity_config(at.data_dir, at.identity, at.program.as_ref())?;
     config.mode = CodexMode::Termorcharness;
-    config.capabilities = at.capabilities;
+    config.capabilities = at.capabilities.clone();
     config.sandbox = at.sandbox;
     config.extra_instructions = at.notes;
     config.rules = at.rules;
@@ -1016,7 +1020,7 @@ fn claude_config(at: &Connection<'_>) -> Result<ClaudeConfig, String> {
     // in termorcharness's folder of the account (`CLAUDE_CONFIG_DIR`), removed with the task.
     // Never in the machine's `~/.claude`, the CLI login's own folder.
     config.persist_session = at.sessions;
-    config.capabilities = at.capabilities;
+    config.capabilities = at.capabilities.clone();
     config.sandbox = at.sandbox.clone();
     config.extra_instructions = at.notes.clone();
     config.rules = at.rules.clone();
@@ -1223,8 +1227,9 @@ impl AgentSource for Agents {
             rules.map(str::to_owned),
             false,
             false,
-            // A sub-agent has no MCP hub: `termorcharness.mcp` belongs to the task's kernel.
+            // A sub-agent has no MCP hub: `tools` belongs to the task's kernel.
             false,
+            Vec::new(),
             None,
         )
     }

@@ -149,7 +149,8 @@ pub enum PermissionMode {
     #[default]
     Ask,
     /// Code, clean web calls and lockfile writes run without a card, still in a
-    /// sandboxed kernel. Other protected paths, and MCP tools not listed read-only, keep their card.
+    /// sandboxed kernel. Other protected paths keep their card; MCP tools follow
+    /// [`Self::apply_mcp`].
     Auto,
     /// No card, and a kernel outside the sandbox, with the user's rights.
     Full,
@@ -299,17 +300,35 @@ impl PermissionMode {
         }
     }
 
-    /// What the mode makes, after [`Self::apply`], of the card of an `mcp.call` to a tool
-    /// its server listed as read-only (`annotations.readOnlyHint`), from a task that is not
-    /// tainted: Auto lifts it, as Claude Code's auto mode lets a read through. Any other
-    /// mode, and a refusal, are left as they are. The caller says it is read-only from the
-    /// server's own listing, never from the call.
-    pub fn apply_read_only_mcp(self, evaluation: Evaluation) -> Evaluation {
-        if self == Self::Auto && evaluation.rule == Rule::Ask {
-            Evaluation::rule(Rule::Allow)
-        } else {
-            evaluation
+    /// What decides an `mcp.call` (owner decision, 08/12/2026: as OpenCode and Codex CLI
+    /// do), in place of [`Self::apply`]: a refusal of the harness's own `policy` stands;
+    /// then the user's rule that matches the tool (`matched`,
+    /// [`crate::mcp_permissions::matching`]) decides alone in every mode, `deny` refusing,
+    /// `ask` asking (Full access included), `allow` running (Ask included). With no rule,
+    /// the mode: Plan, Auto and Full run it, as OpenCode allows a tool by default in every
+    /// built-in mode (its Plan only denies edits, Codex's changes instructions only); Ask,
+    /// the harness's own "ask for everything", asks. A server's annotations
+    /// (`readOnlyHint`) change no decision, as in OpenCode.
+    pub fn apply_mcp(
+        self,
+        policy: Evaluation,
+        matched: Option<&crate::mcp_permissions::McpRule>,
+    ) -> Evaluation {
+        if policy.rule == Rule::Deny {
+            return policy;
         }
+        let rule = match matched {
+            Some(rule) if rule.effect == Rule::Deny => {
+                return Evaluation::deny(format!(
+                    "refused by the MCP permission rule `deny` on `{}`",
+                    rule.action
+                ))
+            }
+            Some(rule) => rule.effect,
+            None if self == Self::Ask => Rule::Ask,
+            None => Rule::Allow,
+        };
+        Evaluation::rule(rule)
     }
 }
 
@@ -463,7 +482,7 @@ pub const READ_ONLY_HOST_METHODS: &[&str] = &[
     "goal.block",
 ];
 /// Allowlist: any other method is refused before reaching the policy.
-/// `mcp.call` acts on a server outside the kernel: it goes through the policy (a card by default).
+/// `mcp.call` acts on a server outside the kernel: decided by [`PermissionMode::apply_mcp`].
 /// `secret.call` (the secret broker) sends a credential out: a card of its own, always.
 pub const HOST_METHODS: &[&str] = &[
     "env.info",
@@ -755,7 +774,6 @@ mod tests {
             input: json!({}),
         };
         let lockfile = host("fs.write", json!({ "path": "bun.lock" }));
-        let mcp = host("mcp.call", json!({}));
         let git = host("fs.write", json!({ "path": ".git/config" }));
         let rule = |mode: PermissionMode, request: &PermissionRequest| {
             mode.apply(request, policy.evaluate(request)).rule
@@ -766,11 +784,9 @@ mod tests {
 
         assert_eq!(rule(PermissionMode::Auto, &run_code), Rule::Allow);
         assert_eq!(rule(PermissionMode::Auto, &lockfile), Rule::Allow);
-        assert_eq!(rule(PermissionMode::Auto, &mcp), Rule::Ask);
 
         assert_eq!(rule(PermissionMode::Full, &run_code), Rule::Allow);
         assert_eq!(rule(PermissionMode::Full, &lockfile), Rule::Allow);
-        assert_eq!(rule(PermissionMode::Full, &mcp), Rule::Allow);
 
         for mode in [
             PermissionMode::Plan,
@@ -782,27 +798,53 @@ mod tests {
         }
     }
 
-    /// Auto alone runs an MCP tool its server lists as read-only; a policy refusal stays one.
+    /// OpenCode's rules decide alone in every mode; with none, the mode's default: Plan,
+    /// Auto and Full run the tool, Ask asks. A refusal of the harness's own policy stays one.
     #[test]
-    fn auto_alone_lifts_the_card_of_a_read_only_mcp_tool() {
+    fn an_mcp_tool_is_decided_by_its_rule_then_by_the_modes_default() {
+        use crate::mcp_permissions::McpRule;
+        use PermissionMode::{Ask, Auto, Full, Plan};
         let mcp = host("mcp.call", json!({}));
+        let open = Policy::default();
         let mut closed = Policy::default();
         closed.rules.insert("host:mcp.call".into(), Rule::Deny);
-        let rule = |mode: PermissionMode, policy: &Policy| {
-            let evaluation = mode.apply(&mcp, policy.evaluate(&mcp));
-            mode.apply_read_only_mcp(evaluation).rule
+        let rule = |effect| McpRule {
+            action: "gh_*".into(),
+            resource: "*".into(),
+            effect,
+            source: "opencode.json".into(),
         };
-        assert_eq!(rule(PermissionMode::Auto, &Policy::default()), Rule::Allow);
-        assert_eq!(rule(PermissionMode::Ask, &Policy::default()), Rule::Ask);
-        assert_eq!(rule(PermissionMode::Plan, &Policy::default()), Rule::Ask);
-        assert_eq!(rule(PermissionMode::Full, &Policy::default()), Rule::Allow);
-        for mode in [
-            PermissionMode::Plan,
-            PermissionMode::Ask,
-            PermissionMode::Auto,
-            PermissionMode::Full,
+        let decide = |mode: PermissionMode, policy: &Policy, matched: Option<&McpRule>| {
+            mode.apply_mcp(policy.evaluate(&mcp), matched)
+        };
+        // No rule: the mode's default.
+        for (mode, default) in [
+            (Plan, Rule::Allow),
+            (Auto, Rule::Allow),
+            (Full, Rule::Allow),
+            (Ask, Rule::Ask),
         ] {
-            assert_eq!(rule(mode, &closed), Rule::Deny);
+            assert_eq!(decide(mode, &open, None).rule, default, "{mode:?}");
+        }
+        assert!(
+            decide(Ask, &open, None).groupable,
+            "a card a grant may cover"
+        );
+        for mode in [Plan, Ask, Auto, Full] {
+            // A rule decides alone, in every mode.
+            assert_eq!(
+                decide(mode, &open, Some(&rule(Rule::Allow))).rule,
+                Rule::Allow
+            );
+            assert_eq!(decide(mode, &open, Some(&rule(Rule::Ask))).rule, Rule::Ask);
+            let denied = decide(mode, &open, Some(&rule(Rule::Deny)));
+            assert_eq!(denied.rule, Rule::Deny);
+            assert!(denied.reason.unwrap().contains("`gh_*`"));
+            // The harness's own refusal stands over any rule.
+            assert_eq!(
+                decide(mode, &closed, Some(&rule(Rule::Allow))).rule,
+                Rule::Deny
+            );
         }
     }
 
@@ -914,10 +956,6 @@ mod tests {
         assert_eq!(rule(PermissionMode::Plan, &tool("run_code")), Rule::Allow);
         assert_eq!(rule(PermissionMode::Plan, &tool("delegate")), Rule::Allow);
         assert_eq!(rule(PermissionMode::Plan, &write), Rule::Deny);
-        assert_eq!(
-            rule(PermissionMode::Plan, &host("mcp.call", json!({}))),
-            Rule::Ask
-        );
         assert_eq!(rule(PermissionMode::Ask, &tool("delegate")), Rule::Ask);
         assert_eq!(rule(PermissionMode::Auto, &tool("delegate")), Rule::Allow);
         assert_eq!(rule(PermissionMode::Auto, &tool("Bash")), Rule::Ask);

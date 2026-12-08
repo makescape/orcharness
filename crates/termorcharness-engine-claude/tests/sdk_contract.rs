@@ -34,7 +34,7 @@ fn sdk_bridge_preserves_the_signed_out_control_contract() {
             Duration::from_secs(30),
             &mut |process, message| {
                 if message["request"]["subtype"] == "mcp_message" {
-                    let response = mcp_reply(&message["request"]["message"], Default::default());
+                    let response = mcp_reply(&message["request"]["message"], &Default::default());
                     process.respond(&message["request_id"], json!({"mcp_response":response}))?;
                     return Ok(true);
                 }

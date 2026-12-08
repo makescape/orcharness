@@ -53,7 +53,7 @@ pub fn probe(config: ClaudeConfig, cwd: &Path) -> Result<AccountProbe, EngineErr
     if config.mode == Mode::Termorcharness {
         request["sdkMcpServers"] = json!([MCP_SERVER]);
     }
-    let mut answer = answer_outside_turn(config.capabilities);
+    let mut answer = answer_outside_turn(config.capabilities.clone());
     let init = process
         .control(request, timeout, &mut answer)
         .map_err(err)?;

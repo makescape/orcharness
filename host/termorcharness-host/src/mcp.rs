@@ -1,7 +1,7 @@
 //! « Réglages → MCP » (DEV-ESC-64): the user's servers of this machine, kept by
 //! `termorcharness-core` in `mcp.json` of its data directory (OpenCode's shape) or read
-//! from OpenCode's own files, and those its projects declare, read only with their trust. Nothing here gives a server to an engine: a session
-//! reaches them from its kernel by `termorcharness.mcp`, a card per call.
+//! from OpenCode's own files, and those its projects declare, read only with their trust. A session
+//! reaches them from its kernel by `tools.<server>.<tool>(...)`, under the user's MCP permission rules.
 use crate::HarnessHost;
 use serde_json::Value;
 use std::path::{Path, PathBuf};

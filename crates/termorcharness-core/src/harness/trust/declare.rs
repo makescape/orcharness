@@ -51,6 +51,9 @@ pub enum DeclarationKind {
     /// An agent file (DEV-ESC-70), [`crate::harness::declared_agents`].
     Agent,
     System,
+    /// The `permissions` of a project's OpenCode file (issue #137): rules that can allow
+    /// MCP tools in Ask and Plan without a card, so they load only once trusted.
+    McpPermissions,
 }
 
 /// One MCP server or one skill, as the project declares it now.
@@ -238,6 +241,17 @@ impl Declarations {
                 }
             }
             Err(reason) => self.skip(source, reason),
+        }
+        if let Ok(Some(permissions)) =
+            crate::harness::mcp_servers::opencode_project_permissions(text)
+        {
+            self.items.push(Declaration {
+                kind: DeclarationKind::McpPermissions,
+                name: "permissions".into(),
+                source: source.to_owned(),
+                sha256: mcp_server_digest(&permissions),
+                detail: permissions_detail(&permissions),
+            });
         }
     }
 
@@ -495,6 +509,28 @@ fn join(dir: &str, name: &str) -> String {
 
 /// The digest a server of `mcpServers` is trusted by: the loader (DEV-ESC-64)
 /// checks the server it reads again against it.
+/// What the trust card says of a project's MCP permission rules: each as `effect action`
+/// (and its resource when it is not `*`), in order, cut to [`DETAIL_LIMIT`].
+fn permissions_detail(permissions: &Value) -> String {
+    let rules: Vec<String> = permissions
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|rule| {
+            let field = |key: &str| rule.get(key).and_then(Value::as_str).unwrap_or("?");
+            match field("resource") {
+                "*" => format!("{} {}", field("effect"), field("action")),
+                resource => format!("{} {} ({resource})", field("effect"), field("action")),
+            }
+        })
+        .collect();
+    cut(&format!(
+        "règles de permission MCP, la dernière qui correspond décide : {}",
+        rules.join(", ")
+    ))
+}
+
 pub(crate) fn mcp_server_digest(server: &Value) -> String {
     sha256(&serde_json::to_vec(server).unwrap_or_default())
 }

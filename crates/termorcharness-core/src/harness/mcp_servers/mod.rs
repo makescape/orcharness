@@ -15,10 +15,12 @@
 //! - [`user`]: the user's file, changed one server at a time from the window
 //! - [`view`]: what the window reads, and the values of variables
 //!
-//! Nothing here reaches the engine: the task's [`termorcharness_mcp::Hub`] holds the
-//! servers, and the model calls them from the kernel by `termorcharness.mcp`, each call
-//! checked by the policy (a card by default) and journaled. Values of variables
-//! are secrets: neither the journal nor the window ever gets one.
+//! The task's [`termorcharness_mcp::Hub`] holds the servers; the model calls them from
+//! the kernel through `tools.<server>.<tool>(...)`, or as native tools for a server with
+//! `codemode: false` ([`Harness::native_mcp_tools`]), each call decided by the user's
+//! permission rules (the `permissions` of the same files, a trusted project's last,
+//! [`crate::mcp_permissions`]) then the mode, and journaled. Values of variables are
+//! secrets: neither the journal nor the window ever gets one.
 mod codex;
 mod format;
 mod opencode;
@@ -31,6 +33,7 @@ use super::{Harness, HarnessError, RulesFor, Task};
 use crate::harness::shown;
 use format::Entry;
 pub use opencode::global_files as opencode_mcp_files;
+pub(crate) use opencode::project_permissions as opencode_project_permissions;
 pub(crate) use opencode::project_servers as opencode_project_servers;
 use opencode::Timeout;
 use serde_json::{json, Value};
@@ -64,6 +67,10 @@ pub(crate) const OPENCODE_PROJECT_FILES: [&str; 4] = [
     ".opencode/opencode.jsonc",
 ];
 const PROJECT_LIMIT: u64 = 256 * 1024;
+/// The longest native tool name: 64 characters, the limit of an API tool name (OpenAI's
+/// and Anthropic's), less Claude Code's `mcp__kernel__` before it. A longer one is left
+/// out and reached from the kernel's `tools`.
+const NATIVE_NAME_LIMIT: usize = 64 - "mcp__kernel__".len();
 /// Of a tool's description, what the window shows.
 pub(super) const DESCRIPTION_LIMIT: usize = 300;
 
@@ -87,6 +94,55 @@ struct Declared {
     entry: Result<Entry, String>,
 }
 
+/// The kernel cell a native MCP tool's call runs as: the call of `tools[server][tool]`
+/// with the engine's arguments, each value a JSON string (a valid Python string), its
+/// result printed: the model reads it as a cell's output, not as a value's cut repr.
+pub(super) fn native_cell(server: &str, tool: &str, input: &Value) -> String {
+    let arguments = match input {
+        Value::Null => json!({}),
+        other => other.clone(),
+    };
+    let quoted = |text: &str| serde_json::to_string(text).unwrap_or_default();
+    format!(
+        "print(_termorcharness_native_mcp({}, {}, {}))",
+        quoted(server),
+        quoted(tool),
+        quoted(&arguments.to_string())
+    )
+}
+
+/// What a task may reach and under which rules ([`Harness::declared_servers`]): its
+/// servers, those left out and why, and the user's MCP permission rules in order.
+struct Declaration {
+    servers: Vec<Found>,
+    skipped: Vec<Value>,
+    rules: Vec<crate::mcp_permissions::McpRule>,
+}
+
+/// The rules of a project's `permissions` the user trusted (`declared`), read again
+/// beneath `root` without following a link; refused when changed since.
+fn project_rules(
+    root: &Path,
+    declared: &super::trust::Declaration,
+) -> Result<(Vec<crate::mcp_permissions::McpRule>, Vec<String>), String> {
+    let source = declared.source.as_str();
+    let (data, cut) =
+        read_beneath(root, source, PROJECT_LIMIT).map_err(|e| format!("{source} non lu : {e}"))?;
+    if cut {
+        return Err(format!("{source} : plus de {} Kio", PROJECT_LIMIT / 1024));
+    }
+    let text = String::from_utf8(data).map_err(|_| format!("{source} : pas en UTF-8"))?;
+    let permissions = opencode::project_permissions(&text)
+        .map_err(|e| format!("{source} : {e}"))?
+        .ok_or_else(|| format!("{source} ne déclare plus de permissions"))?;
+    if mcp_server_digest(&permissions) != declared.sha256 {
+        return Err(format!(
+            "{source} : permissions changées depuis la confiance de l'utilisateur"
+        ));
+    }
+    Ok(crate::mcp_permissions::parse(Some(&permissions), source))
+}
+
 /// `slot` in place of any server of its name.
 fn place(slots: &mut Vec<Declared>, slot: Declared) {
     slots.retain(|kept| kept.name != slot.name);
@@ -101,6 +157,9 @@ struct UserLevel {
     servers: Vec<Declared>,
     timeout: Timeout,
     errors: Vec<(&'static str, String, String)>,
+    /// Their `permissions`, in the same order, and why an entry was left out.
+    rules: Vec<crate::mcp_permissions::McpRule>,
+    rule_errors: Vec<String>,
 }
 
 /// `mcpServers[name]` of a project's file read beneath `root`, without following a
@@ -251,6 +310,10 @@ impl Harness {
                 }
             };
             level.timeout = level.timeout.then(document.timeout);
+            let (rules, skipped) =
+                crate::mcp_permissions::parse(document.permissions.as_ref(), &shown);
+            level.rules.extend(rules);
+            level.rule_errors.extend(skipped);
             let base = file.parent().unwrap_or(Path::new(""));
             for (name, server) in document.servers {
                 level.servers.push(Declared {
@@ -496,7 +559,7 @@ impl Harness {
     /// then an orchestration package's (names not taken only) and those given to the
     /// harness (`--mcp`), which replace any. A server that cannot be built is left out,
     /// with its reason. The user's global `mcp.timeout` goes under every file's server.
-    fn declared_servers(&self, task: &Task) -> Result<(Vec<Found>, Vec<Value>), HarnessError> {
+    fn declared_servers(&self, task: &Task) -> Result<Declaration, HarnessError> {
         let mut slots: Vec<Declared> = Vec::new();
         let mut skipped = Vec::new();
         let mut skip = |name: &str, source: &str, reason: String| {
@@ -541,8 +604,30 @@ impl Harness {
         for slot in level.servers {
             place(&mut slots, slot);
         }
-        let mut declared: Vec<_> = self
-            .trusted_declarations(task)?
+        let mut rules = level.rules;
+        for reason in level.rule_errors {
+            skip("", "permissions", reason);
+        }
+        let trusted = self.trusted_declarations(task)?;
+        let root = task.worktree.path.as_path();
+        // A trusted project's rules come last, in its files' order: they win.
+        let mut granted: Vec<_> = trusted
+            .iter()
+            .filter(|d| d.kind == DeclarationKind::McpPermissions)
+            .collect();
+        granted.sort_by_key(|d| PROJECT_FILES.iter().position(|file| *file == d.source));
+        for declared in granted {
+            match project_rules(root, declared) {
+                Ok((found, skipped)) => {
+                    rules.extend(found);
+                    for reason in skipped {
+                        skip("", "permissions", reason);
+                    }
+                }
+                Err(reason) => skip("", "permissions", reason),
+            }
+        }
+        let mut declared: Vec<_> = trusted
             .into_iter()
             .filter(|d| d.kind == DeclarationKind::Mcp)
             .collect();
@@ -553,7 +638,6 @@ impl Harness {
                 .position(|file| *file == d.source)
                 .unwrap_or(PROJECT_FILES.len())
         });
-        let root = task.worktree.path.as_path();
         for declared in declared {
             let (name, source) = (declared.name.as_str(), declared.source.as_str());
             let entry = match PROJECT_FILES.contains(&source) {
@@ -645,7 +729,11 @@ impl Harness {
                 spec: spec.clone(),
             });
         }
-        Ok((servers, skipped))
+        Ok(Declaration {
+            servers,
+            skipped,
+            rules,
+        })
     }
 
     /// Servers a driver gives this one task, on top of the harness's, before its
@@ -684,6 +772,69 @@ impl Harness {
         Ok(())
     }
 
+    /// The native tools of `task`'s servers with `codemode: false`, for its engine before
+    /// it starts (OpenCode registers such a server's tools as direct tools): each named as
+    /// OpenCode names it ([`crate::mcp_permissions::tool_name`]), with its server's
+    /// description and input schema, masked as every listing is. Those servers are
+    /// reached now, within their startup and catalog bounds; one out of reach gives no
+    /// native tool and stays reachable from the kernel's `tools`. A name taken by one of
+    /// termorcharness's own tools, or longer than [`NATIVE_NAME_LIMIT`], is left out; of
+    /// two tools with the same name, the later wins. A schema that is not an object's is
+    /// given as `{"type": "object"}`. A server that appears after the engine started is reached from the kernel
+    /// until its engine starts again. Remembered for [`Harness::turn_tool`].
+    pub fn native_mcp_tools(&self, task: &mut Task) -> Vec<crate::engine::ToolSpec> {
+        task.native_mcp.clear();
+        let control = &task.turn_control;
+        let Some(hub) = task.mcp.as_mut() else {
+            return Vec::new();
+        };
+        let servers: Vec<String> = hub
+            .servers()
+            .iter()
+            .filter(|spec| spec.codemode == Some(false))
+            .map(|spec| spec.name.clone())
+            .collect();
+        let ours = ["run_code", "propose_plan", crate::engine::DELEGATE_TOOL];
+        let mut tools: Vec<crate::engine::ToolSpec> = Vec::new();
+        for server in servers {
+            let stopped = || control.stopped().is_some();
+            let Ok(listing) = hub.tools(Some(&server), &stopped) else {
+                continue;
+            };
+            for tool in listing[&server].as_array().into_iter().flatten() {
+                let Some(name) = tool["name"].as_str() else {
+                    continue;
+                };
+                let native = crate::mcp_permissions::tool_name(&server, name);
+                if ours.contains(&native.as_str())
+                    || crate::engine::WORKER_TOOLS.contains(&native.as_str())
+                    || native.len() > NATIVE_NAME_LIMIT
+                {
+                    continue;
+                }
+                // Every engine takes an object's schema: one that says no type gets it.
+                let schema = match &tool["inputSchema"] {
+                    Value::Object(object) if object.get("type").is_none() => {
+                        let mut object = object.clone();
+                        object.insert("type".into(), json!("object"));
+                        Value::Object(object)
+                    }
+                    schema @ Value::Object(object) if object["type"] == "object" => schema.clone(),
+                    _ => json!({ "type": "object" }),
+                };
+                tools.retain(|kept| kept.name != native);
+                tools.push(crate::engine::ToolSpec {
+                    name: native.clone(),
+                    description: tool["description"].as_str().unwrap_or_default().to_owned(),
+                    input_schema: schema,
+                });
+                task.native_mcp
+                    .insert(native, (server.clone(), name.to_owned()));
+            }
+        }
+        tools
+    }
+
     /// Gives `task` the servers declared now, before its engine starts: whether it
     /// has any, which the engine's instructions say. Journaled (`mcp.servers`) when
     /// the list changes; the servers already reached are kept if it does not.
@@ -702,7 +853,12 @@ impl Harness {
         if !self.config.declared_mcp && !task.system_ready {
             return Ok(task.mcp.is_some());
         }
-        let (found, skipped) = self.declared_servers(task)?;
+        let Declaration {
+            servers: found,
+            skipped,
+            rules,
+        } = self.declared_servers(task)?;
+        task.mcp_rules = rules;
         let servers: Vec<ServerSpec> = found.iter().map(|f| f.spec.clone()).collect();
         let current = task.mcp.as_ref().map_or(&[][..], Hub::servers);
         if current != servers.as_slice() {

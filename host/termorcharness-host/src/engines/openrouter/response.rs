@@ -146,7 +146,7 @@ impl Response {
             .as_u64()
     }
 
-    pub fn finish(self, capabilities: Capabilities, model: &str) -> Result<Finished, EngineError> {
+    pub fn finish(self, capabilities: &Capabilities, model: &str) -> Result<Finished, EngineError> {
         let finish = self
             .finish
             .as_deref()
@@ -260,13 +260,13 @@ mod tests {
         let mut response = Response::new("OpenRouter", false);
         response.chunk(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"run_code","arguments":"{\"code\":"}}]}}]})).unwrap();
         response.chunk(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"1+1\"}"}}]},"finish_reason":"tool_calls"}]})).unwrap();
-        let result = response.finish(caps(), "x/model").unwrap();
+        let result = response.finish(&caps(), "x/model").unwrap();
         assert!(
             matches!(&result.pending[0],EngineStep::UseTool {name,input,..} if name=="run_code" && input["code"]=="1+1")
         );
         let mut bad = Response::new("OpenRouter", false);
         bad.chunk(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"exec","arguments":"{}"}}]},"finish_reason":"tool_calls"}]})).unwrap();
-        assert!(bad.finish(caps(), "x").is_err());
+        assert!(bad.finish(&caps(), "x").is_err());
     }
     #[test]
     fn usage_only_chunks_count_cache_separately_and_truncation_is_an_error() {
@@ -275,10 +275,10 @@ mod tests {
             .chunk(json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}))
             .unwrap();
         response.chunk(json!({"choices":[],"usage":{"prompt_tokens":20,"prompt_tokens_details":{"cached_tokens":5},"completion_tokens":4}})).unwrap();
-        let usage = response.finish(caps(), "x").unwrap().usage.unwrap();
+        let usage = response.finish(&caps(), "x").unwrap().usage.unwrap();
         assert_eq!((usage.input, usage.cache_read, usage.output), (15, 5, 4));
         assert!(Response::new("OpenRouter", false)
-            .finish(caps(), "x")
+            .finish(&caps(), "x")
             .is_err());
     }
     #[test]
@@ -288,7 +288,7 @@ mod tests {
             .chunk(json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}))
             .unwrap();
         response.chunk(json!({"choices":[],"usage":{"prompt_tokens":1000,"prompt_tokens_details":{"cached_tokens":600,"cache_write_tokens":390},"completion_tokens":4}})).unwrap();
-        let usage = response.finish(caps(), "x").unwrap().usage.unwrap();
+        let usage = response.finish(&caps(), "x").unwrap().usage.unwrap();
         assert_eq!(
             (
                 usage.input,
@@ -303,7 +303,7 @@ mod tests {
         odd.chunk(json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}))
             .unwrap();
         odd.chunk(json!({"choices":[],"usage":{"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":4,"cache_write_tokens":50},"completion_tokens":1}})).unwrap();
-        let usage = odd.finish(caps(), "x").unwrap().usage.unwrap();
+        let usage = odd.finish(&caps(), "x").unwrap().usage.unwrap();
         assert_eq!(
             (usage.input, usage.cache_read, usage.cache_write),
             (0, 4, 6)
@@ -315,7 +315,7 @@ mod tests {
         let steps=response.chunk(json!({"choices":[{"delta":{"content":"answer","reasoning":"thinking","reasoning_details":[{"index":0,"type":"reasoning.text","text":"first "}]}}]})).unwrap();
         assert_eq!(steps.len(), 2);
         response.chunk(json!({"choices":[{"delta":{"reasoning_details":[{"index":0,"text":"second"}]},"finish_reason":"stop"}]})).unwrap();
-        let response = response.finish(caps(), "test").unwrap();
+        let response = response.finish(&caps(), "test").unwrap();
         assert_eq!(
             response.message["reasoning_details"][0]["text"],
             "first second"

@@ -42,7 +42,7 @@ pub struct ServerSpec {
     pub cwd: Option<PathBuf>,
     /// This server's own bounds, over the hub's ([`PhaseTimeouts::over`]).
     pub timeouts: PhaseTimeouts,
-    /// OpenCode's `codemode`, carried for step 3; nothing reads it yet.
+    /// OpenCode's `codemode`: `false` gives the server's tools to the engine as native tools.
     pub codemode: Option<bool>,
     /// OpenCode's `protocol`, carried for step 4; nothing reads it yet.
     pub protocol: Option<Protocol>,
@@ -131,7 +131,7 @@ const RESERVED_HEADERS: [&str; 6] = [
     "mcp-session-id",
 ];
 
-/// A server's name: what `termorcharness.mcp(server, …)` and the journal call it.
+/// A server's name: what `tools.<server>` and the journal call it.
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64

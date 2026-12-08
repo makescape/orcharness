@@ -173,7 +173,7 @@ fn answer(
     if request["subtype"] == "mcp_message" && request["message"]["method"] != "tools/call" {
         process.respond(
             &message["request_id"],
-            json!({ "mcp_response": mcp_reply(&request["message"], Default::default()) }),
+            json!({ "mcp_response": mcp_reply(&request["message"], &Default::default()) }),
         )?;
         return Ok(true);
     }

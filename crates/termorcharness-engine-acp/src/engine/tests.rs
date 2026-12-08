@@ -32,7 +32,12 @@ fn scripted_with(dir: &std::path::Path, mode: &str, env: &[(&str, &str)]) -> Opt
         .envs(env.iter().copied());
     let config = AcpConfig::new(&AGENT, dir);
     let (sender, receiver) = rpc::channel();
-    let bridge = Bridge::start(&config.work_dir, config.capabilities, sender.clone()).unwrap();
+    let bridge = Bridge::start(
+        &config.work_dir,
+        config.capabilities.clone(),
+        sender.clone(),
+    )
+    .unwrap();
     let mut process = AgentProcess::spawn(command, sender, receiver).unwrap();
     let init = catalog::initialize(&mut process, &config).unwrap();
     let turn_timeout = Duration::from_secs(5);

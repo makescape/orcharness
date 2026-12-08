@@ -452,6 +452,12 @@ pub struct Task {
     pub(super) declared_agents: DeclaredAgents,
     /// The declared MCP servers as last journaled (`mcp.servers`).
     pub(super) mcp_journaled: Option<Value>,
+    /// The user's MCP permission rules, in the order they apply, a trusted project's last
+    /// ([`crate::mcp_permissions`]); read with the servers ([`Harness::refresh_mcp`]).
+    pub(super) mcp_rules: Vec<crate::mcp_permissions::McpRule>,
+    /// The native tools of servers with `codemode: false` the engine was given, by name:
+    /// `(server, tool)` ([`Harness::native_mcp_tools`]).
+    pub(super) native_mcp: std::collections::BTreeMap<String, (String, String)>,
     /// What may have put a secret in the kernel or the model's context.
     pub(super) taint: super::taint::Taint,
     /// Images already sent to the model in the turn that runs.
@@ -523,7 +529,7 @@ impl Task {
         &self.spend
     }
 
-    /// Whether the task has MCP servers to call (`termorcharness.mcp`), for its engine's instructions.
+    /// Whether the task has MCP servers to call (`tools` in the kernel), for its engine's instructions.
     pub fn has_mcp(&self) -> bool {
         self.mcp.is_some()
     }
@@ -1516,6 +1522,8 @@ impl Harness {
             user_skill_roots: Vec::new(),
             declared_agents: DeclaredAgents::default(),
             mcp_journaled: None,
+            mcp_rules: Vec::new(),
+            native_mcp: Default::default(),
             taint: Default::default(),
             image_budget: Default::default(),
             spend: Default::default(),
