@@ -417,6 +417,98 @@ fn a_stdio_server_lists_and_calls_tools_and_its_ping_is_answered() {
     assert_eq!(statuses(&mut hub), ["connected"]);
 }
 
+/// A stdio server that announces resources and prompts and gives instructions: one
+/// resource, one template, one prompt whose text says whether its optional `style` came.
+#[cfg(unix)]
+const FULL_STDIO: &str = r##"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9][0-9]*\),.*/\1/p')
+  [ -z "$id" ] && continue
+  case "$line" in
+    *'"method":"initialize"'*) r='{"protocolVersion":"2025-03-26","capabilities":{"tools":{},"resources":{},"prompts":{}},"instructions":"  Read docs://guide first.\n"}' ;;
+    *'"method":"tools/list"'*) r='{"tools":[]}' ;;
+    *'"method":"resources/list"'*) r='{"resources":[{"uri":"docs://guide","name":"guide","mimeType":"text/markdown"}]}' ;;
+    *'"method":"resources/templates/list"'*) r='{"resourceTemplates":[{"uriTemplate":"docs://page/{id}","name":"page"}]}' ;;
+    *'"method":"resources/read"'*'"uri":"docs://guide"'*) r='{"contents":[{"uri":"docs://guide","mimeType":"text/markdown","text":"# Guide"}]}' ;;
+    *'"method":"prompts/list"'*) r='{"prompts":[{"name":"review code","description":"Review","arguments":[{"name":"topic","required":true},{"name":"style"}]}]}' ;;
+    *'"method":"prompts/get"'*'"style":"short"'*) r='{"messages":[{"role":"user","content":{"type":"text","text":"short review"}}]}' ;;
+    *'"method":"prompts/get"'*) r='{"messages":[{"role":"user","content":{"type":"text","text":"long review"}},{"role":"user","content":{"type":"resource","resource":{"uri":"docs://guide","text":"# Guide"}}},{"role":"user","content":{"type":"image","data":"AA==","mimeType":"image/png"}}]}' ;;
+    *) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"unknown"}}\n' "$id"; continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done
+"##;
+
+/// The instructions of a connected server are kept trimmed, its resources listed and
+/// read, its prompts listed and fetched, each joined as OpenCode joins them.
+#[cfg(unix)]
+#[test]
+fn a_server_s_instructions_resources_and_prompts_are_reached() {
+    let (launcher, _) = plain_launcher();
+    let mut hub = Hub::new(
+        vec![stdio_spec("docs", FULL_STDIO)],
+        each(Duration::from_secs(5)),
+    )
+    .with_launcher(launcher);
+    // Not connected yet: nothing to say.
+    assert!(hub.instructions().is_empty());
+    let listed = hub.resources("docs", &|| false).unwrap();
+    assert_eq!(listed["resources"][0]["uri"], "docs://guide");
+    assert_eq!(
+        listed["resourceTemplates"][0]["uriTemplate"],
+        "docs://page/{id}"
+    );
+    assert_eq!(
+        hub.instructions(),
+        [("docs".to_owned(), "Read docs://guide first.".to_owned())]
+    );
+    let read = hub
+        .read_resource("docs", "docs://guide", &|| false)
+        .unwrap();
+    assert_eq!(read["contents"][0]["text"], "# Guide");
+    let prompts = hub.prompts(None, &|| false).unwrap();
+    assert_eq!(prompts["docs"][0]["name"], "review code");
+    assert_eq!(prompts["docs"][0]["arguments"][0]["required"], true);
+    let long = hub
+        .prompt("docs", "review code", json!({ "topic": "rust" }), &|| false)
+        .unwrap();
+    assert_eq!(prompt_text(&long), "long review\n# Guide");
+    let short = json!({ "topic": "rust", "style": "short" });
+    let short = hub.prompt("docs", "review code", short, &|| false).unwrap();
+    assert_eq!(prompt_text(&short), "short review");
+}
+
+/// A server that announced neither resources nor prompts is never asked for them: it
+/// would exit on such a request, and its tools stay reachable on the same process.
+#[cfg(unix)]
+#[test]
+fn a_server_is_not_asked_for_what_it_did_not_announce() {
+    let script = FAKE_STDIO.replace(
+        "*'\"name\":\"crash\"'*)",
+        "*'\"method\":\"resources/'*|*'\"method\":\"prompts/'*) exit 9 ;;\n    *'\"name\":\"crash\"'*)",
+    );
+    let (launcher, started) = plain_launcher();
+    let mut hub = Hub::new(
+        vec![stdio_spec("plain", &script)],
+        each(Duration::from_secs(5)),
+    )
+    .with_launcher(launcher);
+    let listed = hub.resources("plain", &|| false).unwrap();
+    assert_eq!(listed, json!({ "resources": [], "resourceTemplates": [] }));
+    assert_eq!(
+        hub.prompts(None, &|| false).unwrap(),
+        json!({ "plain": [] })
+    );
+    let refused = hub.read_resource("plain", "x://y", &|| false).unwrap_err();
+    assert!(refused.contains("capacité « resources »"), "{refused}");
+    let refused = hub.prompt("plain", "p", json!({}), &|| false).unwrap_err();
+    assert!(refused.contains("capacité « prompts »"), "{refused}");
+    assert!(hub.instructions().is_empty());
+    let called = hub.call("plain", "echo", json!({}), &|| false).unwrap();
+    assert_eq!(called["content"][0]["text"], "echoed");
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 /// Backoffs short enough for a test: the ladders' shapes, in milliseconds.
 fn quick() -> Backoff {
     Backoff {

@@ -615,6 +615,11 @@ pub struct Client {
     read_only: Option<BTreeSet<String>>,
     /// The arguments each tool mirrors in `Mcp-Param-*` headers (2026-07-28).
     params: BTreeMap<String, Vec<HeaderParam>>,
+    /// What the server announced (`capabilities` of `initialize` or `server/discover`):
+    /// it is asked for prompts or resources only when it named them.
+    capabilities: Value,
+    /// Its `instructions`, trimmed, as it sent them; `None` when empty or absent.
+    instructions: Option<String>,
 }
 
 impl Client {
@@ -628,6 +633,62 @@ impl Client {
             tools: None,
             read_only: None,
             params: BTreeMap::new(),
+            capabilities: Value::Null,
+            instructions: None,
+        }
+    }
+
+    /// Keeps what the server says of itself when a connection opens.
+    fn announced(&mut self, result: &Value) {
+        self.capabilities = result.get("capabilities").cloned().unwrap_or(Value::Null);
+        self.instructions = result
+            .get("instructions")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned);
+    }
+
+    /// Whether the server announced `capability` (OpenCode's `advertised`): a request it
+    /// did not announce is never sent.
+    fn offers(&self, capability: &str) -> bool {
+        !matches!(
+            self.capabilities.get(capability),
+            None | Some(Value::Null | Value::Bool(false))
+        )
+    }
+
+    /// Refuses a request for a `capability` the server did not announce.
+    fn require(&self, capability: &str, method: &str) -> Result<(), Failure> {
+        match self.offers(capability) {
+            true => Ok(()),
+            false => Err(Failure::Rpc {
+                method: method.to_owned(),
+                message: format!("le serveur n'annonce pas la capacité « {capability} »"),
+            }),
+        }
+    }
+
+    /// Every page of a listing (`prompts/list`, `resources/list`…), the items under
+    /// `key`, all within `wait`.
+    fn list_all(&mut self, method: &str, key: &str, wait: Wait) -> Result<Vec<Value>, Failure> {
+        let mut items = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let params = match &cursor {
+                Some(cursor) => json!({ "cursor": cursor }),
+                None => json!({}),
+            };
+            let page = self.request(method, params, wait, Vec::new())?;
+            if let Some(found) = page.get(key).and_then(Value::as_array) {
+                items.extend(found.iter().cloned());
+            }
+            match page.get("nextCursor").and_then(Value::as_str) {
+                Some(next) if !next.is_empty() && cursor.as_deref() != Some(next) => {
+                    cursor = Some(next.into())
+                }
+                _ => return Ok(items),
+            }
         }
     }
 
@@ -657,6 +718,7 @@ impl Client {
             )));
         }
         self.era = Era::Legacy(version.to_owned());
+        self.announced(&result);
         self.notify("notifications/initialized", wait)
     }
 
@@ -666,7 +728,11 @@ impl Client {
         envelope(&mut params, MODERN_VERSION);
         let headers = modern_headers("server/discover", &params);
         let result = self.exchange("server/discover", params, wait, headers)?;
-        Ok(protocol::speaks_modern(&result))
+        let modern = protocol::speaks_modern(&result);
+        if modern {
+            self.announced(&result);
+        }
+        Ok(modern)
     }
 
     fn notify(&mut self, method: &str, wait: Wait) -> Result<(), Failure> {
@@ -1377,6 +1443,122 @@ impl Hub {
         .map(|result| self.masked(server, result))
     }
 
+    /// The `instructions` of each server connected now and not turned off, in the hub's
+    /// order, its secrets masked. A server is reached on its first use: one never used yet
+    /// has none to give.
+    pub fn instructions(&mut self) -> Vec<(String, String)> {
+        self.sweep();
+        let found: Vec<(String, String)> = self
+            .servers
+            .iter()
+            .filter_map(|spec| {
+                let text = self.clients.get(&spec.name)?.instructions.clone()?;
+                Some((spec.name.clone(), text))
+            })
+            .collect();
+        found
+            .into_iter()
+            .map(|(name, text)| {
+                let masked = self.mask(&name, &text);
+                (name, masked)
+            })
+            .collect()
+    }
+
+    /// Whether `server` is connected now and announced `capability` (`resources`,
+    /// `prompts`) when it connected; nothing is asked of it.
+    pub fn offers(&self, server: &str, capability: &str) -> bool {
+        self.clients
+            .get(server)
+            .is_some_and(|client| client.offers(capability))
+    }
+
+    /// `{resources, resourceTemplates}` of `server` (`resources/list` and
+    /// `resources/templates/list`, every page, within its catalog bound), masked; both
+    /// empty, the server not asked, when it did not announce `resources`.
+    pub fn resources(&mut self, server: &str, stop: Stop) -> Result<Value, String> {
+        let catalog = self.bounds(server).catalog;
+        self.with_client(server, stop, |client| {
+            if !client.offers("resources") {
+                return Ok(json!({ "resources": [], "resourceTemplates": [] }));
+            }
+            let wait = Wait::new(catalog, stop);
+            let resources = client.list_all("resources/list", "resources", wait)?;
+            let templates =
+                client.list_all("resources/templates/list", "resourceTemplates", wait)?;
+            Ok(json!({ "resources": resources, "resourceTemplates": templates }))
+        })
+        .map(|listing| self.masked(server, listing))
+    }
+
+    /// The `resources/read` result of `uri` (`contents`), masked, within the execution
+    /// bound; refused unasked when the server did not announce `resources`. Stopped
+    /// (`stop`), it ends with [`INTERRUPTED`].
+    pub fn read_resource(&mut self, server: &str, uri: &str, stop: Stop) -> Result<Value, String> {
+        let execution = self.bounds(server).execution;
+        self.with_client(server, stop, |client| {
+            client.require("resources", "resources/read")?;
+            let params = json!({ "uri": uri });
+            client.request(
+                "resources/read",
+                params,
+                Wait::new(execution, stop),
+                Vec::new(),
+            )
+        })
+        .map(|result| self.masked(server, result))
+    }
+
+    /// `{server: [{name, description, arguments}…]}` (`prompts/list`, every page, within
+    /// the catalog bound), or `{server: {"error": …}}` for a server out of reach; one
+    /// server asked, its error as `Err`. A server that did not announce `prompts` lists
+    /// none and is not asked.
+    pub fn prompts(&mut self, server: Option<&str>, stop: Stop) -> Result<Value, String> {
+        let names: Vec<String> = match server {
+            Some(name) => vec![name.to_string()],
+            None => self.servers.iter().map(|s| s.name.clone()).collect(),
+        };
+        let mut listing = serde_json::Map::new();
+        for name in names {
+            let catalog = self.bounds(&name).catalog;
+            let listed = |client: &mut Client| match client.offers("prompts") {
+                true => client.list_all("prompts/list", "prompts", Wait::new(catalog, stop)),
+                false => Ok(Vec::new()),
+            };
+            let entry = match self.with_client(&name, stop, listed) {
+                Ok(prompts) => self.masked(&name, Value::Array(prompts)),
+                Err(error) if server.is_some() || stop() => return Err(error),
+                Err(error) => json!({ "error": error }),
+            };
+            listing.insert(name, entry);
+        }
+        Ok(Value::Object(listing))
+    }
+
+    /// The `prompts/get` result of `prompt` with `arguments` (an object of strings),
+    /// masked, within the execution bound; refused unasked when the server did not
+    /// announce `prompts`.
+    pub fn prompt(
+        &mut self,
+        server: &str,
+        prompt: &str,
+        arguments: Value,
+        stop: Stop,
+    ) -> Result<Value, String> {
+        let execution = self.bounds(server).execution;
+        self.with_client(server, stop, |client| {
+            client.require("prompts", "prompts/get")?;
+            let params = json!({ "name": prompt, "arguments": arguments });
+            client.request(
+                "prompts/get",
+                params,
+                Wait::new(execution, stop),
+                Vec::new(),
+            )
+        })
+        .map(|result| self.masked(server, result))
+    }
+
     fn masked(&mut self, name: &str, mut value: Value) -> Value {
         if let Some(masks) = self.masks.get_mut(name) {
             masks.current().value(&mut value);
@@ -1415,10 +1597,31 @@ pub fn finish_cleanups(limit: Duration) -> usize {
     }
 }
 
+/// The text of a `prompts/get` result as OpenCode sends it as the user's prompt
+/// (`plugin/command.ts`): each message's text part, or the text of its embedded
+/// resource, joined by line breaks and trimmed; images, audio and binary resources have
+/// no text to give.
+pub fn prompt_text(result: &Value) -> String {
+    let messages = result.get("messages").and_then(Value::as_array);
+    let texts: Vec<&str> = messages
+        .into_iter()
+        .flatten()
+        .map(|message| {
+            let content = &message["content"];
+            match content["type"].as_str() {
+                Some("text") => content["text"].as_str(),
+                Some("resource") => content["resource"]["text"].as_str(),
+                _ => None,
+            }
+            .unwrap_or_default()
+        })
+        .collect();
+    texts.join("\n").trim().to_owned()
+}
+
 /// What the journal keeps of a `tools/call` result: text cut, binary content
 /// reduced to its type and size.
 pub fn journal_summary(result: &Value) -> Value {
-    const TEXT: usize = 2000;
     let content: Vec<Value> = result
         .get("content")
         .and_then(Value::as_array)
@@ -1428,11 +1631,7 @@ pub fn journal_summary(result: &Value) -> Value {
                 .map(|item| match item.get("type").and_then(Value::as_str) {
                     Some("text") => {
                         let text = item.get("text").and_then(Value::as_str).unwrap_or("");
-                        let cut = (0..=TEXT.min(text.len()))
-                            .rev()
-                            .find(|i| text.is_char_boundary(*i))
-                            .unwrap_or(0);
-                        json!({ "type": "text", "text": &text[..cut], "bytes": text.len() })
+                        json!({ "type": "text", "text": journal_cut(text), "bytes": text.len() })
                     }
                     kind => json!({
                         "type": kind, "mimeType": item.get("mimeType"),
@@ -1443,6 +1642,33 @@ pub fn journal_summary(result: &Value) -> Value {
         })
         .unwrap_or_default();
     json!({ "isError": result.get("isError"), "content": content })
+}
+
+/// The first 2000 bytes of `text` the journal keeps, on a character boundary.
+fn journal_cut(text: &str) -> &str {
+    &text[..text.floor_char_boundary(2000)]
+}
+
+/// What the journal keeps of a `resources/read` result: each part's URI and type, its
+/// text cut as [`journal_summary`] cuts it, a binary part reduced to its size.
+pub fn resource_summary(result: &Value) -> Value {
+    let parts = result.get("contents").and_then(Value::as_array);
+    let contents: Vec<Value> = parts
+        .into_iter()
+        .flatten()
+        .map(|part| {
+            let mut kept = json!({ "uri": part.get("uri"), "mimeType": part.get("mimeType") });
+            match (part["text"].as_str(), part["blob"].as_str()) {
+                (Some(text), _) => {
+                    kept["text"] = json!(journal_cut(text));
+                    kept["bytes"] = json!(text.len());
+                }
+                (None, blob) => kept["bytes"] = json!(blob.map_or(0, str::len)),
+            }
+            kept
+        })
+        .collect();
+    json!({ "contents": contents })
 }
 
 #[cfg(test)]
