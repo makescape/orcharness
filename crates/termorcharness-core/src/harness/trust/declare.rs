@@ -4,7 +4,9 @@
 //!
 //! Read, and nothing else (DEV-ESC-62):
 //! - MCP servers: `mcpServers` of `.mcp.json` (Claude Code, project scope) and of
-//!   `.claude/settings.json`, `[mcp_servers.<name>]` of `.codex/config.toml` (Codex).
+//!   `.claude/settings.json`, `[mcp_servers.<name>]` of `.codex/config.toml` (Codex), and
+//!   OpenCode's `mcp` of `opencode.json[c]` and `.opencode/opencode.json[c]`, each server
+//!   with its file's `mcp.timeout` folded in ([`crate::harness::mcp_servers`]).
 //! - Skills: each folder of `.agents/skills/` and `.claude/skills/` that holds a `SKILL.md`,
 //!   digested whole: a script changed beside an unchanged `SKILL.md` is a change too. They
 //!   are read at the root and in each folder down to the one the session was opened on
@@ -104,6 +106,11 @@ impl Declarations {
                 found.mcp_json(source, &text);
             }
         }
+        for source in crate::harness::mcp_servers::OPENCODE_PROJECT_FILES {
+            if let Some(text) = found.config(root, source) {
+                found.opencode(source, &text);
+            }
+        }
         if let Some(text) = found.config(root, CODEX_CONFIG) {
             found.items.extend(codex_servers(&text));
         }
@@ -180,6 +187,24 @@ impl Declarations {
                 }
             }
             Some(_) => self.skip(source, "mcpServers n'est pas un objet"),
+        }
+    }
+
+    /// OpenCode's servers of `source`: what the loader reads again, digest for digest.
+    fn opencode(&mut self, source: &str, text: &str) {
+        match crate::harness::mcp_servers::opencode_project_servers(text) {
+            Ok(servers) => {
+                for (name, server) in servers {
+                    self.items.push(Declaration {
+                        kind: DeclarationKind::Mcp,
+                        name,
+                        source: source.to_owned(),
+                        sha256: mcp_server_digest(&server),
+                        detail: server_detail(&server),
+                    });
+                }
+            }
+            Err(reason) => self.skip(source, reason),
         }
     }
 
@@ -371,19 +396,27 @@ fn first_key(rest: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
-/// `command args…` of a local server, the URL of a remote one: never its environment
-/// or headers, where tokens live, and an argument that reads as a token is masked.
+/// `command args…` of a local server (`command` and `args`, or OpenCode's `command`
+/// array), the URL of a remote one: never its environment or headers, where tokens
+/// live, and an argument that reads as a token is masked.
 fn server_detail(server: &Value) -> String {
     let text = |key: &str| server.get(key).and_then(Value::as_str);
-    if let Some(command) = text("command") {
-        let args = server
-            .get("args")
+    let strings = |key: &str| {
+        server
+            .get(key)
             .and_then(Value::as_array)
-            .map(|args| args.iter().filter_map(Value::as_str).collect::<Vec<_>>());
-        let argv: Vec<String> = std::iter::once(command)
-            .chain(args.unwrap_or_default())
-            .map(str::to_owned)
-            .collect();
+            .map(|items| items.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+    };
+    let argv: Option<Vec<&str>> = match text("command") {
+        Some(command) => Some(
+            std::iter::once(command)
+                .chain(strings("args").unwrap_or_default())
+                .collect(),
+        ),
+        None => strings("command"),
+    };
+    if let Some(argv) = argv {
+        let argv: Vec<String> = argv.into_iter().map(str::to_owned).collect();
         return cut(&termorcharness_mcp::redact::command(&argv, &[]).join(" "));
     }
     text("url")

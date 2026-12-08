@@ -144,6 +144,9 @@ pub struct HarnessConfig {
     /// The user's MCP servers each agent keeps itself, read for its own engine when
     /// `declared_mcp` is on ([`super::native_mcp_files`]); empty reads none.
     pub native_mcp: Vec<super::NativeMcp>,
+    /// OpenCode's global files, the later winning a name, read for every task when
+    /// `declared_mcp` is on ([`super::opencode_mcp_files`]); empty reads none.
+    pub opencode_mcp: Vec<PathBuf>,
     /// Where `${VAR}` of a declared server is read: the machine, unless a test fixes it.
     pub mcp_variables: super::McpVariables,
     /// The user's rules file, read for every task besides the project's
@@ -303,6 +306,7 @@ impl HarnessConfig {
             native_user_rules: Vec::new(),
             user_skills: None,
             native_mcp: Vec::new(),
+            opencode_mcp: Vec::new(),
             native_user_skills: Vec::new(),
             user_agents: None,
             budget: super::Budget::default(),

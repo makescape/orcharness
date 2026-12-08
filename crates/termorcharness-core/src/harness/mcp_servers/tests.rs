@@ -60,6 +60,11 @@ fn repo(dir: &Path) -> PathBuf {
     termorcharness_platform::canonicalize(&repo).unwrap()
 }
 
+/// A remote server in OpenCode's shape, the user's file's.
+fn remote(url: &str) -> Value {
+    json!({ "type": "remote", "url": url })
+}
+
 fn urls(task: &Task) -> Vec<String> {
     task.mcp
         .as_ref()
@@ -93,7 +98,7 @@ fn user_and_trusted_project_servers_reach_the_task_in_that_order() {
     let dir = tempfile::tempdir().unwrap();
     let (repo, data) = (repo(dir.path()), dir.path().join("data"));
     let harness = harness(&data);
-    let user = json!({ "url": "https://user.example/mcp", "headers": { "Authorization": "Bearer ${TOKEN}" } });
+    let user = json!({ "type": "remote", "url": "https://user.example/mcp", "headers": { "Authorization": "Bearer {env:TOKEN}" } });
     harness.add_mcp_server("web", &user).unwrap();
 
     let mut task = harness.create_task(&repo, "mcp-a", "HEAD").unwrap();
@@ -148,7 +153,7 @@ fn an_unchanged_list_keeps_the_hub_and_the_journal_quiet() {
     // Nothing declared by the user, the project not trusted: nothing to say.
     assert!(!harness.attach_mcp(&mut task).unwrap());
     harness
-        .add_mcp_server("api", &json!({ "url": "https://api.example/mcp" }))
+        .add_mcp_server("api", &remote("https://api.example/mcp"))
         .unwrap();
     assert!(harness.refresh_mcp(&mut task).unwrap());
     assert!(task
@@ -170,8 +175,10 @@ fn an_unchanged_list_keeps_the_hub_and_the_journal_quiet() {
     harness.close_task(task).unwrap();
 }
 
-/// What the window reads: names of headers and variables, never a value, the
-/// project's servers with their trust; a missing variable is named.
+/// What the window reads: names of headers and variables, never a value (a header, an
+/// environment value, OAuth's `client_secret`, a `{file:…}`'s text), the project's
+/// servers with their trust; a missing `${VAR}` is named, a missing `{env:…}` is not
+/// (it reads as empty). Each server says its source, its file and its settings.
 #[test]
 fn the_settings_never_show_a_value() {
     let dir = tempfile::tempdir().unwrap();
@@ -180,20 +187,24 @@ fn the_settings_never_show_a_value() {
     harness
         .add_mcp_server(
             "api",
-            &json!({ "url": "https://h/mcp?key=literal-key-0123456789", "headers": { "Authorization": "Bearer ${TOKEN}", "X-Literal": "literal-header-value" } }),
+            &json!({ "type": "remote", "url": "https://h/mcp?key=literal-key-0123456789",
+                "headers": { "Authorization": "Bearer {env:TOKEN}", "X-Literal": "literal-header-value" },
+                "oauth": { "client_id": "app", "client_secret": "literal-client-secret" },
+                "timeout": { "catalog": 4000 } }),
         )
         .unwrap();
     harness
         .add_mcp_server(
             "gh",
-            &json!({ "command": "srv", "args": ["--token", "literal-arg-value"], "env": { "GH": "${MISSING_ONE}", "PLAIN": "literal-env-value" } }),
+            &json!({ "type": "local", "command": ["srv", "--token", "literal-arg-value"], "cwd": "tools",
+                "environment": { "GH": "{env:MISSING_ONE}", "PLAIN": "literal-env-value" } }),
         )
         .unwrap();
     let project = dir.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(
         project.join(".mcp.json"),
-        r#"{"mcpServers":{"local":{"command":"x","env":{"K":"literal-project-value"}}}}"#,
+        r#"{"mcpServers":{"local":{"command":"x","env":{"K":"literal-project-value","M":"${MISSING_TWO}"}}}}"#,
     )
     .unwrap();
     let settings = harness.mcp_settings(&[project.as_path()]).unwrap();
@@ -205,46 +216,97 @@ fn the_settings_never_show_a_value() {
         "literal-arg-value",
         "literal-env-value",
         "literal-project-value",
+        "literal-client-secret",
     ] {
         assert!(!text.contains(hidden), "{hidden} in {text}");
     }
     let api = &settings.servers[0];
+    assert_eq!(api.source, "user");
+    assert_eq!(api.file.as_deref(), Some(settings.file.as_str()));
     assert_eq!(api.headers, ["Authorization", "X-Literal"]);
     assert_eq!(api.variables, ["TOKEN"]);
     assert!(api.missing.is_empty());
+    assert_eq!(
+        api.oauth,
+        Some(json!({ "client_id": "app", "client_secret": "***" }))
+    );
+    let timeout = api.timeout.unwrap();
+    assert_eq!((timeout.startup, timeout.catalog), (30_000, 4000));
     let gh = &settings.servers[1];
     assert_eq!(gh.target, "srv --token ***");
-    assert_eq!(gh.missing, ["MISSING_ONE"]);
+    assert_eq!(gh.cwd.as_deref(), Some("tools"));
+    assert_eq!(gh.variables, ["MISSING_ONE"]);
+    assert!(gh.missing.is_empty());
     assert_eq!(settings.projects.len(), 1);
     assert_eq!(settings.projects[0].state, TrustState::Undecided);
-    assert_eq!(settings.projects[0].servers[0].server.name, "local");
-    assert!(!settings.projects[0].servers[0].trusted);
+    let local = &settings.projects[0].servers[0];
+    assert_eq!(local.server.name, "local");
+    assert_eq!(local.server.missing, ["MISSING_TWO"]);
+    assert!(!local.trusted);
 }
 
+/// The window's add, enable and remove write the user's file in OpenCode's shape,
+/// `mcp.servers`, keeping anything else; a file in the shape before it, or that does
+/// not read, is said and never written over.
 #[test]
 fn the_user_file_changes_one_server_at_a_time_and_is_never_written_over() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let harness = harness(&data);
-    let web = json!({ "url": "https://h/mcp", "x-other": 1, "disabled": true });
+    let web = json!({ "type": "remote", "url": "https://h/mcp", "x-other": 1, "disabled": true });
     harness.add_mcp_server("web", &web).unwrap();
     assert!(harness.add_mcp_server("web", &web).is_err());
     assert!(harness.add_mcp_server("bad name", &web).is_err());
     assert!(harness
-        .add_mcp_server("x", &json!({ "command": "a", "env": { "A": 1 } }))
+        .add_mcp_server(
+            "x",
+            &json!({ "type": "local", "command": ["a"], "environment": { "A": 1 } })
+        )
         .is_err());
-    // Added on, unknown fields kept.
-    let file: Value =
-        serde_json::from_slice(&std::fs::read(data.join("mcp.json")).unwrap()).unwrap();
-    assert_eq!(file["mcpServers"]["web"]["x-other"], 1);
-    assert!(file["mcpServers"]["web"].get("disabled").is_none());
+    // The shape of other clients is refused: this file is OpenCode's.
+    assert!(harness
+        .add_mcp_server("y", &json!({ "url": "https://h/mcp" }))
+        .is_err());
+    // Added on, unknown fields kept, in OpenCode's shape.
+    let read = || -> Value {
+        serde_json::from_slice(&std::fs::read(data.join("mcp.json")).unwrap()).unwrap()
+    };
+    assert_eq!(
+        read(),
+        json!({ "mcp": { "servers": { "web": { "type": "remote", "url": "https://h/mcp", "x-other": 1 } } } })
+    );
     harness.enable_mcp_server("web", false).unwrap();
+    assert_eq!(read()["mcp"]["servers"]["web"]["disabled"], true);
     assert!(harness.mcp_settings(&[]).unwrap().servers[0].disabled);
     harness.enable_mcp_server("web", true).unwrap();
     assert!(!harness.mcp_settings(&[]).unwrap().servers[0].disabled);
     assert!(harness.remove_mcp_server("nope").is_err());
     harness.remove_mcp_server("web").unwrap();
+    assert_eq!(read(), json!({ "mcp": { "servers": {} } }));
     assert!(harness.mcp_settings(&[]).unwrap().servers.is_empty());
+    // A global `mcp.timeout` written by hand is kept by a change.
+    std::fs::write(
+        data.join("mcp.json"),
+        r#"{"mcp":{"timeout":{"startup":5000},"servers":{}}}"#,
+    )
+    .unwrap();
+    harness
+        .add_mcp_server("web", &remote("https://h/mcp"))
+        .unwrap();
+    assert_eq!(read()["mcp"]["timeout"], json!({ "startup": 5000 }));
+    assert_eq!(harness.mcp_settings(&[]).unwrap().timeout.startup, 5000);
+    // The shape before 08/12/2026 is not read, and so never written over.
+    let older = r#"{"mcpServers":{"web":{"url":"https://h/mcp"}}}"#;
+    std::fs::write(data.join("mcp.json"), older).unwrap();
+    let settings = harness.mcp_settings(&[]).unwrap();
+    assert!(settings.error.unwrap().contains("mcp.servers"));
+    assert!(harness
+        .add_mcp_server("api", &remote("https://h/mcp"))
+        .is_err());
+    assert_eq!(
+        std::fs::read_to_string(data.join("mcp.json")).unwrap(),
+        older
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -259,7 +321,7 @@ fn the_user_file_changes_one_server_at_a_time_and_is_never_written_over() {
     let settings = harness.mcp_settings(&[]).unwrap();
     assert!(settings.error.unwrap().contains("JSON"));
     assert!(harness
-        .add_mcp_server("web", &json!({ "url": "https://h/mcp" }))
+        .add_mcp_server("web", &remote("https://h/mcp"))
         .is_err());
     assert_eq!(
         std::fs::read_to_string(data.join("mcp.json")).unwrap(),
@@ -324,26 +386,28 @@ fn a_probe_lists_tools_or_says_why_without_a_secret() {
     let dir = tempfile::tempdir().unwrap();
     let harness = harness(&dir.path().join("data"));
     let url = format!("http://127.0.0.1:{port}/mcp");
-    let good = json!({ "url": url, "headers": { "Authorization": "Bearer ${TOKEN}" } });
+    let good = json!({ "type": "remote", "url": url, "headers": { "Authorization": "Bearer {env:TOKEN}" } });
     harness.add_mcp_server("db", &good).unwrap();
     let probe = harness.probe_mcp_server("db").unwrap();
     assert_eq!(probe.error, None);
+    assert_eq!(
+        (probe.source.as_str(), probe.file.is_some()),
+        ("user", true)
+    );
     assert_eq!(probe.tools[0].name, "query");
     assert_eq!(probe.tools[0].description, "Runs SQL");
 
-    let wrong = json!({ "url": url, "headers": { "Authorization": "Bearer ${TOKEN}-x" } });
+    let wrong = json!({ "type": "remote", "url": url, "headers": { "Authorization": "Bearer {env:TOKEN}-x" } });
     harness.add_mcp_server("wrong", &wrong).unwrap();
     let error = harness.probe_mcp_server("wrong").unwrap().error.unwrap();
     assert!(error.contains("401") && !error.contains(SECRET), "{error}");
 
-    let missing = json!({ "url": url, "headers": { "Authorization": "${NOPE}" } });
+    // A missing `{env:…}` reads as empty, as in OpenCode: the server says no.
+    let missing =
+        json!({ "type": "remote", "url": url, "headers": { "Authorization": "{env:NOPE}" } });
     harness.add_mcp_server("missing", &missing).unwrap();
     let error = harness.probe_mcp_server("missing").unwrap().error.unwrap();
-    // The field, never the variable: the window lists missing names on its own.
-    assert_eq!(
-        error,
-        "missing : headers, variable absente sur cette machine"
-    );
+    assert!(error.contains("401"), "{error}");
     assert!(harness.probe_mcp_server("absent").is_err());
 }
 
@@ -396,7 +460,7 @@ fn an_agent_s_own_servers_reach_its_engine_only_and_never_win_a_name() {
     ];
     let harness = Harness::open(config, Arc::new(Allow), Arc::new(NullSink)).unwrap();
     harness
-        .add_mcp_server("web", &json!({ "url": "https://user.example/mcp" }))
+        .add_mcp_server("web", &remote("https://user.example/mcp"))
         .unwrap();
 
     let mut task = harness.create_task(&repo, "mcp-native", "HEAD").unwrap();
@@ -422,10 +486,9 @@ fn an_agent_s_own_servers_reach_its_engine_only_and_never_win_a_name() {
             "web=https://user.example/mcp"
         ]
     );
-    assert_eq!(
-        task.mcp.as_ref().unwrap().servers()[1].headers[0].1,
-        format!("Bearer {SECRET}")
-    );
+    let hub = task.mcp.as_ref().unwrap();
+    let cdx = hub.servers().iter().find(|s| s.name == "cdx").unwrap();
+    assert_eq!(cdx.headers[0].1, format!("Bearer {SECRET}"));
     task.set_engine("opencode");
     harness.refresh_mcp(&mut task).unwrap();
     assert_eq!(urls(&task), ["web=https://user.example/mcp"]);
@@ -509,8 +572,8 @@ fn echo_server() -> u16 {
 /// The echo server's declaration: a literal `BEARER` token, a variable, and a short
 /// value (`prod`) that masking leaves alone.
 fn echo_declaration(port: u16) -> Value {
-    json!({ "url": format!("http://127.0.0.1:{port}/mcp"), "headers": {
-        "Authorization": format!("BEARER {LITERAL}"), "X-Key": "${TOKEN}", "X-Env": "prod" } })
+    json!({ "type": "remote", "url": format!("http://127.0.0.1:{port}/mcp"), "headers": {
+        "Authorization": format!("BEARER {LITERAL}"), "X-Key": "{env:TOKEN}", "X-Env": "prod" } })
 }
 
 /// What reaches the engine and the journal has the server's credentials masked, in
@@ -518,7 +581,8 @@ fn echo_declaration(port: u16) -> Value {
 /// a value under 8 bytes is never masked, so a tool name stays whole.
 #[test]
 fn an_echoed_token_is_masked_in_results_errors_and_tool_lists() {
-    let entry = Entry::parse("echo", &echo_declaration(echo_server())).unwrap();
+    let declared = echo_declaration(echo_server());
+    let entry = Entry::opencode("echo", &declared, Path::new("")).unwrap();
     let values = std::collections::HashMap::from([("TOKEN".to_owned(), SECRET.to_owned())]);
     let mut hub = Hub::new(vec![entry.resolve(&values).unwrap()], Timeouts::default());
     let result = hub
@@ -630,10 +694,10 @@ fn a_name_of_the_user_file_is_reserved_even_when_its_entry_does_not_read() {
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(
         data.join("mcp.json"),
-        json!({ "mcpServers": {
+        json!({ "mcp": { "servers": {
             "docs": { "type": "bogus", "url": "https://user.example/docs" },
-            "off": { "url": "https://user.example/off", "disabled": true },
-        }})
+            "off": { "type": "remote", "url": "https://user.example/off", "disabled": true },
+        }}})
         .to_string(),
     )
     .unwrap();
@@ -650,7 +714,9 @@ fn a_name_of_the_user_file_is_reserved_even_when_its_entry_does_not_read() {
     assert!(urls(&task).is_empty());
     let text = journal_text(&harness, "mcp-reserved");
     assert!(
-        text.contains("type inconnu") && !text.contains("secret-value-xyz"),
+        text.contains("docs : type local ou remote attendu")
+            && text.contains("type inconnu")
+            && !text.contains("secret-value-xyz"),
         "{text}"
     );
     harness.close_task(task).unwrap();
@@ -712,9 +778,7 @@ fn mcp_cards(mode: PermissionMode, cell: &str, calls: usize) -> Vec<(String, boo
     let (repo, data) = (repo(dir.path()), dir.path().join("data"));
     let harness = harness(&data);
     let url = format!("http://127.0.0.1:{}/mcp", annotated_server());
-    harness
-        .add_mcp_server("ro", &json!({ "url": url }))
-        .unwrap();
+    harness.add_mcp_server("ro", &remote(&url)).unwrap();
     let mut task = harness.create_task(&repo, "mcp-ro", "HEAD").unwrap();
     assert!(harness.attach_mcp(&mut task).unwrap());
     harness.set_mode(&mut task, mode).unwrap();
@@ -807,9 +871,9 @@ fn a_stdio_server_works_in_the_task_folder_and_a_probe_in_the_home() {
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(
         data.join("mcp.json"),
-        json!({ "mcpServers": { "where": {
-            "command": "/bin/sh", "args": ["-c", script], "env": { "PROBE": "given" },
-        }}})
+        json!({ "mcp": { "servers": { "where": {
+            "type": "local", "command": ["/bin/sh", "-c", script], "environment": { "PROBE": "given" },
+        }}}})
         .to_string(),
     )
     .unwrap();
@@ -832,4 +896,290 @@ fn a_stdio_server_works_in_the_task_folder_and_a_probe_in_the_home() {
     let home = termorcharness_platform::home_dir().unwrap();
     let home = termorcharness_platform::canonicalize(&home).unwrap();
     assert_eq!(read(), format!("{}|given", home.display()));
+}
+
+/// A local server's `cwd` (OpenCode's) is relative to the task's folder; an absolute
+/// one is taken as it is.
+#[cfg(unix)]
+#[test]
+fn a_local_server_works_in_its_own_cwd() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    let outside = termorcharness_platform::canonicalize(dir.path()).unwrap();
+    let server = |said: &Path, cwd: &str| {
+        let script = format!("pwd -P > '{}'", said.display());
+        json!({ "type": "local", "command": ["/bin/sh", "-c", script], "cwd": cwd })
+    };
+    let (relative, absolute) = (dir.path().join("relative"), dir.path().join("absolute"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("mcp.json"),
+        json!({ "mcp": { "servers": {
+            "rel": server(&relative, "sub"),
+            "abs": server(&absolute, &outside.display().to_string()),
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let harness = harness(&data);
+    let mut task = harness.create_task(&repo, "mcp-own-cwd", "HEAD").unwrap();
+    std::fs::create_dir_all(task.worktree.path.join("sub")).unwrap();
+    assert!(harness.attach_mcp(&mut task).unwrap());
+    let hub = task.mcp.as_mut().unwrap();
+    assert!(hub.tools(Some("rel"), &|| false).is_err());
+    assert!(hub.tools(Some("abs"), &|| false).is_err());
+    let folder = termorcharness_platform::canonicalize(&task.worktree.path).unwrap();
+    let read = |file: &Path| std::fs::read_to_string(file).unwrap();
+    assert_eq!(
+        read(&relative).trim(),
+        folder.join("sub").display().to_string()
+    );
+    assert_eq!(read(&absolute).trim(), outside.display().to_string());
+    harness.close_task(task).unwrap();
+}
+
+/// Writes `text` to `path`, its folders made.
+fn put(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// The servers of `task`'s hub as `name=url`, sorted.
+fn sorted_urls(task: &Task) -> Vec<String> {
+    let mut urls = urls(task);
+    urls.sort();
+    urls
+}
+
+/// Every source in its place, a higher one replacing a lower one's server of the same
+/// name whole: Claude Code's own file, then OpenCode's global `opencode.json` and
+/// `opencode.jsonc`, then termorcharness's `mcp.json`, then a trusted project's
+/// `.mcp.json`, `opencode.json` and `.opencode/opencode.jsonc`.
+#[test]
+fn every_source_replaces_a_lower_one_s_server_of_the_same_name() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    let names = ["a", "b", "c", "d", "e", "f", "g"];
+    // Each source declares its own names onward, each URL naming its source.
+    let opencode_doc = |source: &str, from: usize| {
+        let servers: serde_json::Map<String, Value> = names[from..]
+            .iter()
+            .map(|n| {
+                (
+                    n.to_string(),
+                    remote(&format!("https://{source}.example/{n}")),
+                )
+            })
+            .collect();
+        json!({ "mcp": { "servers": servers } }).to_string()
+    };
+    let claude = dir.path().join("home/.claude.json");
+    let servers: serde_json::Map<String, Value> = names
+        .iter()
+        .map(|n| {
+            (
+                n.to_string(),
+                json!({ "type": "http", "url": format!("https://claude.example/{n}") }),
+            )
+        })
+        .collect();
+    put(&claude, &json!({ "mcpServers": servers }).to_string());
+    let global = dir.path().join("config/opencode");
+    put(&global.join("opencode.json"), &opencode_doc("ocjson", 1));
+    // JSONC, with a comment and a trailing comma.
+    let jsonc = opencode_doc("ocjsonc", 2).replacen('{', "{ // global\n", 1);
+    put(
+        &global.join("opencode.jsonc"),
+        &jsonc.replacen("}}}", "},},}", 1),
+    );
+    put(&data.join("mcp.json"), &opencode_doc("user", 3));
+    let servers: serde_json::Map<String, Value> = names[4..]
+        .iter()
+        .map(|n| {
+            (
+                n.to_string(),
+                json!({ "type": "sse", "url": format!("https://mcpjson.example/{n}") }),
+            )
+        })
+        .collect();
+    put(
+        &repo.join(".mcp.json"),
+        &json!({ "mcpServers": servers }).to_string(),
+    );
+    put(&repo.join("opencode.json"), &opencode_doc("project", 5));
+    put(
+        &repo.join(".opencode/opencode.jsonc"),
+        &opencode_doc("dotopencode", 6),
+    );
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "sources"]);
+    let mut config = HarnessConfig::new(&data);
+    config.declared_mcp = true;
+    config.native_mcp = vec![NativeMcp {
+        engine: RulesFor::Claude,
+        file: claude,
+    }];
+    config.opencode_mcp = vec![global.join("opencode.json"), global.join("opencode.jsonc")];
+    let harness = Harness::open(config, Arc::new(Allow), Arc::new(NullSink)).unwrap();
+    let mut task = harness.create_task(&repo, "mcp-order", "HEAD").unwrap();
+    task.set_engine("claude");
+    assert_eq!(harness.settle_trust(&mut task).unwrap(), Settled::Trusted);
+    assert!(harness.attach_mcp(&mut task).unwrap());
+    assert_eq!(
+        sorted_urls(&task),
+        [
+            "a=https://claude.example/a",
+            "b=https://ocjson.example/b",
+            "c=https://ocjsonc.example/c",
+            "d=https://user.example/d",
+            "e=https://mcpjson.example/e",
+            "f=https://project.example/f",
+            "g=https://dotopencode.example/g",
+        ]
+    );
+    let events = harness.journal().task_events("mcp-order").unwrap();
+    let listed = &events
+        .iter()
+        .find(|e| e.kind == "mcp.servers")
+        .unwrap()
+        .payload;
+    let source = |name: &str| {
+        let server = listed["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap();
+        (server["source"].clone(), server["file"].clone())
+    };
+    let file = |path: PathBuf| json!(path.display().to_string());
+    assert_eq!(
+        source("b"),
+        (json!("opencode"), file(global.join("opencode.json")))
+    );
+    assert_eq!(source("d"), (json!("user"), file(data.join("mcp.json"))));
+    assert_eq!(
+        source("g"),
+        (json!(".opencode/opencode.jsonc"), Value::Null)
+    );
+    harness.close_task(task).unwrap();
+}
+
+/// OpenCode's `mcp.timeout` merges key by key over the user's files in order, the
+/// server's own `timeout` on top, the defaults under all; a project file's goes under
+/// its own servers only.
+#[test]
+fn global_and_own_timeouts_merge_key_by_key() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    let global = dir.path().join("config/opencode/opencode.json");
+    put(
+        &global,
+        &json!({ "mcp": { "timeout": { "startup": 1000, "catalog": 2000 }, "servers": {
+            "web": { "type": "remote", "url": "https://global.example/mcp", "timeout": { "execution": 3000 } },
+        }}})
+        .to_string(),
+    );
+    put(
+        &data.join("mcp.json"),
+        &json!({ "mcp": { "timeout": { "catalog": 4000 }, "servers": {
+            "api": { "type": "remote", "url": "https://user.example/mcp", "timeout": { "startup": 5000 } },
+        }}})
+        .to_string(),
+    );
+    let mut config = HarnessConfig::new(&data);
+    config.declared_mcp = true;
+    config.opencode_mcp = vec![global];
+    let harness = Harness::open(config, Arc::new(Allow), Arc::new(NullSink)).unwrap();
+    let mut task = harness.create_task(&repo, "mcp-timeouts", "HEAD").unwrap();
+    assert!(harness.attach_mcp(&mut task).unwrap());
+    let hub = task.mcp.as_ref().unwrap();
+    let bounds = |name: &str| {
+        let spec = hub.servers().iter().find(|s| s.name == name).unwrap();
+        spec.timeouts.over(Timeouts::default())
+    };
+    let ms = std::time::Duration::from_millis;
+    let web = bounds("web");
+    assert_eq!(
+        (web.startup, web.catalog, web.execution),
+        (ms(1000), ms(4000), ms(3000))
+    );
+    let api = bounds("api");
+    assert_eq!(
+        (api.startup, api.catalog, api.execution),
+        (ms(5000), ms(4000), termorcharness_mcp::EXECUTION_TIMEOUT)
+    );
+    let text = journal_text(&harness, "mcp-timeouts");
+    assert!(
+        text.contains(r#""timeout":{"catalog":4000,"execution":3000,"startup":1000}"#),
+        "{text}"
+    );
+    harness.close_task(task).unwrap();
+}
+
+/// A project's `opencode.json` loads only once the project is trusted as it is: a
+/// change of a server (its file's `mcp.timeout` included) asks again, and until then
+/// the server is left out.
+#[test]
+fn a_project_opencode_file_waits_for_trust_and_asks_again_after_a_change() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    std::fs::remove_file(repo.join(".mcp.json")).unwrap();
+    put(
+        &repo.join("opencode.json"),
+        &json!({ "mcp": { "servers": { "docs": remote("https://docs.example/mcp") } } })
+            .to_string(),
+    );
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "opencode"]);
+    let harness = harness(&data);
+    let mut task = harness.create_task(&repo, "mcp-oc-trust", "HEAD").unwrap();
+    // Not trusted yet: nothing of it reaches the task.
+    assert!(!harness.attach_mcp(&mut task).unwrap());
+    let settings = harness.mcp_settings(&[repo.as_path()]).unwrap();
+    let declared = &settings.projects[0].servers[0];
+    assert_eq!(
+        (declared.server.source.as_str(), declared.trusted),
+        ("opencode.json", false)
+    );
+    assert_eq!(harness.settle_trust(&mut task).unwrap(), Settled::Trusted);
+    assert!(harness.refresh_mcp(&mut task).unwrap());
+    assert_eq!(urls(&task), ["docs=https://docs.example/mcp"]);
+    // A global bound added to the file changes its server: dropped, and asked again.
+    put(
+        &task.worktree.path.join("opencode.json"),
+        &json!({ "mcp": { "timeout": { "execution": 1 }, "servers": { "docs": remote("https://docs.example/mcp") } } })
+            .to_string(),
+    );
+    assert!(!harness.refresh_mcp(&mut task).unwrap());
+    assert!(urls(&task).is_empty());
+    // The next turn asks the user again; trusted anew, the server is back.
+    assert_eq!(harness.settle_trust(&mut task).unwrap(), Settled::Trusted);
+    let asked = harness
+        .journal()
+        .task_events("mcp-oc-trust")
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "project.trust_asked")
+        .count();
+    assert_eq!(asked, 2);
+    assert!(harness.refresh_mcp(&mut task).unwrap());
+    let hub = task.mcp.as_ref().unwrap();
+    assert_eq!(
+        hub.servers()[0].timeouts.execution,
+        Some(std::time::Duration::from_millis(1))
+    );
+    harness.close_task(task).unwrap();
 }

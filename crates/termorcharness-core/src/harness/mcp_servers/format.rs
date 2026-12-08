@@ -11,9 +11,15 @@
 //!
 //! Any string may hold `${VAR}` or `${VAR:-default}`, resolved on the machine of the
 //! session when the task opens; a value that came from a variable is a secret.
+//!
+//! OpenCode's `mcp` servers ([`Entry::opencode`], the files of [`super::opencode`])
+//! read into the same entry, with OpenCode's own substitutions instead: `{env:NAME}`
+//! and `{file:path}` ([`Syntax::OpenCode`]).
+use super::opencode::Timeout;
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap};
-use termorcharness_mcp::{redact, ServerSpec, TransportKind};
+use std::path::{Path, PathBuf};
+use termorcharness_mcp::{redact, OAuth, OAuthClient, Protocol, ServerSpec, TransportKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
@@ -21,12 +27,26 @@ pub enum Kind {
         command: String,
         args: Vec<String>,
         env: Vec<(String, String)>,
+        /// OpenCode's `cwd`, as written.
+        cwd: Option<String>,
     },
     Remote {
         transport: TransportKind,
         url: String,
         headers: Vec<(String, String)>,
     },
+}
+
+/// How a declaration's strings take values from the machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Syntax {
+    /// `${VAR}` and `${VAR:-default}`; a missing variable without a default refuses
+    /// the server (the common `mcpServers` format, Codex).
+    Variables,
+    /// OpenCode's `{env:NAME}` (a missing variable reads as the empty string) and
+    /// `{file:path}` (`~/` expanded, relative to `base`, the folder of the file that
+    /// declares it; a file that does not read is the empty string).
+    OpenCode { base: PathBuf },
 }
 
 /// A server as declared, its variables not resolved yet.
@@ -38,7 +58,18 @@ pub struct Entry {
     /// The server's line in its file, where the source has lines (Codex's TOML): a
     /// refusal at [`Entry::resolve`] names it.
     pub line: Option<usize>,
+    pub syntax: Syntax,
+    /// Its own bounds, merged over the global `mcp.timeout` by the loader.
+    pub timeout: Timeout,
+    /// Carried for later steps, read by nothing yet: `codemode` (step 3), `protocol`
+    /// and `oauth` (step 4), its strings as written.
+    pub codemode: Option<bool>,
+    pub protocol: Option<Protocol>,
+    pub oauth: Option<OAuth>,
 }
+
+/// A `{file:path}` larger than this reads as the empty string, as one that does not read.
+const FILE_LIMIT: u64 = 1024 * 1024;
 
 fn strings(name: &str, key: &str, value: Option<&Value>) -> Result<Vec<String>, String> {
     match value {
@@ -92,6 +123,7 @@ impl Entry {
                 command: command.to_owned(),
                 args: strings(name, "args", object.get("args"))?,
                 env: pairs(name, "env", object.get("env"))?,
+                cwd: None,
             }
         } else if let Some(url) = text("url") {
             let transport = match declared_type.unwrap_or("http") {
@@ -114,38 +146,155 @@ impl Entry {
             kind,
             disabled,
             line: None,
+            syntax: Syntax::Variables,
+            timeout: Timeout::default(),
+            codemode: None,
+            protocol: None,
+            oauth: None,
+        })
+    }
+
+    /// One server of OpenCode's `mcp.servers` (`packages/schema/src/mcp.ts`), checked:
+    /// `type` `local` (`command` array, `cwd`, `environment`) or `remote` (`url`,
+    /// `headers`, `oauth`, and termorcharness's own `transport: "sse"`, which OpenCode
+    /// ignores), with `disabled`, `timeout`, `codemode`, `protocol` and `pool` (read and
+    /// ignored) for both. Other keys are ignored, as OpenCode ignores them. `base` is the
+    /// folder of its file, where a relative `{file:path}` starts.
+    pub fn opencode(name: &str, server: &Value, base: &Path) -> Result<Self, String> {
+        if !termorcharness_mcp::valid_name(name) {
+            return Err("nom de serveur invalide (lettres, chiffres, - et _, 64 au plus)".into());
+        }
+        let object = server
+            .as_object()
+            .ok_or_else(|| format!("{name} : un objet est attendu"))?;
+        let text = |key: &str| match object.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text.clone())),
+            Some(_) => Err(format!("{name} : {key} attend une chaîne")),
+        };
+        let flag = |key: &str| match object.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Bool(flag)) => Ok(Some(*flag)),
+            Some(_) => Err(format!("{name} : {key} attend true ou false")),
+        };
+        let kind = match object.get("type").and_then(Value::as_str) {
+            Some("local") => {
+                let command = strings(name, "command", object.get("command"))?;
+                let Some((program, args)) = command.split_first() else {
+                    return Err(format!("{name} : commande vide"));
+                };
+                if program.trim().is_empty() {
+                    return Err(format!("{name} : commande vide"));
+                }
+                Kind::Stdio {
+                    command: program.clone(),
+                    args: args.to_vec(),
+                    env: pairs(name, "environment", object.get("environment"))?,
+                    cwd: text("cwd")?,
+                }
+            }
+            Some("remote") => Kind::Remote {
+                transport: match text("transport")?.as_deref() {
+                    None | Some("http") => TransportKind::StreamableHttp,
+                    Some("sse") => TransportKind::Sse,
+                    Some(_) => return Err(format!("{name} : transport attend http ou sse")),
+                },
+                url: text("url")?.ok_or_else(|| format!("{name} : url attendue"))?,
+                headers: pairs(name, "headers", object.get("headers"))?,
+            },
+            _ => return Err(format!("{name} : type local ou remote attendu")),
+        };
+        let timeout = match object.get("timeout") {
+            None | Some(Value::Null) => Timeout::default(),
+            Some(value) => Timeout::parse(&format!("{name} : timeout"), value)?,
+        };
+        let protocol =
+            match text("protocol")? {
+                None => None,
+                Some(protocol) => Some(Protocol::parse(&protocol).ok_or_else(|| {
+                    format!("{name} : protocol attend legacy, auto ou 2026-07-28")
+                })?),
+            };
+        // Connection pooling is not implemented: `pool` is checked, then ignored.
+        flag("pool")?;
+        let oauth = match (&kind, object.get("oauth")) {
+            (_, None | Some(Value::Null)) | (Kind::Stdio { .. }, _) => None,
+            (_, Some(Value::Bool(false))) => Some(OAuth::Off),
+            (_, Some(Value::Object(oauth))) => Some(OAuth::Client(oauth_client(name, oauth)?)),
+            (_, Some(_)) => return Err(format!("{name} : oauth attend un objet ou false")),
+        };
+        Ok(Self {
+            name: name.to_owned(),
+            kind,
+            disabled: flag("disabled")?.unwrap_or(false),
+            line: None,
+            syntax: Syntax::OpenCode {
+                base: base.to_owned(),
+            },
+            timeout,
+            codemode: flag("codemode")?,
+            protocol,
+            oauth,
         })
     }
 
     /// Every string of the server that may hold a variable.
     fn texts(&self) -> Vec<&str> {
-        match &self.kind {
+        let mut texts: Vec<&str> = match &self.kind {
             Kind::Stdio {
-                command, args, env, ..
+                command,
+                args,
+                env,
+                cwd,
             } => std::iter::once(command.as_str())
                 .chain(args.iter().map(String::as_str))
                 .chain(env.iter().map(|(_, v)| v.as_str()))
+                .chain(cwd.as_deref())
                 .collect(),
             Kind::Remote { url, headers, .. } => std::iter::once(url.as_str())
                 .chain(headers.iter().map(|(_, v)| v.as_str()))
                 .collect(),
+        };
+        if let Some(OAuth::Client(client)) = &self.oauth {
+            texts.extend(
+                oauth_texts(client)
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str),
+            );
         }
+        texts
     }
 
     /// The variables it reads, each once; those with a default are included.
     pub fn variables(&self) -> Vec<String> {
         let mut names = BTreeSet::new();
         for text in self.texts() {
-            for reference in references(text) {
-                names.insert(reference.name.to_owned());
+            match self.syntax {
+                Syntax::Variables => {
+                    for reference in references(text) {
+                        names.insert(reference.name.to_owned());
+                    }
+                }
+                Syntax::OpenCode { .. } => {
+                    for token in opencode_tokens(text) {
+                        if let Token::Env(name) = token.token {
+                            names.insert(name.to_owned());
+                        }
+                    }
+                }
             }
         }
         names.into_iter().collect()
     }
 
-    /// Variables it needs that `found` lacks, and that have no default.
+    /// Variables it needs that `found` lacks, and that have no default. None for
+    /// OpenCode's `{env:NAME}`, which reads as the empty string when missing.
     pub fn missing(&self, found: &HashMap<String, String>) -> Vec<String> {
         let mut names = BTreeSet::new();
+        if let Syntax::OpenCode { .. } = self.syntax {
+            return Vec::new();
+        }
         for text in self.texts() {
             for reference in references(text) {
                 if reference.default.is_none() && !found.contains_key(reference.name) {
@@ -166,10 +315,41 @@ impl Entry {
 
     fn spec(&self, found: &HashMap<String, String>) -> Result<ServerSpec, String> {
         let mut secrets = Vec::new();
-        let mut expand =
-            |field: &str, text: &str| expand(&self.name, field, text, found, &mut secrets);
+        let mut expand = |field: &str, text: &str| match &self.syntax {
+            Syntax::Variables => expand(&self.name, field, text, found, &mut secrets),
+            Syntax::OpenCode { base } => Ok(expand_opencode(text, found, base, &mut secrets)),
+        };
+        let mut client_secret = None;
+        let mut oauth = None;
+        if let Some(declared) = &self.oauth {
+            oauth = Some(match declared {
+                OAuth::Off => OAuth::Off,
+                OAuth::Client(client) => {
+                    let mut field = |text: &Option<String>| {
+                        text.as_deref()
+                            .map(|text| expand("oauth", text))
+                            .transpose()
+                    };
+                    let resolved = OAuthClient {
+                        client_id: field(&client.client_id)?,
+                        client_secret: field(&client.client_secret)?,
+                        scope: field(&client.scope)?,
+                        callback_port: client.callback_port,
+                        redirect_uri: field(&client.redirect_uri)?,
+                        auth_server_metadata_url: field(&client.auth_server_metadata_url)?,
+                    };
+                    client_secret = resolved.client_secret.clone();
+                    OAuth::Client(resolved)
+                }
+            });
+        }
         let mut spec = match &self.kind {
-            Kind::Stdio { command, args, env } => {
+            Kind::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+            } => {
                 let mut argv = vec![expand("command", command)?];
                 for arg in args {
                     argv.push(expand("args", arg)?);
@@ -178,7 +358,13 @@ impl Entry {
                     .iter()
                     .map(|(k, v)| Ok((k.clone(), expand("env", v)?)))
                     .collect::<Result<Vec<_>, String>>()?;
-                ServerSpec::stdio(&self.name, argv)?.with_env(env)?
+                let cwd = match cwd {
+                    Some(cwd) => home_expanded(&expand("cwd", cwd)?),
+                    None => None,
+                };
+                let mut spec = ServerSpec::stdio(&self.name, argv)?.with_env(env)?;
+                spec.cwd = cwd;
+                spec
             }
             Kind::Remote {
                 transport,
@@ -199,7 +385,17 @@ impl Entry {
         // written as it is or from a variable; so is the token of an authorization
         // scheme (`Bearer`, `Basic`, `Token`, in any case), which a server may echo
         // alone. Only those of `redact::SHORTEST_SECRET` bytes or more are masked.
-        let given = spec.headers.iter().chain(&spec.env).map(|(_, value)| value);
+        // OAuth's `client_secret` is one too.
+        spec.timeouts = self.timeout.phases();
+        spec.codemode = self.codemode;
+        spec.protocol = self.protocol;
+        spec.oauth = oauth;
+        let given = spec
+            .headers
+            .iter()
+            .chain(&spec.env)
+            .map(|(_, value)| value)
+            .chain(client_secret.as_ref());
         for value in given {
             // Surrounding blanks never hide the scheme: ` BEARER tok` is a Bearer token.
             let token = value
@@ -267,13 +463,164 @@ pub fn json_error(error: &serde_json::Error) -> String {
     )
 }
 
-/// The JSON of a server added from the window: `config` checked as a declaration,
-/// with `disabled` dropped (an added server is on).
-pub fn added(name: &str, config: &Value) -> Result<Value, String> {
-    Entry::parse(name, config)?;
+/// The JSON of a server added from the window: `config` checked as one of OpenCode's
+/// `mcp.servers`, the shape of the user's file, with `disabled` dropped (an added
+/// server is on).
+pub fn added(name: &str, config: &Value, base: &Path) -> Result<Value, String> {
+    Entry::opencode(name, config, base)?;
     let mut object: Map<String, Value> = config.as_object().cloned().unwrap_or_default();
     object.remove("disabled");
     Ok(Value::Object(object))
+}
+
+/// OpenCode's `oauth` object, each field checked, its strings as written.
+fn oauth_client(name: &str, oauth: &Map<String, Value>) -> Result<OAuthClient, String> {
+    let text = |key: &str| match oauth.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(format!("{name} : oauth.{key} attend une chaîne")),
+    };
+    let callback_port = match oauth.get("callback_port") {
+        None | Some(Value::Null) => None,
+        Some(port) => Some(
+            port.as_u64()
+                .filter(|port| (1..=65535).contains(port))
+                .map(|port| port as u16)
+                .ok_or_else(|| {
+                    format!("{name} : oauth.callback_port attend un port (1 à 65535)")
+                })?,
+        ),
+    };
+    Ok(OAuthClient {
+        client_id: text("client_id")?,
+        client_secret: text("client_secret")?,
+        scope: text("scope")?,
+        callback_port,
+        redirect_uri: text("redirect_uri")?,
+        auth_server_metadata_url: text("auth_server_metadata_url")?,
+    })
+}
+
+fn oauth_texts(client: &OAuthClient) -> [&Option<String>; 5] {
+    [
+        &client.client_id,
+        &client.client_secret,
+        &client.scope,
+        &client.redirect_uri,
+        &client.auth_server_metadata_url,
+    ]
+}
+
+/// `~` and `~/…` from the user's home, as OpenCode expands a `cwd`; empty is none.
+fn home_expanded(path: &str) -> Option<PathBuf> {
+    let home = || termorcharness_platform::home_dir().unwrap_or_default();
+    match path {
+        "" => None,
+        "~" => Some(home()),
+        _ => Some(match path.strip_prefix("~/") {
+            Some(rest) => home().join(rest),
+            None => PathBuf::from(path),
+        }),
+    }
+}
+
+enum Token<'a> {
+    Env(&'a str),
+    File(&'a str),
+}
+
+struct Located<'a> {
+    token: Token<'a>,
+    start: usize,
+    end: usize,
+}
+
+/// Every `{env:NAME}` and `{file:path}` of `text`, as OpenCode's `\{env:([^}]+)\}` and
+/// `\{file:[^}]+\}` find them, in one pass: a value never brings a new reference.
+fn opencode_tokens(text: &str) -> Vec<Located<'_>> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = text[from..].find('{') {
+        let start = from + offset;
+        let rest = &text[start..];
+        let prefix = ["{env:", "{file:"]
+            .into_iter()
+            .find(|prefix| rest.starts_with(prefix));
+        let located = prefix.and_then(|prefix| {
+            let inner_start = start + prefix.len();
+            let close = text[inner_start..].find('}')?;
+            let inner = &text[inner_start..inner_start + close];
+            (!inner.is_empty()).then(|| Located {
+                token: match prefix {
+                    "{env:" => Token::Env(inner),
+                    _ => Token::File(inner),
+                },
+                start,
+                end: inner_start + close + 1,
+            })
+        });
+        match located {
+            Some(located) => {
+                from = located.end;
+                found.push(located);
+            }
+            None => from = start + 1,
+        }
+    }
+    found
+}
+
+/// `text` with OpenCode's substitutions made: a variable's value, or the empty string
+/// when it is missing; a file's text, trimmed, or the empty string when it does not
+/// read. Each value taken joins `secrets`.
+fn expand_opencode(
+    text: &str,
+    found: &HashMap<String, String>,
+    base: &Path,
+    secrets: &mut Vec<String>,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for located in opencode_tokens(text) {
+        out.push_str(&text[last..located.start]);
+        let value = match located.token {
+            Token::Env(name) => found.get(name).cloned().unwrap_or_default(),
+            Token::File(path) => read_reference(base, path),
+        };
+        if !value.is_empty() && !secrets.contains(&value) {
+            secrets.push(value.clone());
+        }
+        out.push_str(&value);
+        last = located.end;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// The text of `{file:path}`: `~/` from the home, relative to `base`; empty when it
+/// does not read, is larger than [`FILE_LIMIT`] or is not UTF-8.
+fn read_reference(base: &Path, path: &str) -> String {
+    use std::io::Read;
+    let path = match path.strip_prefix("~/") {
+        Some(rest) => termorcharness_platform::home_dir()
+            .unwrap_or_default()
+            .join(rest),
+        None => PathBuf::from(path),
+    };
+    let path = base.join(path);
+    // A plain file only: a pipe or a device could hold the task's opening forever.
+    if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        return String::new();
+    }
+    let mut data = Vec::new();
+    let read =
+        std::fs::File::open(path).and_then(|file| file.take(FILE_LIMIT + 1).read_to_end(&mut data));
+    match read {
+        Ok(size) if size as u64 <= FILE_LIMIT => String::from_utf8(data)
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
 }
 
 struct Reference<'a> {
@@ -416,7 +763,149 @@ mod tests {
             old_spec.journal(),
             json!({ "name": "srv", "transport": "stdio", "command": ["srv"] })
         );
-        assert_eq!(added("srv", &old).unwrap(), old, "kept as written");
+    }
+
+    fn opencode(server: Value) -> Result<Entry, String> {
+        Entry::opencode("srv", &server, Path::new("/nowhere"))
+    }
+
+    /// Every field of OpenCode's local server reaches the spec: the command array, `cwd`
+    /// (`~/` from the home), `environment`, `disabled`, `timeout`, `codemode` and
+    /// `protocol`; `pool` is read and ignored.
+    #[cfg(unix)]
+    #[test]
+    fn an_opencode_local_server_reads_each_field() {
+        let entry = opencode(json!({
+            "type": "local", "command": ["npx", "-y", "server-x"], "cwd": "~/tools",
+            "environment": { "API": "value-0123456789" }, "disabled": true,
+            "timeout": { "startup": 1000, "execution": 5000 }, "codemode": false,
+            "protocol": "legacy", "pool": true,
+        }))
+        .unwrap();
+        assert!(entry.disabled);
+        let spec = entry.resolve(&HashMap::new()).unwrap();
+        assert_eq!(spec.command.as_deref().unwrap(), ["npx", "-y", "server-x"]);
+        let home = termorcharness_platform::home_dir().unwrap();
+        assert_eq!(spec.cwd, Some(home.join("tools")));
+        assert_eq!(spec.env, [("API".into(), "value-0123456789".into())]);
+        assert_eq!(
+            spec.timeouts.startup,
+            Some(std::time::Duration::from_secs(1))
+        );
+        assert_eq!(spec.timeouts.catalog, None);
+        assert_eq!(
+            spec.timeouts.execution,
+            Some(std::time::Duration::from_secs(5))
+        );
+        assert_eq!(spec.codemode, Some(false));
+        assert_eq!(spec.protocol, Some(Protocol::Legacy));
+        let relative =
+            opencode(json!({ "type": "local", "command": ["x"], "cwd": "sub" })).unwrap();
+        assert_eq!(
+            relative.resolve(&HashMap::new()).unwrap().cwd,
+            Some(PathBuf::from("sub"))
+        );
+        for bad in [
+            json!({ "type": "local", "command": "npx" }),
+            json!({ "type": "local", "command": [] }),
+            json!({ "type": "local", "command": [""] }),
+            json!({ "type": "local", "command": ["x"], "cwd": 1 }),
+            json!({ "type": "local", "command": ["x"], "environment": { "A": 1 } }),
+            json!({ "type": "local", "command": ["x"], "disabled": "yes" }),
+            json!({ "type": "local", "command": ["x"], "timeout": { "startup": 0 } }),
+            json!({ "type": "local", "command": ["x"], "codemode": 1 }),
+            json!({ "type": "local", "command": ["x"], "protocol": "2025" }),
+            json!({ "type": "local", "command": ["x"], "pool": "no" }),
+            json!({ "command": ["x"] }),
+        ] {
+            assert!(opencode(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    /// Every field of OpenCode's remote server reaches the spec: `url`, `headers`,
+    /// `oauth` (its `client_secret` a secret, never journaled), and termorcharness's own
+    /// `transport: "sse"`.
+    #[test]
+    fn an_opencode_remote_server_reads_each_field() {
+        let entry = opencode(json!({
+            "type": "remote", "url": "https://h/mcp", "headers": { "X-Key": "key-0123456789" },
+            "oauth": { "client_id": "app", "client_secret": "client-secret-0123", "scope": "read",
+                "callback_port": 19876, "redirect_uri": "http://127.0.0.1:19876/cb",
+                "auth_server_metadata_url": "https://auth/.well-known" },
+            "timeout": 2000, "protocol": "2026-07-28",
+        }))
+        .unwrap();
+        let spec = entry.resolve(&HashMap::new()).unwrap();
+        assert_eq!(spec.transport, TransportKind::StreamableHttp);
+        assert_eq!(spec.url.as_deref(), Some("https://h/mcp"));
+        assert_eq!(spec.headers, [("X-Key".into(), "key-0123456789".into())]);
+        let Some(OAuth::Client(client)) = &spec.oauth else {
+            panic!("{:?}", spec.oauth)
+        };
+        assert_eq!(client.client_id.as_deref(), Some("app"));
+        assert_eq!(client.callback_port, Some(19876));
+        assert!(spec.secrets.contains(&"client-secret-0123".to_owned()));
+        let journal = spec.journal();
+        assert_eq!(journal["oauth"]["client_secret"], "***");
+        assert_eq!(
+            journal["timeout"],
+            json!({ "startup": 2000, "catalog": 2000, "execution": 2000 })
+        );
+        assert_eq!(journal["protocol"], "2026-07-28");
+        assert!(!journal.to_string().contains("client-secret-0123"));
+        let sse = opencode(
+            json!({ "type": "remote", "url": "https://h/sse", "transport": "sse", "oauth": false }),
+        )
+        .unwrap()
+        .resolve(&HashMap::new())
+        .unwrap();
+        assert_eq!(sse.transport, TransportKind::Sse);
+        assert_eq!(sse.oauth, Some(OAuth::Off));
+        for bad in [
+            json!({ "type": "remote" }),
+            json!({ "type": "remote", "url": "https://h", "headers": [] }),
+            json!({ "type": "remote", "url": "https://h", "oauth": true }),
+            json!({ "type": "remote", "url": "https://h", "oauth": { "callback_port": 70000 } }),
+            json!({ "type": "remote", "url": "https://h", "transport": "ws" }),
+        ] {
+            assert!(opencode(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    /// `{env:NAME}` takes the variable's value, or the empty string when it is missing;
+    /// `{file:path}` the file's trimmed text, relative to the declaring file's folder,
+    /// or the empty string. Each value taken is a secret; `${VAR}` is plain text there.
+    #[test]
+    fn opencode_substitutions_read_variables_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("token.txt"), "  file-token-0123456789\n").unwrap();
+        let entry = Entry::opencode(
+            "api",
+            &json!({ "type": "remote", "url": "https://h/{env:PATH_PART}/${KEEP}",
+                "headers": { "Authorization": "Bearer {file:token.txt}", "X-Gone": "a{env:ABSENT}b",
+                    "X-None": "{file:missing.txt}" } }),
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(entry.variables(), ["ABSENT", "PATH_PART"]);
+        assert!(
+            entry.missing(&HashMap::new()).is_empty(),
+            "never refused for it"
+        );
+        let spec = entry
+            .resolve(&vars(&[("PATH_PART", "env-part-0123456789")]))
+            .unwrap();
+        assert_eq!(
+            spec.url.as_deref(),
+            Some("https://h/env-part-0123456789/${KEEP}")
+        );
+        assert_eq!(spec.headers[0].1, "Bearer file-token-0123456789");
+        assert_eq!(spec.headers[1].1, "ab");
+        assert_eq!(spec.headers[2].1, "");
+        assert!(spec.secrets.contains(&"env-part-0123456789".to_owned()));
+        assert!(spec.secrets.contains(&"file-token-0123456789".to_owned()));
+        let journal = spec.journal().to_string();
+        assert!(!journal.contains("env-part-0123456789"), "{journal}");
     }
 
     #[test]

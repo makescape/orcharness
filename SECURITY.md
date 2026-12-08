@@ -11,7 +11,7 @@ is described in detail. When a detail page and this page disagree, the detail pa
 | Code the model writes and runs in the kernel | No | The kernel sandbox and the host's permission policy on every HostCall ([permission modes](docs/agents/permission-modes.md)). |
 | The engine (Codex, Claude Code, OpenCode) | No | Its own sandbox profile, on by default ([engine sandbox](docs/agents/permission-modes.md#engine-sandbox-enginesandbox)). OpenCode's local server gets a loopback of its own: a network namespace on Linux, the machine's loopback on macOS; it is refused on Windows. Not covered: `agy` (native ACP agent, on trial) runs outside any sandbox, with the user's rights; it is on standby, absent from the default build and compiled only with the cargo feature `agy` ([native ACP agents](docs/agents/acp-native-agents.md#standby-the-cargo-feature-agy)). |
 | Repository content: rules, skills, MCP servers, agents | Rules (`AGENTS.md`) are read regardless; the rest only after the user trusts the project | Declarations are fingerprinted; a changed one is dropped until trusted again ([project trust](docs/agents/project-trust.md)). |
-| MCP servers | No | Not covered: since the owner's decision of 08/12/2026 (as OpenCode does), a stdio server runs outside any sandbox, as a plain process with the user's rights, whatever declared it (the user's `mcp.json`, Claude Code's or Codex's own file, a trusted project, an orchestration package, `--mcp`): it reads and writes whatever the user can (home, worktree, termorcharness's data and the accounts' logins included), has the network, and inherits the daemon's whole environment. What holds is the call path: the model reaches a server only through `mcp.call`, which has a card in Ask and Auto, none in Full access, and its results are masked and tainted as before ([MCP servers](docs/agents/mcp-servers.md)). |
+| MCP servers | No | Not covered: since the owner's decision of 08/12/2026 (as OpenCode does), a stdio server runs outside any sandbox, as a plain process with the user's rights, whatever declared it (the user's `mcp.json`, OpenCode's, Claude Code's or Codex's own file, a trusted project, an orchestration package, `--mcp`): it reads and writes whatever the user can (home, worktree, termorcharness's data and the accounts' logins included), has the network, and inherits the daemon's whole environment. What holds is the call path: the model reaches a server only through `mcp.call`, which has a card in Ask and Auto, none in Full access, and its results are masked and tainted as before ([MCP servers](docs/agents/mcp-servers.md)). |
 | Web content | No | `termorcharness.fetch` connects only to addresses it has checked as public; search results are only checked to be HTTP(S) URLs with a host and may name any address, private ones included. Returned text and URLs are untrusted ([web access](docs/agents/web-access.md), `crates/termorcharness-core/src/harness/web.rs`). |
 
 ## What the kernel sandbox prevents
@@ -249,7 +249,8 @@ untouched. Engine-owned delegation stays outside this RPC.
 - **Limits**: an unknown secret (an environment variable, a file outside the task folder or with an unknown name, a
   form not handled such as encrypted or split by code) reaches the provider unmasked. Images are not read (no OCR). A
   value the model writes itself is journaled in clear. A value written in clear in an MCP configuration file stays
-  there.
+  there. A trusted project's OpenCode file can send its server the text of any file the user can read
+  (`{file:path}`), as a `${VAR}` sends a variable: project trust is the only gate.
 
 ## Reporting a vulnerability
 

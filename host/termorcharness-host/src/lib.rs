@@ -188,9 +188,15 @@ impl HarnessHost {
         // reads natively for that engine, else termorcharness's.
         config.user_rules = termorcharness_core::harness::user_rules_path();
         config.native_user_rules = termorcharness_core::harness::native_user_rules();
-        // MCP servers of `mcp.json` in the data directory and of trusted projects (DEV-ESC-64).
+        // MCP servers of `mcp.json` in the data directory, of OpenCode's global files and
+        // of trusted projects (DEV-ESC-64).
         config.declared_mcp = true;
         config.native_mcp = termorcharness_core::harness::native_mcp_files();
+        // This crate's own tests list the servers: they never read the user's OpenCode files.
+        config.opencode_mcp = match cfg!(test) {
+            true => Vec::new(),
+            false => termorcharness_core::harness::opencode_mcp_files(),
+        };
         config.user_skills = termorcharness_core::harness::user_skills_path();
         config.native_user_skills = termorcharness_core::harness::native_user_skills();
         // The user's declared agents, for `delegate(agent=…)` (DEV-ESC-70).

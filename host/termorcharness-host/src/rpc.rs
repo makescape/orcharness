@@ -1777,7 +1777,7 @@ mod tests {
     fn mcp_servers_are_kept_by_the_names_of_the_console_without_a_value() {
         let dir = tempfile::tempdir().unwrap();
         let host = HarnessHost::open(dir.path().join("data"));
-        let config = json!({ "url": "https://h.example/mcp", "headers": { "Authorization": "Bearer literal-token-0123456789", "X-Key": "${TERMORCHARNESS_TEST_NO_SUCH_VAR}" } });
+        let config = json!({ "type": "remote", "url": "https://h.example/mcp", "headers": { "Authorization": "Bearer literal-token-0123456789", "X-Key": "{env:TERMORCHARNESS_TEST_NO_SUCH_VAR}" } });
         let call = json!({ "name": "api", "config": config });
         dispatch(&host, "harness_mcp_add", call.clone()).unwrap();
         assert!(dispatch(&host, "harness_mcp_add", call).is_err());
@@ -1795,10 +1795,13 @@ mod tests {
         assert_eq!(server["name"], "api");
         assert_eq!(server["disabled"], true);
         assert_eq!(server["headers"], json!(["Authorization", "X-Key"]));
+        // A missing `{env:…}` reads as empty, as in OpenCode: named, never missing.
         assert_eq!(
-            server["missing"],
+            server["variables"],
             json!(["TERMORCHARNESS_TEST_NO_SUCH_VAR"])
         );
+        assert_eq!(server["missing"], json!([]));
+        assert_eq!(server["source"], "user");
         assert!(!listed.to_string().contains("literal-token"));
         let probe = dispatch(&host, "harness_mcp_probe", json!({ "name": "api" })).unwrap();
         assert_eq!(probe["error"], "serveur coupé");

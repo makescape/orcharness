@@ -1,15 +1,19 @@
 //! MCP servers declared once (DEV-ESC-64): by the user in `mcp.json` of the data
-//! directory, by a project in its `.mcp.json` (or `mcpServers` of
-//! `.claude/settings.json`), the latter only once the user trusted it as it is
+//! directory (OpenCode's shape) and in OpenCode's own `opencode.json[c]`, by a project
+//! in its `.mcp.json`, `mcpServers` of `.claude/settings.json`, `opencode.json[c]` or
+//! `.opencode/opencode.json[c]`, the latter only once the user trusted it as it is
 //! ([`Harness::trusted_declarations`], each file read again and its digest checked).
-//! A project's server replaces the user's of the same name. The session's agent's own
-//! servers come too (Claude Code's `mcpServers` of `.claude.json`, Codex's
-//! `[mcp_servers]` of `config.toml`, [`user::native_servers`]), for that engine only,
-//! after termorcharness's own of the same name.
+//! The session's agent's own servers come too (Claude Code's `mcpServers` of
+//! `.claude.json`, Codex's `[mcp_servers]` of `config.toml`, [`user::native_servers`]),
+//! for that engine only. A server of a higher source replaces the one of the same name
+//! whole ([`PROJECT_FILES`], `declared_servers`; the order is in
+//! `docs/agents/mcp-servers.md`).
 //!
-//! - [`format`]: one server of the common `mcpServers` format, and its `${VAR}`
+//! - [`format`]: one server of the common `mcpServers` format or of OpenCode's, and
+//!   its `${VAR}`, `{env:NAME}` and `{file:path}`
+//! - [`opencode`]: OpenCode's `mcp` section, its older form and its files
 //! - [`user`]: the user's file, changed one server at a time from the window
-//! - [`view`]: what the window reads, and the values of `${VAR}`
+//! - [`view`]: what the window reads, and the values of variables
 //!
 //! Nothing here reaches the engine: the task's [`termorcharness_mcp::Hub`] holds the
 //! servers, and the model calls them from the kernel by `termorcharness.mcp`, each call
@@ -17,6 +21,7 @@
 //! are secrets: neither the journal nor the window ever gets one.
 mod codex;
 mod format;
+mod opencode;
 mod user;
 mod view;
 
@@ -24,20 +29,38 @@ use super::fs::read_beneath;
 use super::trust::{mcp_server_digest, DeclarationKind};
 use super::{Harness, HarnessError, RulesFor, Task};
 use format::Entry;
+pub use opencode::global_files as opencode_mcp_files;
+pub(crate) use opencode::project_servers as opencode_project_servers;
+use opencode::Timeout;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use termorcharness_mcp::{Hub, ServerSpec, Timeouts};
 pub use user::{native_mcp_files, NativeMcp};
-use view::{tool, variables_of, view};
+use view::{tool, variables_of, view, McpTimeoutView};
 pub use view::{
-    McpProbe, McpServerView, McpSettings, McpTool, McpVariables, ProjectMcpServer,
+    McpFileView, McpProbe, McpServerView, McpSettings, McpTool, McpVariables, ProjectMcpServer,
     ProjectMcpServers,
 };
 
-/// Files of a project read for their servers, in the common format. A server of
-/// `.codex/config.toml` takes the user's trust too, but termorcharness does not load it.
-const PROJECT_FILES: [&str; 2] = [".mcp.json", ".claude/settings.json"];
+/// Files of a project read for their servers, the later winning a name: the common
+/// format, then OpenCode's, in OpenCode's own order. A server of `.codex/config.toml`
+/// takes the user's trust too, but termorcharness does not load it.
+const PROJECT_FILES: [&str; 6] = [
+    ".claude/settings.json",
+    ".mcp.json",
+    "opencode.json",
+    "opencode.jsonc",
+    ".opencode/opencode.json",
+    ".opencode/opencode.jsonc",
+];
+/// Those of [`PROJECT_FILES`] in OpenCode's format.
+pub(crate) const OPENCODE_PROJECT_FILES: [&str; 4] = [
+    "opencode.json",
+    "opencode.jsonc",
+    ".opencode/opencode.json",
+    ".opencode/opencode.jsonc",
+];
 const PROJECT_LIMIT: u64 = 256 * 1024;
 /// Of a tool's description, what the window shows.
 pub(super) const DESCRIPTION_LIMIT: usize = 300;
@@ -48,14 +71,52 @@ static USER_FILE: Mutex<()> = Mutex::new(());
 /// A server of a task and where it was declared, before it reaches the hub.
 struct Found {
     source: String,
+    file: Option<String>,
     spec: ServerSpec,
 }
-/// `mcpServers[name]` of a project's file read beneath `root`, without following a link.
+
+/// A server as one source declares it, or why it does not read: a higher source's
+/// replaces it whole, even when it does not read.
+struct Declared {
+    source: String,
+    /// The file of a source outside the project; a project's is its `source`.
+    file: Option<String>,
+    name: String,
+    entry: Result<Entry, String>,
+}
+
+/// `slot` in place of any server of its name.
+fn place(slots: &mut Vec<Declared>, slot: Declared) {
+    slots.retain(|kept| kept.name != slot.name);
+    slots.push(slot);
+}
+
+/// The user's servers: OpenCode's global files, then termorcharness's own `mcp.json`, each
+/// file's in its order; their `mcp.timeout` merged in that order; the files that do not
+/// read, as `(source, file, reason)`.
+#[derive(Default)]
+struct UserLevel {
+    servers: Vec<Declared>,
+    timeout: Timeout,
+    errors: Vec<(&'static str, String, String)>,
+}
+
+/// `mcpServers[name]` of a project's file read beneath `root`, without following a
+/// link; or of `mcp` for OpenCode's, its file's `mcp.timeout` folded in.
 fn project_server(root: &Path, source: &str, name: &str) -> Result<Value, String> {
     let (data, cut) =
         read_beneath(root, source, PROJECT_LIMIT).map_err(|e| format!("{source} non lu : {e}"))?;
     if cut {
         return Err(format!("{source} : plus de {} Kio", PROJECT_LIMIT / 1024));
+    }
+    let gone = || format!("{source} ne déclare plus {name}");
+    if OPENCODE_PROJECT_FILES.contains(&source) {
+        let text = String::from_utf8(data).map_err(|_| format!("{source} : pas en UTF-8"))?;
+        return opencode::project_servers(&text)
+            .map_err(|e| format!("{source} : {e}"))?
+            .into_iter()
+            .find_map(|(declared, server)| (declared == name).then_some(server))
+            .ok_or_else(gone);
     }
     let value: Value = serde_json::from_slice(&data)
         .map_err(|e| format!("{source} : {}", format::json_error(&e)))?;
@@ -63,7 +124,18 @@ fn project_server(root: &Path, source: &str, name: &str) -> Result<Value, String
         .get("mcpServers")
         .and_then(|servers| servers.get(name))
         .cloned()
-        .ok_or_else(|| format!("{source} ne déclare plus {name}"))
+        .ok_or_else(gone)
+}
+
+/// A project's server checked in the format of its file `source` under `root`.
+fn project_entry(root: &Path, source: &str, name: &str, server: &Value) -> Result<Entry, String> {
+    match OPENCODE_PROJECT_FILES.contains(&source) {
+        true => {
+            let base = root.join(source);
+            Entry::opencode(name, server, base.parent().unwrap_or(root))
+        }
+        false => Entry::parse(name, server),
+    }
 }
 
 /// The `source` of an agent's own servers in `mcp.servers`.
@@ -101,17 +173,72 @@ pub(super) fn parse_system(
 }
 
 impl Harness {
-    fn user_servers(&self) -> Result<Vec<(String, Value)>, String> {
-        user::read(&self.config.data_dir).map(|file| user::servers(&file))
+    /// The user's servers ([`UserLevel`]): OpenCode's global files
+    /// (`HarnessConfig::opencode_mcp`), then termorcharness's own `mcp.json`.
+    fn user_level(&self) -> UserLevel {
+        let mut level = UserLevel::default();
+        let opencode = self
+            .config
+            .opencode_mcp
+            .iter()
+            .map(|file| ("opencode", file.clone(), opencode::global_document(file)));
+        let own = user::path(&self.config.data_dir);
+        let own = std::iter::once((
+            "user",
+            own,
+            user::read(&self.config.data_dir).map(|file| user::document(&file)),
+        ));
+        for (source, file, document) in opencode.chain(own) {
+            let shown = file.display().to_string();
+            let document = match document {
+                Ok(document) => document,
+                Err(error) => {
+                    level.errors.push((source, shown, error));
+                    continue;
+                }
+            };
+            level.timeout = level.timeout.then(document.timeout);
+            let base = file.parent().unwrap_or(Path::new(""));
+            for (name, server) in document.servers {
+                level.servers.push(Declared {
+                    source: source.into(),
+                    file: Some(shown.clone()),
+                    entry: Entry::opencode(&name, &server, base),
+                    name,
+                });
+            }
+        }
+        level
     }
 
-    /// « Réglages → MCP »: the user's servers, then those of `folders`' projects and of
-    /// every project with a trust decision, each with its trust.
+    /// « Réglages → MCP »: the user's servers (OpenCode's global ones, then those of
+    /// termorcharness's file), then those of `folders`' projects and of every project with
+    /// a trust decision, each with its trust.
     pub fn mcp_settings(&self, folders: &[&Path]) -> Result<McpSettings, HarnessError> {
-        let (servers, error) = match self.user_servers() {
-            Ok(servers) => (servers, None),
-            Err(error) => (Vec::new(), Some(error)),
-        };
+        let level = self.user_level();
+        let own = user::path(&self.config.data_dir).display().to_string();
+        let error = level
+            .errors
+            .iter()
+            .find(|(source, _, _)| *source == "user")
+            .map(|(_, _, error)| error.clone());
+        let opencode_files = self
+            .config
+            .opencode_mcp
+            .iter()
+            .map(|file| {
+                let shown = file.display().to_string();
+                McpFileView {
+                    present: file.exists(),
+                    error: level
+                        .errors
+                        .iter()
+                        .find(|(source, path, _)| *source == "opencode" && *path == shown)
+                        .map(|(_, _, error)| error.clone()),
+                    file: shown,
+                }
+            })
+            .collect();
         let mut projects = Vec::new();
         let mut seen = Vec::new();
         let decided = self.trusted_projects()?;
@@ -133,39 +260,43 @@ impl Harness {
                 continue;
             }
             let root = Path::new(&trust.project);
-            let read: Vec<(String, String, Result<Value, String>, bool)> = declared
+            let read: Vec<(String, String, Result<Entry, String>, bool)> = declared
                 .iter()
                 .map(|d| {
-                    let server = match PROJECT_FILES.contains(&d.source.as_str()) {
-                        true => project_server(root, &d.source, &d.name),
+                    let entry = match PROJECT_FILES.contains(&d.source.as_str()) {
+                        true => project_server(root, &d.source, &d.name)
+                            .and_then(|server| project_entry(root, &d.source, &d.name, &server)),
                         false => Err(format!(
                             "{} : soumis à ta confiance, mais termorcharness ne charge pas ce format (Codex)",
                             d.source
                         )),
                     };
                     let trusted = trust.trusted.iter().any(|t| t.same(d));
-                    (d.name.clone(), d.source.clone(), server, trusted)
+                    (d.name.clone(), d.source.clone(), entry, trusted)
                 })
                 .collect();
             projects.push((trust, read));
         }
-        let mut names = variables_of(servers.iter().map(|(n, v)| (n, v)));
-        for (_, read) in &projects {
-            names.extend(variables_of(
-                read.iter()
-                    .filter_map(|(n, _, v, _)| v.as_ref().ok().map(|v| (n, v))),
-            ));
-        }
-        names.sort();
-        names.dedup();
+        let user_entries = level.servers.iter().filter_map(|d| d.entry.as_ref().ok());
+        let project_entries = projects
+            .iter()
+            .flat_map(|(_, read)| read.iter().filter_map(|(_, _, e, _)| e.as_ref().ok()));
+        let names = variables_of(user_entries.chain(project_entries));
         let found = self.config.mcp_variables.lookup(&names);
+        let global = level.timeout;
         Ok(McpSettings {
-            file: user::path(&self.config.data_dir).display().to_string(),
-            servers: servers
+            file: own,
+            servers: level
+                .servers
                 .iter()
-                .map(|(name, server)| view(name, "user", server, &found))
+                .map(|d| {
+                    let read = d.entry.as_ref().map_err(String::as_str);
+                    view(&d.name, &d.source, d.file.as_deref(), read, &found, global)
+                })
                 .collect(),
             error,
+            opencode: opencode_files,
+            timeout: McpTimeoutView::of(global),
             projects: projects
                 .into_iter()
                 .map(|(trust, read)| ProjectMcpServers {
@@ -174,15 +305,15 @@ impl Harness {
                     present: trust.present,
                     servers: read
                         .into_iter()
-                        .map(|(name, source, server, trusted)| ProjectMcpServer {
-                            server: match server {
-                                Ok(server) => view(&name, &source, &server, &found),
-                                Err(error) => {
-                                    let mut shown = view(&name, &source, &Value::Null, &found);
-                                    shown.error = Some(error);
-                                    shown
-                                }
-                            },
+                        .map(|(name, source, entry, trusted)| ProjectMcpServer {
+                            server: view(
+                                &name,
+                                &source,
+                                None,
+                                entry.as_ref().map_err(String::as_str),
+                                &found,
+                                global,
+                            ),
                             trusted,
                         })
                         .collect(),
@@ -191,9 +322,11 @@ impl Harness {
         })
     }
 
-    /// Adds a server to the user's file; one of the same name is refused, not replaced.
+    /// Adds a server to the user's file, in OpenCode's shape; one of the same name is
+    /// refused, not replaced.
     pub fn add_mcp_server(&self, name: &str, config: &Value) -> Result<(), HarnessError> {
-        let server = format::added(name, config).map_err(HarnessError::Mcp)?;
+        let server =
+            format::added(name, config, &self.config.data_dir).map_err(HarnessError::Mcp)?;
         self.change_user_file("added", name, |servers| {
             if servers.contains_key(name) {
                 return Err(format!("un serveur {name} existe déjà"));
@@ -242,39 +375,47 @@ impl Harness {
     }
 
     /// Reaches one of the user's servers outside any task, as a session would (its
-    /// variables, its startup and catalog bounds), and lists its tools. With no task,
-    /// a stdio server works in the user's home.
+    /// variables, its startup and catalog bounds, its own over the global ones), and
+    /// lists its tools: of the user's file, else of OpenCode's global files. With no
+    /// task, a stdio server works in the user's home.
     pub fn probe_mcp_server(&self, name: &str) -> Result<McpProbe, HarnessError> {
-        let servers = self.user_servers().map_err(HarnessError::Mcp)?;
-        let (_, server) = servers
+        let level = self.user_level();
+        if let Some((_, _, error)) = level.errors.iter().find(|(source, _, _)| *source == "user") {
+            return Err(HarnessError::Mcp(error.clone()));
+        }
+        let declared = level
+            .servers
             .iter()
-            .find(|(n, _)| n == name)
+            .rev()
+            .find(|d| d.name == name)
             .ok_or_else(|| HarnessError::Mcp(format!("pas de serveur {name}")))?;
-        let entry = Entry::parse(name, server).map_err(HarnessError::Mcp)?;
-        let failed = |error: String| McpProbe {
+        let mut entry = declared.entry.clone().map_err(HarnessError::Mcp)?;
+        let probe = |tools: Vec<McpTool>, error: Option<String>| McpProbe {
             name: name.to_owned(),
-            tools: Vec::new(),
-            error: Some(error),
+            source: declared.source.clone(),
+            file: declared.file.clone(),
+            tools,
+            error,
         };
         if entry.disabled {
-            return Ok(failed("serveur coupé".into()));
+            return Ok(probe(Vec::new(), Some("serveur coupé".into())));
         }
+        entry.timeout = level.timeout.then(entry.timeout);
         let found = self.config.mcp_variables.lookup(&entry.variables());
         let spec = match entry.resolve(&found) {
             Ok(spec) => spec,
-            Err(error) => return Ok(failed(error)),
+            Err(error) => return Ok(probe(Vec::new(), Some(error))),
         };
         let mut hub = self.hub(vec![spec], termorcharness_platform::home_dir());
         Ok(match hub.tools(Some(name), &|| false) {
-            Ok(listing) => McpProbe {
-                name: name.to_owned(),
-                tools: listing[name]
+            Ok(listing) => probe(
+                listing[name]
                     .as_array()
                     .map(|tools| tools.iter().map(tool).collect())
                     .unwrap_or_default(),
-                error: None,
-            },
-            Err(error) => failed(error),
+                None,
+            ),
+            Err(error) => probe(Vec::new(), Some(error)),
         })
     }
 
@@ -286,11 +427,14 @@ impl Harness {
             .with_launcher(crate::mcp::stdio_launcher(folder))
     }
 
-    /// The servers `task` may reach now: those given to the harness (`--mcp`), the
-    /// user's, then the trusted project's, which replace the user's of the same name.
-    /// A server that cannot be built is left out, with its reason.
+    /// The servers `task` may reach now, each source replacing a lower one's server of
+    /// the same name whole: the session's agent's own, OpenCode's global files,
+    /// termorcharness's `mcp.json`, the trusted project's files in [`PROJECT_FILES`] order;
+    /// then an orchestration package's (names not taken only) and those given to the
+    /// harness (`--mcp`), which replace any. A server that cannot be built is left out,
+    /// with its reason. The user's global `mcp.timeout` goes under every file's server.
     fn declared_servers(&self, task: &Task) -> Result<(Vec<Found>, Vec<Value>), HarnessError> {
-        let mut entries: Vec<(String, Entry)> = Vec::new();
+        let mut slots: Vec<Declared> = Vec::new();
         let mut skipped = Vec::new();
         let mut skip = |name: &str, source: &str, reason: String| {
             // A name that is no server name may be any text of the file: never shown.
@@ -300,22 +444,7 @@ impl Harness {
             };
             skipped.push(json!({ "name": name, "source": source, "reason": reason }));
         };
-        // Every name of termorcharness's own file, even an entry off or that does not
-        // read: the agents' own servers never take its place.
-        let mut reserved: Vec<String> = Vec::new();
-        match self.user_servers() {
-            Ok(servers) => {
-                for (name, server) in servers {
-                    reserved.push(name.clone());
-                    match Entry::parse(&name, &server) {
-                        Ok(entry) => entries.push(("user".into(), entry)),
-                        Err(reason) => skip(&name, "user", reason),
-                    }
-                }
-            }
-            Err(reason) => skip("", "user", reason),
-        }
-        // The servers the session's agent has itself, termorcharness's own winning on a name.
+        // The servers the session's agent has itself: the lowest source.
         for native in &self.config.native_mcp {
             if native.engine != task.engine {
                 continue;
@@ -324,38 +453,67 @@ impl Harness {
             match user::native_servers(native) {
                 Ok(servers) => {
                     for (name, entry) in servers {
-                        if reserved.contains(&name) {
-                            continue;
-                        }
-                        match entry {
-                            Ok(entry) => entries.push((source.into(), entry)),
-                            Err(reason) => skip(&name, source, reason),
-                        }
+                        let file = Some(native.file.display().to_string());
+                        let (source, name) = (source.into(), name.clone());
+                        place(
+                            &mut slots,
+                            Declared {
+                                source,
+                                file,
+                                name,
+                                entry,
+                            },
+                        );
                     }
                 }
                 Err(reason) => skip("", source, reason),
             }
         }
-        for declared in self.trusted_declarations(task)? {
-            if declared.kind != DeclarationKind::Mcp {
-                continue;
-            }
+        // OpenCode's global files, then termorcharness's own: a name there is its own,
+        // even off or not reading.
+        let level = self.user_level();
+        for (source, _, reason) in level.errors {
+            skip("", source, reason);
+        }
+        for slot in level.servers {
+            place(&mut slots, slot);
+        }
+        let mut declared: Vec<_> = self
+            .trusted_declarations(task)?
+            .into_iter()
+            .filter(|d| d.kind == DeclarationKind::Mcp)
+            .collect();
+        // A file later in `PROJECT_FILES` wins; Codex's, never loaded, comes last.
+        declared.sort_by_key(|d| {
+            PROJECT_FILES
+                .iter()
+                .position(|file| *file == d.source)
+                .unwrap_or(PROJECT_FILES.len())
+        });
+        let root = task.worktree.path.as_path();
+        for declared in declared {
             let (name, source) = (declared.name.as_str(), declared.source.as_str());
-            let read = match PROJECT_FILES.contains(&source) {
+            let entry = match PROJECT_FILES.contains(&source) {
                 false => Err("format Codex : termorcharness ne le charge pas".to_owned()),
-                true => project_server(&task.worktree.path, source, name).and_then(|server| {
-                    match mcp_server_digest(&server) == declared.sha256 {
-                        true => Entry::parse(name, &server),
-                        false => Err("changé depuis la confiance de l'utilisateur".into()),
-                    }
-                }),
+                true => {
+                    project_server(root, source, name).and_then(|server| {
+                        match mcp_server_digest(&server) == declared.sha256 {
+                            true => project_entry(root, source, name, &server),
+                            false => Err("changé depuis la confiance de l'utilisateur".into()),
+                        }
+                    })
+                }
             };
-            // The project's declaration replaces the user's, even when it does not read.
-            entries.retain(|(_, entry)| entry.name != name);
-            match read {
-                Ok(entry) => entries.push((source.to_owned(), entry)),
-                Err(reason) => skip(name, source, reason),
-            }
+            let (source, name) = (source.to_owned(), name.to_owned());
+            place(
+                &mut slots,
+                Declared {
+                    source,
+                    file: None,
+                    name,
+                    entry,
+                },
+            );
         }
         if let Some(system) = task.system.as_ref().filter(|_| task.system_ready) {
             if system.snapshot.contains("mcp.json") {
@@ -364,7 +522,7 @@ impl Harness {
                     .text("mcp.json")
                     .map_err(HarnessError::System)?;
                 for (name, entry) in parse_system(text).map_err(HarnessError::System)? {
-                    if entries.iter().any(|(_, existing)| existing.name == name)
+                    if slots.iter().any(|existing| existing.name == name)
                         || self
                             .config
                             .mcp_servers
@@ -378,19 +536,39 @@ impl Harness {
                         );
                         continue;
                     }
-                    entries.push(("system".into(), entry));
+                    let source = "system".to_owned();
+                    let entry = Ok(entry);
+                    place(
+                        &mut slots,
+                        Declared {
+                            source,
+                            file: None,
+                            name,
+                            entry,
+                        },
+                    );
                 }
             }
         }
-        entries.retain(|(_, entry)| !entry.disabled);
-        let mut names: Vec<String> = entries.iter().flat_map(|(_, e)| e.variables()).collect();
+        let mut entries = Vec::new();
+        for slot in slots {
+            match slot.entry {
+                Ok(entry) if entry.disabled => {}
+                Ok(mut entry) => {
+                    entry.timeout = level.timeout.then(entry.timeout);
+                    entries.push((slot.source, slot.file, entry));
+                }
+                Err(reason) => skip(&slot.name, &slot.source, reason),
+            }
+        }
+        let mut names: Vec<String> = entries.iter().flat_map(|(_, _, e)| e.variables()).collect();
         names.sort();
         names.dedup();
         let values = self.config.mcp_variables.lookup(&names);
         let mut servers: Vec<Found> = Vec::new();
-        for (source, entry) in entries {
+        for (source, file, entry) in entries {
             match entry.resolve(&values) {
-                Ok(spec) => servers.push(Found { source, spec }),
+                Ok(spec) => servers.push(Found { source, file, spec }),
                 Err(reason) => skip(&entry.name, &source, reason),
             }
         }
@@ -398,6 +576,7 @@ impl Harness {
             servers.retain(|found| found.spec.name != spec.name);
             servers.push(Found {
                 source: "cli".into(),
+                file: None,
                 spec: spec.clone(),
             });
         }
@@ -474,6 +653,9 @@ impl Harness {
             .map(|f| {
                 let mut view = f.spec.journal();
                 view["source"] = json!(f.source);
+                if let Some(file) = &f.file {
+                    view["file"] = json!(file);
+                }
                 view
             })
             .collect();
