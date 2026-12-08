@@ -329,7 +329,7 @@ fn the_command_of_a_stdio_server_is_a_json_array() {
 }
 
 /// A stdio MCP server in `sh`: `echo` answers, `ping_me` pings the client
-/// first and waits for its answer, `crash` kills the server.
+/// first and waits for its answer, `crash` kills the server, `hang` never answers.
 #[cfg(unix)]
 const FAKE_STDIO: &str = r#"
 while IFS= read -r line; do
@@ -339,6 +339,7 @@ while IFS= read -r line; do
     *'"method":"initialize"'*) r='{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}' ;;
     *'"method":"tools/list"'*) r='{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}' ;;
     *'"name":"crash"'*) echo "crashing on purpose" >&2; exit 3 ;;
+    *'"name":"hang"'*) continue ;;
     *'"name":"ping_me"'*)
       echo 'not json: a stray log line'
       printf '{"jsonrpc":"2.0","id":"p1","method":"ping"}\n'
@@ -401,7 +402,8 @@ fn a_crashed_stdio_server_restarts_on_its_next_use_and_the_restart_is_an_event()
     assert!(
         crashed.contains("exit status: 3")
             && crashed.contains("crashing on purpose")
-            && crashed.contains("restarts on the next call"),
+            && crashed.contains("restarts on the next call")
+            && !crashed.contains("unsandboxed"),
         "{crashed}"
     );
     // The call is not repeated: only the next one starts the server again.
@@ -418,6 +420,41 @@ fn a_crashed_stdio_server_restarts_on_its_next_use_and_the_restart_is_an_event()
         .as_str()
         .unwrap()
         .contains("crashing on purpose"));
+}
+
+/// A sandboxed server that stops answering a call: the error names the sandbox
+/// as a likely cause and the user's grant, and says the model cannot give it.
+#[cfg(unix)]
+#[test]
+fn a_sandboxed_stdio_server_that_stops_answering_points_to_the_users_grant() {
+    let (launcher, _) = plain_launcher();
+    let mut hub = Hub::new(vec![stdio_spec("fake", FAKE_STDIO)], Duration::from_secs(1))
+        .with_launcher(launcher);
+    let error = hub.call("fake", "hang", json!({})).unwrap_err();
+    assert!(
+        error.contains("ne répond plus : pas de réponse en 1 s")
+            && error.contains("restarts on the next call")
+            && error.contains("bac à sable du harness")
+            && error.contains(r#""termorcharness": {"unsandboxed": true}"#)
+            && error.contains("Seul l'utilisateur")
+            && error.contains("le modèle ne peut pas l'accorder"),
+        "{error}"
+    );
+}
+
+/// The same silence from a server the user already unsandboxed: no hint.
+#[cfg(unix)]
+#[test]
+fn an_unsandboxed_stdio_server_that_stops_answering_gets_no_sandbox_hint() {
+    let (launcher, _) = plain_launcher();
+    let mut spec = stdio_spec("fake", FAKE_STDIO);
+    spec.unsandboxed = true;
+    let mut hub = Hub::new(vec![spec], Duration::from_secs(1)).with_launcher(launcher);
+    let error = hub.call("fake", "hang", json!({})).unwrap_err();
+    assert!(
+        error.contains("ne répond plus") && !error.contains("unsandboxed"),
+        "{error}"
+    );
 }
 
 #[cfg(unix)]

@@ -41,15 +41,26 @@ enum Failure {
     /// A stdio server that could not be started at all (no launcher, missing
     /// program, sandbox refused): not a crash, so not restarted.
     Launch(String),
+    /// A stdio server still running that stopped answering (no reply in time, or
+    /// its stream broke): handled as a transport failure, but the sandbox may be
+    /// the cause ([`SANDBOX_HINT`]).
+    Unresponsive(String),
 }
 
 impl Failure {
     fn message(self) -> String {
         match self {
-            Failure::Transport(m) | Failure::Server(m) | Failure::Launch(m) => m,
+            Failure::Transport(m)
+            | Failure::Server(m)
+            | Failure::Launch(m)
+            | Failure::Unresponsive(m) => m,
         }
     }
 }
+
+/// Added to the error of a sandboxed stdio server that stopped answering: only the
+/// user grants `unsandboxed`, in their own `mcp.json`, never a tool call.
+const SANDBOX_HINT: &str = ". Ce serveur tourne dans le bac à sable du harness (pas de réseau sauf accord, son propre HOME, le dossier personnel de l'utilisateur refusé) : c'est peut-être pour cela qu'il ne répond pas. Seul l'utilisateur peut le lancer hors bac à sable, en ajoutant \"termorcharness\": {\"unsandboxed\": true} à ce serveur dans son propre mcp.json (<data>/mcp.json) ; le modèle ne peut pas l'accorder.";
 
 fn transport(error: impl std::fmt::Display) -> Failure {
     Failure::Transport(error.to_string())
@@ -519,15 +530,20 @@ impl Hub {
         match action(client) {
             Ok(value) => Ok(value),
             Err(Failure::Server(message)) => Err(format!("MCP server {name}: {message}")),
-            Err(Failure::Transport(message) | Failure::Launch(message)) => {
+            Err(failure) => {
                 // Dropping the client stops a stdio process; never retried here,
                 // since a tool call may not be safe to repeat.
                 self.clients.remove(name);
+                let hint = matches!(failure, Failure::Unresponsive(_)) && !spec.unsandboxed;
+                let message = failure.message();
                 if spec.transport == TransportKind::Stdio {
-                    self.supervisor.failed(name, &message)?;
-                    return Err(format!(
-                        "MCP server {name}: {message}; it restarts on the next call"
-                    ));
+                    let error = match self.supervisor.failed(name, &message) {
+                        Ok(()) => {
+                            format!("MCP server {name}: {message}; it restarts on the next call")
+                        }
+                        Err(disabled) => disabled,
+                    };
+                    return Err(if hint { error + SANDBOX_HINT } else { error });
                 }
                 Err(format!("MCP server {name}: {message}"))
             }
