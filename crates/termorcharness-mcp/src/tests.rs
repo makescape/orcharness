@@ -1067,6 +1067,7 @@ fn a_stdio_server_without_launcher_or_whose_launch_fails_never_runs() {
         codemode: None,
         protocol: None,
         oauth: None,
+        credential_scope: "cli".into(),
     };
     let mut bare = Hub::new(vec![spec.clone()], each(Duration::from_secs(5)));
     assert!(bare

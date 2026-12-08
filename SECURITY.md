@@ -258,12 +258,18 @@ untouched. Engine-owned delegation stays outside this RPC.
   and refresh tokens, the registered client and its secret) lives in the machine's vault, the one of the instances'
   API keys: the macOS login keychain, else one private file per server in `<data>/secrets/` (folder 0700, file
   0600, not encrypted, as safe as the user's account), under `mcp-oauth-` and 16 hexadecimal digits of
-  SHA-256(name, NUL, URL); never in `mcp.json`, a project file, the journal, an error or a listing, and every
-  token sent is masked in what the server answers. A connection never starts a login; only a client's
+  SHA-256(scope, NUL, name, NUL, URL), the scope saying who declared the server (`user`, `project:<folder>`, `system`,
+  `cli`): a project's server never reads a user's credential of the same name and URL; never in `mcp.json`, a project
+  file, the journal, an error or a listing, and every
+  token is masked in what the server answers from before its first send. A connection never starts a login; only a client's
   `harness_mcp_login` does, on a loopback port of `127.0.0.1` closed after one return or 10 minutes, with PKCE S256
   and a random `state` checked. Every OAuth URL is `https://` (`http://` on a loopback host only), the metadata's
-  `issuer` must be the authorization server it was fetched for, and a refresh refuses an authorization server
-  whose issuer is not the credential's. A server declared with headers keeps sending them; with `oauth: false` no
+  `issuer` must be the authorization server it was fetched for, a refresh refuses an authority that is not the
+  credential's
+  (its issuer, its token endpoint's origin, its configured metadata document): the refresh token and a client secret
+  never go elsewhere. A registered client is reused only with the authorization server it was registered with. A
+  persistent project grant covers only a server declared `oauth: false`: one the vault may authenticate after a
+  login asks again. A server declared with headers keeps sending them; with `oauth: false` no
   credential is ever sent.
 
 ## Reporting a vulnerability

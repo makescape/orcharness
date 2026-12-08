@@ -34,12 +34,7 @@ pub(super) fn candidate(worktree: &Worktree, hub: &Hub, input: &Value) -> Option
     }
     let spec = hub.servers().iter().find(|spec| spec.name == server)?;
     let endpoint = spec.url.as_deref()?;
-    if spec.transport != TransportKind::StreamableHttp
-        || !spec.headers.is_empty()
-        || !spec.secrets.is_empty()
-        || !endpoint.starts_with("https://")
-        || endpoint.contains(['?', '#'])
-    {
+    if !anonymous(spec) || !endpoint.starts_with("https://") || endpoint.contains(['?', '#']) {
         return None;
     }
     Some(Candidate {
@@ -50,6 +45,16 @@ pub(super) fn candidate(worktree: &Worktree, hub: &Hub, input: &Value) -> Option
             endpoint_sha256: super::trust::sha256(endpoint.as_bytes()),
         },
     })
+}
+
+/// A connection that sends no credential: streamable HTTP, no header, no secret, and
+/// `oauth: false` (with `oauth` absent or set, the vault may authenticate it after a
+/// login, which a grant given before it must not cover; issue #136).
+fn anonymous(spec: &termorcharness_mcp::ServerSpec) -> bool {
+    spec.transport == TransportKind::StreamableHttp
+        && spec.headers.is_empty()
+        && spec.secrets.is_empty()
+        && spec.oauth == Some(termorcharness_mcp::OAuth::Off)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +178,23 @@ mod tests {
         PermissionMode, PermissionRequest, RequestKind, Rule, StaticApprover,
     };
     use std::sync::Arc;
+
+    /// A server the vault may authenticate after a login (`oauth` absent or set) never
+    /// counts as anonymous: a grant given before the login would cover the calls after it.
+    #[test]
+    fn only_an_oauth_false_server_is_anonymous() {
+        let mut spec = termorcharness_mcp::ServerSpec::remote(
+            "docs",
+            TransportKind::StreamableHttp,
+            "https://docs.example/mcp",
+        )
+        .unwrap();
+        assert!(!anonymous(&spec));
+        spec.oauth = Some(termorcharness_mcp::OAuth::Client(Default::default()));
+        assert!(!anonymous(&spec));
+        spec.oauth = Some(termorcharness_mcp::OAuth::Off);
+        assert!(anonymous(&spec));
+    }
 
     #[test]
     fn a_project_grant_survives_reopen_and_revocation_stops_later_uses() {

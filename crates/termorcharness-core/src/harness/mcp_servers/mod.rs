@@ -461,7 +461,9 @@ impl Harness {
     pub(super) fn user_server(&self, name: &str) -> Result<ServerSpec, HarnessError> {
         let (_, _, entry) = self.user_entry(name)?;
         let found = self.config.mcp_variables.lookup(&entry.variables());
-        entry.resolve(&found).map_err(HarnessError::Mcp)
+        let mut spec = entry.resolve(&found).map_err(HarnessError::Mcp)?;
+        spec.credential_scope = USER_SCOPE.into();
+        Ok(spec)
     }
 
     /// Reaches one of the user's servers outside any task, as a session would (its
@@ -491,7 +493,10 @@ impl Harness {
         }
         let found = self.config.mcp_variables.lookup(&entry.variables());
         let spec = match entry.resolve(&found) {
-            Ok(spec) => spec,
+            Ok(mut spec) => {
+                spec.credential_scope = USER_SCOPE.into();
+                spec
+            }
             Err(error) => return Ok(probe(Vec::new(), Status::Failed { error })),
         };
         let mut hub = self.hub(vec![spec], termorcharness_platform::home_dir(), None);
@@ -681,7 +686,10 @@ impl Harness {
         let mut servers: Vec<Found> = Vec::new();
         for (source, file, entry) in entries {
             match entry.resolve(&values) {
-                Ok(spec) => servers.push(Found { source, file, spec }),
+                Ok(mut spec) => {
+                    spec.credential_scope = credential_scope(&source, task);
+                    servers.push(Found { source, file, spec })
+                }
                 Err(reason) => skip(&entry.name, &source, reason),
             }
         }
@@ -800,6 +808,25 @@ impl Harness {
             task.mcp_journaled = Some(payload);
         }
         Ok(task.mcp.is_some())
+    }
+}
+
+/// The OAuth credential scope of every server of the user's own files (agents', OpenCode's,
+/// termorcharness's): one account per name and URL for all of them.
+const USER_SCOPE: &str = "user";
+
+/// Who declared a server of `source` for `task`, for its OAuth credential
+/// ([`ServerSpec::credential_scope`]): the user, the trusted project (by its folder), or
+/// a package. A project's server never reads a user's credential, nor the reverse.
+fn credential_scope(source: &str, task: &Task) -> String {
+    match source {
+        "claude" | "codex" | "opencode" | "user" => USER_SCOPE.into(),
+        "system" => "system".into(),
+        _ => {
+            let project = super::trust::project_of(&task.worktree)
+                .unwrap_or_else(|_| task.worktree.path.clone());
+            format!("project:{}", project.display())
+        }
     }
 }
 

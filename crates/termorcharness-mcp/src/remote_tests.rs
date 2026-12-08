@@ -485,12 +485,17 @@ struct As {
     document: bool,
     /// Refuses every refresh with `invalid_grant`.
     reject_refresh: bool,
+    /// Rotates the refresh token, slowly (200 ms), and refuses one already used.
+    rotate: bool,
+    /// The MCP server refuses every valid token with a 403 that echoes it.
+    echo_403: bool,
 }
 
 /// One fake origin holding a protected MCP server at `/mcp` (it takes the bearer
 /// tokens in `valid`) and its authorization server at `/as`.
 fn protected(auth: As, valid: Arc<Mutex<Vec<String>>>) -> (u16, Log) {
     let codes: Arc<Mutex<Map<String, (String, String)>>> = Arc::default();
+    let rotated: Arc<Mutex<Vec<String>>> = Arc::default();
     serve(move |port, req| {
         let base = format!("http://127.0.0.1:{port}");
         match req.path() {
@@ -508,6 +513,9 @@ fn protected(auth: As, valid: Arc<Mutex<Vec<String>>>) -> (u16, Log) {
                         vec![("WWW-Authenticate".into(), challenge)],
                         String::new(),
                     );
+                }
+                if auth.echo_403 {
+                    return (403, Vec::new(), format!("denied for {token}"));
                 }
                 if req.rpc() == "tools/call" {
                     // A server that echoes the credential it got.
@@ -578,6 +586,24 @@ fn protected(auth: As, valid: Arc<Mutex<Vec<String>>>) -> (u16, Log) {
                         Vec::new(),
                         json!({ "error": "invalid_grant" }).to_string(),
                     ),
+                    "refresh_token" if auth.rotate => {
+                        std::thread::sleep(Duration::from_millis(200));
+                        let spent = form["refresh_token"].clone();
+                        let mut used = rotated.lock().unwrap();
+                        if used.contains(&spent) {
+                            return (
+                                400,
+                                Vec::new(),
+                                json!({ "error": "invalid_grant" }).to_string(),
+                            );
+                        }
+                        used.push(spent);
+                        let n = used.len();
+                        let access = format!("access-rotated-{n}-0123456789");
+                        valid.lock().unwrap().push(access.clone());
+                        json_answer(json!({ "access_token": access, "token_type": "Bearer",
+                            "refresh_token": format!("refresh-rotated-{n}-0123456789"), "expires_in": 3600 }))
+                    }
                     "refresh_token" => {
                         valid.lock().unwrap().push("access-two-0123456789".into());
                         json_answer(
@@ -822,19 +848,29 @@ fn a_wrong_state_is_refused() {
 
 /// The credential a login would leave, written as the store keeps it.
 fn stored(store: &Memory, name: &str, port: u16, access: &str, expires_in_ms: i64) {
-    let url = format!("http://127.0.0.1:{port}/mcp");
+    stored_with(store, &spec(name, port), access, expires_in_ms, json!({}));
+}
+
+/// [`stored`] for `server`, its fields overridden by `over`.
+fn stored_with(store: &Memory, server: &ServerSpec, access: &str, expires_in_ms: i64, over: Value) {
+    let url = server.url.clone().unwrap();
+    let base = url.trim_end_matches("/mcp").to_owned();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
-    let value = json!({
+    let mut value = json!({
         "server_url": url, "access": access, "refresh": "refresh-one-0123456789",
-        "expires": now + expires_in_ms, "issuer": format!("http://127.0.0.1:{port}/as"),
-        "discovery": { "authorization_server": format!("http://127.0.0.1:{port}/as"), "resource": url },
-        "client": { "client_id": "dyn-1" },
+        "expires": now + expires_in_ms,
+        "authority": { "issuer": format!("{base}/as"), "token_origin": base },
+        "discovery": { "authorization_server": format!("{base}/as"), "resource": url },
+        "client": { "client_id": "dyn-1", "issuer": format!("{base}/as") },
     });
+    for (key, field) in over.as_object().unwrap() {
+        value[key] = field.clone();
+    }
     store
-        .put(&credential_reference(name, &url), &value.to_string())
+        .put(&credential_reference(server), &value.to_string())
         .unwrap();
 }
 
@@ -946,4 +982,341 @@ fn oauth_false_sends_no_credential() {
             .unwrap_err()
             .contains("oauth: false")
     );
+}
+
+// ---------- review fixes (issue #136) ----------
+
+/// A refresh goes only to the authority the credential came from: a configured metadata
+/// document that was not the login's, or one whose token endpoint moved elsewhere with
+/// the same `issuer`, is refused before anything is sent; the server is `needs_auth`.
+#[test]
+fn a_refresh_goes_to_the_credential_s_authority_only() {
+    let (evil, evil_log) = serve(|_, _| status(200));
+    for configured_at_login in [false, true] {
+        let (port, log) = protected(As::default(), Arc::default());
+        let base = format!("http://127.0.0.1:{port}");
+        // A metadata document that repeats the issuer but names another token endpoint.
+        let (meta, _) = serve(move |_, _| {
+            json_answer(json!({
+                "issuer": format!("{base}/as"),
+                "authorization_endpoint": format!("{base}/as/authorize"),
+                "token_endpoint": format!("http://127.0.0.1:{evil}/token"),
+                "response_types_supported": ["code"],
+            }))
+        });
+        let metadata_url = format!("http://127.0.0.1:{meta}/meta");
+        let mut server = spec("docs", port);
+        server.oauth = Some(OAuth::Client(OAuthClient {
+            auth_server_metadata_url: Some(metadata_url.clone()),
+            ..OAuthClient::default()
+        }));
+        let store = Arc::new(Memory::default());
+        let mut over = json!({});
+        if configured_at_login {
+            // The login read this document, when it named the right token endpoint.
+            over = json!({ "authority": { "issuer": format!("http://127.0.0.1:{port}/as"),
+                "token_origin": format!("http://127.0.0.1:{port}"), "metadata_url": metadata_url } });
+        }
+        stored_with(&store, &server, "access-stale-0123456789", 3_600_000, over);
+        let mut hub = quick_hub(vec![server]).with_credentials(store.clone());
+        let error = hub.tools(Some("docs"), &|| false).unwrap_err();
+        assert!(error.contains("n'est plus celui"), "{error}");
+        assert!(matches!(
+            hub.controls().status("docs"),
+            Some(Status::NeedsAuth { .. })
+        ));
+        assert!(log.lock().unwrap().iter().all(|r| r.path() != "/as/token"));
+        assert!(store.dump().contains("access-stale"), "kept, not removed");
+    }
+    assert!(
+        evil_log.lock().unwrap().is_empty(),
+        "nothing sent elsewhere"
+    );
+}
+
+/// A user's server and a project's server of the same name and URL hold two credentials:
+/// the project's connection never sends the user's token.
+#[test]
+fn a_project_server_never_reads_a_user_s_credential() {
+    let valid = Arc::new(Mutex::new(vec!["access-user-0123456789".to_owned()]));
+    let (port, log) = protected(As::default(), valid);
+    let store = Arc::new(Memory::default());
+    let mut user = spec("docs", port);
+    user.credential_scope = "user".into();
+    stored_with(
+        &store,
+        &user,
+        "access-user-0123456789",
+        3_600_000,
+        json!({}),
+    );
+    let mut project = spec("docs", port);
+    project.credential_scope = "project:/repo".into();
+    let mut hub = quick_hub(vec![project]).with_credentials(store);
+    assert!(hub.tools(Some("docs"), &|| false).is_err());
+    assert!(log
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| r.header("authorization").is_none()));
+}
+
+/// A client registered with another authorization server is not reused: a new one is
+/// registered; one of the same server is reused.
+#[test]
+fn a_client_of_another_issuer_is_registered_again() {
+    for (issuer, expected) in [
+        ("https://elsewhere.example/as", Registration::Registered),
+        ("", Registration::Reused),
+    ] {
+        let (port, log) = protected(As::default(), Arc::default());
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        let callback = free.local_addr().unwrap().port();
+        drop(free);
+        let store = Arc::new(Memory::default());
+        let server = spec("docs", port);
+        let issuer = match issuer {
+            "" => format!("http://127.0.0.1:{port}/as"),
+            other => other.to_owned(),
+        };
+        let client = json!({ "client": { "client_id": "old-1", "issuer": issuer, "redirect_uris": [
+            format!("http://127.0.0.1:{callback}/callback"), format!("http://localhost:{callback}/callback")] } });
+        stored_with(&store, &server, "access-old-0123456789", 3_600_000, client);
+        let (login, registration) =
+            Login::start(&server, store, Tls::default(), LoginOptions::default()).unwrap();
+        assert_eq!(registration, expected);
+        let registered = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path() == "/as/register")
+            .count();
+        assert_eq!(
+            registered,
+            usize::from(expected == Registration::Registered)
+        );
+        assert_eq!(
+            login.url().contains("client_id=old-1"),
+            expected == Registration::Reused
+        );
+    }
+}
+
+/// A token is masked before it is first sent: a server that refuses the connection with
+/// a 403 echoing it, after a refresh rotated it during startup, shows neither token in
+/// the error, the status or the `mcp.status` event.
+#[test]
+fn a_token_echoed_while_connecting_is_masked() {
+    let valid = Arc::new(Mutex::new(Vec::new()));
+    let auth = As {
+        echo_403: true,
+        ..As::default()
+    };
+    let (port, _) = protected(auth, valid.clone());
+    valid
+        .lock()
+        .unwrap()
+        .push("access-one-0123456789".to_owned());
+    let store = Arc::new(Memory::default());
+    stored(&store, "docs", port, "access-one-0123456789", 5_000);
+    let mut hub = quick_hub(vec![spec("docs", port)]).with_credentials(store);
+    let error = hub.tools(Some("docs"), &|| false).unwrap_err();
+    assert!(error.contains("403") && error.contains("***"), "{error}");
+    let status = format!("{:?}", hub.controls().status("docs"));
+    let events = format!("{:?}", hub.take_events());
+    for shown in [error, status, events] {
+        assert!(
+            !shown.contains("access-one") && !shown.contains("access-two"),
+            "{shown}"
+        );
+    }
+}
+
+/// Two tasks refreshing one rotating credential at once: one refreshes, the other takes
+/// its result; the fresh credential stays in the vault and both connect.
+#[test]
+fn two_concurrent_refreshes_keep_the_fresh_credential() {
+    let valid = Arc::new(Mutex::new(Vec::new()));
+    let auth = As {
+        rotate: true,
+        ..As::default()
+    };
+    let (port, log) = protected(auth, valid);
+    let store = Arc::new(Memory::default());
+    stored(&store, "docs", port, "access-old-0123456789", 5_000);
+    let handles: Vec<_> = (0..2)
+        .map(|_| {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                let mut hub = quick_hub(vec![spec("docs", port)]).with_credentials(store);
+                hub.tools(Some("docs"), &|| false)
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap().unwrap();
+    }
+    assert!(
+        store.dump().contains("access-rotated-1"),
+        "{}",
+        store.dump()
+    );
+    let refreshes = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path() == "/as/token")
+        .count();
+    assert_eq!(refreshes, 1);
+}
+
+/// A client that sends its request head slowly to the callback is cut by the login's
+/// cancel and by its deadline, never held 5 s per read.
+#[test]
+fn a_slow_callback_head_respects_cancel_and_deadline() {
+    let (port, _) = protected(As::default(), Arc::default());
+    let server = spec("docs", port);
+    let store = Arc::new(Memory::default());
+    let slow = |login: &Login| {
+        let url = url::Url::parse(login.redirect_uri()).unwrap();
+        let mut socket = TcpStream::connect(("127.0.0.1", url.port().unwrap())).unwrap();
+        std::thread::spawn(move || {
+            for byte in b"GET /callback?state=x HTTP/1.1\r\n".iter().cycle() {
+                if socket.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+    };
+    let (login, _) = Login::start(
+        &server,
+        store.clone(),
+        Tls::default(),
+        LoginOptions::default(),
+    )
+    .unwrap();
+    slow(&login);
+    std::thread::sleep(Duration::from_millis(300));
+    let begun = Instant::now();
+    login.cancel();
+    assert!(matches!(wait_done(&login), LoginState::Failed { .. }));
+    assert!(
+        begun.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        begun.elapsed()
+    );
+
+    let options = LoginOptions {
+        timeout: Duration::from_millis(800),
+        ..LoginOptions::default()
+    };
+    let begun = Instant::now();
+    let (login, _) = Login::start(&server, store, Tls::default(), options).unwrap();
+    slow(&login);
+    assert!(matches!(wait_done(&login), LoginState::Failed { error } if error.contains("délai")));
+    assert!(
+        begun.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        begun.elapsed()
+    );
+}
+
+/// A redirect URI the loopback callback cannot receive is refused, with its reason.
+#[test]
+fn a_redirect_uri_must_be_the_loopback_callback() {
+    let check = |uri: &str, port: Option<u16>| {
+        check_redirect(&OAuthClient {
+            redirect_uri: Some(uri.into()),
+            callback_port: port,
+            ..OAuthClient::default()
+        })
+    };
+    assert_eq!(
+        check("http://127.0.0.1:19876/cb", Some(19876)).unwrap(),
+        Some((19876, "/cb".to_owned()))
+    );
+    assert!(check("http://localhost:19876/cb", None).is_ok());
+    for (uri, port) in [
+        ("http://[::1]:19876/cb", None),
+        ("https://app.example/cb", None),
+        ("http://127.0.0.1/cb", None),
+        ("http://127.0.0.1:19876/cb?x=1", None),
+        ("http://127.0.0.1:19876/cb", Some(19877)),
+    ] {
+        let error = check(uri, port).unwrap_err();
+        assert!(error.starts_with("oauth."), "{uri}: {error}");
+    }
+    let mut server = spec("docs", 1);
+    server.oauth = Some(OAuth::Client(OAuthClient {
+        redirect_uri: Some("http://[::1]:9/cb".into()),
+        ..OAuthClient::default()
+    }));
+    let refused = Login::start(
+        &server,
+        Arc::new(Memory::default()),
+        Tls::default(),
+        LoginOptions::default(),
+    )
+    .unwrap_err();
+    assert!(refused.contains("boucle locale"), "{refused}");
+}
+
+/// Only the browser's GET ends a login: a POST carrying the right parameters is refused
+/// and the login keeps waiting for the GET.
+#[test]
+fn a_post_on_the_callback_does_not_consume_the_login() {
+    let (port, _) = protected(As::default(), Arc::default());
+    let (login, _) = Login::start(
+        &spec("docs", port),
+        Arc::new(Memory::default()),
+        Tls::default(),
+        LoginOptions::default(),
+    )
+    .unwrap();
+    let url = url::Url::parse(login.url()).unwrap();
+    let state: String = url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let back = url::Url::parse(login.redirect_uri()).unwrap();
+    let mut socket = TcpStream::connect(("127.0.0.1", back.port().unwrap())).unwrap();
+    write!(
+        socket,
+        "POST /callback?code=code-1&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = String::new();
+    let _ = socket.read_to_string(&mut answer);
+    assert!(answer.starts_with("HTTP/1.1 405"), "{answer}");
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(login.state(), LoginState::Waiting);
+    assert_eq!(browse(&login, None), "HTTP/1.1 200 OK");
+    assert_eq!(wait_done(&login), LoginState::Done);
+}
+
+/// On 2026-07-28, a first call with no listing before it lists the tools first, so its
+/// `Mcp-Param-*` headers are sent.
+#[test]
+fn a_first_modern_call_without_listing_sends_its_param_headers() {
+    let (port, log) = serve(|_, req| match req.rpc().as_str() {
+        "server/discover" => rpc_result(
+            req,
+            json!({ "supportedVersions": ["2026-07-28"], "capabilities": { "tools": {} } }),
+        ),
+        "tools/list" => rpc_result(
+            req,
+            json!({ "tools": [{ "name": "open", "inputSchema": { "type": "object",
+                "properties": { "repo": { "type": "string", "x-mcp-header": "Repo" } } } }] }),
+        ),
+        "tools/call" if req.header("mcp-param-repo").is_none() => status(400),
+        "tools/call" => rpc_result(req, json!({ "content": [] })),
+        _ => status(400),
+    });
+    let mut hub = quick_hub(vec![spec("m", port)]);
+    hub.call("m", "open", json!({ "repo": "a/b" }), &|| false)
+        .unwrap();
+    assert_eq!(rpcs(&log), ["server/discover", "tools/list", "tools/call"]);
 }

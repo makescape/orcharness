@@ -50,6 +50,12 @@ pub struct ServerSpec {
     /// OpenCode's `oauth` of a remote server (`crate::oauth`): `None` logs in with the
     /// discovered defaults, `Off` never sends or asks for a credential.
     pub oauth: Option<OAuth>,
+    /// Who declared it, for its OAuth credential: the vault reference covers it, so a
+    /// project's server never reads the credential of a user's server of the same name
+    /// and URL, nor the reverse ([`crate::credential_reference`]). `user` for the
+    /// user's own files, `project:<path>` for a trusted project's, `system` for a
+    /// package's; `cli` until the harness says (`--mcp`, a driver).
+    pub credential_scope: String,
 }
 
 /// Bounds a server sets for itself, each phase on its own (OpenCode's `timeout`).
@@ -194,6 +200,7 @@ impl ServerSpec {
             codemode: None,
             protocol: None,
             oauth: None,
+            credential_scope: "cli".into(),
         })
     }
 
@@ -232,6 +239,7 @@ impl ServerSpec {
             codemode: None,
             protocol: None,
             oauth: None,
+            credential_scope: "cli".into(),
         })
     }
 

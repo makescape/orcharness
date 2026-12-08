@@ -27,11 +27,11 @@ mod tls;
 use http::{next_event, request, Hangup, Response, Url};
 use lifecycle::Outcome;
 pub use lifecycle::{Backoff, Controls, HubEvent, Status, WeakControls};
-use oauth::Auth;
 pub use oauth::{
-    credential_reference, logout, CredentialStore, Login, LoginOptions, LoginState, Registration,
-    LOGIN_TIMEOUT, REFRESH_AHEAD,
+    check_redirect, credential_reference, logout, CredentialStore, Login, LoginOptions, LoginState,
+    Registration, LOGIN_TIMEOUT, REFRESH_AHEAD,
 };
+use oauth::{Auth, Seen};
 use protocol::{envelope, modern_headers, Era, HeaderParam};
 pub use protocol::{LEGACY_VERSION, LEGACY_VERSIONS, MODERN_VERSION, PROBE_TIMEOUT};
 pub use rustls::pki_types::CertificateDer;
@@ -857,12 +857,44 @@ enum Negotiated {
     Relaunch,
 }
 
+/// One server's secrets: its own, and every OAuth token its connections read or received
+/// (`seen`, filled before a token is first sent), sorted again when one is added.
+struct ServerMasks {
+    secrets: Vec<String>,
+    seen: Seen,
+    masks: redact::Masks,
+}
+
+impl ServerMasks {
+    fn new(secrets: Vec<String>) -> Self {
+        Self {
+            masks: redact::Masks::new(&secrets),
+            secrets,
+            seen: Seen::default(),
+        }
+    }
+
+    /// The masks, with the tokens seen since the last look.
+    fn current(&mut self) -> &redact::Masks {
+        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let before = self.secrets.len();
+        for token in seen {
+            if !self.secrets.contains(&token) {
+                self.secrets.push(token);
+            }
+        }
+        if self.secrets.len() != before {
+            self.masks = redact::Masks::new(&self.secrets);
+        }
+        &self.masks
+    }
+}
+
 /// The task's MCP servers and their open connections.
 pub struct Hub {
     servers: Vec<ServerSpec>,
-    /// Each server's secrets (its own, and the tokens it was sent), sorted once
-    /// ([`redact::Masks`]).
-    masks: BTreeMap<String, (Vec<String>, redact::Masks)>,
+    /// Each server's secrets, sorted once ([`ServerMasks`]).
+    masks: BTreeMap<String, ServerMasks>,
     clients: BTreeMap<String, Client>,
     timeouts: Timeouts,
     tls: Tls,
@@ -882,11 +914,7 @@ impl Hub {
     pub fn new(servers: Vec<ServerSpec>, timeouts: Timeouts) -> Self {
         let masks = servers
             .iter()
-            .map(|spec| {
-                let secrets = spec.secrets.clone();
-                let masks = redact::Masks::new(&secrets);
-                (spec.name.clone(), (secrets, masks))
-            })
+            .map(|spec| (spec.name.clone(), ServerMasks::new(spec.secrets.clone())))
             .collect();
         let controls = Controls::new(&servers);
         Self {
@@ -1102,7 +1130,11 @@ impl Hub {
     fn attempt(&self, spec: &ServerSpec, wait: Wait) -> Result<Client, Failure> {
         let start = |hub: &Self| -> Result<Client, Failure> {
             let changed = Changed::default();
-            let mut auth = Auth::of(spec, hub.credentials.as_ref(), &hub.tls);
+            let seen = hub
+                .masks
+                .get(&spec.name)
+                .map_or_else(Seen::default, |m| m.seen.clone());
+            let mut auth = Auth::of(spec, hub.credentials.as_ref(), &hub.tls, seen);
             let transport = hub.open(spec, wait, &mut auth, &changed)?;
             Ok(Client::new(transport, auth, changed))
         };
@@ -1151,24 +1183,7 @@ impl Hub {
     fn credential(&self, spec: &ServerSpec) -> Option<[u8; 32]> {
         let store = self.credentials.as_ref()?;
         let url = spec.url.as_deref()?;
-        oauth::credential_digest(&**store, &credential_reference(&spec.name, url), url)
-    }
-
-    /// Masks from now on the token `name`'s connection last sent.
-    fn learn(&mut self, name: &str) {
-        let token = self
-            .clients
-            .get(name)
-            .and_then(|c| c.auth.as_ref())
-            .and_then(|a| a.presented())
-            .map(str::to_owned);
-        let (Some(token), Some((secrets, masks))) = (token, self.masks.get_mut(name)) else {
-            return;
-        };
-        if !secrets.contains(&token) {
-            secrets.push(token);
-            *masks = redact::Masks::new(secrets);
-        }
+        oauth::credential_digest(&**store, &credential_reference(spec), url)
     }
 
     /// [`Hub::reach`], its error with the server's secrets masked: a server may
@@ -1183,9 +1198,9 @@ impl Hub {
             .map_err(|error| self.mask(name, &error))
     }
 
-    fn mask(&self, name: &str, text: &str) -> String {
-        match self.masks.get(name) {
-            Some((_, masks)) => masks.text(text).into_owned(),
+    fn mask(&mut self, name: &str, text: &str) -> String {
+        match self.masks.get_mut(name) {
+            Some(masks) => masks.current().text(text).into_owned(),
             None => text.to_owned(),
         }
     }
@@ -1239,7 +1254,6 @@ impl Hub {
         }
         let client = self.clients.get_mut(name).expect("connected above");
         let result = action(client);
-        self.learn(name);
         match result {
             Ok(value) => Ok(value),
             // The server's answer to this request: the connection stays, as OpenCode
@@ -1343,17 +1357,27 @@ impl Hub {
         if let Some(session) = &self.session {
             params["_meta"] = json!({ SESSION_META_KEY: session });
         }
-        let execution = self.bounds(server).execution;
+        let bounds = self.bounds(server);
         self.with_client(server, stop, |client| {
+            // 2026-07-28: a tool's `Mcp-Param-*` come from its schema, so a connection
+            // that has not listed its tools lists them first, within the catalog's bound.
+            if client.era == Era::Modern && client.tools.is_none() {
+                client.tools(Wait::new(bounds.catalog, stop))?;
+            }
             let extra = client.call_headers(tool, &params["arguments"]);
-            client.request("tools/call", params, Wait::new(execution, stop), extra)
+            client.request(
+                "tools/call",
+                params,
+                Wait::new(bounds.execution, stop),
+                extra,
+            )
         })
         .map(|result| self.masked(server, result))
     }
 
-    fn masked(&self, name: &str, mut value: Value) -> Value {
-        if let Some((_, masks)) = self.masks.get(name) {
-            masks.value(&mut value);
+    fn masked(&mut self, name: &str, mut value: Value) -> Value {
+        if let Some(masks) = self.masks.get_mut(name) {
+            masks.current().value(&mut value);
         }
         value
     }

@@ -27,7 +27,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -43,12 +43,62 @@ pub trait CredentialStore: Send + Sync + std::fmt::Debug {
 }
 
 /// The vault reference of a remote server's credential: `mcp-oauth-` and the first 16
-/// hexadecimal digits of SHA-256(name, NUL, URL), as OpenCode keys its `credential` row
-/// (sha1 there): two names for one URL hold two accounts, and a new URL needs a new login.
-pub fn credential_reference(server: &str, url: &str) -> String {
-    let digest = Sha256::digest(format!("{server}\0{url}").as_bytes());
+/// hexadecimal digits of SHA-256(scope, NUL, name, NUL, URL). OpenCode keys its
+/// `credential` row by name and URL (sha1 there): two names for one URL hold two
+/// accounts, and a new URL needs a new login. The scope ([`ServerSpec::credential_scope`])
+/// is termorcharness's own: a project's server never reads the credential of a user's
+/// server of the same name and URL, nor the reverse.
+pub fn credential_reference(spec: &ServerSpec) -> String {
+    let url = spec.url.as_deref().unwrap_or_default();
+    let key = format!("{}\0{}\0{url}", spec.credential_scope, spec.name);
+    let digest = Sha256::digest(key.as_bytes());
     let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
     format!("mcp-oauth-{hex}")
+}
+
+/// Tokens a connection read or received, shared with its hub, which masks each in what
+/// the server answers before the token is first sent ([`crate::Hub`]).
+pub(crate) type Seen = Arc<Mutex<Vec<String>>>;
+
+fn note(seen: &Seen, values: &[&str]) {
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    for value in values {
+        if !value.is_empty() && !seen.iter().any(|known| known == value) {
+            seen.push((*value).to_owned());
+        }
+    }
+}
+
+/// Refreshes under way, by vault reference: one at a time per credential in this
+/// process, so a rotated refresh token is never spent twice.
+static REFRESHING: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// The right to refresh one credential, held until dropped.
+struct Refreshing(String);
+
+impl Refreshing {
+    /// Waits its turn within `wait`: a stop or the phase's deadline ends the wait.
+    fn take(reference: &str, wait: Wait) -> Result<Self, Failure> {
+        loop {
+            {
+                let mut busy = REFRESHING.lock().unwrap_or_else(|e| e.into_inner());
+                if busy.insert(reference.to_owned()) {
+                    return Ok(Self(reference.to_owned()));
+                }
+            }
+            wait.pause(Duration::from_millis(20))?;
+        }
+    }
+}
+
+impl Drop for Refreshing {
+    fn drop(&mut self) {
+        REFRESHING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
 }
 
 /// How long ahead of its expiry an access token is refreshed (OpenCode's `REFRESH_AHEAD`).
@@ -77,10 +127,35 @@ struct Discovery {
     resource: String,
 }
 
+/// The authority a credential was obtained from: the metadata's `issuer`, the origin of
+/// its token endpoint, and the configured metadata document, if any. A refresh whose
+/// discovery finds another one is refused: the refresh token and the client's secret
+/// never go elsewhere.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct Authority {
+    issuer: String,
+    token_origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metadata_url: Option<String>,
+}
+
+impl Authority {
+    fn of(metadata: &Metadata, configured: Option<&str>) -> Result<Self, Fail> {
+        Ok(Self {
+            issuer: metadata.issuer.trim_end_matches('/').to_owned(),
+            token_origin: token_endpoint(metadata)?.origin().ascii_serialization(),
+            metadata_url: configured.map(str::to_owned),
+        })
+    }
+}
+
 /// The client a login registered or was given.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Client {
     client_id: String,
+    /// The authorization server it was registered with: never shown to another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issuer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_secret: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,8 +176,9 @@ struct Stored {
     expires: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scope: Option<String>,
+    /// Who issued it: a refresh goes to that authority only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    issuer: Option<String>,
+    authority: Option<Authority>,
     /// `None` when the configuration names the metadata document (read at each refresh).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     discovery: Option<Discovery>,
@@ -590,24 +666,38 @@ fn token_request(
 fn static_client(config: &OAuthClient) -> Option<Client> {
     config.client_id.as_ref().map(|id| Client {
         client_id: id.clone(),
+        issuer: None,
         client_secret: config.client_secret.clone(),
         redirect_uris: None,
         token_endpoint_auth_method: None,
     })
 }
 
+/// Why a stored credential is not used for a refresh: another authority than its own.
+const OTHER_AUTHORITY: &str = "le serveur d'autorisation (issuer, point de jeton ou document de métadonnées) n'est plus celui qui a émis la connexion : reconnecte-toi (harness_mcp_login)";
+
 /// A refresh: the stored discovery's server (or the configured document, or discovery
-/// again), its issuer the credential's, then `grant_type=refresh_token`.
+/// again), its authority the credential's, then `grant_type=refresh_token`. Each token
+/// received is in `seen` before anything else is done with it.
 fn refresh(
     config: &OAuthClient,
     current: &Stored,
     challenge: Option<&str>,
     tls: &Tls,
     wait: Wait,
+    seen: &Seen,
 ) -> Result<Stored, Fail> {
     let client = static_client(config)
         .or_else(|| current.client.clone())
         .ok_or_else(|| Fail::Rejected("aucun client OAuth enregistré".into()))?;
+    let authority = current
+        .authority
+        .clone()
+        .ok_or_else(|| Fail::IssuerChanged(OTHER_AUTHORITY.into()))?;
+    // A configured metadata document that is not the one of the login: nothing is asked.
+    if authority.metadata_url != config.auth_server_metadata_url {
+        return Err(Fail::IssuerChanged(OTHER_AUTHORITY.into()));
+    }
     let (metadata, discovery, configured) =
         match (&config.auth_server_metadata_url, &current.discovery) {
             (Some(_), _) | (None, None) => {
@@ -630,13 +720,9 @@ fn refresh(
                 false,
             ),
         };
-    if let Some(issuer) = &current.issuer {
-        if !same_issuer(issuer, &metadata.issuer) {
-            return Err(Fail::IssuerChanged(
-                "le serveur d'autorisation n'est plus celui qui a émis le jeton : reconnecte-toi"
-                    .into(),
-            ));
-        }
+    let found = Authority::of(&metadata, config.auth_server_metadata_url.as_deref())?;
+    if found != authority {
+        return Err(Fail::IssuerChanged(OTHER_AUTHORITY.into()));
     }
     let scope = current.scope.clone().or_else(|| config.scope.clone());
     let mut form = vec![
@@ -648,6 +734,13 @@ fn refresh(
         form.push(("scope", scope.clone()));
     }
     let tokens = token_request(&metadata, &client, form, tls, wait)?;
+    note(
+        seen,
+        &[
+            &tokens.access_token,
+            tokens.refresh_token.as_deref().unwrap_or_default(),
+        ],
+    );
     Ok(Stored {
         server_url: current.server_url.clone(),
         access: tokens.access_token,
@@ -656,7 +749,7 @@ fn refresh(
             .unwrap_or_else(|| current.refresh.clone()),
         expires: tokens.expires_in.map_or(0, |s| now_ms() + s * 1000),
         scope: tokens.scope.or(scope),
-        issuer: Some(metadata.issuer),
+        authority: Some(authority),
         discovery: (!configured).then_some(discovery),
         client: current.client.clone(),
     })
@@ -670,6 +763,8 @@ pub(crate) struct Auth {
     server_url: String,
     config: OAuthClient,
     tls: Tls,
+    /// Every token read or received, for the hub's masks, before it is sent.
+    seen: Seen,
     /// The token last sent: a 401 refreshes only while the store still holds it.
     presented: Option<String>,
     /// A refresh token rejected ahead of expiry, not tried again until a 401 decides.
@@ -682,6 +777,7 @@ impl Auth {
         spec: &ServerSpec,
         store: Option<&Arc<dyn CredentialStore>>,
         tls: &Tls,
+        seen: Seen,
     ) -> Option<Self> {
         if spec.transport == TransportKind::Stdio || spec.oauth == Some(crate::OAuth::Off) {
             return None;
@@ -693,22 +789,43 @@ impl Auth {
         };
         Some(Self {
             store: store?.clone(),
-            reference: credential_reference(&spec.name, &url),
+            reference: credential_reference(spec),
             server_url: url,
             config,
             tls: tls.clone(),
+            seen,
             presented: None,
             spent: None,
         })
     }
 
-    pub(crate) fn presented(&self) -> Option<&str> {
-        self.presented.as_deref()
+    /// The stored credential, its tokens and its client's secret known to the masks.
+    fn stored(&self) -> Result<Option<Stored>, Failure> {
+        let stored = load(&*self.store, &self.reference, &self.server_url)
+            .map_err(|e| transport(format!("coffre des identifiants illisible : {e}")))?;
+        if let Some(stored) = &stored {
+            let secret = stored
+                .client
+                .as_ref()
+                .and_then(|c| c.client_secret.as_deref());
+            note(
+                &self.seen,
+                &[&stored.access, &stored.refresh, secret.unwrap_or_default()],
+            );
+        }
+        Ok(stored)
     }
 
-    fn stored(&self) -> Result<Option<Stored>, Failure> {
-        load(&*self.store, &self.reference, &self.server_url)
-            .map_err(|e| transport(format!("coffre des identifiants illisible : {e}")))
+    /// Stores `fresh` in place of the credential whose refresh token was `spent`, unless
+    /// another holder changed it since: then the one stored is used.
+    fn replace(&self, spent: &str, fresh: Stored) -> Result<Stored, Failure> {
+        match self.stored()? {
+            Some(latest) if latest.refresh != spent => Ok(latest),
+            _ => {
+                save(&*self.store, &self.reference, &fresh).map_err(transport)?;
+                Ok(fresh)
+            }
+        }
     }
 
     /// The access token to send, refreshed first when it expires within
@@ -718,52 +835,61 @@ impl Auth {
             self.presented = None;
             return Ok(None);
         };
-        let due = current.expires != 0
-            && current.expires <= now_ms() + REFRESH_AHEAD.as_millis() as u64
-            && !current.refresh.is_empty()
-            && self.spent.as_deref() != Some(current.refresh.as_str())
-            && (current.discovery.is_some() || self.config.auth_server_metadata_url.is_some());
-        let value = match due {
+        let due = |stored: &Stored| {
+            stored.expires != 0
+                && stored.expires <= now_ms() + REFRESH_AHEAD.as_millis() as u64
+                && !stored.refresh.is_empty()
+                && self.spent.as_deref() != Some(stored.refresh.as_str())
+                && (stored.discovery.is_some() || self.config.auth_server_metadata_url.is_some())
+        };
+        let value = match due(&current) {
             false => current,
-            true => match refresh(&self.config, &current, None, &self.tls, wait) {
-                Ok(fresh) => {
-                    save(&*self.store, &self.reference, &fresh).map_err(transport)?;
-                    fresh
+            true => {
+                let _turn = Refreshing::take(&self.reference, wait)?;
+                // Another connection may have refreshed it while this one waited.
+                match self.stored()? {
+                    None => {
+                        self.presented = None;
+                        return Ok(None);
+                    }
+                    Some(latest) if !due(&latest) || latest.access != current.access => latest,
+                    Some(latest) => {
+                        match refresh(&self.config, &latest, None, &self.tls, wait, &self.seen) {
+                            Ok(fresh) => self.replace(&latest.refresh, fresh)?,
+                            Err(Fail::Interrupted) => return Err(Failure::Interrupted),
+                            Err(Fail::Rejected(_)) => {
+                                self.spent = Some(latest.refresh.clone());
+                                latest
+                            }
+                            Err(_) => latest,
+                        }
+                    }
                 }
-                Err(Fail::Interrupted) => return Err(Failure::Interrupted),
-                Err(Fail::Rejected(_)) => {
-                    self.spent = Some(current.refresh.clone());
-                    current
-                }
-                Err(_) => current,
-            },
+            }
         };
         self.presented = Some(value.access.clone());
         Ok(self.presented.clone())
     }
 
     /// The server refused the token sent: refresh it, unless another connection did
-    /// already. `Ok`: send again. A refused refresh removes the credential and ends in
-    /// `needs_auth`; a failure for now keeps it.
+    /// already. `Ok`: send again. A refused refresh removes the credential (if it is
+    /// still the one refused) and ends in `needs_auth`; a failure for now keeps it.
     pub(crate) fn unauthorized(
         &mut self,
         challenge: Option<&str>,
         wait: Wait,
     ) -> Result<(), Failure> {
-        let refused = || {
-            Failure::NeedsAuth(
-                "le serveur demande une connexion OAuth (HTTP 401) : lance-la depuis l'application (harness_mcp_login)"
-                    .into(),
-            )
-        };
+        let refused = |why: &str| Failure::NeedsAuth(why.to_owned());
+        const ASK: &str = "le serveur demande une connexion OAuth (HTTP 401) : lance-la depuis l'application (harness_mcp_login)";
+        let _turn = Refreshing::take(&self.reference, wait)?;
         let Some(current) = self.stored()? else {
-            return Err(refused());
+            return Err(refused(ASK));
         };
         if self.presented.as_deref() != Some(current.access.as_str()) {
             return Ok(());
         }
         if current.refresh.is_empty() {
-            return Err(refused());
+            return Err(refused(ASK));
         }
         let metadata_url = challenge.and_then(|c| challenge_params(c).0);
         match refresh(
@@ -772,13 +898,20 @@ impl Auth {
             metadata_url.as_deref(),
             &self.tls,
             wait,
+            &self.seen,
         ) {
-            Ok(fresh) => save(&*self.store, &self.reference, &fresh).map_err(transport),
+            Ok(fresh) => self.replace(&current.refresh, fresh).map(drop),
             Err(Fail::Rejected(_)) => {
-                let _ = self.store.remove(&self.reference);
-                Err(refused())
+                // Only the credential refused goes: a newer one stays.
+                if self
+                    .stored()?
+                    .is_some_and(|latest| latest.refresh == current.refresh)
+                {
+                    let _ = self.store.remove(&self.reference);
+                }
+                Err(refused(ASK))
             }
-            Err(Fail::IssuerChanged(_)) => Err(refused()),
+            Err(Fail::IssuerChanged(why)) => Err(refused(&why)),
             Err(Fail::Interrupted) => Err(Failure::Interrupted),
             Err(Fail::Failed(why)) => Err(transport(format!(
                 "rafraîchissement du jeton OAuth impossible pour l'instant : {why}"
@@ -789,11 +922,10 @@ impl Auth {
 
 /// Removes the stored credential of `spec`; whether there was one.
 pub fn logout(store: &dyn CredentialStore, spec: &ServerSpec) -> Result<bool, String> {
-    let url = spec
-        .url
-        .as_deref()
-        .ok_or("un serveur stdio n'a pas de connexion OAuth")?;
-    store.remove(&credential_reference(&spec.name, url))
+    if spec.url.is_none() {
+        return Err("un serveur stdio n'a pas de connexion OAuth".into());
+    }
+    store.remove(&credential_reference(spec))
 }
 
 fn random_token() -> Result<String, String> {
@@ -883,6 +1015,44 @@ struct Pending {
     path: String,
     scope: Option<String>,
     resource: String,
+    authority: Authority,
+}
+
+/// A configured `redirect_uri` the callback can receive: `http://127.0.0.1:<port>/…` or
+/// `http://localhost:<port>/…`, its port written and, with `callback_port`, the same one
+/// (the callback listens on 127.0.0.1 only). Its port and path, or `None` without one.
+pub fn check_redirect(config: &OAuthClient) -> Result<Option<(u16, String)>, String> {
+    let Some(uri) = &config.redirect_uri else {
+        return Ok(None);
+    };
+    let refused = || {
+        "oauth.redirect_uri doit être http://127.0.0.1:<port>/<chemin> ou http://localhost:<port>/<chemin> : le rappel n'écoute qu'en boucle locale, sur 127.0.0.1".to_owned()
+    };
+    let url = url::Url::parse(uri).map_err(|_| "oauth.redirect_uri invalide".to_owned())?;
+    let host = url.host_str().unwrap_or_default();
+    if url.scheme() != "http"
+        || !matches!(host, "127.0.0.1" | "localhost")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(refused());
+    }
+    // `url` drops a port that is the scheme's default: one written as `:80` counts too.
+    let written = uri.contains(&format!("{host}:"));
+    let port = url
+        .port_or_known_default()
+        .filter(|_| written)
+        .ok_or_else(|| {
+            "oauth.redirect_uri doit écrire son port (http://127.0.0.1:<port>/…)".to_owned()
+        })?;
+    if let Some(callback) = config.callback_port.filter(|c| *c != port) {
+        return Err(format!(
+            "oauth.callback_port ({callback}) contredit le port de oauth.redirect_uri ({port})"
+        ));
+    }
+    Ok(Some((port, url.path().to_owned())))
 }
 
 impl Login {
@@ -913,7 +1083,7 @@ impl Login {
             Some(crate::OAuth::Client(client)) => client.clone(),
             None => OAuthClient::default(),
         };
-        let reference = credential_reference(name, &server_url);
+        let reference = credential_reference(spec);
         let previous = load(&*store, &reference, &server_url)
             .ok()
             .flatten()
@@ -923,18 +1093,13 @@ impl Login {
 
         // The callback: callback_port, else redirect_uri's port, else the port the
         // earlier client was registered with, else any; on 127.0.0.1 only.
-        let configured_redirect = match &config.redirect_uri {
-            Some(uri) => {
-                Some(url::Url::parse(uri).map_err(|_| format!("{name} : redirect_uri invalide"))?)
-            }
-            None => None,
-        };
+        let configured_redirect = check_redirect(&config).map_err(|e| format!("{name} : {e}"))?;
         let path = configured_redirect
             .as_ref()
-            .map_or(CALLBACK_PATH.to_owned(), |u| u.path().to_owned());
+            .map_or(CALLBACK_PATH.to_owned(), |(_, path)| path.clone());
         let pinned = config
             .callback_port
-            .or_else(|| configured_redirect.as_ref().and_then(url::Url::port));
+            .or_else(|| configured_redirect.as_ref().map(|(port, _)| *port));
         let reusable = match pinned {
             Some(_) => None,
             None => previous
@@ -948,6 +1113,11 @@ impl Login {
             Err(e) => return Err(format!("{name} : port de rappel OAuth indisponible : {e}")),
         };
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        if pinned.is_some_and(|pinned| pinned != port) {
+            return Err(format!(
+                "{name} : le rappel OAuth n'écoute pas sur le port demandé"
+            ));
+        }
         let loopback_uri = |host: &str| format!("http://{host}:{port}{path}");
         let registered = match &config.redirect_uri {
             Some(uri) => vec![uri.clone()],
@@ -969,6 +1139,8 @@ impl Login {
         )
         .map_err(|e| format!("{name} : découverte OAuth : {}", e.message()))?;
         let metadata = found.metadata.clone();
+        let authority = Authority::of(&metadata, config.auth_server_metadata_url.as_deref())
+            .map_err(|e| format!("{name} : {}", e.message()))?;
         let authorization = metadata.authorization_endpoint.as_deref().ok_or_else(|| {
             format!("{name} : le serveur d'autorisation n'annonce pas d'authorization_endpoint")
         })?;
@@ -1028,15 +1200,23 @@ impl Login {
         } else if let Some(document) = document {
             let client = Client {
                 client_id: document.clone(),
+                issuer: Some(metadata.issuer.clone()),
                 client_secret: None,
                 redirect_uris: None,
                 token_endpoint_auth_method: Some("none".into()),
             };
             (client, Registration::Document)
-        } else if let Some(client) = previous.filter(|c| covers_redirects(c, &registered)) {
+        } else if let Some(client) = previous.filter(|c| {
+            // Registered with this authorization server, for these redirect URIs: a
+            // client of another one is never shown to it, a new one is registered.
+            covers_redirects(c, &registered)
+                && c.issuer
+                    .as_deref()
+                    .is_some_and(|issuer| same_issuer(issuer, &metadata.issuer))
+        }) {
             (client, Registration::Reused)
         } else {
-            let client = register(
+            let mut client = register(
                 &metadata,
                 &registered,
                 scope.as_deref(),
@@ -1044,6 +1224,7 @@ impl Login {
                 step(STEP_TIMEOUT),
             )
             .map_err(|e| format!("{name} : enregistrement du client OAuth : {}", e.message()))?;
+            client.issuer = Some(metadata.issuer.clone());
             (client, Registration::Registered)
         };
 
@@ -1086,6 +1267,7 @@ impl Login {
             path,
             scope,
             resource: found.resource,
+            authority,
         };
         let shared = Arc::new(Mutex::new(LoginState::Waiting));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1296,7 +1478,7 @@ fn wait_for_return(
         }
         match listener.accept() {
             Ok((socket, _)) => {
-                if let Some(outcome) = callback(socket, pending, cancel) {
+                if let Some(outcome) = callback(socket, pending, cancel, deadline) {
                     return outcome;
                 }
             }
@@ -1358,35 +1540,62 @@ fn printable_code(code: &str) -> String {
         .collect()
 }
 
-/// One request on the callback port. `None`: not a return of this login (another path,
-/// no parameters), keep waiting.
+/// Longest head of a request on the callback port, and longest wait for it: a client
+/// that sends it slowly is cut there, so the browser's return is not held.
+const CALLBACK_HEAD_LIMIT: usize = 8192;
+const CALLBACK_HEAD_WAIT: Duration = Duration::from_secs(5);
+
+/// The head of one request on the callback port (request line and headers), read until
+/// the empty line, at most [`CALLBACK_HEAD_LIMIT`] bytes, before `until`; `None` when the
+/// login is cancelled, the time is up or the head is too long or broken.
+fn read_head(socket: &mut TcpStream, until: Instant, cancel: &AtomicBool) -> Option<String> {
+    socket.set_nonblocking(false).ok()?;
+    let mut head = Vec::new();
+    let mut buffer = [0u8; 1024];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let left = until.saturating_duration_since(Instant::now());
+        if cancel.load(Ordering::SeqCst) || left.is_zero() || head.len() > CALLBACK_HEAD_LIMIT {
+            return None;
+        }
+        socket
+            .set_read_timeout(Some(left.min(Duration::from_millis(100))))
+            .ok()?;
+        match socket.read(&mut buffer) {
+            Ok(0) => return None,
+            Ok(n) => head.extend_from_slice(&buffer[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return None,
+        }
+    }
+    String::from_utf8(head).ok()
+}
+
+/// One request on the callback port. `None`: not a return of this login (another path or
+/// method, no parameters, a head too slow or too long), keep waiting.
 fn callback(
     mut socket: TcpStream,
     pending: &Pending,
     cancel: &AtomicBool,
+    deadline: Instant,
 ) -> Option<Result<(), String>> {
-    let _ = socket.set_nonblocking(false);
-    let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut reader = BufReader::new(socket.try_clone().ok()?);
-    let mut line = String::new();
-    reader.by_ref().take(8192).read_line(&mut line).ok()?;
-    let mut host = None;
-    loop {
-        let mut header = String::new();
-        if reader.by_ref().take(8192).read_line(&mut header).ok()? == 0 {
-            break;
-        }
-        let header = header.trim_end();
-        if header.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = header.split_once(':') {
-            if name.eq_ignore_ascii_case("host") {
-                host = Some(value.trim().to_owned());
-            }
-        }
-    }
-    let target = line.split_whitespace().nth(1).unwrap_or("/");
+    let until = deadline.min(Instant::now() + CALLBACK_HEAD_WAIT);
+    let head = read_head(&mut socket, until, cancel)?;
+    let mut lines = head.split("\r\n");
+    let line = lines.next().unwrap_or_default();
+    let host = lines.find_map(|header| {
+        let (name, value) = header.split_once(':')?;
+        name.eq_ignore_ascii_case("host")
+            .then(|| value.trim().to_owned())
+    });
+    let mut parts = line.split_whitespace();
+    let (method, target) = (
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or("/"),
+    );
     let url = url::Url::parse(&format!("http://127.0.0.1{target}")).ok()?;
     let answer = |socket: &mut TcpStream, status: &str, text: &str| {
         let body = format!(
@@ -1403,6 +1612,11 @@ fn callback(
     };
     if url.path() != pending.path {
         answer(&mut socket, "404 Not Found", "Introuvable.");
+        return None;
+    }
+    // Only the browser's redirect (a GET) ends the login.
+    if method != "GET" {
+        answer(&mut socket, "405 Method Not Allowed", "Méthode refusée.");
         return None;
     }
     let params: Vec<(String, String)> = url.query_pairs().into_owned().collect();
@@ -1517,7 +1731,7 @@ fn finish(
         refresh: tokens.refresh_token.unwrap_or_default(),
         expires: tokens.expires_in.map_or(0, |s| now_ms() + s * 1000),
         scope: tokens.scope.or_else(|| pending.scope.clone()),
-        issuer: Some(pending.metadata.issuer.clone()),
+        authority: Some(pending.authority.clone()),
         discovery: pending.discovery.clone(),
         client: Some(pending.client.clone()),
     };
@@ -1553,10 +1767,21 @@ mod tests {
             &server
         ));
         assert!(!covers(&url::Url::parse("https://x/mcp").unwrap(), &server));
-        assert_eq!(credential_reference("a", "https://h/").len(), 26);
+        let spec = |name: &str, scope: &str| {
+            let mut spec =
+                ServerSpec::remote(name, TransportKind::StreamableHttp, "https://h/").unwrap();
+            spec.credential_scope = scope.into();
+            spec
+        };
+        assert_eq!(credential_reference(&spec("a", "user")).len(), 26);
         assert_ne!(
-            credential_reference("a", "https://h/"),
-            credential_reference("b", "https://h/")
+            credential_reference(&spec("a", "user")),
+            credential_reference(&spec("b", "user"))
+        );
+        // A project's server of the same name and URL holds its own credential.
+        assert_ne!(
+            credential_reference(&spec("a", "user")),
+            credential_reference(&spec("a", "project:/repo"))
         );
     }
 
@@ -1564,6 +1789,7 @@ mod tests {
     fn a_secret_client_authenticates_as_the_sdk_picks() {
         let mut client = Client {
             client_id: "c".into(),
+            issuer: None,
             client_secret: Some("s".into()),
             redirect_uris: None,
             token_endpoint_auth_method: None,
