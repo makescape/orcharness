@@ -702,12 +702,11 @@ impl ClaudeEngine {
 
     /// On the CLI's login under the engine sandbox ([`ClaudeConfig::cli_token_only`]): whether
     /// the running process carries an access token that is no longer the CLI's current one,
-    /// read again from the CLI's file. With `renew`, a token about to expire is renewed by the
-    /// CLI first ([`accounts::cli_access_token`], a wait of up to the request timeout);
-    /// without, the file is only read ([`accounts::cli_current_token`]). `Err`: the CLI's
-    /// login is not usable, said as those say it. Never the refresh token; the tokens are
-    /// never shown.
-    fn cli_token_stale(&self, renew: bool) -> Result<bool, String> {
+    /// read again from the CLI's file, a token about to expire renewed by the CLI first
+    /// ([`accounts::cli_access_token`], a wait of up to the request timeout). `Err`: the CLI's
+    /// login is not usable, said as `cli_access_token` says it. Never the refresh token; the
+    /// tokens are never shown.
+    fn cli_token_stale(&self) -> Result<bool, String> {
         let Some(process) = self
             .process
             .as_ref()
@@ -715,30 +714,36 @@ impl ClaudeEngine {
         else {
             return Ok(false);
         };
-        let file = accounts::cli_credentials_file();
-        let login = if renew {
-            accounts::cli_access_token(&file, || {
-                auth::renew_cli_login(&self.config).map_err(|e| e.to_string())
-            })?
-        } else {
-            accounts::cli_current_token(&file)?
-        };
+        let login = accounts::cli_access_token(&accounts::cli_credentials_file(), || {
+            auth::renew_cli_login(&self.config).map_err(|e| e.to_string())
+        })?;
         Ok(!process.carries(&login.token))
     }
 
-    /// Why a turn Claude Code refused as signed out failed: the renewal that failed before it,
-    /// an access token the CLI renewed since this process started, a CLI login that is not
-    /// usable, or really no login. Read while a result is handled, an interrupt's drain
-    /// included: it never waits for a renewal.
+    /// Why a turn Claude Code refused as signed out failed: an access token the CLI renewed
+    /// since this process started, the renewal that failed before it, a CLI login that is not
+    /// usable, or really no login. The CLI's file is only read ([`accounts::cli_current_token`]):
+    /// this runs while a result is handled, an interrupt's drain included, and never waits for
+    /// a renewal. A failed renewal kept from before ([`Engine::exited`]) is said only while it
+    /// still holds: not once the file has another usable token, which the next check reads.
     fn auth_failure(&self, detail: &str) -> String {
-        if let Some((_, renewal)) = &self.cli_renewal_failed {
-            return format!("{renewal} ({detail})");
-        }
-        match self.cli_token_stale(false) {
-            Ok(true) => format!("{CLI_TOKEN_STALE} ({detail})"),
-            Err(unusable) => format!("{unusable} ({detail})"),
-            Ok(false) if self.config.account.is_cli() => format!("{CLI_NOT_LOGGED_IN} ({detail})"),
-            Ok(false) => format!("{NOT_LOGGED_IN} ({detail})"),
+        let now = self
+            .process
+            .as_ref()
+            .filter(|_| self.config.cli_token_only())
+            .map(|process| {
+                accounts::cli_current_token(&accounts::cli_credentials_file())
+                    .map(|(login, usable)| (!process.carries(&login.token), usable))
+            });
+        let kept = self.cli_renewal_failed.as_ref().map(|(_, error)| error);
+        match (now, kept) {
+            (Some(Ok((true, usable))), kept) if usable || kept.is_none() => {
+                format!("{CLI_TOKEN_STALE} ({detail})")
+            }
+            (_, Some(renewal)) => format!("{renewal} ({detail})"),
+            (Some(Err(unusable)), None) => format!("{unusable} ({detail})"),
+            _ if self.config.account.is_cli() => format!("{CLI_NOT_LOGGED_IN} ({detail})"),
+            _ => format!("{NOT_LOGGED_IN} ({detail})"),
         }
     }
 
@@ -1203,7 +1208,7 @@ impl Engine for ClaudeEngine {
             && self.pending_call.is_none()
             && !just_failed
         {
-            match self.cli_token_stale(true) {
+            match self.cli_token_stale() {
                 Ok(true) => {
                     self.cli_renewal_failed = None;
                     // Dropped: Claude Code gets its own graceful stop.

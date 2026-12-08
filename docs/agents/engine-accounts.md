@@ -89,9 +89,10 @@ no `--resume` to go on in. A turn refused that way fails with `CLI_TOKEN_STALE` 
 renouvelée sur la machine pendant que Claude tournait encore avec l’ancienne"), never as signed out. That diagnostic
 promises nothing: the host's own restart notice says what follows, and the `termorcharness` CLI command, which keeps
 its engine and stops at the first failure, restarts nothing. To word it, the failed turn never renews: it runs while a
-result is handled, an interrupt's drain included. After a failed renewal it reports that renewal's error
-(`CLI_RENEW_FAILED` and its instruction), which also covers an expired token left unchanged in the file; otherwise it
-only reads the CLI's file (`cli_current_token`) and compares. The failed turn is not replayed. "aucun compte Claude
+result is handled, an interrupt's drain included. It only reads the CLI's file (`cli_current_token`) and compares: a
+different usable token there says `CLI_TOKEN_STALE`, even after a failed renewal (the CLI renewed since; the next check
+clears the failure). Otherwise, after a failed renewal, it reports that renewal's error (`CLI_RENEW_FAILED` and its
+instruction), which also covers an expired token left unchanged in the file. The failed turn is not replayed. "aucun compte Claude
 connecté" (`NOT_LOGGED_IN`) and `CLI_NOT_LOGGED_IN` stay for a login that is really gone, with no renewal failure
 kept; an unusable CLI login says `CLI_SIGNED_OUT` or `CLI_RENEW_FAILED`. Measured on Linux with a fake Claude
 Code (`tests/cli_token.rs`, `a_token_the_cli_renewed_while_claude_ran_restarts_it_on_the_current_one`); not measured

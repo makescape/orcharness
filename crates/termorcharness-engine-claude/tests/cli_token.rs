@@ -350,7 +350,8 @@ esac
 /// once and stops the process as a cap; the restarted engine runs on the current token. A
 /// renewal that failed is tried once for the two checks of a message, restarts nothing onto an
 /// expiring token, is tried again by the next message, and is what a turn refused after it
-/// reports. A token the CLI renewed meanwhile stops the process before any turn.
+/// reports until the CLI renews. A token the CLI renewed meanwhile stops the process before
+/// any turn.
 #[test]
 fn a_token_the_cli_renewed_while_claude_ran_restarts_it_on_the_current_one() {
     use termorcharness_core::engine::Engine;
@@ -466,6 +467,19 @@ fn a_token_the_cli_renewed_while_claude_ran_restarts_it_on_the_current_one() {
     let error = turn(&mut engine).unwrap_err();
     assert!(
         error.contains(CLI_RENEW_FAILED) && !error.contains("n’est plus connecté"),
+        "{error}"
+    );
+    assert_eq!(renewals(), 4);
+    // The CLI renews it since: the failure kept no longer holds, the next refused turn says
+    // the token it ran on was replaced, still without a renewal.
+    std::fs::write(
+        &file,
+        credentials("fake-access-later", Duration::from_secs(8 * 3600), false),
+    )
+    .unwrap();
+    let error = turn(&mut engine).unwrap_err();
+    assert!(
+        error.contains("renouvelée") && !error.contains(CLI_RENEW_FAILED),
         "{error}"
     );
     assert_eq!(renewals(), 4);
