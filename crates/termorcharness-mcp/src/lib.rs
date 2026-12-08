@@ -41,15 +41,27 @@ enum Failure {
     /// A stdio server that could not be started at all (no launcher, missing
     /// program, sandbox refused): not a crash, so not restarted.
     Launch(String),
+    /// A stdio server still running that stopped answering (no reply in time, or
+    /// its stream broke): handled as a transport failure, but the sandbox may be
+    /// the cause ([`SANDBOX_HINT`]).
+    Unresponsive(String),
 }
 
 impl Failure {
     fn message(self) -> String {
         match self {
-            Failure::Transport(m) | Failure::Server(m) | Failure::Launch(m) => m,
+            Failure::Transport(m)
+            | Failure::Server(m)
+            | Failure::Launch(m)
+            | Failure::Unresponsive(m) => m,
         }
     }
 }
+
+/// Harness text for a sandboxed stdio server that stopped answering, never mixed
+/// with the server's: after its error, or as the `hint` of its listing entry. Only
+/// the user grants `unsandboxed`, in their own `mcp.json`, never a tool call.
+pub const SANDBOX_HINT: &str = "Ce serveur tourne dans le bac à sable du harness (pas de réseau sauf accord, son propre HOME, le dossier personnel de l'utilisateur refusé) : c'est peut-être pour cela qu'il ne répond pas. Seul l'utilisateur peut le lancer hors bac à sable, en ajoutant \"termorcharness\": {\"unsandboxed\": true} à ce serveur dans son propre mcp.json (<data>/mcp.json) ; le modèle ne peut pas l'accorder.";
 
 fn transport(error: impl std::fmt::Display) -> Failure {
     Failure::Transport(error.to_string())
@@ -366,6 +378,32 @@ impl Client {
     }
 }
 
+/// Why a server could not be reached: the error, and whether [`SANDBOX_HINT`]
+/// goes with it.
+struct Unreached {
+    message: String,
+    sandbox_hint: bool,
+}
+
+impl From<String> for Unreached {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            sandbox_hint: false,
+        }
+    }
+}
+
+impl Unreached {
+    /// The error as one text, the hint after the server's own words.
+    fn text(self) -> String {
+        match self.sandbox_hint {
+            true => format!("{}. {SANDBOX_HINT}", self.message),
+            false => self.message,
+        }
+    }
+}
+
 /// The task's MCP servers and their open connections.
 pub struct Hub {
     servers: Vec<ServerSpec>,
@@ -482,9 +520,11 @@ impl Hub {
         &mut self,
         name: &str,
         action: impl FnOnce(&mut Client) -> Result<T, Failure>,
-    ) -> Result<T, String> {
-        self.reach(name, action)
-            .map_err(|error| self.mask(name, &error))
+    ) -> Result<T, Unreached> {
+        self.reach(name, action).map_err(|mut error| {
+            error.message = self.mask(name, &error.message);
+            error
+        })
     }
 
     fn mask(&self, name: &str, text: &str) -> String {
@@ -498,7 +538,7 @@ impl Hub {
         &mut self,
         name: &str,
         action: impl FnOnce(&mut Client) -> Result<T, Failure>,
-    ) -> Result<T, String> {
+    ) -> Result<T, Unreached> {
         let spec = self
             .servers
             .iter()
@@ -518,24 +558,35 @@ impl Hub {
         let client = self.clients.get_mut(name).expect("connected above");
         match action(client) {
             Ok(value) => Ok(value),
-            Err(Failure::Server(message)) => Err(format!("MCP server {name}: {message}")),
-            Err(Failure::Transport(message) | Failure::Launch(message)) => {
+            Err(Failure::Server(message)) => Err(format!("MCP server {name}: {message}").into()),
+            Err(failure) => {
                 // Dropping the client stops a stdio process; never retried here,
                 // since a tool call may not be safe to repeat.
                 self.clients.remove(name);
+                let sandbox_hint = matches!(failure, Failure::Unresponsive(_)) && !spec.unsandboxed;
+                let message = failure.message();
                 if spec.transport == TransportKind::Stdio {
-                    self.supervisor.failed(name, &message)?;
-                    return Err(format!(
-                        "MCP server {name}: {message}; it restarts on the next call"
-                    ));
+                    // The journaled reason (`mcp.restarted`, `mcp.disabled`) is the
+                    // failure alone, without the hint.
+                    let message = match self.supervisor.failed(name, &message) {
+                        Ok(()) => {
+                            format!("MCP server {name}: {message}; it restarts on the next call")
+                        }
+                        Err(disabled) => disabled,
+                    };
+                    return Err(Unreached {
+                        message,
+                        sandbox_hint,
+                    });
                 }
-                Err(format!("MCP server {name}: {message}"))
+                Err(format!("MCP server {name}: {message}").into())
             }
         }
     }
 
     /// `{server: [{name, description, inputSchema}…]}`, or `{server: {"error": …}}`
-    /// for a server that cannot be reached.
+    /// for a server that cannot be reached, with `"hint": SANDBOX_HINT` beside its
+    /// error when the sandbox may be the cause. One server asked: its error as `Err`.
     pub fn tools(&mut self, server: Option<&str>) -> Result<Value, String> {
         let names: Vec<String> = match server {
             Some(name) => vec![name.to_string()],
@@ -545,8 +596,11 @@ impl Hub {
         for name in names {
             let entry = match self.with_client(&name, Client::list_tools) {
                 Ok(tools) => self.masked(&name, Value::Array(tools)),
-                Err(error) if server.is_some() => return Err(error),
-                Err(error) => json!({ "error": error }),
+                Err(error) if server.is_some() => return Err(error.text()),
+                Err(error) if error.sandbox_hint => {
+                    json!({ "error": error.message, "hint": SANDBOX_HINT })
+                }
+                Err(error) => json!({ "error": error.message }),
             };
             listing.insert(name, entry);
         }
@@ -572,6 +626,7 @@ impl Hub {
         let params = json!({ "name": tool, "arguments": arguments });
         self.with_client(server, |client| client.request("tools/call", params))
             .map(|result| self.masked(server, result))
+            .map_err(Unreached::text)
     }
 
     fn masked(&self, name: &str, mut value: Value) -> Value {

@@ -116,7 +116,7 @@ impl StdioServer {
                 Err(_) => break,
             }
         }
-        let mut message = match status {
+        let mut message = match &status {
             Some(status) => format!("le serveur stdio s'est arrêté ({status})"),
             None => format!("le serveur stdio ne répond plus : {what}"),
         };
@@ -128,7 +128,10 @@ impl StdioServer {
         if !tail.trim().is_empty() {
             message.push_str(&format!(" ; stderr : {}", tail.trim()));
         }
-        transport(message)
+        match status {
+            Some(_) => transport(message),
+            None => Failure::Unresponsive(message),
+        }
     }
 }
 

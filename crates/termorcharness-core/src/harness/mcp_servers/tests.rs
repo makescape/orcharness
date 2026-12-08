@@ -17,6 +17,20 @@ impl Approver for Allow {
     }
 }
 
+/// The kernel finds the hint at the end of an MCP error by its exact text: the same
+/// in both crates, written in the kernel as a JSON string is (a valid Python literal).
+#[test]
+fn the_kernel_script_holds_the_sandbox_hint_of_the_hub() {
+    let line = format!(
+        "\nMCP_SANDBOX_HINT = {}\n",
+        serde_json::json!(termorcharness_mcp::SANDBOX_HINT)
+    );
+    assert!(
+        termorcharness_kernel::KERNEL_SOURCE.contains(&line),
+        "{line}"
+    );
+}
+
 fn runnable() -> bool {
     termorcharness_sandbox::backend().is_some() && termorcharness_kernel::find_python().is_some()
 }

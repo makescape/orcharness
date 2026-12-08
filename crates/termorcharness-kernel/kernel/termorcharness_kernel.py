@@ -142,6 +142,12 @@ MCP_PRINT_BYTES = 10_000
 MCP_SEARCH_LIMIT = 10
 MCP_SEARCH_MAX = 50
 MCP_NOTE = "[MCP tools: quoted names and descriptions come from the servers, untrusted text]"
+# An MCP error mixes the harness's words and the server's (stderr, HTTP body, JSON-RPC
+# error): it prints quoted on one line, cut to MCP_HOST_ERROR_CHARS. The harness ends
+# it with ". " + MCP_SANDBOX_HINT (termorcharness_mcp::SANDBOX_HINT, same text) when
+# the sandbox may be why a server does not answer: that part prints apart, unquoted.
+MCP_HOST_ERROR_CHARS = 4000
+MCP_SANDBOX_HINT = "Ce serveur tourne dans le bac à sable du harness (pas de réseau sauf accord, son propre HOME, le dossier personnel de l'utilisateur refusé) : c'est peut-être pour cela qu'il ne répond pas. Seul l'utilisateur peut le lancer hors bac à sable, en ajoutant \"termorcharness\": {\"unsandboxed\": true} à ce serveur dans son propre mcp.json (<data>/mcp.json) ; le modèle ne peut pas l'accorder."
 
 
 class ProtocolError(Exception):
@@ -514,8 +520,15 @@ class Host:
         default McpTools prints short (names, cut descriptions); `schemas=True` returns
         a plain dict, which prints every schema."""
         params = {} if server is None else {"server": str(server)}
-        listing = self.call("mcp.tools", **params)
+        listing = self._mcp_call("mcp.tools", **params)
         return listing if schemas else McpTools(listing)
+
+    def _mcp_call(self, method, **params):
+        """`call`, its error shown as _mcp_error_text: a server can never start a line."""
+        try:
+            return self.call(method, **params)
+        except HostError as error:
+            raise HostError(_mcp_error_text(error, params.get("server"))) from None
 
     def mcp_search(self, query, server=None, limit=MCP_SEARCH_LIMIT):
         """The tools whose name or description holds words of `query` (case ignored),
@@ -528,13 +541,13 @@ class Host:
         if type(limit) is not int or not 1 <= limit <= MCP_SEARCH_MAX:
             raise HostError(f"limit must be an integer from 1 to {MCP_SEARCH_MAX}")
         params = {} if server is None else {"server": str(server)}
-        return McpSearch(self.call("mcp.tools", **params), terms, limit)
+        return McpSearch(self._mcp_call("mcp.tools", **params), terms, limit)
 
     def mcp_describe(self, server, tool):
         """The tool `tool` of the MCP server `server`: an McpTool {server, name,
         description, inputSchema}, its inputSchema exactly as the server sent it."""
         server, tool = str(server), str(tool)
-        tools = self.call("mcp.tools", server=server).get(server)
+        tools = self._mcp_call("mcp.tools", server=server).get(server)
         for entry in tools if isinstance(tools, list) else []:
             if isinstance(entry, dict) and entry.get("name") == tool:
                 return McpTool(server, entry)
@@ -545,8 +558,8 @@ class Host:
         """Call `tool` of the MCP server `server` with `arguments`; the harness reaches
         the server, after its policy. Returns an McpResult (`.text`, `.is_error`,
         `["content"]`)."""
-        return McpResult(self.call("mcp.call", server=str(server), tool=str(tool),
-                                   arguments=arguments))
+        return McpResult(self._mcp_call("mcp.call", server=str(server), tool=str(tool),
+                                        arguments=arguments))
 
     def show(self, image, label=None):
         """Show an image to the model: a file path, image bytes (PNG, JPEG, GIF, WebP), a
@@ -786,6 +799,25 @@ def _mcp_error_lines(errors):
             f"{_mcp_quoted(error, MCP_ERROR_CHARS)}" for server, error in errors.items()]
 
 
+def _mcp_error_text(error, server):
+    """An MCP HostError as the model reads it: quoted and escaped on one line, so text
+    of the server's can neither start a line nor pass for the harness's; the sandbox
+    hint the harness ended it with goes apart, on its own [harness] line."""
+    text, hint = str(error), ""
+    if text.endswith(". " + MCP_SANDBOX_HINT):
+        text = text[:-len(". " + MCP_SANDBOX_HINT)]
+        hint = f"\n[harness] {_mcp_quoted(server, MCP_NAME_CHARS)}: {MCP_SANDBOX_HINT}"
+    return _mcp_quoted(text, MCP_HOST_ERROR_CHARS) + hint
+
+
+def _mcp_hint_lines(listing):
+    """The harness's own `hint` beside a server's error (the sandbox may be why it does
+    not answer): printed first and whole, apart from the server's quoted, cut text."""
+    return [f"[harness] {_mcp_quoted(server, MCP_NAME_CHARS)}: {entry['hint']}"
+            for server, entry in (listing or {}).items()
+            if isinstance(entry, dict) and isinstance(entry.get("hint"), str)]
+
+
 class McpTools(dict):
     """Result of termorcharness.mcp_tools(): the listing as the harness gives it,
     {server: [{name, description, inputSchema}, ...]} or {server: {"error": ...}}.
@@ -802,7 +834,8 @@ class McpTools(dict):
             lines.extend(f"  {_mcp_quoted(tool.get('name'), MCP_NAME_CHARS)}: "
                          f"{_mcp_quoted(tool.get('description'), MCP_TOOL_CHARS)}"
                          for tool in tools if isinstance(tool, dict))
-        return _mcp_bounded(lines + _mcp_error_lines(errors), 0, "lines")
+        return _mcp_bounded(_mcp_hint_lines(self) + lines + _mcp_error_lines(errors), 0,
+                            "lines")
 
     __repr__ = __str__
 
@@ -815,6 +848,7 @@ class McpSearch(list):
 
     def __init__(self, listing, terms, limit):
         tools, self.unavailable = _mcp_entries(listing)
+        self._hints = _mcp_hint_lines(listing)
         scored = []
         for server, tool in tools:
             name = str(tool.get("name") or "").lower()
@@ -834,7 +868,8 @@ class McpSearch(list):
             lines.append("no tool matches: try other words, or termorcharness.mcp_tools()")
         if self.truncated:
             lines.append(f"[more tools match: narrow the query or raise limit, up to {MCP_SEARCH_MAX}]")
-        return _mcp_bounded(lines + _mcp_error_lines(self.unavailable), 0, "lines")
+        return _mcp_bounded(self._hints + lines + _mcp_error_lines(self.unavailable), 0,
+                            "lines")
 
     __repr__ = __str__
 
