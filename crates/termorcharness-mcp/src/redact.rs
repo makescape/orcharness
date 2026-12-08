@@ -223,9 +223,167 @@ pub fn url(url: &str, secrets: &[String]) -> String {
     }
 }
 
+/// A character that can rewrite, hide or disguise what a line shows: C0 and C1 controls
+/// (line feed, carriage return, ESC…), the line and paragraph separators, bidi marks,
+/// embeddings, overrides and isolates, zero-width and invisible characters (space,
+/// joiners, word joiner, invisible operators, U+FEFF, soft hyphen, Hangul fillers),
+/// variation selectors and the tag block.
+fn hides(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}'
+                | '\u{034f}'
+                | '\u{061c}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{17b4}'
+                | '\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}'
+        )
+}
+
+/// A combining mark, Unicode's general category Mark (`\p{M}`, from the Unicode tables
+/// of the `regex` crate already in the workspace): a long run of them can cover a line.
+fn combining(c: char) -> bool {
+    static MARK: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^\p{M}$").expect("a valid pattern"));
+    !c.is_ascii() && MARK.is_match(c.encode_utf8(&mut [0; 4]))
+}
+
+/// Combining marks shown as they are on one character; the next ones are escaped.
+const COMBINING_RUN: usize = 2;
+
+/// `text` as a display or the journal shows text a project, a package or a server
+/// wrote: on one line, each character [`hides`] finds, and each combining mark past
+/// [`COMBINING_RUN`] in a row, written `\u{…}`, and a backslash written `\\`, so two
+/// different texts never show the same (a real U+200B and the six characters
+/// `\u{200b}` stay apart) and two keys never merge. Not idempotent, by design: a value
+/// is projected once, where it leaves for a display or the journal, after every
+/// masking (`harness::shown` in `termorcharness-core`), never again. Only for what is
+/// shown: what runs keeps its text as written.
+pub fn printable(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    let mut run = 0;
+    for c in text.chars() {
+        run = if combining(c) { run + 1 } else { 0 };
+        match c {
+            '\\' => shown.push_str("\\\\"),
+            _ if hides(c) || run > COMBINING_RUN => {
+                shown.push_str(&format!("\\u{{{:x}}}", c as u32))
+            }
+            _ => shown.push(c),
+        }
+    }
+    shown
+}
+
+/// [`printable`] on every string of `value`, object keys included (being injective, two
+/// keys never become one): the projection of a whole display or journal payload.
+pub fn printable_value(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => *text = printable(text),
+        Value::Array(items) => items.iter_mut().for_each(printable_value),
+        Value::Object(map) => {
+            let entries = std::mem::take(map);
+            for (key, mut item) in entries {
+                printable_value(&mut item);
+                map.insert(printable(&key), item);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every character that can rewrite or hide a line is shown escaped, a run of
+    /// combining marks is bounded, plain text and its accents are kept.
+    #[test]
+    fn printable_shows_what_could_hide_or_rewrite_a_line() {
+        let hidden = [
+            '\n',
+            '\r',
+            '\u{1b}',
+            '\u{85}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{202e}',
+            '\u{2066}',
+            '\u{200b}',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{2060}',
+            '\u{feff}',
+            '\u{ad}',
+            '\u{e0041}',
+            '\u{fe0f}',
+        ];
+        for c in hidden {
+            let shown = printable(&format!("a{c}b"));
+            assert_eq!(shown, format!("a\\u{{{:x}}}b", c as u32));
+        }
+        assert_eq!(printable("déjà vu : ./safe-mcp"), "déjà vu : ./safe-mcp");
+        assert_eq!(printable("e\u{301}"), "e\u{301}");
+        assert_eq!(
+            printable("a\u{301}\u{302}\u{303}\u{304}"),
+            "a\u{301}\u{302}\\u{303}\\u{304}"
+        );
+        let mut value = serde_json::json!({ "k\ney": ["x\u{202e}y", 1, { "z": "\r" }] });
+        printable_value(&mut value);
+        assert_eq!(
+            value,
+            serde_json::json!({ "k\\u{a}ey": ["x\\u{202e}y", 1, { "z": "\\u{d}" }] })
+        );
+    }
+
+    /// Two different texts never show the same: a real U+200B and the six characters
+    /// `\u{200b}`, as paths of two executables; as keys, both entries stay.
+    #[test]
+    fn printable_never_shows_two_texts_alike_nor_merges_two_keys() {
+        let (real, written) = ("./safe\u{200b}-mcp", "./safe\\u{200b}-mcp");
+        assert_eq!(printable(real), "./safe\\u{200b}-mcp");
+        assert_eq!(printable(written), "./safe\\\\u{200b}-mcp");
+        assert_eq!(printable("C:\\tools"), "C:\\\\tools");
+        let mut value = serde_json::json!({ real: 1, written: 2 });
+        printable_value(&mut value);
+        let keys: Vec<&String> = value.as_object().unwrap().keys().collect();
+        assert_eq!(keys.len(), 2, "{value}");
+        assert_eq!(value["./safe\\u{200b}-mcp"], 1);
+        assert_eq!(value["./safe\\\\u{200b}-mcp"], 2);
+    }
+
+    /// Every mark of Unicode's category Mark counts in a run, those a hand list missed
+    /// (U+05C4, U+0670, U+1CD0) included, alone or mixed with others.
+    #[test]
+    fn a_run_of_any_combining_marks_is_bounded() {
+        for mark in ['\u{5c4}', '\u{670}', '\u{1cd0}'] {
+            let run: String = std::iter::repeat_n(mark, 128).collect();
+            let shown = printable(&format!("a{run}"));
+            assert_eq!(shown.chars().filter(|c| *c == mark).count(), 2, "{mark:?}");
+            assert_eq!(shown.matches("\\u{").count(), 126, "{mark:?}");
+        }
+        let mixed = "a\u{301}\u{5c4}\u{670}\u{1cd0}\u{302}";
+        assert_eq!(printable(mixed), "a\u{301}\u{5c4}\\u{670}\\u{1cd0}\\u{302}");
+        assert_eq!(
+            printable("e\u{301}x\u{302}"),
+            "e\u{301}x\u{302}",
+            "a new letter starts a new run"
+        );
+    }
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()

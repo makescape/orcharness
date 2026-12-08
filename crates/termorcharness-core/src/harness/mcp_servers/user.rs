@@ -1,8 +1,10 @@
-//! The user's file, `mcp.json` in the data directory of the machine: the same
-//! `mcpServers` format as a project's `.mcp.json`. The window changes one server at
-//! a time; anything else in the file (another key, an unknown field of a server)
-//! is kept as written. Private to the user, written whole or not at all.
+//! The user's file, `mcp.json` in the data directory of the machine, in OpenCode's
+//! shape (owner decision, 08/12/2026): `{"mcp": {"timeout": {…}, "servers": {…}}}`,
+//! plain JSON ([`super::opencode`]). The window changes one server at a time; anything
+//! else in the file (another key, an unknown field of a server) is kept as written.
+//! Private to the user, written whole or not at all.
 use super::format::Entry;
+use super::opencode::{self, Document};
 use crate::harness::RulesFor;
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
@@ -28,45 +30,42 @@ pub fn read(data_dir: &Path) -> Result<Map<String, Value>, String> {
         }
         Ok(_) => std::fs::read(&file).map_err(|e| format!("{} : {e}", file.display()))?,
     };
+    let shown = |e: &dyn std::fmt::Display| format!("{} : {e}", file.display());
     match serde_json::from_slice::<Value>(&data) {
-        Ok(Value::Object(map)) => match map.get("mcpServers") {
-            None | Some(Value::Object(_)) => Ok(map),
-            Some(_) => Err(format!(
-                "{} : mcpServers n'est pas un objet",
-                file.display()
-            )),
-        },
-        Ok(_) => Err(format!("{} : un objet JSON est attendu", file.display())),
-        Err(e) => Err(format!(
-            "{} : {}",
-            file.display(),
-            super::format::json_error(&e)
+        // The shape before 08/12/2026: never read, and so never written over.
+        Ok(Value::Object(map)) if map.contains_key("mcpServers") => Err(shown(
+            &"mcpServers n'est plus lu : déplace ces serveurs sous mcp.servers, au format OpenCode",
         )),
+        Ok(Value::Object(map)) => {
+            opencode::document(&Value::Object(map.clone()), false).map_err(|e| shown(&e))?;
+            Ok(map)
+        }
+        Ok(_) => Err(shown(&"un objet JSON est attendu")),
+        Err(e) => Err(shown(&super::format::json_error(&e))),
     }
 }
 
-/// `mcpServers` of the file, in its order.
-pub fn servers(file: &Map<String, Value>) -> Vec<(String, Value)> {
-    match file.get("mcpServers") {
-        Some(Value::Object(servers)) => servers
-            .iter()
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect(),
-        _ => Vec::new(),
-    }
+/// The `mcp` section of the file, checked by [`read`].
+pub fn document(file: &Map<String, Value>) -> Document {
+    opencode::document(&Value::Object(file.clone()), false).unwrap_or_default()
 }
 
-/// Changes `mcpServers` with `change` and writes the file back, private to the user.
+/// Changes `mcp.servers` with `change` and writes the file back, private to the user.
 pub fn update(
     data_dir: &Path,
     change: impl FnOnce(&mut Map<String, Value>) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut file = read(data_dir)?;
-    let servers = file
-        .entry("mcpServers")
+    let mcp = file
+        .entry("mcp")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let servers = mcp
+        .as_object_mut()
+        .ok_or("mcp n'est pas un objet")?
+        .entry("servers")
         .or_insert_with(|| Value::Object(Map::new()));
     let Value::Object(servers) = servers else {
-        return Err("mcpServers n'est pas un objet".into());
+        return Err("mcp.servers n'est pas un objet".into());
     };
     change(servers)?;
     write(data_dir, &Value::Object(file)).map_err(|e| format!("{} : {e}", path(data_dir).display()))

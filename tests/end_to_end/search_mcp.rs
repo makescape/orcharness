@@ -937,7 +937,7 @@ fn guarded_mcp_server(token: &'static str) -> String {
 }
 
 /// DEV-ESC-64: a server written in the user's `mcp.json` reaches a task created
-/// after it, without restarting anything; its token comes from `${DB_TOKEN}`, never
+/// after it, without restarting anything; its token comes from `{env:DB_TOKEN}`, never
 /// lands in the journal, and `mcp.call` still takes its card.
 #[test]
 fn a_server_of_the_user_file_is_called_through_a_card_and_its_secret_stays_out() {
@@ -956,10 +956,11 @@ fn a_server_of_the_user_file_is_called_through_a_card_and_its_secret_stays_out()
     ));
     let harness = Harness::open(config, approver.clone(), Arc::new(Collect::default())).unwrap();
     // Written while the harness runs, as « Réglages → MCP » or an editor would.
-    let declared = json!({ "mcpServers": { "db": {
+    let declared = json!({ "mcp": { "servers": { "db": {
+        "type": "remote",
         "url": guarded_mcp_server(TOKEN),
-        "headers": { "Authorization": "Bearer ${DB_TOKEN}" },
-    } } });
+        "headers": { "Authorization": "Bearer {env:DB_TOKEN}" },
+    } } } });
     std::fs::write(data.join("mcp.json"), declared.to_string()).unwrap();
     let mut task = harness.create_task(&repo, "mcp-64", "HEAD").unwrap();
     assert!(harness.attach_mcp(&mut task).unwrap());

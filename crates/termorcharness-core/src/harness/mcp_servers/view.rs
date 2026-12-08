@@ -1,10 +1,13 @@
 //! What the window reads of the servers, and where `${VAR}` takes its values.
 use super::super::trust::TrustState;
-use super::format::Entry;
+use super::format::{Entry, Kind};
+use super::opencode::Timeout;
 use super::DESCRIPTION_LIMIT;
+use crate::harness::shown;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+use termorcharness_mcp::Protocol;
 
 /// Values for `${VAR}`: the machine's, or fixed ones (tests). Never printed.
 #[derive(Clone, Default)]
@@ -53,20 +56,62 @@ impl McpVariables {
 #[serde(rename_all = "camelCase")]
 pub struct McpServerView {
     pub name: String,
-    /// `user` (the user's `mcp.json`), or the project's file that declares it.
+    /// `user` (the user's `mcp.json`), `opencode` (OpenCode's own file), or the
+    /// project's file that declares it.
     pub source: String,
+    /// The file of a `user` or `opencode` server, whole; a project's is its `source`.
+    pub file: Option<String>,
     /// `stdio`, `http` or `sse`; empty when the declaration does not read.
     pub transport: String,
     /// The command or the URL, as written, anything like a secret masked.
     pub target: String,
-    /// Turned off in the user's file.
+    /// Turned off in its file.
     pub disabled: bool,
     pub headers: Vec<String>,
     pub env: Vec<String>,
     /// Variables it reads, and those this machine lacks (without a default).
     pub variables: Vec<String>,
     pub missing: Vec<String>,
+    /// A local server's `cwd`, as written.
+    pub cwd: Option<String>,
+    /// Its bounds in milliseconds: its own over the global `mcp.timeout` over the defaults.
+    pub timeout: Option<McpTimeoutView>,
+    /// Carried for later steps, as declared; `oauth` with `client_secret` as `***`.
+    pub codemode: Option<bool>,
+    pub protocol: Option<Protocol>,
+    pub oauth: Option<Value>,
     /// A declaration that does not read: never reached.
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct McpTimeoutView {
+    pub startup: u64,
+    pub catalog: u64,
+    pub execution: u64,
+}
+
+impl McpTimeoutView {
+    pub(super) fn of(timeout: Timeout) -> Self {
+        let bounds = timeout
+            .phases()
+            .over(termorcharness_mcp::Timeouts::default());
+        let ms = |bound: std::time::Duration| bound.as_millis() as u64;
+        Self {
+            startup: ms(bounds.startup),
+            catalog: ms(bounds.catalog),
+            execution: ms(bounds.execution),
+        }
+    }
+}
+
+/// One of OpenCode's global files, as read for the window.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpFileView {
+    pub file: String,
+    pub present: bool,
+    /// It does not read: none of its servers is loaded.
     pub error: Option<String>,
 }
 
@@ -94,9 +139,15 @@ pub struct ProjectMcpServer {
 pub struct McpSettings {
     /// The user's file, where the window writes.
     pub file: String,
+    /// OpenCode's global servers, then the user's file's, one per name: the one a task
+    /// and the probe reach, a shadowed one left out.
     pub servers: Vec<McpServerView>,
     /// The file does not read: nothing of it is loaded, nothing is written over it.
     pub error: Option<String>,
+    /// OpenCode's global files, read for their servers, never written.
+    pub opencode: Vec<McpFileView>,
+    /// The global bounds (`mcp.timeout` of those files merged) over the defaults.
+    pub timeout: McpTimeoutView,
     pub projects: Vec<ProjectMcpServers>,
 }
 
@@ -110,50 +161,96 @@ pub struct McpTool {
 #[derive(Debug, Clone, Serialize)]
 pub struct McpProbe {
     pub name: String,
+    /// `user` or `opencode`, and its file.
+    pub source: String,
+    pub file: Option<String>,
     pub tools: Vec<McpTool>,
     pub error: Option<String>,
 }
 
+/// `read`, a server as declared in `source` (`file`) or why it does not read; `global`
+/// the bounds its own go over.
 pub(super) fn view(
     name: &str,
     source: &str,
-    server: &Value,
+    file: Option<&str>,
+    read: Result<&Entry, &str>,
     found: &HashMap<String, String>,
+    global: Timeout,
 ) -> McpServerView {
     let mut view = McpServerView {
         name: name.to_owned(),
         source: source.to_owned(),
+        file: file.map(str::to_owned),
         transport: String::new(),
         target: String::new(),
-        disabled: server.get("disabled").and_then(Value::as_bool) == Some(true),
+        disabled: false,
         headers: Vec::new(),
         env: Vec::new(),
         variables: Vec::new(),
         missing: Vec::new(),
+        cwd: None,
+        timeout: None,
+        codemode: None,
+        protocol: None,
+        oauth: None,
         error: None,
     };
-    match Entry::parse(name, server) {
+    match read {
         Ok(entry) => {
             let (transport, target) = entry.view();
             view.transport = transport.to_owned();
             view.target = target;
+            view.disabled = entry.disabled;
             view.headers = entry.header_names();
             view.env = entry.env_names();
             view.variables = entry.variables();
             view.missing = entry.missing(found);
+            if let Kind::Stdio { cwd, .. } = &entry.kind {
+                view.cwd = cwd.clone();
+            }
+            view.timeout = Some(McpTimeoutView::of(global.then(entry.timeout)));
+            view.codemode = entry.codemode;
+            view.protocol = entry.protocol;
+            view.oauth = entry
+                .oauth
+                .as_ref()
+                .map(|oauth| termorcharness_mcp::oauth_view(oauth, &[]));
         }
-        Err(error) => view.error = Some(error),
+        Err(error) => view.error = Some(error.to_owned()),
     }
-    view
+    view.shown()
 }
 
-pub(super) fn variables_of<'a>(
-    servers: impl Iterator<Item = (&'a String, &'a Value)>,
-) -> Vec<String> {
-    let mut names: Vec<String> = servers
-        .filter_map(|(name, server)| Entry::parse(name, server).ok())
-        .flat_map(|entry| entry.variables())
-        .collect();
+impl McpServerView {
+    /// Every string a file wrote masked then escaped, once ([`shown::text`]): one line
+    /// each, nothing hidden.
+    fn shown(mut self) -> Self {
+        let all = |texts: &mut Vec<String>| texts.iter_mut().for_each(|t| *t = shown::text(t));
+        // Its name is the identifier a client sends back: kept as it is when valid.
+        self.name = shown::identifier(&self.name);
+        for text in [&mut self.source, &mut self.target] {
+            *text = shown::text(text);
+        }
+        for text in [&mut self.file, &mut self.cwd, &mut self.error]
+            .into_iter()
+            .flatten()
+        {
+            *text = shown::text(text);
+        }
+        all(&mut self.headers);
+        all(&mut self.env);
+        all(&mut self.variables);
+        all(&mut self.missing);
+        if let Some(oauth) = &mut self.oauth {
+            shown::value(oauth, None);
+        }
+        self
+    }
+}
+
+pub(super) fn variables_of<'a>(entries: impl Iterator<Item = &'a Entry>) -> Vec<String> {
+    let mut names: Vec<String> = entries.flat_map(Entry::variables).collect();
     names.sort();
     names.dedup();
     names
@@ -166,8 +263,9 @@ pub(super) fn tool(tool: &Value) -> McpTool {
         Some((end, _)) => format!("{}…", &description[..end]),
         None => description.to_owned(),
     };
+    // A server wrote both: shown on one line, nothing hidden.
     McpTool {
-        name: text("name").to_owned(),
-        description,
+        name: shown::text(text("name")),
+        description: shown::text(&description),
     }
 }

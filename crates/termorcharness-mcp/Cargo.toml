@@ -11,6 +11,9 @@ rustls.workspace = true
 rustls-platform-verifier.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Unicode's general category Mark (`\p{M}`) for `redact::printable`: already a workspace
+# dependency, no new crate.
+regex.workspace = true
 
 # Stops the whole process group of a stdio server.
 [target.'cfg(unix)'.dependencies]

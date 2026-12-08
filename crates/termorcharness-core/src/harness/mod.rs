@@ -80,6 +80,7 @@ mod secret_broker;
 mod secret_watch;
 mod secrets;
 mod session_metadata;
+mod shown;
 mod sink;
 mod steering;
 pub use steering::Steering;
@@ -113,8 +114,8 @@ pub use fs::{
 };
 pub use goal::{GoalAction, GoalLimits, GoalMessage, GoalSpec, GoalState, GoalStatus, GoalStep};
 pub use mcp_servers::{
-    native_mcp_files, McpProbe, McpServerView, McpSettings, McpTool, McpVariables, NativeMcp,
-    ProjectMcpServer, ProjectMcpServers,
+    native_mcp_files, opencode_mcp_files, McpFileView, McpProbe, McpServerView, McpSettings,
+    McpTool, McpVariables, NativeMcp, ProjectMcpServer, ProjectMcpServers,
 };
 pub use places::{EnginePlaces, QueuedTurn};
 #[cfg(feature = "orchestration")]

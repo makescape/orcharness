@@ -16,8 +16,9 @@ pub(crate) use declare::{mcp_server_digest, sha256};
 pub use declare::{Declaration, DeclarationKind, Declarations, Skipped as SkippedDeclaration};
 pub use store::TrustRecord;
 
-use super::{placement, Harness, HarnessError, Task};
+use super::{placement, shown, Harness, HarnessError, Task};
 use crate::permissions::{Card, Decision, RequestKind};
+use crate::secret_values::SecretValues;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -75,6 +76,30 @@ pub struct ProjectTrust {
     pub decided_at_ms: Option<i64>,
     /// The project's folder is still there.
     pub present: bool,
+}
+
+impl ProjectTrust {
+    /// As the window shows it: what the project declares escaped ([`Declarations::shown`]),
+    /// the project's own folder as it is (`harness_distrust_project` names it back), the
+    /// digests a decision names unchanged.
+    pub fn shown(self) -> Self {
+        let declarations = Declarations {
+            items: self.declarations,
+            skipped: self.skipped,
+        }
+        .shown();
+        let trusted = Declarations {
+            items: self.trusted,
+            skipped: Vec::new(),
+        }
+        .shown();
+        Self {
+            declarations: declarations.items,
+            skipped: declarations.skipped,
+            trusted: trusted.items,
+            ..self
+        }
+    }
 }
 
 /// The project a task belongs to: the repository whose `.git` its worktree shares,
@@ -138,11 +163,9 @@ impl Harness {
             &found,
             record.as_ref(),
         );
-        if let Some(values) = self.secret_values(&task.id) {
-            values.sanitize_value(&mut card.input);
-        } else {
-            termorcharness_store::redact::redact_value(&mut card.input);
-        }
+        // Masked on the text as written, then on one line, nothing hidden: once.
+        let values = self.secret_values(&task.id);
+        shown::value(&mut card.input, values.as_deref());
         // On disk before anyone can answer it, as a permission card.
         let asked = serde_json::to_value(&card).unwrap_or(Value::Null);
         self.record(&task.id, None, "project.trust_asked", asked)?;
@@ -154,7 +177,10 @@ impl Harness {
                     &task.id,
                     None,
                     "project.trusted",
-                    json!({ "project": project, "cardId": card.id, "declarations": found.items }),
+                    shown_payload(
+                        json!({ "project": project, "cardId": card.id, "declarations": found.items }),
+                        values.as_deref(),
+                    ),
                 )?;
                 task.system_ready = task.system.is_some();
                 Ok(Settled::Trusted)
@@ -165,7 +191,10 @@ impl Harness {
                     &task.id,
                     None,
                     "project.trust_declined",
-                    json!({ "project": project, "cardId": card.id, "reason": reason, "declarations": found.items }),
+                    shown_payload(
+                        json!({ "project": project, "cardId": card.id, "reason": reason, "declarations": found.items }),
+                        values.as_deref(),
+                    ),
                 )?;
                 settle_declined(task)
             }
@@ -201,8 +230,13 @@ impl Harness {
     }
 
     /// The trust of the project a session on `folder` would belong to, its declarations
-    /// read in the project's folder.
+    /// read in the project's folder, as the window shows them ([`ProjectTrust::shown`]).
     pub fn project_trust(&self, folder: &Path) -> Result<ProjectTrust, HarnessError> {
+        self.project_trust_read(folder).map(ProjectTrust::shown)
+    }
+
+    /// [`Harness::project_trust`] as read, names and files as written: for a loader.
+    pub(super) fn project_trust_read(&self, folder: &Path) -> Result<ProjectTrust, HarnessError> {
         let project = self.project_of_folder(folder)?;
         let record = store::read(&self.config.data_dir, &project)?;
         let dir = session_dir(&project, folder);
@@ -227,10 +261,13 @@ impl Harness {
             ));
         }
         self.keep_trust(&project, &found)?;
-        let payload = json!({ "project": project, "declarations": found.items });
+        let payload = shown_payload(
+            json!({ "project": project, "declarations": found.items }),
+            None,
+        );
         self.journal.append("", None, "project.trusted", payload)?;
         let record = store::read(&self.config.data_dir, &project)?;
-        Ok(view(project, record, &dir))
+        Ok(view(project, record, &dir).shown())
     }
 
     /// Forgets the decision for `project`, as listed: its sessions are asked again at
@@ -254,8 +291,18 @@ impl Harness {
         Ok(removed)
     }
 
-    /// Every decision kept, newest first, each with what its project declares now.
+    /// Every decision kept, newest first, each with what its project declares now, as
+    /// the window shows them ([`ProjectTrust::shown`]).
     pub fn trusted_projects(&self) -> Result<Vec<ProjectTrust>, HarnessError> {
+        Ok(self
+            .trusted_projects_read()?
+            .into_iter()
+            .map(ProjectTrust::shown)
+            .collect())
+    }
+
+    /// [`Harness::trusted_projects`] as read, names and files as written: for a loader.
+    pub(super) fn trusted_projects_read(&self) -> Result<Vec<ProjectTrust>, HarnessError> {
         Ok(store::list(&self.config.data_dir)?
             .into_iter()
             .map(|record| view(record.project.clone(), Some(record), ""))
@@ -374,6 +421,7 @@ fn trust_card(
         kind: RequestKind::Trust,
         name: "project".into(),
         summary: format!("Charger ce que déclare ce projet : {what}"),
+        // As written: `settle_trust` masks then escapes it ([`shown::value`]), once.
         input: json!({
             "project": project, "declarations": found.items, "skipped": found.skipped,
             "changed": record.is_some(), "new": new,
@@ -381,6 +429,14 @@ fn trust_card(
         groupable: false,
         taint: None,
     }
+}
+
+/// `payload` as the card, the journal and the window show it: every string a project
+/// or a package wrote masked with `values`, then escaped ([`shown::value`]); the
+/// declarations themselves unchanged.
+fn shown_payload(mut payload: Value, values: Option<&SecretValues>) -> Value {
+    shown::value(&mut payload, values);
+    payload
 }
 
 /// The folder `folder` relative to its project, as a session there reads it.

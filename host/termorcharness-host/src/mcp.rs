@@ -1,6 +1,6 @@
 //! « Réglages → MCP » (DEV-ESC-64): the user's servers of this machine, kept by
-//! `termorcharness-core` in `mcp.json` of its data directory, and those its projects declare,
-//! read only with their trust. Nothing here gives a server to an engine: a session
+//! `termorcharness-core` in `mcp.json` of its data directory (OpenCode's shape) or read
+//! from OpenCode's own files, and those its projects declare, read only with their trust. Nothing here gives a server to an engine: a session
 //! reaches them from its kernel by `termorcharness.mcp`, a card per call.
 use crate::HarnessHost;
 use serde_json::Value;
@@ -9,7 +9,7 @@ use termorcharness_core::harness::{McpProbe, McpSettings};
 
 /// Projects the window names (its recent folders), at most this many.
 pub const MAX_FOLDERS: usize = 64;
-/// The JSON of one server, as a client of the common format writes it.
+/// The JSON of one server, as one of OpenCode's `mcp.servers`.
 const MAX_CONFIG: usize = 64 * 1024;
 
 /// A server's name, checked at the border like the harness does.
@@ -22,7 +22,7 @@ pub fn server_name(value: &str) -> Result<String, String> {
     }
 }
 
-/// One server of `mcpServers`: an object of reasonable size.
+/// One server of `mcp.servers`: an object of reasonable size.
 pub fn server_config(value: Value) -> Result<Value, String> {
     let size = serde_json::to_vec(&value).map_or(usize::MAX, |v| v.len());
     if !value.is_object() || size > MAX_CONFIG {
@@ -68,7 +68,7 @@ impl HarnessHost {
             .map_err(|e| e.to_string())
     }
 
-    /// Reaches the server outside any task (its sandbox, its variables) for its tools.
+    /// Reaches the server outside any task (its variables, its bounds) for its tools.
     pub fn probe_mcp_server(&self, name: &str) -> Result<McpProbe, String> {
         let harness = &self.ready_ref()?.harness;
         harness.probe_mcp_server(name).map_err(|e| e.to_string())
