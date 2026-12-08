@@ -168,6 +168,9 @@ pub const METHODS: &[Method] = &[
     works("harness_mcp_login_paste"),
     reads("harness_mcp_login_cancel"),
     works("harness_mcp_logout"),
+    // A task's prompts (issue #146), listed or one fetched: either may start a server.
+    works("harness_mcp_prompts"),
+    works("harness_mcp_prompt"),
     // Updates an engine's program on the machine (DEV-ESC-82).
     works("harness_engine_update"),
     // Places of the engines of the machine; writing a limit frees places (DEV-ESC-45).
@@ -318,6 +321,8 @@ mod tests {
             "harness_mcp_login",
             "harness_mcp_login_paste",
             "harness_mcp_logout",
+            "harness_mcp_prompts",
+            "harness_mcp_prompt",
             "harness_set_engine_limit",
             // The modules (13/11/2026): everything of them that writes.
             "harness_flag_set",

@@ -109,6 +109,55 @@ pub struct McpLogin {
     pub state: McpLoginState,
 }
 
+/// `harness_mcp_prompt`: one prompt of a server of an open task (`server` and `name` as
+/// `harness_mcp_prompts` lists them), with its arguments by name; an optional one left
+/// out is not sent.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpPromptCall {
+    pub task_id: String,
+    pub server: String,
+    pub name: String,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub arguments: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// One argument of a prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct McpPromptArgument {
+    pub name: String,
+    pub description: Option<String>,
+    pub required: bool,
+}
+
+/// One prompt of a server of a task (`harness_mcp_prompts`, which answers a list of
+/// them). What the server wrote comes masked and on one line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct McpPrompt {
+    pub server: String,
+    pub name: String,
+    /// OpenCode's command name, `server:prompt`, each part's characters other than ASCII
+    /// letters, digits, `_` and `-` turned into `_`.
+    pub command: String,
+    pub description: Option<String>,
+    pub arguments: Vec<McpPromptArgument>,
+}
+
+/// `harness_mcp_prompt`: the prompt's messages joined, text parts and embedded text
+/// resources only, to send as the user's message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct McpPromptText {
+    pub text: String,
+}
+
 /// `harness_mcp_logout`: whether a credential was stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]

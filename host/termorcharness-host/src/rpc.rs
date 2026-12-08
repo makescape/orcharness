@@ -1045,6 +1045,28 @@ fn mcp_task(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             let call: McpLoginRef = args(params)?;
             json(host.mcp_login_cancel(call.login)?)
         }
+        "harness_mcp_prompts" => {
+            let call: McpTaskServers = args(params)?;
+            json(host.mcp_prompts(&task_id(&call.task_id)?)?)
+        }
+        "harness_mcp_prompt" => {
+            let call: termorcharness_rpc::mcp::McpPromptCall = args(params)?;
+            let arguments = call.arguments.unwrap_or_default();
+            let bounded = |text: &str| text.len() <= 64 * 1024 && !text.contains('\0');
+            if !bounded(&call.name) || !arguments.iter().all(|(k, v)| bounded(k) && bounded(v)) {
+                return Err(
+                    "nom ou argument de prompt invalide (64 Kio au plus, sans caractère nul)"
+                        .into(),
+                );
+            }
+            let ask = crate::session::McpPromptAsk {
+                server: crate::mcp::server_name(&call.server)?,
+                name: call.name,
+                arguments,
+            };
+            let text = host.mcp_prompt(&task_id(&call.task_id)?, ask)?;
+            json(termorcharness_rpc::mcp::McpPromptText { text })
+        }
         other => Err(format!("méthode inconnue : {other}")),
     }
 }
@@ -1376,7 +1398,9 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_mcp_login_status"
         | "harness_mcp_login_paste"
         | "harness_mcp_login_cancel"
-        | "harness_mcp_logout" => mcp(host, method, params),
+        | "harness_mcp_logout"
+        | "harness_mcp_prompts"
+        | "harness_mcp_prompt" => mcp(host, method, params),
         // Updates an engine's program with the tool that installed it (DEV-ESC-82): on an
         // SSH machine and in `termorcharnessd` too, so that a window or a phone triggers it remotely.
         "harness_engine_update" => crate::maintenance::rpc(host, method, params),
@@ -1945,6 +1969,152 @@ mod tests {
                 works,
                 "{method}"
             );
+        }
+    }
+
+    /// A streamable HTTP server that announces prompts: `review code` takes a required
+    /// `topic` and an optional `style`; its text names the arguments it got.
+    fn prompt_mcp_server() -> u16 {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { break };
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let (mut line, mut length) = (String::new(), 0);
+                reader.read_line(&mut line).unwrap();
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let message: Value = serde_json::from_slice(&body).unwrap();
+                let Some(id) = message.get("id") else {
+                    let _ = write!(socket, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n");
+                    continue;
+                };
+                let arguments = &message["params"]["arguments"];
+                let result = match message["method"].as_str() {
+                    Some("prompts/list") => json!({ "prompts": [{
+                        "name": "review code", "description": "Review\u{1b}[2J code",
+                        "arguments": [
+                            { "name": "topic", "description": "What to review", "required": true },
+                            { "name": "style" } ] }] }),
+                    Some("prompts/get") => json!({ "messages": [
+                        { "role": "user", "content": { "type": "text",
+                            "text": format!("review {} {}", arguments["topic"], arguments["style"]) } },
+                        { "role": "user", "content": { "type": "image", "data": "AA==", "mimeType": "image/png" } }] }),
+                    Some("tools/list") => json!({ "tools": [] }),
+                    _ => {
+                        json!({ "protocolVersion": "2025-03-26", "capabilities": { "prompts": {} } })
+                    }
+                };
+                let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
+                let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}", reply.len());
+            }
+        });
+        port
+    }
+
+    /// An open task's prompts by their RPC names (issue #146): listed with OpenCode's
+    /// command name and their arguments, what the server wrote on one line; one fetched
+    /// with its required argument alone (the optional one not sent), then with both; a
+    /// missing required argument refused before the server is asked. Both start work.
+    #[test]
+    fn mcp_prompts_are_listed_and_fetched_by_their_rpc_names() {
+        use crate::attachments::Turn;
+        use crate::engines::{self, AccountId};
+        if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+            return;
+        }
+        if termorcharness_kernel::find_python().is_none() {
+            termorcharness_sandbox::testing::skip(
+                "l’agent scripté est un script Python 3, introuvable ici",
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        engines::unsandboxed(&data);
+        let host = HarnessHost::open(data);
+        let url = format!("http://127.0.0.1:{}/mcp", prompt_mcp_server());
+        let config = json!({ "type": "remote", "url": url });
+        dispatch(
+            &host,
+            "harness_mcp_add",
+            json!({ "name": "docs", "config": config }),
+        )
+        .unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let task = "desk-prompts-1";
+        let turn = Turn {
+            runtime: None,
+            review: None,
+            request_review: false,
+            consigne: "Bonjour".into(),
+            attachments: Vec::new(),
+            images: Vec::new(),
+            model: None,
+            permission_mode: None,
+        };
+        host.start(
+            task.into(),
+            &repo,
+            engines::scripted("text", &dir.path().join("agent.log")),
+            AccountId::default(),
+            None,
+            crate::workspace::Placement::Folder,
+            Default::default(),
+            turn,
+            false,
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while host.sessions().unwrap()[task].view().state != crate::hub::TaskState::Idle {
+            assert!(std::time::Instant::now() < deadline, "le tour ne finit pas");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let listed = dispatch(&host, "harness_mcp_prompts", json!({ "taskId": task })).unwrap();
+        assert_eq!(
+            listed,
+            json!([{ "server": "docs", "name": "review code", "command": "docs:review_code",
+                "description": "Review\\u{1b}[2J code",
+                "arguments": [
+                    { "name": "topic", "description": "What to review", "required": true },
+                    { "name": "style", "description": null, "required": false } ] }])
+        );
+        let get = |arguments: Value| {
+            dispatch(
+                &host,
+                "harness_mcp_prompt",
+                json!({ "taskId": task, "server": "docs", "name": "review code", "arguments": arguments }),
+            )
+        };
+        assert_eq!(
+            get(json!({ "topic": "rust" })).unwrap(),
+            json!({ "text": "review \"rust\" null" })
+        );
+        assert_eq!(
+            get(json!({ "topic": "rust", "style": "short" })).unwrap(),
+            json!({ "text": "review \"rust\" \"short\"" })
+        );
+        let refused = get(json!({ "style": "short" })).unwrap_err();
+        assert!(
+            refused.contains("/docs:review_code attend topic"),
+            "{refused}"
+        );
+        assert!(refused.contains("<topic> [style]"), "{refused}");
+        for method in ["harness_mcp_prompts", "harness_mcp_prompt"] {
+            assert!(crate::daemon::STARTS_WORK.contains(&method), "{method}");
         }
     }
 
