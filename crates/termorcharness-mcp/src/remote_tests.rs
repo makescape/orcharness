@@ -1797,3 +1797,96 @@ fn a_secret_equal_to_an_error_code_is_masked() {
         assert!(!shown.contains("access_denied"), "{shown}");
     }
 }
+
+// ---------- declared Host ----------
+
+/// The `Host` of a server declared by address behind a reverse proxy.
+const VIRTUAL_HOST: &str = "opentrack.pulseview.app";
+
+fn with_host(server: ServerSpec) -> ServerSpec {
+    server
+        .with_headers(vec![("Host".into(), VIRTUAL_HOST.into())])
+        .unwrap()
+}
+
+/// The `Host` values of one request.
+fn hosts(req: &Req) -> Vec<&str> {
+    req.headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case("host"))
+        .map(|(_, v)| v.as_str())
+        .collect()
+}
+
+/// A server that negotiates 2026-07-28 gets the declared `Host`, once, on the probe and
+/// on the modern listing and call after it.
+#[test]
+fn a_declared_host_goes_with_every_2026_07_28_request() {
+    let (port, log) = serve(|_, req| match req.rpc().as_str() {
+        "server/discover" => rpc_result(
+            req,
+            json!({ "supportedVersions": ["2026-07-28"], "capabilities": { "tools": {} }, "resultType": "complete" }),
+        ),
+        "tools/list" => rpc_result(
+            req,
+            json!({ "resultType": "complete", "tools": [{ "name": "t", "inputSchema": { "type": "object" } }] }),
+        ),
+        "tools/call" => rpc_result(
+            req,
+            json!({ "resultType": "complete", "content": [{ "type": "text", "text": "ok" }] }),
+        ),
+        _ => status(400),
+    });
+    let mut hub = quick_hub(vec![with_host(spec("m", port))]);
+    hub.tools(None, &|| false).unwrap();
+    hub.call("m", "t", json!({}), &|| false).unwrap();
+    assert_eq!(rpcs(&log), ["server/discover", "tools/list", "tools/call"]);
+    for req in log.lock().unwrap().iter() {
+        assert_eq!(req.header("mcp-protocol-version"), Some("2026-07-28"));
+        assert_eq!(hosts(req), [VIRTUAL_HOST], "{}", req.rpc());
+    }
+}
+
+/// In a login, the probe that reads the challenge goes to the server's URL with the
+/// declared `Host`, as OpenCode sends it; discovery, registration and the token
+/// exchange keep the `Host` of their own URL. The connection after it carries it again.
+#[test]
+fn a_declared_host_goes_with_the_challenge_probe_only_in_a_login() {
+    let (port, log) = protected(As::default(), Arc::default());
+    let store = Arc::new(Memory::default());
+    let server = with_host(spec("docs", port));
+    let (login, _) = Login::start(
+        &server,
+        store.clone(),
+        Tls::default(),
+        LoginOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(browse(&login, None), "HTTP/1.1 200 OK");
+    assert_eq!(wait_done(&login), LoginState::Done);
+    let mut hub = quick_hub(vec![server]).with_credentials(store);
+    hub.tools(Some("docs"), &|| false).unwrap();
+    let derived = format!("127.0.0.1:{port}");
+    let log = log.lock().unwrap();
+    for path in [
+        "/.well-known/oauth-protected-resource/mcp",
+        "/.well-known/oauth-authorization-server/as",
+        "/as/register",
+        "/as/token",
+    ] {
+        assert!(log.iter().any(|r| r.path() == path), "{path}");
+    }
+    let probe = log
+        .iter()
+        .position(|r| r.path() == "/mcp")
+        .expect("challenge probe");
+    let first_oauth = log.iter().position(|r| r.path() != "/mcp").unwrap();
+    assert!(probe < first_oauth, "the probe comes first");
+    for req in log.iter() {
+        let expected = match req.path() {
+            "/mcp" => VIRTUAL_HOST,
+            _ => derived.as_str(),
+        };
+        assert_eq!(hosts(req), [expected], "{}", req.path());
+    }
+}
