@@ -808,6 +808,21 @@ class McpCatalog:
     def __getitem__(self, name):
         return McpServer(self._host, str(name))
 
+    # Without these, Python iterates through __getitem__(0), (1), ... which never ends
+    # (issue #143). The names are those print(tools) shows, out-of-reach servers included.
+    def _names(self):
+        tools, errors = _mcp_entries(self._host._mcp_call("mcp.tools"))
+        return sorted({server for server, _ in tools} | set(errors))
+
+    def __iter__(self):
+        return iter(self._names())
+
+    def __len__(self):
+        return len(self._names())
+
+    def __contains__(self, name):
+        return name in self._names()
+
     def search(self, query="", server=None, limit=MCP_SEARCH_LIMIT, offset=0):
         """The tools whose name or description holds words of `query` (case ignored),
         best first, then by server and name; an exact path (`tools.gh.search_issues` or
@@ -868,6 +883,21 @@ class McpServer:
 
     def __getitem__(self, name):
         return McpTool(self._host, self._server, str(name))
+
+    # Its tool names, in the order print(tools.<server>) shows them; a server out of
+    # reach raises the same quoted error as printing it.
+    def _names(self):
+        tools, _ = _mcp_entries(self._host._mcp_call("mcp.tools", server=self._server))
+        return [tool.get("name") for _, tool in tools]
+
+    def __iter__(self):
+        return iter(self._names())
+
+    def __len__(self):
+        return len(self._names())
+
+    def __contains__(self, name):
+        return name in self._names()
 
     def __repr__(self):
         listing = self._host._mcp_call("mcp.tools", server=self._server)

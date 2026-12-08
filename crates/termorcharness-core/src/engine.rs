@@ -182,7 +182,8 @@ identity's declared hosts are reachable, and each call waits for a human's appro
 pub(crate) const MCP_INSTRUCTIONS: &str = "MCP servers are attached to this task. Their tools are called from \
 `run_code` through `tools`, as Python: `tools.<server>.<tool>(**arguments)`, or with brackets for a name that is not \
 an identifier, exactly as written: `tools[\"my-server\"][\"my-tool\"](...)`; a single dict also works as the \
-arguments. `print(tools)` gives the catalog: each server with its tool count, no tool shown. Before calling a tool, \
+arguments. `print(tools)` gives the catalog: each server with its tool count, no tool shown; `sorted(tools)` gives the server names and \
+`list(tools.<server>)` its tool names. Before calling a tool, \
 find it with `tools.search(query)`, which returns matching tools with their exact `path` and `inputSchema` \
 (`tools.search(query, server=None, limit=10, offset=0)`; an exact path finds that tool alone). Do not guess tool \
 names. Printing `tools.<server>` lists its tools; printing `tools.<server>.<tool>` gives its description and input \
