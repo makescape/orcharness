@@ -69,20 +69,21 @@ fn note(seen: &Seen, values: &[&str]) {
     }
 }
 
-/// Refreshes under way, by vault reference: one at a time per credential in this
-/// process, so a rotated refresh token is never spent twice.
-static REFRESHING: Mutex<std::collections::BTreeSet<String>> =
+/// Credentials being changed, by vault reference: a refresh, a login's completion and a
+/// logout of one credential take turns in this process, so a rotated refresh token is
+/// never spent twice and a refresh never undoes a logout or a login made meanwhile.
+static CHANGING: Mutex<std::collections::BTreeSet<String>> =
     Mutex::new(std::collections::BTreeSet::new());
 
-/// The right to refresh one credential, held until dropped.
-struct Refreshing(String);
+/// The right to change one credential, held until dropped.
+struct Turn(String);
 
-impl Refreshing {
+impl Turn {
     /// Waits its turn within `wait`: a stop or the phase's deadline ends the wait.
     fn take(reference: &str, wait: Wait) -> Result<Self, Failure> {
         loop {
             {
-                let mut busy = REFRESHING.lock().unwrap_or_else(|e| e.into_inner());
+                let mut busy = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
                 if busy.insert(reference.to_owned()) {
                     return Ok(Self(reference.to_owned()));
                 }
@@ -92,9 +93,9 @@ impl Refreshing {
     }
 }
 
-impl Drop for Refreshing {
+impl Drop for Turn {
     fn drop(&mut self) {
-        REFRESHING
+        CHANGING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.0);
@@ -153,9 +154,10 @@ impl Authority {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Client {
     client_id: String,
-    /// The authorization server it was registered with: never shown to another one.
+    /// The authority it was registered with (issuer, token endpoint origin, configured
+    /// metadata document): its id and secret are never shown to another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    issuer: Option<String>,
+    authority: Option<Authority>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_secret: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -165,7 +167,7 @@ struct Client {
 }
 
 /// A server's credential as the store keeps it, one JSON value.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Stored {
     server_url: String,
     access: String,
@@ -639,13 +641,14 @@ fn token_request(
     }
     let value: Option<Value> = serde_json::from_str(&fetched.body).ok();
     if !(200..300).contains(&fetched.status) {
-        let code = value
-            .as_ref()
-            .and_then(|v| v.get("error"))
-            .and_then(Value::as_str)
-            .filter(|code| code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-            .unwrap_or("erreur")
-            .to_owned();
+        let code = oauth_error(
+            value
+                .as_ref()
+                .and_then(|v| v.get("error"))
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )
+        .to_owned();
         let message = format!("token_endpoint : HTTP {} ({code})", fetched.status);
         return Err(
             match ["invalid_grant", "invalid_client", "unauthorized_client"]
@@ -666,7 +669,7 @@ fn token_request(
 fn static_client(config: &OAuthClient) -> Option<Client> {
     config.client_id.as_ref().map(|id| Client {
         client_id: id.clone(),
-        issuer: None,
+        authority: None,
         client_secret: config.client_secret.clone(),
         redirect_uris: None,
         token_endpoint_auth_method: None,
@@ -816,20 +819,36 @@ impl Auth {
         Ok(stored)
     }
 
-    /// Stores `fresh` in place of the credential whose refresh token was `spent`, unless
-    /// another holder changed it since: then the one stored is used.
-    fn replace(&self, spent: &str, fresh: Stored) -> Result<Stored, Failure> {
+    /// Stores `fresh` in place of `read`, the whole credential the refresh started from,
+    /// under the caller's [`Turn`]. Another value stored since (another process's refresh
+    /// or login) is used as it is; a credential removed since (a logout) stays removed.
+    fn replace(&self, read: &Stored, fresh: Stored) -> Result<Stored, Failure> {
         match self.stored()? {
-            Some(latest) if latest.refresh != spent => Ok(latest),
-            _ => {
+            Some(latest) if latest == *read => {
                 save(&*self.store, &self.reference, &fresh).map_err(transport)?;
                 Ok(fresh)
             }
+            Some(latest) => Ok(latest),
+            None => Err(Failure::NeedsAuth(REMOVED.into())),
+        }
+    }
+
+    /// `stored` is sent only while its authority is still the configured one: the
+    /// metadata document the configuration names now is the one of its login.
+    fn bound(&self, stored: &Stored) -> Result<(), Failure> {
+        match &stored.authority {
+            Some(authority) if authority.metadata_url == self.config.auth_server_metadata_url => {
+                Ok(())
+            }
+            _ => Err(Failure::NeedsAuth(OTHER_AUTHORITY.into())),
         }
     }
 
     /// The access token to send, refreshed first when it expires within
-    /// [`REFRESH_AHEAD`]; a refresh refused there still sends the current one.
+    /// [`REFRESH_AHEAD`]. A refresh that fails there for now (network, HTTP 5xx or 429,
+    /// an unreadable answer) or is refused (`invalid_grant`...) still sends the current
+    /// one, valid for up to 30 s, and a 401 then decides; another authority is
+    /// `needs_auth` and its token is never sent.
     pub(crate) fn token(&mut self, wait: Wait) -> Result<Option<String>, Failure> {
         let Some(current) = self.stored()? else {
             self.presented = None;
@@ -845,7 +864,7 @@ impl Auth {
         let value = match due(&current) {
             false => current,
             true => {
-                let _turn = Refreshing::take(&self.reference, wait)?;
+                let _turn = Turn::take(&self.reference, wait)?;
                 // Another connection may have refreshed it while this one waited.
                 match self.stored()? {
                     None => {
@@ -855,18 +874,26 @@ impl Auth {
                     Some(latest) if !due(&latest) || latest.access != current.access => latest,
                     Some(latest) => {
                         match refresh(&self.config, &latest, None, &self.tls, wait, &self.seen) {
-                            Ok(fresh) => self.replace(&latest.refresh, fresh)?,
+                            Ok(fresh) => self.replace(&latest, fresh)?,
                             Err(Fail::Interrupted) => return Err(Failure::Interrupted),
+                            Err(Fail::IssuerChanged(why)) => {
+                                self.presented = None;
+                                return Err(Failure::NeedsAuth(why));
+                            }
                             Err(Fail::Rejected(_)) => {
                                 self.spent = Some(latest.refresh.clone());
                                 latest
                             }
-                            Err(_) => latest,
+                            Err(Fail::Failed(_)) => latest,
                         }
                     }
                 }
             }
         };
+        if let Err(refused) = self.bound(&value) {
+            self.presented = None;
+            return Err(refused);
+        }
         self.presented = Some(value.access.clone());
         Ok(self.presented.clone())
     }
@@ -881,7 +908,7 @@ impl Auth {
     ) -> Result<(), Failure> {
         let refused = |why: &str| Failure::NeedsAuth(why.to_owned());
         const ASK: &str = "le serveur demande une connexion OAuth (HTTP 401) : lance-la depuis l'application (harness_mcp_login)";
-        let _turn = Refreshing::take(&self.reference, wait)?;
+        let _turn = Turn::take(&self.reference, wait)?;
         let Some(current) = self.stored()? else {
             return Err(refused(ASK));
         };
@@ -900,13 +927,10 @@ impl Auth {
             wait,
             &self.seen,
         ) {
-            Ok(fresh) => self.replace(&current.refresh, fresh).map(drop),
+            Ok(fresh) => self.replace(&current, fresh).map(drop),
             Err(Fail::Rejected(_)) => {
                 // Only the credential refused goes: a newer one stays.
-                if self
-                    .stored()?
-                    .is_some_and(|latest| latest.refresh == current.refresh)
-                {
+                if self.stored()?.is_some_and(|latest| latest == current) {
                     let _ = self.store.remove(&self.reference);
                 }
                 Err(refused(ASK))
@@ -920,12 +944,24 @@ impl Auth {
     }
 }
 
-/// Removes the stored credential of `spec`; whether there was one.
+/// Why a refresh's result is not stored: the credential was removed meanwhile.
+const REMOVED: &str = "les identifiants OAuth de ce serveur ont été retirés pendant leur rafraîchissement : reconnecte-toi (harness_mcp_login)";
+
+/// How long a logout waits for a refresh or a login completion of the same credential.
+const LOGOUT_WAIT: Duration = Duration::from_secs(60);
+
+/// Removes the stored credential of `spec`, after any change of it under way; whether
+/// there was one.
 pub fn logout(store: &dyn CredentialStore, spec: &ServerSpec) -> Result<bool, String> {
     if spec.url.is_none() {
         return Err("un serveur stdio n'a pas de connexion OAuth".into());
     }
-    store.remove(&credential_reference(spec))
+    let reference = credential_reference(spec);
+    let never = || false;
+    let _turn = Turn::take(&reference, Wait::new(LOGOUT_WAIT, &never)).map_err(|_| {
+        "un rafraîchissement de ces identifiants est en cours : réessaie dans un instant".to_owned()
+    })?;
+    store.remove(&reference)
 }
 
 fn random_token() -> Result<String, String> {
@@ -1200,19 +1236,17 @@ impl Login {
         } else if let Some(document) = document {
             let client = Client {
                 client_id: document.clone(),
-                issuer: Some(metadata.issuer.clone()),
+                authority: Some(authority.clone()),
                 client_secret: None,
                 redirect_uris: None,
                 token_endpoint_auth_method: Some("none".into()),
             };
             (client, Registration::Document)
         } else if let Some(client) = previous.filter(|c| {
-            // Registered with this authorization server, for these redirect URIs: a
-            // client of another one is never shown to it, a new one is registered.
-            covers_redirects(c, &registered)
-                && c.issuer
-                    .as_deref()
-                    .is_some_and(|issuer| same_issuer(issuer, &metadata.issuer))
+            // Registered with this whole authority (issuer, token endpoint origin,
+            // configured document), for these redirect URIs: its id and secret are never
+            // shown to another one (a document repeating the issuer included).
+            covers_redirects(c, &registered) && c.authority.as_ref() == Some(&authority)
         }) {
             (client, Registration::Reused)
         } else {
@@ -1224,7 +1258,7 @@ impl Login {
                 step(STEP_TIMEOUT),
             )
             .map_err(|e| format!("{name} : enregistrement du client OAuth : {}", e.message()))?;
-            client.issuer = Some(metadata.issuer.clone());
+            client.authority = Some(authority.clone());
             (client, Registration::Registered)
         };
 
@@ -1518,7 +1552,7 @@ fn read_return(text: &str, state: &str) -> Result<Returned, String> {
     if let Some(error) = get("error") {
         return Ok(Returned::Error(format!(
             "le serveur d'autorisation a refusé : {}",
-            printable_code(&error)
+            oauth_error(&error)
         )));
     }
     let code = get("code").ok_or("l'adresse ne contient pas de code d'autorisation")?;
@@ -1532,12 +1566,34 @@ fn read_return(text: &str, state: &str) -> Result<Returned, String> {
     })
 }
 
-/// An OAuth error code as shown: its own characters only.
-fn printable_code(code: &str) -> String {
-    code.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .take(64)
-        .collect()
+/// The error codes an authorization server may return (RFC 6749 4.1.2.1 and 5.2, RFC 8707,
+/// OpenID Connect Core 3.1.2.6).
+const OAUTH_ERRORS: &[&str] = &[
+    "invalid_request",
+    "invalid_client",
+    "invalid_grant",
+    "unauthorized_client",
+    "unsupported_grant_type",
+    "unsupported_response_type",
+    "invalid_scope",
+    "invalid_target",
+    "access_denied",
+    "server_error",
+    "temporarily_unavailable",
+    "interaction_required",
+    "login_required",
+    "consent_required",
+    "account_selection_required",
+];
+
+/// An authorization server's error as shown: a standard code, else a generic word. Its
+/// `error` field may quote anything (a secret it was sent included).
+fn oauth_error(code: &str) -> &str {
+    OAUTH_ERRORS
+        .iter()
+        .find(|known| **known == code)
+        .copied()
+        .unwrap_or("erreur non standard")
 }
 
 /// Longest head of a request on the callback port, and longest wait for it: a client
@@ -1648,7 +1704,7 @@ fn callback(
     if let Some(error) = get("error") {
         let error = format!(
             "le serveur d'autorisation a refusé : {}",
-            printable_code(&error)
+            oauth_error(&error)
         );
         answer(&mut socket, "400 Bad Request", &error);
         return Some(Err(error));
@@ -1714,6 +1770,14 @@ fn finish(
         }
         _ => pending.registered[0].clone(),
     };
+    // What the exchange sends is masked in anything shown of it (the login's state, the
+    // callback page, the journal) before it is sent.
+    let masks = crate::redact::Masks::new(&[
+        code.to_owned(),
+        pending.verifier.clone(),
+        pending.client.client_secret.clone().unwrap_or_default(),
+    ]);
+    let shown = |text: String| masks.text(&text).into_owned();
     let stop = || cancel.load(Ordering::SeqCst);
     let wait = Wait::new(STEP_TIMEOUT, &stop);
     let form = vec![
@@ -1724,7 +1788,10 @@ fn finish(
         ("resource", pending.resource.clone()),
     ];
     let tokens = token_request(&pending.metadata, &pending.client, form, &pending.tls, wait)
-        .map_err(|e| format!("échange du code : {}", e.message()))?;
+        .map_err(|e| shown(format!("échange du code : {}", e.message())))?;
+    // Stored in its turn: a refresh of the earlier credential under way ends first, and
+    // never overwrites this one.
+    let _turn = Turn::take(&pending.reference, wait).map_err(|e| shown(e.message()))?;
     let stored = Stored {
         server_url: pending.server_url.clone(),
         access: tokens.access_token,
@@ -1736,7 +1803,7 @@ fn finish(
         client: Some(pending.client.clone()),
     };
     save(&*pending.store, &pending.reference, &stored)
-        .map_err(|e| format!("identifiants non enregistrés : {e}"))
+        .map_err(|e| shown(format!("identifiants non enregistrés : {e}")))
 }
 
 #[cfg(test)]
@@ -1789,7 +1856,7 @@ mod tests {
     fn a_secret_client_authenticates_as_the_sdk_picks() {
         let mut client = Client {
             client_id: "c".into(),
-            issuer: None,
+            authority: None,
             client_secret: Some("s".into()),
             redirect_uris: None,
             token_endpoint_auth_method: None,
