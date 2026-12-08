@@ -1275,6 +1275,60 @@ fn the_listing_says_which_tools_share_a_name() {
     harness.close_task(task).unwrap();
 }
 
+/// A `codemode: false` server that answers 401 needs a sign-in from the engine's start:
+/// its native tools' discovery journals that status (`mcp.status`), so a client following
+/// the events learns it even when the turn calls no MCP tool.
+#[test]
+fn a_native_server_needing_auth_at_discovery_says_so_without_a_call() {
+    if !runnable() {
+        return;
+    }
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let mut socket = socket.unwrap();
+            let mut buffer = [0u8; 8192];
+            let _ = socket.read(&mut buffer);
+            let _ = write!(
+                socket,
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    let harness = harness(&data);
+    let mut server = remote(&format!("http://127.0.0.1:{port}/mcp"));
+    server["codemode"] = json!(false);
+    harness.add_mcp_server("locked", &server).unwrap();
+    let mut task = harness
+        .create_task(&repo, "mcp-native-auth", "HEAD")
+        .unwrap();
+    assert!(harness.attach_mcp(&mut task).unwrap());
+    assert!(harness.native_mcp_tools(&mut task).unwrap().is_empty());
+    let mut engine = crate::engine::ScriptedEngine::from_cells(&["print(1)"]);
+    harness.run_turn(&mut task, "Rien", &mut engine).unwrap();
+    let events = harness.journal().task_events("mcp-native-auth").unwrap();
+    assert!(!events.iter().any(|e| e.kind == "host.call"
+        && e.payload["method"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("mcp."))));
+    let statuses: Vec<&Value> = events
+        .iter()
+        .filter(|e| e.kind == "mcp.status")
+        .map(|e| &e.payload)
+        .collect();
+    assert!(
+        statuses
+            .iter()
+            .any(|s| s["server"] == "locked" && s["status"] == "needs_auth"),
+        "{statuses:?}"
+    );
+    harness.close_task(task).unwrap();
+}
+
 /// Two native names that collide (`get.issue` and `get_issue` of one server) are both
 /// left out of the engine's tools and journaled; the server's other tools stay, a tool
 /// it lists twice once.

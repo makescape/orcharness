@@ -99,24 +99,12 @@ impl From<Value> for Reply {
 impl TurnHandler<'_> {
     /// Changes of status of MCP servers (`mcp.status`: connected, failed, needs_auth…).
     fn record_mcp_events(&mut self) {
-        let events = self
-            .mcp
-            .as_deref_mut()
-            .map(termorcharness_mcp::Hub::take_events)
-            .unwrap_or_default();
-        // A server's stderr: masked on its real lines first, then journaled on one line.
-        let values = self.harness.secret_values(&self.task_id);
-        for mut event in events {
-            // The server's name is an identifier: kept as it is ([`super::shown::identifier`]).
-            let server = event
-                .payload
-                .as_object_mut()
-                .and_then(|p| p.remove("server"));
-            super::shown::value(&mut event.payload, values.as_deref());
-            if let Some(Value::String(server)) = server {
-                event.payload["server"] = Value::String(super::shown::identifier(&server));
-            }
-            self.record(event.kind, event.payload);
+        let events = match self.mcp.as_deref_mut() {
+            Some(hub) => self.harness.shown_mcp_events(&self.task_id, hub),
+            None => Vec::new(),
+        };
+        for (kind, payload) in events {
+            self.record(kind, payload);
         }
     }
 

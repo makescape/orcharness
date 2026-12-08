@@ -954,6 +954,11 @@ impl Harness {
                 }
             }
         }
+        // A server that failed or needs a sign-in here says so now, as a host call would:
+        // the engine may start with no MCP call to tell it.
+        for (kind, payload) in self.shown_mcp_events(&task.id, hub) {
+            self.record(&task.id, None, kind, payload)?;
+        }
         let pairs: Vec<(String, String)> = offered
             .iter()
             .map(|(s, t, _)| (s.clone(), t.clone()))
@@ -998,6 +1003,32 @@ impl Harness {
             self.record(&task.id, None, "mcp.collision", payload)?;
         }
         Ok(tools)
+    }
+
+    /// The changes of status of `hub`'s servers since the last look (`mcp.status`), as
+    /// the journal shows them: a server's words (its stderr) masked on their real lines
+    /// first, then on one line; its name, an identifier, kept as it is
+    /// ([`shown::identifier`]).
+    pub(super) fn shown_mcp_events(
+        &self,
+        task_id: &str,
+        hub: &mut Hub,
+    ) -> Vec<(&'static str, Value)> {
+        let values = self.secret_values(task_id);
+        hub.take_events()
+            .into_iter()
+            .map(|mut event| {
+                let server = event
+                    .payload
+                    .as_object_mut()
+                    .and_then(|p| p.remove("server"));
+                shown::value(&mut event.payload, values.as_deref());
+                if let Some(Value::String(server)) = server {
+                    event.payload["server"] = Value::String(shown::identifier(&server));
+                }
+                (event.kind, event.payload)
+            })
+            .collect()
     }
 
     /// Gives `task` the servers declared now, before its engine starts: whether it
