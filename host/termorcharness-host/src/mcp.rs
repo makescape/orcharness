@@ -26,6 +26,15 @@ pub fn server_name(value: &str) -> Result<String, String> {
     }
 }
 
+/// Where a user's server outside a task is declared, when a client picks it: one of the
+/// sources `harness_mcp_servers` lists for the user's own files.
+pub fn server_source(value: Option<String>) -> Result<Option<String>, String> {
+    match value.as_deref() {
+        None | Some("claude" | "codex" | "opencode" | "user") => Ok(value),
+        Some(_) => Err("source invalide : claude, codex, opencode ou user".into()),
+    }
+}
+
 /// One server of `mcp.servers`: an object of reasonable size.
 pub fn server_config(value: Value) -> Result<Value, String> {
     let size = serde_json::to_vec(&value).map_or(usize::MAX, |v| v.len());
@@ -72,10 +81,13 @@ impl HarnessHost {
             .map_err(|e| e.to_string())
     }
 
-    /// Reaches the server outside any task (its variables, its bounds) for its tools.
-    pub fn probe_mcp_server(&self, name: &str) -> Result<McpProbe, String> {
+    /// Reaches the server outside any task (its variables, its bounds) for its tools;
+    /// `source` picks among the rows of one name.
+    pub fn probe_mcp_server(&self, name: &str, source: Option<&str>) -> Result<McpProbe, String> {
         let harness = &self.ready_ref()?.harness;
-        harness.probe_mcp_server(name).map_err(|e| e.to_string())
+        harness
+            .probe_mcp_server(name, source)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -163,10 +175,15 @@ impl HarnessHost {
             .map_err(|e| e.to_string())
     }
 
-    pub fn mcp_login(&self, name: &str, task: Option<&str>) -> Result<McpLogin, String> {
+    pub fn mcp_login(
+        &self,
+        name: &str,
+        task: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<McpLogin, String> {
         let harness = &self.ready_ref()?.harness;
         harness
-            .mcp_login(name, task)
+            .mcp_login(name, task, source)
             .map(login)
             .map_err(|e| e.to_string())
     }
@@ -198,10 +215,15 @@ impl HarnessHost {
             .map_err(|e| e.to_string())
     }
 
-    pub fn mcp_logout(&self, name: &str, task: Option<&str>) -> Result<McpLogout, String> {
+    pub fn mcp_logout(
+        &self,
+        name: &str,
+        task: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<McpLogout, String> {
         let harness = &self.ready_ref()?.harness;
         harness
-            .mcp_logout(name, task)
+            .mcp_logout(name, task, source)
             .map(|removed| McpLogout { removed })
             .map_err(|e| e.to_string())
     }

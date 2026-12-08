@@ -404,10 +404,10 @@ impl Harness {
     }
 
     /// « Réglages → MCP »: the user's servers (OpenCode's global ones, then those of
-    /// termorcharness's file), then those of `folders`' projects and of every project with
-    /// a trust decision, each with its trust.
+    /// termorcharness's file, then the agents' own, [`Self::user_rows`]), then those of
+    /// `folders`' projects and of every project with a trust decision, each with its trust.
     pub fn mcp_settings(&self, folders: &[&Path]) -> Result<McpSettings, HarnessError> {
-        let level = self.user_level();
+        let mut level = self.user_level();
         let own = user::path(&self.config.data_dir).display().to_string();
         let error = level
             .errors
@@ -474,11 +474,7 @@ impl Harness {
         }
         // A server of a higher file replaces one of the same name whole, as a task and
         // the probe see it: the listing shows the one they reach, never a shadowed one.
-        let mut effective: Vec<&Declared> = Vec::new();
-        for declared in &level.servers {
-            effective.retain(|kept| kept.name != declared.name);
-            effective.push(declared);
-        }
+        let effective = self.user_rows(std::mem::take(&mut level.servers));
         let user_entries = effective.iter().filter_map(|d| d.entry.as_ref().ok());
         let project_entries = projects
             .iter()
@@ -542,7 +538,7 @@ impl Harness {
             servers
                 .remove(name)
                 .map(drop)
-                .ok_or_else(|| format!("pas de serveur {name}"))
+                .ok_or_else(|| self.not_in_own_file(name))
         })
     }
 
@@ -553,7 +549,7 @@ impl Harness {
             let server = servers
                 .get_mut(name)
                 .and_then(Value::as_object_mut)
-                .ok_or_else(|| format!("pas de serveur {name}"))?;
+                .ok_or_else(|| self.not_in_own_file(name))?;
             match enabled {
                 true => server.remove("disabled"),
                 false => server.insert("disabled".into(), Value::Bool(true)),
@@ -575,27 +571,100 @@ impl Harness {
         Ok(())
     }
 
-    /// One of the user's servers as declared (the user's file's, else OpenCode's), the
-    /// global bounds under its own: its source, its file, and its entry.
-    fn user_entry(&self, name: &str) -> Result<(String, Option<String>, Entry), HarnessError> {
-        let level = self.user_level();
+    /// The user's servers outside a task: `servers` (OpenCode's global files, then
+    /// termorcharness's `mcp.json`) one per name, the later winning; then each agent's own
+    /// (Claude Code's, then Codex's, [`user::native_servers`]) under a name none of those
+    /// holds, as a task of that engine gets them ([`Self::declared_servers`]: the agent's
+    /// file is the lowest source). Claude Code and Codex never meet in one task, so a name
+    /// both declare is listed once per agent. An agent's file that does not read gives none.
+    fn user_rows(&self, servers: Vec<Declared>) -> Vec<Declared> {
+        let mut rows: Vec<Declared> = Vec::new();
+        for declared in servers {
+            place(&mut rows, declared);
+        }
+        let taken: std::collections::BTreeSet<String> =
+            rows.iter().map(|row| row.name.clone()).collect();
+        for native in &self.config.native_mcp {
+            let Ok(servers) = user::native_servers(native) else {
+                continue;
+            };
+            for (name, entry) in servers {
+                if !taken.contains(&name) {
+                    rows.push(Declared {
+                        source: native_source(native.engine).into(),
+                        file: Some(native.file.display().to_string()),
+                        name,
+                        entry,
+                    });
+                }
+            }
+        }
+        rows
+    }
+
+    /// Why `name` cannot be changed in termorcharness's own file: it is not there, and
+    /// another source (an agent's file, OpenCode's) declares it, which termorcharness
+    /// never writes.
+    fn not_in_own_file(&self, name: &str) -> String {
+        let rows = self.user_rows(self.user_level().servers);
+        match rows.iter().find(|row| row.name == name) {
+            Some(row) => format!(
+                "{name} est déclaré par {} ({}) : termorcharness ne modifie pas ce fichier, change-le là",
+                row.source,
+                row.file.as_deref().unwrap_or_default()
+            ),
+            None => format!("pas de serveur {name}"),
+        }
+    }
+
+    /// One of the user's servers as declared ([`Self::user_rows`]), the global bounds
+    /// under its own: its source, its file, and its entry. `source` (`claude`, `codex`,
+    /// `opencode`, `user`) picks among the rows of `name`; without it, a name two agents
+    /// declare differently is refused with the choice named, never picked.
+    fn user_entry(
+        &self,
+        name: &str,
+        source: Option<&str>,
+    ) -> Result<(String, Option<String>, Entry), HarnessError> {
+        let mut level = self.user_level();
         if let Some((_, _, error)) = level.errors.iter().find(|(source, _, _)| *source == "user") {
             return Err(HarnessError::Mcp(error.clone()));
         }
-        let declared = level
-            .servers
-            .iter()
-            .rev()
-            .find(|d| d.name == name)
-            .ok_or_else(|| HarnessError::Mcp(format!("pas de serveur {name}")))?;
+        let rows = self.user_rows(std::mem::take(&mut level.servers));
+        let named: Vec<&Declared> = rows.iter().filter(|d| d.name == name).collect();
+        let declared = match (source, named.as_slice()) {
+            (Some(source), _) => named.iter().find(|d| d.source == source).ok_or_else(|| {
+                HarnessError::Mcp(format!("pas de serveur {name} de la source {source}"))
+            })?,
+            (None, []) => return Err(HarnessError::Mcp(format!("pas de serveur {name}"))),
+            (None, [first, rest @ ..]) if rest.iter().all(|d| d.entry == first.entry) => first,
+            (None, _) => {
+                let each: Vec<String> = named
+                    .iter()
+                    .map(|d| format!("{} ({})", d.source, d.file.as_deref().unwrap_or_default()))
+                    .collect();
+                let sources: Vec<&str> = named.iter().map(|d| d.source.as_str()).collect();
+                return Err(HarnessError::Mcp(format!(
+                    "{name} est déclaré différemment par {} : précise la source ({})",
+                    each.join(" et "),
+                    sources.join(" ou ")
+                )));
+            }
+        };
         let mut entry = declared.entry.clone().map_err(HarnessError::Mcp)?;
         entry.timeout = level.timeout.then(entry.timeout);
         Ok((declared.source.clone(), declared.file.clone(), entry))
     }
 
-    /// One of the user's servers, built with this machine's variables.
-    pub(super) fn user_server(&self, name: &str) -> Result<ServerSpec, HarnessError> {
-        let (_, _, entry) = self.user_entry(name)?;
+    /// One of the user's servers, built with this machine's variables, under the scope a
+    /// task gives every server of the user's own files ([`credential_scope`]): a login
+    /// here is the credential a later task of any engine reaching it uses.
+    pub(super) fn user_server(
+        &self,
+        name: &str,
+        source: Option<&str>,
+    ) -> Result<ServerSpec, HarnessError> {
+        let (_, _, entry) = self.user_entry(name, source)?;
         let found = self.config.mcp_variables.lookup(&entry.variables());
         let mut spec = entry.resolve(&found).map_err(HarnessError::Mcp)?;
         spec.credential_scope = USER_SCOPE.into();
@@ -605,9 +674,14 @@ impl Harness {
     /// Reaches one of the user's servers outside any task, as a session would (its
     /// variables, its startup and catalog bounds, its own over the global ones, its OAuth
     /// credential), and lists its tools: of the user's file, else of OpenCode's global
-    /// files. With no task, a stdio server works in the user's home.
-    pub fn probe_mcp_server(&self, name: &str) -> Result<McpProbe, HarnessError> {
-        let (source, file, entry) = self.user_entry(name)?;
+    /// files, else of an agent's own (`source` picks one, [`Self::user_entry`]). With no
+    /// task, a stdio server works in the user's home.
+    pub fn probe_mcp_server(
+        &self,
+        name: &str,
+        source: Option<&str>,
+    ) -> Result<McpProbe, HarnessError> {
+        let (source, file, entry) = self.user_entry(name, source)?;
         // A server's error may quote its stderr or a body: shown on one line.
         let probe = |tools: Vec<McpTool>, status: Status| {
             let error = match &status {

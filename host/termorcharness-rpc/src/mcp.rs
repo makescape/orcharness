@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 /// `harness_mcp_login`, `harness_mcp_logout`: a server of the task `taskId` when given,
-/// else one of the user's (its file's, else OpenCode's).
+/// else one of the user's (its file's, else OpenCode's, else an agent's own).
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -14,6 +14,12 @@ pub struct McpServerRef {
     #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub task_id: Option<String>,
+    /// Without `taskId` only: the `source` of one row of `harness_mcp_servers`
+    /// (`claude`, `codex`, `opencode`, `user`), needed when two agents declare the name
+    /// differently.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub source: Option<String>,
 }
 
 /// `harness_mcp_connect`, `harness_mcp_disconnect`: one server of an open task.

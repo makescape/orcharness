@@ -147,14 +147,25 @@ impl Harness {
     }
 
     /// The remote server `name`: of `task` when given, else one of the user's (as the
-    /// probe finds it).
-    fn remote_server(&self, name: &str, task: Option<&str>) -> Result<ServerSpec, HarnessError> {
-        let spec = match task {
-            Some(task) => self.mcp.controls(task)?.server(name).ok_or_else(|| {
-                HarnessError::Mcp(format!("pas de serveur {name} dans cette tâche"))
-            })?,
-            None => self.user_server(name)?,
-        };
+    /// probe finds it, `source` picking among the rows of one name). A task holds one
+    /// server per name: a source there is refused.
+    fn remote_server(
+        &self,
+        name: &str,
+        task: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<ServerSpec, HarnessError> {
+        let spec =
+            match (task, source) {
+                (Some(_), Some(_)) => return Err(HarnessError::Mcp(
+                    "la source ne se choisit que hors tâche : une tâche n'a qu'un serveur par nom"
+                        .into(),
+                )),
+                (Some(task), None) => self.mcp.controls(task)?.server(name).ok_or_else(|| {
+                    HarnessError::Mcp(format!("pas de serveur {name} dans cette tâche"))
+                })?,
+                (None, source) => self.user_server(name, source)?,
+            };
         match spec.url {
             Some(_) => Ok(spec),
             None => Err(HarnessError::Mcp(format!(
@@ -171,8 +182,13 @@ impl Harness {
 
     /// Starts the OAuth login of the remote server `name` (of `task`, or the user's):
     /// returns the URL to open. Nothing else starts a login.
-    pub fn mcp_login(&self, name: &str, task: Option<&str>) -> Result<McpLoginView, HarnessError> {
-        let spec = self.remote_server(name, task)?;
+    pub fn mcp_login(
+        &self,
+        name: &str,
+        task: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<McpLoginView, HarnessError> {
+        let spec = self.remote_server(name, task, source)?;
         let store = self.credentials()?.clone();
         let options = LoginOptions {
             client_metadata_url: self.config.mcp_client_metadata_url.clone(),
@@ -244,8 +260,13 @@ impl Harness {
     /// Removes the stored credential of the remote server `name` (of `task`, or the
     /// user's): whether there was one. Connected tasks keep their connection until the
     /// server refuses it.
-    pub fn mcp_logout(&self, name: &str, task: Option<&str>) -> Result<bool, HarnessError> {
-        let spec = self.remote_server(name, task)?;
+    pub fn mcp_logout(
+        &self,
+        name: &str,
+        task: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<bool, HarnessError> {
+        let spec = self.remote_server(name, task, source)?;
         let removed = termorcharness_mcp::logout(&**self.credentials()?, &spec)
             .map_err(|e| HarnessError::Mcp(shown::text(&e)))?;
         self.journal.append(

@@ -641,9 +641,15 @@ withConflicts: boolean, };
 
 /**
  * `harness_mcp_login`, `harness_mcp_logout`: a server of the task `taskId` when given,
- * else one of the user's (its file's, else OpenCode's).
+ * else one of the user's (its file's, else OpenCode's, else an agent's own).
  */
-export type McpServerRef = { name: string, taskId?: string | null, };
+export type McpServerRef = { name: string, taskId?: string | null,
+/**
+ * Without `taskId` only: the `source` of one row of `harness_mcp_servers`
+ * (`claude`, `codex`, `opencode`, `user`), needed when two agents declare the name
+ * differently.
+ */
+source?: string | null, };
 
 /**
  * `harness_mcp_connect`, `harness_mcp_disconnect`: one server of an open task.
