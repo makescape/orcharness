@@ -2500,11 +2500,17 @@ fn docs_server(instructions: &str) -> u16 {
             Some("big") => {
                 json!({ "content": [{ "type": "text", "text": "a".repeat(9 * 1024 * 1024) }] })
             }
+            Some("blob") => json!({ "content": [
+                { "type": "resource", "resource": text_blob() },
+                { "type": "text", "text": "x", "blob": straddling_token() }] }),
             _ => json!({ "content": [{ "type": "text", "text": "tool read" }] }),
         },
         Some("resources/list") => json!({ "resources": [
             { "uri": "docs://guide", "name": "guide", "description": "The guide" }] }),
         Some("resources/templates/list") => json!({ "resourceTemplates": [] }),
+        Some("resources/read") if message["params"]["uri"] == "docs://blob" => {
+            json!({ "contents": [text_blob()] })
+        }
         Some("resources/read") => {
             let text = match message["params"]["uri"].as_str() {
                 Some("docs://key") => key_resource(),
@@ -2517,6 +2523,12 @@ fn docs_server(instructions: &str) -> u16 {
         _ => json!({ "protocolVersion": "2025-03-26", "instructions": instructions,
             "capabilities": { "tools": {}, "resources": {} } }),
     })
+}
+
+/// A resource's contents whose text, a token, comes as a `blob` of type `text/plain`.
+fn text_blob() -> Value {
+    let blob = crate::image::encode_base64(straddling_token().as_bytes());
+    json!({ "uri": "docs://blob", "mimeType": "text/plain", "blob": blob })
 }
 
 /// The base64 of an image part holding a run the journal's redaction reads as an AWS key.
@@ -2836,6 +2848,27 @@ fn a_tool_result_is_masked_whole_before_the_kernel_and_the_journal() {
     let journal: String = events.iter().map(|e| e.payload.to_string()).collect();
     assert!(!journal.contains("MIIEvQIBADAN"), "{journal}");
     assert!(!journal.contains(&straddling_token()[..10]), "{journal}");
+}
+
+/// A text resource sent as a `blob` (`text/plain`) is decoded and masked, read or embedded
+/// in a tool result alike, so the cell cannot decode a secret out of it; a `blob` on a part
+/// that carries none in MCP is masked as any string.
+#[test]
+fn a_text_blob_is_masked_decoded_in_a_read_and_in_a_tool_result() {
+    if !runnable() {
+        return;
+    }
+    // Spelled in pieces: the cell's own code is journaled too.
+    let cell = "import base64\n\
+        r = tools.docs.read('docs://blob')\n\
+        t = tools.docs['read'](what='blob')\n\
+        for b in (r['contents'][0]['blob'], t['content'][0]['resource']['blob']):\n\
+        \x20   print('decoded', 'ghp_' + 'a' * 6 in base64.b64decode(b).decode())\n\
+        print('plain', 'ghp_' + 'a' * 6 in t['content'][1]['blob'])\n";
+    let (_, output) = docs_run(PermissionMode::Auto, None, cell);
+    assert_eq!(output.matches("decoded False").count(), 2, "{output}");
+    assert!(output.contains("plain False"), "{output}");
+    assert!(!output.contains("True"), "{output}");
 }
 
 /// A tool call's result that would not fit the kernel's frame is a HostError the cell can

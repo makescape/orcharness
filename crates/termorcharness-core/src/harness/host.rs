@@ -473,47 +473,92 @@ impl TurnHandler<'_> {
     }
 }
 
-/// Masks every string of an MCP result but the base64 of its binary parts, where the
-/// MCP schema puts it: `data` of an image or audio part, `blob` of a resource. A run of
-/// base64 can read as a token of a known format (`AKIA…`), and masking it would corrupt
-/// the image; it is no text the model reads.
+/// Masks an MCP result: every string with the task's secrets and the journal's redaction,
+/// but the base64 of binary content where the MCP schema puts it (`data` of an image or
+/// audio part, `blob` of a resource, [`mask_blob`]). There, only the task's known values
+/// are masked, in every form they take (base64 included): the redaction of token formats
+/// can match a run of base64 by chance (`AKIA…`) and corrupt an image.
 fn mask_mcp_text(values: &SecretValues, value: &mut Value) {
-    let mask = |text: &mut Value| {
-        values.sanitize_value(text);
-    };
     let Value::Object(map) = value else {
-        return mask(value);
+        values.sanitize_value(value);
+        return;
     };
     for (key, field) in map.iter_mut() {
-        let Value::Array(parts) = field else {
-            mask(field);
-            continue;
-        };
-        if !matches!(key.as_str(), "content" | "contents") {
-            mask(field);
-            continue;
-        }
-        for part in parts {
-            let binary = matches!(part["type"].as_str(), Some("image" | "audio"));
-            let Value::Object(part) = part else {
-                mask(part);
-                continue;
-            };
-            for (name, item) in part.iter_mut() {
-                match (name.as_str(), item.as_object_mut()) {
-                    ("data", _) if binary => {}
-                    ("blob", _) => {}
-                    // An embedded resource of a tool result.
-                    ("resource", Some(resource)) => {
-                        for (name, item) in resource.iter_mut() {
-                            if name != "blob" {
-                                mask(item);
-                            }
-                        }
-                    }
-                    _ => mask(item),
+        match (key.as_str(), field) {
+            // A tool result's parts, or a resource read's contents (each one a resource).
+            (key @ ("content" | "contents"), Value::Array(parts)) => {
+                for part in parts {
+                    mask_mcp_part(values, part, key == "contents");
                 }
             }
+            (_, field) => {
+                values.sanitize_value(field);
+            }
+        }
+    }
+}
+
+/// One part of an MCP result; `resource` when it is a resource's contents, the only
+/// place a `blob` belongs (a resource read's, or the `resource` of a tool result's part).
+fn mask_mcp_part(values: &SecretValues, part: &mut Value, resource: bool) {
+    let kind = part["type"].as_str().map(str::to_owned);
+    let mime = part["mimeType"].as_str().map(str::to_owned);
+    let Value::Object(map) = part else {
+        values.sanitize_value(part);
+        return;
+    };
+    for (name, item) in map.iter_mut() {
+        match name.as_str() {
+            "data" if matches!(kind.as_deref(), Some("image" | "audio")) && !resource => {
+                mask_known(values, item);
+            }
+            "blob" if resource => mask_blob(values, mime.as_deref(), item),
+            "resource" if kind.as_deref() == Some("resource") && !resource => {
+                mask_mcp_part(values, item, true);
+            }
+            _ => {
+                values.sanitize_value(item);
+            }
+        }
+    }
+}
+
+/// A resource's `blob`: text when it decodes to UTF-8 and its MIME type is not an image,
+/// audio or video one (an SVG's `+xml` is text), then decoded, masked whole and encoded
+/// again; otherwise binary, its base64 masked of the known values only.
+fn mask_blob(values: &SecretValues, mime: Option<&str>, item: &mut Value) {
+    let binary = mime.is_some_and(|mime| {
+        ["image/", "audio/", "video/"]
+            .iter()
+            .any(|kind| mime.starts_with(kind))
+            && !mime.ends_with("+xml")
+    });
+    let text = item
+        .as_str()
+        .filter(|_| !binary)
+        .and_then(|blob| crate::image::decode_base64(blob).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    match text {
+        Some(text) => {
+            let sanitized = values.sanitize(&text);
+            if sanitized.redacted || !sanitized.hits.is_empty() {
+                *item = json!(crate::image::encode_base64(sanitized.text.as_bytes()));
+            }
+        }
+        None => mask_known(values, item),
+    }
+}
+
+/// The task's known values masked in a string of base64, in every form, base64 included.
+fn mask_known(values: &SecretValues, item: &mut Value) {
+    match item {
+        Value::String(text) => {
+            if let Some((masked, _)) = values.mask(text) {
+                *text = masked;
+            }
+        }
+        other => {
+            values.sanitize_value(other);
         }
     }
 }
