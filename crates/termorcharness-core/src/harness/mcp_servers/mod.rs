@@ -753,12 +753,25 @@ impl Harness {
         folder: Option<PathBuf>,
         task: Option<&str>,
     ) -> Hub {
+        self.hub_keeping_off(servers, folder, task, &[])
+    }
+
+    /// [`Self::hub`] with `off` (servers a client turned off in the task's former hub)
+    /// already off when its controls are published: no connect lands in between.
+    fn hub_keeping_off(
+        &self,
+        servers: Vec<ServerSpec>,
+        folder: Option<PathBuf>,
+        task: Option<&str>,
+        off: &[String],
+    ) -> Hub {
         let mut hub = Hub::new(servers, Timeouts::default())
             .with_tls(self.config.mcp_tls.clone())
             .with_launcher(crate::mcp::stdio_launcher(folder));
         if let Some(store) = &self.config.mcp_credentials {
             hub = hub.with_credentials(store.clone());
         }
+        hub.controls().keep_off(off);
         if let Some(task) = task {
             hub = hub.with_session(task);
             self.mcp.register(task, &hub.controls());
@@ -1243,7 +1256,18 @@ impl Harness {
         if current != servers.as_slice() {
             let had = task.mcp.is_some();
             let folder = Some(task.worktree.path.clone());
-            task.mcp = (!servers.is_empty()).then(|| self.hub(servers, folder, Some(&task.id)));
+            // The old hub's changes not journaled yet (a disconnect between two turns) are
+            // journaled before it goes; what a client turned off stays off in the new hub,
+            // by name, set before a client can reach it (issue #159).
+            let mut off = Vec::new();
+            if let Some(old) = task.mcp.as_mut() {
+                for (kind, payload) in self.shown_mcp_events(&task.id, old) {
+                    self.record(&task.id, None, kind, payload)?;
+                }
+                off = old.controls().turned_off();
+            }
+            task.mcp = (!servers.is_empty())
+                .then(|| self.hub_keeping_off(servers, folder, Some(&task.id), &off));
             if started && !had && task.mcp.is_some() {
                 let note = crate::engine::MCP_INSTRUCTIONS;
                 task.note = Some(match task.note.take() {

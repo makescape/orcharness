@@ -57,6 +57,9 @@ enum Command {
         String,
         Sender<Result<termorcharness_core::mcp::Status, String>>,
     ),
+    /// MCP servers a prepared session's first message names off (`mcpDisabled`), sent
+    /// just ahead of that message ([`Session::mcp_turn_off`]).
+    McpTurnOff(Vec<String>),
     Close,
 }
 
@@ -128,6 +131,9 @@ pub struct Spec {
     pub(crate) postman: Option<Arc<crate::mail::Postman>>,
     /// The engines' programs being updated: a restart of this one waits for its own.
     pub updates: Arc<crate::maintenance::Updates>,
+    /// The MCP servers `harness_start` names off (`mcpDisabled`): off before the engine
+    /// starts, so that it gets no native tool of theirs.
+    pub mcp_disabled: Vec<String>,
 }
 
 impl Spec {
@@ -617,6 +623,13 @@ impl Session {
             view.error = None;
         }
         Ok(view.clone())
+    }
+
+    /// The MCP servers the first message of a prepared session names off (`mcpDisabled`
+    /// of `harness_start`), sent just ahead of [`Self::first_turn`]: the thread turns them
+    /// off before it takes that message. A session gone meanwhile refuses the message too.
+    pub(crate) fn mcp_turn_off(&self, servers: Vec<String>) {
+        let _ = self.commands.send(Command::McpTurnOff(servers));
     }
 
     /// Human and automatic turns share this admission lock. A human turn is refused
@@ -1172,6 +1185,12 @@ fn run(
         .settle_trust(&mut task)
         .and_then(|_| harness.load_skills(&mut task))
         .and_then(|()| harness.attach_mcp(&mut task))
+        // Before the engine starts, which lists the native tools of the servers still on.
+        .and_then(|mcp| {
+            harness
+                .mcp_turn_off(&mut task, &spec.mcp_disabled)
+                .map(|_| mcp)
+        })
         .and_then(|mcp| harness.load_agents(&mut task).map(|()| mcp));
     // The engine learns of the task's MCP servers from the task (`Task::has_mcp`), at a
     // restart too.
@@ -1425,6 +1444,21 @@ fn run(
                     .unwrap_or_else(|p| p.into_inner())
                     .between_turns = false;
                 let _ = answer.send(status);
+                continue;
+            }
+            // Ahead of a prepared session's first message: its engine started with the
+            // native tools of every server, so it starts again without those turned off.
+            Ok(Command::McpTurnOff(servers)) => {
+                let restarted = harness
+                    .mcp_turn_off(&mut task, &servers)
+                    .map_err(|e| e.to_string())
+                    .and_then(|native| match native {
+                        true => engine.start_over(harness, &mut task),
+                        false => Ok(()),
+                    });
+                if let Err(error) = restarted {
+                    eprintln!("[termorcharness] serveurs MCP de {} : {error}", task.id);
+                }
                 continue;
             }
             Ok(Command::Rebase(with_conflicts, answer)) => {

@@ -175,6 +175,36 @@ impl Harness {
         Ok(projected(status))
     }
 
+    /// Turns each of `servers` of `task` off before its first turn (`mcpDisabled` of
+    /// `harness_start`, issue #159), as [`Harness::mcp_disconnect`] does; a name the task
+    /// does not have is ignored. Each change is journaled now (`mcp.status`). `true` when
+    /// the engine already got native tools of one of them (`codemode: false`, a prepared
+    /// session's): it must start again so that it no longer offers them.
+    pub fn mcp_turn_off(&self, task: &mut Task, servers: &[String]) -> Result<bool, HarnessError> {
+        let Some(hub) = task.mcp.as_mut() else {
+            return Ok(false);
+        };
+        let controls = hub.controls();
+        let native: Vec<&String> = servers
+            .iter()
+            .filter(|server| controls.disconnect(server).is_ok())
+            .filter(|server| {
+                controls
+                    .server(server)
+                    .is_some_and(|s| s.codemode == Some(false))
+            })
+            .collect();
+        for (kind, payload) in self.shown_mcp_events(&task.id, hub) {
+            self.record(&task.id, None, kind, payload)?;
+        }
+        Ok(!native.is_empty()
+            && (task.native_resources
+                || task
+                    .native_mcp
+                    .values()
+                    .any(|(server, _)| native.contains(&server))))
+    }
+
     /// The remote server `name`: of `task` when given, else one of the user's (as the
     /// probe finds it, `source` picking among the rows of one name). A task holds one
     /// server per name: a source there is refused. `logout`: only the credential's key

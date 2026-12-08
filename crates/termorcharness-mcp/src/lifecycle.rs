@@ -245,6 +245,29 @@ impl Controls {
         Ok(Status::Disabled)
     }
 
+    /// The servers a client turned off, in the hub's order.
+    pub fn turned_off(&self) -> Vec<String> {
+        let board = self.board();
+        board
+            .order
+            .iter()
+            .filter(|name| board.health.get(*name).is_some_and(|h| h.off))
+            .cloned()
+            .collect()
+    }
+
+    /// The task's hub built again (its servers changed): those of `servers` it still has
+    /// stay off, `disabled` with no new event (their change was journaled already).
+    pub fn keep_off(&self, servers: &[String]) {
+        let mut board = self.board();
+        for server in servers {
+            if let Some(health) = board.health.get_mut(server) {
+                health.off = true;
+                health.status = Status::Disabled;
+            }
+        }
+    }
+
     /// Turns `server` on again and forgets its failures and backoff: the next call
     /// connects it at once. A server that needs a login still needs it.
     pub fn connect(&self, server: &str) -> Result<Status, String> {

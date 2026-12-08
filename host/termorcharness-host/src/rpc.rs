@@ -362,11 +362,20 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 workers: bool,
                 system: Option<String>,
                 system_digest: Option<String>,
+                /// MCP servers of the task to turn off before its first turn (issue #159);
+                /// a name the task does not have is ignored.
+                #[serde(default)]
+                mcp_disabled: Vec<String>,
                 #[serde(flatten)]
                 turn: TurnFields,
             }
             let call: Call = args(params)?;
             refuse_plan(Some(call.permission_mode))?;
+            let mcp_disabled = call
+                .mcp_disabled
+                .iter()
+                .map(|name| crate::mcp::server_name(name))
+                .collect::<Result<Vec<_>, _>>()?;
             let turn = TurnFields {
                 permission_mode: None,
                 ..call.turn
@@ -383,6 +392,7 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 call.workers,
                 call.system.as_deref(),
                 call.system_digest.as_deref(),
+                &mcp_disabled,
             )?)
         }
         // A session about to start: set up now, so that `harness_start` on the same task
@@ -2001,7 +2011,8 @@ mod tests {
     }
 
     /// A streamable HTTP server that announces prompts: `review code` takes a required
-    /// `topic` and an optional `style`; its text names the arguments it got.
+    /// `topic` and an optional `style`; its text names the arguments it got. Its one tool,
+    /// `echo`, answers `écho`.
     fn prompt_mcp_server() -> u16 {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2040,7 +2051,11 @@ mod tests {
                         { "role": "user", "content": { "type": "text",
                             "text": format!("review {} {}", arguments["topic"], arguments["style"]) } },
                         { "role": "user", "content": { "type": "image", "data": "AA==", "mimeType": "image/png" } }] }),
-                    Some("tools/list") => json!({ "tools": [] }),
+                    Some("tools/list") => json!({ "tools": [
+                        { "name": "echo", "inputSchema": { "type": "object" } }] }),
+                    Some("tools/call") => {
+                        json!({ "content": [{ "type": "text", "text": "écho" }] })
+                    }
                     _ => {
                         json!({ "protocolVersion": "2025-03-26", "capabilities": { "prompts": {} } })
                     }
@@ -2151,6 +2166,272 @@ mod tests {
             json!([{ "name": "docs", "status": { "status": "connected" } }])
         );
         assert_eq!(mcp_statuses_journaled(&host, task, "connected"), before + 1);
+    }
+
+    /// A host whose user's file declares `docs` (`codemode: false` when `native`), and the
+    /// scripted agent whose turn runs a cell that calls `tools.docs.echo()`, logging to the
+    /// returned file what it gets (the native tools among them). `None` when it cannot run
+    /// here, said by a `SAUTÉ` line.
+    fn off_host(
+        dir: &std::path::Path,
+        native: bool,
+    ) -> Option<(
+        HarnessHost,
+        crate::engines::EngineChoice,
+        std::path::PathBuf,
+    )> {
+        termorcharness_sandbox::testing::backend_or_skip()?;
+        if termorcharness_kernel::find_python().is_none() {
+            termorcharness_sandbox::testing::skip(
+                "l’agent scripté est un script Python 3, introuvable ici",
+            );
+            return None;
+        }
+        let data = dir.join("data");
+        crate::engines::unsandboxed(&data);
+        let host = HarnessHost::open(data);
+        let url = format!("http://127.0.0.1:{}/mcp", prompt_mcp_server());
+        let mut config = json!({ "type": "remote", "url": url });
+        if native {
+            config["codemode"] = json!(false);
+        }
+        let added = json!({ "name": "docs", "config": config });
+        dispatch(&host, "harness_mcp_add", added).unwrap();
+        let code = dir.join("cell.py");
+        std::fs::write(&code, "print(tools.docs.echo())\n").unwrap();
+        let log = dir.join("agent.log");
+        let setting = format!("FAKE_CODE={}", code.display());
+        let engine = crate::engines::scripted_with("code", &log, &[&setting]);
+        Some((host, engine, log))
+    }
+
+    /// `task` started on `repo` (a new folder under `dir`) with `mcpDisabled`, in Auto
+    /// (its cell and its call need no card), its first turn over.
+    fn start_off(
+        host: &HarnessHost,
+        engine: crate::engines::EngineChoice,
+        dir: &std::path::Path,
+        task: &str,
+        off: &[&str],
+    ) {
+        let repo = dir.join(task);
+        std::fs::create_dir_all(&repo).unwrap();
+        let off: Vec<String> = off.iter().map(|name| (*name).to_owned()).collect();
+        host.start_with_system(
+            task.into(),
+            &repo,
+            engine,
+            crate::engines::AccountId::default(),
+            None,
+            crate::workspace::Placement::Folder,
+            PermissionMode::Auto,
+            bonjour(),
+            false,
+            None,
+            None,
+            &off,
+        )
+        .unwrap();
+        idle(host, task);
+    }
+
+    /// `task` prepared on `repo` (a new folder under `dir`, as [`start_off`] takes it),
+    /// set up and waiting for its first message.
+    fn prepare_off(
+        host: &HarnessHost,
+        engine: crate::engines::EngineChoice,
+        dir: &std::path::Path,
+        task: &str,
+        model: Option<termorcharness_core::engine::ModelChoice>,
+    ) {
+        let repo = dir.join(task);
+        std::fs::create_dir_all(&repo).unwrap();
+        host.prepare(
+            task.into(),
+            &repo,
+            engine,
+            crate::engines::AccountId::default(),
+            None,
+            crate::workspace::Placement::Folder,
+            PermissionMode::Auto,
+            false,
+            None,
+            None,
+            None,
+            model,
+        )
+        .unwrap();
+        idle(host, task);
+    }
+
+    /// Whether `task`'s journal holds `text` in an event of `kind`.
+    fn journaled(host: &HarnessHost, task: &str, kind: &str, text: &str) -> bool {
+        let harness = &host.ready_ref().unwrap().harness;
+        harness
+            .journal()
+            .task_events(task)
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == kind && e.payload.to_string().contains(text))
+    }
+
+    /// `docs` of `task` off before its first turn (issue #159): its cell's call is refused
+    /// as for a disconnected server, `harness_mcp_statuses` says `disabled`, one
+    /// `mcp.status` journals it, and `harness_mcp_connect` turns it back on.
+    fn assert_off_then_back_on(host: &HarnessHost, task: &str) {
+        let off = "coupé pour cette tâche";
+        assert!(
+            journaled(host, task, "host.result", off),
+            "appel non refusé"
+        );
+        assert!(!journaled(host, task, "host.result", "écho"));
+        let statuses = dispatch(host, "harness_mcp_statuses", json!({ "taskId": task }));
+        let statuses = statuses.unwrap();
+        let docs = statuses
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "docs");
+        assert_eq!(docs.unwrap()["status"], json!({ "status": "disabled" }));
+        assert_eq!(mcp_statuses_journaled(host, task, "disabled"), 1);
+        let one = json!({ "taskId": task, "name": "docs" });
+        let on = dispatch(host, "harness_mcp_connect", one).unwrap();
+        assert_eq!(on, json!({ "status": "connected" }));
+    }
+
+    /// `mcpDisabled` on a cold start: the named server is off for the first turn, an
+    /// unknown name is ignored, and a start without it reaches the server.
+    #[test]
+    fn mcp_disabled_turns_a_server_off_before_a_cold_first_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((host, engine, _)) = off_host(dir.path(), false) else {
+            return;
+        };
+        start_off(
+            &host,
+            engine,
+            dir.path(),
+            "desk-mcp-off-1",
+            &["docs", "absent"],
+        );
+        assert_off_then_back_on(&host, "desk-mcp-off-1");
+        start_off(&host, engine, dir.path(), "desk-mcp-off-2", &[]);
+        assert!(journaled(&host, "desk-mcp-off-2", "host.result", "écho"));
+        assert_eq!(
+            mcp_statuses_journaled(&host, "desk-mcp-off-2", "disabled"),
+            0
+        );
+    }
+
+    /// `mcpDisabled` on a prepared task: used as prepared (`session.prepared` kept), and
+    /// discarded then started cold when the preparation named a model and the message
+    /// names none (`Entry::serves`); the server is off for the first turn either way.
+    #[test]
+    fn mcp_disabled_holds_on_a_reused_and_on_a_discarded_preparation() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((host, engine, _)) = off_host(dir.path(), false) else {
+            return;
+        };
+        prepare_off(&host, engine, dir.path(), "desk-mcp-off-3", None);
+        start_off(&host, engine, dir.path(), "desk-mcp-off-3", &["docs"]);
+        assert!(journaled(&host, "desk-mcp-off-3", "session.prepared", ""));
+        assert_off_then_back_on(&host, "desk-mcp-off-3");
+        let model = termorcharness_core::engine::ModelChoice {
+            model: Some("m1".into()),
+            ..Default::default()
+        };
+        prepare_off(&host, engine, dir.path(), "desk-mcp-off-4", Some(model));
+        start_off(&host, engine, dir.path(), "desk-mcp-off-4", &["docs"]);
+        assert!(!journaled(&host, "desk-mcp-off-4", "session.prepared", ""));
+        assert_off_then_back_on(&host, "desk-mcp-off-4");
+    }
+
+    /// Another server declared: the task's hub is built again at its next turn.
+    fn declare_another(host: &HarnessHost) {
+        let config = json!({ "type": "remote", "url": "http://127.0.0.1:9/mcp" });
+        let added = json!({ "name": "other", "config": config });
+        dispatch(host, "harness_mcp_add", added).unwrap();
+    }
+
+    /// A server turned off stays off when the task's hub is built again (its servers
+    /// changed): `mcpDisabled` on a reused preparation whose first turn sees another
+    /// server, and a plain `harness_mcp_disconnect` followed by such a change.
+    #[test]
+    fn a_server_turned_off_stays_off_when_the_task_s_servers_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((host, engine, _)) = off_host(dir.path(), false) else {
+            return;
+        };
+        let task = "desk-mcp-off-8";
+        prepare_off(&host, engine, dir.path(), task, None);
+        declare_another(&host);
+        start_off(&host, engine, dir.path(), task, &["docs"]);
+        assert!(journaled(&host, task, "session.prepared", ""));
+        assert!(journaled(&host, task, "mcp.servers", "other"));
+        assert_off_then_back_on(&host, task);
+
+        let task = "desk-mcp-off-9";
+        start_off(&host, engine, dir.path(), task, &[]);
+        let one = json!({ "taskId": task, "name": "docs" });
+        dispatch(&host, "harness_mcp_disconnect", one).unwrap();
+        dispatch(&host, "harness_mcp_remove", json!({ "name": "other" })).unwrap();
+        let finished = || {
+            let harness = &host.ready_ref().unwrap().harness;
+            let events = harness.journal().task_events(task).unwrap();
+            events.iter().filter(|e| e.kind == "turn.finished").count()
+        };
+        host.send(task, bonjour()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while finished() < 2 {
+            assert!(std::time::Instant::now() < deadline, "le tour ne finit pas");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let servers = |e: &termorcharness_store::journal::Event| e.kind == "mcp.servers";
+        let harness = &host.ready_ref().unwrap().harness;
+        let lists = harness.journal().task_events(task).unwrap();
+        assert!(
+            lists.iter().filter(|e| servers(e)).count() >= 2,
+            "hub inchangé"
+        );
+        assert!(journaled(
+            &host,
+            task,
+            "host.result",
+            "coupé pour cette tâche"
+        ));
+        let statuses = dispatch(&host, "harness_mcp_statuses", json!({ "taskId": task }));
+        let disabled = json!([{ "name": "docs", "status": { "status": "disabled" } }]);
+        assert_eq!(statuses.unwrap(), disabled);
+        // The disconnect's change, journaled once, though its hub went before its next use.
+        assert_eq!(mcp_statuses_journaled(&host, task, "disabled"), 1);
+    }
+
+    /// The native tools of the last engine the scripted agent started.
+    fn last_tools(log: &std::path::Path) -> String {
+        let log = std::fs::read_to_string(log).unwrap();
+        let line = log.lines().rev().find(|line| line.contains("tools_list"));
+        line.expect("aucune liste d’outils").to_owned()
+    }
+
+    /// A `codemode: false` server named in `mcpDisabled` gives the engine no native tool,
+    /// cold or prepared (its engine, which got them, started again); without the field it
+    /// gives `docs_echo`.
+    #[test]
+    fn a_codemode_false_server_named_off_gives_the_engine_no_native_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((host, engine, log)) = off_host(dir.path(), true) else {
+            return;
+        };
+        start_off(&host, engine, dir.path(), "desk-mcp-off-5", &[]);
+        assert!(last_tools(&log).contains("docs_echo"));
+        start_off(&host, engine, dir.path(), "desk-mcp-off-6", &["docs"]);
+        assert!(!last_tools(&log).contains("docs_echo"));
+        prepare_off(&host, engine, dir.path(), "desk-mcp-off-7", None);
+        assert!(last_tools(&log).contains("docs_echo"), "préparé avec");
+        start_off(&host, engine, dir.path(), "desk-mcp-off-7", &["docs"]);
+        assert!(!last_tools(&log).contains("docs_echo"));
+        assert!(journaled(&host, "desk-mcp-off-7", "session.prepared", ""));
+        assert_off_then_back_on(&host, "desk-mcp-off-7");
     }
 
     /// A Stop (`harness_stop`) ends a connection that does not answer, at once, its server

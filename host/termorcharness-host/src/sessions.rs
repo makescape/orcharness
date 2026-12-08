@@ -476,6 +476,7 @@ impl HarnessHost {
             workers,
             None,
             None,
+            &[],
         )
     }
 
@@ -493,6 +494,7 @@ impl HarnessHost {
         workers: bool,
         system: Option<&str>,
         system_digest: Option<&str>,
+        mcp_disabled: &[String],
     ) -> Result<TaskView, String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
@@ -516,8 +518,10 @@ impl HarnessHost {
             if prepared.is_none() && sessions.contains_key(&task_id) {
                 return Err(format!("la tâche {task_id} existe déjà"));
             }
-            let (spec, print) = self.new_task(&wanted, permission_mode, turn.runtime.as_ref())?;
+            let (mut spec, print) =
+                self.new_task(&wanted, permission_mode, turn.runtime.as_ref())?;
             let Some(prepared) = prepared else {
+                spec.mcp_disabled = mcp_disabled.to_vec();
                 let session = Session::spawn(
                     Arc::clone(&ready.harness),
                     Arc::clone(&ready.hub),
@@ -534,6 +538,9 @@ impl HarnessHost {
             if let Some(session) = sessions.get(&task_id).filter(|_| serves) {
                 if prepared.mode != permission_mode {
                     turn.permission_mode = Some(permission_mode);
+                }
+                if !mcp_disabled.is_empty() {
+                    session.mcp_turn_off(mcp_disabled.to_vec());
                 }
                 match session.first_turn(turn) {
                     Ok(view) => {
@@ -619,6 +626,7 @@ impl HarnessHost {
             workers,
             postman: Some(Arc::clone(&ready.postman)),
             updates: Arc::clone(&ready.updates),
+            mcp_disabled: Vec::new(),
         };
         Ok((spec, print))
     }
@@ -853,6 +861,7 @@ impl HarnessHost {
                 workers,
                 postman: Some(Arc::clone(&ready.postman)),
                 updates: Arc::clone(&ready.updates),
+                mcp_disabled: Vec::new(),
             },
             turn,
             identity,
