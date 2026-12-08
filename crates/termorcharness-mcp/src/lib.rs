@@ -1122,12 +1122,12 @@ impl Hub {
         events
     }
 
-    /// Drops the connections of the servers a client turned off.
+    /// Drops the connections of the servers a client turned off, or off then on again.
     fn sweep(&mut self) {
         let off: Vec<String> = self
             .clients
             .keys()
-            .filter(|name| self.controls.off(name))
+            .filter(|name| !self.controls.live(name))
             .cloned()
             .collect();
         for name in off {

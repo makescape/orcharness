@@ -7,7 +7,7 @@
 //! off without waiting for a turn: the hub reads its switches on its next use. A login
 //! is the harness's, not a task's: its credential is the server's (its name and URL),
 //! for every task, in the store the host gave (`HarnessConfig::mcp_credentials`).
-use super::super::{Harness, HarnessError};
+use super::super::{Harness, HarnessError, Task};
 use crate::harness::shown;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
@@ -125,13 +125,42 @@ impl Harness {
     }
 
     /// Turns `server` of `task` on again and clears its failures: the next call connects
-    /// it at once.
+    /// it at once. Works during a turn: it only turns the hub's switch. Between turns,
+    /// the host then connects it on the task's thread ([`Harness::mcp_connect_now`]).
     pub fn mcp_connect(&self, task: &str, server: &str) -> Result<Status, HarnessError> {
         let status = self
             .mcp
             .controls(task)?
             .connect(server)
             .map_err(HarnessError::Mcp)?;
+        Ok(projected(status))
+    }
+
+    /// Connects `server` of `task` now, as its next call would (issue #156): within its
+    /// startup bound, then its tools listed within its catalog bound; its status after it
+    /// (`connected`, `failed`, `needs_auth`), each change journaled (`mcp.status`) as any
+    /// connection's. Run by the task's thread between two turns, on the task's own hub:
+    /// [`Harness::mcp_connect`] turned it on first. A Stop or a close raised after the
+    /// host accepted the request (`since`, as for [`Harness::mcp_prompts`]) ends it; the
+    /// server's status then stays (`pending`), and its next use connects it.
+    pub fn mcp_connect_now(
+        &self,
+        task: &mut Task,
+        since: Option<u64>,
+        server: &str,
+    ) -> Result<Status, HarnessError> {
+        let stopped = super::prompts::request_stop(task, since);
+        let hub = task.mcp.as_mut().ok_or_else(|| {
+            HarnessError::Mcp(format!("la tâche {} n'a pas de serveur MCP", task.id))
+        })?;
+        // Its error is its status: told below, journaled with the events.
+        let _ = hub.tools(Some(server), &stopped);
+        for (kind, payload) in self.shown_mcp_events(&task.id, hub) {
+            self.record(&task.id, None, kind, payload)?;
+        }
+        let status = hub.controls().status(server).ok_or_else(|| {
+            HarnessError::Mcp(format!("pas de serveur {server} dans cette tâche"))
+        })?;
         Ok(projected(status))
     }
 

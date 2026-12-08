@@ -268,9 +268,14 @@ impl Controls {
         std::mem::take(&mut self.board().events)
     }
 
-    /// Whether `server` is turned off.
-    pub(crate) fn off(&self, server: &str) -> bool {
-        self.board().health.get(server).is_some_and(|h| h.off)
+    /// Whether a connection of `server` may still serve: on, and `connected`. One turned
+    /// off, or off then on again before the hub's next use (its status no longer
+    /// `connected`), is dropped, so the next use opens a new one and says so.
+    pub(crate) fn live(&self, server: &str) -> bool {
+        self.board()
+            .health
+            .get(server)
+            .is_some_and(|h| !h.off && h.status == Status::Connected)
     }
 
     /// Why the next call may not connect `server` now: off, waiting for its backoff,

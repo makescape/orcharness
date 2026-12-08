@@ -2448,6 +2448,75 @@ fn a_task_s_servers_are_switched_by_its_id_while_its_hub_lives() {
     assert!(harness.mcp_statuses("desk-mcp").is_err());
 }
 
+/// Connecting a server at once (issue #156) answers where it ended, as its journal says:
+/// a server answering 401 with no credential is `needs_auth`, a command that does not
+/// start is `failed` with its error.
+#[test]
+fn connecting_at_once_answers_needs_auth_or_failed() {
+    use std::io::{BufRead, BufReader, Write};
+    if !runnable() {
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let Ok(mut socket) = socket else { break };
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            let _ = write!(
+                socket,
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"
+            );
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    let harness = harness(&data);
+    let locked = remote(&format!("http://127.0.0.1:{port}/mcp"));
+    harness.add_mcp_server("locked", &locked).unwrap();
+    let dead = json!({ "type": "local", "command": ["/nonexistent/termorcharness-dead"] });
+    harness.add_mcp_server("dead", &dead).unwrap();
+    let mut task = harness
+        .create_task(&repo, "mcp-connect-now", "HEAD")
+        .unwrap();
+    assert!(harness.attach_mcp(&mut task).unwrap());
+    let mut connect = |name: &str| {
+        assert_eq!(
+            harness.mcp_connect("mcp-connect-now", name).unwrap(),
+            Status::Pending
+        );
+        harness.mcp_connect_now(&mut task, None, name).unwrap()
+    };
+    let locked = connect("locked");
+    assert!(
+        matches!(&locked, Status::NeedsAuth { error } if error.contains("401")),
+        "{locked:?}"
+    );
+    let dead = connect("dead");
+    assert!(
+        matches!(&dead, Status::Failed { error } if error.contains("dead")),
+        "{dead:?}"
+    );
+    let journaled: Vec<String> = harness
+        .journal()
+        .task_events("mcp-connect-now")
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "mcp.status")
+        .map(|e| format!("{}={}", e.payload["server"], e.payload["status"]))
+        .collect();
+    assert!(
+        journaled.contains(&r#""locked"="needs_auth""#.to_owned())
+            && journaled.contains(&r#""dead"="failed""#.to_owned()),
+        "{journaled:?}"
+    );
+    harness.close_task(task).unwrap();
+}
+
 /// The listing and the probe say where a user's server stands outside a task: off is
 /// `disabled`; a server that answers 401 with no credential to send is `needs_auth`,
 /// and nothing logs in by itself.

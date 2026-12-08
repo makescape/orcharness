@@ -159,12 +159,15 @@ impl HarnessHost {
             .collect())
     }
 
+    /// Turns `name` of `task` on at once (a running turn's next use connects it), then,
+    /// between turns, connects it on the task's thread and answers its real status
+    /// (issue #156).
     pub fn mcp_connect(&self, task: &str, name: &str) -> Result<McpStatus, String> {
         let harness = &self.ready_ref()?.harness;
-        harness
-            .mcp_connect(task, name)
-            .map(status)
-            .map_err(|e| e.to_string())
+        let switched = harness.mcp_connect(task, name).map_err(|e| e.to_string())?;
+        Ok(status(
+            self.mcp_connect_now(task, name)?.unwrap_or(switched),
+        ))
     }
 
     pub fn mcp_disconnect(&self, task: &str, name: &str) -> Result<McpStatus, String> {
