@@ -2,8 +2,11 @@
 //! before anything runs.
 use crate::http::Url;
 use crate::redact;
+use crate::Timeouts;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -34,6 +37,80 @@ pub struct ServerSpec {
     /// Values that came from a variable (`${TOKEN}`): masked wherever the spec
     /// or an error about it is shown.
     pub secrets: Vec<String>,
+    /// Stdio: where the server works, relative to the task's folder or absolute
+    /// (OpenCode's `cwd`); `None` works in the task's folder.
+    pub cwd: Option<PathBuf>,
+    /// This server's own bounds, over the hub's ([`PhaseTimeouts::over`]).
+    pub timeouts: PhaseTimeouts,
+    /// OpenCode's `codemode`, carried for step 3; nothing reads it yet.
+    pub codemode: Option<bool>,
+    /// OpenCode's `protocol`, carried for step 4; nothing reads it yet.
+    pub protocol: Option<Protocol>,
+    /// OpenCode's `oauth` of a remote server, carried for step 4; nothing reads it yet.
+    pub oauth: Option<OAuth>,
+}
+
+/// Bounds a server sets for itself, each phase on its own (OpenCode's `timeout`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PhaseTimeouts {
+    pub startup: Option<Duration>,
+    pub catalog: Option<Duration>,
+    pub execution: Option<Duration>,
+}
+
+impl PhaseTimeouts {
+    /// `base` with each phase this one sets replaced.
+    pub fn over(self, base: Timeouts) -> Timeouts {
+        Timeouts {
+            startup: self.startup.unwrap_or(base.startup),
+            catalog: self.catalog.unwrap_or(base.catalog),
+            execution: self.execution.unwrap_or(base.execution),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// OpenCode's MCP protocol negotiation (`packages/schema/src/mcp.ts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Protocol {
+    #[serde(rename = "legacy")]
+    Legacy,
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "2026-07-28")]
+    Revision20260728,
+}
+
+impl Protocol {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "legacy" => Some(Self::Legacy),
+            "auto" => Some(Self::Auto),
+            "2026-07-28" => Some(Self::Revision20260728),
+            _ => None,
+        }
+    }
+}
+
+/// OpenCode's `oauth` of a remote server: `false` turns its detection off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OAuth {
+    Off,
+    Client(OAuthClient),
+}
+
+/// `client_secret` is a secret: it joins [`ServerSpec::secrets`] and is never shown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OAuthClient {
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub scope: Option<String>,
+    pub callback_port: Option<u16>,
+    pub redirect_uri: Option<String>,
+    pub auth_server_metadata_url: Option<String>,
 }
 
 impl std::fmt::Debug for ServerSpec {
@@ -107,6 +184,11 @@ impl ServerSpec {
             headers: Vec::new(),
             env: Vec::new(),
             secrets: Vec::new(),
+            cwd: None,
+            timeouts: PhaseTimeouts::default(),
+            codemode: None,
+            protocol: None,
+            oauth: None,
         })
     }
 
@@ -140,6 +222,11 @@ impl ServerSpec {
             headers: Vec::new(),
             env: Vec::new(),
             secrets: Vec::new(),
+            cwd: None,
+            timeouts: PhaseTimeouts::default(),
+            codemode: None,
+            protocol: None,
+            oauth: None,
         })
     }
 
@@ -213,6 +300,61 @@ impl ServerSpec {
             let names: Vec<&str> = self.env.iter().map(|(n, _)| n.as_str()).collect();
             value["env"] = json!(names);
         }
+        if let Some(cwd) = &self.cwd {
+            value["cwd"] = json!(self.mask(&cwd.to_string_lossy()));
+        }
+        if !self.timeouts.is_empty() {
+            let mut timeout = serde_json::Map::new();
+            for (phase, bound) in [
+                ("startup", self.timeouts.startup),
+                ("catalog", self.timeouts.catalog),
+                ("execution", self.timeouts.execution),
+            ] {
+                if let Some(bound) = bound {
+                    timeout.insert(phase.into(), json!(bound.as_millis() as u64));
+                }
+            }
+            value["timeout"] = Value::Object(timeout);
+        }
+        if let Some(codemode) = self.codemode {
+            value["codemode"] = json!(codemode);
+        }
+        if let Some(protocol) = self.protocol {
+            value["protocol"] = json!(protocol);
+        }
+        if let Some(oauth) = &self.oauth {
+            value["oauth"] = oauth_view(oauth, &self.secrets);
+        }
         value
     }
+}
+
+/// What may be shown of `oauth`: `client_secret` as `***` whatever its value, the
+/// other strings with `secrets` masked, URLs as [`redact::url`] shows them.
+pub fn oauth_view(oauth: &OAuth, secrets: &[String]) -> Value {
+    let OAuth::Client(client) = oauth else {
+        return json!(false);
+    };
+    let text = |text: &Option<String>| text.as_ref().map(|t| json!(redact::mask(t, secrets)));
+    let url = |text: &Option<String>| text.as_ref().map(|t| json!(redact::url(t, secrets)));
+    let fields = [
+        ("client_id", text(&client.client_id)),
+        (
+            "client_secret",
+            client.client_secret.as_ref().map(|_| json!("***")),
+        ),
+        ("scope", text(&client.scope)),
+        ("callback_port", client.callback_port.map(|p| json!(p))),
+        ("redirect_uri", url(&client.redirect_uri)),
+        (
+            "auth_server_metadata_url",
+            url(&client.auth_server_metadata_url),
+        ),
+    ];
+    Value::Object(
+        fields
+            .into_iter()
+            .filter_map(|(key, shown)| Some((key.to_owned(), shown?)))
+            .collect(),
+    )
 }

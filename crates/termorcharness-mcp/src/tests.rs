@@ -518,6 +518,21 @@ fn each_phase_of_a_server_waits_its_own_bound() {
     }
 }
 
+/// A server's own bound (OpenCode's per-server `timeout`) replaces the hub's for that
+/// server only: a 1 s execution bound fails its hung call while the hub's is 60 s.
+#[cfg(unix)]
+#[test]
+fn a_server_s_own_bound_replaces_the_hub_s() {
+    let (launcher, _) = plain_launcher();
+    let mut own = stdio_spec("own", FAKE_STDIO);
+    own.timeouts.execution = Some(Duration::from_secs(1));
+    let mut hub = Hub::new(vec![own], each(Duration::from_secs(60))).with_launcher(launcher);
+    let started = Instant::now();
+    let error = hub.call("own", "hang", json!({}), &|| false).unwrap_err();
+    assert!(error.contains("pas de réponse en 1 s"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
 /// The restarts and the disabling of a silent server count as for any other failure,
 /// and its reasons say it stopped answering.
 #[cfg(unix)]
@@ -997,6 +1012,11 @@ fn a_stdio_server_without_launcher_or_whose_launch_fails_never_runs() {
         headers: Vec::new(),
         env: Vec::new(),
         secrets: Vec::new(),
+        cwd: None,
+        timeouts: PhaseTimeouts::default(),
+        codemode: None,
+        protocol: None,
+        oauth: None,
     };
     let mut bare = Hub::new(vec![spec.clone()], each(Duration::from_secs(5)));
     assert!(bare

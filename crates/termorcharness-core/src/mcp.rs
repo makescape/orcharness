@@ -38,8 +38,14 @@ pub fn stdio_server_command(spec: &ServerSpec, folder: Option<&Path>) -> Result<
     // The daemon's environment is inherited whole: the harness puts no secret of its
     // own there (the engines' credentials go to their child only).
     command.envs(spec.env.iter().map(|(name, value)| (name, value)));
-    if let Some(folder) = folder {
-        command.current_dir(folder);
+    // Its own `cwd` (OpenCode's), relative to the folder or absolute; else the folder.
+    let dir = match (folder, &spec.cwd) {
+        (Some(folder), Some(cwd)) => Some(folder.join(cwd)),
+        (None, Some(cwd)) => Some(cwd.clone()),
+        (folder, None) => folder.map(Path::to_path_buf),
+    };
+    if let Some(dir) = dir {
+        command.current_dir(dir);
     }
     Ok(command)
 }

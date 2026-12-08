@@ -19,7 +19,9 @@ mod tls;
 use http::{next_event, request, Hangup, Response, Url};
 pub use rustls::pki_types::CertificateDer;
 use serde_json::{json, Value};
-pub use spec::{valid_name, ServerSpec, TransportKind};
+pub use spec::{
+    oauth_view, valid_name, OAuth, OAuthClient, PhaseTimeouts, Protocol, ServerSpec, TransportKind,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -573,6 +575,14 @@ impl Hub {
         &self.servers
     }
 
+    /// The bounds of `name`: its own phases over the hub's.
+    fn bounds(&self, name: &str) -> Timeouts {
+        self.servers
+            .iter()
+            .find(|spec| spec.name == name)
+            .map_or(self.timeouts, |spec| spec.timeouts.over(self.timeouts))
+    }
+
     /// Restarts and disablings of stdio servers since the last call, for the journal.
     pub fn take_events(&mut self) -> Vec<HubEvent> {
         let mut events = self.supervisor.take_events();
@@ -619,8 +629,9 @@ impl Hub {
     fn connect(&mut self, spec: &ServerSpec, stop: Stop) -> Result<Client, String> {
         let name = spec.name.as_str();
         let error = |failure: Failure| format!("MCP server {name}: {}", failure.message());
+        let startup = spec.timeouts.over(self.timeouts).startup;
         if spec.transport != TransportKind::Stdio {
-            let wait = Wait::new(self.timeouts.startup, stop);
+            let wait = Wait::new(startup, stop);
             let mut client = Client::new(self.open(spec, wait).map_err(error)?);
             return match client.handshake(wait) {
                 Ok(()) => Ok(client),
@@ -629,7 +640,7 @@ impl Hub {
         }
         loop {
             self.supervisor.before_launch(name)?;
-            let wait = Wait::new(self.timeouts.startup, stop);
+            let wait = Wait::new(startup, stop);
             let mut client = Client::new(self.open(spec, wait).map_err(error)?);
             self.supervisor.launched(name);
             match client.handshake(wait) {
@@ -735,7 +746,7 @@ impl Hub {
         };
         let mut listing = serde_json::Map::new();
         for name in names {
-            let catalog = self.timeouts.catalog;
+            let catalog = self.bounds(&name).catalog;
             let listed = |client: &mut Client| client.list_tools(Wait::new(catalog, stop));
             let entry = match self.with_client(&name, stop, listed) {
                 Ok(tools) => self.masked(&name, Value::Array(tools)),
@@ -753,7 +764,7 @@ impl Hub {
     /// it asks, the [`INTERRUPTED`] error: the caller ends there, never as if the tool
     /// were not read-only.
     pub fn read_only(&mut self, server: &str, tool: &str, stop: Stop) -> Result<bool, String> {
-        let catalog = self.timeouts.catalog;
+        let catalog = self.bounds(server).catalog;
         let listed = |client: &mut Client| match &client.read_only {
             Some(names) => Ok(names.contains(tool)),
             None => client
@@ -779,7 +790,7 @@ impl Hub {
         stop: Stop,
     ) -> Result<Value, String> {
         let params = json!({ "name": tool, "arguments": arguments });
-        let execution = self.timeouts.execution;
+        let execution = self.bounds(server).execution;
         self.with_client(server, stop, |client| {
             client.request("tools/call", params, Wait::new(execution, stop))
         })
