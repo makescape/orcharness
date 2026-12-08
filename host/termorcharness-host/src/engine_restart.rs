@@ -525,6 +525,18 @@ impl LiveEngine {
         Ok(())
     }
 
+    /// A prepared session whose first message turned off a server whose native tools its
+    /// engine got (`mcpDisabled`): a new engine before that message, with nothing before
+    /// it, that lists the tools again without them. Failed: the next turn starts one.
+    pub fn start_over(&mut self, harness: &Harness, task: &mut Task) -> Result<(), String> {
+        self.engine = None;
+        self.models.applied = None;
+        let mut engine = self.launch.connect(harness, task, None, false)?;
+        self.models.apply_session(harness, task, engine.as_mut())?;
+        self.engine = Some(engine);
+        Ok(())
+    }
+
     /// The engine after [`Self::end_conversation`]: a new session from the recap that says
     /// why, on the session's model. A failure is said and tried again at the next message.
     fn renewed(&mut self, harness: &Harness, task: &mut Task) -> Result<(), String> {
