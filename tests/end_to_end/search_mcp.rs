@@ -365,6 +365,57 @@ fn a_stdio_server_that_keeps_dying_is_journaled_then_disabled() {
     harness.close_task(task).unwrap();
 }
 
+/// A sandboxed stdio server that stops answering `tools/list` with a long stderr (it
+/// closes its stdout, but under the sandbox the harness sees no end of stream: the
+/// request times out, after `exec_timeout`): `print(mcp_tools())` cuts the server's quoted error,
+/// never the harness's hint, printed whole on its own line before it.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "stdio MCP servers are refused on Windows (ServerSpec::parse), and the server is in sh"
+)]
+fn a_silent_sandboxed_server_keeps_its_whole_hint_in_the_printed_listing() {
+    // Unwrapped (container, SSH host): no profile holds the server, nothing to check.
+    if python().is_none() || termorcharness::sandbox::unwrapped() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let script = STDIO_SERVER.replace(
+        r#"*'"method":"tools/list"'*) r="#,
+        r#"*'"method":"tools/list"'*) printf '%0300d\n' 0 >&2; exec 1>&-; sleep 30 ;; *'"method":"unused"'*) r="#,
+    );
+    let silent = format!("silent=stdio:{}", json!(["/bin/sh", "-c", script]));
+    let mut config = HarnessConfig::new(dir.path().join("data"));
+    config.mcp_servers = vec![termorcharness::mcp::ServerSpec::parse(&silent).unwrap()];
+    config.exec_timeout = std::time::Duration::from_secs(3);
+    let approver = Scripted::new(vec![Decision::Allow.into()]);
+    let harness = Harness::open(config, approver, Arc::new(Collect::default())).unwrap();
+    let mut task = harness.create_task(&repo, "mcp-silent", "HEAD").unwrap();
+    let mut engine = ScriptedEngine::from_cells(&["print(termorcharness.mcp_tools())"]);
+    harness
+        .run_turn(&mut task, "Liste les outils MCP", &mut engine)
+        .unwrap();
+    let journal = harness.journal().events("mcp-silent", 0, 1000).unwrap();
+    let output: String = journal
+        .iter()
+        .filter(|e| e.kind == "kernel.output")
+        .map(|e| e.payload["text"].as_str().unwrap_or("").to_string())
+        .collect();
+    let hint = format!(
+        "\n[harness] \"silent\": {}\n",
+        termorcharness::mcp::SANDBOX_HINT
+    );
+    assert!(output.contains(&hint), "{output}");
+    assert!(
+        output.contains(
+            "\"silent\": out of reach, \"MCP server silent: le serveur stdio ne répond plus"
+        ) && output.contains("\u{2026}\" [cut]"),
+        "{output}"
+    );
+    harness.close_task(task).unwrap();
+}
+
 #[test]
 fn an_mcp_tool_is_called_from_the_kernel_through_a_card_and_the_journal() {
     if python().is_none() {

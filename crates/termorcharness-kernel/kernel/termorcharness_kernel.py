@@ -786,6 +786,14 @@ def _mcp_error_lines(errors):
             f"{_mcp_quoted(error, MCP_ERROR_CHARS)}" for server, error in errors.items()]
 
 
+def _mcp_hint_lines(listing):
+    """The harness's own `hint` beside a server's error (the sandbox may be why it does
+    not answer): printed first and whole, apart from the server's quoted, cut text."""
+    return [f"[harness] {_mcp_quoted(server, MCP_NAME_CHARS)}: {entry['hint']}"
+            for server, entry in (listing or {}).items()
+            if isinstance(entry, dict) and isinstance(entry.get("hint"), str)]
+
+
 class McpTools(dict):
     """Result of termorcharness.mcp_tools(): the listing as the harness gives it,
     {server: [{name, description, inputSchema}, ...]} or {server: {"error": ...}}.
@@ -802,7 +810,8 @@ class McpTools(dict):
             lines.extend(f"  {_mcp_quoted(tool.get('name'), MCP_NAME_CHARS)}: "
                          f"{_mcp_quoted(tool.get('description'), MCP_TOOL_CHARS)}"
                          for tool in tools if isinstance(tool, dict))
-        return _mcp_bounded(lines + _mcp_error_lines(errors), 0, "lines")
+        return _mcp_bounded(_mcp_hint_lines(self) + lines + _mcp_error_lines(errors), 0,
+                            "lines")
 
     __repr__ = __str__
 
@@ -815,6 +824,7 @@ class McpSearch(list):
 
     def __init__(self, listing, terms, limit):
         tools, self.unavailable = _mcp_entries(listing)
+        self._hints = _mcp_hint_lines(listing)
         scored = []
         for server, tool in tools:
             name = str(tool.get("name") or "").lower()
@@ -834,7 +844,8 @@ class McpSearch(list):
             lines.append("no tool matches: try other words, or termorcharness.mcp_tools()")
         if self.truncated:
             lines.append(f"[more tools match: narrow the query or raise limit, up to {MCP_SEARCH_MAX}]")
-        return _mcp_bounded(lines + _mcp_error_lines(self.unavailable), 0, "lines")
+        return _mcp_bounded(self._hints + lines + _mcp_error_lines(self.unavailable), 0,
+                            "lines")
 
     __repr__ = __str__
 

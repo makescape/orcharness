@@ -329,7 +329,8 @@ fn the_command_of_a_stdio_server_is_a_json_array() {
 }
 
 /// A stdio MCP server in `sh`: `echo` answers, `ping_me` pings the client
-/// first and waits for its answer, `crash` kills the server, `hang` never answers.
+/// first and waits for its answer, `crash` kills the server, `hang` never answers,
+/// `refuse` returns a JSON-RPC error.
 #[cfg(unix)]
 const FAKE_STDIO: &str = r#"
 while IFS= read -r line; do
@@ -340,6 +341,9 @@ while IFS= read -r line; do
     *'"method":"tools/list"'*) r='{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}' ;;
     *'"name":"crash"'*) echo "crashing on purpose" >&2; exit 3 ;;
     *'"name":"hang"'*) continue ;;
+    *'"name":"refuse"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"refused by the server"}}\n' "$id"
+      continue ;;
     *'"name":"ping_me"'*)
       echo 'not json: a stray log line'
       printf '{"jsonrpc":"2.0","id":"p1","method":"ping"}\n'
@@ -437,7 +441,115 @@ fn a_sandboxed_stdio_server_that_stops_answering_points_to_the_users_grant() {
             && error.contains("bac à sable du harness")
             && error.contains(r#""termorcharness": {"unsandboxed": true}"#)
             && error.contains("Seul l'utilisateur")
-            && error.contains("le modèle ne peut pas l'accorder"),
+            && error.contains("le modèle ne peut pas l'accorder")
+            && error.ends_with(&format!("call. {SANDBOX_HINT}")),
+        "{error}"
+    );
+}
+
+/// A sandboxed server whose stream breaks while its process lives: in a listing the
+/// hint is its own key, never inside the error a renderer quotes and cuts.
+#[cfg(unix)]
+#[test]
+fn a_listing_gives_the_sandbox_hint_apart_from_the_servers_error() {
+    let (launcher, _) = plain_launcher();
+    let closing = FAKE_STDIO.replace(
+        r#"*'"method":"tools/list"'*) r="#,
+        r#"*'"method":"tools/list"'*) exec 1>&-; sleep 30 ;; *'"method":"unused"'*) r="#,
+    );
+    let mut hub = Hub::new(vec![stdio_spec("fake", &closing)], Duration::from_secs(5))
+        .with_launcher(launcher);
+    let listing = hub.tools(None).unwrap();
+    let error = listing["fake"]["error"].as_str().unwrap();
+    assert!(
+        error.contains("ne répond plus : flux fermé par le serveur")
+            && !error.contains("unsandboxed"),
+        "{error}"
+    );
+    assert_eq!(listing["fake"]["hint"], SANDBOX_HINT);
+}
+
+/// What supervision journals of a silent server is the failure alone: the hint goes
+/// to the caller, not into `mcp.restarted` or `mcp.disabled`, and the restarts and
+/// the disabling count as for any other failure.
+#[cfg(unix)]
+#[test]
+fn a_silent_server_is_restarted_then_disabled_with_reasons_free_of_the_hint() {
+    let (launcher, started) = plain_launcher();
+    let mut hub = Hub::new(
+        vec![stdio_spec("fake", FAKE_STDIO)],
+        Duration::from_millis(300),
+    )
+    .with_launcher(launcher);
+    let errors: Vec<String> = (0..=MAX_RESTARTS)
+        .map(|_| hub.call("fake", "hang", json!({})).unwrap_err())
+        .collect();
+    assert!(errors[..5]
+        .iter()
+        .all(|e| e.contains("restarts on the next call") && e.ends_with(SANDBOX_HINT)));
+    let last = &errors[5];
+    assert!(
+        last.contains("disabled for this task after 5 restarts") && last.ends_with(SANDBOX_HINT),
+        "{last}"
+    );
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 6);
+    let events = hub.take_events();
+    let kinds: Vec<&str> = events.iter().map(|e| e.kind).collect();
+    assert_eq!(
+        kinds,
+        [vec!["mcp.restarted"; 5], vec!["mcp.disabled"]].concat()
+    );
+    for event in &events {
+        let reason = event.payload["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("ne répond plus") && !reason.contains("unsandboxed"),
+            "{reason}"
+        );
+    }
+    let refused = hub.call("fake", "echo", json!({})).unwrap_err();
+    assert!(refused.contains("disabled"), "{refused}");
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 6);
+}
+
+/// An error the server returned is its answer, not silence: no hint.
+#[cfg(unix)]
+#[test]
+fn a_json_rpc_error_from_a_sandboxed_server_gets_no_sandbox_hint() {
+    let (launcher, _) = plain_launcher();
+    let mut hub = Hub::new(vec![stdio_spec("fake", FAKE_STDIO)], Duration::from_secs(5))
+        .with_launcher(launcher);
+    let error = hub.call("fake", "refuse", json!({})).unwrap_err();
+    assert_eq!(error, "MCP server fake: tools/call : refused by the server");
+}
+
+/// A remote server that never answers a call: the harness sandboxes nothing of it,
+/// so no hint.
+#[test]
+fn a_silent_http_server_gets_no_sandbox_hint() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for mut socket in accept(listener, None) {
+            let (_, _, body) = read_request(&mut socket);
+            let method = body["method"].as_str().unwrap_or("").to_string();
+            match body.get("id") {
+                _ if method == "tools/call" => held.push(socket),
+                None => send(
+                    &mut socket,
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n",
+                ),
+                Some(id) => {
+                    let reply = result(id, &method).to_string();
+                    send(&mut socket, &format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()));
+                }
+            }
+        }
+    });
+    let mut hub = Hub::new(vec![spec_http(port)], Duration::from_secs(1));
+    let error = hub.call("db", "query", json!({})).unwrap_err();
+    assert!(
+        error.starts_with("MCP server db: ") && !error.contains("unsandboxed"),
         "{error}"
     );
 }
