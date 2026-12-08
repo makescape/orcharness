@@ -990,8 +990,25 @@ fn mcp(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String>
             json(host.enable_mcp_server(&name, call.enabled)?)
         }
         "harness_mcp_probe" => {
-            let call: Name = args(params)?;
-            json(host.probe_mcp_server(&crate::mcp::server_name(&call.name)?)?)
+            #[derive(Deserialize)]
+            struct Call {
+                name: String,
+                /// Absent or `null`: the one row of the name, as before.
+                #[serde(default)]
+                source: Option<String>,
+                /// The probe is never a task's: a `taskId` is refused, never ignored.
+                #[serde(default, rename = "taskId")]
+                task_id: Option<Value>,
+            }
+            let call: Call = args(params)?;
+            if call.task_id.is_some() {
+                return Err(
+                    "harness_mcp_probe ne prend pas de taskId : la sonde se fait hors tâche".into(),
+                );
+            }
+            let name = crate::mcp::server_name(&call.name)?;
+            let source = crate::mcp::server_source(call.source)?;
+            json(host.probe_mcp_server(&name, source.as_deref())?)
         }
         _ => mcp_task(host, method, params),
     }
@@ -1008,9 +1025,11 @@ fn mcp_task(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             crate::mcp::server_name(&call.name)?,
         ))
     };
-    let named = |call: McpServerRef| -> Result<(String, Option<String>), String> {
+    type Named = (String, Option<String>, Option<String>);
+    let named = |call: McpServerRef| -> Result<Named, String> {
         let task = call.task_id.as_deref().map(task_id).transpose()?;
-        Ok((crate::mcp::server_name(&call.name)?, task))
+        let source = crate::mcp::server_source(call.source)?;
+        Ok((crate::mcp::server_name(&call.name)?, task, source))
     };
     match method {
         "harness_mcp_statuses" => {
@@ -1026,12 +1045,12 @@ fn mcp_task(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             json(host.mcp_disconnect(&task, &name)?)
         }
         "harness_mcp_login" => {
-            let (name, task) = named(args(params)?)?;
-            json(host.mcp_login(&name, task.as_deref())?)
+            let (name, task, source) = named(args(params)?)?;
+            json(host.mcp_login(&name, task.as_deref(), source.as_deref())?)
         }
         "harness_mcp_logout" => {
-            let (name, task) = named(args(params)?)?;
-            json(host.mcp_logout(&name, task.as_deref())?)
+            let (name, task, source) = named(args(params)?)?;
+            json(host.mcp_logout(&name, task.as_deref(), source.as_deref())?)
         }
         "harness_mcp_login_status" => {
             let call: McpLoginRef = args(params)?;
@@ -1953,6 +1972,15 @@ mod tests {
         assert!(dispatch(&host, "harness_mcp_login_status", json!({ "login": 999 })).is_err());
         let gone = dispatch(&host, "harness_mcp_logout", json!({ "name": "docs" })).unwrap();
         assert_eq!(gone, json!({ "removed": false }));
+        let picked = json!({ "name": "docs", "source": "user" });
+        let picked = dispatch(&host, "harness_mcp_logout", picked).unwrap();
+        assert_eq!(picked, json!({ "removed": false }));
+        let other = json!({ "name": "docs", "source": "elsewhere" });
+        let refused = dispatch(&host, "harness_mcp_probe", other).unwrap_err();
+        assert!(refused.contains("source invalide"), "{refused}");
+        let tied = json!({ "name": "docs", "taskId": "desk-none", "source": "user" });
+        let refused = dispatch(&host, "harness_mcp_probe", tied).unwrap_err();
+        assert!(refused.contains("ne prend pas de taskId"), "{refused}");
         assert!(dispatch(&host, "harness_mcp_login", json!({ "name": "absent" })).is_err());
         for (method, works) in [
             ("harness_mcp_statuses", false),

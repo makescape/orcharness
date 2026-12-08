@@ -191,8 +191,12 @@ impl HarnessHost {
         // MCP servers of `mcp.json` in the data directory, of OpenCode's global files and
         // of trusted projects (DEV-ESC-64).
         config.declared_mcp = true;
-        config.native_mcp = termorcharness_core::harness::native_mcp_files();
-        // This crate's own tests list the servers: they never read the user's OpenCode files.
+        // This crate's own tests list the servers (the agents' own too, issue #149): they
+        // never read the user's OpenCode, Claude Code or Codex files.
+        config.native_mcp = match cfg!(test) {
+            true => Vec::new(),
+            false => termorcharness_core::harness::native_mcp_files(),
+        };
         config.opencode_mcp = match cfg!(test) {
             true => Vec::new(),
             false => termorcharness_core::harness::opencode_mcp_files(),

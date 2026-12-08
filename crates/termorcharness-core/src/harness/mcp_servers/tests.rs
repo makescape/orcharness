@@ -389,7 +389,7 @@ fn a_probe_lists_tools_or_says_why_without_a_secret() {
     let url = format!("http://127.0.0.1:{port}/mcp");
     let good = json!({ "type": "remote", "url": url, "headers": { "Authorization": "Bearer {env:TOKEN}" } });
     harness.add_mcp_server("db", &good).unwrap();
-    let probe = harness.probe_mcp_server("db").unwrap();
+    let probe = harness.probe_mcp_server("db", None).unwrap();
     assert_eq!(probe.error, None);
     assert_eq!(
         (probe.source.as_str(), probe.file.is_some()),
@@ -400,16 +400,24 @@ fn a_probe_lists_tools_or_says_why_without_a_secret() {
 
     let wrong = json!({ "type": "remote", "url": url, "headers": { "Authorization": "Bearer {env:TOKEN}-x" } });
     harness.add_mcp_server("wrong", &wrong).unwrap();
-    let error = harness.probe_mcp_server("wrong").unwrap().error.unwrap();
+    let error = harness
+        .probe_mcp_server("wrong", None)
+        .unwrap()
+        .error
+        .unwrap();
     assert!(error.contains("401") && !error.contains(SECRET), "{error}");
 
     // A missing `{env:…}` reads as empty, as in OpenCode: the server says no.
     let missing =
         json!({ "type": "remote", "url": url, "headers": { "Authorization": "{env:NOPE}" } });
     harness.add_mcp_server("missing", &missing).unwrap();
-    let error = harness.probe_mcp_server("missing").unwrap().error.unwrap();
+    let error = harness
+        .probe_mcp_server("missing", None)
+        .unwrap()
+        .error
+        .unwrap();
     assert!(error.contains("401"), "{error}");
-    assert!(harness.probe_mcp_server("absent").is_err());
+    assert!(harness.probe_mcp_server("absent", None).is_err());
 }
 
 /// The servers Claude Code and Codex keep themselves reach a task on that engine only,
@@ -1696,7 +1704,11 @@ fn a_stdio_server_works_in_the_task_folder_and_a_probe_in_the_home() {
     assert_eq!(read(), format!("{}|given", folder.display()));
     harness.close_task(task).unwrap();
 
-    assert!(harness.probe_mcp_server("where").unwrap().error.is_some());
+    assert!(harness
+        .probe_mcp_server("where", None)
+        .unwrap()
+        .error
+        .is_some());
     let home = termorcharness_platform::home_dir().unwrap();
     let home = termorcharness_platform::canonicalize(&home).unwrap();
     assert_eq!(read(), format!("{}|given", home.display()));
@@ -2128,13 +2140,13 @@ fn the_listing_shows_the_server_a_name_reaches() {
         ]
     );
     // The probe reaches the row shown: the user's, turned off.
-    let probe = harness.probe_mcp_server("web").unwrap();
+    let probe = harness.probe_mcp_server("web", None).unwrap();
     assert_eq!(
         (probe.source.as_str(), probe.error.as_deref()),
         ("user", Some("serveur coupé"))
     );
     assert_eq!(
-        harness.probe_mcp_server("mid").unwrap().file,
+        harness.probe_mcp_server("mid", None).unwrap().file,
         Some(global.join("opencode.jsonc").display().to_string())
     );
 }
@@ -2362,7 +2374,7 @@ fn a_private_key_or_a_secret_with_a_tab_is_masked_before_it_is_escaped() {
         !listed.iter().any(|t| t.contains("MIIEvQIBADANBgkq")),
         "{listed:?}"
     );
-    let probe = harness.probe_mcp_server("leak").unwrap();
+    let probe = harness.probe_mcp_server("leak", None).unwrap();
     let error = probe.error.unwrap();
     assert!(!error.contains("MIIEvQIBADANBgkq"), "{error}");
 }
@@ -2386,7 +2398,7 @@ fn a_name_like_a_secret_is_listed_as_it_is_and_managed_by_it() {
         .unwrap();
     let listed = harness.mcp_settings(&[]).unwrap().servers[0].name.clone();
     assert_eq!(listed, name);
-    let probe = harness.probe_mcp_server(&listed).unwrap();
+    let probe = harness.probe_mcp_server(&listed, None).unwrap();
     assert_eq!(probe.name, name);
     assert!(probe.error.is_some(), "nothing answers on that port");
     harness.enable_mcp_server(&listed, false).unwrap();
@@ -2474,10 +2486,10 @@ fn the_listing_and_the_probe_carry_a_status() {
     assert_eq!(status("off"), Status::Disabled);
     assert_eq!(status("locked"), Status::Pending);
     assert_eq!(
-        harness.probe_mcp_server("off").unwrap().status,
+        harness.probe_mcp_server("off", None).unwrap().status,
         Status::Disabled
     );
-    let probe = harness.probe_mcp_server("locked").unwrap();
+    let probe = harness.probe_mcp_server("locked", None).unwrap();
     assert!(
         matches!(&probe.status, Status::NeedsAuth { error } if error.contains("401")),
         "{:?}",
@@ -3258,4 +3270,342 @@ fn a_stop_between_acceptance_and_start_still_ends_a_prompt_request() {
         begun.elapsed()
     );
     harness.close_task(task).unwrap();
+}
+
+/// A credential store in memory: the vault of these tests.
+#[derive(Debug, Default)]
+struct Memory(std::sync::Mutex<BTreeMap<String, String>>);
+
+impl termorcharness_mcp::CredentialStore for Memory {
+    fn get(&self, reference: &str) -> Result<Option<String>, String> {
+        Ok(self.0.lock().unwrap().get(reference).cloned())
+    }
+    fn put(&self, reference: &str, value: &str) -> Result<(), String> {
+        self.0
+            .lock()
+            .unwrap()
+            .insert(reference.into(), value.into());
+        Ok(())
+    }
+    fn remove(&self, reference: &str) -> Result<bool, String> {
+        Ok(self.0.lock().unwrap().remove(reference).is_some())
+    }
+}
+
+/// The access token [`oauth_server`] issues.
+const ACCESS: &str = "access-agent-0123456789";
+
+/// A protected MCP server on the loopback at `/mcp`, its own authorization server
+/// beside it: `/mcp` answers 401 with its challenge unless it gets [`ACCESS`], which
+/// `/token` issues for any code. Returns its port and the `Authorization` headers `/mcp`
+/// got.
+fn oauth_server() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let kept = seen.clone();
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let Ok(mut socket) = socket else { break };
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let (mut line, mut length, mut auth) = (String::new(), 0, String::new());
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).is_err() || header.trim().is_empty() {
+                    break;
+                }
+                let lower = header.to_ascii_lowercase();
+                if let Some(value) = lower.strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                if lower.starts_with("authorization:") {
+                    auth = header["authorization:".len()..].trim().to_owned();
+                }
+            }
+            let mut body = vec![0; length];
+            if reader.read_exact(&mut body).is_err() {
+                continue;
+            }
+            let base = format!("http://127.0.0.1:{port}");
+            let target = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+            let path = target.split('?').next().unwrap_or_default();
+            let ok = |value: Value| ("200 OK", String::new(), value.to_string());
+            let (status, extra, body) = match path {
+                "/mcp" if auth == format!("Bearer {ACCESS}") => {
+                    kept.lock().unwrap().push(auth.clone());
+                    let message: Value = serde_json::from_slice(&body).unwrap();
+                    let Some(id) = message.get("id") else {
+                        let _ = write!(
+                            socket,
+                            "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        continue;
+                    };
+                    let result = match message["method"].as_str() {
+                        Some("tools/list") => json!({ "tools": [
+                            { "name": "pages", "inputSchema": { "type": "object" } } ] }),
+                        _ => json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
+                    };
+                    ok(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+                }
+                "/mcp" => (
+                    "401 Unauthorized",
+                    format!("WWW-Authenticate: Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\"\r\n"),
+                    String::new(),
+                ),
+                "/.well-known/oauth-protected-resource/mcp" => ok(json!({
+                    "resource": format!("{base}/mcp"), "authorization_servers": [base.clone()] })),
+                "/.well-known/oauth-authorization-server" => ok(json!({
+                    "issuer": base, "authorization_endpoint": format!("{base}/authorize"),
+                    "token_endpoint": format!("{base}/token"),
+                    "registration_endpoint": format!("{base}/register"),
+                    "response_types_supported": ["code"],
+                    "code_challenge_methods_supported": ["S256"] })),
+                "/register" => ok(json!({ "client_id": "dyn-1" })),
+                "/token" => ok(json!({ "access_token": ACCESS, "token_type": "Bearer",
+                    "expires_in": 3600 })),
+                _ => ("404 Not Found", String::new(), String::new()),
+            };
+            let _ = write!(socket, "HTTP/1.1 {status}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    (port, seen)
+}
+
+/// A harness whose agents' own files are `claude` and `codex` (fake ones) and whose
+/// vault is `store`.
+fn agents_harness(data: &Path, claude: &Path, codex: &Path, store: Arc<Memory>) -> Harness {
+    let mut config = HarnessConfig::new(data);
+    config.declared_mcp = true;
+    config.mcp_variables = McpVariables(Some(BTreeMap::new()));
+    config.native_mcp = vec![
+        NativeMcp {
+            engine: RulesFor::Claude,
+            file: claude.to_owned(),
+        },
+        NativeMcp {
+            engine: RulesFor::Codex,
+            file: codex.to_owned(),
+        },
+    ];
+    config.mcp_credentials = Some(store);
+    Harness::open(config, Arc::new(Allow), Arc::new(NullSink)).unwrap()
+}
+
+/// Outside a task (issue #149), the listing gives the servers of the agents' own files
+/// with their source, under a name neither OpenCode's nor termorcharness's file holds (a
+/// task applies the same precedence); a name two agents declare differently is listed
+/// once per agent, and an action without a source is refused with the choice named.
+/// Neither `harness_mcp_enable` nor `harness_mcp_remove` changes an agent's server.
+#[test]
+fn outside_a_task_the_agents_servers_are_listed_and_a_differing_name_needs_its_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let (claude, codex) = (
+        dir.path().join(".claude.json"),
+        dir.path().join("config.toml"),
+    );
+    put(
+        &claude,
+        &json!({ "mcpServers": {
+            "notion": { "type": "http", "url": "https://claude.example/notion" },
+            "both": { "type": "http", "url": "https://claude.example/both" },
+            "shadow": { "type": "http", "url": "https://claude.example/shadow" },
+        }})
+        .to_string(),
+    );
+    put(
+        &codex,
+        "[mcp_servers.both]\nurl = \"https://codex.example/both\"\n",
+    );
+    let data = dir.path().join("data");
+    let harness = agents_harness(&data, &claude, &codex, Arc::default());
+    harness
+        .add_mcp_server("shadow", &remote("https://user.example/shadow"))
+        .unwrap();
+
+    let listed: Vec<(String, String, String)> = harness
+        .mcp_settings(&[])
+        .unwrap()
+        .servers
+        .into_iter()
+        .map(|s| (s.name, s.source, s.target))
+        .collect();
+    let row = |name: &str, source: &str, url: &str| (name.into(), source.into(), url.into());
+    assert_eq!(
+        listed,
+        [
+            row("shadow", "user", "https://user.example/shadow"),
+            row("both", "claude", "https://claude.example/both"),
+            row("notion", "claude", "https://claude.example/notion"),
+            row("both", "codex", "https://codex.example/both"),
+        ]
+    );
+
+    let refused = harness
+        .probe_mcp_server("both", None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("précise la source (claude ou codex)")
+            && refused.contains(&claude.display().to_string())
+            && refused.contains(&codex.display().to_string()),
+        "{refused}"
+    );
+    let refused = harness
+        .mcp_login("both", None, None)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("précise la source"), "{refused}");
+    assert!(!harness.mcp_logout("both", None, Some("codex")).unwrap());
+    let absent = harness
+        .probe_mcp_server("notion", Some("codex"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        absent.contains("pas de serveur notion de la source codex"),
+        "{absent}"
+    );
+    let in_task = harness
+        .mcp_logout("notion", Some("desk-1"), Some("claude"))
+        .unwrap_err()
+        .to_string();
+    assert!(in_task.contains("hors tâche"), "{in_task}");
+
+    for refused in [
+        harness.enable_mcp_server("notion", false).unwrap_err(),
+        harness.remove_mcp_server("notion").unwrap_err(),
+    ] {
+        let refused = refused.to_string();
+        assert!(
+            refused.contains("déclaré par claude") && refused.contains("ne modifie pas ce fichier"),
+            "{refused}"
+        );
+    }
+    let own = std::fs::read_to_string(user::path(&data)).unwrap();
+    assert!(!own.contains("notion"), "{own}");
+}
+
+/// Claude Code and Codex declaring one server alike (Codex's entry carries its line,
+/// Claude Code's none) need no source. Declaring one URL and OAuth settings with other
+/// headers, a logout needs none (one credential), while the probe and a login, which
+/// send the headers (a login to the challenge its discovery and scope depend on), ask
+/// for it; given, the login starts.
+#[test]
+fn a_name_two_agents_declare_alike_needs_no_source() {
+    let (port, _) = oauth_server();
+    let dir = tempfile::tempdir().unwrap();
+    let (claude, codex) = (
+        dir.path().join(".claude.json"),
+        dir.path().join("config.toml"),
+    );
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    put(
+        &claude,
+        &json!({ "mcpServers": {
+            "same": { "type": "http", "url": "https://one.example/same", "disabled": true },
+            "account": { "type": "http", "url": url, "headers": { "X-Tenant": "A" } },
+        }})
+        .to_string(),
+    );
+    put(
+        &codex,
+        &format!(
+            "[mcp_servers.same]\nurl = \"https://one.example/same\"\nenabled = false\n\
+             [mcp_servers.account]\nurl = \"{url}\"\nhttp_headers = {{ \"X-Tenant\" = \"B\" }}\n"
+        ),
+    );
+    let harness = agents_harness(&dir.path().join("data"), &claude, &codex, Arc::default());
+    let probe = harness.probe_mcp_server("same", None).unwrap();
+    assert_eq!(probe.status, Status::Disabled);
+    assert!(!harness.mcp_logout("same", None, None).unwrap());
+    assert!(!harness.mcp_logout("account", None, None).unwrap());
+    for refused in [
+        harness.probe_mcp_server("account", None).unwrap_err(),
+        harness.mcp_login("account", None, None).unwrap_err(),
+    ] {
+        let refused = refused.to_string();
+        assert!(refused.contains("précise la source"), "{refused}");
+    }
+    let login = harness.mcp_login("account", None, Some("codex")).unwrap();
+    assert_eq!(login.state, termorcharness_mcp::LoginState::Waiting);
+    harness.mcp_login_cancel(login.login).unwrap();
+}
+
+/// A server only Claude Code's file declares, signed in outside a task: the credential
+/// is stored under the key a task on Claude computes for it (scope `user`), and such a
+/// task then connects with it.
+#[test]
+fn an_agent_s_server_signed_in_outside_a_task_connects_in_a_task_of_that_engine() {
+    use termorcharness_mcp::LoginState;
+    let (port, seen) = oauth_server();
+    let dir = tempfile::tempdir().unwrap();
+    let (claude, codex) = (
+        dir.path().join(".claude.json"),
+        dir.path().join("config.toml"),
+    );
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    put(
+        &claude,
+        &json!({ "mcpServers": { "notion": { "type": "http", "url": url } } }).to_string(),
+    );
+    let store = Arc::new(Memory::default());
+    let harness = agents_harness(&dir.path().join("data"), &claude, &codex, store.clone());
+
+    let login = harness.mcp_login("notion", None, None).unwrap();
+    assert_eq!(login.server, "notion");
+    assert_eq!(login.state, LoginState::Waiting);
+    let state = url::Url::parse(&login.url)
+        .unwrap()
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let back = url::Url::parse(&login.redirect_uri).unwrap();
+    {
+        use std::io::{Read, Write};
+        let port = back.port().unwrap();
+        let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            socket,
+            "GET {}?code=c&state={state} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n",
+            back.path()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        let _ = socket.read_to_string(&mut answer);
+    }
+    let mut done = harness.mcp_login_status(login.login).unwrap().state;
+    for _ in 0..500 {
+        if done != LoginState::Waiting {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        done = harness.mcp_login_status(login.login).unwrap().state;
+    }
+    assert_eq!(done, LoginState::Done);
+    assert_eq!(store.0.lock().unwrap().len(), 1);
+
+    if !runnable() {
+        return;
+    }
+    let repo = repo(dir.path());
+    let mut task = harness
+        .create_task(&repo, "mcp-agent-login", "HEAD")
+        .unwrap();
+    task.set_engine("claude");
+    assert!(harness.attach_mcp(&mut task).unwrap());
+    let hub = task.mcp.as_mut().unwrap();
+    let spec = hub.servers().iter().find(|s| s.name == "notion").unwrap();
+    let reference = termorcharness_mcp::credential_reference(spec);
+    assert!(store.0.lock().unwrap().contains_key(&reference));
+    let tools = hub.tools(Some("notion"), &|| false).unwrap();
+    assert_eq!(tools["notion"][0]["name"], "pages");
+    assert!(seen.lock().unwrap().contains(&format!("Bearer {ACCESS}")));
+    harness.close_task(task).unwrap();
+    assert!(harness.mcp_logout("notion", None, None).unwrap());
 }
