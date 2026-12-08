@@ -52,6 +52,41 @@ pub(crate) fn value_with_names(
     }
 }
 
+/// `text` masked with `values` (a task's known secrets, the journal's redaction
+/// included) or, without them, by the journal's redaction alone.
+fn masked(text: &str, values: Option<&SecretValues>) -> String {
+    match values {
+        Some(values) => values.sanitize(text).text,
+        None => termorcharness_store::redact::redact(text),
+    }
+}
+
+/// `text` [`masked`], then on one line ([`printable`]).
+pub(crate) fn line(text: &str, values: Option<&SecretValues>) -> String {
+    printable(&masked(text, values))
+}
+
+/// `text` [`masked`], then each of its lines [`printable`]: its line breaks kept, every
+/// other character that could hide or rewrite a line escaped. For a text meant to be
+/// read as several lines (an MCP prompt sent as the user's message).
+pub(crate) fn lines(text: &str, values: Option<&SecretValues>) -> String {
+    let masked = masked(text, values);
+    let lines: Vec<String> = masked.split('\n').map(printable).collect();
+    lines.join("\n")
+}
+
+/// `text` as one quoted field for the model, as the kernel's `_mcp_quoted` prints a
+/// server's text: masked first (with `values`, else by the journal's redaction), then
+/// [`printable`] with its quotes escaped, so it can neither end its field nor start a
+/// line; past `limit` characters of the escaped form, cut and marked `…" [cut]`.
+pub(crate) fn quoted(text: &str, values: Option<&SecretValues>, limit: usize) -> String {
+    let escaped = line(text, values).replace('"', "\\\"");
+    match escaped.char_indices().nth(limit) {
+        Some((cut, _)) => format!("\"{}…\" [cut]", &escaped[..cut]),
+        None => format!("\"{escaped}\""),
+    }
+}
+
 /// `payload` masked with `values` (a task's known secrets, the journal's redaction
 /// included) or, without them, by the journal's redaction alone; then escaped.
 pub(crate) fn value(payload: &mut Value, values: Option<&SecretValues>) {

@@ -864,7 +864,7 @@ impl ExecHandler for AgentHandler<'_> {
             "image.show" => Err("a sub-agent sends no image: report what matters in words".into()),
             // Refused in this step (issue #137): a call's card would ask the user, which a
             // sub-agent cannot do. OpenCode gives its sub-agents the tools its rules allow.
-            "mcp.tools" | "mcp.call" => Err(
+            "mcp.tools" | "mcp.call" | "mcp.resources" | "mcp.read" => Err(
                 "MCP servers are not reachable from a sub-agent: say in your report what to ask them".into(),
             ),
             _ => Err(format!("{method} is refused: a sub-agent is read-only")),

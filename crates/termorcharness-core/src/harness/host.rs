@@ -386,6 +386,33 @@ impl TurnHandler<'_> {
                 }
                 Ok(listing.into())
             }
+            "mcp.resources" => {
+                let hub = self.mcp.as_deref_mut().ok_or(NO_MCP)?;
+                let server = params
+                    .get("server")
+                    .and_then(Value::as_str)
+                    .ok_or("missing `server` parameter")?;
+                let listing = hub.resources(server, stopped);
+                self.record_mcp_events();
+                Ok(listing?.into())
+            }
+            "mcp.read" => {
+                let hub = self.mcp.as_deref_mut().ok_or(NO_MCP)?;
+                let field = |name: &str| {
+                    params
+                        .get(name)
+                        .and_then(Value::as_str)
+                        .ok_or(format!("missing `{name}` parameter"))
+                };
+                let value = hub.read_resource(field("server")?, field("uri")?, stopped);
+                self.record_mcp_events();
+                let value = value?;
+                let journal = termorcharness_mcp::resource_summary(&value);
+                Ok(Reply {
+                    value,
+                    journal: Some(journal),
+                })
+            }
             "mcp.call" => {
                 let hub = self.mcp.as_deref_mut().ok_or(NO_MCP)?;
                 let field = |name: &str| {
@@ -731,6 +758,28 @@ impl TurnHandler<'_> {
                     ambiguous,
                 },
                 project_rule,
+            )
+        } else if method == "mcp.read" {
+            // As OpenCode asks it: its own action, the resource `<server>:<uri>`; a grant
+            // covers that resource alone.
+            let (server, uri) = (
+                params["server"].as_str().unwrap_or_default(),
+                params["uri"].as_str().unwrap_or_default(),
+            );
+            let rule = crate::mcp_permissions::resource_matching(self.mcp_rules, server, uri);
+            self.harness.authorize_mcp_call(
+                &self.task_id,
+                self.turn,
+                self.mode,
+                request,
+                super::authorize::McpVerdict {
+                    server: server.to_owned(),
+                    tool: uri.to_owned(),
+                    action: crate::mcp_permissions::READ_RESOURCE.to_owned(),
+                    rule: rule.cloned(),
+                    ambiguous: None,
+                },
+                None,
             )
         } else {
             self.harness.authorize(

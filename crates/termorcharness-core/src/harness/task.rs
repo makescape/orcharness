@@ -458,9 +458,14 @@ pub struct Task {
     /// The native tools of servers with `codemode: false` the engine was given, by name:
     /// `(server, tool)` ([`Harness::native_mcp_tools`]).
     pub(super) native_mcp: std::collections::BTreeMap<String, (String, String)>,
+    /// Whether the engine was given OpenCode's two resource tools with them.
+    pub(super) native_resources: bool,
     /// Every server name declared for the task, on or off, read or not, as last read: what
     /// makes an action ambiguous ([`crate::mcp_permissions::ambiguous`]).
     pub(super) mcp_declared: std::collections::BTreeSet<String>,
+    /// Each server's instructions as the engine was last told them, projected
+    /// ([`Harness::note_mcp_instructions`]): told again only when they change.
+    pub(super) mcp_instructed: std::collections::BTreeMap<String, String>,
     /// What may have put a secret in the kernel or the model's context.
     pub(super) taint: super::taint::Taint,
     /// Images already sent to the model in the turn that runs.
@@ -1529,7 +1534,9 @@ impl Harness {
             mcp_journaled: None,
             mcp_rules: Vec::new(),
             native_mcp: Default::default(),
+            native_resources: false,
             mcp_declared: Default::default(),
+            mcp_instructed: Default::default(),
             taint: Default::default(),
             image_budget: Default::default(),
             spend: Default::default(),
