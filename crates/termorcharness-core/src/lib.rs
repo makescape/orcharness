@@ -30,6 +30,7 @@ pub mod engine_tools;
 pub mod flags;
 pub mod harness;
 pub mod image;
+pub mod jsonc;
 pub mod mcp;
 pub mod permissions;
 pub mod questions;
