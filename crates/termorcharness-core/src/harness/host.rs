@@ -406,7 +406,7 @@ impl TurnHandler<'_> {
                 };
                 let value = hub.read_resource(field("server")?, field("uri")?, stopped);
                 self.record_mcp_events();
-                // Masked, bounded and summarized once its taint is known (`resource_reply`).
+                // Masked, bounded and summarized once its taint is known (`mcp_reply`).
                 Ok(value?.into())
             }
             "mcp.call" => {
@@ -425,14 +425,8 @@ impl TurnHandler<'_> {
                 let mut value = value?;
                 self.attach_mcp_images(server, tool, &mut value);
                 self.taint_mcp_images(&named, &value);
-                let mut journal = termorcharness_mcp::journal_summary(&value);
-                if let Some(images) = value.get("termorcharnessImages") {
-                    journal["termorcharnessImages"] = images.clone();
-                }
-                Ok(Reply {
-                    value,
-                    journal: Some(journal),
-                })
+                // Masked, bounded and summarized once its taint is known (`mcp_reply`).
+                Ok(value.into())
             }
             super::secret_broker::METHOD => {
                 let (value, journal) = self.secret_call(params)?;
@@ -447,22 +441,170 @@ impl TurnHandler<'_> {
 }
 
 impl TurnHandler<'_> {
-    /// A resource read as the kernel and the journal get it, as a web page is: masked whole
-    /// first (the task's secrets and the journal's redaction, on the server's real text, so
-    /// a private key keeps its line breaks and no cut splits a secret), then refused when
-    /// it would not fit the kernel's frame, then summarized for the journal.
-    fn resource_reply(&self, mut reply: Reply) -> Result<Reply, String> {
-        self.secrets.values().sanitize_value(&mut reply.value);
+    /// A tool call's result (`mcp.call`) or a resource read (`mcp.read`) as the kernel and
+    /// the journal get it, as a web page is: masked whole first (the task's secrets and the
+    /// journal's redaction, on the server's real text, so a private key keeps its line
+    /// breaks and no cut splits a secret), then refused when it would not fit the kernel's
+    /// frame, then summarized for the journal.
+    fn mcp_reply(&self, method: &str, mut reply: Reply) -> Result<Reply, String> {
+        mask_mcp_text(self.secrets.values(), &mut reply.value);
         let bytes = serde_json::to_vec(&reply.value).map_or(0, |bytes| bytes.len());
         let limit = termorcharness_protocol::MAX_FRAME_BYTES - 1024;
+        let what = if method == "mcp.read" {
+            "resource"
+        } else {
+            "tool result"
+        };
         if bytes > limit {
             return Err(format!(
-                "MCP resource of {bytes} bytes exceeds the kernel frame limit ({limit} bytes): it cannot reach the cell"
+                "MCP {what} of {bytes} bytes exceeds the kernel frame limit ({limit} bytes): it cannot reach the cell"
             ));
         }
-        reply.journal = Some(termorcharness_mcp::resource_summary(&reply.value));
+        reply.journal = Some(if method == "mcp.read" {
+            termorcharness_mcp::resource_summary(&reply.value)
+        } else {
+            let mut journal = termorcharness_mcp::journal_summary(&reply.value);
+            if let Some(images) = reply.value.get("termorcharnessImages") {
+                journal["termorcharnessImages"] = images.clone();
+            }
+            journal
+        });
         Ok(reply)
     }
+}
+
+/// Masks an MCP result: every string with the task's secrets and the journal's redaction,
+/// but the base64 fields where the MCP schema puts them (`data` of an image or audio part,
+/// `blob` of a resource, [`mask_base64`]). In binary content there, only the task's known
+/// values are masked, in every form they take (base64 included): the redaction of token
+/// formats can match a run of base64 by chance (`AKIA…`) and corrupt an image.
+fn mask_mcp_text(values: &SecretValues, value: &mut Value) {
+    let Value::Object(map) = value else {
+        values.sanitize_value(value);
+        return;
+    };
+    for (key, field) in map.iter_mut() {
+        match (key.as_str(), field) {
+            // A tool result's parts, or a resource read's contents (each one a resource).
+            (key @ ("content" | "contents"), Value::Array(parts)) => {
+                for part in parts {
+                    mask_mcp_part(values, part, key == "contents");
+                }
+            }
+            (_, field) => {
+                values.sanitize_value(field);
+            }
+        }
+    }
+}
+
+/// One part of an MCP result; `resource` when it is a resource's contents, the only
+/// place a `blob` belongs (a resource read's, or the `resource` of a tool result's part).
+fn mask_mcp_part(values: &SecretValues, part: &mut Value, resource: bool) {
+    let kind = part["type"].as_str().map(str::to_owned);
+    let mime = part["mimeType"].as_str().map(str::to_owned);
+    let Value::Object(map) = part else {
+        values.sanitize_value(part);
+        return;
+    };
+    for (name, item) in map.iter_mut() {
+        match name.as_str() {
+            "data" if matches!(kind.as_deref(), Some("image" | "audio")) && !resource => {
+                mask_base64(values, true, item);
+            }
+            "blob" if resource => {
+                // An SVG's `+xml` is text.
+                let binary = mime.as_deref().is_some_and(|mime| {
+                    ["image/", "audio/", "video/"]
+                        .iter()
+                        .any(|kind| mime.starts_with(kind))
+                        && !mime.ends_with("+xml")
+                });
+                mask_base64(values, binary, item);
+            }
+            "resource" if kind.as_deref() == Some("resource") && !resource => {
+                mask_mcp_part(values, item, true);
+            }
+            _ => {
+                values.sanitize_value(item);
+            }
+        }
+    }
+}
+
+/// Every base64 field of an MCP result: a resource's `blob`, an image or audio part's
+/// `data` (`binary`, as a blob of an image, audio or video type). The known values are
+/// searched first in the field as it is, then without its whitespace, then in the standard
+/// base64 of its bytes decoded as a lenient decoder would ([`lenient_base64`]): a value that
+/// is itself base64, or the base64 of one, spaced or URL-safe, is found whatever branch
+/// follows. The first form holding one is what the cell gets, masked (`[secret expurgé]`
+/// in place), no longer valid base64. Otherwise: text when it decodes to UTF-8 and is not
+/// `binary`, masked whole and encoded again, valid base64; binary, masked as a plain string
+/// too when the field is not the standard, padded base64 MCP specifies. A field that does
+/// not decode is a plain string.
+fn mask_base64(values: &SecretValues, binary: bool, item: &mut Value) {
+    let Value::String(raw) = item else {
+        values.sanitize_value(item);
+        return;
+    };
+    let bytes = lenient_base64(raw);
+    let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let canonical = bytes.as_deref().map(crate::image::encode_base64);
+    let forms = [
+        Some(raw.as_str()),
+        Some(compact.as_str()),
+        canonical.as_deref(),
+    ];
+    let found = forms
+        .into_iter()
+        .flatten()
+        .find_map(|form| values.mask(form).map(|(masked, _)| masked));
+    if let Some(masked) = found {
+        *raw = masked;
+        return;
+    }
+    let strict = crate::image::decode_base64(raw).is_ok();
+    let Some(bytes) = bytes else {
+        values.sanitize_value(item);
+        return;
+    };
+    match String::from_utf8(bytes) {
+        Ok(text) if !binary => {
+            let sanitized = values.sanitize(&text);
+            if sanitized.redacted || !sanitized.hits.is_empty() {
+                *raw = crate::image::encode_base64(sanitized.text.as_bytes());
+            }
+        }
+        // Not the base64 MCP specifies: no image to corrupt, and a token of a known
+        // format (`ghp_…` reads as URL-safe base64) stays masked.
+        _ if !strict => {
+            values.sanitize_value(item);
+        }
+        _ => {}
+    }
+}
+
+/// The bytes of `text` as common decoders read base64 (Python's `b64decode` among them):
+/// ASCII whitespace ignored, the standard or the URL-safe alphabet, padded or not.
+fn lenient_base64(text: &str) -> Option<Vec<u8>> {
+    let mut canonical: String = text
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .map(|c| match c {
+            '-' => '+',
+            '_' => '/',
+            c => c,
+        })
+        .collect();
+    let trimmed = canonical.trim_end_matches('=').len();
+    if trimmed % 4 == 1 {
+        return None;
+    }
+    canonical.truncate(trimmed);
+    while !canonical.len().is_multiple_of(4) {
+        canonical.push('=');
+    }
+    crate::image::decode_base64(&canonical).ok()
 }
 
 /// What a host call handed to the kernel that taints its task: lines of a file
@@ -590,16 +732,19 @@ impl TurnHandler<'_> {
             "image.show" => show_params_summary(params),
             _ => params.clone(),
         };
-        // A resource's server and URI reach its card, its rule's resource and the journal:
-        // one that could hide or rewrite a line there is refused before any of them.
-        if method == "mcp.read" {
-            for field in ["server", "uri"] {
-                let text = params[field].as_str().unwrap_or_default();
-                if termorcharness_mcp::redact::printable(text) != text.replace('\\', "\\\\") {
-                    return Err(format!(
-                        "MCP resource refused: its {field} holds a control, format or line-separator character"
-                    ));
-                }
+        // A tool's or a resource's server and name or URI reach its card, its rule and the
+        // journal: one that could hide or rewrite a line there is refused before any of them.
+        let named = match method {
+            "mcp.call" => Some(("tool call", ["server", "tool"])),
+            "mcp.read" => Some(("resource", ["server", "uri"])),
+            _ => None,
+        };
+        for (what, field) in named.into_iter().flat_map(|(what, f)| f.map(|f| (what, f))) {
+            let text = params[field].as_str().unwrap_or_default();
+            if termorcharness_mcp::redact::printable(text) != text.replace('\\', "\\\\") {
+                return Err(format!(
+                    "MCP {what} refused: its {field} holds a control, format or line-separator character"
+                ));
             }
         }
         // The output that came before the call is published before it. A secret
@@ -853,8 +998,8 @@ impl TurnHandler<'_> {
                 self.taint(source);
             }
         }
-        if method == "mcp.read" {
-            result = result.and_then(|reply| self.resource_reply(reply));
+        if matches!(method, "mcp.call" | "mcp.read") {
+            result = result.and_then(|reply| self.mcp_reply(method, reply));
         }
         if method == "command.once" {
             if let Ok(reply) = &mut result {

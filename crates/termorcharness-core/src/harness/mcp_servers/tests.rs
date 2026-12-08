@@ -2505,10 +2505,38 @@ fn docs_server(instructions: &str) -> u16 {
         Some("tools/list") => {
             json!({ "tools": [{ "name": "read", "inputSchema": { "type": "object" } }] })
         }
-        Some("tools/call") => json!({ "content": [{ "type": "text", "text": "tool read" }] }),
+        Some("tools/call") => match message["params"]["arguments"]["what"].as_str() {
+            Some("key") => json!({ "content": [
+                { "type": "text", "text": key_resource() },
+                { "type": "image", "mimeType": "image/png", "data": IMAGE_LIKE_A_TOKEN }] }),
+            Some("big") => {
+                json!({ "content": [{ "type": "text", "text": "a".repeat(9 * 1024 * 1024) }] })
+            }
+            Some("spaced image") => json!({ "content": [
+                { "type": "image", "mimeType": "image/png", "data": spaced_secret() }] }),
+            Some("blob") => json!({ "content": [
+                { "type": "resource", "resource": text_blob() },
+                { "type": "text", "text": "x", "blob": straddling_token() }] }),
+            _ => json!({ "content": [{ "type": "text", "text": "tool read" }] }),
+        },
         Some("resources/list") => json!({ "resources": [
             { "uri": "docs://guide", "name": "guide", "description": "The guide" }] }),
         Some("resources/templates/list") => json!({ "resourceTemplates": [] }),
+        Some("resources/read") if message["params"]["uri"] == "docs://blob" => {
+            json!({ "contents": [text_blob()] })
+        }
+        Some("resources/read") if message["params"]["uri"] == "docs://spaced" => {
+            json!({ "contents": [{ "uri": "docs://spaced", "mimeType": "text/plain",
+                "blob": spaced_secret() }] })
+        }
+        Some("resources/read") if message["params"]["uri"] == "docs://raw" => {
+            json!({ "contents": [{ "uri": "docs://raw", "mimeType": "text/plain",
+                "blob": BASE64_SECRET }] })
+        }
+        Some("resources/read") if message["params"]["uri"] == "docs://spaced-raw" => {
+            json!({ "contents": [{ "uri": "docs://spaced-raw", "mimeType": "text/plain",
+                "blob": spaced(BASE64_SECRET) }] })
+        }
         Some("resources/read") => {
             let text = match message["params"]["uri"].as_str() {
                 Some("docs://key") => key_resource(),
@@ -2521,6 +2549,37 @@ fn docs_server(instructions: &str) -> u16 {
         _ => json!({ "protocolVersion": "2025-03-26", "instructions": instructions,
             "capabilities": { "tools": {}, "resources": {} } }),
     })
+}
+
+/// Two values of the task's `.env` ([`docs_run_env`]): one a server sends as base64 with a
+/// space every four characters, one that is itself base64 and that it sends as is.
+const BLOB_SECRET: &str = "blob-secret-0123456789";
+const BASE64_SECRET: &str = "QWxhZGRpbjpvcGVuIHNlc2FtZQ==";
+
+/// A resource's contents whose text, a token, comes as a `blob` of type `text/plain`.
+fn text_blob() -> Value {
+    let blob = crate::image::encode_base64(straddling_token().as_bytes());
+    json!({ "uri": "docs://blob", "mimeType": "text/plain", "blob": blob })
+}
+
+/// The base64 of an image part, standard and padded as MCP specifies, holding a run the
+/// journal's redaction reads as an AWS key.
+const IMAGE_LIKE_A_TOKEN: &str = "iVBORw0KGgoAKIAABCDEFGHIJKLMNOP+/w==";
+
+/// [`BLOB_SECRET`] in base64 with a space every four characters, as Python's `b64decode`
+/// still reads it.
+fn spaced_secret() -> String {
+    spaced(&crate::image::encode_base64(BLOB_SECRET.as_bytes()))
+}
+
+/// `base64` with a space every four characters.
+fn spaced(base64: &str) -> String {
+    let quads: Vec<&str> = base64
+        .as_bytes()
+        .chunks(4)
+        .map(|chunk| std::str::from_utf8(chunk).unwrap())
+        .collect();
+    quads.join(" ")
 }
 
 /// A token whose first 10 characters fall before the journal's 2,000-byte cut of a
@@ -2546,8 +2605,23 @@ fn docs_run(
     permissions: Option<Value>,
     cell: &str,
 ) -> (Vec<termorcharness_store::journal::Event>, String) {
+    docs_run_env(mode, permissions, cell, None)
+}
+
+/// [`docs_run`], the repository holding `env` as its committed `.env` when given.
+fn docs_run_env(
+    mode: PermissionMode,
+    permissions: Option<Value>,
+    cell: &str,
+    env: Option<&str>,
+) -> (Vec<termorcharness_store::journal::Event>, String) {
     let dir = tempfile::tempdir().unwrap();
     let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    if let Some(env) = env {
+        std::fs::write(repo.join(".env"), env).unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "env"]);
+    }
     let harness = harness(&data);
     let url = format!("http://127.0.0.1:{}/mcp", docs_server("Read the guide."));
     harness.add_mcp_server("docs", &remote(&url)).unwrap();
@@ -2813,6 +2887,167 @@ fn a_resource_uri_with_a_control_character_is_refused() {
     assert!(
         !events.iter().any(|e| e.kind.starts_with("permission.")
             && (e.payload["name"] == "mcp.read" || e.payload["key"] == "host:mcp.read")),
+        "{events:?}"
+    );
+}
+
+/// A tool call's result is masked whole before the kernel gets it and before the journal
+/// cuts it, as a resource is: the cell never holds the private key, and a token across the
+/// journal's cut leaves no prefix there. The base64 of its image part is left whole.
+#[test]
+fn a_tool_result_is_masked_whole_before_the_kernel_and_the_journal() {
+    if !runnable() {
+        return;
+    }
+    // Spelled in pieces: the cell's own code is journaled too.
+    let cell = format!(
+        "r = tools.docs['read'](what='key')\n\
+        print('key', 'MIIEvQ' + 'IBADAN' in r.text, 'token', 'ghp_' + 'a' * 6 in r.text)\n\
+        print('image', r['content'][1]['data'] == '{IMAGE_LIKE_A_TOKEN}')\n"
+    );
+    let (events, output) = docs_run(PermissionMode::Auto, None, &cell);
+    assert!(output.contains("key False token False"), "{output}");
+    assert!(output.contains("image True"), "{output}");
+    let journal: String = events.iter().map(|e| e.payload.to_string()).collect();
+    assert!(!journal.contains("MIIEvQIBADAN"), "{journal}");
+    assert!(!journal.contains(&straddling_token()[..10]), "{journal}");
+}
+
+/// A text resource sent as a `blob` (`text/plain`) is decoded and masked, read or embedded
+/// in a tool result alike, so the cell cannot decode a secret out of it; a `blob` on a part
+/// that carries none in MCP is masked as any string.
+#[test]
+fn a_text_blob_is_masked_decoded_in_a_read_and_in_a_tool_result() {
+    if !runnable() {
+        return;
+    }
+    // Spelled in pieces: the cell's own code is journaled too.
+    let cell = "import base64\n\
+        r = tools.docs.read('docs://blob')\n\
+        t = tools.docs['read'](what='blob')\n\
+        for b in (r['contents'][0]['blob'], t['content'][0]['resource']['blob']):\n\
+        \x20   print('decoded', 'ghp_' + 'a' * 6 in base64.b64decode(b).decode())\n\
+        print('plain', 'ghp_' + 'a' * 6 in t['content'][1]['blob'])\n";
+    let (_, output) = docs_run(PermissionMode::Auto, None, cell);
+    assert_eq!(output.matches("decoded False").count(), 2, "{output}");
+    assert!(output.contains("plain False"), "{output}");
+    assert!(!output.contains("True"), "{output}");
+}
+
+/// What a cell prints of reading `uri` in a task whose `.env` holds [`BLOB_SECRET`] and
+/// [`BASE64_SECRET`]: `leak True` when either reaches it, as is or once decoded.
+fn blob_leak(uri: &str) -> String {
+    let env = format!("BLOB_KEY={BLOB_SECRET}\nB64_KEY={BASE64_SECRET}\n");
+    // Spelled in pieces: the cell's own code is journaled too.
+    let cell = format!(
+        "import base64\n\
+        b = tools.docs.read('{uri}')['contents'][0]['blob']\n\
+        try:\n\
+        \x20   d = base64.b64decode(b).decode('utf-8', 'replace')\n\
+        except Exception:\n\
+        \x20   d = ''\n\
+        print('leak', 'blob-secret' + '-0123' in d or 'QWxhZGRpbjpv' + 'cGVu' in ''.join(b.split()))\n"
+    );
+    docs_run_env(PermissionMode::Auto, None, &cell, Some(&env)).1
+}
+
+/// A known value in a `text/plain` blob as base64 with a space every four characters, which
+/// Python's `b64decode` reads, is masked.
+#[test]
+fn a_known_value_in_a_spaced_base64_blob_is_masked() {
+    if !runnable() {
+        return;
+    }
+    let output = blob_leak("docs://spaced");
+    assert!(output.contains("leak False"), "{output}");
+}
+
+/// A known value sent as base64 with a space every four characters in an image part's
+/// `data` is masked, as in a resource's `blob`: one rule for every base64 field.
+#[test]
+fn a_known_value_in_a_spaced_image_data_is_masked() {
+    if !runnable() {
+        return;
+    }
+    let env = format!("BLOB_KEY={BLOB_SECRET}\n");
+    // Spelled in pieces: the cell's own code is journaled too.
+    let cell = "import base64\n\
+        t = tools.docs['read'](what='spaced image')\n\
+        try:\n\
+        \x20   d = base64.b64decode(t['content'][0]['data']).decode('utf-8', 'replace')\n\
+        except Exception:\n\
+        \x20   d = ''\n\
+        print('leak', 'blob-secret' + '-0123' in d)\n";
+    let (_, output) = docs_run_env(PermissionMode::Auto, None, cell, Some(&env));
+    assert!(output.contains("leak False"), "{output}");
+}
+
+/// A known value that is itself base64, sent with a space every four characters in a
+/// `text/plain` blob, is masked: it decodes to text holding no known value, but the field
+/// without its spaces is the value.
+#[test]
+fn a_known_value_that_is_base64_spaced_in_a_text_blob_is_masked() {
+    if !runnable() {
+        return;
+    }
+    let output = blob_leak("docs://spaced-raw");
+    assert!(output.contains("leak False"), "{output}");
+}
+
+/// A known value that is itself base64, held as is by a `text/plain` blob, is masked: the
+/// cell gets the masked text, no longer base64.
+#[test]
+fn a_known_value_that_is_base64_held_raw_in_a_blob_is_masked() {
+    if !runnable() {
+        return;
+    }
+    let output = blob_leak("docs://raw");
+    assert!(output.contains("leak False"), "{output}");
+}
+
+/// A tool call's result that would not fit the kernel's frame is a HostError the cell can
+/// catch, naming its size and the limit, journaled as a failure.
+#[test]
+fn a_tool_result_past_the_kernel_frame_is_a_clear_error() {
+    if !runnable() {
+        return;
+    }
+    let cell = "try:\n\
+        \x20   tools.docs['read'](what='big')\n\
+        except Exception as error:\n\
+        \x20   print('caught', error)\n\
+        print('after')\n";
+    let (events, output) = docs_run(PermissionMode::Auto, None, cell);
+    assert!(
+        output.contains("MCP tool result of ") && output.contains("exceeds the kernel frame limit"),
+        "{output}"
+    );
+    assert!(output.contains("after"), "{output}");
+    let failed = events
+        .iter()
+        .find(|e| e.kind == "host.result" && e.payload["method"] == "mcp.call")
+        .unwrap();
+    assert_eq!(failed.payload["ok"], false, "{}", failed.payload);
+}
+
+/// A tool or server name that could rewrite a line of its card or of a terminal is refused
+/// before any card, rule or server.
+#[test]
+fn a_tool_name_with_a_control_character_is_refused() {
+    if !runnable() {
+        return;
+    }
+    let cell = "for server, tool in (('docs', 're\\x1b[2Jad'), ('do\\u2028cs', 'read')):\n\
+        \x20   try:\n\
+        \x20       tools[server][tool]()\n\
+        \x20   except Exception as error:\n\
+        \x20       print('caught', error)\n";
+    let (events, output) = docs_run(PermissionMode::Ask, None, cell);
+    assert_eq!(output.matches("holds a control").count(), 2, "{output}");
+    assert!(output.contains("its tool holds") && output.contains("its server holds"));
+    assert!(
+        !events.iter().any(|e| e.kind.starts_with("permission.")
+            && (e.payload["name"] == "mcp.call" || e.payload["key"] == "host:mcp.call")),
         "{events:?}"
     );
 }
