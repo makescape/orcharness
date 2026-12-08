@@ -7,8 +7,10 @@ export const VERSION = 2
 export const SDK_VERSION = z.string().regex(/^\d+\.\d+\.\d+$/)
   .parse(packageJson.dependencies['@anthropic-ai/claude-agent-sdk'])
 
+// termorcharness's own tools, and the native MCP tools of a server with `codemode: false`
+// named as OpenCode names them (`gh_get-issue`): what an API tool name takes.
 export const toolDefinition = z.object({
-  name: z.string().regex(/^[a-z][a-z0-9_]*$/),
+  name: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
   description: z.string(),
   inputSchema: z.record(z.string(), z.unknown()),
 })

@@ -39,6 +39,13 @@ async function mcpRequest(method: string, params = {}) {
     message: { jsonrpc: '2.0', id, method, params } }))
   return z.object({ mcp_response: z.unknown() }).parse(response).mcp_response
 }
+function objectSchema(definition: z.infer<typeof toolDefinition>) {
+  try {
+    const schema = z.fromJSONSchema(definition.inputSchema)
+    if (schema instanceof z.ZodObject) return schema
+  } catch {}
+  return new Error(`Object schema required: ${definition.name}`)
+}
 async function initialize() {
   if (session) throw new Error('SDK bridge already initialized')
   const response = z.object({ result: z.object({ tools: z.array(toolDefinition) }) }).parse(await mcpRequest('tools/list'))
@@ -50,11 +57,17 @@ async function initialize() {
     // The SDK validates MCP content, including image blocks.
     return CallToolResultSchema.parse(result.result)
   }
-  const tools = response.result.tools.map(definition => {
-    const schema = z.fromJSONSchema(definition.inputSchema)
-    if (!(schema instanceof z.ZodObject)) throw new Error(`Object schema required: ${definition.name}`)
-    return tool(definition.name, definition.description, schema.shape,
-      arguments_ => callTool(definition.name, arguments_))
+  const tools = response.result.tools.flatMap(definition => {
+    const schema = objectSchema(definition)
+    // A native MCP tool (`codemode: false`) whose schema zod cannot read is left out, said
+    // on stderr: its server stays reachable from run_code. run_code itself must read.
+    if (schema instanceof Error) {
+      if (definition.name === 'run_code') throw schema
+      write(process.stderr, `[termorcharness] ${schema.message}\n`)
+      return []
+    }
+    return [tool(definition.name, definition.description, schema.shape,
+      arguments_ => callTool(definition.name, arguments_))]
   })
   const kernel = createSdkMcpServer({ name: 'kernel', version: '1', tools })
   const kernelTools = new Set(tools.map(t => `mcp__kernel__${t.name}`))
