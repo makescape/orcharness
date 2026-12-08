@@ -212,6 +212,20 @@ impl Harness {
         self.trusted_of(task_declarations(task), || project_of(&task.worktree))
     }
 
+    /// The declarations of `task`'s project the user last trusted, whatever its folder
+    /// holds now: none without a decision kept (or a folder in no project).
+    pub(crate) fn approved_declarations(
+        &self,
+        task: &Task,
+    ) -> Result<Vec<Declaration>, HarnessError> {
+        let Ok(project) = project_of(&task.worktree) else {
+            return Ok(Vec::new());
+        };
+        Ok(store::read(&self.config.data_dir, &project)?
+            .map(|record| record.declarations)
+            .unwrap_or_default())
+    }
+
     /// Of `found`, what the project's decision allows: all of them when the user trusted
     /// every one as it is, none otherwise. `project` is asked only when there is any.
     pub(super) fn trusted_of(

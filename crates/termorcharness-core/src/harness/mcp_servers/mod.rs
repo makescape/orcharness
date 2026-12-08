@@ -31,6 +31,7 @@ use super::fs::read_beneath;
 use super::trust::{mcp_server_digest, sha256, DeclarationKind};
 use super::{Harness, HarnessError, RulesFor, Task};
 use crate::harness::shown;
+use crate::permissions::Rule;
 use format::Entry;
 pub use opencode::global_files as opencode_mcp_files;
 pub(crate) use opencode::project_permissions as opencode_project_permissions;
@@ -553,6 +554,63 @@ impl Harness {
             .with_launcher(crate::mcp::stdio_launcher(folder))
     }
 
+    /// The MCP permission rules of `task`, in the order they apply: the user's
+    /// (`user_rules`, OpenCode's global files then termorcharness's `mcp.json`), then each
+    /// of its project's files the user trusted, in [`PROJECT_FILES`] order, last. A file
+    /// whose `permissions` the user approved but that changed or went since (edited,
+    /// emptied, deleted: the kernel can write the worktree) keeps what it refused or asked
+    /// as approved (`deny` and `ask`, from the decision kept), never what it allowed, until
+    /// the user approves its new state or withdraws the project's trust: a project cannot
+    /// lift its own restrictions behind the user's back. With the reasons of what was left
+    /// out.
+    fn permission_rules(
+        &self,
+        task: &Task,
+        user_rules: Vec<crate::mcp_permissions::McpRule>,
+        trusted: &[super::trust::Declaration],
+    ) -> Result<(Vec<crate::mcp_permissions::McpRule>, Vec<String>), HarnessError> {
+        let mut rules = user_rules;
+        let mut reasons = Vec::new();
+        let root = task.worktree.path.as_path();
+        let mut approved: Vec<_> = self
+            .approved_declarations(task)?
+            .into_iter()
+            .filter(|d| d.kind == DeclarationKind::McpPermissions)
+            .collect();
+        approved.sort_by_key(|d| PROJECT_FILES.iter().position(|file| *file == d.source));
+        for kept in approved {
+            let current = trusted.iter().find(|d| d.same(&kept));
+            let read = current.map(|declared| project_rules(root, declared));
+            match read {
+                Some(Ok((found, skipped))) => {
+                    rules.extend(found);
+                    reasons.extend(skipped);
+                }
+                _ => {
+                    let (found, _) =
+                        crate::mcp_permissions::parse(kept.rules.as_ref(), &kept.source);
+                    rules.extend(found.into_iter().filter(|r| r.effect != Rule::Allow));
+                    reasons.push(format!(
+                        "{} : permissions changées ou retirées depuis ta confiance ; leurs refus et \
+                         demandes approuvés restent en vigueur jusqu'à ta nouvelle approbation",
+                        kept.source
+                    ));
+                }
+            }
+        }
+        Ok((rules, reasons))
+    }
+
+    /// The rules of `task` when no server declaration is read (`--mcp` of the CLI, the
+    /// bench): the same files as [`Self::permission_rules`], so a `deny` of the user's
+    /// holds there too.
+    fn rules_alone(&self, task: &mut Task) -> Result<(), HarnessError> {
+        let level = self.user_level();
+        let trusted = self.trusted_declarations(task)?;
+        task.mcp_rules = self.permission_rules(task, level.rules, &trusted)?.0;
+        Ok(())
+    }
+
     /// The servers `task` may reach now, each source replacing a lower one's server of
     /// the same name whole: the session's agent's own, OpenCode's global files,
     /// termorcharness's `mcp.json`, the trusted project's files in [`PROJECT_FILES`] order;
@@ -604,29 +662,12 @@ impl Harness {
         for slot in level.servers {
             place(&mut slots, slot);
         }
-        let mut rules = level.rules;
-        for reason in level.rule_errors {
+        let trusted = self.trusted_declarations(task)?;
+        let (rules, reasons) = self.permission_rules(task, level.rules, &trusted)?;
+        for reason in level.rule_errors.into_iter().chain(reasons) {
             skip("", "permissions", reason);
         }
-        let trusted = self.trusted_declarations(task)?;
         let root = task.worktree.path.as_path();
-        // A trusted project's rules come last, in its files' order: they win.
-        let mut granted: Vec<_> = trusted
-            .iter()
-            .filter(|d| d.kind == DeclarationKind::McpPermissions)
-            .collect();
-        granted.sort_by_key(|d| PROJECT_FILES.iter().position(|file| *file == d.source));
-        for declared in granted {
-            match project_rules(root, declared) {
-                Ok((found, skipped)) => {
-                    rules.extend(found);
-                    for reason in skipped {
-                        skip("", "permissions", reason);
-                    }
-                }
-                Err(reason) => skip("", "permissions", reason),
-            }
-        }
         let mut declared: Vec<_> = trusted
             .into_iter()
             .filter(|d| d.kind == DeclarationKind::Mcp)
@@ -776,31 +817,49 @@ impl Harness {
     /// it starts (OpenCode registers such a server's tools as direct tools): each named as
     /// OpenCode names it ([`crate::mcp_permissions::tool_name`]), with its server's
     /// description and input schema, masked as every listing is. Those servers are
-    /// reached now, within their startup and catalog bounds; one out of reach gives no
-    /// native tool and stays reachable from the kernel's `tools`. A name taken by one of
-    /// termorcharness's own tools, or longer than [`NATIVE_NAME_LIMIT`], is left out; of
-    /// two tools with the same name, the later wins. A schema that is not an object's is
-    /// given as `{"type": "object"}`. A server that appears after the engine started is reached from the kernel
-    /// until its engine starts again. Remembered for [`Harness::turn_tool`].
-    pub fn native_mcp_tools(&self, task: &mut Task) -> Vec<crate::engine::ToolSpec> {
+    /// reached now, within their startup and catalog bounds, and so is any server whose
+    /// tools could share a name with theirs; one out of reach gives no native tool and
+    /// stays reachable from the kernel's `tools`. A name taken by one of termorcharness's
+    /// own tools, or longer than [`NATIVE_NAME_LIMIT`], is left out; a tool whose name
+    /// another tool of the task shares is left out too, journaled (`mcp.collision`), as
+    /// its calls are refused ([`crate::mcp_permissions::collision`]). A schema that is not
+    /// an object's is given as `{"type": "object"}`. A server that appears after the
+    /// engine started is reached from the kernel until its engine starts again.
+    /// Remembered for [`Harness::turn_tool`].
+    pub fn native_mcp_tools(
+        &self,
+        task: &mut Task,
+    ) -> Result<Vec<crate::engine::ToolSpec>, HarnessError> {
         task.native_mcp.clear();
         let control = &task.turn_control;
         let Some(hub) = task.mcp.as_mut() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
+        let stopped = || control.stopped().is_some();
         let servers: Vec<String> = hub
             .servers()
             .iter()
             .filter(|spec| spec.codemode == Some(false))
             .map(|spec| spec.name.clone())
             .collect();
+        let known = &mut task.mcp_known;
+        let mut listings = Vec::new();
+        for server in &servers {
+            if let Ok(listing) = hub.tools(Some(server), &stopped) {
+                crate::mcp_permissions::learn(known, &listing);
+                listings.push((server.clone(), listing));
+            }
+        }
+        for (server, _) in &listings {
+            for tool in known.get(server).cloned().unwrap_or_default() {
+                // Interrupted: what was listed stays, and the engine starts with it.
+                let _ = crate::mcp_permissions::learn_for(known, hub, server, &tool, &stopped);
+            }
+        }
         let ours = ["run_code", "propose_plan", crate::engine::DELEGATE_TOOL];
         let mut tools: Vec<crate::engine::ToolSpec> = Vec::new();
-        for server in servers {
-            let stopped = || control.stopped().is_some();
-            let Ok(listing) = hub.tools(Some(&server), &stopped) else {
-                continue;
-            };
+        let mut collided = Vec::new();
+        for (server, listing) in listings {
             for tool in listing[&server].as_array().into_iter().flatten() {
                 let Some(name) = tool["name"].as_str() else {
                     continue;
@@ -810,6 +869,13 @@ impl Harness {
                     || crate::engine::WORKER_TOOLS.contains(&native.as_str())
                     || native.len() > NATIVE_NAME_LIMIT
                 {
+                    continue;
+                }
+                if let Some(other) = crate::mcp_permissions::collision(known, &server, name) {
+                    let reason = crate::mcp_permissions::collision_note(&server, name, &other);
+                    collided.push(
+                        json!({ "server": server, "tool": name, "name": native, "reason": reason }),
+                    );
                     continue;
                 }
                 // Every engine takes an object's schema: one that says no type gets it.
@@ -822,7 +888,6 @@ impl Harness {
                     schema @ Value::Object(object) if object["type"] == "object" => schema.clone(),
                     _ => json!({ "type": "object" }),
                 };
-                tools.retain(|kept| kept.name != native);
                 tools.push(crate::engine::ToolSpec {
                     name: native.clone(),
                     description: tool["description"].as_str().unwrap_or_default().to_owned(),
@@ -832,7 +897,10 @@ impl Harness {
                     .insert(native, (server.clone(), name.to_owned()));
             }
         }
-        tools
+        for payload in collided {
+            self.record(&task.id, None, "mcp.collision", payload)?;
+        }
+        Ok(tools)
     }
 
     /// Gives `task` the servers declared now, before its engine starts: whether it
@@ -851,6 +919,7 @@ impl Harness {
 
     fn sync_mcp(&self, task: &mut Task, started: bool) -> Result<bool, HarnessError> {
         if !self.config.declared_mcp && !task.system_ready {
+            self.rules_alone(task)?;
             return Ok(task.mcp.is_some());
         }
         let Declaration {

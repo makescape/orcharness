@@ -17,6 +17,9 @@ pub fn harness(options: &Options) -> Result<Harness, String> {
     config.flags = options.flags()?;
     config.toolchains = options.toolchains.clone();
     config.mcp_servers = options.mcp.clone();
+    // Servers come from `--mcp` alone, but the user's MCP permission rules hold: those of
+    // `mcp.json` in the data folder and of OpenCode's global files.
+    config.opencode_mcp = termorcharness::harness::opencode_mcp_files();
     config.exec_timeout = options.cell_timeout();
     config.kernel_memory = options.kernel_memory;
     config.cell_cpu = options.cell_cpu;

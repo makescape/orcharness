@@ -35,7 +35,7 @@ impl Harness {
     /// [`Self::authorize`] for an `mcp.call`, decided by the user's rules then the mode
     /// ([`PermissionMode::apply_mcp`]). The task's taint plays no part: an MCP call is no
     /// exit (owner decision, 08/12/2026, as OpenCode does). A grant covers the same tool
-    /// only, by its permission action.
+    /// only, by its exact server and tool: two tools of one OpenCode name never share one.
     pub(super) fn authorize_mcp_call(
         &self,
         task_id: &str,
@@ -45,7 +45,8 @@ impl Harness {
         verdict: McpVerdict,
         project_rule: Option<Candidate>,
     ) -> Result<Decision, HarnessError> {
-        let grouping = Some(format!("{}:{}", request.key(), verdict.action));
+        let pair = json!([verdict.server, verdict.tool]);
+        let grouping = Some(format!("{}:{pair}", request.key()));
         self.decide(
             task_id,
             turn,
@@ -309,8 +310,11 @@ impl Harness {
 }
 
 /// What decides an `mcp.call` besides its card: its permission action
-/// ([`crate::mcp_permissions::tool_name`]) and the user's rule that matches it.
+/// ([`crate::mcp_permissions::tool_name`]) and the user's rule that matches it; the exact
+/// tool, which keys a grant.
 pub(super) struct McpVerdict {
+    pub server: String,
+    pub tool: String,
     pub action: String,
     pub rule: Option<crate::mcp_permissions::McpRule>,
 }

@@ -275,6 +275,7 @@ fn an_https_and_a_stdio_server_answer_mcp_tools() {
 
     let mut engine = ScriptedEngine::from_cells(&[
         "print(sorted((t['server'], t['name']) for t in tools.search('')))\n\
+         print('PUBLIC', [n for n in dir(tools) if not n.startswith('_')], tools.RESERVED._server)\n\
          print(tools.local.whoami())",
     ]);
     harness
@@ -287,7 +288,8 @@ fn an_https_and_a_stdio_server_answer_mcp_tools() {
         .map(|e| e.payload["text"].as_str().unwrap_or("").to_string())
         .collect();
     assert!(
-        output.contains("[('local', 'whoami'), ('web', 'query')]"),
+        output.contains("[('local', 'whoami'), ('web', 'query')]")
+            && output.contains("PUBLIC ['search'] RESERVED"),
         "{output}"
     );
     assert!(output.contains("canary read"), "{output}");
@@ -507,6 +509,52 @@ fn a_silent_server_is_quoted_and_no_server_can_forge_a_harness_line() {
         5,
         "{output}"
     );
+    harness.close_task(task).unwrap();
+}
+
+/// As the CLI runs it (servers of `--mcp` only, no declared server read), a `deny` of the
+/// user's `mcp.json` still refuses the tool, in Auto where nothing else would stop it.
+#[test]
+fn a_deny_of_the_users_file_holds_for_servers_given_on_the_command_line() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("mcp.json"),
+        json!({ "permissions": [{ "action": "db_query", "resource": "*", "effect": "deny" }] })
+            .to_string(),
+    )
+    .unwrap();
+    let mut config = HarnessConfig::new(&data);
+    assert!(!config.declared_mcp, "as the CLI");
+    config.mcp_servers = vec![termorcharness::mcp::ServerSpec::parse(&fake_mcp_server()).unwrap()];
+    let approver = Scripted::new(vec![]);
+    let harness = Harness::open(config, approver.clone(), Arc::new(Collect::default())).unwrap();
+    let mut task = harness
+        .create_task_with(
+            &repo,
+            "mcp-cli-deny",
+            "HEAD",
+            termorcharness::permissions::PermissionMode::Auto,
+            None,
+        )
+        .unwrap();
+    let mut engine = ScriptedEngine::from_cells(&["tools.db.query(sql='select 1')"]);
+    harness
+        .run_turn(&mut task, "Interroge", &mut engine)
+        .unwrap();
+    let journal = harness.journal().events("mcp-cli-deny", 0, 1000).unwrap();
+    let decided = journal
+        .iter()
+        .find(|e| e.kind == "permission.decided" && e.payload["key"] == "host:mcp.call")
+        .unwrap();
+    assert_eq!(decided.payload["by"], "rule", "{}", decided.payload);
+    assert_eq!(decided.payload["decision"]["decision"], "deny");
+    assert!(approver.1.lock().unwrap().is_empty(), "no card");
     harness.close_task(task).unwrap();
 }
 

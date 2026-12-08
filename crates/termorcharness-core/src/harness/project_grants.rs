@@ -225,6 +225,8 @@ mod tests {
                         input: json!({"server":candidate.rule.server,"tool":candidate.rule.tool}),
                     },
                     super::super::authorize::McpVerdict {
+                        server: candidate.rule.server.clone(),
+                        tool: candidate.rule.tool.clone(),
                         action: crate::mcp_permissions::tool_name(
                             &candidate.rule.server,
                             &candidate.rule.tool,

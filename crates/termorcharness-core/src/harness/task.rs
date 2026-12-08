@@ -458,6 +458,9 @@ pub struct Task {
     /// The native tools of servers with `codemode: false` the engine was given, by name:
     /// `(server, tool)` ([`Harness::native_mcp_tools`]).
     pub(super) native_mcp: std::collections::BTreeMap<String, (String, String)>,
+    /// The tools of each server as last listed for the task: what tells two tools whose
+    /// OpenCode names collide ([`crate::mcp_permissions::collision`]).
+    pub(super) mcp_known: crate::mcp_permissions::Known,
     /// What may have put a secret in the kernel or the model's context.
     pub(super) taint: super::taint::Taint,
     /// Images already sent to the model in the turn that runs.
@@ -1524,6 +1527,7 @@ impl Harness {
             mcp_journaled: None,
             mcp_rules: Vec::new(),
             native_mcp: Default::default(),
+            mcp_known: Default::default(),
             taint: Default::default(),
             image_budget: Default::default(),
             spend: Default::default(),

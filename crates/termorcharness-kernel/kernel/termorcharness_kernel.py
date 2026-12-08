@@ -142,6 +142,9 @@ MCP_ERROR_CHARS = 200
 MCP_PRINT_BYTES = 10_000
 MCP_SEARCH_LIMIT = 10
 MCP_SEARCH_MAX = 50
+# The public attributes of `tools` itself: a server of that name is reached as
+# `tools["search"]`. The catalog has no other (the kernel's test checks it).
+MCP_CATALOG_ATTRIBUTES = ("search",)
 MCP_NOTE = "[MCP tools: quoted names and descriptions come from the servers, untrusted text]"
 # An MCP error mixes the harness's words and the server's (stderr, HTTP body, JSON-RPC
 # error): it prints quoted on one line, cut to MCP_HOST_ERROR_CHARS.
@@ -783,7 +786,7 @@ def _mcp_segment(name, reserved=()):
 def _mcp_path(server, tool=None):
     """How the model calls `tool` of `server` (`tools.gh.search`, `tools["a-b"]["c-d"]`),
     or reaches the server itself."""
-    path = "tools" + _mcp_segment(server, McpCatalog.RESERVED)
+    path = "tools" + _mcp_segment(server, MCP_CATALOG_ATTRIBUTES)
     return path if tool is None else path + _mcp_segment(tool)
 
 
@@ -793,9 +796,6 @@ class McpCatalog:
     that is not an identifier; `print(tools)` lists the servers with their tool
     counts, no signature; `tools.search(query)` finds tools with their schemas. The
     harness reaches every server, after its policy."""
-
-    # Attributes of the catalog itself: a server of that name is `tools["search"]`.
-    RESERVED = ("search",)
 
     def __init__(self, host):
         self._host = host
@@ -843,6 +843,13 @@ class McpCatalog:
     __str__ = __repr__
 
 
+def _mcp_collision(tool):
+    """What the harness says of a tool whose OpenCode name another shares: it is not
+    offered, its calls are refused. Quoted: it names tools of the servers."""
+    note = tool.get("collision")
+    return f" [{_mcp_quoted(note, MCP_DESCRIBE_CHARS)}]" if note else ""
+
+
 def _mcp_count(n):
     return "1 tool" if n == 1 else f"{n} tools"
 
@@ -869,6 +876,7 @@ class McpServer:
         # Under its server's line: each tool by the step that reaches it from there.
         lines.extend(f"  {_mcp_segment(tool.get('name'))}: "
                      f"{_mcp_quoted(tool.get('description'), MCP_TOOL_CHARS)}"
+                     f"{_mcp_collision(tool)}"
                      for _, tool in tools)
         return _mcp_bounded(lines + _mcp_error_lines(errors), 0, "lines")
 
@@ -965,7 +973,8 @@ class McpSearch(list):
     def __str__(self):
         lines = []
         for t in self:
-            lines.append(f"{t['path']}: {_mcp_quoted(t.get('description'), MCP_SEARCH_CHARS)}")
+            lines.append(f"{t['path']}: {_mcp_quoted(t.get('description'), MCP_SEARCH_CHARS)}"
+                         f"{_mcp_collision(t)}")
             lines.append(f"  inputSchema: {_mcp_schema(t.get('inputSchema'))}")
         if not self:
             lines.append("no tool matches: try other words, or print(tools)")

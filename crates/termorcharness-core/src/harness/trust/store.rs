@@ -91,6 +91,7 @@ mod tests {
             project: PathBuf::from(project),
             decided_at_ms: at,
             declarations: vec![Declaration {
+                rules: None,
                 kind: DeclarationKind::Mcp,
                 name: "a".into(),
                 source: ".mcp.json".into(),

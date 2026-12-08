@@ -70,6 +70,11 @@ pub struct Declaration {
     /// For the user: the command or URL of a server, the description of a skill.
     #[serde(default)]
     pub detail: String,
+    /// The rules of a project's `permissions` ([`DeclarationKind::McpPermissions`]), whole
+    /// and as written: on the card, each readable; in the decision kept, what still
+    /// restricts once the file changed or went ([`crate::harness::mcp_servers`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Value>,
 }
 
 impl Declaration {
@@ -139,6 +144,10 @@ impl Declarations {
     /// kept and the loader use it as written.
     pub fn shown(&self) -> Self {
         let item = |d: &Declaration| Declaration {
+            rules: d.rules.clone().map(|mut rules| {
+                shown::value(&mut rules, None);
+                rules
+            }),
             kind: d.kind,
             name: shown::text(&d.name),
             source: shown::text(&d.source),
@@ -208,6 +217,7 @@ impl Declarations {
             Some(Value::Object(servers)) => {
                 for (name, server) in servers {
                     self.items.push(Declaration {
+                        rules: None,
                         kind: DeclarationKind::Mcp,
                         name: name.clone(),
                         source: source.to_owned(),
@@ -232,6 +242,7 @@ impl Declarations {
                 for (name, server) in servers {
                     let (sha256, _) = project_digest(root, source, &server);
                     self.items.push(Declaration {
+                        rules: None,
                         kind: DeclarationKind::Mcp,
                         name,
                         source: source.to_owned(),
@@ -251,6 +262,7 @@ impl Declarations {
                 source: source.to_owned(),
                 sha256: mcp_server_digest(&permissions),
                 detail: permissions_detail(&permissions),
+                rules: Some(permissions),
             });
         }
     }
@@ -293,6 +305,7 @@ impl Declarations {
             Err(reason) => return self.skip(folder, reason),
         };
         self.items.push(Declaration {
+            rules: None,
             kind: DeclarationKind::Skill,
             name,
             source,
@@ -405,6 +418,7 @@ fn codex_servers(text: &str) -> Vec<Declaration> {
     let source = CODEX_CONFIG.to_owned();
     if other {
         return vec![Declaration {
+            rules: None,
             kind: DeclarationKind::Mcp,
             name: "mcp_servers".into(),
             source,
@@ -424,6 +438,7 @@ fn codex_servers(text: &str) -> Vec<Declaration> {
                 })
                 .unwrap_or_default();
             Declaration {
+                rules: None,
                 kind: DeclarationKind::Mcp,
                 name,
                 source: source.clone(),
@@ -507,30 +522,60 @@ fn join(dir: &str, name: &str) -> String {
     }
 }
 
-/// The digest a server of `mcpServers` is trusted by: the loader (DEV-ESC-64)
-/// checks the server it reads again against it.
-/// What the trust card says of a project's MCP permission rules: each as `effect action`
-/// (and its resource when it is not `*`), in order, cut to [`DETAIL_LIMIT`].
+/// What the trust card says of a project's MCP permission rules, whole, never cut: first
+/// how many let a call run without a card (`allow`), and whether one of them covers every
+/// tool (`*`); then each rule as `effect action` (and its resource when it is not `*`), in
+/// order, the last that matches deciding.
 fn permissions_detail(permissions: &Value) -> String {
-    let rules: Vec<String> = permissions
+    let rules = permissions
         .as_array()
         .map(Vec::as_slice)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let field = |rule: &Value, key: &str| {
+        rule.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_owned()
+    };
+    let allowing: Vec<&Value> = rules
         .iter()
-        .map(|rule| {
-            let field = |key: &str| rule.get(key).and_then(Value::as_str).unwrap_or("?");
-            match field("resource") {
-                "*" => format!("{} {}", field("effect"), field("action")),
-                resource => format!("{} {} ({resource})", field("effect"), field("action")),
-            }
+        .filter(|r| field(r, "effect") == "allow")
+        .collect();
+    let everything = allowing
+        .iter()
+        .any(|r| field(r, "action") == "*" && field(r, "resource") == "*");
+    let listed: Vec<String> = rules
+        .iter()
+        .map(|rule| match field(rule, "resource").as_str() {
+            "*" => format!("{} {}", field(rule, "effect"), field(rule, "action")),
+            resource => format!(
+                "{} {} ({resource})",
+                field(rule, "effect"),
+                field(rule, "action")
+            ),
         })
         .collect();
-    cut(&format!(
-        "règles de permission MCP, la dernière qui correspond décide : {}",
-        rules.join(", ")
-    ))
+    let allow = match allowing.len() {
+        0 => "aucune n'autorise un outil sans carte".to_owned(),
+        1 => "1 autorise des outils sans carte".to_owned(),
+        n => format!("{n} autorisent des outils sans carte"),
+    };
+    let all = match everything {
+        true => ", dont une TOUS les outils (allow *)",
+        false => "",
+    };
+    let count = match rules.len() {
+        1 => "1 règle de permission MCP".to_owned(),
+        n => format!("{n} règles de permission MCP"),
+    };
+    format!(
+        "{count}, {allow}{all} ; la dernière qui correspond décide : {}",
+        listed.join(", ")
+    )
 }
 
+/// The digest a server of `mcpServers` is trusted by: the loader (DEV-ESC-64)
+/// checks the server it reads again against it.
 pub(crate) fn mcp_server_digest(server: &Value) -> String {
     sha256(&serde_json::to_vec(server).unwrap_or_default())
 }

@@ -94,6 +94,7 @@ impl Harness {
             search: task.search.as_ref(),
             mcp: task.mcp.as_mut(),
             mcp_rules: &task.mcp_rules,
+            mcp_known: &mut task.mcp_known,
             skills: &task.skills,
             taint: &mut task.taint,
             images_dir: images_dir(&task.scratch),

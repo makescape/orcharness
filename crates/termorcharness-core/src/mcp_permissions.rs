@@ -20,16 +20,17 @@ pub struct McpRule {
 }
 
 /// OpenCode's `normalizedName`: every character but ASCII letters, digits, `_` and `-`
-/// becomes `_` (`tool/runtime.ts`).
+/// becomes `_` (`tool/runtime.ts`), one per UTF-16 code unit as its JavaScript regex
+/// without the `u` flag replaces them: `read😀` is `read__`, as in OpenCode.
 fn normalized(name: &str) -> String {
-    name.chars()
-        .map(
-            |c| match c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                true => c,
-                false => '_',
-            },
-        )
-        .collect()
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            true => out.push(c),
+            false => out.extend(std::iter::repeat_n('_', c.len_utf16())),
+        }
+    }
+    out
 }
 
 /// The name OpenCode gives the tool `tool` of the server `server` (`tool/mcp.ts`,
@@ -40,6 +41,78 @@ pub fn tool_name(server: &str, tool: &str) -> String {
         normalized(server).replace('.', "_"),
         normalized(tool)
     )
+}
+
+/// The tools each server of a task listed, by server, as last listed.
+pub type Known = std::collections::BTreeMap<String, Vec<String>>;
+
+/// Keeps what `listing` (`{server: [{name…}]}`, a server out of reach as an object)
+/// says of each server's tools.
+pub fn learn(known: &mut Known, listing: &Value) {
+    for (server, tools) in listing.as_object().into_iter().flatten() {
+        if let Some(tools) = tools.as_array() {
+            let names = tools.iter().filter_map(|t| t["name"].as_str());
+            known.insert(server.clone(), names.map(str::to_owned).collect());
+        }
+    }
+}
+
+/// Another known tool whose OpenCode name is the one of `tool` of `server`: `(a, b_c)`
+/// and `(a_b, c)`, or `a.b` and `a_b` of one server. A rule names a tool by that name,
+/// and a native tool is that name: two tools of one name could not be told apart, so
+/// neither is offered ([`collision_note`]).
+pub fn collision(known: &Known, server: &str, tool: &str) -> Option<(String, String)> {
+    let name = tool_name(server, tool);
+    known.iter().find_map(|(other, tools)| {
+        tools
+            .iter()
+            .find(|t| (other.as_str(), t.as_str()) != (server, tool) && tool_name(other, t) == name)
+            .map(|t| (other.clone(), t.clone()))
+    })
+}
+
+/// What the model, the catalog and the journal read of a tool [`collision`] keeps out.
+pub fn collision_note(server: &str, tool: &str, other: &(String, String)) -> String {
+    format!(
+        "outil MCP {server}/{tool} non proposé : son nom « {} » est aussi celui de l'outil {}/{} ; \
+         ni les règles de permission ni un outil natif ne pourraient les distinguer",
+        tool_name(server, tool),
+        other.0,
+        other.1
+    )
+}
+
+/// Lists, for a call of `tool` of `server` on `hub`, each server that could hold a tool
+/// of the same OpenCode name and that the task has not listed yet (`server` itself also
+/// when it did not list `tool`), into `known`. A server out of reach is left out. Stopped
+/// (`stop`), the interrupted error.
+pub fn learn_for(
+    known: &mut Known,
+    hub: &mut termorcharness_mcp::Hub,
+    server: &str,
+    tool: &str,
+    stop: termorcharness_mcp::Stop,
+) -> Result<(), String> {
+    let name = tool_name(server, tool);
+    let wanted: Vec<String> = hub
+        .servers()
+        .iter()
+        .map(|spec| spec.name.clone())
+        .filter(|other| match other == server {
+            true => !known
+                .get(other)
+                .is_some_and(|t| t.iter().any(|t| t == tool)),
+            false => name.starts_with(&format!("{other}_")) && !known.contains_key(other),
+        })
+        .collect();
+    for other in wanted {
+        match hub.tools(Some(&other), stop) {
+            Ok(listing) => learn(known, &listing),
+            Err(error) if stop() => return Err(error),
+            Err(_) => {}
+        }
+    }
+    Ok(())
 }
 
 /// The rules of a file's `permissions` value, `source` naming the file; each entry that
@@ -148,6 +221,9 @@ mod tests {
         assert_eq!(tool_name("github", "search_issues"), "github_search_issues");
         assert_eq!(tool_name("my.server", "get-issue"), "my_server_get-issue");
         assert_eq!(tool_name("a b", "x/y.z é"), "a_b_x_y_z__");
+        // One `_` per UTF-16 code unit, as OpenCode's regex: an emoji is two.
+        assert_eq!(tool_name("gh", "read😀"), "gh_read__");
+        assert_eq!(tool_name("gh", "é😀x"), "gh____x");
     }
 
     #[test]
