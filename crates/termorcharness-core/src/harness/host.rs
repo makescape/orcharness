@@ -100,7 +100,10 @@ impl TurnHandler<'_> {
             .as_deref_mut()
             .map(termorcharness_mcp::Hub::take_events)
             .unwrap_or_default();
-        for event in events {
+        // A server's stderr: masked on its real lines first, then journaled on one line.
+        let values = self.harness.secret_values(&self.task_id);
+        for mut event in events {
+            super::shown::value(&mut event.payload, values.as_deref());
             self.record(event.kind, event.payload);
         }
     }

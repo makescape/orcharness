@@ -16,8 +16,9 @@ pub(crate) use declare::{mcp_server_digest, sha256};
 pub use declare::{Declaration, DeclarationKind, Declarations, Skipped as SkippedDeclaration};
 pub use store::TrustRecord;
 
-use super::{placement, Harness, HarnessError, Task};
+use super::{placement, shown, Harness, HarnessError, Task};
 use crate::permissions::{Card, Decision, RequestKind};
+use crate::secret_values::SecretValues;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -162,11 +163,9 @@ impl Harness {
             &found,
             record.as_ref(),
         );
-        if let Some(values) = self.secret_values(&task.id) {
-            values.sanitize_value(&mut card.input);
-        } else {
-            termorcharness_store::redact::redact_value(&mut card.input);
-        }
+        // Masked on the text as written, then on one line, nothing hidden: once.
+        let values = self.secret_values(&task.id);
+        shown::value(&mut card.input, values.as_deref());
         // On disk before anyone can answer it, as a permission card.
         let asked = serde_json::to_value(&card).unwrap_or(Value::Null);
         self.record(&task.id, None, "project.trust_asked", asked)?;
@@ -178,7 +177,10 @@ impl Harness {
                     &task.id,
                     None,
                     "project.trusted",
-                    shown(json!({ "project": project, "cardId": card.id, "declarations": found.items })),
+                    shown_payload(
+                        json!({ "project": project, "cardId": card.id, "declarations": found.items }),
+                        values.as_deref(),
+                    ),
                 )?;
                 task.system_ready = task.system.is_some();
                 Ok(Settled::Trusted)
@@ -189,7 +191,10 @@ impl Harness {
                     &task.id,
                     None,
                     "project.trust_declined",
-                    shown(json!({ "project": project, "cardId": card.id, "reason": reason, "declarations": found.items })),
+                    shown_payload(
+                        json!({ "project": project, "cardId": card.id, "reason": reason, "declarations": found.items }),
+                        values.as_deref(),
+                    ),
                 )?;
                 settle_declined(task)
             }
@@ -256,7 +261,10 @@ impl Harness {
             ));
         }
         self.keep_trust(&project, &found)?;
-        let payload = shown(json!({ "project": project, "declarations": found.items }));
+        let payload = shown_payload(
+            json!({ "project": project, "declarations": found.items }),
+            None,
+        );
         self.journal.append("", None, "project.trusted", payload)?;
         let record = store::read(&self.config.data_dir, &project)?;
         Ok(view(project, record, &dir).shown())
@@ -413,19 +421,21 @@ fn trust_card(
         kind: RequestKind::Trust,
         name: "project".into(),
         summary: format!("Charger ce que déclare ce projet : {what}"),
-        input: shown(json!({
+        // As written: `settle_trust` masks then escapes it ([`shown::value`]), once.
+        input: json!({
             "project": project, "declarations": found.items, "skipped": found.skipped,
             "changed": record.is_some(), "new": new,
-        })),
+        }),
         groupable: false,
         taint: None,
     }
 }
 
 /// `payload` as the card, the journal and the window show it: every string a project
-/// or a package wrote escaped ([`Declarations::shown`]), the declarations unchanged.
-fn shown(mut payload: Value) -> Value {
-    termorcharness_mcp::redact::printable_value(&mut payload);
+/// or a package wrote masked with `values`, then escaped ([`shown::value`]); the
+/// declarations themselves unchanged.
+fn shown_payload(mut payload: Value, values: Option<&SecretValues>) -> Value {
+    shown::value(&mut payload, values);
     payload
 }
 

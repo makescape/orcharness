@@ -80,6 +80,7 @@ mod secret_broker;
 mod secret_watch;
 mod secrets;
 mod session_metadata;
+mod shown;
 mod sink;
 mod steering;
 pub use steering::Steering;

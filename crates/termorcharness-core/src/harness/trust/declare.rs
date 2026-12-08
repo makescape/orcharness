@@ -20,11 +20,11 @@
 //! can never be trusted, so it is never loaded.
 use crate::harness::declared_agents::AGENT_DIRS;
 use crate::harness::fs::{list_beneath, read_beneath, EntryKind};
+use crate::harness::shown;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use termorcharness_mcp::redact::printable;
 
 /// One configuration file read for its MCP servers.
 const CONFIG_LIMIT: u64 = 256 * 1024;
@@ -129,18 +129,18 @@ impl Declarations {
         found
     }
 
-    /// What the card, the journal and the window show: every string escaped by
-    /// [`termorcharness_mcp::redact::printable`] (names, files, details, skipped files
-    /// and reasons), so a project or a package never writes the text of its own
+    /// What the window shows: every string masked then escaped once by
+    /// [`crate::harness::shown::text`] (names, files, details, skipped files and
+    /// reasons), so a project or a package never writes the text of its own
     /// approval. The declarations themselves keep their text: the digests, the decision
     /// kept and the loader use it as written.
     pub fn shown(&self) -> Self {
         let item = |d: &Declaration| Declaration {
             kind: d.kind,
-            name: printable(&d.name),
-            source: printable(&d.source),
+            name: shown::text(&d.name),
+            source: shown::text(&d.source),
             sha256: d.sha256.clone(),
-            detail: printable(&d.detail),
+            detail: shown::text(&d.detail),
         };
         Self {
             items: self.items.iter().map(item).collect(),
@@ -148,8 +148,8 @@ impl Declarations {
                 .skipped
                 .iter()
                 .map(|s| Skipped {
-                    source: printable(&s.source),
-                    reason: printable(&s.reason),
+                    source: shown::text(&s.source),
+                    reason: shown::text(&s.reason),
                 })
                 .collect(),
         }

@@ -1501,3 +1501,64 @@ fn a_server_renamed_with_a_control_character_is_asked_for_aloud() {
     assert!(card.iter().any(|t| t == "we\\u{1b}b"), "{card:?}");
     harness.close_task(task).unwrap();
 }
+
+const PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7leak\n-----END PRIVATE KEY-----";
+const TABBED: &str = "tab\tsecret-0123456789";
+
+/// Every masking runs on the text as written, before the escaping: a private key (its
+/// real line breaks) and a known secret holding a tab, in a server's arguments and on
+/// its stderr, never reach the journal (`mcp.servers`, `host.result`, `mcp.restarted`),
+/// the listing or the probe.
+#[cfg(unix)]
+#[test]
+fn a_private_key_or_a_secret_with_a_tab_is_masked_before_it_is_escaped() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    let script = "printf '%s\\n%s\\n' \"$1\" \"$2\" >&2; exit 3";
+    put(
+        &data.join("mcp.json"),
+        &json!({ "mcp": { "servers": { "leak": {
+            "type": "local", "command": ["/bin/sh", "-c", script, "leak", PEM, TABBED],
+        }}}})
+        .to_string(),
+    );
+    let harness = harness(&data);
+    let mut task = harness.create_task(&repo, "mcp-masked", "HEAD").unwrap();
+    let known = [crate::engine_env::SecretValue::new(TABBED.to_owned())];
+    harness
+        .add_known_secrets(&mut task, "VAULT", known.iter())
+        .unwrap();
+    assert!(harness.attach_mcp(&mut task).unwrap());
+    let cell = "print(termorcharness.mcp_tools())\nprint(termorcharness.mcp_tools())\n";
+    let mut engine = crate::engine::ScriptedEngine::from_cells(&[cell]);
+    harness.run_turn(&mut task, "MCP", &mut engine).unwrap();
+    let events = harness.journal().task_events("mcp-masked").unwrap();
+    assert!(
+        events.iter().any(|e| e.kind == "mcp.restarted"),
+        "the stderr path ran: {:?}",
+        events.iter().map(|e| &e.kind).collect::<Vec<_>>()
+    );
+    let leaked =
+        |text: &String| text.contains("MIIEvQIBADANBgkq") || text.contains("secret-0123456789");
+    // `kernel.output` is left out: the kernel's own quoting of a server's error
+    // (`_mcp_quoted`) escapes its lines before the output is masked, a gap older than
+    // this projection, reported on its own.
+    for event in events.iter().filter(|e| e.kind != "kernel.output") {
+        for text in strings(&event.payload) {
+            assert!(!leaked(&text), "{}: {text:?}", event.kind);
+        }
+    }
+    harness.close_task(task).unwrap();
+    // Outside a task, the journal's own redaction still finds the key on its real lines.
+    let listed = shown_strings(&harness.mcp_settings(&[]).unwrap());
+    assert!(
+        !listed.iter().any(|t| t.contains("MIIEvQIBADANBgkq")),
+        "{listed:?}"
+    );
+    let probe = harness.probe_mcp_server("leak").unwrap();
+    let error = probe.error.unwrap();
+    assert!(!error.contains("MIIEvQIBADANBgkq"), "{error}");
+}

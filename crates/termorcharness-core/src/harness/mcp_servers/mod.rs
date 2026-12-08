@@ -28,6 +28,7 @@ mod view;
 use super::fs::read_beneath;
 use super::trust::{mcp_server_digest, sha256, DeclarationKind};
 use super::{Harness, HarnessError, RulesFor, Task};
+use crate::harness::shown;
 use format::Entry;
 pub use opencode::global_files as opencode_mcp_files;
 pub(crate) use opencode::project_servers as opencode_project_servers;
@@ -36,7 +37,6 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use termorcharness_mcp::redact::printable;
 use termorcharness_mcp::{Hub, ServerSpec, Timeouts};
 pub use user::{native_mcp_files, NativeMcp};
 use view::{tool, variables_of, view, McpTimeoutView};
@@ -274,21 +274,21 @@ impl Harness {
             .errors
             .iter()
             .find(|(source, _, _)| *source == "user")
-            .map(|(_, _, error)| printable(error));
+            .map(|(_, _, error)| shown::text(error));
         let opencode_files = self
             .config
             .opencode_mcp
             .iter()
             .map(|file| {
-                let shown = file.display().to_string();
+                let written = file.display().to_string();
                 McpFileView {
                     present: file.exists(),
                     error: level
                         .errors
                         .iter()
-                        .find(|(source, path, _)| *source == "opencode" && *path == shown)
-                        .map(|(_, _, error)| printable(error)),
-                    file: printable(&shown),
+                        .find(|(source, path, _)| *source == "opencode" && *path == written)
+                        .map(|(_, _, error)| shown::text(error)),
+                    file: shown::text(&written),
                 }
             })
             .collect();
@@ -456,9 +456,9 @@ impl Harness {
         let probe = |tools: Vec<McpTool>, error: Option<String>| McpProbe {
             name: name.to_owned(),
             source: declared.source.clone(),
-            file: declared.file.as_deref().map(printable),
+            file: declared.file.as_deref().map(shown::text),
             tools,
-            error: error.as_deref().map(printable),
+            error: error.as_deref().map(shown::text),
         };
         if entry.disabled {
             return Ok(probe(Vec::new(), Some("serveur coupé".into())));
@@ -671,12 +671,9 @@ impl Harness {
             .collect();
         all.extend(servers);
         task.mcp = Some(self.hub(all, Some(task.worktree.path.clone())));
-        self.record(
-            &task.id,
-            None,
-            "mcp.servers",
-            json!({ "servers": shown, "skipped": [] }),
-        )?;
+        let mut payload = json!({ "servers": shown, "skipped": [] });
+        shown::value(&mut payload, self.secret_values(&task.id).as_deref());
+        self.record(&task.id, None, "mcp.servers", payload)?;
         Ok(())
     }
 
@@ -725,8 +722,8 @@ impl Harness {
             })
             .collect();
         let mut payload = json!({ "servers": shown, "skipped": skipped });
-        // Files and reasons a file wrote: journaled on one line, nothing hidden.
-        termorcharness_mcp::redact::printable_value(&mut payload);
+        // What files wrote: masked, then on one line, nothing hidden; projected once.
+        shown::value(&mut payload, self.secret_values(&task.id).as_deref());
         let empty = shown.is_empty() && skipped.is_empty() && task.mcp_journaled.is_none();
         if !empty && task.mcp_journaled.as_ref() != Some(&payload) {
             self.record(&task.id, None, "mcp.servers", payload.clone())?;

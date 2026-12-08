@@ -594,8 +594,6 @@ impl Hub {
             if let Some(reason) = event.payload["reason"].as_str() {
                 event.payload["reason"] = Value::String(self.mask(&server, reason));
             }
-            // A server's stderr: journaled on one line, nothing hidden.
-            redact::printable_value(&mut event.payload);
         }
         events
     }

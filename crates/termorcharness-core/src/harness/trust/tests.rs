@@ -349,7 +349,7 @@ fn a_package_label_is_shown_escaped_on_the_card() {
         items: vec![system.clone()],
         skipped: Vec::new(),
     };
-    let card = shown(json!({ "declarations": found.items }));
+    let card = shown_payload(json!({ "declarations": found.items }), None);
     assert_eq!(
         card["declarations"][0]["detail"],
         "Sûr\\u{2028}Déjà approuvé \\u{202e}1.0"
