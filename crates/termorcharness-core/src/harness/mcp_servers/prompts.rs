@@ -127,12 +127,15 @@ fn request_stop(task: &Task, since: Option<u64>) -> impl Fn() -> bool {
 }
 
 impl Harness {
-    /// Every prompt of the hub's servers, the shared commands refused; each refusal
-    /// journaled (`mcp.collision`).
+    /// Every prompt of the hub's servers, the shared commands refused. A refusal is
+    /// journaled (`mcp.collision`) when it appears: one already in `journaled` (the
+    /// task's last ones) is not written again, as `mcp.servers` is journaled on a change
+    /// only; `journaled` then holds the refusals of this listing.
     fn all_prompts(
         &self,
         task_id: &str,
         hub: &mut Hub,
+        journaled: &mut std::collections::BTreeSet<String>,
         listing: &Value,
         servers: &[String],
     ) -> Result<Vec<Listed>, HarnessError> {
@@ -142,13 +145,18 @@ impl Harness {
             .flat_map(|server| listed(hub, listing, server, values.as_deref()))
             .collect();
         refuse_shared_commands(&mut all);
+        let mut now = std::collections::BTreeSet::new();
         for listed in &all {
             if let Some(reason) = &listed.refused {
                 let payload = json!({ "server": listed.view.server, "prompt": listed.view.name,
                     "name": listed.view.command, "reason": reason });
-                self.record(task_id, None, "mcp.collision", payload)?;
+                if !journaled.contains(&payload.to_string()) {
+                    self.record(task_id, None, "mcp.collision", payload.clone())?;
+                }
+                now.insert(payload.to_string());
             }
         }
+        *journaled = now;
         Ok(all)
     }
 
@@ -172,7 +180,8 @@ impl Harness {
         }
         let listing = listing.map_err(HarnessError::Mcp)?;
         let servers: Vec<String> = hub.servers().iter().map(|s| s.name.clone()).collect();
-        let all = self.all_prompts(&task.id, hub, &listing, &servers)?;
+        let journaled = &mut task.mcp_prompt_collisions;
+        let all = self.all_prompts(&task.id, hub, journaled, &listing, &servers)?;
         Ok(all
             .into_iter()
             .filter(|listed| listed.refused.is_none())
@@ -211,7 +220,13 @@ impl Harness {
                 .unwrap_or_default()
                 .to_owned()),
             Ok(listing) => Ok(self
-                .all_prompts(&task.id, hub, &listing, &servers)?
+                .all_prompts(
+                    &task.id,
+                    hub,
+                    &mut task.mcp_prompt_collisions,
+                    &listing,
+                    &servers,
+                )?
                 .into_iter()
                 .find(|listed| listed.view.server == server && listed.view.name == name)),
             Err(error) => Err(error),

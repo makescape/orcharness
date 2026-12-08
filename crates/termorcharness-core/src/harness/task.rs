@@ -477,6 +477,9 @@ pub struct Task {
     /// Each server's instructions as the engine was last told them, projected
     /// ([`Harness::note_mcp_instructions`]): told again only when they change.
     pub(super) mcp_instructed: std::collections::BTreeMap<String, String>,
+    /// The prompt collisions last journaled (`mcp.collision`), as their payloads: one is
+    /// journaled again only once it went and came back, as `mcp.servers` on a change.
+    pub(super) mcp_prompt_collisions: std::collections::BTreeSet<String>,
     /// What may have put a secret in the kernel or the model's context.
     pub(super) taint: super::taint::Taint,
     /// Images already sent to the model in the turn that runs.
@@ -1548,6 +1551,7 @@ impl Harness {
             native_resources: false,
             mcp_declared: Default::default(),
             mcp_instructed: Default::default(),
+            mcp_prompt_collisions: Default::default(),
             taint: Default::default(),
             image_budget: Default::default(),
             spend: Default::default(),

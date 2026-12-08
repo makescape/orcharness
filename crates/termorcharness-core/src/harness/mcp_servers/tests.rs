@@ -2959,6 +2959,35 @@ fn two_prompts_of_one_command_are_both_refused() {
     harness.close_task(task).unwrap();
 }
 
+/// An unchanged collision is journaled once, however many lookups find it again: a
+/// listing then a fetch of another, valid prompt add no second event.
+#[test]
+fn an_unchanged_prompt_collision_is_journaled_once() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (
+        format!("ghp_{}", "a".repeat(36)),
+        format!("ghp_{}", "b".repeat(36)),
+    );
+    let prompts = json!([{ "name": a }, { "name": b }, { "name": "other" }]);
+    let (harness, mut task) = prompts_task(dir.path(), prompts);
+    harness.mcp_prompts(&mut task, None).unwrap();
+    harness
+        .mcp_prompt(&mut task, None, "docs", "other", BTreeMap::new())
+        .unwrap();
+    let collisions = harness
+        .journal()
+        .task_events("mcp-prompts")
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "mcp.collision")
+        .count();
+    assert_eq!(collisions, 2);
+    harness.close_task(task).unwrap();
+}
+
 /// The user's Stop (the task's interruption) ends a prompt request between turns at
 /// once, an interruption of an earlier turn not counting.
 #[test]
