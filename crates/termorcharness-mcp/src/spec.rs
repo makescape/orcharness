@@ -15,7 +15,7 @@ pub enum TransportKind {
 
 /// A server given on the command line: `name=sse:URL`, `name=http:URL` (URL in
 /// `http://` or `https://`), or `name=stdio:["command","arg"…]`, its command as
-/// a JSON array of strings, without network; `stdio+net:` gives it outbound network.
+/// a JSON array of strings, started as a plain process with the user's rights.
 /// A declared server (`mcp.json`) may also carry headers and variables, whose
 /// values may be secrets: they are never serialized, and [`ServerSpec::journal`]
 /// is what the journal and the window read.
@@ -27,15 +27,9 @@ pub struct ServerSpec {
     pub url: Option<String>,
     /// Stdio: the program and its arguments, as given (not run through a shell).
     pub command: Option<Vec<String>>,
-    /// Stdio: outbound network allowed to the server (`stdio+net:`).
-    pub network: bool,
-    /// Stdio: started outside the sandbox, with the user's own environment. Only the
-    /// user's `mcp.json` grants it (`"termorcharness": {"unsandboxed": true}`); `--mcp`
-    /// has no syntax for it.
-    pub unsandboxed: bool,
     /// SSE and streamable HTTP: sent with every request (`Authorization`…).
     pub headers: Vec<(String, String)>,
-    /// Stdio: variables given to the server, besides `PATH` and the locale.
+    /// Stdio: variables given to the server, on top of the daemon's environment.
     pub env: Vec<(String, String)>,
     /// Values that came from a variable (`${TOKEN}`): masked wherever the spec
     /// or an error about it is shown.
@@ -83,14 +77,13 @@ impl ServerSpec {
         let transport = match kind {
             "sse" => TransportKind::Sse,
             "http" | "streamable-http" => TransportKind::StreamableHttp,
-            "stdio" | "stdio+net" => {
+            "stdio" => {
                 let command: Vec<String> = serde_json::from_str(target).map_err(|_| {
                     format!(
                         "--mcp {name} : stdio attend sa commande en tableau JSON de chaînes, par exemple stdio:[\"npx\",\"-y\",\"@modelcontextprotocol/server-everything\"], pas {target}"
                     )
                 })?;
-                return Self::stdio(name, command, kind == "stdio+net")
-                    .map_err(|e| format!("--mcp {e}"));
+                return Self::stdio(name, command).map_err(|e| format!("--mcp {e}"));
             }
             other => return Err(format!("--mcp {name} : transport inconnu « {other} »")),
         };
@@ -111,24 +104,22 @@ impl ServerSpec {
             transport,
             url: Some(url.into()),
             command: None,
-            network: false,
-            unsandboxed: false,
             headers: Vec::new(),
             env: Vec::new(),
             secrets: Vec::new(),
         })
     }
 
-    /// A stdio server started by the harness under its sandbox. Refused on Windows:
-    /// the AppContainer launcher does not start them yet (a `.cmd` such as `npx`
-    /// cannot read its parents there), and a server is unsandboxed only by the user.
-    pub fn stdio(name: &str, command: Vec<String>, network: bool) -> Result<Self, String> {
+    /// A stdio server, started by the harness as a plain process (owner decision,
+    /// 08/12/2026). Refused on Windows: stopping it does not stop what it started
+    /// there (no process group; a `npx` server leaves its `node` behind).
+    pub fn stdio(name: &str, command: Vec<String>) -> Result<Self, String> {
         if !valid_name(name) {
             return Err(format!("nom de serveur invalide « {name} »"));
         }
         if cfg!(windows) {
             return Err(format!(
-                "{name} : les serveurs stdio ne sont pas encore pris en charge sous Windows (AppContainer) ; utilise sse: ou http:"
+                "{name} : les serveurs stdio ne sont pas encore pris en charge sous Windows (l'arrêt de leurs sous-processus n'y est pas géré) ; utilise sse: ou http:"
             ));
         }
         match command.first() {
@@ -146,8 +137,6 @@ impl ServerSpec {
             transport: TransportKind::Stdio,
             url: None,
             command: Some(command),
-            network,
-            unsandboxed: false,
             headers: Vec::new(),
             env: Vec::new(),
             secrets: Vec::new(),
@@ -215,12 +204,6 @@ impl ServerSpec {
         }
         if let Some(command) = &self.command {
             value["command"] = json!(redact::command(command, &self.secrets));
-        }
-        if self.network {
-            value["network"] = json!(true);
-        }
-        if self.unsandboxed {
-            value["unsandboxed"] = json!(true);
         }
         if !self.headers.is_empty() {
             let names: Vec<&str> = self.headers.iter().map(|(n, _)| n.as_str()).collect();

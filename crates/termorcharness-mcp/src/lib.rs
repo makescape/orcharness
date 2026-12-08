@@ -4,11 +4,11 @@
 //!
 //! Transports: legacy SSE (`GET` event stream + `POST` to the announced
 //! endpoint) and streamable HTTP (`POST`, JSON or event-stream answer, session
-//! header), each over `http://` or `https://` ([`Tls`]); and stdio, a process
-//! started by the harness's [`Launcher`] under the sandbox, restarted at most
-//! [`MAX_RESTARTS`] times, then disabled ([`Hub::take_events`]). One
-//! connection per server, opened on first use and kept for the task, so
-//! server-side state (a browser page) survives across cells.
+//! header), each over `http://` or `https://` ([`Tls`]); and stdio, a plain process
+//! started by the harness's [`Launcher`], restarted at most [`MAX_RESTARTS`] times,
+//! then disabled ([`Hub::take_events`]). One connection per server, opened on first
+//! use and kept for the task, so server-side state (a browser page) survives across
+//! cells. Each phase has its own bound ([`Timeouts`]), as in OpenCode.
 mod http;
 pub mod redact;
 mod spec;
@@ -32,6 +32,33 @@ pub use tls::Tls;
 /// Protocol version termorcharness asks for; servers answer with the one they speak.
 pub const PROTOCOL_VERSION: &str = "2025-03-26";
 
+/// Longest wait to open a connection and finish the MCP handshake (`initialize`).
+pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest wait for each page of a server's tools (`tools/list`).
+pub const CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest wait for one tool call (`tools/call`); a server's progress does not extend it.
+pub const EXECUTION_TIMEOUT: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// The bound of each phase of a server's life, for every transport: OpenCode's
+/// defaults (`packages/core/src/mcp/client.ts`). Each one bounds connecting, writing
+/// and every read of its phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeouts {
+    pub startup: Duration,
+    pub catalog: Duration,
+    pub execution: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            startup: STARTUP_TIMEOUT,
+            catalog: CATALOG_TIMEOUT,
+            execution: EXECUTION_TIMEOUT,
+        }
+    }
+}
+
 /// Transport failure: the connection is dropped and reopened on next use.
 /// Server errors (JSON-RPC `error`) keep the connection.
 #[derive(Debug)]
@@ -39,29 +66,17 @@ enum Failure {
     Transport(String),
     Server(String),
     /// A stdio server that could not be started at all (no launcher, missing
-    /// program, sandbox refused): not a crash, so not restarted.
+    /// program): not a crash, so not restarted.
     Launch(String),
-    /// A stdio server still running that stopped answering (no reply in time, or
-    /// its stream broke): handled as a transport failure, but the sandbox may be
-    /// the cause ([`SANDBOX_HINT`]).
-    Unresponsive(String),
 }
 
 impl Failure {
     fn message(self) -> String {
         match self {
-            Failure::Transport(m)
-            | Failure::Server(m)
-            | Failure::Launch(m)
-            | Failure::Unresponsive(m) => m,
+            Failure::Transport(m) | Failure::Server(m) | Failure::Launch(m) => m,
         }
     }
 }
-
-/// Harness text for a sandboxed stdio server that stopped answering, never mixed
-/// with the server's: after its error, or as the `hint` of its listing entry. Only
-/// the user grants `unsandboxed`, in their own `mcp.json`, never a tool call.
-pub const SANDBOX_HINT: &str = "Ce serveur tourne dans le bac à sable du harness (pas de réseau sauf accord, son propre HOME, le dossier personnel de l'utilisateur refusé) : c'est peut-être pour cela qu'il ne répond pas. Seul l'utilisateur peut le lancer hors bac à sable, en ajoutant \"termorcharness\": {\"unsandboxed\": true} à ce serveur dans son propre mcp.json (<data>/mcp.json) ; le modèle ne peut pas l'accorder.";
 
 fn transport(error: impl std::fmt::Display) -> Failure {
     Failure::Transport(error.to_string())
@@ -294,19 +309,17 @@ impl Transport for Streamable {
 pub struct Client {
     transport: Box<dyn Transport>,
     next_id: u64,
-    timeout: Duration,
     /// The tools this connection's last `tools/list` marked `readOnlyHint: true`;
     /// `None` before any listing. Only the server says it, never a call.
     read_only: Option<BTreeSet<String>>,
 }
 
 impl Client {
-    /// The MCP handshake over a transport just opened.
-    fn connect(transport: Box<dyn Transport>, timeout: Duration) -> Result<Self, Failure> {
+    /// The MCP handshake over a transport just opened, within `startup`.
+    fn connect(transport: Box<dyn Transport>, startup: Duration) -> Result<Self, Failure> {
         let mut client = Self {
             transport,
             next_id: 0,
-            timeout,
             read_only: None,
         };
         client.request(
@@ -316,19 +329,25 @@ impl Client {
                 "capabilities": {},
                 "clientInfo": { "name": "termorcharness", "version": env!("CARGO_PKG_VERSION") },
             }),
+            startup,
         )?;
         let notification = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-        client.transport.send(&notification, None, timeout)?;
+        client.transport.send(&notification, None, startup)?;
         Ok(client)
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+    fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, Failure> {
         self.next_id += 1;
         let id = self.next_id;
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let reply = self
             .transport
-            .send(&message, Some(id), self.timeout)?
+            .send(&message, Some(id), timeout)?
             .ok_or_else(|| transport("aucune réponse"))?;
         if let Some(error) = reply.get("error") {
             let text = error
@@ -340,7 +359,8 @@ impl Client {
         Ok(reply.get("result").cloned().unwrap_or(Value::Null))
     }
 
-    fn list_tools(&mut self) -> Result<Vec<Value>, Failure> {
+    /// Every page of `tools/list`, each within `catalog`.
+    fn list_tools(&mut self, catalog: Duration) -> Result<Vec<Value>, Failure> {
         let mut tools = Vec::new();
         let mut read_only = BTreeSet::new();
         let mut cursor: Option<String> = None;
@@ -349,7 +369,7 @@ impl Client {
                 Some(cursor) => json!({ "cursor": cursor }),
                 None => json!({}),
             };
-            let page = self.request("tools/list", params)?;
+            let page = self.request("tools/list", params, catalog)?;
             if let Some(items) = page.get("tools").and_then(Value::as_array) {
                 read_only.extend(
                     items
@@ -378,47 +398,21 @@ impl Client {
     }
 }
 
-/// Why a server could not be reached: the error, and whether [`SANDBOX_HINT`]
-/// goes with it.
-struct Unreached {
-    message: String,
-    sandbox_hint: bool,
-}
-
-impl From<String> for Unreached {
-    fn from(message: String) -> Self {
-        Self {
-            message,
-            sandbox_hint: false,
-        }
-    }
-}
-
-impl Unreached {
-    /// The error as one text, the hint after the server's own words.
-    fn text(self) -> String {
-        match self.sandbox_hint {
-            true => format!("{}. {SANDBOX_HINT}", self.message),
-            false => self.message,
-        }
-    }
-}
-
 /// The task's MCP servers and their open connections.
 pub struct Hub {
     servers: Vec<ServerSpec>,
     /// Each server's secrets, sorted once ([`redact::Masks`]).
     masks: BTreeMap<String, redact::Masks>,
     clients: BTreeMap<String, Client>,
-    timeout: Duration,
+    timeouts: Timeouts,
     tls: Tls,
-    /// `None`: stdio servers are refused, nothing could sandbox them.
+    /// `None`: stdio servers are refused, nothing could start them.
     launcher: Option<Launcher>,
     supervisor: Supervisor,
 }
 
 impl Hub {
-    pub fn new(servers: Vec<ServerSpec>, timeout: Duration) -> Self {
+    pub fn new(servers: Vec<ServerSpec>, timeouts: Timeouts) -> Self {
         let masks = servers
             .iter()
             .map(|spec| (spec.name.clone(), redact::Masks::new(&spec.secrets)))
@@ -427,7 +421,7 @@ impl Hub {
             servers,
             masks,
             clients: BTreeMap::new(),
-            timeout,
+            timeouts,
             tls: Tls::default(),
             launcher: None,
             supervisor: Supervisor::default(),
@@ -440,7 +434,7 @@ impl Hub {
         self
     }
 
-    /// How stdio servers start: the harness wraps them in their sandbox.
+    /// How stdio servers start: the harness builds their command.
     pub fn with_launcher(mut self, launcher: Launcher) -> Self {
         self.launcher = Some(launcher);
         self
@@ -470,7 +464,7 @@ impl Hub {
         Ok(match spec.transport {
             TransportKind::Sse => Box::new(Sse::connect(
                 &url()?,
-                self.timeout,
+                self.timeouts.startup,
                 self.tls.clone(),
                 spec.headers.clone(),
             )?),
@@ -482,9 +476,7 @@ impl Hub {
             }),
             TransportKind::Stdio => {
                 let launcher = self.launcher.as_ref().ok_or_else(|| {
-                    Failure::Launch(
-                        "no launcher: a stdio server only starts in the harness sandbox".into(),
-                    )
+                    Failure::Launch("no launcher: this harness starts no stdio server".into())
                 })?;
                 let command = launcher(spec).map_err(Failure::Launch)?;
                 Box::new(StdioServer::spawn(command)?)
@@ -500,14 +492,14 @@ impl Hub {
         if spec.transport != TransportKind::Stdio {
             return self
                 .open(spec)
-                .and_then(|transport| Client::connect(transport, self.timeout))
+                .and_then(|transport| Client::connect(transport, self.timeouts.startup))
                 .map_err(error);
         }
         loop {
             self.supervisor.before_launch(name)?;
             let transport = self.open(spec).map_err(error)?;
             self.supervisor.launched(name);
-            match Client::connect(transport, self.timeout) {
+            match Client::connect(transport, self.timeouts.startup) {
                 Ok(client) => return Ok(client),
                 Err(failure) => self.supervisor.failed(name, &failure.message())?,
             }
@@ -520,11 +512,9 @@ impl Hub {
         &mut self,
         name: &str,
         action: impl FnOnce(&mut Client) -> Result<T, Failure>,
-    ) -> Result<T, Unreached> {
-        self.reach(name, action).map_err(|mut error| {
-            error.message = self.mask(name, &error.message);
-            error
-        })
+    ) -> Result<T, String> {
+        self.reach(name, action)
+            .map_err(|error| self.mask(name, &error))
     }
 
     fn mask(&self, name: &str, text: &str) -> String {
@@ -538,7 +528,7 @@ impl Hub {
         &mut self,
         name: &str,
         action: impl FnOnce(&mut Client) -> Result<T, Failure>,
-    ) -> Result<T, Unreached> {
+    ) -> Result<T, String> {
         let spec = self
             .servers
             .iter()
@@ -558,35 +548,27 @@ impl Hub {
         let client = self.clients.get_mut(name).expect("connected above");
         match action(client) {
             Ok(value) => Ok(value),
-            Err(Failure::Server(message)) => Err(format!("MCP server {name}: {message}").into()),
+            Err(Failure::Server(message)) => Err(format!("MCP server {name}: {message}")),
             Err(failure) => {
                 // Dropping the client stops a stdio process; never retried here,
                 // since a tool call may not be safe to repeat.
                 self.clients.remove(name);
-                let sandbox_hint = matches!(failure, Failure::Unresponsive(_)) && !spec.unsandboxed;
                 let message = failure.message();
                 if spec.transport == TransportKind::Stdio {
-                    // The journaled reason (`mcp.restarted`, `mcp.disabled`) is the
-                    // failure alone, without the hint.
-                    let message = match self.supervisor.failed(name, &message) {
+                    return Err(match self.supervisor.failed(name, &message) {
                         Ok(()) => {
                             format!("MCP server {name}: {message}; it restarts on the next call")
                         }
                         Err(disabled) => disabled,
-                    };
-                    return Err(Unreached {
-                        message,
-                        sandbox_hint,
                     });
                 }
-                Err(format!("MCP server {name}: {message}").into())
+                Err(format!("MCP server {name}: {message}"))
             }
         }
     }
 
     /// `{server: [{name, description, inputSchema}…]}`, or `{server: {"error": …}}`
-    /// for a server that cannot be reached, with `"hint": SANDBOX_HINT` beside its
-    /// error when the sandbox may be the cause. One server asked: its error as `Err`.
+    /// for a server that cannot be reached. One server asked: its error as `Err`.
     pub fn tools(&mut self, server: Option<&str>) -> Result<Value, String> {
         let names: Vec<String> = match server {
             Some(name) => vec![name.to_string()],
@@ -594,13 +576,11 @@ impl Hub {
         };
         let mut listing = serde_json::Map::new();
         for name in names {
-            let entry = match self.with_client(&name, Client::list_tools) {
+            let catalog = self.timeouts.catalog;
+            let entry = match self.with_client(&name, |client| client.list_tools(catalog)) {
                 Ok(tools) => self.masked(&name, Value::Array(tools)),
-                Err(error) if server.is_some() => return Err(error.text()),
-                Err(error) if error.sandbox_hint => {
-                    json!({ "error": error.message, "hint": SANDBOX_HINT })
-                }
-                Err(error) => json!({ "error": error.message }),
+                Err(error) if server.is_some() => return Err(error),
+                Err(error) => json!({ "error": error }),
             };
             listing.insert(name, entry);
         }
@@ -611,10 +591,11 @@ impl Hub {
     /// current connection, listing its tools first if this connection has not. A server
     /// out of reach, or a tool it did not mark, is not read-only.
     pub fn read_only(&mut self, server: &str, tool: &str) -> bool {
+        let catalog = self.timeouts.catalog;
         let listed = |client: &mut Client| match &client.read_only {
             Some(names) => Ok(names.contains(tool)),
             None => client
-                .list_tools()
+                .list_tools(catalog)
                 .map(|_| client.read_only.as_ref().is_some_and(|n| n.contains(tool))),
         };
         self.with_client(server, listed).unwrap_or(false)
@@ -624,9 +605,11 @@ impl Hub {
     /// server's secrets masked in it: a result with `isError` may echo a header.
     pub fn call(&mut self, server: &str, tool: &str, arguments: Value) -> Result<Value, String> {
         let params = json!({ "name": tool, "arguments": arguments });
-        self.with_client(server, |client| client.request("tools/call", params))
-            .map(|result| self.masked(server, result))
-            .map_err(Unreached::text)
+        let execution = self.timeouts.execution;
+        self.with_client(server, |client| {
+            client.request("tools/call", params, execution)
+        })
+        .map(|result| self.masked(server, result))
     }
 
     fn masked(&self, name: &str, mut value: Value) -> Value {

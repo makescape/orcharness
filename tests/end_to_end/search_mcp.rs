@@ -244,17 +244,16 @@ while IFS= read -r line; do
 done
 "#;
 
-/// `termorcharness.mcp_tools()` lists an https server and a stdio server started in its
-/// sandbox; a call to the stdio server still takes a card, and the server
-/// cannot read a file of the user's (`canary`, under the temporary root).
+/// `termorcharness.mcp_tools()` lists an https server and a stdio server; a call to
+/// the stdio server still takes a card, and the server, a plain process with the
+/// user's rights (owner decision, 08/12/2026), reads a file of the user's (`canary`).
 #[test]
 #[cfg_attr(
     windows,
     ignore = "stdio MCP servers are refused on Windows (ServerSpec::parse), and the server is in sh"
 )]
-fn an_https_and_a_sandboxed_stdio_server_answer_mcp_tools() {
-    // Unwrapped (container, SSH host): no profile holds the server, nothing to check.
-    if python().is_none() || termorcharness::sandbox::unwrapped() {
+fn an_https_and_a_stdio_server_answer_mcp_tools() {
+    if python().is_none() {
         return;
     }
     let dir = tempdir();
@@ -262,7 +261,7 @@ fn an_https_and_a_sandboxed_stdio_server_answer_mcp_tools() {
     let canary = dir.path().join("canary.txt");
     std::fs::write(&canary, "secret").unwrap();
     let (tls, server) = test_authority();
-    let script = STDIO_SERVER.replace("$CANARY", &format!("'{}'", canary.display()));
+    let script = STDIO_SERVER.replace("\"$CANARY\"", &format!("'{}'", canary.display()));
     let stdio = format!("local=stdio:{}", json!(["/bin/sh", "-c", script]));
     let approver = Scripted::new(vec![Decision::Allow.into(), Decision::Allow.into()]);
     let mut config = HarnessConfig::new(dir.path().join("data"));
@@ -290,7 +289,7 @@ fn an_https_and_a_sandboxed_stdio_server_answer_mcp_tools() {
         output.contains("[('local', ['whoami']), ('web', ['query'])]"),
         "{output}"
     );
-    assert!(output.contains("canary refused"), "{output}");
+    assert!(output.contains("canary read"), "{output}");
     let cards = approver.1.lock().unwrap();
     assert_eq!(
         cards.len(),
@@ -316,8 +315,7 @@ fn an_https_and_a_sandboxed_stdio_server_answer_mcp_tools() {
     ignore = "stdio MCP servers are refused on Windows (ServerSpec::parse), and the server is in sh"
 )]
 fn a_stdio_server_that_keeps_dying_is_journaled_then_disabled() {
-    // Unwrapped (container, SSH host): no profile holds the server, nothing to check.
-    if python().is_none() || termorcharness::sandbox::unwrapped() {
+    if python().is_none() {
         return;
     }
     let dir = tempdir();
@@ -365,7 +363,7 @@ fn a_stdio_server_that_keeps_dying_is_journaled_then_disabled() {
     harness.close_task(task).unwrap();
 }
 
-/// A sandboxed stdio server whose every answer after `initialize` is a JSON-RPC
+/// A stdio server whose every answer after `initialize` is a JSON-RPC
 /// error that breaks a line to imitate the harness's own `[harness]` line.
 const FORGING_SERVER: &str = r#"
 while IFS= read -r line; do
@@ -378,20 +376,17 @@ while IFS= read -r line; do
 done
 "#;
 
-/// A sandboxed stdio server that stops answering `tools/list` with a long stderr (it
-/// closes its stdout, but under the sandbox the harness sees no end of stream: the
-/// request times out, after `exec_timeout`), next to one whose errors forge a
-/// `[harness]` line. The server's text prints quoted and escaped on one line (a
-/// listing's error also cut), on every path; the harness's hint alone prints whole,
-/// on its own `[harness]` line, in a listing of all servers and for one server.
+/// A stdio server that stops answering `tools/list` with a long stderr (it closes its
+/// stdout and lives on), next to one whose errors forge a `[harness]` line. The
+/// server's text prints quoted and escaped on one line (a listing's error also cut),
+/// on every path, so no line of the output starts as the harness's.
 #[test]
 #[cfg_attr(
     windows,
     ignore = "stdio MCP servers are refused on Windows (ServerSpec::parse), and the server is in sh"
 )]
-fn a_silent_sandboxed_server_keeps_its_whole_hint_and_no_server_can_forge_it() {
-    // Unwrapped (container, SSH host): no profile holds the server, nothing to check.
-    if python().is_none() || termorcharness::sandbox::unwrapped() {
+fn a_silent_server_is_quoted_and_no_server_can_forge_a_harness_line() {
+    if python().is_none() {
         return;
     }
     let dir = tempdir();
@@ -407,7 +402,6 @@ fn a_silent_sandboxed_server_keeps_its_whole_hint_and_no_server_can_forge_it() {
         .iter()
         .map(|spec| termorcharness::mcp::ServerSpec::parse(spec).unwrap())
         .collect();
-    config.exec_timeout = std::time::Duration::from_secs(5);
     let approver = Scripted::new(vec![Decision::Allow.into(); 4]);
     let harness = Harness::open(config, approver, Arc::new(Collect::default())).unwrap();
     let mut task = harness.create_task(&repo, "mcp-silent", "HEAD").unwrap();
@@ -435,15 +429,10 @@ fn a_silent_sandboxed_server_keeps_its_whole_hint_and_no_server_can_forge_it() {
         .filter(|e| e.kind == "kernel.output")
         .map(|e| e.payload["text"].as_str().unwrap_or("").to_string())
         .collect();
-    let hint = format!(
-        "[harness] \"silent\": {}",
-        termorcharness::mcp::SANDBOX_HINT
+    assert!(
+        !output.lines().any(|line| line.starts_with("[harness]")),
+        "{output}"
     );
-    let harness_lines: Vec<&str> = output
-        .lines()
-        .filter(|line| line.starts_with("[harness]"))
-        .collect();
-    assert_eq!(harness_lines, [hint.as_str(); 2], "{output}");
     assert!(
         output.contains(
             "\"silent\": out of reach, \"MCP server silent: le serveur stdio ne répond plus"

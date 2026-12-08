@@ -149,19 +149,6 @@ fn common(text: &str, server: &Spanned<DeValue>) -> Result<Value, String> {
                     env.insert(name, json!(string(text, key)?));
                 }
             }
-            // termorcharness's own key, passed on only so that `Entry::parse` refuses an
-            // unsandboxed server aloud: only the user's `mcp.json` grants it.
-            "termorcharness" => {
-                if let DeValue::Table(own) = value.get_ref() {
-                    let asked = own.iter().any(|(name, flag)| {
-                        name.get_ref().as_ref() == "unsandboxed"
-                            && flag.get_ref().as_bool() == Some(true)
-                    });
-                    if asked {
-                        out.insert("termorcharness".into(), json!({ "unsandboxed": true }));
-                    }
-                }
-            }
             "env_vars" => {
                 let DeValue::Array(names) = value.get_ref() else {
                     return Err(format!("{} : env_vars attend un tableau", at(value)));

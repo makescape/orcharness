@@ -126,12 +126,12 @@ pub enum Services {
     /// needs an administrator and opens every local service. [`loopback_status`]
     /// says which.
     EngineLoopback,
-    /// Outbound network for a program the user named and gave the network to (a
-    /// stdio MCP server declared `stdio+net:`): TCP to any host and port, DNS,
-    /// certificate checks and the network configuration. Neither the keychain,
-    /// nor a listening socket, nor any other daemon. Seatbelt and Linux only:
-    /// an AppContainer gives it no network (stdio MCP servers are refused on
-    /// Windows).
+    /// Outbound network for a program the user named and gave the network to: TCP
+    /// to any host and port, DNS, certificate checks and the network configuration.
+    /// Neither the keychain, nor a listening socket, nor any other daemon. Seatbelt
+    /// and Linux only: an AppContainer gives it no network. Made for the stdio MCP
+    /// servers declared `stdio+net:`, which run outside the sandbox since the owner's
+    /// decision of 08/12/2026: no production profile asks for it any more.
     Network,
 }
 

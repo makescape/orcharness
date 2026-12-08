@@ -1,8 +1,7 @@
 //! Stdio transport: a server process the harness starts, one JSON-RPC message
 //! per line on its stdin and stdout. The command comes from a [`Launcher`]
-//! given by the harness, which wraps it in the sandbox and owns its profile (or,
-//! for a server the user unsandboxed, leaves it out): this crate never starts a
-//! process on its own.
+//! given by the harness, which owns how a server starts (a plain process, with the
+//! user's rights): this crate never starts a process on its own.
 use crate::{await_reply, transport, Failure, ServerSpec, Transport};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -12,18 +11,24 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Builds the command of a stdio server, sandboxed unless the user unsandboxed it;
-/// an error starts nothing.
+/// Builds the command of a stdio server; an error starts nothing.
 pub type Launcher = Arc<dyn Fn(&ServerSpec) -> Result<Command, String> + Send + Sync>;
 
 /// Longest message line kept from a server (a screenshot in base64 fits).
 const LINE_LIMIT: u64 = 64 * 1024 * 1024;
 /// Last bytes of the server's stderr, quoted when it stops.
 const STDERR_TAIL: usize = 2000;
+/// Once its stdin is closed, how long a server has to exit on its own (OpenCode's
+/// `CLOSE_GRACE`), then how long after SIGTERM before SIGKILL (`FORCE_KILL_AFTER`).
+#[cfg(unix)]
+pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+pub(crate) const FORCE_KILL_AFTER: Duration = Duration::from_secs(2);
 
 pub(crate) struct StdioServer {
     child: Child,
-    stdin: ChildStdin,
+    /// Taken at drop: closing it is the server's first sign to stop.
+    stdin: Option<ChildStdin>,
     inbox: Receiver<Value>,
     stderr: Arc<Mutex<VecDeque<u8>>>,
     /// Closed when stderr ends: its last words are all in.
@@ -91,7 +96,7 @@ impl StdioServer {
         });
         Ok(Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             inbox,
             stderr: tail,
             stderr_done,
@@ -128,14 +133,14 @@ impl StdioServer {
         if !tail.trim().is_empty() {
             message.push_str(&format!(" ; stderr : {}", tail.trim()));
         }
-        match status {
-            Some(_) => transport(message),
-            None => Failure::Unresponsive(message),
-        }
+        transport(message)
     }
 }
 
-fn write_line(stdin: &mut ChildStdin, message: &Value) -> Result<(), Failure> {
+fn write_line(stdin: &mut Option<ChildStdin>, message: &Value) -> Result<(), Failure> {
+    let stdin = stdin
+        .as_mut()
+        .ok_or_else(|| transport("entrée du serveur fermée"))?;
     let mut line = serde_json::to_vec(message).map_err(transport)?;
     line.push(b'\n');
     stdin
@@ -166,7 +171,10 @@ impl Transport for StdioServer {
 }
 
 impl Drop for StdioServer {
+    /// As OpenCode stops one (`packages/core/src/mcp/stdio.ts`): stdin closed, a
+    /// grace to exit, SIGTERM to its group, SIGKILL once more time passed.
     fn drop(&mut self) {
+        drop(self.stdin.take());
         // Not once waited for: the group id could then be another process's.
         if !self.reaped {
             stop_group(&self.child);
@@ -176,13 +184,45 @@ impl Drop for StdioServer {
     }
 }
 
-/// Stops what the server started, in its own process group.
+/// Stops the server and what it started, in its own process group: [`CLOSE_GRACE`]
+/// to exit once its stdin is closed, then SIGTERM, then SIGKILL after
+/// [`FORCE_KILL_AFTER`], which also ends what it left running.
 #[cfg(unix)]
 fn stop_group(child: &Child) {
-    if let Ok(pid) = i32::try_from(child.id()) {
-        // SAFETY: kill(2) on the server's own process group, created at spawn;
-        // its leader is not reaped, so the id is still its own.
-        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    let Ok(pid) = i32::try_from(child.id()) else {
+        return;
+    };
+    // SAFETY: kill(2) on the server's own process group, created at spawn; its leader
+    // is never reaped before this ends (`exits_within` leaves it waitable), so the id
+    // is still its own.
+    let signal = |signal| unsafe { libc::kill(-pid, signal) };
+    if !exits_within(pid, CLOSE_GRACE) {
+        signal(libc::SIGTERM);
+        exits_within(pid, FORCE_KILL_AFTER);
+    }
+    signal(libc::SIGKILL);
+}
+
+/// Whether the process `pid` exits within `wait`, left waitable (`WNOWAIT`).
+#[cfg(unix)]
+fn exits_within(pid: i32, wait: Duration) -> bool {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        // SAFETY: waitid(2) on our own child, writing only `info`, zeroed first so
+        // that `si_pid` stays 0 when it has not exited yet.
+        let exited = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options) != 0
+                || info.si_pid() != 0
+        };
+        if exited {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
