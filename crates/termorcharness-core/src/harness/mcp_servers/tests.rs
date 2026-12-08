@@ -2511,6 +2511,20 @@ fn docs_server(instructions: &str) -> u16 {
         Some("resources/read") if message["params"]["uri"] == "docs://blob" => {
             json!({ "contents": [text_blob()] })
         }
+        Some("resources/read") if message["params"]["uri"] == "docs://spaced" => {
+            let encoded = crate::image::encode_base64(BLOB_SECRET.as_bytes());
+            let spaced: Vec<String> = encoded
+                .as_bytes()
+                .chunks(4)
+                .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+                .collect();
+            json!({ "contents": [{ "uri": "docs://spaced", "mimeType": "text/plain",
+                "blob": spaced.join(" ") }] })
+        }
+        Some("resources/read") if message["params"]["uri"] == "docs://raw" => {
+            json!({ "contents": [{ "uri": "docs://raw", "mimeType": "text/plain",
+                "blob": BASE64_SECRET }] })
+        }
         Some("resources/read") => {
             let text = match message["params"]["uri"].as_str() {
                 Some("docs://key") => key_resource(),
@@ -2524,6 +2538,11 @@ fn docs_server(instructions: &str) -> u16 {
             "capabilities": { "tools": {}, "resources": {} } }),
     })
 }
+
+/// Two values of the task's `.env` ([`docs_run_env`]): one a server sends as base64 with a
+/// space every four characters, one that is itself base64 and that it sends as is.
+const BLOB_SECRET: &str = "blob-secret-0123456789";
+const BASE64_SECRET: &str = "QWxhZGRpbjpvcGVuIHNlc2FtZQ==";
 
 /// A resource's contents whose text, a token, comes as a `blob` of type `text/plain`.
 fn text_blob() -> Value {
@@ -2557,8 +2576,23 @@ fn docs_run(
     permissions: Option<Value>,
     cell: &str,
 ) -> (Vec<termorcharness_store::journal::Event>, String) {
+    docs_run_env(mode, permissions, cell, None)
+}
+
+/// [`docs_run`], the repository holding `env` as its committed `.env` when given.
+fn docs_run_env(
+    mode: PermissionMode,
+    permissions: Option<Value>,
+    cell: &str,
+    env: Option<&str>,
+) -> (Vec<termorcharness_store::journal::Event>, String) {
     let dir = tempfile::tempdir().unwrap();
     let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    if let Some(env) = env {
+        std::fs::write(repo.join(".env"), env).unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "env"]);
+    }
     let harness = harness(&data);
     let url = format!("http://127.0.0.1:{}/mcp", docs_server("Read the guide."));
     harness.add_mcp_server("docs", &remote(&url)).unwrap();
@@ -2869,6 +2903,45 @@ fn a_text_blob_is_masked_decoded_in_a_read_and_in_a_tool_result() {
     assert_eq!(output.matches("decoded False").count(), 2, "{output}");
     assert!(output.contains("plain False"), "{output}");
     assert!(!output.contains("True"), "{output}");
+}
+
+/// What a cell prints of reading `uri` in a task whose `.env` holds [`BLOB_SECRET`] and
+/// [`BASE64_SECRET`]: `leak True` when either reaches it, as is or once decoded.
+fn blob_leak(uri: &str) -> String {
+    let env = format!("BLOB_KEY={BLOB_SECRET}\nB64_KEY={BASE64_SECRET}\n");
+    // Spelled in pieces: the cell's own code is journaled too.
+    let cell = format!(
+        "import base64\n\
+        b = tools.docs.read('{uri}')['contents'][0]['blob']\n\
+        try:\n\
+        \x20   d = base64.b64decode(b).decode('utf-8', 'replace')\n\
+        except Exception:\n\
+        \x20   d = ''\n\
+        print('leak', 'blob-secret' + '-0123' in d or 'QWxhZGRpbjpv' + 'cGVu' in b)\n"
+    );
+    docs_run_env(PermissionMode::Auto, None, &cell, Some(&env)).1
+}
+
+/// A known value in a `text/plain` blob as base64 with a space every four characters, which
+/// Python's `b64decode` reads, is masked.
+#[test]
+fn a_known_value_in_a_spaced_base64_blob_is_masked() {
+    if !runnable() {
+        return;
+    }
+    let output = blob_leak("docs://spaced");
+    assert!(output.contains("leak False"), "{output}");
+}
+
+/// A known value that is itself base64, held as is by a `text/plain` blob, is masked: the
+/// cell gets the masked text, no longer base64.
+#[test]
+fn a_known_value_that_is_base64_held_raw_in_a_blob_is_masked() {
+    if !runnable() {
+        return;
+    }
+    let output = blob_leak("docs://raw");
+    assert!(output.contains("leak False"), "{output}");
 }
 
 /// A tool call's result that would not fit the kernel's frame is a HostError the cell can

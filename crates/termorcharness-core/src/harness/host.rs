@@ -523,30 +523,77 @@ fn mask_mcp_part(values: &SecretValues, part: &mut Value, resource: bool) {
     }
 }
 
-/// A resource's `blob`: text when it decodes to UTF-8 and its MIME type is not an image,
-/// audio or video one (an SVG's `+xml` is text), then decoded, masked whole and encoded
-/// again; otherwise binary, its base64 masked of the known values only.
+/// A resource's `blob`. Its raw text first: a known value found there as it is (one that
+/// is itself base64, say) is masked in place, and the cell gets that text, no longer
+/// valid base64. Then decoded as a lenient decoder would ([`lenient_base64`]): text when
+/// it decodes to UTF-8 and its MIME type is not an image, audio or video one (an SVG's
+/// `+xml` is text), masked whole and encoded again, valid base64; binary otherwise, its
+/// base64 masked of the known values only when it is the standard, padded base64 MCP
+/// specifies, else masked as a plain string too. A blob that does not decode is a plain
+/// string.
 fn mask_blob(values: &SecretValues, mime: Option<&str>, item: &mut Value) {
+    let Value::String(raw) = item else {
+        values.sanitize_value(item);
+        return;
+    };
+    if let Some((masked, _)) = values.mask(raw) {
+        *raw = masked;
+        return;
+    }
+    let strict = crate::image::decode_base64(raw).is_ok();
+    let Some(bytes) = lenient_base64(raw) else {
+        values.sanitize_value(item);
+        return;
+    };
     let binary = mime.is_some_and(|mime| {
         ["image/", "audio/", "video/"]
             .iter()
             .any(|kind| mime.starts_with(kind))
             && !mime.ends_with("+xml")
     });
-    let text = item
-        .as_str()
-        .filter(|_| !binary)
-        .and_then(|blob| crate::image::decode_base64(blob).ok())
-        .and_then(|bytes| String::from_utf8(bytes).ok());
-    match text {
-        Some(text) => {
+    match String::from_utf8(bytes) {
+        Ok(text) if !binary => {
             let sanitized = values.sanitize(&text);
             if sanitized.redacted || !sanitized.hits.is_empty() {
-                *item = json!(crate::image::encode_base64(sanitized.text.as_bytes()));
+                *raw = crate::image::encode_base64(sanitized.text.as_bytes());
             }
         }
-        None => mask_known(values, item),
+        // Spaced or URL-safe base64 hides a value's base64 form from the raw text.
+        decoded => {
+            let bytes = decoded.map_or_else(|error| error.into_bytes(), String::into_bytes);
+            let canonical = crate::image::encode_base64(&bytes);
+            if let Some((masked, _)) = values.mask(&canonical) {
+                *raw = masked;
+            } else if !strict {
+                // Not the base64 MCP specifies: no image to corrupt, and a token of a
+                // known format (`ghp_…` reads as URL-safe base64) stays masked.
+                values.sanitize_value(item);
+            }
+        }
     }
+}
+
+/// The bytes of `text` as common decoders read base64 (Python's `b64decode` among them):
+/// ASCII whitespace ignored, the standard or the URL-safe alphabet, padded or not.
+fn lenient_base64(text: &str) -> Option<Vec<u8>> {
+    let mut canonical: String = text
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .map(|c| match c {
+            '-' => '+',
+            '_' => '/',
+            c => c,
+        })
+        .collect();
+    let trimmed = canonical.trim_end_matches('=').len();
+    if trimmed % 4 == 1 {
+        return None;
+    }
+    canonical.truncate(trimmed);
+    while !canonical.len().is_multiple_of(4) {
+        canonical.push('=');
+    }
+    crate::image::decode_base64(&canonical).ok()
 }
 
 /// The task's known values masked in a string of base64, in every form, base64 included.
