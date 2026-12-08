@@ -474,8 +474,8 @@ impl Sse {
         })
     }
 
-    /// Posts one message to the endpoint, within `wait`. The access token goes only
-    /// to the stream's own origin.
+    /// Posts one message to the endpoint, within `wait`. The access token and a
+    /// declared `Host` go only to the stream's own origin.
     fn post(&self, message: &Value, wait: Wait, extra: &[(String, String)]) -> Result<(), Failure> {
         let same_origin = (
             self.endpoint.secure,
@@ -487,11 +487,13 @@ impl Sse {
             .filter(|(name, _)| same_origin || !name.eq_ignore_ascii_case("authorization"))
             .cloned()
             .collect();
-        let (endpoint, tls, headers) = (
-            self.endpoint.clone(),
-            self.tls.clone(),
-            self.headers.clone(),
-        );
+        let headers: Vec<(String, String)> = self
+            .headers
+            .iter()
+            .filter(|(name, _)| same_origin || !name.eq_ignore_ascii_case("host"))
+            .cloned()
+            .collect();
+        let (endpoint, tls) = (self.endpoint.clone(), self.tls.clone());
         let posted = message.clone();
         off_thread(wait, move |hangup, left| {
             let headers = merged(&headers, &extra);

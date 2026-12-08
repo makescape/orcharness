@@ -1267,7 +1267,7 @@ fn headers_and_variables_are_checked_before_anything_runs() {
         |name: &str, value: &str| spec_http(1).with_headers(vec![(name.into(), value.into())]);
     assert!(header("X-Api-Key", "abc").is_ok());
     for (name, value) in [
-        ("Host", "x"),
+        ("Mcp-Session-Id", "x"),
         ("Content-Length", "1"),
         ("A B", "x"),
         ("X", "a\r\nInjected: 1"),
@@ -1289,4 +1289,179 @@ fn headers_and_variables_are_checked_before_anything_runs() {
             .is_err());
         assert!(stdio.with_headers(vec![("X".into(), "y".into())]).is_err());
     }
+}
+
+/// The `Host` of a server declared by address behind a reverse proxy.
+const VIRTUAL_HOST: &str = "opentrack.pulseview.app";
+
+/// A declared `Host` is a host with an optional port, declared once: anything else
+/// skips the server with its reason. The other reserved headers stay refused.
+#[test]
+fn a_declared_host_is_a_host_with_an_optional_port() {
+    let header = |value: &str| spec_http(1).with_headers(vec![("Host".into(), value.into())]);
+    for value in [
+        VIRTUAL_HOST,
+        "example.test:8080",
+        "192.168.1.230",
+        "[::1]:9",
+    ] {
+        assert!(header(value).is_ok(), "{value}");
+    }
+    for value in [
+        "a b",
+        "h/p",
+        "h:",
+        "h:99999",
+        "h\r\nX: 1",
+        "",
+        "[::1",
+        "u@h",
+    ] {
+        let reason = header(value).unwrap_err();
+        assert!(
+            reason.starts_with("db : l'en-tête Host attend un hôte"),
+            "{value}: {reason}"
+        );
+    }
+    let twice = spec_http(1).with_headers(vec![
+        ("Host".into(), "a".into()),
+        ("host".into(), "b".into()),
+    ]);
+    assert_eq!(twice.unwrap_err(), "db : un seul en-tête Host");
+    let reserved = spec_http(1).with_headers(vec![("Content-Length".into(), "1".into())]);
+    assert_eq!(
+        reserved.unwrap_err(),
+        "db : en-tête refusé « Content-Length »"
+    );
+}
+
+/// A declared `Host` replaces the derived one, once, on every streamable HTTP request
+/// (the 2026-07-28 probe and the legacy exchange alike).
+#[test]
+fn a_declared_host_goes_once_with_every_streamable_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let seen = log.clone();
+    std::thread::spawn(move || {
+        for mut socket in accept(listener, None) {
+            let (_, headers, body) = read_request(&mut socket);
+            let method = body["method"].as_str().unwrap_or("").to_string();
+            let hosts: Vec<String> = headers
+                .into_iter()
+                .filter(|(n, _)| n == "host")
+                .map(|(_, v)| v)
+                .collect();
+            seen.lock().unwrap().push((method.clone(), hosts));
+            let Some(id) = body.get("id") else {
+                send(
+                    &mut socket,
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n",
+                );
+                continue;
+            };
+            let reply = result(id, &method).to_string();
+            send(&mut socket, &format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()));
+        }
+    });
+    let spec = spec_http(port)
+        .with_headers(vec![("Host".into(), VIRTUAL_HOST.into())])
+        .unwrap();
+    let mut hub = Hub::new(vec![spec], each(Duration::from_secs(5)));
+    hub.call("db", "query", json!({}), &|| false).unwrap();
+    let log = log.lock().unwrap();
+    let methods: Vec<&str> = log.iter().map(|(m, _)| m.as_str()).collect();
+    for method in ["server/discover", "initialize", "tools/call"] {
+        assert!(methods.contains(&method), "{methods:?}");
+    }
+    assert!(
+        log.iter().all(|(_, hosts)| hosts == &[VIRTUAL_HOST]),
+        "{log:?}"
+    );
+}
+
+/// The request line and `Host` values of each request an SSE server got. Its endpoint
+/// is on its own origin, or with `cross` on another one (another port).
+fn sse_hosts(cross: bool) -> Vec<(String, Vec<String>)> {
+    let stream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = stream.local_addr().unwrap().port();
+    let endpoint = match cross {
+        true => format!(
+            "http://127.0.0.1:{}/message",
+            other.local_addr().unwrap().port()
+        ),
+        false => "/message".to_string(),
+    };
+    let events: Arc<Mutex<Option<Conn>>> = Arc::default();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let serve = |listener: TcpListener| {
+        let (events, log, endpoint) = (events.clone(), log.clone(), endpoint.clone());
+        std::thread::spawn(move || {
+            for mut socket in accept(listener, None) {
+                let (line, headers, body) = read_request(&mut socket);
+                let hosts: Vec<String> = headers
+                    .into_iter()
+                    .filter(|(n, _)| n == "host")
+                    .map(|(_, v)| v)
+                    .collect();
+                log.lock().unwrap().push((line.clone(), hosts));
+                let mut guard = events.lock().unwrap();
+                if line.starts_with("GET /sse") {
+                    send(&mut socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+                    let stream = guard.insert(socket);
+                    chunk(stream, &format!("event: endpoint\ndata: {endpoint}\n\n"));
+                    continue;
+                }
+                send(
+                    &mut socket,
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n",
+                );
+                if let (Some(method), Some(id)) = (body["method"].as_str(), body.get("id")) {
+                    let reply = result(id, method);
+                    let stream = guard.as_mut().unwrap();
+                    chunk(stream, &format!("event: message\ndata: {reply}\n\n"));
+                }
+            }
+        });
+    };
+    serve(stream);
+    serve(other);
+    let spec = ServerSpec::parse(&format!("browser=sse:http://127.0.0.1:{port}/sse"))
+        .unwrap()
+        .with_headers(vec![("Host".into(), VIRTUAL_HOST.into())])
+        .unwrap();
+    let mut hub = Hub::new(vec![spec], each(Duration::from_secs(5)));
+    let tools = hub.tools(None, &|| false).unwrap();
+    assert_eq!(tools["browser"][0]["name"], "browser_navigate");
+    let log = log.lock().unwrap().clone();
+    log
+}
+
+/// On SSE, the declared `Host` goes once with the stream and each post to its origin.
+#[test]
+fn a_declared_host_goes_once_with_every_sse_request_to_its_origin() {
+    let log = sse_hosts(false);
+    assert!(log.iter().any(|(l, _)| l.starts_with("POST")), "{log:?}");
+    assert!(
+        log.iter().all(|(_, hosts)| hosts == &[VIRTUAL_HOST]),
+        "{log:?}"
+    );
+}
+
+/// An SSE endpoint on another origin gets the Host of its own URL, as it never gets
+/// the access token: the declared one belongs to the server's origin.
+#[test]
+fn a_declared_host_never_goes_to_an_sse_endpoint_on_another_origin() {
+    let log = sse_hosts(true);
+    let (stream, posts): (Vec<_>, Vec<_>) = log.iter().partition(|(l, _)| l.starts_with("GET"));
+    assert_eq!(stream.len(), 1, "{log:?}");
+    assert_eq!(stream[0].1, [VIRTUAL_HOST]);
+    assert!(!posts.is_empty(), "{log:?}");
+    assert!(
+        posts
+            .iter()
+            .all(|(_, hosts)| hosts.len() == 1 && hosts[0].starts_with("127.0.0.1:")),
+        "{log:?}"
+    );
 }

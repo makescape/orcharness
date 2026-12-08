@@ -129,9 +129,9 @@ impl std::fmt::Debug for ServerSpec {
 
 const SYNTAX: &str = "nom=sse:URL, nom=http:URL ou nom=stdio:[\"commande\",\"argument\"]";
 
-/// Header names the client sets itself: a declaration may not replace them.
-const RESERVED_HEADERS: [&str; 9] = [
-    "host",
+/// Header names the client sets itself: a declaration may not replace them. `Host`
+/// is not one: a declared one names the virtual host behind a proxy, as in OpenCode.
+const RESERVED_HEADERS: [&str; 8] = [
     "content-length",
     "connection",
     "transfer-encoding",
@@ -141,6 +141,31 @@ const RESERVED_HEADERS: [&str; 9] = [
     "mcp-method",
     "mcp-name",
 ];
+
+/// A `Host` value: a name or IPv4 address, or a bracketed IPv6 one, then an optional
+/// `:port`.
+fn host_and_port(value: &str) -> bool {
+    let (host, port, bracketed) = match value.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((host, "")) => (host, None, true),
+            Some((host, after)) => match after.strip_prefix(':') {
+                Some(port) => (host, Some(port), true),
+                None => return false,
+            },
+            None => return false,
+        },
+        None => match value.split_once(':') {
+            Some((host, port)) => (host, Some(port), false),
+            None => (value, None, false),
+        },
+    };
+    let allowed: &[u8] = if bracketed { b":." } else { b"-._" };
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || allowed.contains(&b))
+        && port.is_none_or(|p| p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok())
+}
 
 /// A server's name: what `tools.<server>` and the journal call it.
 pub fn valid_name(name: &str) -> bool {
@@ -244,11 +269,25 @@ impl ServerSpec {
     }
 
     /// Headers of a remote server: names as HTTP tokens, values on one line, none
-    /// the client sets itself.
+    /// the client sets itself. At most one `Host`, a host with an optional port: it
+    /// replaces the one derived from the URL (`http::request`).
     pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Result<Self, String> {
         let name = &self.name;
         if self.transport == TransportKind::Stdio && !headers.is_empty() {
             return Err(format!("{name} : un serveur stdio n'a pas d'en-têtes"));
+        }
+        let hosts: Vec<&str> = headers
+            .iter()
+            .filter(|(header, _)| header.eq_ignore_ascii_case("host"))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        if hosts.len() > 1 {
+            return Err(format!("{name} : un seul en-tête Host"));
+        }
+        if hosts.first().is_some_and(|value| !host_and_port(value)) {
+            return Err(format!(
+                "{name} : l'en-tête Host attend un hôte avec un port facultatif (sans espace, chemin ni caractère de contrôle)"
+            ));
         }
         for (header, value) in &headers {
             let token = !header.is_empty()
