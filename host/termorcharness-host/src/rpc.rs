@@ -2052,39 +2052,8 @@ mod tests {
         port
     }
 
-    /// An open task's prompts by their RPC names (issue #146): listed with OpenCode's
-    /// command name and their arguments, what the server wrote on one line; one fetched
-    /// with its required argument alone (the optional one not sent), then with both; a
-    /// missing required argument refused before the server is asked. Both start work.
-    #[test]
-    fn mcp_prompts_are_listed_and_fetched_by_their_rpc_names() {
-        use crate::attachments::Turn;
-        use crate::engines::{self, AccountId};
-        if termorcharness_sandbox::testing::backend_or_skip().is_none() {
-            return;
-        }
-        if termorcharness_kernel::find_python().is_none() {
-            termorcharness_sandbox::testing::skip(
-                "l’agent scripté est un script Python 3, introuvable ici",
-            );
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("data");
-        engines::unsandboxed(&data);
-        let host = HarnessHost::open(data);
-        let url = format!("http://127.0.0.1:{}/mcp", prompt_mcp_server());
-        let config = json!({ "type": "remote", "url": url });
-        dispatch(
-            &host,
-            "harness_mcp_add",
-            json!({ "name": "docs", "config": config }),
-        )
-        .unwrap();
-        let repo = dir.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        let task = "desk-prompts-1";
-        let turn = Turn {
+    fn bonjour() -> crate::attachments::Turn {
+        crate::attachments::Turn {
             runtime: None,
             review: None,
             request_review: false,
@@ -2093,24 +2062,171 @@ mod tests {
             images: Vec::new(),
             model: None,
             permission_mode: None,
-        };
-        host.start(
-            task.into(),
-            &repo,
-            engines::scripted("text", &dir.path().join("agent.log")),
-            AccountId::default(),
-            None,
-            crate::workspace::Placement::Folder,
-            Default::default(),
-            turn,
-            false,
-        )
-        .unwrap();
+        }
+    }
+
+    /// Waits until the session of `task` is idle (its turn over).
+    fn idle(host: &HarnessHost, task: &str) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while host.sessions().unwrap()[task].view().state != crate::hub::TaskState::Idle {
             assert!(std::time::Instant::now() < deadline, "le tour ne finit pas");
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+    }
+
+    /// A host whose user's file declares the remote server `docs` at `url`, and `task`
+    /// started on the scripted agent, its first turn over (`docs` not reached yet).
+    /// `None` when it cannot run here, said by a `SAUTÉ` line.
+    fn mcp_task(dir: &std::path::Path, url: &str, task: &str) -> Option<HarnessHost> {
+        use crate::engines::{self, AccountId};
+        termorcharness_sandbox::testing::backend_or_skip()?;
+        if termorcharness_kernel::find_python().is_none() {
+            termorcharness_sandbox::testing::skip(
+                "l’agent scripté est un script Python 3, introuvable ici",
+            );
+            return None;
+        }
+        let data = dir.join("data");
+        engines::unsandboxed(&data);
+        let host = HarnessHost::open(data);
+        let config = json!({ "type": "remote", "url": url });
+        dispatch(
+            &host,
+            "harness_mcp_add",
+            json!({ "name": "docs", "config": config }),
+        )
+        .unwrap();
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        host.start(
+            task.into(),
+            &repo,
+            engines::scripted("text", &dir.join("agent.log")),
+            AccountId::default(),
+            None,
+            crate::workspace::Placement::Folder,
+            Default::default(),
+            bonjour(),
+            false,
+        )
+        .unwrap();
+        idle(&host, task);
+        Some(host)
+    }
+
+    /// The `mcp.status` events of `task` that say `status`.
+    fn mcp_statuses_journaled(host: &HarnessHost, task: &str, status: &str) -> usize {
+        let harness = &host.ready_ref().unwrap().harness;
+        harness
+            .journal()
+            .task_events(task)
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == "mcp.status" && e.payload["status"] == status)
+            .count()
+    }
+
+    /// `harness_mcp_connect` between turns connects the server at once (issue #156): after
+    /// `harness_mcp_disconnect`, it answers `connected`, as `harness_mcp_statuses` then
+    /// says, with one `mcp.status` `connected` journaled for that change.
+    #[test]
+    fn mcp_connect_between_turns_answers_the_server_s_real_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let task = "desk-mcp-connect-1";
+        let url = format!("http://127.0.0.1:{}/mcp", prompt_mcp_server());
+        let Some(host) = mcp_task(dir.path(), &url, task) else {
+            return;
+        };
+        let one = json!({ "taskId": task, "name": "docs" });
+        let first = dispatch(&host, "harness_mcp_connect", one.clone()).unwrap();
+        assert_eq!(first, json!({ "status": "connected" }));
+        let before = mcp_statuses_journaled(&host, task, "connected");
+        let off = dispatch(&host, "harness_mcp_disconnect", one.clone()).unwrap();
+        assert_eq!(off, json!({ "status": "disabled" }));
+        let on = dispatch(&host, "harness_mcp_connect", one).unwrap();
+        assert_eq!(on, json!({ "status": "connected" }));
+        let statuses = dispatch(&host, "harness_mcp_statuses", json!({ "taskId": task })).unwrap();
+        assert_eq!(
+            statuses,
+            json!([{ "name": "docs", "status": { "status": "connected" } }])
+        );
+        assert_eq!(mcp_statuses_journaled(&host, task, "connected"), before + 1);
+    }
+
+    /// A Stop (`harness_stop`) ends a connection that does not answer, at once, its server
+    /// left `pending`; the next turn runs.
+    #[test]
+    fn a_stop_ends_a_slow_mcp_connect_and_the_next_turn_runs() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accepts and never answers.
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for socket in listener.incoming() {
+                held.push(socket);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let task = "desk-mcp-connect-2";
+        let url = format!("http://127.0.0.1:{port}/mcp");
+        let Some(host) = mcp_task(dir.path(), &url, task) else {
+            return;
+        };
+        let (answer, took) = std::thread::scope(|scope| {
+            let connect = scope.spawn(|| {
+                let begun = std::time::Instant::now();
+                let answer = dispatch(
+                    &host,
+                    "harness_mcp_connect",
+                    json!({ "taskId": task, "name": "docs" }),
+                );
+                (answer, begun.elapsed())
+            });
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            dispatch(&host, "harness_stop", json!({ "taskId": task })).unwrap();
+            connect.join().unwrap()
+        });
+        assert_eq!(answer.unwrap(), json!({ "status": "pending" }));
+        // Under way until the Stop (the server never answers), then ended at once.
+        assert!(
+            took >= std::time::Duration::from_millis(450)
+                && took < std::time::Duration::from_secs(5),
+            "{took:?}"
+        );
+        let harness = std::sync::Arc::clone(&host.ready_ref().unwrap().harness);
+        let completed = || {
+            harness
+                .journal()
+                .task_events(task)
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == "turn.finished")
+                .count()
+        };
+        let before = completed();
+        host.send(task, bonjour()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while completed() == before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "le tour suivant ne finit pas"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// An open task's prompts by their RPC names (issue #146): listed with OpenCode's
+    /// command name and their arguments, what the server wrote on one line; one fetched
+    /// with its required argument alone (the optional one not sent), then with both; a
+    /// missing required argument refused before the server is asked. Both start work.
+    #[test]
+    fn mcp_prompts_are_listed_and_fetched_by_their_rpc_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let task = "desk-prompts-1";
+        let url = format!("http://127.0.0.1:{}/mcp", prompt_mcp_server());
+        let Some(host) = mcp_task(dir.path(), &url, task) else {
+            return;
+        };
         let listed = dispatch(&host, "harness_mcp_prompts", json!({ "taskId": task })).unwrap();
         assert_eq!(
             listed,

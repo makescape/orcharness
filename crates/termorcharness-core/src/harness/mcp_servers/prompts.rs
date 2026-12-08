@@ -120,7 +120,7 @@ fn refuse_shared_commands(all: &mut [Listed]) {
 /// accepted it (`since`, [`crate::harness::TurnControl::interruptions`] read then; the
 /// user's Stop and a close both raise one), or a stop for good. An interruption of an
 /// earlier turn, raised before, does not count; nothing is reset, so none is lost.
-fn request_stop(task: &Task, since: Option<u64>) -> impl Fn() -> bool {
+pub(super) fn request_stop(task: &Task, since: Option<u64>) -> impl Fn() -> bool {
     let control = task.turn_control.clone();
     let since = since.unwrap_or_else(|| control.interruptions());
     move || control.interruptions() > since || control.stopped().is_some()

@@ -101,6 +101,8 @@ pub(crate) enum Hold {
     EngineSwitch,
     /// Its MCP servers' prompts are being read (issue #146).
     McpPrompt,
+    /// One of its MCP servers is being connected (issue #156).
+    McpConnect,
 }
 
 impl Hold {
@@ -130,6 +132,9 @@ impl Hold {
             }
             Self::McpPrompt => {
                 format!("la tâche {task_id} lit un prompt MCP : réessaie dans un instant")
+            }
+            Self::McpConnect => {
+                format!("la tâche {task_id} connecte un serveur MCP : réessaie dans un instant")
             }
         }
     }
@@ -1000,6 +1005,34 @@ impl HarnessHost {
             .expect("a reserved prompt has an answer")
             .recv()
             .map_err(|_| "la tâche s’est fermée pendant la lecture du prompt".to_string())?
+    }
+
+    /// Connects the MCP server `name` of the open task `task_id` now, on its thread
+    /// between two turns (issue #156), and gives its status after it. `None` when that
+    /// cannot be now (a turn runs, or another operation holds the task): the switch
+    /// [`termorcharness_core::harness::Harness::mcp_connect`] turned stays, and the
+    /// turn's next use connects it.
+    pub(crate) fn mcp_connect_now(
+        &self,
+        task_id: &str,
+        name: &str,
+    ) -> Result<Option<termorcharness_core::mcp::Status>, String> {
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        let mut answer = None;
+        let Ok(_held) = self.hold(task_id, Hold::McpConnect, |session| {
+            answer = session.and_then(|s| s.mcp_connect(name.to_owned()).ok());
+            Ok(())
+        }) else {
+            return Ok(None);
+        };
+        let Some(answer) = answer else {
+            return Ok(None);
+        };
+        answer
+            .recv()
+            .map_err(|_| "la tâche s’est fermée pendant la connexion du serveur MCP".to_string())?
+            .map(Some)
     }
 
     fn with_session<T>(&self, task_id: &str, act: impl FnOnce(&Session) -> T) -> Result<T, String> {

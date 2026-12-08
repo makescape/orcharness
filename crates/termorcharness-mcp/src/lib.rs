@@ -1122,12 +1122,12 @@ impl Hub {
         events
     }
 
-    /// Drops the connections of the servers a client turned off.
+    /// Drops the connections of the servers a client turned off, or off then on again.
     fn sweep(&mut self) {
         let off: Vec<String> = self
             .clients
             .keys()
-            .filter(|name| self.controls.off(name))
+            .filter(|name| !self.controls.live(name))
             .cloned()
             .collect();
         for name in off {
@@ -1347,9 +1347,13 @@ impl Hub {
         if !self.clients.contains_key(name) {
             self.controls.admit(name, self.credential(&spec))?;
             match self.connect(&spec, stop) {
+                // Turned off while it connected: the disconnect wins.
+                Ok(client) if !self.controls.connected(name) => {
+                    stop_aside(client);
+                    return Err(lifecycle::off_error(name));
+                }
                 Ok(client) => {
                     self.clients.insert(name.into(), client);
-                    self.controls.connected(name);
                 }
                 // No failure: its status stays, and the next call connects at once.
                 Err(Failure::Interrupted) => {
@@ -1392,10 +1396,11 @@ impl Hub {
             Err(Failure::Interrupted) => {
                 // The request may still run on the server: its connection is never
                 // read again, stopped aside so the caller is not held. No failure: its
-                // status stays, and the next call connects at once.
+                // status goes back to `pending`, and the next call connects at once.
                 if let Some(client) = self.clients.remove(name) {
                     stop_aside(client);
                 }
+                self.controls.interrupted(name);
                 Err(format!("MCP server {name}: {INTERRUPTED}"))
             }
             Err(failure) => {

@@ -164,6 +164,11 @@ impl Board {
     }
 }
 
+/// Why no call reaches `server`: a client turned it off for the task.
+pub(crate) fn off_error(server: &str) -> String {
+    format!("MCP server {server}: coupé pour cette tâche (harness_mcp_connect le rebranche)")
+}
+
 /// [`Controls`] that end with their hub.
 #[derive(Clone, Default)]
 pub struct WeakControls(Weak<Mutex<Board>>);
@@ -268,9 +273,14 @@ impl Controls {
         std::mem::take(&mut self.board().events)
     }
 
-    /// Whether `server` is turned off.
-    pub(crate) fn off(&self, server: &str) -> bool {
-        self.board().health.get(server).is_some_and(|h| h.off)
+    /// Whether a connection of `server` may still serve: on, and `connected`. One turned
+    /// off, or off then on again before the hub's next use (its status no longer
+    /// `connected`), is dropped, so the next use opens a new one and says so.
+    pub(crate) fn live(&self, server: &str) -> bool {
+        self.board()
+            .health
+            .get(server)
+            .is_some_and(|h| !h.off && h.status == Status::Connected)
     }
 
     /// Why the next call may not connect `server` now: off, waiting for its backoff,
@@ -282,9 +292,7 @@ impl Controls {
             return Ok(());
         };
         if health.off {
-            return Err(format!(
-                "MCP server {server}: coupé pour cette tâche (harness_mcp_connect le rebranche)"
-            ));
+            return Err(off_error(server));
         }
         match &health.status {
             Status::Failed { error } => match health.retry_at {
@@ -308,14 +316,33 @@ impl Controls {
         }
     }
 
-    pub(crate) fn connected(&self, server: &str) {
+    /// `server` connected: whether it is still on. A client that turned it off while it
+    /// connected wins: its status stays `disabled`, and the caller drops the connection.
+    pub(crate) fn connected(&self, server: &str) -> bool {
         let mut board = self.board();
         let health = board.health.entry(server.into()).or_default();
+        if health.off {
+            return false;
+        }
         health.failures = 0;
         health.retry_at = None;
         health.connected_once = true;
         health.seen_credential = None;
         board.set(server, Status::Connected, None);
+        true
+    }
+
+    /// The connection of `server` was dropped by a stop, not a failure: `pending` again
+    /// (nothing counted), so no status says `connected` without a connection.
+    pub(crate) fn interrupted(&self, server: &str) {
+        let mut board = self.board();
+        if board
+            .health
+            .get(server)
+            .is_some_and(|h| h.status == Status::Connected)
+        {
+            board.set(server, Status::Pending, None);
+        }
     }
 
     /// A connection attempt (`connected` false) or a call on a connection failed with

@@ -51,6 +51,12 @@ enum Command {
     ),
     /// One of them with its arguments: its joined text.
     McpPrompt(Option<u64>, McpPromptAsk, Sender<Result<String, String>>),
+    /// One MCP server connected now, between two turns (issue #156), as `McpPrompts`.
+    McpConnect(
+        Option<u64>,
+        String,
+        Sender<Result<termorcharness_core::mcp::Status, String>>,
+    ),
     Close,
 }
 
@@ -856,6 +862,16 @@ impl Session {
         self.between_turns(|answer| Command::McpPrompt(since, ask, answer))
     }
 
+    /// Connects the MCP server `server` now, on the task's own hub, as
+    /// [`Self::mcp_prompts`] reads: refused while a turn runs.
+    pub(crate) fn mcp_connect(
+        &self,
+        server: String,
+    ) -> Result<Receiver<Result<termorcharness_core::mcp::Status, String>>, String> {
+        let since = self.accepted_interruptions();
+        self.between_turns(|answer| Command::McpConnect(since, server, answer))
+    }
+
     /// The task's interruptions as a request is accepted; `None` before its thread shared
     /// its control, which then reads them as it takes the request.
     fn accepted_interruptions(&self) -> Option<u64> {
@@ -1397,6 +1413,18 @@ fn run(
                     .unwrap_or_else(|p| p.into_inner())
                     .between_turns = false;
                 let _ = answer.send(text);
+                continue;
+            }
+            Ok(Command::McpConnect(since, server, answer)) => {
+                let status = harness
+                    .mcp_connect_now(&mut task, since, &server)
+                    .map_err(|e| e.to_string());
+                shared
+                    .admission
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .between_turns = false;
+                let _ = answer.send(status);
                 continue;
             }
             Ok(Command::Rebase(with_conflicts, answer)) => {
