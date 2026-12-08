@@ -61,6 +61,9 @@ pub struct McpServerView {
     pub target: String,
     /// A stdio server with outbound network (`"termorcharness": {"network": true}`).
     pub network: bool,
+    /// A stdio server the user starts outside the sandbox, with their own environment
+    /// (`"termorcharness": {"unsandboxed": true}`, their `mcp.json` only).
+    pub unsandboxed: bool,
     /// Turned off in the user's file.
     pub disabled: bool,
     pub headers: Vec<String>,
@@ -112,6 +115,8 @@ pub struct McpTool {
 #[derive(Debug, Clone, Serialize)]
 pub struct McpProbe {
     pub name: String,
+    /// Reached outside the sandbox, as the user's file asks.
+    pub unsandboxed: bool,
     pub tools: Vec<McpTool>,
     pub error: Option<String>,
 }
@@ -128,6 +133,7 @@ pub(super) fn view(
         transport: String::new(),
         target: String::new(),
         network: false,
+        unsandboxed: false,
         disabled: server.get("disabled").and_then(Value::as_bool) == Some(true),
         headers: Vec::new(),
         env: Vec::new(),
@@ -135,12 +141,18 @@ pub(super) fn view(
         missing: Vec::new(),
         error: None,
     };
-    match Entry::parse(name, server) {
+    // Only the user's own file may unsandbox a server; any other source is refused.
+    let entry = match source {
+        "user" => Entry::parse_user(name, server),
+        _ => Entry::parse(name, server),
+    };
+    match entry {
         Ok(entry) => {
             let (transport, target) = entry.view();
             view.transport = transport.to_owned();
             view.target = target;
             view.network = entry.network();
+            view.unsandboxed = entry.unsandboxed();
             view.headers = entry.header_names();
             view.env = entry.env_names();
             view.variables = entry.variables();
@@ -155,7 +167,8 @@ pub(super) fn variables_of<'a>(
     servers: impl Iterator<Item = (&'a String, &'a Value)>,
 ) -> Vec<String> {
     let mut names: Vec<String> = servers
-        .filter_map(|(name, server)| Entry::parse(name, server).ok())
+        // Names of variables only, granting nothing: every source reads as the user's.
+        .filter_map(|(name, server)| Entry::parse_user(name, server).ok())
         .flat_map(|entry| entry.variables())
         .collect();
     names.sort();

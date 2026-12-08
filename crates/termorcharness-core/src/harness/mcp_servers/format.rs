@@ -6,6 +6,9 @@
 //! - `disabled: true` turns a server off (the user's file);
 //! - `"termorcharness": {"network": true}` gives a stdio server outbound network: termorcharness's own
 //!   key, which other clients ignore. Without it, a stdio server has none.
+//! - `"termorcharness": {"unsandboxed": true}` starts a stdio server outside the sandbox,
+//!   with the user's own environment: read from the user's `mcp.json` only
+//!   ([`Entry::parse_user`]); any other source declaring it is refused.
 //!
 //! Any string may hold `${VAR}` or `${VAR:-default}`, resolved on the machine of the
 //! session when the task opens; a value that came from a variable is a secret.
@@ -20,6 +23,7 @@ pub enum Kind {
         args: Vec<String>,
         env: Vec<(String, String)>,
         network: bool,
+        unsandboxed: bool,
     },
     Remote {
         transport: TransportKind,
@@ -70,7 +74,19 @@ fn pairs(name: &str, key: &str, value: Option<&Value>) -> Result<Vec<(String, St
 
 impl Entry {
     /// `server`, one value of `mcpServers`, checked; nothing resolved, nothing run.
+    /// A server asking to run outside the sandbox is refused: only the user's own
+    /// file grants it ([`Entry::parse_user`]).
     pub fn parse(name: &str, server: &Value) -> Result<Self, String> {
+        Self::read(name, server, false)
+    }
+
+    /// A server of the user's `mcp.json`, the one source that may start it outside the
+    /// sandbox (`"termorcharness": {"unsandboxed": true}`).
+    pub fn parse_user(name: &str, server: &Value) -> Result<Self, String> {
+        Self::read(name, server, true)
+    }
+
+    fn read(name: &str, server: &Value, user: bool) -> Result<Self, String> {
         if !termorcharness_mcp::valid_name(name) {
             return Err("nom de serveur invalide (lettres, chiffres, - et _, 64 au plus)".into());
         }
@@ -78,6 +94,16 @@ impl Entry {
             .as_object()
             .ok_or_else(|| format!("{name} : un objet est attendu"))?;
         let text = |key: &str| object.get(key).and_then(Value::as_str);
+        let unsandboxed = object
+            .get("termorcharness")
+            .and_then(|e| e.get("unsandboxed"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        if unsandboxed && !user {
+            return Err(format!(
+                "{name} : termorcharness.unsandboxed (hors bac à sable) ne s'accorde que dans le mcp.json de l'utilisateur, écrit par lui-même"
+            ));
+        }
         let disabled = object.get("disabled").and_then(Value::as_bool) == Some(true);
         let declared_type = text("type");
         let kind = if let Some(command) = text("command") {
@@ -97,6 +123,7 @@ impl Entry {
                 args: strings(name, "args", object.get("args"))?,
                 env: pairs(name, "env", object.get("env"))?,
                 network,
+                unsandboxed,
             }
         } else if let Some(url) = text("url") {
             let transport = match declared_type.unwrap_or("http") {
@@ -179,6 +206,7 @@ impl Entry {
                 args,
                 env,
                 network,
+                unsandboxed,
             } => {
                 let mut argv = vec![expand("command", command)?];
                 for arg in args {
@@ -188,7 +216,9 @@ impl Entry {
                     .iter()
                     .map(|(k, v)| Ok((k.clone(), expand("env", v)?)))
                     .collect::<Result<Vec<_>, String>>()?;
-                ServerSpec::stdio(&self.name, argv, *network)?.with_env(env)?
+                let mut spec = ServerSpec::stdio(&self.name, argv, *network)?.with_env(env)?;
+                spec.unsandboxed = *unsandboxed;
+                spec
             }
             Kind::Remote {
                 transport,
@@ -253,6 +283,16 @@ impl Entry {
 
     pub fn network(&self) -> bool {
         matches!(self.kind, Kind::Stdio { network: true, .. })
+    }
+
+    pub fn unsandboxed(&self) -> bool {
+        matches!(
+            self.kind,
+            Kind::Stdio {
+                unsandboxed: true,
+                ..
+            }
+        )
     }
 
     /// Names of its headers (remote) or variables (stdio), never their values.
