@@ -4,7 +4,7 @@ use super::usage::{
     ended_request, merge_request, merge_stream_delta, request_tokens, request_usage, session_total,
     turn_tokens, usage_total,
 };
-use super::{is_ours, ClaudeEngine, DELEGATE_ID, NOT_LOGGED_IN, PROPOSE_PLAN_ID};
+use super::{is_ours, ClaudeEngine, DELEGATE_ID, PROPOSE_PLAN_ID};
 use crate::Mode;
 use serde_json::{json, Value};
 use termorcharness_core::engine::{DeltaKind, EngineError, EngineStep, TokenUsage};
@@ -549,7 +549,7 @@ impl ClaudeEngine {
                         .map(str::to_owned)
                         .unwrap_or_else(|| message["errors"].to_string());
                     let text = if self.auth_failed {
-                        format!("{NOT_LOGGED_IN} ({detail})")
+                        self.auth_failure(&detail)
                     } else {
                         format!("tour Claude en échec : {detail}")
                     };

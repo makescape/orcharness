@@ -30,7 +30,7 @@ pub use catalog::models;
 pub use mcp::mcp_reply;
 
 use crate::stream::{ClaudeProcess, StreamError};
-use crate::{auth, context, ClaudeConfig, Mode, MCP_SERVER};
+use crate::{accounts, auth, context, ClaudeConfig, Mode, MCP_SERVER};
 use catalog::DEFAULT_MODEL;
 use mcp::{answer_during_interrupt, answer_outside_turn, tool_result, ABORTED};
 use serde_json::{json, Value};
@@ -80,6 +80,11 @@ pub fn allowed_tools(capabilities: termorcharness_core::engine::Capabilities) ->
 const CONTEXT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a stop waits for the receipt of its interrupt, when no deadline bounds it.
 const STOP_INTERRUPT: Duration = Duration::from_secs(10);
+/// How long a failed renewal of the CLI's token stands for the checks that follow it
+/// ([`Engine::exited`]): the host's two checks before one message come milliseconds apart and
+/// share one attempt; the check after a failed turn and the next message's first one are
+/// apart by the user, and the latter tries again.
+const RENEWAL_RETRY: Duration = Duration::from_secs(5);
 
 fn client_uuid() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -112,6 +117,11 @@ const CLI_NOT_LOGGED_IN: &str =
     "le Claude Code de la machine n’est plus connecté : `claude auth login` dans un terminal, ou choisis un autre compte";
 const NOT_LOGGED_IN: &str =
     "aucun compte Claude connecté : connecter Claude Code sur cette machine (`claude auth login`), se connecter dans Forfait et usage, ou lancer `termorcharness login --engine claude`";
+/// The CLI's login was renewed on the machine while this process still ran on the access
+/// token it was started with, which the renewal revoked: the login itself is fine. A
+/// diagnostic only: the host says the restart that follows, the CLI command restarts nothing.
+const CLI_TOKEN_STALE: &str =
+    "la connexion de Claude Code a été renouvelée sur la machine pendant que Claude tournait encore avec l’ancienne";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClaudePermissionMode {
@@ -205,6 +215,10 @@ pub struct ClaudeEngine {
     /// The turn's context breakdown was asked for: once per turn.
     context_read: bool,
     auth_failed: bool,
+    /// The last between-turns renewal of the CLI's token that failed ([`Engine::exited`]):
+    /// when, and its error, which a turn refused as signed out reports. Cleared by a check
+    /// that finds a usable token.
+    cli_renewal_failed: Option<(Instant, String)>,
     /// Model of the last assistant message: Claude Code can switch mid-session.
     model: Option<String>,
     /// API requests already journaled: Claude Code repeats a request's id
@@ -523,6 +537,7 @@ impl ClaudeEngine {
             session_cost_usd: None,
             context_read: false,
             auth_failed: false,
+            cli_renewal_failed: None,
             model: None,
             requests: HashSet::new(),
             turn_tokens: None,
@@ -683,6 +698,53 @@ impl ClaudeEngine {
         self.deadline = None;
         self.pending_call = None;
         self.stopped = Some(reason.to_owned());
+    }
+
+    /// On the CLI's login under the engine sandbox ([`ClaudeConfig::cli_token_only`]): whether
+    /// the running process carries an access token that is no longer the CLI's current one,
+    /// read again from the CLI's file, a token about to expire renewed by the CLI first
+    /// ([`accounts::cli_access_token`], a wait of up to the request timeout). `Err`: the CLI's
+    /// login is not usable, said as `cli_access_token` says it. Never the refresh token; the
+    /// tokens are never shown.
+    fn cli_token_stale(&self) -> Result<bool, String> {
+        let Some(process) = self
+            .process
+            .as_ref()
+            .filter(|_| self.config.cli_token_only())
+        else {
+            return Ok(false);
+        };
+        let login = accounts::cli_access_token(&accounts::cli_credentials_file(), || {
+            auth::renew_cli_login(&self.config).map_err(|e| e.to_string())
+        })?;
+        Ok(!process.carries(&login.token))
+    }
+
+    /// Why a turn Claude Code refused as signed out failed: an access token the CLI renewed
+    /// since this process started, the renewal that failed before it, a CLI login that is not
+    /// usable, or really no login. The CLI's file is only read ([`accounts::cli_current_token`]):
+    /// this runs while a result is handled, an interrupt's drain included, and never waits for
+    /// a renewal. A failed renewal kept from before ([`Engine::exited`]) is said only while it
+    /// still holds: not once the file has another usable token, which the next check reads.
+    fn auth_failure(&self, detail: &str) -> String {
+        let now = self
+            .process
+            .as_ref()
+            .filter(|_| self.config.cli_token_only())
+            .map(|process| {
+                accounts::cli_current_token(&accounts::cli_credentials_file())
+                    .map(|(login, usable)| (!process.carries(&login.token), usable))
+            });
+        let kept = self.cli_renewal_failed.as_ref().map(|(_, error)| error);
+        match (now, kept) {
+            (Some(Ok((true, usable))), kept) if usable || kept.is_none() => {
+                format!("{CLI_TOKEN_STALE} ({detail})")
+            }
+            (_, Some(renewal)) => format!("{renewal} ({detail})"),
+            (Some(Err(unusable)), None) => format!("{unusable} ({detail})"),
+            _ if self.config.account.is_cli() => format!("{CLI_NOT_LOGGED_IN} ({detail})"),
+            _ => format!("{NOT_LOGGED_IN} ({detail})"),
+        }
     }
 
     /// When the running request is cut: the turn timeout, or, once the prompt was accepted,
@@ -1125,9 +1187,38 @@ impl Engine for ClaudeEngine {
         StoppedUsage { report, complete }
     }
 
+    /// Asked by the host before each turn (twice: `ready`, then `run_turn`) and after a failed
+    /// one. Between turns, a process on the CLI's login whose access token is no longer the
+    /// CLI's current one (renewed on the machine, which revokes the former, or about to expire
+    /// and renewed now) is stopped as a cap: the host starts a new one on the current token,
+    /// with a summary of the turns, since the CLI's sessions are not kept on disk
+    /// ([`ClaudeConfig::keeps_sessions`]). A renewal that failed less than [`RENEWAL_RETRY`]
+    /// ago is not tried again, and nothing is restarted on the strength of it: the restart
+    /// would try once more. Its error stands until a later check finds a usable token.
     fn exited(&mut self) -> Option<EngineExit> {
         if self.exit.is_none() {
             self.exit = self.process.as_mut().and_then(ClaudeProcess::exit);
+        }
+        let just_failed = self
+            .cli_renewal_failed
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() < RENEWAL_RETRY);
+        if self.exit.is_none()
+            && self.deadline.is_none()
+            && self.pending_call.is_none()
+            && !just_failed
+        {
+            match self.cli_token_stale() {
+                Ok(true) => {
+                    self.cli_renewal_failed = None;
+                    // Dropped: Claude Code gets its own graceful stop.
+                    self.process = None;
+                    self.stopped = Some(CLI_TOKEN_STALE.into());
+                    self.exit = Some(EngineExit::stopped(CLI_TOKEN_STALE, true));
+                }
+                Ok(false) => self.cli_renewal_failed = None,
+                Err(error) => self.cli_renewal_failed = Some((Instant::now(), error)),
+            }
         }
         self.exit.clone()
     }

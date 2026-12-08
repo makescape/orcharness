@@ -283,9 +283,6 @@ pub fn cli_access_token(
     file: &Path,
     renew: impl FnOnce() -> Result<(), String>,
 ) -> Result<CliLogin, String> {
-    let fresh = |expires_at: Option<i64>| {
-        expires_at.is_none_or(|at| at > now_ms() + RENEW_MARGIN.as_millis() as i64)
-    };
     let (token, expires_at) = read_access_token(file)?.ok_or(CLI_SIGNED_OUT)?;
     if fresh(expires_at) {
         return Ok(token);
@@ -296,6 +293,18 @@ pub fn cli_access_token(
         (token, expires_at) if fresh(expires_at) => Ok(token),
         _ => Err(CLI_RENEW_FAILED.to_owned()),
     }
+}
+
+/// The CLI's access token as its file holds it now, and whether it is usable (not within
+/// [`RENEW_MARGIN`] of its expiry): never renewed, never the refresh token.
+pub fn cli_current_token(file: &Path) -> Result<(CliLogin, bool), String> {
+    let (token, expires_at) = read_access_token(file)?.ok_or(CLI_SIGNED_OUT)?;
+    Ok((token, fresh(expires_at)))
+}
+
+/// Not within [`RENEW_MARGIN`] of `expires_at`; absent counts as valid, as Claude Code does.
+fn fresh(expires_at: Option<i64>) -> bool {
+    expires_at.is_none_or(|at| at > now_ms() + RENEW_MARGIN.as_millis() as i64)
 }
 
 /// The default account always exists: Claude Code creates its folder on first use.

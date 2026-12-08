@@ -301,6 +301,190 @@ fn the_default_account_keeps_its_own_login_and_nothing_signed_in_is_refused() {
     assert_eq!(engine.account.email.as_deref(), Some("own@example.test"));
 }
 
+/// A fake Claude Code that converses (`tests/fake_claude.py`): signed in as the CLI on the
+/// host; started with `fake-access-revoked`, its turn fails as Claude Code reports a revoked
+/// token (`authentication_failed`), with any other token it answers. Each start records its
+/// token in `claude-cli/tokens`. `auth status --text` is the CLI's renewal: recorded in
+/// `$HOME/renewals`, it fails when `$HOME/renew-mode` says `none`, else writes the token
+/// `fake-access-current`. The Python script sits in `claude-cli`, which the sandbox opens: it
+/// hides the repository and the rest of `dir`.
+fn conversing(dir: &Path, claude_cli: &Path, python: &Path) -> PathBuf {
+    let renewed = credentials("fake-access-current", Duration::from_secs(8 * 3600), false);
+    let path = dir.join("claude-conversing");
+    std::fs::create_dir_all(claude_cli).unwrap();
+    let fake = claude_cli.join("fake_claude.py");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_claude.py"),
+        &fake,
+    )
+    .unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+case "$1 $2 $3" in
+"auth status --json")
+  echo '{{"loggedIn": true, "authMethod": "claude.ai", "email": "cli@example.test", "subscriptionType": "max"}}' ;;
+"auth status --text")
+  echo renewal >> "$HOME/renewals"
+  mode=; [ -e "$HOME/renew-mode" ] && read -r mode < "$HOME/renew-mode"
+  [ "$mode" = none ] && exit 1
+  echo '{renewed}' > "$HOME/.claude/.credentials.json" ;;
+*)
+  echo "$CLAUDE_CODE_OAUTH_TOKEN" >> "$CLAUDE_CONFIG_DIR/tokens"
+  turn=text; [ "$CLAUDE_CODE_OAUTH_TOKEN" = fake-access-revoked ] && turn=auth
+  FAKE_TURN=$turn FAKE_LOG="$CLAUDE_CONFIG_DIR/fake.log" FAKE_CLAUDE_VERSION={version} \
+    exec {python} {fake} "$@" ;;
+esac
+"#,
+        version = termorcharness_engine_claude::CLAUDE_VERSION,
+        python = python.display(),
+        fake = fake.display(),
+    );
+    executable_fixture::write(&path, script, 0o755);
+    path
+}
+
+/// The bug of 08/12/2026: the CLI renewed its login on the machine while Claude Code ran on
+/// the former access token, which the renewal revoked. The turn refused on it says so, not
+/// "aucun compte Claude connecté", and only reads the CLI's file: no renewal while a result is
+/// handled. The host's check after it (`exited`, asked twice) renews the token about to expire
+/// once and stops the process as a cap; the restarted engine runs on the current token. A
+/// renewal that failed is tried once for the two checks of a message, restarts nothing onto an
+/// expiring token, is tried again by the next message, and is what a turn refused after it
+/// reports until the CLI renews. A token the CLI renewed meanwhile stops the process before
+/// any turn.
+#[test]
+fn a_token_the_cli_renewed_while_claude_ran_restarts_it_on_the_current_one() {
+    use termorcharness_core::engine::Engine;
+    let Some(mut setup) = Setup::new("fake-access-revoked", Duration::from_secs(3600), false)
+    else {
+        return;
+    };
+    let Some(python) = termorcharness_kernel::find_python() else {
+        termorcharness_sandbox::testing::skip(
+            "le faux CLI est un script Python 3, introuvable ici",
+        );
+        return;
+    };
+    setup.config.program = vec![conversing(setup.dir.path(), &setup.claude_cli(), &python).into()];
+    let cwd = setup.dir.path().to_path_buf();
+    let turn = |engine: &mut ClaudeEngine| -> Result<(), String> {
+        use termorcharness_core::engine::EngineStep;
+        engine.start_turn("Bonjour").map_err(|e| e.0)?;
+        loop {
+            match engine.next(None) {
+                Ok(EngineStep::Done) => return Ok(()),
+                Ok(_) => continue,
+                Err(error) => return Err(error.0),
+            }
+        }
+    };
+    let file = home().join(".claude/.credentials.json");
+    let renewals = || {
+        std::fs::read_to_string(home().join("renewals"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+
+    let mut engine = ClaudeEngine::connect(setup.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(cwd.clone());
+    engine.warm().unwrap();
+    // Another Claude Code renews the CLI's login: the token the process holds is revoked, and
+    // the new one is already about to expire.
+    std::fs::write(
+        &file,
+        credentials("fake-access-expiring", Duration::from_secs(60), false),
+    )
+    .unwrap();
+    let error = turn(&mut engine).unwrap_err();
+    assert!(
+        error.contains("renouvelée") && !error.contains("aucun compte"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("fake-access") && !error.contains("prochain message"),
+        "{error}"
+    );
+    assert_eq!(renewals(), 0, "the failed turn only read the file");
+    let exit = engine.exited().expect("stopped");
+    assert!(exit.cap, "{exit:?}");
+    assert_eq!(engine.exited(), Some(exit));
+    assert_eq!(renewals(), 1, "renewed once, between turns");
+
+    // The host's restart: a new engine, on the current token, whose turn completes.
+    let mut engine = ClaudeEngine::connect(setup.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(cwd.clone());
+    turn(&mut engine).unwrap();
+    assert_eq!(engine.exited(), None);
+    let tokens = std::fs::read_to_string(setup.claude_cli().join("tokens")).unwrap();
+    assert_eq!(tokens, "fake-access-revoked\nfake-access-current\n");
+
+    // Another token, itself about to expire, that the CLI does not renew: the two checks of a
+    // message try once, and nothing restarts onto it (the restart would try again).
+    std::fs::write(
+        &file,
+        credentials("fake-access-expiring", Duration::from_secs(60), false),
+    )
+    .unwrap();
+    std::fs::write(home().join("renew-mode"), "none\n").unwrap();
+    assert_eq!(engine.exited(), None);
+    assert_eq!(engine.exited(), None);
+    assert_eq!(renewals(), 2);
+    // The next message, past `RENEWAL_RETRY` (5 s), tries again; the CLI renews now, back
+    // to the token the process holds.
+    std::fs::remove_file(home().join("renew-mode")).unwrap();
+    std::thread::sleep(Duration::from_millis(5200));
+    assert_eq!(engine.exited(), None);
+    assert_eq!(renewals(), 3);
+    // Renewed by the CLI meanwhile: stopped before the next turn, without a renewal.
+    std::fs::write(
+        &file,
+        credentials("fake-access-later", Duration::from_secs(8 * 3600), false),
+    )
+    .unwrap();
+    assert!(engine.exited().expect("stopped before the turn").cap);
+    assert_eq!(renewals(), 3);
+
+    // The same token, unchanged and about to expire, that the CLI does not renew: the turn
+    // refused on it reports that renewal's failure, without trying it again, never as
+    // signed out.
+    std::fs::write(
+        &file,
+        credentials("fake-access-revoked", Duration::from_secs(3600), false),
+    )
+    .unwrap();
+    let mut engine = ClaudeEngine::connect(setup.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(cwd);
+    engine.warm().unwrap();
+    std::fs::write(
+        &file,
+        credentials("fake-access-revoked", Duration::from_secs(60), false),
+    )
+    .unwrap();
+    std::fs::write(home().join("renew-mode"), "none\n").unwrap();
+    assert_eq!(engine.exited(), None);
+    assert_eq!(renewals(), 4);
+    let error = turn(&mut engine).unwrap_err();
+    assert!(
+        error.contains(CLI_RENEW_FAILED) && !error.contains("n’est plus connecté"),
+        "{error}"
+    );
+    assert_eq!(renewals(), 4);
+    // The CLI renews it since: the failure kept no longer holds, the next refused turn says
+    // the token it ran on was replaced, still without a renewal.
+    std::fs::write(
+        &file,
+        credentials("fake-access-later", Duration::from_secs(8 * 3600), false),
+    )
+    .unwrap();
+    let error = turn(&mut engine).unwrap_err();
+    assert!(
+        error.contains("renouvelée") && !error.contains(CLI_RENEW_FAILED),
+        "{error}"
+    );
+    assert_eq!(renewals(), 4);
+}
+
 /// The CLI's credentials with the scopes given (`None`: an entry without the field).
 fn credentials_with_scopes(access: &str, scopes: Option<&str>) -> String {
     let at = now_ms() + 3_600_000;
