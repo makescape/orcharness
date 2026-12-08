@@ -122,10 +122,40 @@ impl Declarations {
                 found.agents(root, &join(&folder, agents));
             }
         }
+        found.printable();
         found
             .items
             .sort_by(|a, b| (a.kind, &a.source, &a.name).cmp(&(b.kind, &b.source, &b.name)));
         found
+    }
+
+    /// What the card, the journal and the window show, each on its own line: a
+    /// declaration whose name or file holds a control, separator or bidi character is
+    /// left out (they are what the loader looks up, so they are never rewritten; such a
+    /// declaration can never be trusted), and every `detail`, skipped file and reason
+    /// has those characters escaped ([`printable`]). A project file can then never
+    /// write the text of its own approval.
+    fn printable(&mut self) {
+        let (kept, unsafe_named): (Vec<_>, Vec<_>) = std::mem::take(&mut self.items)
+            .into_iter()
+            .partition(|d| !hides_text(&d.name) && !hides_text(&d.source));
+        self.items = kept;
+        for declaration in unsafe_named {
+            self.skip(
+                &declaration.source,
+                format!(
+                    "nom « {} » refusé : caractère de contrôle ou de mise en forme",
+                    declaration.name
+                ),
+            );
+        }
+        for declaration in &mut self.items {
+            declaration.detail = printable(&declaration.detail);
+        }
+        for skipped in &mut self.skipped {
+            skipped.source = printable(&skipped.source);
+            skipped.reason = printable(&skipped.reason);
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -445,6 +475,39 @@ fn description(text: &str) -> String {
         .find_map(|line| line.strip_prefix("description:"))
         .map(|value| cut(value.trim().trim_matches(['"', '\''])))
         .unwrap_or_default()
+}
+
+/// A character that can rewrite or hide what a line shows: C0 and C1 controls (line
+/// feed, carriage return, ESC…), the line and paragraph separators (U+2028, U+2029)
+/// and the bidi marks, embeddings, overrides and isolates.
+fn hides(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{061c}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn hides_text(text: &str) -> bool {
+    text.chars().any(hides)
+}
+
+/// `text` on one line as written, each character [`hides`] finds shown as `\u{…}`.
+pub(crate) fn printable(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        match hides(c) {
+            true => shown.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            false => shown.push(c),
+        }
+    }
+    shown
 }
 
 pub(crate) fn cut(text: &str) -> String {
