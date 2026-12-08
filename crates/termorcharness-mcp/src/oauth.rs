@@ -69,6 +69,22 @@ fn note(seen: &Seen, values: &[&str]) {
     }
 }
 
+/// The one way out of the OAuth code: every text a login or a refresh shows leaves through
+/// here (an error of [`Login::start`], each [`LoginState`], the callback's page, the answer
+/// to a pasted return URL, a connection's error, so `mcp.status` and the journal). Raw bytes
+/// of an answer never reach it: [`fetch`] keeps an HTTP status and a fixed reason, and an
+/// authorization server's error is reduced to a standard code ([`oauth_error`]). Then each
+/// value of `known` (code, verifier, state, client secret, tokens) is masked, however short,
+/// the longest first; masking comes after that reduction, so a secret that equals a
+/// standard error code is masked too.
+fn shown(text: &str, known: &[String]) -> String {
+    let mut values: Vec<&String> = known.iter().filter(|v| !v.is_empty()).collect();
+    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    values.iter().fold(text.to_owned(), |text, value| {
+        text.replace(value.as_str(), crate::redact::MASK)
+    })
+}
+
 /// Credentials being changed, by vault reference: a refresh, a login's completion and a
 /// logout of one credential take turns in this process, so a rotated refresh token is
 /// never spent twice and a refresh never undoes a logout or a login made meanwhile.
@@ -351,8 +367,16 @@ fn fetch(
             body,
         })
     })
-    .map_err(Fail::from)
+    // A transport or parse error may quote the answer's bytes (an echoed code or secret):
+    // only a fixed reason leaves; an HTTP status is read from `Fetched` by each step.
+    .map_err(|failure| match failure {
+        Failure::Interrupted => Fail::Interrupted,
+        _ => Fail::Failed(UNREADABLE.into()),
+    })
 }
+
+/// Why an OAuth request failed without an HTTP status to show.
+const UNREADABLE: &str = "serveur OAuth injoignable ou réponse HTTP illisible";
 
 fn get_json(url: &url::Url, tls: &Tls, wait: Wait) -> Result<(u16, Option<Value>), Fail> {
     let headers = vec![("Accept".to_owned(), "application/json".to_owned())];
@@ -664,8 +688,6 @@ fn token_request(
     let body = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(form.iter().map(|(k, v)| (*k, v.as_str())))
         .finish();
-    // A transport or parse error may quote the answer's bytes (an echoed code or secret):
-    // only a generic reason is shown.
     let fetched = fetch(
         &endpoint,
         "POST",
@@ -675,8 +697,8 @@ fn token_request(
         wait,
     )
     .map_err(|e| match e {
-        Fail::Interrupted => Fail::Interrupted,
-        _ => Fail::Failed("token_endpoint : injoignable ou réponse HTTP illisible".into()),
+        Fail::Failed(why) => Fail::Failed(format!("token_endpoint : {why}")),
+        other => other,
     })?;
     if fetched.status == 429 || fetched.status >= 500 {
         return Err(Fail::Failed(format!(
@@ -835,6 +857,10 @@ impl Auth {
             Some(crate::OAuth::Client(client)) => client.clone(),
             _ => OAuthClient::default(),
         };
+        note(
+            &seen,
+            &[config.client_secret.as_deref().unwrap_or_default()],
+        );
         Some(Self {
             store: store?.clone(),
             reference: credential_reference(spec),
@@ -889,12 +915,40 @@ impl Auth {
         }
     }
 
+    /// A failure of this credential as it leaves ([`shown`]): every token read or received
+    /// and the client's secret masked.
+    fn leaving(&self, failure: Failure) -> Failure {
+        let known = self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match failure {
+            Failure::NeedsAuth(m) => Failure::NeedsAuth(shown(&m, &known)),
+            Failure::Transport(m) => Failure::Transport(shown(&m, &known)),
+            Failure::Timeout(m) => Failure::Timeout(shown(&m, &known)),
+            other => other,
+        }
+    }
+
+    /// [`Auth::current`], its failure through [`Auth::leaving`].
+    pub(crate) fn token(&mut self, wait: Wait) -> Result<Option<String>, Failure> {
+        let token = self.current(wait);
+        token.map_err(|failure| self.leaving(failure))
+    }
+
+    /// [`Auth::refreshed`], its failure through [`Auth::leaving`].
+    pub(crate) fn unauthorized(
+        &mut self,
+        challenge: Option<&str>,
+        wait: Wait,
+    ) -> Result<(), Failure> {
+        let refreshed = self.refreshed(challenge, wait);
+        refreshed.map_err(|failure| self.leaving(failure))
+    }
+
     /// The access token to send, refreshed first when it expires within
     /// [`REFRESH_AHEAD`]. A refresh that fails there for now (network, HTTP 5xx or 429,
     /// an unreadable answer) or is refused (`invalid_grant`...) still sends the current
     /// one, valid for up to 30 s, and a 401 then decides; another authority is
     /// `needs_auth` and its token is never sent.
-    pub(crate) fn token(&mut self, wait: Wait) -> Result<Option<String>, Failure> {
+    fn current(&mut self, wait: Wait) -> Result<Option<String>, Failure> {
         let Some(current) = self.stored()? else {
             self.presented = None;
             return Ok(None);
@@ -946,11 +1000,7 @@ impl Auth {
     /// The server refused the token sent: refresh it, unless another connection did
     /// already. `Ok`: send again. A refused refresh removes the credential (if it is
     /// still the one refused) and ends in `needs_auth`; a failure for now keeps it.
-    pub(crate) fn unauthorized(
-        &mut self,
-        challenge: Option<&str>,
-        wait: Wait,
-    ) -> Result<(), Failure> {
+    fn refreshed(&mut self, challenge: Option<&str>, wait: Wait) -> Result<(), Failure> {
         let refused = |why: &str| Failure::NeedsAuth(why.to_owned());
         const ASK: &str = "le serveur demande une connexion OAuth (HTTP 401) : lance-la depuis l'application (harness_mcp_login)";
         let _turn = Turn::take(&self.reference, wait)?;
@@ -1097,6 +1147,23 @@ struct Pending {
     scope: Option<String>,
     resource: String,
     authority: Authority,
+    /// Every value of this login to mask in what it shows ([`shown`]): the secrets it
+    /// started with, its verifier and state, then each code and token it receives.
+    known: Mutex<Vec<String>>,
+}
+
+impl Pending {
+    fn note(&self, value: &str) {
+        self.known
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(value.to_owned());
+    }
+
+    /// `text` as it leaves the login ([`shown`]).
+    fn shown(&self, text: &str) -> String {
+        shown(text, &self.known.lock().unwrap_or_else(|e| e.into_inner()))
+    }
 }
 
 /// A configured `redirect_uri` the callback can receive: `http://127.0.0.1:<port>/…` or
@@ -1145,6 +1212,30 @@ impl Login {
         store: Arc<dyn CredentialStore>,
         tls: Tls,
         options: LoginOptions,
+    ) -> Result<(Self, Registration), String> {
+        // The secrets this login starts with: the configured one, the earlier credential's.
+        let mut known = Vec::new();
+        if let Some(crate::OAuth::Client(client)) = &spec.oauth {
+            known.extend(client.client_secret.clone());
+        }
+        if let Some(Ok(Some(earlier))) = spec
+            .url
+            .as_deref()
+            .map(|url| load(&*store, &credential_reference(spec), url))
+        {
+            known.extend([earlier.access, earlier.refresh]);
+            known.extend(earlier.client.and_then(|c| c.client_secret));
+        }
+        Self::begin(spec, store, tls, options, known.clone()).map_err(|e| shown(&e, &known))
+    }
+
+    /// [`Login::start`] before its error leaves.
+    fn begin(
+        spec: &ServerSpec,
+        store: Arc<dyn CredentialStore>,
+        tls: Tls,
+        options: LoginOptions,
+        mut known: Vec<String>,
     ) -> Result<(Self, Registration), String> {
         let name = &spec.name;
         let server_url = match (&spec.transport, &spec.url) {
@@ -1329,7 +1420,10 @@ impl Login {
             query.append_pair("resource", &found.resource);
         }
 
+        known.extend([verifier.clone(), state.clone()]);
+        known.extend(client.client_secret.clone());
         let pending = Pending {
+            known: Mutex::new(known),
             store,
             reference,
             server_url,
@@ -1358,7 +1452,9 @@ impl Login {
             drop(listener);
             *thread_state.lock().unwrap_or_else(|e| e.into_inner()) = match outcome {
                 Ok(()) => LoginState::Done,
-                Err(error) => LoginState::Failed { error },
+                Err(error) => LoginState::Failed {
+                    error: pending.shown(&error),
+                },
             };
         });
         Ok((
@@ -1542,13 +1638,14 @@ fn wait_for_return(
         if let Ok((text, reply)) = pasted.try_recv() {
             match read_return(&text, &pending.state) {
                 Err(refused) => {
-                    let _ = reply.send(Err(refused));
+                    let _ = reply.send(Err(pending.shown(&refused)));
                 }
                 Ok(Returned::Error(error)) => {
                     let _ = reply.send(Ok(()));
                     return Err(error);
                 }
                 Ok(Returned::Code { code, iss, host }) => {
+                    pending.note(&code);
                     let outcome = finish(pending, &code, iss.as_deref(), host.as_deref(), cancel);
                     let _ = reply.send(Ok(()));
                     return outcome;
@@ -1701,7 +1798,9 @@ fn callback(
     let answer = |socket: &mut TcpStream, status: &str, text: &str| {
         let body = format!(
             "<!doctype html><meta charset=\"utf-8\"><title>termorcharness</title><p>{}</p>",
-            text.replace('&', "&amp;")
+            pending
+                .shown(text)
+                .replace('&', "&amp;")
                 .replace('<', "&lt;")
                 .replace('>', "&gt;")
         );
@@ -1762,6 +1861,7 @@ fn callback(
         );
         return Some(Err("retour sans code d'autorisation".into()));
     };
+    pending.note(&code);
     let outcome = finish(
         pending,
         &code,
@@ -1815,22 +1915,6 @@ fn finish(
         }
         _ => pending.registered[0].clone(),
     };
-    // What the exchange sends is masked in anything shown of it (the login's state, the
-    // callback page, the journal) before it is sent: each exact value, however short (no
-    // length is set for a code), unlike the general masks.
-    let mut known: Vec<&str> = vec![
-        code,
-        &pending.verifier,
-        &pending.state,
-        pending.client.client_secret.as_deref().unwrap_or_default(),
-    ];
-    known.retain(|value| !value.is_empty());
-    known.sort_by_key(|value| std::cmp::Reverse(value.len()));
-    let shown = |text: String| {
-        known
-            .iter()
-            .fold(text, |text, value| text.replace(value, crate::redact::MASK))
-    };
     let stop = || cancel.load(Ordering::SeqCst);
     let wait = Wait::new(STEP_TIMEOUT, &stop);
     let form = vec![
@@ -1841,10 +1925,12 @@ fn finish(
         ("resource", pending.resource.clone()),
     ];
     let tokens = token_request(&pending.metadata, &pending.client, form, &pending.tls, wait)
-        .map_err(|e| shown(format!("échange du code : {}", e.message())))?;
+        .map_err(|e| format!("échange du code : {}", e.message()))?;
+    pending.note(&tokens.access_token);
+    pending.note(tokens.refresh_token.as_deref().unwrap_or_default());
     // Stored in its turn: a refresh of the earlier credential under way ends first, and
     // never overwrites this one.
-    let _turn = Turn::take(&pending.reference, wait).map_err(|e| shown(e.message()))?;
+    let _turn = Turn::take(&pending.reference, wait).map_err(Failure::message)?;
     let stored = Stored {
         server_url: pending.server_url.clone(),
         access: tokens.access_token,
@@ -1856,7 +1942,7 @@ fn finish(
         client: Some(pending.client.clone()),
     };
     save(&*pending.store, &pending.reference, &stored)
-        .map_err(|e| shown(format!("identifiants non enregistrés : {e}")))
+        .map_err(|e| format!("identifiants non enregistrés : {e}"))
 }
 
 #[cfg(test)]

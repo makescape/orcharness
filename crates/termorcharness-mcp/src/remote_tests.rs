@@ -488,13 +488,15 @@ struct Gate {
 }
 
 impl Gate {
+    /// Held 10 s at most: a test that panics before its release frees the fake server.
     fn hold(&self) {
         let mut state = self.state.lock().unwrap();
         state.0 = true;
         self.changed.notify_all();
-        while !state.1 {
-            state = self.changed.wait(state).unwrap();
-        }
+        let _ = self
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(10), |s| !s.1)
+            .unwrap();
     }
 
     fn arrived(&self) {
@@ -1643,15 +1645,7 @@ fn a_token_endpoint_echo_never_shows_the_login_s_secrets() {
 #[test]
 fn a_malformed_token_answer_never_shows_a_short_code() {
     let (port, _) = protected(As::default(), Arc::default());
-    let raw = TcpListener::bind("127.0.0.1:0").unwrap();
-    let raw_port = raw.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for socket in raw.incoming() {
-            let Ok(mut socket) = socket else { break };
-            let _ = read(&socket);
-            let _ = socket.write_all(b"HTTP/1.1 nope code-1\r\n\r\n");
-        }
-    });
+    let raw_port = malformed("code-1");
     let mut server = spec("docs", port);
     server.oauth = Some(OAuth::Client(OAuthClient {
         client_id: Some("static-1".into()),
@@ -1674,4 +1668,132 @@ fn a_malformed_token_answer_never_shows_a_short_code() {
         );
     }
     assert!(state.contains("illisible"), "{state}");
+}
+
+// ---------- fourth review round (issue #136) ----------
+
+/// A server answering every request with one malformed status line quoting `quoted`.
+fn malformed(quoted: &'static str) -> u16 {
+    let raw = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = raw.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for socket in raw.incoming() {
+            let Ok(mut socket) = socket else { break };
+            let _ = read(&socket);
+            let line = format!("HTTP/1.1 nope {quoted}\r\n\r\n");
+            let _ = socket.write_all(line.as_bytes());
+        }
+    });
+    port
+}
+
+/// Discovery and registration that read a malformed answer quoting the client's secret:
+/// the error of the login's start shows neither the line nor the secret.
+#[test]
+fn a_malformed_discovery_or_registration_answer_is_never_quoted() {
+    // Discovery: the MCP server's origin answers every metadata request so.
+    let raw = malformed("shh-quoted-secret");
+    let mut server = spec("docs", raw);
+    server.oauth = Some(OAuth::Client(OAuthClient {
+        client_id: Some("static-1".into()),
+        client_secret: Some("shh-quoted-secret".into()),
+        ..OAuthClient::default()
+    }));
+    let error = Login::start(
+        &server,
+        Arc::new(Memory::default()),
+        Tls::default(),
+        LoginOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        !error.contains("nope") && !error.contains("shh-quoted-secret"),
+        "{error}"
+    );
+
+    // Registration: a configured document names a registration endpoint that answers so.
+    let (port, _) = protected(As::default(), Arc::default());
+    let raw = malformed("registered-secret");
+    let base = format!("http://127.0.0.1:{port}");
+    let (meta, _) = serve(move |_, _| {
+        json_answer(json!({
+            "issuer": format!("{base}/as"),
+            "authorization_endpoint": format!("{base}/as/authorize"),
+            "token_endpoint": format!("{base}/as/token"),
+            "registration_endpoint": format!("http://127.0.0.1:{raw}/register"),
+            "response_types_supported": ["code"],
+        }))
+    });
+    let mut server = spec("docs", port);
+    server.oauth = Some(OAuth::Client(OAuthClient {
+        auth_server_metadata_url: Some(format!("http://127.0.0.1:{meta}/meta")),
+        ..OAuthClient::default()
+    }));
+    let error = Login::start(
+        &server,
+        Arc::new(Memory::default()),
+        Tls::default(),
+        LoginOptions::default(),
+    )
+    .unwrap_err();
+    assert!(error.contains("enregistrement"), "{error}");
+    assert!(
+        !error.contains("nope") && !error.contains("registered-secret"),
+        "{error}"
+    );
+}
+
+/// A client secret equal to a standard error code is masked after the reduction to
+/// standard codes: a refusal `access_denied`, from the browser or pasted, shows it
+/// neither on the page nor in the login's state.
+#[test]
+fn a_secret_equal_to_an_error_code_is_masked() {
+    let (port, _) = protected(As::default(), Arc::default());
+    let mut server = spec("docs", port);
+    server.oauth = Some(OAuth::Client(OAuthClient {
+        client_id: Some("static-1".into()),
+        client_secret: Some("access_denied".into()),
+        ..OAuthClient::default()
+    }));
+    let state_of = |login: &Login| -> String {
+        url::Url::parse(login.url())
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned()
+    };
+    let start = || {
+        Login::start(
+            &server,
+            Arc::new(Memory::default()),
+            Tls::default(),
+            LoginOptions::default(),
+        )
+        .unwrap()
+        .0
+    };
+
+    let login = start();
+    let back = format!(
+        "{}?error=access_denied&state={}",
+        login.redirect_uri(),
+        state_of(&login)
+    );
+    let page = http_answer(&back);
+    let state = format!("{:?}", wait_done(&login));
+    assert!(state.contains("Failed"), "{state}");
+
+    let login = start();
+    let back = format!(
+        "{}?error=access_denied&state={}",
+        login.redirect_uri(),
+        state_of(&login)
+    );
+    let pasted = format!("{:?}", login.paste(&back));
+    assert!(pasted.contains("Failed"), "{pasted}");
+    for shown in [&page, &state, &pasted] {
+        assert!(!shown.contains("access_denied"), "{shown}");
+    }
 }
