@@ -80,6 +80,11 @@ pub fn allowed_tools(capabilities: termorcharness_core::engine::Capabilities) ->
 const CONTEXT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a stop waits for the receipt of its interrupt, when no deadline bounds it.
 const STOP_INTERRUPT: Duration = Duration::from_secs(10);
+/// How long a failed renewal of the CLI's token stands for the checks that follow it
+/// ([`Engine::exited`]): the host's two checks before one message come milliseconds apart and
+/// share one attempt; the check after a failed turn and the next message's first one are
+/// apart by the user, and the latter tries again.
+const RENEWAL_RETRY: Duration = Duration::from_secs(5);
 
 fn client_uuid() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -210,10 +215,10 @@ pub struct ClaudeEngine {
     /// The turn's context breakdown was asked for: once per turn.
     context_read: bool,
     auth_failed: bool,
-    /// The between-turns renewal of the CLI's token failed ([`Engine::exited`]): the checks
-    /// until the next prompt only compare, so the host's second check before a turn never
-    /// waits for another renewal.
-    cli_renewal_failed: bool,
+    /// The last between-turns renewal of the CLI's token that failed ([`Engine::exited`]):
+    /// when, and its error, which a turn refused as signed out reports. Cleared by a check
+    /// that finds a usable token.
+    cli_renewal_failed: Option<(Instant, String)>,
     /// Model of the last assistant message: Claude Code can switch mid-session.
     model: Option<String>,
     /// API requests already journaled: Claude Code repeats a request's id
@@ -532,7 +537,7 @@ impl ClaudeEngine {
             session_cost_usd: None,
             context_read: false,
             auth_failed: false,
-            cli_renewal_failed: false,
+            cli_renewal_failed: None,
             model: None,
             requests: HashSet::new(),
             turn_tokens: None,
@@ -721,10 +726,14 @@ impl ClaudeEngine {
         Ok(!process.carries(&login.token))
     }
 
-    /// Why a turn Claude Code refused as signed out failed: an access token the CLI renewed
-    /// since this process started, a CLI login that is not usable, or really no login. Read
-    /// while a result is handled, an interrupt's drain included: it never waits for a renewal.
+    /// Why a turn Claude Code refused as signed out failed: the renewal that failed before it,
+    /// an access token the CLI renewed since this process started, a CLI login that is not
+    /// usable, or really no login. Read while a result is handled, an interrupt's drain
+    /// included: it never waits for a renewal.
     fn auth_failure(&self, detail: &str) -> String {
+        if let Some((_, renewal)) = &self.cli_renewal_failed {
+            return format!("{renewal} ({detail})");
+        }
         match self.cli_token_stale(false) {
             Ok(true) => format!("{CLI_TOKEN_STALE} ({detail})"),
             Err(unusable) => format!("{unusable} ({detail})"),
@@ -1178,22 +1187,32 @@ impl Engine for ClaudeEngine {
     /// CLI's current one (renewed on the machine, which revokes the former, or about to expire
     /// and renewed now) is stopped as a cap: the host starts a new one on the current token,
     /// with a summary of the turns, since the CLI's sessions are not kept on disk
-    /// ([`ClaudeConfig::keeps_sessions`]). A renewal that failed is not tried again before the
-    /// next prompt: until then the file is only read.
+    /// ([`ClaudeConfig::keeps_sessions`]). A renewal that failed less than [`RENEWAL_RETRY`]
+    /// ago is not tried again, and nothing is restarted on the strength of it: the restart
+    /// would try once more. Its error stands until a later check finds a usable token.
     fn exited(&mut self) -> Option<EngineExit> {
         if self.exit.is_none() {
             self.exit = self.process.as_mut().and_then(ClaudeProcess::exit);
         }
-        if self.exit.is_none() && self.deadline.is_none() && self.pending_call.is_none() {
-            match self.cli_token_stale(!self.cli_renewal_failed) {
+        let just_failed = self
+            .cli_renewal_failed
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() < RENEWAL_RETRY);
+        if self.exit.is_none()
+            && self.deadline.is_none()
+            && self.pending_call.is_none()
+            && !just_failed
+        {
+            match self.cli_token_stale(true) {
                 Ok(true) => {
+                    self.cli_renewal_failed = None;
                     // Dropped: Claude Code gets its own graceful stop.
                     self.process = None;
                     self.stopped = Some(CLI_TOKEN_STALE.into());
                     self.exit = Some(EngineExit::stopped(CLI_TOKEN_STALE, true));
                 }
-                Ok(false) => {}
-                Err(_) => self.cli_renewal_failed = true,
+                Ok(false) => self.cli_renewal_failed = None,
+                Err(error) => self.cli_renewal_failed = Some((Instant::now(), error)),
             }
         }
         self.exit.clone()
@@ -1304,7 +1323,6 @@ impl Engine for ClaudeEngine {
         self.reasoning_cut = false;
         self.output_cut_before_answer = false;
         self.auth_failed = false;
-        self.cli_renewal_failed = false;
         if let Some(reason) = &self.stopped {
             return Err(EngineError(format!("session Claude arrêtée : {reason}")));
         }

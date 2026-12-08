@@ -348,8 +348,9 @@ esac
 /// "aucun compte Claude connecté", and only reads the CLI's file: no renewal while a result is
 /// handled. The host's check after it (`exited`, asked twice) renews the token about to expire
 /// once and stops the process as a cap; the restarted engine runs on the current token. A
-/// renewal that failed is not tried again by the next check, which still stops, before any
-/// turn, a process whose token the CLI renewed meanwhile.
+/// renewal that failed is tried once for the two checks of a message, restarts nothing onto an
+/// expiring token, is tried again by the next message, and is what a turn refused after it
+/// reports. A token the CLI renewed meanwhile stops the process before any turn.
 #[test]
 fn a_token_the_cli_renewed_while_claude_ran_restarts_it_on_the_current_one() {
     use termorcharness_core::engine::Engine;
@@ -411,22 +412,29 @@ fn a_token_the_cli_renewed_while_claude_ran_restarts_it_on_the_current_one() {
 
     // The host's restart: a new engine, on the current token, whose turn completes.
     let mut engine = ClaudeEngine::connect(setup.config.clone(), Duration::from_secs(10)).unwrap();
-    engine.set_cwd(cwd);
+    engine.set_cwd(cwd.clone());
     turn(&mut engine).unwrap();
     assert_eq!(engine.exited(), None);
     let tokens = std::fs::read_to_string(setup.claude_cli().join("tokens")).unwrap();
     assert_eq!(tokens, "fake-access-revoked\nfake-access-current\n");
 
-    // About to expire, and the CLI does not renew it: tried once for both checks of a turn.
+    // Another token, itself about to expire, that the CLI does not renew: the two checks of a
+    // message try once, and nothing restarts onto it (the restart would try again).
     std::fs::write(
         &file,
-        credentials("fake-access-current", Duration::from_secs(60), false),
+        credentials("fake-access-expiring", Duration::from_secs(60), false),
     )
     .unwrap();
     std::fs::write(home().join("renew-mode"), "none\n").unwrap();
     assert_eq!(engine.exited(), None);
     assert_eq!(engine.exited(), None);
     assert_eq!(renewals(), 2);
+    // The next message, past `RENEWAL_RETRY` (5 s), tries again; the CLI renews now, back
+    // to the token the process holds.
+    std::fs::remove_file(home().join("renew-mode")).unwrap();
+    std::thread::sleep(Duration::from_millis(5200));
+    assert_eq!(engine.exited(), None);
+    assert_eq!(renewals(), 3);
     // Renewed by the CLI meanwhile: stopped before the next turn, without a renewal.
     std::fs::write(
         &file,
@@ -434,7 +442,33 @@ fn a_token_the_cli_renewed_while_claude_ran_restarts_it_on_the_current_one() {
     )
     .unwrap();
     assert!(engine.exited().expect("stopped before the turn").cap);
-    assert_eq!(renewals(), 2);
+    assert_eq!(renewals(), 3);
+
+    // The same token, unchanged and about to expire, that the CLI does not renew: the turn
+    // refused on it reports that renewal's failure, without trying it again, never as
+    // signed out.
+    std::fs::write(
+        &file,
+        credentials("fake-access-revoked", Duration::from_secs(3600), false),
+    )
+    .unwrap();
+    let mut engine = ClaudeEngine::connect(setup.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(cwd);
+    engine.warm().unwrap();
+    std::fs::write(
+        &file,
+        credentials("fake-access-revoked", Duration::from_secs(60), false),
+    )
+    .unwrap();
+    std::fs::write(home().join("renew-mode"), "none\n").unwrap();
+    assert_eq!(engine.exited(), None);
+    assert_eq!(renewals(), 4);
+    let error = turn(&mut engine).unwrap_err();
+    assert!(
+        error.contains(CLI_RENEW_FAILED) && !error.contains("n’est plus connecté"),
+        "{error}"
+    );
+    assert_eq!(renewals(), 4);
 }
 
 /// The CLI's credentials with the scopes given (`None`: an entry without the field).
