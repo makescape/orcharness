@@ -11,7 +11,7 @@ is described in detail. When a detail page and this page disagree, the detail pa
 | Code the model writes and runs in the kernel | No | The kernel sandbox and the host's permission policy on every HostCall ([permission modes](docs/agents/permission-modes.md)). |
 | The engine (Codex, Claude Code, OpenCode) | No | Its own sandbox profile, on by default ([engine sandbox](docs/agents/permission-modes.md#engine-sandbox-enginesandbox)). OpenCode's local server gets a loopback of its own: a network namespace on Linux, the machine's loopback on macOS; it is refused on Windows. Not covered: `agy` (native ACP agent, on trial) runs outside any sandbox, with the user's rights; it is on standby, absent from the default build and compiled only with the cargo feature `agy` ([native ACP agents](docs/agents/acp-native-agents.md#standby-the-cargo-feature-agy)). |
 | Repository content: rules, skills, MCP servers, agents | Rules (`AGENTS.md`) are read regardless; the rest only after the user trusts the project | Declarations are fingerprinted; a changed one is dropped until trusted again ([project trust](docs/agents/project-trust.md)). |
-| MCP servers | No | Under a confining backend, a stdio server runs sandboxed, without network unless declared, and cannot read the worktree, unless the user's own `mcp.json` (no other source) unsandboxes it; on an SSH machine under `host` it runs unconfined. `mcp.call` has a card in Ask and Auto, none in Full access ([MCP servers](docs/agents/mcp-servers.md)). |
+| MCP servers | No | Not covered: since the owner's decision of 08/12/2026 (as OpenCode does), a stdio server runs outside any sandbox, as a plain process with the user's rights, whatever declared it (the user's `mcp.json`, Claude Code's or Codex's own file, a trusted project, an orchestration package, `--mcp`): it reads and writes whatever the user can (home, worktree, termorcharness's data and the accounts' logins included), has the network, and inherits the daemon's whole environment. What holds is the call path: the model reaches a server only through `mcp.call`, which has a card in Ask and Auto, none in Full access, and its results are masked and tainted as before ([MCP servers](docs/agents/mcp-servers.md)). |
 | Web content | No | `termorcharness.fetch` connects only to addresses it has checked as public; search results are only checked to be HTTP(S) URLs with a host and may name any address, private ones included. Returned text and URLs are untrusted ([web access](docs/agents/web-access.md), `crates/termorcharness-core/src/harness/web.rs`). |
 
 ## What the kernel sandbox prevents
@@ -39,8 +39,8 @@ lifts a card of the host policy, never one of its refusals.
 Per platform, for the kernel:
 
 - **Every platform**: termorcharness's data directory, where the accounts keep their logins (`codex-home/auth.json`,
-  Claude Code's folders), is denied to kernels, engines, their web searches (which also keep what their engine
-  denied) and MCP servers wherever it lies (`TERMORCHARNESS_DATA` outside the home included), except the paths each
+  Claude Code's folders), is denied to kernels, engines and their web searches (which also keep what their engine
+  denied) wherever it lies (`TERMORCHARNESS_DATA` outside the home included), except the paths each
   profile grants beneath it (the task's scratch, the engine's own account folder, the worktrees). A task's folder and
   the `.git` git runs in are checked against it (`check_grants`), links resolved and a place to come judged where it
   will be: beneath the data, only the task's own places (its worktree or session folder, the histories in `repos`,
@@ -52,8 +52,8 @@ Per platform, for the kernel:
   (creation, fork, reopening, a container's `--in-place` scratch and snapshot), whenever a kernel becomes confined
   (`set_mode` from `Full`), and before a sub-agent's or a reviewer's kernel inherits the task's folder.
 - **Every confined launch** (`check_profile` in `sandbox::command`): each granted root, links resolved, that is a
-  denied root or holds one is refused, whatever built the profile (kernel, sub-agent, reviewer, engine, web search,
-  MCP server), a denied root not made yet included (judged where it will be; Landlock's plan keeps it too), and an
+  denied root or holds one is refused, whatever built the profile (kernel, sub-agent, reviewer, engine, web search),
+  a denied root not made yet included (judged where it will be; Landlock's plan keeps it too), and an
   access error on the way fails closed. Paths compare in one form (Windows' `\\?\` prefix taken off). A Python
   prefix or a skills folder around the data directory, or a task folder that is the home itself, fails closed with a
   French message instead of handing the child what it holds. A native Codex is granted its whole package when it is one
@@ -177,7 +177,7 @@ kernel cannot ([engine sandbox](docs/agents/permission-modes.md#engine-sandbox-e
 - **`host` backend on an SSH machine**: `termorcharness-server` uses Landlock when the machine has it, unless its daemon
   environment sets `TERMORCHARNESS_SANDBOX=host`; otherwise, or when so forced, it runs `host` (`settle_server_backend`
   in `crates/termorcharness-sandbox/src/backend.rs`), where children run with the account's rights, the engine is not
-  sandboxed and stdio MCP servers run unconfined. Plan and `delegate` are refused there; the reason is logged and
+  sandboxed and stdio MCP servers run unconfined, as everywhere. Plan and `delegate` are refused there; the reason is logged and
   shown ([remote hosts](docs/agents/remote-hosts.md)). SSH login is the only authentication to the remote daemon.
 - **`engine.sandbox` off**: a user flag; the engine then runs unconfined while the kernel keeps its profile.
 - **What the sandbox does not cover**: the model provider receives every cell output (protected only by redaction and
@@ -226,10 +226,12 @@ untouched. Engine-owned delegation stays outside this RPC.
   the sandbox (`host` on an SSH machine, the bench container), the kernel inherits the daemon's environment minus the
   same variables, in every mode (until 29/11/2026, Ask and Auto kept them there). Engines get a filtered environment
   (`engine_env`: code-loading variables such as `NODE_OPTIONS --require`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES` are
-  withheld). A stdio MCP server keeps only PATH, locale and its declared `env`, plus its own HOME and TMPDIR
-  (`crates/termorcharness-core/src/mcp.rs`); one the user unsandboxed in their own `mcp.json` keeps the daemon's
-  environment and the user's HOME, minus the same engine variables (`is_engine_variable`): another credential of
-  the daemon's environment (a forge token, say) reaches it unmasked.
+  withheld). A stdio MCP server inherits the daemon's whole environment, engine variables included (the user's
+  shell may hold `ANTHROPIC_API_KEY`, a forge token…), plus its declared `env`, as OpenCode does
+  (`crates/termorcharness-core/src/mcp.rs`, owner decision of 08/12/2026). The harness itself puts no secret in its
+  own environment (the engines' credentials go to their child only), so nothing is withheld. Only the declared
+  values are masked in what the server answers: a credential it reads from the inherited environment reaches the
+  model unmasked if the server echoes it.
 - **Masking**: known token formats are redacted. Values discovered in secret files of the task folder (`.env`,
   `.npmrc`, `*.pem`…) and judged eligible are masked in several encodings, on the covered paths (cell output, HostCall
   parameters and results, sub-agent and worker reports, the journal and cards) ([known

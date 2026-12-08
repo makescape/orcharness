@@ -220,8 +220,9 @@ output.
 
 ### What the macOS profile allows besides files
 
-`seatbelt_policy` (`termorcharness-sandbox/src/seatbelt.rs`) writes the rule on processes for the kernel and for stdio
-MCP servers (`Services::None` and `Services::Network`), not for engines; the rule on `fcntl` for every profile. Tests run under the real `sandbox-exec`, in
+`seatbelt_policy` (`termorcharness-sandbox/src/seatbelt.rs`) writes the rule on processes for the kernel
+(`Services::None`, and `Services::Network`, which no profile asks for since stdio MCP servers run outside the sandbox,
+08/12/2026), not for engines; the rule on `fcntl` for every profile. Tests run under the real `sandbox-exec`, in
 `termorcharness-sandbox/tests/seatbelt.rs`; measured on macOS 26.6.
 
 - **Processes** (29/11/2026): before, a cell read the command line of every process of the user (`KERN_PROCARGS2`)

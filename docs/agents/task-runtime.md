@@ -190,7 +190,8 @@ CLI directly. A bridge that is missing or does not start is an error that names 
 never a silent return to `claude -p`: `termorcharness` run from a build tree needs `TERMORCHARNESS_CLAUDE_SDK`. Not yet run on
 Windows, desktop Linux or an SSH machine; an SSH machine whose server predates the change keeps `claude -p`. Under the
 SDK no tool-call timeout is set on Claude Code's side (the CLI path passes one in `--mcp-config`): the kernel's cell
-timeout and the turn deadline, both in Rust, bound a call on either path. A stopped turn is drained on both paths the
+timeout and the turn deadline, both in Rust, bound a call on either path, except the time a cell waits on a host call
+(the cell's clock is paused): an MCP `tools/call` is bounded by its own 12 h only. A stopped turn is drained on both paths the
 same way, until its own `result`, before the next prompt ([Stopping a turn](#stopping-a-turn)).
 
 ## History and resume
@@ -714,8 +715,9 @@ result provided" (`agent-loop.ts`, `transform-messages.ts`). Unharnessed stops t
 - the kernel's start handshake (15 s); a reviewer's and the compaction summary's waits on their engine (their requests,
   30 s each, their receive loops until the turn timeout, which their model's activity extends) and a reviewer's cell
   (the cell timeout, 60 s);
-- calls nested in a cell: an MCP server request (`mcp_timeout`: the cell timeout, at most 300 s) and the secret
-  broker's service (30 s);
+- calls nested in a cell: an MCP server request (its phase's bound, `termorcharness_mcp::Timeouts`: 30 s to start,
+  30 s per `tools/list` page, 12 h per `tools/call` since 08/12/2026; the cell's wall clock is paused meanwhile, so a
+  stop waits for a hung tool call up to 12 h) and the secret broker's service (30 s);
 - Claude Code's web search start (its request timeout);
 - the direct API engine's stream, which can stay in `next` while frames come that make no step.
 
