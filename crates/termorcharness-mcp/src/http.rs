@@ -197,13 +197,21 @@ pub fn request(
     } else {
         Box::new(socket.try_clone()?)
     };
+    // A `Host` among `headers` (a server's declared one) replaces the one derived from
+    // the URL, and is written once; the connection still goes to the URL's address.
+    let host = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+        .map_or_else(|| url.host_header(), |(_, value)| (*value).to_owned());
     let mut head = format!(
-        "{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: termorcharness-mcp/{}\r\n",
+        "{method} {} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: termorcharness-mcp/{}\r\n",
         url.path,
-        url.host_header(),
         env!("CARGO_PKG_VERSION")
     );
     for (name, value) in headers {
+        if name.eq_ignore_ascii_case("host") {
+            continue;
+        }
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     if let Some(body) = body {
