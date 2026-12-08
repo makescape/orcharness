@@ -270,6 +270,11 @@ impl ClaudeProcess {
         self.stderr_tail()
     }
 
+    /// Whether its environment carries `secret`: compared in memory, never shown.
+    pub(crate) fn carries(&self, secret: &termorcharness_core::engine_env::SecretValue) -> bool {
+        self.secrets.contains(secret)
+    }
+
     /// What it wrote last on stderr, the secrets of its environment masked.
     pub fn stderr_tail(&self) -> String {
         let mut tail = self

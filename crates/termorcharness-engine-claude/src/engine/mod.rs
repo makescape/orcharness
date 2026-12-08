@@ -30,7 +30,7 @@ pub use catalog::models;
 pub use mcp::mcp_reply;
 
 use crate::stream::{ClaudeProcess, StreamError};
-use crate::{auth, context, ClaudeConfig, Mode, MCP_SERVER};
+use crate::{accounts, auth, context, ClaudeConfig, Mode, MCP_SERVER};
 use catalog::DEFAULT_MODEL;
 use mcp::{answer_during_interrupt, answer_outside_turn, tool_result, ABORTED};
 use serde_json::{json, Value};
@@ -112,6 +112,10 @@ const CLI_NOT_LOGGED_IN: &str =
     "le Claude Code de la machine n’est plus connecté : `claude auth login` dans un terminal, ou choisis un autre compte";
 const NOT_LOGGED_IN: &str =
     "aucun compte Claude connecté : connecter Claude Code sur cette machine (`claude auth login`), se connecter dans Forfait et usage, ou lancer `termorcharness login --engine claude`";
+/// The CLI's login was renewed on the machine while this process still ran on the access
+/// token it was started with, which the renewal revoked: the login itself is fine.
+const CLI_TOKEN_STALE: &str =
+    "la connexion de Claude Code a été renouvelée sur la machine pendant que Claude tournait encore avec l’ancienne : le prochain message relance Claude sur la nouvelle connexion";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClaudePermissionMode {
@@ -685,6 +689,36 @@ impl ClaudeEngine {
         self.stopped = Some(reason.to_owned());
     }
 
+    /// On the CLI's login under the engine sandbox ([`ClaudeConfig::cli_token_only`]): whether
+    /// the running process carries an access token that is no longer the CLI's current one,
+    /// read again from the CLI's file (renewed first by the CLI when about to expire,
+    /// [`accounts::cli_access_token`]). `Err`: the CLI's login is not usable, said as
+    /// `cli_access_token` says it. Never the refresh token; the tokens are never shown.
+    fn cli_token_stale(&self) -> Result<bool, String> {
+        let Some(process) = self
+            .process
+            .as_ref()
+            .filter(|_| self.config.cli_token_only())
+        else {
+            return Ok(false);
+        };
+        let login = accounts::cli_access_token(&accounts::cli_credentials_file(), || {
+            auth::renew_cli_login(&self.config).map_err(|e| e.to_string())
+        })?;
+        Ok(!process.carries(&login.token))
+    }
+
+    /// Why a turn Claude Code refused as signed out failed: an access token the CLI renewed
+    /// since this process started, a CLI login that is not usable, or really no login.
+    fn auth_failure(&self, detail: &str) -> String {
+        match self.cli_token_stale() {
+            Ok(true) => format!("{CLI_TOKEN_STALE} ({detail})"),
+            Err(unusable) => format!("{unusable} ({detail})"),
+            Ok(false) if self.config.account.is_cli() => format!("{CLI_NOT_LOGGED_IN} ({detail})"),
+            Ok(false) => format!("{NOT_LOGGED_IN} ({detail})"),
+        }
+    }
+
     /// When the running request is cut: the turn timeout, or, once the prompt was accepted,
     /// the activity window after the model's last new output, whichever is later, up to the
     /// ceiling. `None` between turns. Only the receive loop waits for it: a recovery keeps the
@@ -1125,9 +1159,24 @@ impl Engine for ClaudeEngine {
         StoppedUsage { report, complete }
     }
 
+    /// Asked by the host before each turn and after a failed one. Between turns, a process on
+    /// the CLI's login whose access token is no longer the CLI's current one (renewed on the
+    /// machine, which revokes the former, or about to expire and renewed now) is stopped as a
+    /// cap: the host starts a new one on the current token, with a summary of the turns, since
+    /// the CLI's sessions are not kept on disk ([`ClaudeConfig::keeps_sessions`]).
     fn exited(&mut self) -> Option<EngineExit> {
         if self.exit.is_none() {
             self.exit = self.process.as_mut().and_then(ClaudeProcess::exit);
+        }
+        if self.exit.is_none()
+            && self.deadline.is_none()
+            && self.pending_call.is_none()
+            && self.cli_token_stale() == Ok(true)
+        {
+            // Dropped: Claude Code gets its own graceful stop.
+            self.process = None;
+            self.stopped = Some(CLI_TOKEN_STALE.into());
+            self.exit = Some(EngineExit::stopped(CLI_TOKEN_STALE, true));
         }
         self.exit.clone()
     }

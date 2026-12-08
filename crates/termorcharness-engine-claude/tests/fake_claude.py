@@ -11,6 +11,7 @@ FAKE_TURN=sdk_auto_prompt  as auto_prompt, with a text-only turn in Plan
 FAKE_TURN=auto_classifier  deny run_code before can_use_tool, then verify the recovery prompt
 FAKE_TURN=native   turn: Claude's own Bash tool and its result, a reply
 FAKE_TURN=auth     turn fails as signed out
+FAKE_TURN=text     turn: a text reply, nothing else
 FAKE_TURN=hang     turn never completes (timeout test)
 interrupt          like Claude Code: answered with `still_queued`, and a running turn
                    ends at once with an `error_during_execution` result
@@ -580,6 +581,10 @@ def run_mode(prompt, mode, web):
     if mode == "exit":
         sys.stdout.flush()
         os._exit(0)
+    if mode == "text":
+        assistant([{"type": "text", "text": "Bonjour."}])
+        result()
+        return
     if mode == "auth":
         assistant([{"type": "text", "text": "Not logged in · Please run /login"}], error="authentication_failed")
         result(is_error=True, text="Not logged in · Please run /login")
