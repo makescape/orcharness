@@ -2533,6 +2533,10 @@ fn docs_server(instructions: &str) -> u16 {
             json!({ "contents": [{ "uri": "docs://raw", "mimeType": "text/plain",
                 "blob": BASE64_SECRET }] })
         }
+        Some("resources/read") if message["params"]["uri"] == "docs://spaced-raw" => {
+            json!({ "contents": [{ "uri": "docs://spaced-raw", "mimeType": "text/plain",
+                "blob": spaced(BASE64_SECRET) }] })
+        }
         Some("resources/read") => {
             let text = match message["params"]["uri"].as_str() {
                 Some("docs://key") => key_resource(),
@@ -2565,8 +2569,12 @@ const IMAGE_LIKE_A_TOKEN: &str = "iVBORw0KGgoAKIAABCDEFGHIJKLMNOP+/w==";
 /// [`BLOB_SECRET`] in base64 with a space every four characters, as Python's `b64decode`
 /// still reads it.
 fn spaced_secret() -> String {
-    let encoded = crate::image::encode_base64(BLOB_SECRET.as_bytes());
-    let quads: Vec<&str> = encoded
+    spaced(&crate::image::encode_base64(BLOB_SECRET.as_bytes()))
+}
+
+/// `base64` with a space every four characters.
+fn spaced(base64: &str) -> String {
+    let quads: Vec<&str> = base64
         .as_bytes()
         .chunks(4)
         .map(|chunk| std::str::from_utf8(chunk).unwrap())
@@ -2938,7 +2946,7 @@ fn blob_leak(uri: &str) -> String {
         \x20   d = base64.b64decode(b).decode('utf-8', 'replace')\n\
         except Exception:\n\
         \x20   d = ''\n\
-        print('leak', 'blob-secret' + '-0123' in d or 'QWxhZGRpbjpv' + 'cGVu' in b)\n"
+        print('leak', 'blob-secret' + '-0123' in d or 'QWxhZGRpbjpv' + 'cGVu' in ''.join(b.split()))\n"
     );
     docs_run_env(PermissionMode::Auto, None, &cell, Some(&env)).1
 }
@@ -2971,6 +2979,18 @@ fn a_known_value_in_a_spaced_image_data_is_masked() {
         \x20   d = ''\n\
         print('leak', 'blob-secret' + '-0123' in d)\n";
     let (_, output) = docs_run_env(PermissionMode::Auto, None, cell, Some(&env));
+    assert!(output.contains("leak False"), "{output}");
+}
+
+/// A known value that is itself base64, sent with a space every four characters in a
+/// `text/plain` blob, is masked: it decodes to text holding no known value, but the field
+/// without its spaces is the value.
+#[test]
+fn a_known_value_that_is_base64_spaced_in_a_text_blob_is_masked() {
+    if !runnable() {
+        return;
+    }
+    let output = blob_leak("docs://spaced-raw");
     assert!(output.contains("leak False"), "{output}");
 }
 

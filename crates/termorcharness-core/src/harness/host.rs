@@ -533,25 +533,38 @@ fn mask_mcp_part(values: &SecretValues, part: &mut Value, resource: bool) {
 }
 
 /// Every base64 field of an MCP result: a resource's `blob`, an image or audio part's
-/// `data` (`binary`, as a blob of an image, audio or video type). Its raw text first: a
-/// known value found there as it is (one that is itself base64, say) is masked in place,
-/// and the cell gets that text, no longer valid base64. Then decoded as a lenient decoder
-/// would ([`lenient_base64`]): text when it decodes to UTF-8 and is not `binary`, masked
-/// whole and encoded again, valid base64; binary otherwise, the standard base64 of its
-/// bytes searched for the known values, and masked as a plain string too when the field
-/// is not the standard, padded base64 MCP specifies. A field that does not decode is a
-/// plain string.
+/// `data` (`binary`, as a blob of an image, audio or video type). The known values are
+/// searched first in the field as it is, then without its whitespace, then in the standard
+/// base64 of its bytes decoded as a lenient decoder would ([`lenient_base64`]): a value that
+/// is itself base64, or the base64 of one, spaced or URL-safe, is found whatever branch
+/// follows. The first form holding one is what the cell gets, masked (`[secret expurgé]`
+/// in place), no longer valid base64. Otherwise: text when it decodes to UTF-8 and is not
+/// `binary`, masked whole and encoded again, valid base64; binary, masked as a plain string
+/// too when the field is not the standard, padded base64 MCP specifies. A field that does
+/// not decode is a plain string.
 fn mask_base64(values: &SecretValues, binary: bool, item: &mut Value) {
     let Value::String(raw) = item else {
         values.sanitize_value(item);
         return;
     };
-    if let Some((masked, _)) = values.mask(raw) {
+    let bytes = lenient_base64(raw);
+    let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let canonical = bytes.as_deref().map(crate::image::encode_base64);
+    let forms = [
+        Some(raw.as_str()),
+        Some(compact.as_str()),
+        canonical.as_deref(),
+    ];
+    let found = forms
+        .into_iter()
+        .flatten()
+        .find_map(|form| values.mask(form).map(|(masked, _)| masked));
+    if let Some(masked) = found {
         *raw = masked;
         return;
     }
     let strict = crate::image::decode_base64(raw).is_ok();
-    let Some(bytes) = lenient_base64(raw) else {
+    let Some(bytes) = bytes else {
         values.sanitize_value(item);
         return;
     };
@@ -562,18 +575,12 @@ fn mask_base64(values: &SecretValues, binary: bool, item: &mut Value) {
                 *raw = crate::image::encode_base64(sanitized.text.as_bytes());
             }
         }
-        // Spaced or URL-safe base64 hides a value's base64 form from the raw text.
-        decoded => {
-            let bytes = decoded.map_or_else(|error| error.into_bytes(), String::into_bytes);
-            let canonical = crate::image::encode_base64(&bytes);
-            if let Some((masked, _)) = values.mask(&canonical) {
-                *raw = masked;
-            } else if !strict {
-                // Not the base64 MCP specifies: no image to corrupt, and a token of a
-                // known format (`ghp_…` reads as URL-safe base64) stays masked.
-                values.sanitize_value(item);
-            }
+        // Not the base64 MCP specifies: no image to corrupt, and a token of a known
+        // format (`ghp_…` reads as URL-safe base64) stays masked.
+        _ if !strict => {
+            values.sanitize_value(item);
         }
+        _ => {}
     }
 }
 
