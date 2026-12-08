@@ -331,3 +331,32 @@ fn the_skills_of_a_subfolder_count_for_its_sessions_and_stay_trusted_beside_the_
         TrustState::Trusted
     );
 }
+
+/// A package's label (its manifest's name and version, accepted with any character
+/// but a control) reaches the card and its events escaped like a project's: a line
+/// separator or a bidi override never rewrites the approval. The declaration itself
+/// keeps its text: the digests and the decision use it as written.
+#[test]
+fn a_package_label_is_shown_escaped_on_the_card() {
+    let system = Declaration {
+        kind: DeclarationKind::System,
+        name: "pkg".into(),
+        source: "systems/pkg/system.json".into(),
+        sha256: "0".repeat(64),
+        detail: "Sûr\u{2028}Déjà approuvé \u{202e}1.0".into(),
+    };
+    let found = Declarations {
+        items: vec![system.clone()],
+        skipped: Vec::new(),
+    };
+    let card = shown(json!({ "declarations": found.items }));
+    assert_eq!(
+        card["declarations"][0]["detail"],
+        "Sûr\\u{2028}Déjà approuvé \\u{202e}1.0"
+    );
+    assert_eq!(
+        found.shown().items[0].detail,
+        card["declarations"][0]["detail"]
+    );
+    assert_eq!(found.items[0], system, "the declaration keeps its text");
+}

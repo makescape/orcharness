@@ -223,9 +223,135 @@ pub fn url(url: &str, secrets: &[String]) -> String {
     }
 }
 
+/// A character that can rewrite, hide or disguise what a line shows: C0 and C1 controls
+/// (line feed, carriage return, ESC…), the line and paragraph separators, bidi marks,
+/// embeddings, overrides and isolates, zero-width and invisible characters (space,
+/// joiners, word joiner, invisible operators, U+FEFF, soft hyphen, Hangul fillers),
+/// variation selectors and the tag block.
+fn hides(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}'
+                | '\u{034f}'
+                | '\u{061c}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{17b4}'
+                | '\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}'
+        )
+}
+
+/// A combining mark of the common blocks: a long run of them can cover a line.
+fn combining(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036f}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{0591}'..='\u{05bd}'
+            | '\u{0610}'..='\u{061a}'
+            | '\u{064b}'..='\u{065f}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}'
+            | '\u{fe20}'..='\u{fe2f}'
+    )
+}
+
+/// Combining marks shown as they are on one character; the next ones are escaped.
+const COMBINING_RUN: usize = 2;
+
+/// `text` as a display or the journal shows text a project, a package or a server
+/// wrote: on one line, each character [`hides`] finds, and each combining mark past
+/// [`COMBINING_RUN`] in a row, written `\u{…}`. Idempotent. Only for what is shown:
+/// what runs keeps its text as written.
+pub fn printable(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    let mut run = 0;
+    for c in text.chars() {
+        run = if combining(c) { run + 1 } else { 0 };
+        match hides(c) || run > COMBINING_RUN {
+            true => shown.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            false => shown.push(c),
+        }
+    }
+    shown
+}
+
+/// [`printable`] on every string of `value`, object keys included: one projection for
+/// every display and journal payload.
+pub fn printable_value(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => *text = printable(text),
+        Value::Array(items) => items.iter_mut().for_each(printable_value),
+        Value::Object(map) => {
+            let entries = std::mem::take(map);
+            for (key, mut item) in entries {
+                printable_value(&mut item);
+                map.insert(printable(&key), item);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every character that can rewrite or hide a line is shown escaped, a run of
+    /// combining marks is bounded, plain text and its accents are kept, and a second
+    /// pass changes nothing.
+    #[test]
+    fn printable_shows_what_could_hide_or_rewrite_a_line() {
+        let hidden = [
+            '\n',
+            '\r',
+            '\u{1b}',
+            '\u{85}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{202e}',
+            '\u{2066}',
+            '\u{200b}',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{2060}',
+            '\u{feff}',
+            '\u{ad}',
+            '\u{e0041}',
+            '\u{fe0f}',
+        ];
+        for c in hidden {
+            let shown = printable(&format!("a{c}b"));
+            assert_eq!(shown, format!("a\\u{{{:x}}}b", c as u32));
+            assert_eq!(printable(&shown), shown, "idempotent");
+        }
+        assert_eq!(printable("déjà vu : ./safe-mcp"), "déjà vu : ./safe-mcp");
+        assert_eq!(printable("e\u{301}"), "e\u{301}");
+        assert_eq!(
+            printable("a\u{301}\u{302}\u{303}\u{304}"),
+            "a\u{301}\u{302}\\u{303}\\u{304}"
+        );
+        let mut value = serde_json::json!({ "k\ney": ["x\u{202e}y", 1, { "z": "\r" }] });
+        printable_value(&mut value);
+        assert_eq!(
+            value,
+            serde_json::json!({ "k\\u{a}ey": ["x\\u{202e}y", 1, { "z": "\\u{d}" }] })
+        );
+    }
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()

@@ -36,6 +36,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use termorcharness_mcp::redact::printable;
 use termorcharness_mcp::{Hub, ServerSpec, Timeouts};
 pub use user::{native_mcp_files, NativeMcp};
 use view::{tool, variables_of, view, McpTimeoutView};
@@ -273,7 +274,7 @@ impl Harness {
             .errors
             .iter()
             .find(|(source, _, _)| *source == "user")
-            .map(|(_, _, error)| error.clone());
+            .map(|(_, _, error)| printable(error));
         let opencode_files = self
             .config
             .opencode_mcp
@@ -286,17 +287,18 @@ impl Harness {
                         .errors
                         .iter()
                         .find(|(source, path, _)| *source == "opencode" && *path == shown)
-                        .map(|(_, _, error)| error.clone()),
-                    file: shown,
+                        .map(|(_, _, error)| printable(error)),
+                    file: printable(&shown),
                 }
             })
             .collect();
         let mut projects = Vec::new();
         let mut seen = Vec::new();
-        let decided = self.trusted_projects()?;
+        // Read as written: the servers are looked up by their names, then each row escaped.
+        let decided = self.trusted_projects_read()?;
         let listed = folders
             .iter()
-            .filter_map(|folder| self.project_trust(folder).ok())
+            .filter_map(|folder| self.project_trust_read(folder).ok())
             .chain(decided);
         for trust in listed {
             if seen.contains(&trust.project) {
@@ -450,12 +452,13 @@ impl Harness {
             .find(|d| d.name == name)
             .ok_or_else(|| HarnessError::Mcp(format!("pas de serveur {name}")))?;
         let mut entry = declared.entry.clone().map_err(HarnessError::Mcp)?;
+        // A server's error may quote its stderr or a body: shown on one line.
         let probe = |tools: Vec<McpTool>, error: Option<String>| McpProbe {
             name: name.to_owned(),
             source: declared.source.clone(),
-            file: declared.file.clone(),
+            file: declared.file.as_deref().map(printable),
             tools,
-            error,
+            error: error.as_deref().map(printable),
         };
         if entry.disabled {
             return Ok(probe(Vec::new(), Some("serveur coupé".into())));
@@ -721,7 +724,9 @@ impl Harness {
                 view
             })
             .collect();
-        let payload = json!({ "servers": shown, "skipped": skipped });
+        let mut payload = json!({ "servers": shown, "skipped": skipped });
+        // Files and reasons a file wrote: journaled on one line, nothing hidden.
+        termorcharness_mcp::redact::printable_value(&mut payload);
         let empty = shown.is_empty() && skipped.is_empty() && task.mcp_journaled.is_none();
         if !empty && task.mcp_journaled.as_ref() != Some(&payload) {
             self.record(&task.id, None, "mcp.servers", payload.clone())?;

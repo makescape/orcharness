@@ -6,6 +6,7 @@ use super::DESCRIPTION_LIMIT;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+use termorcharness_mcp::redact::printable;
 use termorcharness_mcp::Protocol;
 
 /// Values for `${VAR}`: the machine's, or fixed ones (tests). Never printed.
@@ -218,7 +219,31 @@ pub(super) fn view(
         }
         Err(error) => view.error = Some(error.to_owned()),
     }
-    view
+    view.shown()
+}
+
+impl McpServerView {
+    /// Every string a file wrote escaped ([`printable`]): one line each, nothing hidden.
+    fn shown(mut self) -> Self {
+        let all = |texts: &mut Vec<String>| texts.iter_mut().for_each(|t| *t = printable(t));
+        for text in [&mut self.name, &mut self.source, &mut self.target] {
+            *text = printable(text);
+        }
+        for text in [&mut self.file, &mut self.cwd, &mut self.error]
+            .into_iter()
+            .flatten()
+        {
+            *text = printable(text);
+        }
+        all(&mut self.headers);
+        all(&mut self.env);
+        all(&mut self.variables);
+        all(&mut self.missing);
+        if let Some(oauth) = &mut self.oauth {
+            termorcharness_mcp::redact::printable_value(oauth);
+        }
+        self
+    }
 }
 
 pub(super) fn variables_of<'a>(entries: impl Iterator<Item = &'a Entry>) -> Vec<String> {
@@ -235,8 +260,9 @@ pub(super) fn tool(tool: &Value) -> McpTool {
         Some((end, _)) => format!("{}…", &description[..end]),
         None => description.to_owned(),
     };
+    // A server wrote both: shown on one line, nothing hidden.
     McpTool {
-        name: text("name").to_owned(),
-        description,
+        name: printable(text("name")),
+        description: printable(&description),
     }
 }

@@ -325,6 +325,8 @@ impl ServerSpec {
         if let Some(oauth) = &self.oauth {
             value["oauth"] = oauth_view(oauth, &self.secrets);
         }
+        // A file wrote it: shown on one line, nothing hidden ([`redact::printable`]).
+        redact::printable_value(&mut value);
         value
     }
 }

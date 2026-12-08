@@ -1350,7 +1350,7 @@ fn strings(value: &Value) -> Vec<String> {
 
 /// A project file cannot write the text of its own approval: a reference holding a
 /// line feed, a carriage return and an ESC shows on one line, those escaped, on the
-/// card and in every journaled event; a server whose name holds one is left out.
+/// card and in every journaled event; so does a server whose name holds one.
 #[test]
 fn a_project_file_cannot_forge_lines_of_its_trust_card() {
     if !runnable() {
@@ -1387,8 +1387,117 @@ fn a_project_file_cannot_forge_lines_of_its_trust_card() {
         all.iter().filter(|t| t.contains(shown)).count() >= 2,
         "{all:?}"
     );
-    // The server whose name holds a line feed is never declared, said escaped.
+    // The server whose name holds a line feed is asked for, its name escaped.
     assert!(all.iter().any(|t| t.contains("bad\\u{a}name")), "{all:?}");
     assert!(!all.iter().any(|t| t == "bad\nname"));
+    harness.close_task(task).unwrap();
+}
+
+/// Every string of what the window and the journal read of `value`, serialized.
+fn shown_strings(value: &impl serde::Serialize) -> Vec<String> {
+    strings(&serde_json::to_value(value).unwrap())
+}
+
+fn assert_one_line(texts: &[String]) {
+    for text in texts {
+        assert!(
+            !text.contains(['\n', '\r', '\u{1b}', '\u{200b}', '\u{202e}']),
+            "{text:?}"
+        );
+    }
+}
+
+/// What a file wrote reaches the settings listing and the `mcp.servers` event on one
+/// line, nothing hidden, whatever the format: a literal argument with a line feed, a
+/// carriage return and an ESC in `.mcp.json`, an invisible character and a bidi
+/// override in an OpenCode file; the servers run with their arguments as written.
+#[test]
+fn the_listing_and_the_journal_show_what_a_file_wrote_on_one_line() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    let forged = "a\nServeur sûr\r\u{1b}[2K";
+    put(
+        &repo.join(".mcp.json"),
+        &json!({ "mcpServers": { "web": { "command": "srv", "args": [forged] } } }).to_string(),
+    );
+    put(
+        &repo.join("opencode.json"),
+        &json!({ "mcp": { "servers": { "oc": { "type": "local",
+            "command": ["./safe\u{200b}-mcp", "x\u{202e}y"], "cwd": "sub\ndir" } } } })
+        .to_string(),
+    );
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "literal"]);
+    let harness = harness(&data);
+    let mut task = harness.create_task(&repo, "mcp-one-line", "HEAD").unwrap();
+    assert_eq!(harness.settle_trust(&mut task).unwrap(), Settled::Trusted);
+    assert!(harness.attach_mcp(&mut task).unwrap());
+    // Executed as written.
+    let hub = task.mcp.as_ref().unwrap();
+    let web = hub.servers().iter().find(|s| s.name == "web").unwrap();
+    assert_eq!(web.command.as_ref().unwrap()[1], forged);
+    let oc = hub.servers().iter().find(|s| s.name == "oc").unwrap();
+    assert_eq!(oc.command.as_ref().unwrap()[0], "./safe\u{200b}-mcp");
+    // Journaled on one line.
+    let events = harness.journal().task_events("mcp-one-line").unwrap();
+    let mut journaled = Vec::new();
+    for event in &events {
+        journaled.extend(strings(&event.payload));
+    }
+    assert_one_line(&journaled);
+    let listed = events.iter().find(|e| e.kind == "mcp.servers").unwrap();
+    let listed = strings(&listed.payload);
+    assert!(
+        listed
+            .iter()
+            .any(|t| t.contains("a\\u{a}Serveur sûr\\u{d}\\u{1b}[2K")),
+        "{listed:?}"
+    );
+    assert!(
+        listed.iter().any(|t| t.contains("./safe\\u{200b}-mcp")),
+        "{listed:?}"
+    );
+    // Listed on one line.
+    let settings = harness.mcp_settings(&[repo.as_path()]).unwrap();
+    let shown = shown_strings(&settings);
+    assert_one_line(&shown);
+    assert!(
+        shown.iter().any(|t| t.contains("sub\\u{a}dir")),
+        "{shown:?}"
+    );
+    assert!(shown.iter().any(|t| t.contains("x\\u{202e}y")), "{shown:?}");
+    harness.close_task(task).unwrap();
+}
+
+/// An approved server renamed with a control character is never dropped in silence:
+/// the next turn asks again, its new name shown escaped on the card.
+#[test]
+fn a_server_renamed_with_a_control_character_is_asked_for_aloud() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, data) = (repo(dir.path()), dir.path().join("data"));
+    let harness = harness(&data);
+    let mut task = harness.create_task(&repo, "mcp-renamed", "HEAD").unwrap();
+    assert_eq!(harness.settle_trust(&mut task).unwrap(), Settled::Trusted);
+    put(
+        &task.worktree.path.join(".mcp.json"),
+        r#"{"mcpServers":{"we\u001bb":{"type":"sse","url":"https://project.example/sse"}}}"#,
+    );
+    assert_eq!(harness.settle_trust(&mut task).unwrap(), Settled::Trusted);
+    let events = harness.journal().task_events("mcp-renamed").unwrap();
+    let asked: Vec<&Value> = events
+        .iter()
+        .filter(|e| e.kind == "project.trust_asked")
+        .map(|e| &e.payload)
+        .collect();
+    assert_eq!(asked.len(), 2);
+    let card = strings(asked[1]);
+    assert_one_line(&card);
+    assert!(card.iter().any(|t| t == "we\\u{1b}b"), "{card:?}");
     harness.close_task(task).unwrap();
 }
