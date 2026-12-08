@@ -9,7 +9,8 @@
 //! but the model drives it. One exception, granted by the user alone in their own
 //! `mcp.json` (`"termorcharness": {"unsandboxed": true}`, [`ServerSpec::unsandboxed`]):
 //! that server starts as the user would start it, outside the sandbox, with the
-//! user's environment and home. Its calls keep their card and their taint.
+//! user's environment and home, minus the engines' and termorcharness's variables
+//! (`is_engine_variable`). Its calls keep their card and their taint.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -105,6 +106,14 @@ pub fn stdio_server_command(data_dir: &Path, spec: &ServerSpec) -> Result<Comman
     if spec.unsandboxed {
         let mut command = Command::new(&found);
         command.args(&argv[1..]);
+        // The user's environment without the engines' and termorcharness's credentials,
+        // as a kernel in full access gets it: what the server needs comes through its
+        // declared `env`, whose values are masked.
+        for (name, _) in std::env::vars_os() {
+            if termorcharness_kernel::is_engine_variable(&name) {
+                command.env_remove(name);
+            }
+        }
         command.envs(spec.env.iter().map(|(name, value)| (name, value)));
         if let Some(home) = termorcharness_platform::home_dir() {
             command.current_dir(home);
@@ -286,6 +295,26 @@ mod unsandboxed_tests {
         assert_eq!(env(&command, "PROBE_TOKEN"), Some(Some("given".into())));
         assert!(!dir.path().join(SERVERS_DIR).exists());
         assert!(command.output().unwrap().status.success());
+    }
+
+    /// A credential of the daemon's environment never reaches the server; a variable
+    /// declared for it does.
+    #[test]
+    fn an_unsandboxed_server_gets_its_declared_env_but_no_daemon_credential() {
+        let credential = "ANTHROPIC_TERMORCHARNESS_TEST_UNSANDBOXED_KEY";
+        // Only this test reads or writes this name.
+        std::env::set_var(credential, "sk-ant-daemon-secret");
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = spec(true);
+        spec.command = Some(vec![
+            "sh".into(),
+            "-c".into(),
+            format!("test -z \"${{{credential}+set}}\" && test \"$PROBE_TOKEN\" = given"),
+        ]);
+        let mut command = stdio_server_command(dir.path(), &spec).unwrap();
+        let status = command.status().unwrap();
+        std::env::remove_var(credential);
+        assert!(status.success());
     }
 
     /// Without the grant, the server still gets its sandbox and its own HOME.

@@ -228,7 +228,8 @@ untouched. Engine-owned delegation stays outside this RPC.
   (`engine_env`: code-loading variables such as `NODE_OPTIONS --require`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES` are
   withheld). A stdio MCP server keeps only PATH, locale and its declared `env`, plus its own HOME and TMPDIR
   (`crates/termorcharness-core/src/mcp.rs`); one the user unsandboxed in their own `mcp.json` keeps the daemon's
-  environment and the user's HOME.
+  environment and the user's HOME, minus the same engine variables (`is_engine_variable`): another credential of
+  the daemon's environment (a forge token, say) reaches it unmasked.
 - **Masking**: known token formats are redacted. Values discovered in secret files of the task folder (`.env`,
   `.npmrc`, `*.pem`…) and judged eligible are masked in several encodings, on the covered paths (cell output, HostCall
   parameters and results, sub-agent and worker reports, the journal and cards) ([known

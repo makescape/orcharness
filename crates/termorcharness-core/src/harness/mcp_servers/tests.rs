@@ -871,12 +871,25 @@ fn no_other_source_unsandboxes_a_stdio_server() {
         json!({ "mcpServers": { "nat": unsandboxed_server() } }).to_string(),
     )
     .unwrap();
+    let codex = dir.path().join("codex/config.toml");
+    std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    std::fs::write(
+        &codex,
+        "[mcp_servers.cdx]\ncommand = \"/bin/true\"\ntermorcharness = { unsandboxed = true }\n",
+    )
+    .unwrap();
     let mut config = HarnessConfig::new(&data);
     config.declared_mcp = true;
-    config.native_mcp = vec![NativeMcp {
-        engine: RulesFor::Claude,
-        file: claude,
-    }];
+    config.native_mcp = vec![
+        NativeMcp {
+            engine: RulesFor::Claude,
+            file: claude,
+        },
+        NativeMcp {
+            engine: RulesFor::Codex,
+            file: codex,
+        },
+    ];
     let harness = Harness::open(config, Arc::new(Allow), Arc::new(NullSink)).unwrap();
 
     let refused = "ne s'accorde que dans le mcp.json de l'utilisateur";
@@ -889,16 +902,13 @@ fn no_other_source_unsandboxes_a_stdio_server() {
     task.set_engine("claude");
     assert_eq!(harness.settle_trust(&mut task).unwrap(), Settled::Trusted);
     assert!(!harness.attach_mcp(&mut task).unwrap());
+    task.set_engine("codex");
+    assert!(!harness.refresh_mcp(&mut task).unwrap());
     let events = harness.journal().task_events("mcp-refused").unwrap();
-    let listed = &events
+    let mut skipped: Vec<(String, bool)> = events
         .iter()
-        .find(|e| e.kind == "mcp.servers")
-        .unwrap()
-        .payload;
-    let mut skipped: Vec<(String, bool)> = listed["skipped"]
-        .as_array()
-        .unwrap()
-        .iter()
+        .filter(|e| e.kind == "mcp.servers")
+        .flat_map(|e| e.payload["skipped"].as_array().unwrap().clone())
         .map(|s| {
             let reason = s["reason"].as_str().unwrap();
             (
@@ -908,9 +918,8 @@ fn no_other_source_unsandboxes_a_stdio_server() {
         })
         .collect();
     skipped.sort();
-    assert_eq!(
-        skipped,
-        [("nat".to_owned(), true), ("proj".to_owned(), true)]
-    );
+    skipped.dedup();
+    let expected = [("cdx", true), ("nat", true), ("proj", true)];
+    assert_eq!(skipped, expected.map(|(name, ok)| (name.to_owned(), ok)));
     harness.close_task(task).unwrap();
 }
