@@ -106,6 +106,15 @@ pub struct Daemon {
 /// Binds `path` for this user only: 0600, in a directory that is already private.
 /// A socket left by a dead daemon is removed first; only the lock holder calls this.
 #[cfg(unix)]
+/// Exits once the stdio MCP servers a stop left to end aside got their whole shutdown
+/// sequence (bounded): one that ignores the end of its input, and what it started,
+/// would otherwise outlive the daemon.
+pub(crate) fn exit_after_cleanups() -> ! {
+    use termorcharness_core::mcp::{finish_cleanups, EXIT_CLEANUP_LIMIT};
+    finish_cleanups(EXIT_CLEANUP_LIMIT);
+    std::process::exit(0);
+}
+
 pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
@@ -262,7 +271,7 @@ impl Daemon {
                 return Err("réinitialisation effectuée mais réponse non envoyée : redémarre termorcharness pour reprendre".into());
             }
             self.remove_socket();
-            std::process::exit(0);
+            exit_after_cleanups();
         });
         out.send(&Response::of(request.id, outcome));
     }
@@ -292,8 +301,9 @@ impl Daemon {
         }
         self.remove_socket();
         // Exit without joining background threads. Kernels see their pipe close
-        // and end their process group; engines see the end of their stdin.
-        std::process::exit(0);
+        // and end their process group; engines and stdio MCP servers see the end of
+        // their stdin; MCP servers a stop left to end aside end first.
+        exit_after_cleanups();
     }
 
     fn prepare_shutdown(

@@ -580,6 +580,206 @@ fn stop_after(after: Duration) -> impl Fn() -> bool {
     move || Instant::now() >= at
 }
 
+/// How long a wait stopped at 300 ms may take in all: the stop is seen within 50 ms;
+/// the rest is margin for a loaded machine running the whole workspace's tests.
+const STOPPED_WITHIN: Duration = Duration::from_millis(700);
+
+/// A server stopped aside after a Stop, one that ignores the end of its input, is
+/// gone once [`finish_cleanups`] returns: what a daemon waits for before it exits.
+#[cfg(unix)]
+#[test]
+fn finish_cleanups_waits_for_a_server_stopped_aside() {
+    let dir =
+        std::env::temp_dir().join(format!("termorcharness-mcp-cleanup-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pid = dir.join("server.pid");
+    let script = format!("echo $$ > '{}'\n{FAKE_STDIO}\nexec sleep 30", pid.display());
+    let (launcher, _) = plain_launcher();
+    let mut hub =
+        Hub::new(vec![stdio_spec("aside", &script)], Timeouts::default()).with_launcher(launcher);
+    hub.tools(None, &|| false).unwrap();
+    let stop = stop_after(Duration::from_millis(100));
+    assert!(hub.call("aside", "hang", json!({}), &stop).is_err());
+    let server: i32 = std::fs::read_to_string(&pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(finish_cleanups(Duration::from_secs(10)), 0);
+    // SAFETY: signal 0 only checks that the process exists.
+    assert_ne!(
+        unsafe { libc::kill(server, 0) },
+        0,
+        "server {server} still runs"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A stdio server that answers its handshake, then never reads its input again.
+#[cfg(unix)]
+const DEAF_STDIO: &str = r#"
+IFS= read -r line
+printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}\n'
+IFS= read -r line
+exec sleep 30
+"#;
+
+/// Arguments far larger than a pipe holds: writing them blocks on a server that does
+/// not read.
+#[cfg(unix)]
+fn large_arguments() -> Value {
+    json!({ "text": "x".repeat(4 * 1024 * 1024) })
+}
+
+/// Writing a large request to a server that never reads it is cut by a Stop, and by
+/// the call's deadline, not left blocked.
+#[cfg(unix)]
+#[test]
+fn a_server_that_never_reads_a_large_request_is_cut_by_stop_and_by_deadline() {
+    let (launcher, _) = plain_launcher();
+    let mut hub = Hub::new(vec![stdio_spec("deaf", DEAF_STDIO)], Timeouts::default())
+        .with_launcher(launcher.clone());
+    let begun = Instant::now();
+    let stop = stop_after(Duration::from_millis(300));
+    let error = hub.call("deaf", "t", large_arguments(), &stop).unwrap_err();
+    assert_eq!(error, format!("MCP server deaf: {INTERRUPTED}"));
+    assert!(begun.elapsed() < STOPPED_WITHIN, "{:?}", begun.elapsed());
+
+    let timeouts = Timeouts {
+        execution: Duration::from_millis(300),
+        ..Timeouts::default()
+    };
+    let mut hub = Hub::new(vec![stdio_spec("deaf", DEAF_STDIO)], timeouts).with_launcher(launcher);
+    let begun = Instant::now();
+    let error = hub
+        .call("deaf", "t", large_arguments(), &|| false)
+        .unwrap_err();
+    assert!(error.contains("pas de réponse en 0 s"), "{error}");
+    assert!(begun.elapsed() < STOPPED_WITHIN, "{:?}", begun.elapsed());
+}
+
+/// A server that floods notifications while it works on a call: neither the Stop
+/// nor the deadline is put off by them.
+#[cfg(unix)]
+#[test]
+fn a_notification_flood_defeats_neither_stop_nor_deadline() {
+    let flood = FAKE_STDIO.replace(
+        "*'\"name\":\"hang\"'*) continue ;;",
+        "*'\"name\":\"hang\"'*) while :; do printf '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\\n'; done ;;",
+    );
+    let (launcher, _) = plain_launcher();
+    let mut hub = Hub::new(vec![stdio_spec("flood", &flood)], Timeouts::default())
+        .with_launcher(launcher.clone());
+    hub.tools(None, &|| false).unwrap();
+    let begun = Instant::now();
+    let stop = stop_after(Duration::from_millis(300));
+    let error = hub.call("flood", "hang", json!({}), &stop).unwrap_err();
+    assert_eq!(error, format!("MCP server flood: {INTERRUPTED}"));
+    assert!(begun.elapsed() < STOPPED_WITHIN, "{:?}", begun.elapsed());
+
+    let timeouts = Timeouts {
+        execution: Duration::from_millis(300),
+        ..Timeouts::default()
+    };
+    let mut hub = Hub::new(vec![stdio_spec("flood", &flood)], timeouts).with_launcher(launcher);
+    hub.tools(None, &|| false).unwrap();
+    let begun = Instant::now();
+    let error = hub.call("flood", "hang", json!({}), &|| false).unwrap_err();
+    assert!(error.contains("pas de réponse en 0 s"), "{error}");
+    assert!(begun.elapsed() < STOPPED_WITHIN, "{:?}", begun.elapsed());
+}
+
+/// An SSE server that pings during a call, then accepts termorcharness's answer to the
+/// ping without ever answering it: the Stop still ends the call at once.
+#[test]
+fn a_stop_ends_a_call_whose_ping_answer_the_sse_server_holds() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut events, mut held) = (None, Vec::new());
+        for mut socket in accept(listener, None) {
+            let (line, _, body) = read_request(&mut socket);
+            if line.starts_with("GET /sse") {
+                send(&mut socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+                chunk(&mut socket, "event: endpoint\ndata: /message\n\n");
+                events = Some(socket);
+                continue;
+            }
+            // The answer to the ping: accepted, never answered.
+            if body.get("id") == Some(&json!("p1")) {
+                held.push(socket);
+                continue;
+            }
+            send(
+                &mut socket,
+                "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n",
+            );
+            let reply = match (body.get("method").and_then(Value::as_str), body.get("id")) {
+                (Some("tools/call"), Some(_)) => {
+                    json!({ "jsonrpc": "2.0", "id": "p1", "method": "ping" })
+                }
+                (Some(method), Some(id)) => result(id, method),
+                _ => continue,
+            };
+            chunk(
+                events.as_mut().unwrap(),
+                &format!("event: message\ndata: {reply}\n\n"),
+            );
+        }
+    });
+    let spec = ServerSpec::parse(&format!("sse=sse:http://127.0.0.1:{port}/sse")).unwrap();
+    let mut hub = Hub::new(vec![spec], Timeouts::default());
+    hub.tools(None, &|| false).unwrap();
+    let begun = Instant::now();
+    let stop = stop_after(Duration::from_millis(300));
+    let error = hub.call("sse", "t", json!({}), &stop).unwrap_err();
+    assert_eq!(error, format!("MCP server sse: {INTERRUPTED}"));
+    assert!(begun.elapsed() < STOPPED_WITHIN, "{:?}", begun.elapsed());
+}
+
+/// A streamable HTTP server that answers a call with an event stream that keeps
+/// sending, and never the answer: the call's deadline still ends it.
+#[test]
+fn steady_output_does_not_extend_the_deadline_of_a_call() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut socket in accept(listener, None) {
+            let (_, _, body) = read_request(&mut socket);
+            let method = body["method"].as_str().unwrap_or("").to_string();
+            match body.get("id") {
+                Some(_) if method == "tools/call" => {
+                    std::thread::spawn(move || {
+                        send(&mut socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+                        loop {
+                            chunk(&mut socket, "event: message\ndata: {}\n\n");
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    });
+                }
+                None => send(
+                    &mut socket,
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n",
+                ),
+                Some(id) => {
+                    let reply = result(id, &method).to_string();
+                    send(&mut socket, &format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()));
+                }
+            }
+        }
+    });
+    let timeouts = Timeouts {
+        execution: Duration::from_millis(300),
+        ..Timeouts::default()
+    };
+    let mut hub = Hub::new(vec![spec_http(port)], timeouts);
+    hub.tools(None, &|| false).unwrap();
+    let begun = Instant::now();
+    let error = hub.call("db", "query", json!({}), &|| false).unwrap_err();
+    assert!(error.contains("pas de réponse en 0 s"), "{error}");
+    assert!(begun.elapsed() < STOPPED_WITHIN, "{:?}", begun.elapsed());
+}
+
 /// A Stop while a stdio tool call hangs (its bound is 12 h): the call ends at once
 /// with the interrupted error, never replayed; the next call reaches a new process,
 /// which is no restart.
@@ -601,7 +801,7 @@ fn a_stop_ends_a_hung_stdio_call_at_once_and_the_next_call_reconnects() {
         .unwrap_err();
     let took = begun.elapsed();
     assert_eq!(error, format!("MCP server fake: {INTERRUPTED}"));
-    assert!(took < Duration::from_millis(900), "{took:?}");
+    assert!(took < STOPPED_WITHIN, "{took:?}");
     let called = hub.call("fake", "echo", json!({}), &|| false).unwrap();
     assert_eq!(called["content"][0]["text"], "echoed");
     assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -625,23 +825,23 @@ fn a_stop_ends_a_listing_while_the_server_starts() {
         .tools(None, &stop_after(Duration::from_millis(300)))
         .unwrap_err();
     assert_eq!(error, format!("MCP server fake: {INTERRUPTED}"));
-    assert!(begun.elapsed() < Duration::from_millis(900));
+    assert!(begun.elapsed() < STOPPED_WITHIN, "{:?}", begun.elapsed());
     assert!(hub.take_events().is_empty());
 }
 
-/// The same Stop on a streamable HTTP call the server holds: its socket is closed
-/// and the call ends at once.
+/// The same Stop on a streamable HTTP call the server holds: the call ends at once,
+/// and the server sees its connection closed, so no answer can come late.
 #[test]
-fn a_stop_ends_a_held_http_call_at_once() {
+fn a_stop_ends_a_held_http_call_at_once_and_closes_its_socket() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    let (held_tx, held) = std::sync::mpsc::channel::<Conn>();
     std::thread::spawn(move || {
-        let mut held = Vec::new();
         for mut socket in accept(listener, None) {
             let (_, _, body) = read_request(&mut socket);
             let method = body["method"].as_str().unwrap_or("").to_string();
             match body.get("id") {
-                _ if method == "tools/call" => held.push(socket),
+                _ if method == "tools/call" => held_tx.send(socket).unwrap(),
                 None => send(
                     &mut socket,
                     "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n",
@@ -665,7 +865,17 @@ fn a_stop_ends_a_held_http_call_at_once() {
         )
         .unwrap_err();
     assert_eq!(error, format!("MCP server db: {INTERRUPTED}"));
-    assert!(begun.elapsed() < Duration::from_millis(900));
+    assert!(begun.elapsed() < STOPPED_WITHIN, "{:?}", begun.elapsed());
+    // The server reads the end of its connection: the client closed it.
+    let mut socket = held.recv_timeout(Duration::from_secs(1)).unwrap();
+    let (read_tx, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = read_tx.send(socket.read(&mut [0u8; 64]).map_err(|e| e.kind()));
+    });
+    let got = read
+        .recv_timeout(Duration::from_secs(2))
+        .expect("socket left open");
+    assert!(matches!(got, Ok(0) | Err(_)), "{got:?}");
     hub.tools(None, &|| false).unwrap();
 }
 
@@ -841,6 +1051,31 @@ fn a_server_is_stopped_by_its_stdin_then_sigterm_then_sigkill() {
     assert!(
         took >= CLOSE_GRACE && took < CLOSE_GRACE + FORCE_KILL_AFTER,
         "{took:?}"
+    );
+
+    // A server that exits on its own and leaves a child working: the child gets the
+    // same sequence, SIGTERM after the grace, then SIGKILL.
+    let pid = dir.join("child.pid");
+    let child = format!(
+        "(trap 'echo term >> SAID' TERM; while :; do sleep 0.05; done) & echo $! > '{}'; exit 0",
+        pid.display()
+    );
+    let (said, took) = stop("orphan", &child);
+    assert_eq!(said, "term\n");
+    assert!(took >= CLOSE_GRACE + FORCE_KILL_AFTER, "{took:?}");
+    let child: i32 = std::fs::read_to_string(&pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    // SAFETY: signal 0 only checks that the process exists.
+    while unsafe { libc::kill(child, 0) } == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        Instant::now() < deadline,
+        "the server's child {child} outlived it"
     );
 
     let (said, took) = stop("kill", "trap '' TERM; while :; do sleep 0.05; done");

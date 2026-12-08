@@ -16,7 +16,7 @@ mod stdio;
 mod supervise;
 mod tls;
 
-use http::{next_event, request, Response, Url};
+use http::{next_event, request, Hangup, Response, Url};
 pub use rustls::pki_types::CertificateDer;
 use serde_json::{json, Value};
 pub use spec::{valid_name, ServerSpec, TransportKind};
@@ -69,8 +69,12 @@ pub type Stop<'a> = &'a dyn Fn() -> bool;
 pub const INTERRUPTED: &str =
     "appel interrompu par l'arrêt demandé (ni délai dépassé, ni panne du serveur), non rejoué";
 
-/// How often a wait looks at its [`Stop`].
+/// How often a wait looks at its [`Stop`] and its deadline, whatever arrives.
 const STOP_POLL: Duration = Duration::from_millis(50);
+
+/// Longest wait for termorcharness's own answer to a server's request (an SSE
+/// `ping`), within the phase it comes in.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Transport failure: the connection is dropped and reopened on next use.
 /// Server errors (JSON-RPC `error`) keep the connection.
@@ -99,61 +103,94 @@ fn transport(error: impl std::fmt::Display) -> Failure {
     Failure::Transport(error.to_string())
 }
 
+/// One phase's wait (startup, catalog, a call): an absolute deadline and the caller's
+/// stop, looked at on every pass of every wait of the phase (connecting, writing,
+/// reading), whatever arrived. Progress from the server never moves the deadline.
+#[derive(Clone, Copy)]
+struct Wait<'a> {
+    deadline: Instant,
+    /// The phase's whole bound, for the message once it passed.
+    timeout: Duration,
+    stop: Stop<'a>,
+}
+
+impl<'a> Wait<'a> {
+    fn new(timeout: Duration, stop: Stop<'a>) -> Self {
+        Self {
+            deadline: Instant::now() + timeout,
+            timeout,
+            stop,
+        }
+    }
+
+    /// A wait of its own inside this one: `limit` at most, never past this deadline.
+    fn within(self, limit: Duration) -> Self {
+        let inner = Self::new(limit, self.stop);
+        match inner.deadline < self.deadline {
+            true => inner,
+            false => self,
+        }
+    }
+
+    /// What is left of the phase, or why it is over.
+    fn left(&self) -> Result<Duration, Failure> {
+        if (self.stop)() {
+            return Err(Failure::Interrupted);
+        }
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(transport(format!(
+                "pas de réponse en {} s",
+                self.timeout.as_secs()
+            )));
+        }
+        Ok(left)
+    }
+
+    /// The next value of `receiver`; `None` once its sender is gone.
+    fn next<T>(&self, receiver: &Receiver<T>) -> Result<Option<T>, Failure> {
+        loop {
+            let left = self.left()?;
+            match receiver.recv_timeout(left.min(STOP_POLL)) {
+                Ok(value) => return Ok(Some(value)),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            }
+        }
+    }
+}
+
 trait Transport: Send {
-    /// Sends one JSON-RPC message; with `id`, waits for its response, until `stop`.
+    /// Sends one JSON-RPC message; with `id`, waits for its response, within `wait`.
     fn send(
         &mut self,
         message: &Value,
         id: Option<u64>,
-        timeout: Duration,
-        stop: Stop,
+        wait: Wait,
     ) -> Result<Option<Value>, Failure>;
 }
 
-/// The socket of an HTTP exchange run on its own thread ([`off_thread`]): closing it
-/// ends that thread's wait at once, before or after the socket is opened.
-#[derive(Clone, Default)]
-struct Hangup(std::sync::Arc<std::sync::Mutex<(bool, Option<std::net::TcpStream>)>>);
-
-impl Hangup {
-    fn opened(&self, socket: &std::net::TcpStream) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        match state.0 {
-            true => drop(socket.shutdown(std::net::Shutdown::Both)),
-            false => state.1 = socket.try_clone().ok(),
-        }
-    }
-
-    fn close(&self) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        state.0 = true;
-        if let Some(socket) = state.1.take() {
-            let _ = socket.shutdown(std::net::Shutdown::Both);
-        }
-    }
-}
-
-/// Runs one HTTP exchange on a thread of its own while `stop` is looked at: a stop
-/// closes its socket, so the thread ends and its answer, if any, is never read.
+/// Runs one HTTP exchange on a thread of its own, the caller looking at `wait`: once
+/// stopped or past the deadline, its socket is closed, so the thread ends and its
+/// answer, if any, is never read. `work` gets what is left of the phase, which bounds
+/// each of its reads and writes too.
 fn off_thread<T: Send + 'static>(
-    stop: Stop,
-    work: impl FnOnce(&Hangup) -> Result<T, Failure> + Send + 'static,
+    wait: Wait,
+    work: impl FnOnce(&Hangup, Duration) -> Result<T, Failure> + Send + 'static,
 ) -> Result<T, Failure> {
+    let left = wait.left()?;
     let hangup = Hangup::default();
     let (done, result) = mpsc::channel();
     let socket = hangup.clone();
     std::thread::spawn(move || {
-        let _ = done.send(work(&socket));
+        let _ = done.send(work(&socket, left));
     });
-    loop {
-        match result.recv_timeout(STOP_POLL) {
-            Ok(result) => return result,
-            Err(RecvTimeoutError::Disconnected) => return Err(transport("échange HTTP perdu")),
-            Err(RecvTimeoutError::Timeout) if stop() => {
-                hangup.close();
-                return Err(Failure::Interrupted);
-            }
-            Err(RecvTimeoutError::Timeout) => {}
+    match wait.next(&result) {
+        Ok(Some(result)) => result,
+        Ok(None) => Err(transport("échange HTTP perdu")),
+        Err(over) => {
+            hangup.close();
+            Err(over)
         }
     }
 }
@@ -172,16 +209,8 @@ fn json_post(
     ];
     headers.extend_from_slice(extra);
     let body = serde_json::to_vec(message).map_err(transport)?;
-    let response = request(
-        url,
-        "POST",
-        &headers,
-        Some(&body),
-        timeout,
-        tls,
-        &|socket| hangup.opened(socket),
-    )
-    .map_err(transport)?;
+    let response =
+        request(url, "POST", &headers, Some(&body), timeout, tls, hangup).map_err(transport)?;
     if !(200..300).contains(&response.status) {
         let status = response.status;
         let text = response.text(2000).unwrap_or_default();
@@ -202,31 +231,19 @@ fn response_to(value: Value, id: u64) -> Option<Value> {
 }
 
 /// Waits for the response to `id` among the messages of `inbox`, answering the
-/// server's own requests (`ping`…) with `answer`: the server waits for them.
+/// server's own requests (`ping`…) with `answer`: the server waits for them. Stop and
+/// deadline are looked at before each message, so a flood of notifications defeats
+/// neither.
 fn await_reply(
     inbox: &Receiver<Value>,
     id: u64,
-    timeout: Duration,
-    stop: Stop,
-    mut answer: impl FnMut(&Value) -> Result<(), Failure>,
+    wait: Wait,
+    mut answer: impl FnMut(&Value, Wait) -> Result<(), Failure>,
 ) -> Result<Value, Failure> {
-    let deadline = Instant::now() + timeout;
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let incoming = match inbox.recv_timeout(left.min(STOP_POLL)) {
-            Ok(value) => value,
-            Err(RecvTimeoutError::Timeout) if stop() => return Err(Failure::Interrupted),
-            Err(RecvTimeoutError::Timeout) if !left.is_zero() => continue,
-            Err(RecvTimeoutError::Timeout) => {
-                return Err(transport(format!(
-                    "pas de réponse en {} s",
-                    timeout.as_secs()
-                )))
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err(transport("flux fermé par le serveur"))
-            }
-        };
+        let incoming = wait
+            .next(inbox)?
+            .ok_or_else(|| transport("flux fermé par le serveur"))?;
         if let Some(response) = response_to(incoming.clone(), id) {
             return Ok(response);
         }
@@ -236,7 +253,7 @@ fn await_reply(
                 _ => json!({ "jsonrpc": "2.0", "id": request_id,
                              "error": { "code": -32601, "message": "not supported by termorcharness" } }),
             };
-            answer(&reply)?;
+            answer(&reply, wait)?;
         }
     }
 }
@@ -259,21 +276,18 @@ fn header_refs(headers: &[(String, String)]) -> Vec<(&str, &str)> {
 }
 
 impl Sse {
+    /// Opens the event stream and waits for its endpoint, within the startup `wait`.
     fn connect(
         url: &Url,
-        timeout: Duration,
         tls: Tls,
         headers: Vec<(String, String)>,
-        stop: Stop,
+        wait: Wait,
     ) -> Result<Self, Failure> {
         let (get, get_tls, get_headers) = (url.clone(), tls.clone(), headers.clone());
-        let response = off_thread(stop, move |hangup| {
+        let response = off_thread(wait, move |hangup, left| {
             let mut sent = vec![("Accept", "text/event-stream")];
             sent.extend(header_refs(&get_headers));
-            request(&get, "GET", &sent, None, timeout, &get_tls, &|socket| {
-                hangup.opened(socket)
-            })
-            .map_err(transport)
+            request(&get, "GET", &sent, None, left, &get_tls, hangup).map_err(transport)
         })?;
         if response.status != 200 || !response.is_event_stream() {
             let status = response.status;
@@ -305,20 +319,14 @@ impl Sse {
                 }
             }
         });
-        let deadline = Instant::now() + timeout;
-        let endpoint = loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match endpoint_rx.recv_timeout(left.min(STOP_POLL)) {
-                Ok(endpoint) => break endpoint,
-                Err(RecvTimeoutError::Timeout) if stop() => {
-                    let _ = socket.shutdown(std::net::Shutdown::Both);
-                    return Err(Failure::Interrupted);
-                }
-                Err(RecvTimeoutError::Timeout) if !left.is_zero() => {}
-                Err(_) => {
-                    let _ = socket.shutdown(std::net::Shutdown::Both);
-                    return Err(transport("le serveur SSE n'a pas annoncé d'endpoint"));
-                }
+        let endpoint = match wait.next(&endpoint_rx) {
+            Ok(Some(endpoint)) => endpoint,
+            failed => {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+                return Err(match failed {
+                    Err(Failure::Interrupted) => Failure::Interrupted,
+                    _ => transport("le serveur SSE n'a pas annoncé d'endpoint"),
+                });
             }
         };
         Ok(Self {
@@ -329,6 +337,22 @@ impl Sse {
             headers,
         })
     }
+
+    /// Posts one message to the endpoint, within `wait`.
+    fn post(&self, message: &Value, wait: Wait) -> Result<(), Failure> {
+        let (endpoint, tls, headers) = (
+            self.endpoint.clone(),
+            self.tls.clone(),
+            self.headers.clone(),
+        );
+        let posted = message.clone();
+        off_thread(wait, move |hangup, left| {
+            let headers = header_refs(&headers);
+            let response = json_post(&endpoint, &posted, &headers, left, &tls, hangup)?;
+            let _ = response.text(64 * 1024);
+            Ok(())
+        })
+    }
 }
 
 impl Transport for Sse {
@@ -336,32 +360,17 @@ impl Transport for Sse {
         &mut self,
         message: &Value,
         id: Option<u64>,
-        timeout: Duration,
-        stop: Stop,
+        wait: Wait,
     ) -> Result<Option<Value>, Failure> {
-        let (endpoint, tls, headers) = (
-            self.endpoint.clone(),
-            self.tls.clone(),
-            self.headers.clone(),
-        );
-        let posted = message.clone();
-        off_thread(stop, move |hangup| {
-            let headers = header_refs(&headers);
-            let response = json_post(&endpoint, &posted, &headers, timeout, &tls, hangup)?;
-            let _ = response.text(64 * 1024);
-            Ok(())
-        })?;
+        self.post(message, wait)?;
         let Some(id) = id else { return Ok(None) };
-        let headers = header_refs(&self.headers);
-        let (endpoint, tls) = (&self.endpoint, &self.tls);
-        // A ping's answer is short: posted here, not stopped half way.
-        await_reply(&self.inbox, id, timeout, stop, |reply| {
-            json_post(endpoint, reply, &headers, timeout, tls, &Hangup::default())?
-                .text(64 * 1024)
-                .map(drop)
-                .map_err(transport)
-        })
-        .map(Some)
+        let inbox = std::mem::replace(&mut self.inbox, mpsc::channel().1);
+        // Our answer to a `ping` goes through the same path, with its own short bound.
+        let reply = await_reply(&inbox, id, wait, |reply, wait| {
+            self.post(reply, wait.within(REPLY_TIMEOUT))
+        });
+        self.inbox = inbox;
+        reply.map(Some)
     }
 }
 
@@ -384,17 +393,16 @@ impl Transport for Streamable {
         &mut self,
         message: &Value,
         id: Option<u64>,
-        timeout: Duration,
-        stop: Stop,
+        wait: Wait,
     ) -> Result<Option<Value>, Failure> {
         let (url, tls, headers) = (self.url.clone(), self.tls.clone(), self.headers.clone());
         let (session, posted) = (self.session.clone(), message.clone());
-        let (session, reply) = off_thread(stop, move |hangup| {
+        let (session, reply) = off_thread(wait, move |hangup, left| {
             let mut extra = header_refs(&headers);
             if let Some(session) = session.as_deref() {
                 extra.push(("Mcp-Session-Id", session));
             }
-            let response = json_post(&url, &posted, &extra, timeout, &tls, hangup)?;
+            let response = json_post(&url, &posted, &extra, left, &tls, hangup)?;
             let session = response.header("mcp-session-id").map(str::to_string);
             Ok((session, answer(response, id)))
         })?;
@@ -446,8 +454,8 @@ impl Client {
         }
     }
 
-    /// The MCP handshake over a transport just opened, within `startup`.
-    fn handshake(&mut self, startup: Duration, stop: Stop) -> Result<(), Failure> {
+    /// The MCP handshake over a transport just opened, within the startup `wait`.
+    fn handshake(&mut self, wait: Wait) -> Result<(), Failure> {
         self.request(
             "initialize",
             json!({
@@ -455,27 +463,20 @@ impl Client {
                 "capabilities": {},
                 "clientInfo": { "name": "termorcharness", "version": env!("CARGO_PKG_VERSION") },
             }),
-            startup,
-            stop,
+            wait,
         )?;
         let notification = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-        self.transport.send(&notification, None, startup, stop)?;
+        self.transport.send(&notification, None, wait)?;
         Ok(())
     }
 
-    fn request(
-        &mut self,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-        stop: Stop,
-    ) -> Result<Value, Failure> {
+    fn request(&mut self, method: &str, params: Value, wait: Wait) -> Result<Value, Failure> {
         self.next_id += 1;
         let id = self.next_id;
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let reply = self
             .transport
-            .send(&message, Some(id), timeout, stop)?
+            .send(&message, Some(id), wait)?
             .ok_or_else(|| transport("aucune réponse"))?;
         if let Some(error) = reply.get("error") {
             let text = error
@@ -487,8 +488,8 @@ impl Client {
         Ok(reply.get("result").cloned().unwrap_or(Value::Null))
     }
 
-    /// Every page of `tools/list`, each within `catalog`.
-    fn list_tools(&mut self, catalog: Duration, stop: Stop) -> Result<Vec<Value>, Failure> {
+    /// Every page of `tools/list`, all within the catalog `wait`.
+    fn list_tools(&mut self, wait: Wait) -> Result<Vec<Value>, Failure> {
         let mut tools = Vec::new();
         let mut read_only = BTreeSet::new();
         let mut cursor: Option<String> = None;
@@ -497,7 +498,7 @@ impl Client {
                 Some(cursor) => json!({ "cursor": cursor }),
                 None => json!({}),
             };
-            let page = self.request("tools/list", params, catalog, stop)?;
+            let page = self.request("tools/list", params, wait)?;
             if let Some(items) = page.get("tools").and_then(Value::as_array) {
                 read_only.extend(
                     items
@@ -587,15 +588,14 @@ impl Hub {
         events
     }
 
-    fn open(&self, spec: &ServerSpec, stop: Stop) -> Result<Box<dyn Transport>, Failure> {
+    fn open(&self, spec: &ServerSpec, wait: Wait) -> Result<Box<dyn Transport>, Failure> {
         let url = || Url::parse(spec.url.as_deref().unwrap_or_default()).map_err(transport);
         Ok(match spec.transport {
             TransportKind::Sse => Box::new(Sse::connect(
                 &url()?,
-                self.timeouts.startup,
                 self.tls.clone(),
                 spec.headers.clone(),
-                stop,
+                wait,
             )?),
             TransportKind::StreamableHttp => Box::new(Streamable {
                 url: url()?,
@@ -613,24 +613,26 @@ impl Hub {
         })
     }
 
-    /// Opens a connection; a stdio server is started again after a failure of
-    /// its handshake, within its restarts. A launch error is not retried, nor a
-    /// handshake the caller stopped.
+    /// Opens a connection, opening and handshake within one startup deadline; a stdio
+    /// server is started again after a failure of its handshake, within its restarts.
+    /// A launch error is not retried, nor a start the caller stopped.
     fn connect(&mut self, spec: &ServerSpec, stop: Stop) -> Result<Client, String> {
         let name = spec.name.as_str();
         let error = |failure: Failure| format!("MCP server {name}: {}", failure.message());
         if spec.transport != TransportKind::Stdio {
-            let mut client = Client::new(self.open(spec, stop).map_err(error)?);
-            return match client.handshake(self.timeouts.startup, stop) {
+            let wait = Wait::new(self.timeouts.startup, stop);
+            let mut client = Client::new(self.open(spec, wait).map_err(error)?);
+            return match client.handshake(wait) {
                 Ok(()) => Ok(client),
                 Err(failure) => Err(error(failure)),
             };
         }
         loop {
             self.supervisor.before_launch(name)?;
-            let mut client = Client::new(self.open(spec, stop).map_err(error)?);
+            let wait = Wait::new(self.timeouts.startup, stop);
+            let mut client = Client::new(self.open(spec, wait).map_err(error)?);
             self.supervisor.launched(name);
-            match client.handshake(self.timeouts.startup, stop) {
+            match client.handshake(wait) {
                 Ok(()) => return Ok(client),
                 Err(Failure::Interrupted) => return Err(self.interrupted(name, client)),
                 Err(failure) => self.supervisor.failed(name, &failure.message())?,
@@ -639,12 +641,12 @@ impl Hub {
     }
 
     /// The caller stopped a wait on `client`: the request may still run on the
-    /// server, so the connection is never read again. Stopping a stdio process takes
-    /// up to [`stdio::CLOSE_GRACE`] and [`stdio::FORCE_KILL_AFTER`]: done aside, so the
-    /// caller is not held. The next call opens a new connection, which is no restart.
+    /// server, so the connection is never read again. It is stopped aside
+    /// ([`stop_aside`]), so the caller is not held. The next call opens a new
+    /// connection, which is no restart.
     fn interrupted(&mut self, name: &str, client: Client) -> String {
         self.supervisor.interrupted(name);
-        std::thread::spawn(move || drop(client));
+        stop_aside(client);
         format!("MCP server {name}: {INTERRUPTED}")
     }
 
@@ -698,9 +700,12 @@ impl Hub {
                 Err(self.interrupted(name, client))
             }
             Err(failure) => {
-                // Dropping the client stops a stdio process; never retried here,
-                // since a tool call may not be safe to repeat.
-                self.clients.remove(name);
+                // Dropping the client stops a stdio process, aside so that the error
+                // comes at its deadline; never retried here, since a tool call may not
+                // be safe to repeat.
+                if let Some(client) = self.clients.remove(name) {
+                    stop_aside(client);
+                }
                 let message = failure.message();
                 if spec.transport == TransportKind::Stdio {
                     return Err(match self.supervisor.failed(name, &message) {
@@ -726,12 +731,12 @@ impl Hub {
         let mut listing = serde_json::Map::new();
         for name in names {
             let catalog = self.timeouts.catalog;
-            let entry =
-                match self.with_client(&name, stop, |client| client.list_tools(catalog, stop)) {
-                    Ok(tools) => self.masked(&name, Value::Array(tools)),
-                    Err(error) if server.is_some() || stop() => return Err(error),
-                    Err(error) => json!({ "error": error }),
-                };
+            let listed = |client: &mut Client| client.list_tools(Wait::new(catalog, stop));
+            let entry = match self.with_client(&name, stop, listed) {
+                Ok(tools) => self.masked(&name, Value::Array(tools)),
+                Err(error) if server.is_some() || stop() => return Err(error),
+                Err(error) => json!({ "error": error }),
+            };
             listing.insert(name, entry);
         }
         Ok(Value::Object(listing))
@@ -739,21 +744,28 @@ impl Hub {
 
     /// Whether `server` listed `tool` with `annotations.readOnlyHint: true` on its
     /// current connection, listing its tools first if this connection has not. A server
-    /// out of reach, or a tool it did not mark, is not read-only.
-    pub fn read_only(&mut self, server: &str, tool: &str, stop: Stop) -> bool {
+    /// out of reach, or a tool it did not mark, is not read-only. Stopped (`stop`) while
+    /// it asks, the [`INTERRUPTED`] error: the caller ends there, never as if the tool
+    /// were not read-only.
+    pub fn read_only(&mut self, server: &str, tool: &str, stop: Stop) -> Result<bool, String> {
         let catalog = self.timeouts.catalog;
         let listed = |client: &mut Client| match &client.read_only {
             Some(names) => Ok(names.contains(tool)),
             None => client
-                .list_tools(catalog, stop)
+                .list_tools(Wait::new(catalog, stop))
                 .map(|_| client.read_only.as_ref().is_some_and(|n| n.contains(tool))),
         };
-        self.with_client(server, stop, listed).unwrap_or(false)
+        match self.with_client(server, stop, listed) {
+            Ok(read_only) => Ok(read_only),
+            Err(error) if stop() => Err(error),
+            Err(_) => Ok(false),
+        }
     }
 
     /// The MCP `tools/call` result as the server sent it (`content`, `isError`…), the
     /// server's secrets masked in it: a result with `isError` may echo a header.
-    /// Stopped (`stop`), it ends with [`INTERRUPTED`] and is never replayed.
+    /// The whole call, writing included, has one execution deadline. Stopped
+    /// (`stop`), it ends with [`INTERRUPTED`] and is never replayed.
     pub fn call(
         &mut self,
         server: &str,
@@ -764,7 +776,7 @@ impl Hub {
         let params = json!({ "name": tool, "arguments": arguments });
         let execution = self.timeouts.execution;
         self.with_client(server, stop, |client| {
-            client.request("tools/call", params, execution, stop)
+            client.request("tools/call", params, Wait::new(execution, stop))
         })
         .map(|result| self.masked(server, result))
     }
@@ -774,6 +786,36 @@ impl Hub {
             masks.value(&mut value);
         }
         value
+    }
+}
+
+/// Connections dropped aside after a stop ([`stop_aside`]), each a thread that ends
+/// once its server is stopped.
+static CLEANUPS: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Drops `client` on a thread of its own (a stdio process stopped with its whole
+/// sequence, up to 4 s), kept in [`CLEANUPS`] so that the daemon finishes it before it
+/// exits ([`finish_cleanups`]).
+fn stop_aside(client: Client) {
+    let mut pending = CLEANUPS.lock().unwrap_or_else(|e| e.into_inner());
+    pending.retain(|cleanup| !cleanup.is_finished());
+    pending.push(std::thread::spawn(move || drop(client)));
+}
+
+/// Waits, `limit` at most, for the connections stopped aside to be gone: for a
+/// process about to exit, which would otherwise leave a stdio server that ignores
+/// the end of its input, and what it started, running. How many are left.
+pub fn finish_cleanups(limit: Duration) -> usize {
+    let deadline = Instant::now() + limit;
+    loop {
+        let mut pending = CLEANUPS.lock().unwrap_or_else(|e| e.into_inner());
+        pending.retain(|cleanup| !cleanup.is_finished());
+        if pending.is_empty() || Instant::now() >= deadline {
+            return pending.len();
+        }
+        drop(pending);
+        std::thread::sleep(STOP_POLL);
     }
 }
 

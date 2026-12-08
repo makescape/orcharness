@@ -3,8 +3,9 @@
 //! `http://` and `https://` (TLS in [`crate::tls`]).
 use crate::tls::Tls;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Url {
@@ -135,9 +136,50 @@ impl Response {
 trait Stream: Read + Write + Send {}
 impl<T: Read + Write + Send> Stream for T {}
 
-/// One request on a new connection. `timeout` bounds connecting, the TLS
-/// handshake, writing and each read; an event stream clears the read timeout itself.
-/// `opened` gets the socket as soon as it is connected, so that a caller can close it.
+/// Longest wait to resolve a host and to connect to one of its addresses, whatever
+/// the phase's bound (12 h for a call): a host out of reach fails, and an exchange
+/// whose caller left ends, within it.
+const CONNECT_LIMIT: Duration = Duration::from_secs(30);
+/// How often a resolution or a connection in progress looks whether it was abandoned.
+const POLL: Duration = Duration::from_millis(50);
+const CONNECT_SLICE: Duration = Duration::from_secs(1);
+
+/// The socket of an exchange its caller may leave (a stop, the phase's deadline):
+/// closing it ends a read or write blocked on it at once, and an exchange not
+/// connected yet tries no further address.
+#[derive(Clone, Default)]
+pub struct Hangup(Arc<Mutex<(bool, Option<TcpStream>)>>);
+
+impl Hangup {
+    fn opened(&self, socket: &TcpStream) -> io::Result<()> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 {
+            let _ = socket.shutdown(Shutdown::Both);
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "échange abandonné",
+            ));
+        }
+        state.1 = socket.try_clone().ok();
+        Ok(())
+    }
+
+    pub fn close(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 = true;
+        if let Some(socket) = state.1.take() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+
+    pub fn closed(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+}
+
+/// One request on a new connection. `timeout` bounds the TLS handshake, writing and
+/// each read, and connecting within [`CONNECT_LIMIT`]; an event stream clears the read
+/// timeout itself. The caller bounds the whole exchange by closing `hangup`.
 pub fn request(
     url: &Url,
     method: &str,
@@ -145,10 +187,10 @@ pub fn request(
     body: Option<&[u8]>,
     timeout: Duration,
     tls: &Tls,
-    opened: &dyn Fn(&TcpStream),
+    hangup: &Hangup,
 ) -> io::Result<Response> {
-    let socket = connect(url, timeout)?;
-    opened(&socket);
+    let socket = connect(url, timeout.min(CONNECT_LIMIT), hangup)?;
+    hangup.opened(&socket)?;
     socket.set_read_timeout(Some(timeout))?;
     socket.set_write_timeout(Some(timeout))?;
     let mut stream: Box<dyn Stream> = if url.secure {
@@ -225,12 +267,58 @@ pub fn request(
     })
 }
 
-fn connect(url: &Url, timeout: Duration) -> io::Result<TcpStream> {
+/// Resolves and connects within `limit` in all, trying no further address once the
+/// exchange is abandoned (`hangup`).
+fn connect(url: &Url, limit: Duration, hangup: &Hangup) -> io::Result<TcpStream> {
+    let deadline = Instant::now() + limit;
+    let abandoned = || io::Error::new(io::ErrorKind::Interrupted, "échange abandonné");
+    let late = || {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{} : injoignable", url.host),
+        )
+    };
+    // The system resolver cannot be cancelled: it runs on its own thread, left to
+    // end within its own timeouts once nobody waits for it.
+    let (found, addresses) = mpsc::channel();
+    let target = (url.host.clone(), url.port);
+    std::thread::spawn(move || {
+        let _ = found.send(target.to_socket_addrs().map(Vec::from_iter));
+    });
+    let addresses = loop {
+        if hangup.closed() {
+            return Err(abandoned());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(late());
+        }
+        match addresses.recv_timeout(left.min(POLL)) {
+            Ok(addresses) => break addresses?,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(late()),
+        }
+    };
     let mut last = None;
-    for address in (url.host.as_str(), url.port).to_socket_addrs()? {
-        match TcpStream::connect_timeout(&address, timeout) {
-            Ok(socket) => return Ok(socket),
-            Err(error) => last = Some(error),
+    for address in addresses {
+        // In slices, an attempt that times out starting again, so that an abandoned
+        // exchange stops connecting within one slice.
+        loop {
+            if hangup.closed() {
+                return Err(abandoned());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(last.unwrap_or_else(late));
+            }
+            match TcpStream::connect_timeout(&address, left.min(CONNECT_SLICE)) {
+                Ok(socket) => return Ok(socket),
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => last = Some(error),
+                Err(error) => {
+                    last = Some(error);
+                    break;
+                }
+            }
         }
     }
     Err(last.unwrap_or_else(|| {

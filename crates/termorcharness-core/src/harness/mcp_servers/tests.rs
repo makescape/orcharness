@@ -782,11 +782,11 @@ fn a_tool_is_read_only_only_when_its_server_lists_it_so() {
     let entry = Entry::parse("ro", &json!({ "url": url })).unwrap();
     let values = std::collections::HashMap::new();
     let mut hub = Hub::new(vec![entry.resolve(&values).unwrap()], Timeouts::default());
-    assert!(hub.read_only("ro", "reads", &|| false));
+    assert!(hub.read_only("ro", "reads", &|| false).unwrap());
     for tool in ["writes", "claims", "absent"] {
-        assert!(!hub.read_only("ro", tool, &|| false), "{tool}");
+        assert!(!hub.read_only("ro", tool, &|| false).unwrap(), "{tool}");
     }
-    assert!(!hub.read_only("other", "reads", &|| false));
+    assert!(!hub.read_only("other", "reads", &|| false).unwrap());
 }
 
 /// A stdio server of a task works in the task's folder; checked from the window, in

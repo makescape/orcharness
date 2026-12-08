@@ -2,7 +2,7 @@
 //! per line on its stdin and stdout. The command comes from a [`Launcher`]
 //! given by the harness, which owns how a server starts (a plain process, with the
 //! user's rights): this crate never starts a process on its own.
-use crate::{await_reply, transport, Failure, ServerSpec, Stop, Transport};
+use crate::{await_reply, transport, Failure, ServerSpec, Transport, Wait};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -27,14 +27,13 @@ pub(crate) const FORCE_KILL_AFTER: Duration = Duration::from_secs(2);
 
 pub(crate) struct StdioServer {
     child: Child,
-    /// Taken at drop: closing it is the server's first sign to stop.
-    stdin: Option<ChildStdin>,
+    /// The thread that owns stdin and writes each line. Taken at drop: once it has
+    /// nothing more to write it closes stdin, the server's first sign to stop.
+    writer: Option<mpsc::Sender<Line>>,
     inbox: Receiver<Value>,
     stderr: Arc<Mutex<VecDeque<u8>>>,
     /// Closed when stderr ends: its last words are all in.
     stderr_done: Receiver<()>,
-    /// The process was waited for: its id may belong to another one now.
-    reaped: bool,
 }
 
 impl StdioServer {
@@ -94,13 +93,19 @@ impl StdioServer {
                 tail.drain(..extra);
             }
         });
+        let (writer, lines) = mpsc::channel::<Line>();
+        std::thread::spawn(move || {
+            let mut stdin: ChildStdin = stdin;
+            for (line, written) in lines {
+                let _ = written.send(stdin.write_all(&line).and_then(|()| stdin.flush()));
+            }
+        });
         Ok(Self {
             child,
-            stdin: Some(stdin),
+            writer: Some(writer),
             inbox,
             stderr: tail,
             stderr_done,
-            reaped: false,
         })
     }
 
@@ -112,7 +117,6 @@ impl StdioServer {
             match self.child.try_wait() {
                 Ok(Some(found)) => {
                     status = Some(found);
-                    self.reaped = true;
                     // Its stderr closes with it, unless a child of its own still holds it.
                     let _ = self.stderr_done.recv_timeout(Duration::from_millis(200));
                     break;
@@ -137,30 +141,21 @@ impl StdioServer {
     }
 }
 
-fn write_line(stdin: &mut Option<ChildStdin>, message: &Value) -> Result<(), Failure> {
-    let stdin = stdin
-        .as_mut()
-        .ok_or_else(|| transport("entrée du serveur fermée"))?;
-    let mut line = serde_json::to_vec(message).map_err(transport)?;
-    line.push(b'\n');
-    stdin
-        .write_all(&line)
-        .and_then(|()| stdin.flush())
-        .map_err(transport)
-}
+/// One line for the writer thread, and where to say it was written.
+type Line = (Vec<u8>, mpsc::Sender<std::io::Result<()>>);
 
 impl Transport for StdioServer {
     fn send(
         &mut self,
         message: &Value,
         id: Option<u64>,
-        timeout: Duration,
-        stop: Stop,
+        wait: Wait,
     ) -> Result<Option<Value>, Failure> {
-        let reply = write_line(&mut self.stdin, message).and_then(|()| match id {
+        let writer = self.writer.clone();
+        let reply = write_line(&writer, message, wait).and_then(|()| match id {
             None => Ok(None),
-            Some(id) => await_reply(&self.inbox, id, timeout, stop, |answer| {
-                write_line(&mut self.stdin, answer)
+            Some(id) => await_reply(&self.inbox, id, wait, |answer, wait| {
+                write_line(&writer, answer, wait)
             })
             .map(Some),
         });
@@ -171,62 +166,77 @@ impl Transport for StdioServer {
     }
 }
 
+/// Hands `message` to the writer thread and waits until it is written, within `wait`:
+/// a server that stops reading holds that thread, never the caller.
+fn write_line(
+    writer: &Option<mpsc::Sender<Line>>,
+    message: &Value,
+    wait: Wait,
+) -> Result<(), Failure> {
+    let mut line = serde_json::to_vec(message).map_err(transport)?;
+    line.push(b'\n');
+    let (written, done) = mpsc::channel();
+    writer
+        .as_ref()
+        .and_then(|writer| writer.send((line, written)).ok())
+        .ok_or_else(|| transport("entrée du serveur fermée"))?;
+    match wait.next(&done)? {
+        Some(result) => result.map_err(transport),
+        None => Err(transport("entrée du serveur fermée")),
+    }
+}
+
 impl Drop for StdioServer {
     /// As OpenCode stops one (`packages/core/src/mcp/stdio.ts`): stdin closed, a
     /// grace to exit, SIGTERM to its group, SIGKILL once more time passed.
     fn drop(&mut self) {
-        drop(self.stdin.take());
-        // Not once waited for: the group id could then be another process's.
-        if !self.reaped {
-            stop_group(&self.child);
-        }
+        // The writer thread closes stdin once it has no more line to write (at once
+        // unless a write is blocked: the signals below end that one).
+        drop(self.writer.take());
+        stop_group(&mut self.child);
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
-/// Stops the server and what it started, in its own process group: [`CLOSE_GRACE`]
-/// to exit once its stdin is closed, then SIGTERM, then SIGKILL after
-/// [`FORCE_KILL_AFTER`], which also ends what it left running.
+/// Stops the server and what it started, its whole process group: [`CLOSE_GRACE`]
+/// for all of it to end once stdin is closed, then SIGTERM to what is left, then
+/// SIGKILL to what is left after [`FORCE_KILL_AFTER`], whether the server itself
+/// exited first or not.
 #[cfg(unix)]
-fn stop_group(child: &Child) {
-    let Ok(pid) = i32::try_from(child.id()) else {
+fn stop_group(child: &mut Child) {
+    let Ok(group) = i32::try_from(child.id()) else {
         return;
     };
-    // SAFETY: kill(2) on the server's own process group, created at spawn; its leader
-    // is never reaped before this ends (`exits_within` leaves it waitable), so the id
-    // is still its own.
-    let signal = |signal| unsafe { libc::kill(-pid, signal) };
-    if !exits_within(pid, CLOSE_GRACE) {
-        signal(libc::SIGTERM);
-        exits_within(pid, FORCE_KILL_AFTER);
+    // The leader is reaped as soon as it exits, so it never counts as left. Its id
+    // stays the group's, never another process's, while a member of the group lives
+    // (the kernel keeps an id in use as a group id); once none does, signal 0 finds
+    // nothing and nothing more is sent.
+    let mut left = || -> bool {
+        // SAFETY: signal 0 to the server's own group only checks that a member lives.
+        !matches!(child.try_wait(), Ok(Some(_))) || unsafe { libc::kill(-group, 0) } == 0
+    };
+    let mut gone_within = |wait: Duration| {
+        let deadline = std::time::Instant::now() + wait;
+        while left() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    };
+    if gone_within(CLOSE_GRACE) {
+        return;
     }
-    signal(libc::SIGKILL);
-}
-
-/// Whether the process `pid` exits within `wait`, left waitable (`WNOWAIT`).
-#[cfg(unix)]
-fn exits_within(pid: i32, wait: Duration) -> bool {
-    let deadline = std::time::Instant::now() + wait;
-    loop {
-        // SAFETY: waitid(2) on our own child, writing only `info`, zeroed first so
-        // that `si_pid` stays 0 when it has not exited yet.
-        let exited = unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-            libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options) != 0
-                || info.si_pid() != 0
-        };
-        if exited {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    // SAFETY: kill(2) on the server's own group, of which a member lives (above).
+    unsafe { libc::kill(-group, libc::SIGTERM) };
+    if !gone_within(FORCE_KILL_AFTER) {
+        // SAFETY: as above.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
     }
 }
 
 /// Stdio servers are refused on Windows before anything starts.
 #[cfg(not(unix))]
-fn stop_group(_: &Child) {}
+fn stop_group(_: &mut Child) {}

@@ -665,33 +665,44 @@ impl TurnHandler<'_> {
         } else if method == "mcp.call" {
             // From the server's own listing, never from the call. Only Auto uses it:
             // asking a server for it in another mode would start it for nothing.
-            let read_only = self.mode == PermissionMode::Auto
-                && match (self.mcp.as_deref_mut(), params["server"].as_str()) {
-                    (Some(hub), Some(server)) => params["tool"]
-                        .as_str()
-                        .is_some_and(|tool| hub.read_only(server, tool, &stopped)),
-                    _ => false,
-                };
+            let read_only = match (self.mcp.as_deref_mut(), params["server"].as_str()) {
+                (Some(hub), Some(server)) if self.mode == PermissionMode::Auto => {
+                    match params["tool"].as_str() {
+                        Some(tool) => hub.read_only(server, tool, &stopped),
+                        None => Ok(false),
+                    }
+                }
+                _ => Ok(false),
+            };
             self.record_mcp_events();
-            let project_rule = (self.mode == PermissionMode::Ask
-                && self.taint.sources().is_empty())
-            .then(|| {
-                super::project_grants::candidate(
-                    self.placement,
-                    self.mcp.as_deref()?,
-                    &request.input,
-                )
-            })
-            .flatten();
-            self.harness.authorize_mcp_call(
-                &self.task_id,
-                self.turn,
-                self.mode,
-                self.taint.sources(),
-                request,
-                read_only,
-                project_rule,
-            )
+            match read_only {
+                // Stopped while the server was asked: the call ends here, before any
+                // card, which the Stop already refused.
+                Err(interrupted) => Ok(Decision::Deny {
+                    reason: interrupted,
+                }),
+                Ok(read_only) => {
+                    let project_rule = (self.mode == PermissionMode::Ask
+                        && self.taint.sources().is_empty())
+                    .then(|| {
+                        super::project_grants::candidate(
+                            self.placement,
+                            self.mcp.as_deref()?,
+                            &request.input,
+                        )
+                    })
+                    .flatten();
+                    self.harness.authorize_mcp_call(
+                        &self.task_id,
+                        self.turn,
+                        self.mode,
+                        self.taint.sources(),
+                        request,
+                        read_only,
+                        project_rule,
+                    )
+                }
+            }
         } else {
             self.harness.authorize(
                 &self.task_id,

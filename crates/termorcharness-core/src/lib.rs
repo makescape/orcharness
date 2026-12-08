@@ -15,7 +15,7 @@
 //! - [`image`]: images shown to the model, checked from their bytes
 //! - [`flags`]: feature flags, recorded with every task
 //! - [`usage`]: the tokens an engine reports, which the budget of a task counts
-//! - [`mcp`]: the sandbox of a stdio MCP server
+//! - [`mcp`]: how a stdio MCP server starts (a plain process, no sandbox)
 //! - [`analysis`]: health check of the journal (`termorcharness journal check`)
 //!
 //! Concrete engines live in `termorcharness-engine-*` and depend on this crate, never

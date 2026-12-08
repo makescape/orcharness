@@ -715,8 +715,8 @@ result provided" (`agent-loop.ts`, `transform-messages.ts`). Unharnessed stops t
 - the kernel's start handshake (15 s); a reviewer's and the compaction summary's waits on their engine (their requests,
   30 s each, their receive loops until the turn timeout, which their model's activity extends) and a reviewer's cell
   (the cell timeout, 60 s);
-- calls nested in a cell: the answer termorcharness posts to an SSE server's `ping` (its phase's bound) and the secret broker's
-  service (30 s); an MCP call itself ends within 50 ms of the interruption ([MCP servers](mcp-servers.md));
+- calls nested in a cell: the secret broker's service (30 s); an MCP call, by contrast, ends within 50 ms of the
+  interruption, its writes and the answers it posts to a server included ([MCP servers](mcp-servers.md));
 - Claude Code's web search start (its request timeout);
 - the direct API engine's stream, which can stay in `next` while frames come that make no step.
 

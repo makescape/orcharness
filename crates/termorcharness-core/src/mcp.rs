@@ -8,8 +8,15 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+/// For a daemon about to exit: the servers a stop left to end aside get their whole
+/// shutdown sequence first ([`EXIT_CLEANUP_LIMIT`]).
+pub use termorcharness_mcp::finish_cleanups;
 /// A server's name, for a driver that checks it at its border (`termorcharness-host`).
 pub use termorcharness_mcp::valid_name as valid_server_name;
+
+/// How long an exiting daemon waits for [`finish_cleanups`]: one stdio server's whole
+/// sequence (2 s of grace, 2 s after SIGTERM) and a margin.
+pub const EXIT_CLEANUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 use termorcharness_mcp::{Launcher, ServerSpec};
 
 /// The command of a stdio server, in `folder` (the task's; `None` leaves the
