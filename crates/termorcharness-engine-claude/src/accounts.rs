@@ -298,6 +298,12 @@ pub fn cli_access_token(
     }
 }
 
+/// The CLI's access token as its file holds it now, whatever its expiry: never renewed,
+/// never the refresh token.
+pub fn cli_current_token(file: &Path) -> Result<CliLogin, String> {
+    Ok(read_access_token(file)?.ok_or(CLI_SIGNED_OUT)?.0)
+}
+
 /// The default account always exists: Claude Code creates its folder on first use.
 /// The CLI's login is checked by Claude Code itself when the engine connects.
 pub fn exists(data_dir: &Path, id: &AccountId) -> bool {

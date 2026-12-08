@@ -75,17 +75,22 @@ renews it itself. The CLI's login is always read on the host (`auth::cli_status`
 is read when Claude Code starts, and Claude Code 2.1.334 asks its host for a new one only for its desktop and IDE
 entrypoints (`CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH`). A renewal by any Claude Code of the machine revokes the token a
 running engine holds, and the API then answers 401 (`authentication_failed`, "OAuth token revoked"). Since 08/12/2026
-the engine reads the CLI's file again whenever the host asks `Engine::exited`, before each turn and after a failed one
-(`cli_token_stale`, same `cli_access_token` path, so a token within `RENEW_MARGIN` is renewed by the CLI first): a
-process whose token is no longer the current one (compared in memory with what its environment carries, never shown)
-is stopped as a cap with `CLI_TOKEN_STALE`, and the host starts a new one on the current token, with a summary of the
-turns ([engine-restarts.md](engine-restarts.md)): the CLI account keeps no session on disk (`keeps_sessions`), so
-there is no `--resume` to go on in. A turn refused that way fails with `CLI_TOKEN_STALE` ("la connexion de Claude Code
-a été renouvelée sur la machine…"), never as signed out; the failed turn is not replayed, the next message runs on the
-new token. "aucun compte Claude connecté" (`NOT_LOGGED_IN`) and `CLI_NOT_LOGGED_IN` stay for a login that is really
-gone; an unusable CLI login says `CLI_SIGNED_OUT` or `CLI_RENEW_FAILED`. Measured on Linux with a fake Claude Code
-(`tests/cli_token.rs`, `a_token_the_cli_renewed_while_claude_ran_restarts_it_on_the_current_one`); not measured on
-Windows. On macOS
+the engine reads the CLI's file again whenever the host asks `Engine::exited`, between turns: twice before each turn
+(`ready`, then `run_turn`) and after a failed one (`cli_token_stale`, same `cli_access_token` path, so a token within
+`RENEW_MARGIN` is renewed by the CLI first). A renewal that failed is not tried again before the next prompt: until
+then the checks only read the file, so the host's second check never waits for a second renewal. A process whose token
+is no longer the current one (compared in memory with what its environment carries, never shown) is stopped as a cap
+with `CLI_TOKEN_STALE`, and the host starts a new one on the current token, with a summary of the turns
+([engine-restarts.md](engine-restarts.md)): the CLI account keeps no session on disk (`keeps_sessions`), so there is
+no `--resume` to go on in. A turn refused that way fails with `CLI_TOKEN_STALE` ("la connexion de Claude Code a été
+renouvelée sur la machine pendant que Claude tournait encore avec l’ancienne"), never as signed out. That diagnostic
+promises nothing: the host's own restart notice says what follows, and the `termorcharness` CLI command, which keeps
+its engine and stops at the first failure, restarts nothing. To word it, the failed turn only reads the CLI's file
+(`cli_current_token`), never renews: it runs while a result is handled, an interrupt's drain included. The failed turn
+is not replayed. "aucun compte Claude connecté" (`NOT_LOGGED_IN`) and `CLI_NOT_LOGGED_IN` stay for a login that is
+really gone; an unusable CLI login says `CLI_SIGNED_OUT` or `CLI_RENEW_FAILED`. Measured on Linux with a fake Claude
+Code (`tests/cli_token.rs`, `a_token_the_cli_renewed_while_claude_ran_restarts_it_on_the_current_one`); not measured
+on Windows. On macOS
 nothing changes (keychain, Seatbelt grant above). The SSH machine (`host`) runs it as on macOS, without a profile.
 
 The **default account falls back on the CLI login** while it has none of its own, as Codex's does (`cli_fallback`,
@@ -115,8 +120,9 @@ on their own login, by design, as Codex's renewal always was:
 - `claude auth status --json` in the CLI's own configuration (`auth::cli_status`): reads whether the CLI's Claude Code is
   signed in, for the listing, `status`, `login` and the sign-in check of the CLI account; renews nothing (measured).
 - `claude auth status --text` in the CLI's own configuration (`auth::renew_cli_login`): only within 5 minutes of the
-  CLI's access token expiry, when a sandboxed engine is about to start on it (Linux and Windows); it renews without a
-  model call (measured with 2.1.334). The lightest command found that renews.
+  CLI's access token expiry, when a sandboxed engine is about to start on it or, between turns, when the host checks
+  a running one (`Engine::exited`, at most once per turn when it fails) (Linux and Windows); never while a turn runs.
+  It renews without a model call (measured with 2.1.334). The lightest command found that renews.
 - `codex app-server` in the CLI's own `~/.codex` with `account/read {refreshToken: true}` (`CodexConfig::renew_cli_login`):
   only within 5 minutes of the Codex CLI's access token expiry, and only once `codex-home` said it has no login.
   `codex login status` renews nothing (measured with 0.171.0 on 02/12/2026, `last_refresh` moved past Codex's 8-day
