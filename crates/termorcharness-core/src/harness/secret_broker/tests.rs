@@ -1016,11 +1016,7 @@ fn a_cell_calls_a_service_with_a_card_and_never_sees_the_value() {
             "{mode:?}: one card per call sent, the refused call asked nobody"
         );
         assert!(!cards[0].groupable, "{mode:?}");
-        assert!(
-            cards[0].summary.contains(" as api"),
-            "{}",
-            cards[0].summary
-        );
+        assert!(cards[0].summary.contains(" as api"), "{}", cards[0].summary);
 
         let mut journal = String::new();
         let mut output = String::new();
