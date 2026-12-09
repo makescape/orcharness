@@ -1211,6 +1211,73 @@ fn a_readable_home_is_read_not_written_and_its_secret_stores_stay_unreadable() {
     );
 }
 
+/// A denied link is denied where it is named too: when a sign-in replaces it with a
+/// regular file during the launch, the new file stays unreadable, while the rest of its
+/// folder is read.
+#[test]
+fn a_hidden_link_replaced_by_a_file_during_the_launch_stays_unreadable() {
+    if !landlock_or_skip() || python().is_none() {
+        return;
+    }
+    let Some(home) = termorcharness_sandbox::testing::child_home() else {
+        let dir = tempfile::tempdir().unwrap();
+        let root = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        termorcharness_sandbox::testing::run_with_home(
+            "a_hidden_link_replaced_by_a_file_during_the_launch_stays_unreadable",
+            &root.join("home"),
+        );
+        return;
+    };
+    let fake = FakeHome::new(home);
+    let codex = fake.home.join(".codex");
+    std::fs::create_dir_all(&codex).unwrap();
+    std::fs::create_dir_all(fake.home.join("tokens")).unwrap();
+    std::fs::write(fake.home.join("tokens/codex.json"), "old token").unwrap();
+    std::fs::write(codex.join("config.toml"), "plain").unwrap();
+    std::os::unix::fs::symlink("../tokens/codex.json", codex.join("auth.json")).unwrap();
+    let mut profile = fake.profile();
+    profile.denied.push(codex.join("auth.json"));
+    let code = format!(
+        "{TRY}import time\nc = {codex:?}\n\
+         config = open(c + '/config.toml').read()\n\
+         print('ready', flush=True)\n\
+         deadline = time.time() + 20\n\
+         while not os.path.exists('go') and time.time() < deadline:\n    time.sleep(0.05)\n\
+         print(config, attempt(lambda: open(c + '/auth.json').read()))",
+        codex = codex.display().to_string(),
+    );
+    let mut child = sandboxed(
+        &python().unwrap(),
+        &["-I", "-c", &code],
+        &profile,
+        &fake.worktree,
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut ready = String::new();
+    std::io::BufRead::read_line(&mut stdout, &mut ready).unwrap();
+    assert_eq!(ready.trim(), "ready");
+    // A sign-in that writes the file in place of the link, once the launch is made.
+    std::fs::remove_file(codex.join("auth.json")).unwrap();
+    std::fs::write(codex.join("auth.json"), "new token").unwrap();
+    std::fs::write(fake.worktree.join("go"), "").unwrap();
+    let mut answer = String::new();
+    std::io::Read::read_to_string(&mut stdout, &mut answer).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        matches!(answer.trim(), "plain EACCES" | "plain ENOENT"),
+        "{answer}"
+    );
+}
+
 /// A path given twice, or inside another one, under a hidden root (`/tmp`):
 /// bound back once, and the program still finds it.
 #[test]

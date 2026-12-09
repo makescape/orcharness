@@ -233,11 +233,22 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
     // A denied root not made yet stays, judged where it will be: nothing above it is
     // granted whole (`system_roots`), so it stays denied once made. An access error
     // on its way refuses the launch.
-    let denied = profile
-        .denied
-        .iter()
-        .map(|path| crate::resolve_existing(path))
-        .collect::<Result<Vec<_>, _>>()?;
+    // A denied link is denied where it leads and where it is named, its folder resolved:
+    // a file that replaces it later (a sign-in rewriting `.codex/auth.json`) is denied
+    // too, its folder granted around it (`rules::readable_around`).
+    let mut denied = Vec::new();
+    for path in &profile.denied {
+        let resolved = crate::resolve_existing(path)?;
+        if path.is_symlink() {
+            if let (Some(folder), Some(name)) = (path.parent(), path.file_name()) {
+                let named = crate::resolve_existing(folder)?.join(name);
+                if named != resolved {
+                    denied.push(named);
+                }
+            }
+        }
+        denied.push(resolved);
+    }
     let beneath_writable = |path: &PathBuf| {
         writable
             .iter()

@@ -87,7 +87,11 @@ pub(crate) fn loopback_up() -> Result<(), String> {
 pub(crate) fn hide(denied: &[PathBuf], shown: &[PathBuf]) -> Result<(), String> {
     let cwd = std::env::current_dir().ok();
     let inside_shown = |root: &PathBuf| shown.iter().any(|path| root.starts_with(path));
-    let mut roots: Vec<&PathBuf> = denied.iter().filter(|root| root.is_dir()).collect();
+    // A denied link is hidden where it leads, never mounted over by its name.
+    let mut roots: Vec<&PathBuf> = denied
+        .iter()
+        .filter(|root| root.is_dir() && !root.is_symlink())
+        .collect();
     // The roots first, by length, then the folders inside a shown path, by length.
     roots.sort_by_key(|root| (inside_shown(root), root.as_os_str().len()));
     let mut covered: Vec<&PathBuf> = Vec::new();
