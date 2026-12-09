@@ -21,7 +21,16 @@
 //! `timeout` (seconds, [`DEFAULT_TIMEOUT`] by default, at most [`MAX_TIMEOUT`]), gives none
 //! and the thread says so (`task.hook_context`); the message still goes. The journal keeps
 //! each command's outcome and size, never its text.
+//!
+//! `PreToolUse` entries guard tool calls, as Claude Code's do (termorcharness #214): before a
+//! cell (`run_code`) or a host command (`Bash`, its argv as one shell line) a command whose
+//! `matcher` names that tool gets the call (`tool_name`, `tool_input`) and refuses it by
+//! exiting with 2 (its standard error is the reason the model reads) or by printing
+//! `hookSpecificOutput.permissionDecision: "deny"`. Anything else lets the call go on to the
+//! usual permissions: a hook never allows what they refuse, and one that fails or outlives its
+//! `timeout` refuses nothing.
 use super::{Harness, HarnessError, Task};
+use crate::permissions::{Decision, PermissionRequest, RequestKind};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -48,6 +57,36 @@ struct HooksFile {
     session_start: Vec<Hook>,
     #[serde(rename = "UserPromptSubmit", default)]
     user_prompt_submit: Vec<Hook>,
+    #[serde(rename = "PreToolUse", default)]
+    pre_tool_use: Vec<Guard>,
+}
+
+/// A `PreToolUse` entry: a command and the tools it guards.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Guard {
+    #[serde(default)]
+    matcher: String,
+    command: String,
+    timeout: Option<u64>,
+}
+
+impl Guard {
+    /// Whether `matcher` names `tool` as Claude Code reads it: empty or `*` for every tool,
+    /// else exact names separated by `|` or `,`. A regular expression, which Claude Code also
+    /// takes, is not read here: why the guard did not run.
+    fn guards(&self, tool: &str) -> Result<bool, String> {
+        let matcher = self.matcher.trim();
+        if matcher.is_empty() || matcher == "*" {
+            return Ok(true);
+        }
+        if matcher.contains(|c: char| ".*+?()[]{}^$\\".contains(c)) {
+            return Err(format!(
+                "matcher {matcher:?} is a regular expression: list tool names separated by |"
+            ));
+        }
+        Ok(matcher.split(['|', ',']).any(|name| name.trim() == tool))
+    }
 }
 
 #[derive(Deserialize)]
@@ -145,6 +184,136 @@ impl Harness {
         }
         Ok(())
     }
+
+    /// The refusal of the user's `PreToolUse` hooks for `request`, made in `cwd`, if one
+    /// refuses it; journaled as a decision `by: "hook"`. Each command run is journaled as
+    /// `task.hook_context` (outcome and duration, never its output).
+    pub(super) fn guard_tool(
+        &self,
+        task_id: &str,
+        turn: u32,
+        cwd: &Path,
+        request: &PermissionRequest,
+        tool_use_id: Option<&str>,
+    ) -> Result<Option<Decision>, HarnessError> {
+        let Some((tool, tool_input)) = guarded_call(request) else {
+            return Ok(None);
+        };
+        let Some(path) = &self.config.user_hooks else {
+            return Ok(None);
+        };
+        // An unreadable file refuses nothing: the next message says why (`run_hooks`).
+        let Ok(Some(file)) = read(path) else {
+            return Ok(None);
+        };
+        let mut input = json!({
+            "hook_event_name": "PreToolUse", "session_id": task_id, "cwd": cwd,
+            "tool_name": tool, "tool_input": tool_input,
+        });
+        if let Some(id) = tool_use_id {
+            input["tool_use_id"] = json!(id);
+        }
+        for (index, guard) in file.pre_tool_use.iter().enumerate() {
+            let mut journaled = json!({ "event": "PreToolUse", "index": index, "tool": tool });
+            match guard.guards(tool) {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(error) => {
+                    journaled["error"] = json!(error);
+                    self.record(task_id, Some(turn), "task.hook_context", journaled)?;
+                    continue;
+                }
+            }
+            let timeout = guard.timeout.unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT);
+            let started = Instant::now();
+            let outcome = spawn(&guard.command, &input, Duration::from_secs(timeout));
+            journaled["ms"] = json!(started.elapsed().as_millis() as u64);
+            let refusal = match outcome {
+                Ok(done) => match refusal(tool, &done) {
+                    Ok(refusal) => refusal,
+                    Err(error) => {
+                        journaled["error"] = json!(error);
+                        None
+                    }
+                },
+                Err(error) => {
+                    journaled["error"] = json!(error);
+                    None
+                }
+            };
+            if refusal.is_some() {
+                journaled["decision"] = json!("deny");
+            }
+            self.record(task_id, Some(turn), "task.hook_context", journaled)?;
+            if let Some(reason) = refusal {
+                let decision = Decision::Deny { reason };
+                self.record(
+                    task_id,
+                    Some(turn),
+                    "permission.decided",
+                    json!({ "key": request.key(), "by": "hook", "hook": index, "decision": decision }),
+                )?;
+                return Ok(Some(decision));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// The tool Claude Code would name for `request`, and its input: a model's cell is
+/// `run_code`, a host command `Bash` with its argv as one shell line, so that a Bash guard
+/// reads it as it reads Claude Code's. No other request runs a `PreToolUse` hook.
+fn guarded_call(request: &PermissionRequest) -> Option<(&'static str, Value)> {
+    match (request.kind, request.name.as_str()) {
+        (RequestKind::Tool, "run_code") => {
+            Some(("run_code", json!({ "code": request.input["code"] })))
+        }
+        (RequestKind::HostCall, "command.once") => {
+            let word = |word: &str| match !word.is_empty()
+                && word
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_-./=:@%+,".contains(c))
+            {
+                true => word.to_owned(),
+                false => format!("'{}'", word.replace('\'', r"'\''")),
+            };
+            let argv = request.input["argv"].as_array()?;
+            let command: Vec<String> = argv.iter().filter_map(Value::as_str).map(word).collect();
+            Some((
+                "Bash",
+                json!({ "command": command.join(" "), "description": request.input["reason"] }),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// The reason a finished guard gives to refuse the call `tool`, as Claude Code reads it:
+/// exit code 2 with its standard error, or `permissionDecision: "deny"` printed on success.
+/// Another exit code is a failure of the guard, which refuses nothing.
+fn refusal(tool: &str, done: &Finished) -> Result<Option<String>, String> {
+    match done.code {
+        Some(2) => {
+            let said = done.stderr.trim();
+            Ok(Some(match said.is_empty() {
+                true => format!("PreToolUse:{tool} hook error: refused (exit code 2)"),
+                false => format!("PreToolUse:{tool} hook error: {said}"),
+            }))
+        }
+        Some(0) => {
+            let output: Value = serde_json::from_str(done.stdout.trim()).unwrap_or_default();
+            let decision = &output["hookSpecificOutput"];
+            Ok((decision["permissionDecision"] == "deny").then(|| {
+                decision["permissionDecisionReason"]
+                    .as_str()
+                    .filter(|reason| !reason.trim().is_empty())
+                    .unwrap_or("refused by a PreToolUse hook")
+                    .to_owned()
+            }))
+        }
+        Some(code) => Err(format!("exit code {code}")),
+        None => Err("stopped by a signal".to_owned()),
+    }
 }
 
 /// `text` cut on a character at [`CONTEXT_LIMIT`] bytes.
@@ -172,8 +341,27 @@ fn context_of(output: &str) -> String {
 }
 
 /// Runs `command` in the user's shell with `input` on its standard input, and gives its
-/// context, or why it gave none. Past `timeout`, the shell is killed.
+/// context, or why it gave none.
 fn run_command(command: &str, input: &Value, timeout: Duration) -> Result<String, String> {
+    let done = spawn(command, input, timeout)?;
+    match done.code {
+        Some(0) => Ok(context_of(&done.stdout)),
+        Some(code) => Err(format!("exit code {code}")),
+        None => Err("stopped by a signal".to_owned()),
+    }
+}
+
+/// What a finished command left: its exit code (`None` when a signal stopped it), then its
+/// output and its error output, each read up to four times [`CONTEXT_LIMIT`].
+struct Finished {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+/// Runs `command` in the user's shell with `input` on its standard input. Past `timeout`,
+/// the shell is killed: why it gave nothing, as when it does not start.
+fn spawn(command: &str, input: &Value, timeout: Duration) -> Result<Finished, String> {
     let mut shell = match cfg!(windows) {
         true => {
             let mut shell = Command::new("cmd");
@@ -190,24 +378,28 @@ fn run_command(command: &str, input: &Value, timeout: Duration) -> Result<String
         .arg(command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("lancement impossible : {error}"))?;
+        .map_err(|error| format!("cannot start: {error}"))?;
     // Written and read beside the wait: a command that reads nothing, or prints a lot,
     // never blocks the message past its timeout.
     let mut stdin = child.stdin.take().expect("piped");
     let input = input.to_string();
     std::thread::spawn(move || stdin.write_all(input.as_bytes()));
-    let mut stdout = child.stdout.take().expect("piped");
-    let (send, output) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut text = Vec::new();
-        let _ = stdout
-            .by_ref()
-            .take(4 * CONTEXT_LIMIT as u64)
-            .read_to_end(&mut text);
-        let _ = send.send(text);
-    });
+    let read = |mut stream: Box<dyn Read + Send>| {
+        let (send, text) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stream
+                .by_ref()
+                .take(4 * CONTEXT_LIMIT as u64)
+                .read_to_end(&mut bytes);
+            let _ = send.send(String::from_utf8_lossy(&bytes).into_owned());
+        });
+        text
+    };
+    let stdout = read(Box::new(child.stdout.take().expect("piped")));
+    let stderr = read(Box::new(child.stderr.take().expect("piped")));
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -216,22 +408,24 @@ fn run_command(command: &str, input: &Value, timeout: Duration) -> Result<String
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("délai de {} s dépassé", timeout.as_secs()));
+                return Err(format!("timed out after {} s", timeout.as_secs()));
             }
         }
     };
-    if !status.success() {
-        return Err(match status.code() {
-            Some(code) => format!("code de sortie {code}"),
-            None => "arrêtée par un signal".to_owned(),
-        });
-    }
     // A process it left behind may hold its output open: wait no longer than the deadline.
-    let left = deadline.saturating_duration_since(Instant::now());
-    let text = output
-        .recv_timeout(left.max(Duration::from_millis(100)))
-        .map_err(|_| "sortie restée ouverte après la fin de la commande".to_owned())?;
-    Ok(context_of(&String::from_utf8_lossy(&text)))
+    let left = || {
+        deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(100))
+    };
+    let open = || "output left open after the command ended".to_owned();
+    let stdout = stdout.recv_timeout(left()).map_err(|_| open())?;
+    let stderr = stderr.recv_timeout(left()).map_err(|_| open())?;
+    Ok(Finished {
+        code: status.code(),
+        stdout,
+        stderr,
+    })
 }
 
 #[cfg(test)]
@@ -327,7 +521,7 @@ mod tests {
             .collect();
         assert_eq!(events.len(), 5, "{events:?}");
         assert!(!serde_json::to_string(&events).unwrap().contains("FAITS"));
-        assert_eq!(events[2]["error"], "code de sortie 2");
+        assert_eq!(events[2]["error"], "exit code 2");
         // An invalid file: no context, the message goes, the thread says why.
         std::fs::write(&hooks, "{\"Stop\": []}").unwrap();
         harness
@@ -344,6 +538,162 @@ mod tests {
             .unwrap()
             .contains("unknown field"));
         harness.close_task(task).unwrap();
+    }
+
+    /// A guard that exits with 2 refuses the cell before the kernel runs it, and the model
+    /// reads its standard error; a cell it lets go runs as usual.
+    #[cfg(unix)]
+    #[test]
+    fn a_pre_tool_use_guard_refuses_a_cell_before_it_runs() {
+        use crate::permissions::{Decision, StaticApprover};
+        use std::sync::Arc;
+        if termorcharness_sandbox::testing::backend_or_skip().is_none()
+            || termorcharness_kernel::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let hooks = dir.path().join("hooks.json");
+        let guard = r#"case "$(cat)" in *'.env'*) echo 'the cell opens .env' >&2; exit 2;; esac"#;
+        std::fs::write(
+            &hooks,
+            json!({ "PreToolUse": [
+                { "matcher": "Read|Grep|Bash", "command": "exit 2" },
+                { "matcher": "run_code", "command": guard },
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = crate::HarnessConfig::new(dir.path().join("data"));
+        config.user_hooks = Some(hooks);
+        let harness = Harness::open(
+            config,
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(crate::harness::NullSink),
+        )
+        .unwrap();
+        let mut task = harness.create_task_in_folder(&project, "guard").unwrap();
+        let mut engine = crate::engine::ScriptedEngine::from_cells(&[
+            "open('allowed.txt', 'w').write('x')",
+            "open('refused.txt', 'w').write('.env')",
+        ]);
+        harness.run_turn(&mut task, "go", &mut engine).unwrap();
+        assert!(project.join("allowed.txt").exists());
+        assert!(!project.join("refused.txt").exists());
+        let events = harness.journal.task_events(&task.id).unwrap();
+        let decided: Vec<&Value> = events
+            .iter()
+            .filter(|event| event.kind == "permission.decided" && event.payload["by"] == "hook")
+            .map(|event| &event.payload)
+            .collect();
+        let [decided] = decided[..] else {
+            panic!("{decided:?}")
+        };
+        assert_eq!(decided["key"], "tool:run_code");
+        assert_eq!(decided["hook"], 1);
+        assert_eq!(decided["decision"]["decision"], "deny");
+        assert_eq!(
+            decided["decision"]["reason"],
+            "PreToolUse:run_code hook error: the cell opens .env"
+        );
+        // The model read the reason: the scripted engine says it back.
+        let said = serde_json::to_string(&events).unwrap();
+        assert!(
+            said.contains("Refusal received (PreToolUse:run_code hook error: the cell opens .env)")
+        );
+        // Each guard run is journaled; the `Bash` one never ran for a cell.
+        let runs: Vec<&Value> = events
+            .iter()
+            .filter(|event| event.kind == "task.hook_context")
+            .map(|event| &event.payload)
+            .collect();
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert!(runs
+            .iter()
+            .all(|run| run["index"] == 1 && run["tool"] == "run_code"));
+        assert_eq!(runs[1]["decision"], "deny");
+        harness.close_task(task).unwrap();
+    }
+
+    #[test]
+    fn a_matcher_names_tools_as_claude_code_reads_it() {
+        let guard = |matcher: &str| Guard {
+            matcher: matcher.into(),
+            command: String::new(),
+            timeout: None,
+        };
+        assert!(guard("").guards("run_code").unwrap());
+        assert!(guard("*").guards("Bash").unwrap());
+        assert!(guard("Read|Grep|Bash").guards("Bash").unwrap());
+        assert!(guard("Bash, run_code").guards("run_code").unwrap());
+        assert!(!guard("Read|Grep|Bash").guards("run_code").unwrap());
+        assert!(!guard("Bash").guards("BashOutput").unwrap());
+        assert!(guard("Edit.*").guards("Edit").is_err());
+    }
+
+    #[test]
+    fn a_host_command_reaches_a_guard_as_one_bash_line() {
+        let request = PermissionRequest {
+            kind: RequestKind::HostCall,
+            name: "command.once".into(),
+            input: json!({ "argv": ["/usr/bin/cat", ".env", "it's here", ""], "reason": "read it", "cwd": "/w" }),
+        };
+        let (tool, input) = guarded_call(&request).unwrap();
+        assert_eq!(tool, "Bash");
+        assert_eq!(input["command"], r"/usr/bin/cat .env 'it'\''s here' ''");
+        assert_eq!(input["description"], "read it");
+        let cell = PermissionRequest {
+            kind: RequestKind::Tool,
+            name: "run_code".into(),
+            input: json!({ "code": "print(1)" }),
+        };
+        assert_eq!(
+            guarded_call(&cell).unwrap(),
+            ("run_code", json!({ "code": "print(1)" }))
+        );
+        let write = PermissionRequest {
+            kind: RequestKind::HostCall,
+            name: "fs.write".into(),
+            input: json!({ "path": ".env" }),
+        };
+        assert!(guarded_call(&write).is_none());
+    }
+
+    #[test]
+    fn a_guard_refuses_by_exit_code_2_or_by_a_deny_decision_only() {
+        let done = |code, stdout: &str, stderr: &str| Finished {
+            code,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        };
+        assert_eq!(
+            refusal("Bash", &done(Some(2), "", "Blocked: .env\n")).unwrap(),
+            Some("PreToolUse:Bash hook error: Blocked: .env".into())
+        );
+        assert_eq!(
+            refusal("Bash", &done(Some(2), "", "")).unwrap(),
+            Some("PreToolUse:Bash hook error: refused (exit code 2)".into())
+        );
+        let deny = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"no secrets"}}"#;
+        assert_eq!(
+            refusal("Bash", &done(Some(0), deny, "")).unwrap(),
+            Some("no secrets".into())
+        );
+        // Allowing is the harness's permissions' call, not a hook's.
+        let allow = r#"{"hookSpecificOutput":{"permissionDecision":"allow"}}"#;
+        assert_eq!(refusal("Bash", &done(Some(0), allow, "")).unwrap(), None);
+        assert_eq!(refusal("Bash", &done(Some(0), "{}", "")).unwrap(), None);
+        assert_eq!(refusal("Bash", &done(Some(0), "text", "")).unwrap(), None);
+        assert_eq!(
+            refusal("Bash", &done(Some(1), "", "oops")).unwrap_err(),
+            "exit code 1"
+        );
+        assert_eq!(
+            refusal("Bash", &done(None, "", "")).unwrap_err(),
+            "stopped by a signal"
+        );
     }
 
     #[test]
@@ -373,12 +723,12 @@ mod tests {
         );
         assert_eq!(
             run_command("exit 3", &input, Duration::from_secs(5)).unwrap_err(),
-            "code de sortie 3"
+            "exit code 3"
         );
         let started = Instant::now();
         assert_eq!(
             run_command("sleep 5", &input, Duration::from_secs(1)).unwrap_err(),
-            "délai de 1 s dépassé"
+            "timed out after 1 s"
         );
         assert!(started.elapsed() < Duration::from_secs(3));
     }
