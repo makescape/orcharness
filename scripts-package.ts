@@ -132,7 +132,7 @@ writeFileSync(join(staging, 'harness.json'), `${JSON.stringify(manifest, null, 2
 if (existsSync(folder)) rmSync(folder, { recursive: true })
 renameSync(staging, folder)
 const size = Object.keys(files).reduce((total, path) => total + statSync(join(folder, path)).size, 0)
-console.error(`[package] ${(size / 1024 / 1024).toFixed(0)} Mo`)
+console.error(`[package] ${(size / 1024 / 1024).toFixed(0)} MB`)
 if (args.includes('--archive')) {
   const archive = `${folder}.tar.gz`
   const temporary = `${archive}.${process.pid}.part`
