@@ -285,7 +285,11 @@ line-up down to `claude-opus-4-8`. On Linux and Windows the CLI's login reaches 
 token alone (`accounts::CLI_TOKEN_ONLY`), and with a token alone Claude Code assumes `user:inference` only. So, with the
 flag on, termorcharness also passes that login's real scopes in `CLAUDE_CODE_OAUTH_SCOPES`, read from the same entry as
 the token (none if the entry lists none), and the run falls back to the model the CLI itself would use. This is tied to
-the flag on purpose: Claude Code gates other behaviours on `user:profile`, and they are not inventoried yet. The CLI's `--claude-refusal-fallback` asks for
+the flag on purpose: Claude Code gates other behaviours on `user:profile`, and they are not inventoried yet. Whatever the flag,
+the login's plan and rate-limit tier go with the token (`CLAUDE_CODE_SUBSCRIPTION_TYPE`, `CLAUDE_CODE_RATE_LIMIT_TIER`,
+from `subscriptionType` and `rateLimitTier` of the same entry, a plain word only): without them Claude Code 2.1.340 ran
+Sonnet 5.5 as its default on a Max login whose own CLI, and the catalog this process lists, run Opus 5.5 (09/12/2026,
+#204; test `the_token_carries_its_login_s_plan_and_tier_on_both_transports`). The CLI's `--claude-refusal-fallback` asks for
 the same thing, and the bench's report shows the value the engine got. Harbor's Claude Code agent leaves the
 fallback on, and Unharnessed's published Terminal-Bench run shows "Claude Opus 5.5 → Claude Opus 5" on tasks Opus 5.5
 refused (21/11/2026); a score measured with it on must say so. Tests:

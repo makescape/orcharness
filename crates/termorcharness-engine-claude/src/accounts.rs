@@ -181,6 +181,9 @@ struct CliOauth {
     expires_at: Option<i64>,
     /// The login's OAuth scopes (`user:inference`, `user:profile`...): not secret.
     scopes: Option<Vec<String>>,
+    /// The login's plan (`max`, `pro`...) and rate-limit tier: not secret.
+    subscription_type: Option<String>,
+    rate_limit_tier: Option<String>,
 }
 
 /// The CLI's current access token, and the scopes its login was granted when its entry
@@ -189,6 +192,11 @@ struct CliOauth {
 pub struct CliLogin {
     pub token: SecretValue,
     pub scopes: Option<Vec<String>>,
+    /// The plan and rate-limit tier of the login, when its entry names them as a plain
+    /// word (`max`, `default_claude_max_20x`): a token alone does not tell Claude Code the
+    /// plan, and it then picks a smaller default model than the CLI does on its own login.
+    pub subscription_type: Option<String>,
+    pub rate_limit_tier: Option<String>,
 }
 
 /// The access token, in a [`SecretValue`] from its first allocation: if the parse fails
@@ -253,9 +261,19 @@ fn read_access_token(file: &Path) -> Result<Option<(CliLogin, Option<i64>)>, Str
         serde_json::from_slice(&bytes.0).map_err(|e| unreadable(file, &e))?;
     Ok(credentials.oauth.and_then(|oauth| {
         let Token(token) = oauth.access_token?;
+        let word = |value: Option<String>| {
+            value.filter(|v| {
+                !v.is_empty()
+                    && v.len() <= 64
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            })
+        };
         let login = CliLogin {
             token,
             scopes: oauth.scopes,
+            subscription_type: word(oauth.subscription_type),
+            rate_limit_tier: word(oauth.rate_limit_tier),
         };
         (!login.token.expose().is_empty()).then_some((login, oauth.expires_at))
     }))
