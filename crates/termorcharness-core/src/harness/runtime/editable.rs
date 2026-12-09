@@ -520,4 +520,53 @@ mod tests {
         assert!(events.iter().all(|event| event.kind != "tool.result"));
         harness.close_task(task).unwrap();
     }
+
+    /// Every turn tells the elapsed time once per model reply; `runtime.meter` folds it
+    /// into its fuller note instead of adding a second one.
+    #[test]
+    fn a_kernel_result_tells_the_turn_elapsed_once_per_reply_with_or_without_the_meter() {
+        if termorcharness_sandbox::testing::backend_or_skip().is_none() {
+            return;
+        }
+        for (flags, meter) in [("runtime.meter=off", false), ("runtime.meter=on", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (harness, project) = setup(dir.path(), flags);
+            let mut task = harness.create_task_in_folder(&project, "elapsed").unwrap();
+            let cell = |id: &str| EngineStep::UseTool {
+                id: id.into(),
+                name: "run_code".into(),
+                input: json!({"code":"print('ok')"}),
+            };
+            let mut engine = Driver {
+                steps: VecDeque::from([
+                    EngineStep::Event {
+                        kind: "claude.request".into(),
+                        payload: json!({"id":"reply-1","parent":null,"inputTokens":400}),
+                    },
+                    cell("cell-1"),
+                    cell("cell-2"),
+                ]),
+                ..Driver::default()
+            };
+            harness
+                .run_turn(&mut task, "Run two cells", &mut engine)
+                .unwrap();
+            let [ToolResult::Completed { output: first, .. }, ToolResult::Completed { output: second, .. }] =
+                engine.received.as_slice()
+            else {
+                panic!("expected two completed tool results");
+            };
+            let note = first["turnLimit"].as_str().unwrap();
+            assert_eq!(note.matches("Turn elapsed: ").count(), 1, "{flags}: {note}");
+            assert_eq!(note.contains("Latest measured context"), meter, "{note}");
+            if !meter {
+                assert!(
+                    note.starts_with("[termorcharness] Turn elapsed: ") && note.ends_with("s.")
+                );
+            }
+            // The same reply: the second result does not repeat it.
+            assert!(second.get("turnLimit").is_none(), "{flags}: {second}");
+            harness.close_task(task).unwrap();
+        }
+    }
 }

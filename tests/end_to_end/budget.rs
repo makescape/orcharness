@@ -687,8 +687,9 @@ fn the_model_is_told_of_eighty_percent_with_the_next_tool_result_only() {
     let note = &engine.read[1];
     assert_eq!(note.matches(BUDGET_NOTE).count(), 1);
     assert!(
-        note.ends_with(
-            "--- turn limit ---\n[termorcharness] By the usage the engine reported so far, this task has used 850 tokens of its budget of 1000 tokens (85 %). Reports can lag, so the real figure may already be higher. When a budget limit is reached, the turn is stopped after its checkpoint, even before your final answer. Wrap up: finish the step in progress, check your work, then give your final answer. The user can then raise the budget and continue the task."
+        note.contains("--- turn limit ---\n[termorcharness] Turn elapsed: ")
+            && note.ends_with(
+                "s.\n[termorcharness] By the usage the engine reported so far, this task has used 850 tokens of its budget of 1000 tokens (85 %). Reports can lag, so the real figure may already be higher. When a budget limit is reached, the turn is stopped after its checkpoint, even before your final answer. Wrap up: finish the step in progress, check your work, then give your final answer. The user can then raise the budget and continue the task."
         ),
         "{note}"
     );
