@@ -17,7 +17,7 @@ pub fn window_start(text: &str, now_ms: i64) -> Result<Option<i64>, String> {
         Ok(n) if seconds > 0 && (0..=36_500 * 86_400).contains(&(n * seconds)) => {
             Ok(Some(now_ms - n * seconds * 1000))
         }
-        _ => Err(format!("30m, 24h, 7d ou all, pas {text}")),
+        _ => Err(format!("30m, 24h, 7d or all, not {text}")),
     }
 }
 

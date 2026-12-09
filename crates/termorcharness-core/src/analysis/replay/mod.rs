@@ -87,10 +87,7 @@ impl<'a> TaskCheck<'a> {
                 Severity::Error,
                 "journal.secret",
                 event,
-                format!(
-                    "{} : un secret apparaît en clair dans le journal",
-                    event.kind
-                ),
+                format!("{}: a secret appears in clear in the journal", event.kind),
             );
         }
         if !self.turn_event(event) {
@@ -116,7 +113,7 @@ impl<'a> TaskCheck<'a> {
         }
         if let Some(first) = self.unchecked_first.take() {
             let message = format!(
-                "{} appel(s) d'outil sans liste d'outils Codex vérifiée (engine.codex.tools)",
+                "{} tool call(s) without a checked Codex tool list (engine.codex.tools)",
                 self.unchecked_calls
             );
             self.report(Severity::Error, "engine.tools_unchecked", &first, message);

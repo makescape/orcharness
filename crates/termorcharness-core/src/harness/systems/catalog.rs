@@ -53,7 +53,7 @@ impl Harness {
             }
         } else if index.len() >= MAX_SYSTEMS {
             return Err(HarnessError::System(format!(
-                "Le catalogue contient déjà {MAX_SYSTEMS} systèmes"
+                "The catalog already holds {MAX_SYSTEMS} systems"
             )));
         }
 
@@ -66,7 +66,7 @@ impl Harness {
                 .map_err(|error| HarnessError::System(error.to_string()))?
                 .as_millis()
                 .try_into()
-                .map_err(|_| HarnessError::System("Horodatage d’import invalide".into()))?,
+                .map_err(|_| HarnessError::System("Invalid import timestamp".into()))?,
             revoked: false,
         };
         index.insert(entry.binding.id.clone(), entry.clone());
@@ -112,7 +112,7 @@ impl Harness {
     fn systems_root(&self) -> Result<PathBuf, HarnessError> {
         if !cfg!(feature = "orchestration") || !self.config.flags.on(Flag::OrchestrationSystems) {
             return Err(HarnessError::System(
-                "Le flag orchestration.systems est désactivé".into(),
+                "The flag orchestration.systems is off".into(),
             ));
         }
         Ok(termorcharness_platform::canonicalize(&self.config.data_dir)?.join("systems"))
@@ -120,18 +120,18 @@ impl Harness {
 }
 
 fn unknown(id: &str) -> HarnessError {
-    HarnessError::System(format!("Système inconnu « {id} »"))
+    HarnessError::System(format!("Unknown system \"{id}\""))
 }
 
 fn revoked(id: &str) -> HarnessError {
-    HarnessError::System(format!("Le système « {id} » a été révoqué"))
+    HarnessError::System(format!("The system \"{id}\" was revoked"))
 }
 
 fn lock_catalog(root: &Path) -> Result<File, HarnessError> {
     if let Ok(metadata) = fs::symlink_metadata(root) {
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
             return Err(HarnessError::System(
-                "Le catalogue n’est pas un dossier ordinaire".into(),
+                "The catalog is not an ordinary folder".into(),
             ));
         }
     }
@@ -149,7 +149,7 @@ fn lock_catalog(root: &Path) -> Result<File, HarnessError> {
             }
             Err(std::fs::TryLockError::WouldBlock) => {
                 return Err(HarnessError::System(
-                    "Le catalogue est occupé. Réessaie.".into(),
+                    "The catalog is busy. Try again.".into(),
                 ));
             }
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
@@ -162,7 +162,7 @@ fn read_index(root: &Path) -> Result<Index, HarnessError> {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
         Ok(_) => {
             return Err(HarnessError::System(
-                "Le catalogue n’est pas un dossier ordinaire".into(),
+                "The catalog is not an ordinary folder".into(),
             ))
         }
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Index::new()),
@@ -171,15 +171,10 @@ fn read_index(root: &Path) -> Result<Index, HarnessError> {
     let data = match read_beneath(root, INDEX, INDEX_LIMIT) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Index::new()),
         Err(error) => return Err(error.into()),
-        Ok((_, true)) => {
-            return Err(HarnessError::System(
-                "Catalogue des systèmes trop volumineux".into(),
-            ))
-        }
+        Ok((_, true)) => return Err(HarnessError::System("System catalog too large".into())),
         Ok((data, false)) => data,
     };
-    serde_json::from_slice(&data)
-        .map_err(|error| HarnessError::System(format!("{INDEX} : {error}")))
+    serde_json::from_slice(&data).map_err(|error| HarnessError::System(format!("{INDEX}: {error}")))
 }
 
 fn write_index(root: &Path, index: &Index) -> Result<(), HarnessError> {
@@ -226,7 +221,7 @@ fn publish_snapshot(
     let copied = Snapshot::capture(staging.path()).map_err(HarnessError::System)?;
     if copied.digest() != binding.digest {
         return Err(HarnessError::System(
-            "L’empreinte du système copié a changé".into(),
+            "The digest of the copied system changed".into(),
         ));
     }
     for dir in dirs.iter().rev() {
@@ -247,19 +242,19 @@ fn verify_snapshot(root: &Path, binding: &SystemBinding) -> Result<Snapshot, Har
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     {
-        return Err(HarnessError::System("Liaison de système invalide".into()));
+        return Err(HarnessError::System("Invalid system binding".into()));
     }
     let snapshot = Snapshot::capture(&root.join(&binding.id).join(&binding.digest))
         .map_err(HarnessError::System)?;
     if snapshot.digest() != binding.digest {
         return Err(HarnessError::System(
-            "L’empreinte du système installé a changé".into(),
+            "The digest of the installed system changed".into(),
         ));
     }
     let manifest = snapshot.manifest().map_err(HarnessError::System)?;
     if manifest.id != binding.id || manifest.version != binding.version {
         return Err(HarnessError::System(
-            "Le manifeste ne correspond plus à la liaison".into(),
+            "The manifest no longer matches the binding".into(),
         ));
     }
     Ok(snapshot)
@@ -423,7 +418,7 @@ mod tests {
         fs::write(&manifest_file, manifest.to_string()).unwrap();
         let harness = open(dir.path(), true);
         let error = harness.import_system(&source).unwrap_err().to_string();
-        assert!(error.contains("flag retiré"), "{error}");
+        assert!(error.contains("retired flag"), "{error}");
         assert!(harness.systems().unwrap().is_empty());
     }
 

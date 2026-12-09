@@ -289,7 +289,7 @@ impl Harness {
                     thread.join().unwrap_or_else(|_| {
                         Ok(Report {
                             ok: false,
-                            text: "le sous-agent s'est arrêté brutalement".into(),
+                            text: "the sub-agent stopped abruptly".into(),
                         })
                     })
                 })
@@ -491,7 +491,7 @@ impl Run<'_> {
     fn stopped(&self, personal: &AtomicBool) -> Option<String> {
         self.control.stopped().or_else(|| {
             (self.stop.load(Ordering::SeqCst) || personal.load(Ordering::SeqCst))
-                .then(|| "interrompu par l'utilisateur".to_owned())
+                .then(|| "interrupted by the user".to_owned())
         })
     }
 
@@ -501,7 +501,7 @@ impl Run<'_> {
         crate::engine::StopProbe::new(move || {
             control.stopped().or_else(|| {
                 (stop.load(Ordering::SeqCst) || personal.load(Ordering::SeqCst))
-                    .then(|| "interrompu par l'utilisateur".to_owned())
+                    .then(|| "interrupted by the user".to_owned())
             })
         })
     }
@@ -726,7 +726,7 @@ impl Run<'_> {
             }
             // The report is the last thing said: what comes before is its way there.
             said.pop()
-                .ok_or_else(|| Failure::Engine("le sous-agent n'a rien répondu".into()))
+                .ok_or_else(|| Failure::Engine("the sub-agent gave no answer".into()))
         })();
         outcome
     }
@@ -1026,7 +1026,7 @@ mod tests {
     fn a_delegation_is_checked_before_anything_starts() {
         let none = DeclaredAgents::default();
         let parse = |input: &Value| parse(input, &none, &Kernel);
-        let agent = json!({ "engine": "codex", "title": "Revue", "prompt": "Relis" });
+        let agent = json!({ "engine": "codex", "title": "Review", "prompt": "Review it" });
         assert_eq!(parse(&json!({ "agents": [agent] })).unwrap().len(), 1);
         let chosen = json!({ "agents": [{ "engine": "claude", "title": "T", "prompt": "P", "model": "haiku" }] });
         assert_eq!(parse(&chosen).unwrap()[0].model.as_deref(), Some("haiku"));
@@ -1096,7 +1096,7 @@ mod tests {
 
     #[test]
     fn the_parent_reads_the_reports_as_the_output_of_its_call() {
-        let output = json!({ "status": "ok", "stdout": "=== codex · Revue (report) ===\nRAS", "durationMs": 4 });
+        let output = json!({ "status": "ok", "stdout": "=== codex · Review (report) ===\nNothing to report", "durationMs": 4 });
         let (ok, text) = render_result(&ToolResult::Completed {
             id: "t".into(),
             output,
@@ -1104,6 +1104,6 @@ mod tests {
         });
         assert!(ok);
         assert!(text.starts_with("status: ok (4 ms)"));
-        assert!(text.contains("=== codex · Revue (report) ==="));
+        assert!(text.contains("=== codex · Review (report) ==="));
     }
 }

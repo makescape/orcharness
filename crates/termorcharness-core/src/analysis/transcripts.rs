@@ -39,13 +39,13 @@ pub fn check_transcripts(
                     finding(
                         Severity::Warning,
                         "transcript.behind",
-                        format!("transcription en retard : {found} ligne(s) sur {expected}, tâche encore ouverte"),
+                        format!("transcript behind: {found} line(s) of {expected}, task still open"),
                     )
                 } else {
                     finding(
                         Severity::Error,
                         "transcript.out_of_sync",
-                        format!("transcription différente du journal à la ligne {line} ({found} ligne(s), {expected} attendue(s))"),
+                        format!("transcript differs from the journal at line {line} ({found} line(s), {expected} expected)"),
                     )
                 });
             }
@@ -64,7 +64,7 @@ pub fn check_transcripts(
             turn: None,
             seq: None,
             message: format!(
-                "{} tâche(s) sans transcription (antérieures aux transcriptions, ou écriture échouée) : `journal transcript --rebuild`",
+                "{} task(s) without a transcript (older than transcripts, or failed write): `journal transcript --rebuild`",
                 missing.len()
             ),
         });

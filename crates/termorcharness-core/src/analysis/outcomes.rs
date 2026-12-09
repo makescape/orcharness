@@ -84,7 +84,7 @@ pub fn outcomes(events: &[Event]) -> Outcomes {
                 let outcome = &p["outcome"];
                 let status = text(outcome, "status");
                 report.cells.add(status == "ok");
-                (status != "ok").then(|| format!("{status} : {}", text(outcome, "error")))
+                (status != "ok").then(|| format!("{status}: {}", text(outcome, "error")))
             }
             "agent.started" => {
                 open.insert(text(p, "agentId").to_owned(), event);
@@ -96,7 +96,7 @@ pub fn outcomes(events: &[Event]) -> Outcomes {
                 report.agents.add(ok);
                 (!ok).then(|| {
                     format!(
-                        "{} · {} : {}",
+                        "{} · {}: {}",
                         text(p, "engine"),
                         text(p, "title"),
                         text(p, "text")
@@ -131,7 +131,7 @@ pub fn outcomes(events: &[Event]) -> Outcomes {
             turn: event.turn,
             kind: "agent.unfinished".into(),
             detail: format!(
-                "{} · {} : aucune fin dans le journal, en cours ou coupé par l'arrêt de l'app",
+                "{} · {}: no end in the journal, still running or cut by the app stopping",
                 text(p, "engine"),
                 text(p, "title")
             ),
@@ -185,9 +185,9 @@ mod tests {
                 5,
                 "b",
                 "agent.finished",
-                json!({ "ok": false, "engine": "codex", "title": "Revue", "text": "app-server arrêté" }),
+                json!({ "ok": false, "engine": "codex", "title": "Review", "text": "app-server stopped" }),
             ),
-            event(6, "b", "turn.failed", json!({ "error": "moteur" })),
+            event(6, "b", "turn.failed", json!({ "error": "engine" })),
             event(7, "b", "turn.interrupted", json!({})),
             event(8, "b", "tool.denied", json!({})),
             event(
@@ -200,7 +200,7 @@ mod tests {
                 10,
                 "b",
                 "agent.started",
-                json!({ "agentId": "b", "engine": "claude", "title": "Suivi" }),
+                json!({ "agentId": "b", "engine": "claude", "title": "Follow-up" }),
             ),
             event(
                 11,
@@ -224,9 +224,9 @@ mod tests {
         assert_eq!(
             details,
             [
-                "moteur",
-                "codex · Revue : app-server arrêté",
-                "error : boom"
+                "engine",
+                "codex · Review: app-server stopped",
+                "error: boom"
             ]
         );
     }

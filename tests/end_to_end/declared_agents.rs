@@ -220,10 +220,7 @@ fn a_declared_agent_runs_on_its_engine_read_only_with_its_skills_and_is_journale
     assert_eq!(journaled.len(), 1);
     // The task's engine (claude) cannot list its models: said once, at the load.
     let warnings = journaled[0]["warnings"].to_string();
-    assert!(
-        warnings.contains("catalogue de claude illisible"),
-        "{warnings}"
-    );
+    assert!(warnings.contains("claude catalog unreadable"), "{warnings}");
 
     let delegate = json!({ "agents": [
         { "agent": "reviewer", "title": "Revue", "prompt": "Relis" },
@@ -434,7 +431,7 @@ fn a_kernel_session_never_delegates_to_an_engine_acting_outside_its_kernel() {
         .contains("watcher"));
     let warnings = loaded(&harness, "declared-native")[0]["warnings"].to_string();
     assert!(
-        warnings.contains("moteur « native » hors du noyau isolé"),
+        warnings.contains(r#"engine \"native\" outside the isolated kernel"#),
         "{warnings}"
     );
 

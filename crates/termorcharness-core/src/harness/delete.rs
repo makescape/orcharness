@@ -44,15 +44,16 @@ impl Harness {
         let current = events.iter().find(|event| event.kind == "task.created");
         if original.map(|event| event.seq) != current.map(|event| event.seq) {
             return Err(HarnessError::Apply(
-                "la tâche a changé pendant la suppression ; réessaie".into(),
+                "the task changed during the deletion; try again".into(),
             ));
         }
         super::assembly_recovery::ensure_resolved(&events)?;
         match super::apply::pending_apply(&events) {
-            Ok(Some(_)) => return Err(HarnessError::Apply(
-                "application interrompue : réconcilier les fichiers avant de supprimer la tâche"
-                    .into(),
-            )),
+            Ok(Some(_)) => {
+                return Err(HarnessError::Apply(
+                    "apply interrupted: reconcile the files before deleting the task".into(),
+                ))
+            }
             Err(reason) => return Err(HarnessError::Apply(reason.into())),
             Ok(None) => {}
         }

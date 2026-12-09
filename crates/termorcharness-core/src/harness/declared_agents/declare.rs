@@ -26,7 +26,7 @@ impl Declarations {
         if more {
             self.skipped.push(skip(
                 dir,
-                format!("plus de {MAX_AGENTS} agents : les suivants sont ignorés"),
+                format!("more than {MAX_AGENTS} agents: the next ones are ignored"),
             ));
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -36,12 +36,14 @@ impl Declarations {
             };
             let source = format!("{dir}/{}", entry.name);
             match entry.kind {
-                EntryKind::Link => self.skipped.push(skip(&source, "lien, non suivi".into())),
+                EntryKind::Link => self
+                    .skipped
+                    .push(skip(&source, "link, not followed".into())),
                 EntryKind::Dir => {}
                 EntryKind::File => match read_beneath(root, &source, AGENT_FILE_LIMIT) {
                     Ok((_, true)) => self.skipped.push(skip(
                         &source,
-                        format!("plus de {} Kio", AGENT_FILE_LIMIT / 1024),
+                        format!("more than {} KiB", AGENT_FILE_LIMIT / 1024),
                     )),
                     Ok((data, false)) => {
                         let text = String::from_utf8_lossy(&data);

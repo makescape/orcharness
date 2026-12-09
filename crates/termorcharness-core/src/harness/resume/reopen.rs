@@ -39,8 +39,8 @@ impl Harness {
             });
             if ran {
                 return Err(HarnessError::Reopen(format!(
-                    "{task_id} a tourné sur {name} ({id}), en veille : cette version de \
-                     termorcharness ne le contient pas. Ouvre une nouvelle session."
+                    "{task_id} ran on {name} ({id}), on standby: this version of \
+                     termorcharness does not include it. Open a new session."
                 )));
             }
         }
@@ -68,24 +68,26 @@ impl Harness {
         let created = events
             .iter()
             .find(|e| e.kind == "task.created")
-            .ok_or_else(|| HarnessError::Reopen(format!("{task_id} est absente du journal")))?;
+            .ok_or_else(|| {
+                HarnessError::Reopen(format!("{task_id} is missing from the journal"))
+            })?;
         let p = &created.payload;
         let system = self.reopen_system(task_id, p)?;
         let git_dir = p["gitDir"].as_str().filter(|v| !v.is_empty());
         if p["inPlace"].as_bool() == Some(true) && git_dir.is_none() {
             return Err(HarnessError::Reopen(
-                "une tâche lancée sur place ne se rouvre pas".into(),
+                "a task started in place cannot be reopened".into(),
             ));
         }
         // Workers in another project are retired: such a worker stays closed (fail closed).
         if !p["worker"]["project"].is_null() {
             return Err(HarnessError::Reopen(
-                "un worker lancé dans un autre projet ne se rouvre plus".into(),
+                "a worker started in another project can no longer be reopened".into(),
             ));
         }
         let field = |name: &str| {
             p[name].as_str().filter(|v| !v.is_empty()).ok_or_else(|| {
-                HarnessError::Reopen(format!("task.created sans {name} pour {task_id}"))
+                HarnessError::Reopen(format!("task.created without {name} for {task_id}"))
             })
         };
         // The project's folder (the task's own, for a task run in place), gone
@@ -1082,7 +1084,7 @@ mod tests {
         };
         let gone = |error: HarnessError| {
             assert!(matches!(error, HarnessError::FolderGone(_)), "{error}");
-            assert!(error.to_string().contains("n'existe plus"), "{error}");
+            assert!(error.to_string().contains("no longer exists"), "{error}");
         };
         let harness = open();
 
@@ -1407,12 +1409,12 @@ mod tests {
         )
         .unwrap();
         let cell = format!(
-            "kept = globals().get('kept', 0) + 1\ntry:\n    print(open({:?}).read(), kept)\nexcept OSError:\n    print('refus', kept)",
+            "kept = globals().get('kept', 0) + 1\ntry:\n    print(open({:?}).read(), kept)\nexcept OSError:\n    print('refused', kept)",
             secret.to_string_lossy()
         );
         let output = |harness: &Harness, task: &mut Task| {
             let mut engine = ScriptedEngine::from_cells(&[cell.as_str()]);
-            harness.run_turn(task, "Lis", &mut engine).unwrap();
+            harness.run_turn(task, "Read", &mut engine).unwrap();
             let events = harness.journal().task_events(&task.id).unwrap();
             let last = events.iter().rev().find(|e| e.kind == "kernel.output");
             last.unwrap().payload["text"]
@@ -1423,12 +1425,12 @@ mod tests {
         };
 
         let mut task = harness.create_task_in_folder(&folder, "bascule").unwrap();
-        assert_eq!(output(&harness, &mut task), "refus 1");
+        assert_eq!(output(&harness, &mut task), "refused 1");
 
         // Same side of the sandbox, but the lockfiles become writable: a new kernel.
         harness.set_mode(&mut task, PermissionMode::Auto).unwrap();
         assert!(task.note.as_deref().unwrap().contains("variables"));
-        assert_eq!(output(&harness, &mut task), "refus 1");
+        assert_eq!(output(&harness, &mut task), "refused 1");
 
         // Out of the sandbox: a new kernel, which tells the engine.
         harness.set_mode(&mut task, PermissionMode::Full).unwrap();
@@ -1446,7 +1448,7 @@ mod tests {
         // `kept` came back with the kernel's snapshot, taken in this same mode.
         assert_eq!(output(&harness, &mut task), "lu 2");
         harness.set_mode(&mut task, PermissionMode::Ask).unwrap();
-        assert_eq!(output(&harness, &mut task), "refus 1");
+        assert_eq!(output(&harness, &mut task), "refused 1");
         harness.close_task(task).unwrap();
 
         let changes = harness.journal().task_events("bascule").unwrap();

@@ -190,12 +190,12 @@ impl TaintSource {
         }
     }
 
-    /// For the card, in the window's language.
+    /// For the card.
     pub fn label(&self) -> String {
         match self {
             Self::File { path } => format!("`{path}`"),
             Self::Redacted { at, method } => {
-                format!("un secret expurgé {}", place_fr(at, method, false))
+                format!("a secret redacted {}", place_card(at, method, false))
             }
             Self::Masked {
                 at,
@@ -203,21 +203,21 @@ impl TaintSource {
                 file,
                 form,
             } => format!(
-                "une valeur de `{file}` ({}) masquée {}",
-                form.label(),
-                place_fr(at, method, true)
+                "a value of `{file}` ({}) masked {}",
+                form.describe(),
+                place_card(at, method, true)
             ),
-            Self::Worker { task } => format!("le travailleur {task}, contaminé"),
-            Self::Coordinator { task } => format!("le coordinateur {task}, contaminé"),
+            Self::Worker { task } => format!("worker {task}, tainted"),
+            Self::Coordinator { task } => format!("coordinator {task}, tainted"),
             Self::Image { from, file } => match (from, file) {
-                (ImageFrom::Path, Some(file)) => format!("une image de `{file}` montrée au modèle"),
+                (ImageFrom::Path, Some(file)) => format!("an image of `{file}` shown to the model"),
                 (ImageFrom::McpParams, Some(file)) => {
-                    format!("une image de mcp.call dont les paramètres nomment `{file}`")
+                    format!("an image from mcp.call whose parameters name `{file}`")
                 }
                 (_, Some(file)) => {
-                    format!("une image montrée au modèle par une cellule contaminée par `{file}`")
+                    format!("an image shown to the model by a cell tainted by `{file}`")
                 }
-                _ => "une image montrée au modèle par une cellule contaminée".into(),
+                _ => "an image shown to the model by a tainted cell".into(),
             },
         }
     }
@@ -267,24 +267,18 @@ impl TaintSource {
     }
 }
 
-/// Where a redaction (`expurgé de…`) or a masking (`masquée dans…`) happened, for the card.
-fn place_fr(at: &str, method: &Option<String>, inside: bool) -> String {
+/// Where a redaction (`redacted from…`) or a masking (`masked in…`) happened, for the card.
+fn place_card(at: &str, method: &Option<String>, inside: bool) -> String {
     let method = method.as_deref().unwrap_or("?");
-    let (the, of_the) = if inside {
-        (["dans les", "dans le", "dans la"], "dans le")
-    } else {
-        (["des", "du", "de la"], "du")
-    };
+    let from = if inside { "in" } else { "from" };
     match at {
-        "host.call" => format!("{} paramètres de {method}", the[0]),
-        "host.result" => format!("{} résultat de {method}", the[1]),
-        "agent" => "chez un sous-agent".into(),
-        "worker" => format!("{of_the} résultat d'un travailleur"),
-        "native" if inside => format!("dans l'outil natif {method}"),
-        "native" => format!("de l'outil natif {method}"),
-        "native_memory" if inside => "dans les notes de Claude Code".into(),
-        "native_memory" => "des notes de Claude Code".into(),
-        _ => format!("{} sortie d'une cellule", the[2]),
+        "host.call" => format!("{from} the parameters of {method}"),
+        "host.result" => format!("{from} the result of {method}"),
+        "agent" => "in a sub-agent".into(),
+        "worker" => format!("{from} a worker's result"),
+        "native" => format!("{from} the native tool {method}"),
+        "native_memory" => format!("{from} Claude Code's notes"),
+        _ => format!("{from} a cell's output"),
     }
 }
 
@@ -302,10 +296,10 @@ fn place_en(at: &str, method: &Option<String>) -> String {
     }
 }
 
-/// `contexte contaminé par `.env` et …`, what the card says.
+/// `context tainted by `.env` and …`, what the card says.
 pub fn card_label(sources: &[TaintSource]) -> String {
     let names: Vec<String> = sources.iter().map(TaintSource::label).collect();
-    format!("contexte contaminé par {}", join(&names, "et"))
+    format!("context tainted by {}", join(&names, "and"))
 }
 
 /// The same for the model, with a refusal.
@@ -544,7 +538,7 @@ mod tests {
         assert!(native_tool_files(&tool(&[".env.example", "src/env.rs"], &[])).is_empty());
         assert!(native_tool_files(&tool(&[], &["cat $(printf '.e%s' nv)"])).is_empty());
         let read = TaintSource::redacted("native", Some("read"));
-        assert_eq!(read.label(), "un secret expurgé de l'outil natif read");
+        assert_eq!(read.label(), "a secret redacted from the native tool read");
         assert_eq!(read.describe(), "a redacted secret in the native tool read");
         let hit = Hit {
             file: ".env".into(),
@@ -553,7 +547,7 @@ mod tests {
         let masked = TaintSource::masked("native", Some("shell"), &hit);
         assert_eq!(
             masked.label(),
-            "une valeur de `.env` (en base64) masquée dans l'outil natif shell"
+            "a value of `.env` (in base64) masked in the native tool shell"
         );
         assert!(
             crate::engine::termorcharness_beside_sandbox(&model_note(&[read, masked])).is_empty()
@@ -614,7 +608,7 @@ mod tests {
             from: ImageFrom::Path,
             file: Some(".env.png".into()),
         };
-        assert_eq!(path.label(), "une image de `.env.png` montrée au modèle");
+        assert_eq!(path.label(), "an image of `.env.png` shown to the model");
         assert_eq!(path.describe(), "an image of `.env.png` shown to the model");
         assert_eq!(
             serde_json::to_value(&path).unwrap(),
@@ -626,7 +620,7 @@ mod tests {
         };
         assert_eq!(
             card_label(std::slice::from_ref(&cell)),
-            "contexte contaminé par une image montrée au modèle par une cellule contaminée par `.env`"
+            "context tainted by an image shown to the model by a cell tainted by `.env`"
         );
         assert_eq!(
             model_note(std::slice::from_ref(&cell)),
@@ -639,7 +633,7 @@ mod tests {
         };
         assert_eq!(
             unnamed.label(),
-            "une image montrée au modèle par une cellule contaminée"
+            "an image shown to the model by a tainted cell"
         );
         assert_eq!(
             serde_json::to_value(&unnamed).unwrap(),
@@ -651,7 +645,7 @@ mod tests {
         };
         assert_eq!(
             mcp.label(),
-            "une image de mcp.call dont les paramètres nomment `.env`"
+            "an image from mcp.call whose parameters name `.env`"
         );
         assert_eq!(
             mcp.describe(),
@@ -738,7 +732,7 @@ mod tests {
         ];
         assert_eq!(
             card_label(&sources),
-            "contexte contaminé par `.env` et un secret expurgé des paramètres de mcp.call"
+            "context tainted by `.env` and a secret redacted from the parameters of mcp.call"
         );
         assert!(model_note(&sources[..1]).starts_with("this task's context is tainted by `.env`"));
         let journaled = serde_json::to_value(&sources[1]).unwrap();
@@ -757,7 +751,7 @@ mod tests {
         let masked = TaintSource::masked("host.call", Some("mcp.call"), &hit);
         assert_eq!(
             masked.label(),
-            "une valeur de `.env` (en base64) masquée dans les paramètres de mcp.call"
+            "a value of `.env` (in base64) masked in the parameters of mcp.call"
         );
         assert_eq!(
             masked.describe(),

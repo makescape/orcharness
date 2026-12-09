@@ -880,7 +880,7 @@ fn a_stopped_worker_ends_its_turn_and_runs_nothing_more() {
         failed[0]["error"]
             .as_str()
             .unwrap()
-            .contains("tour arrêté avant sa fin"),
+            .contains("turn stopped before its end"),
         "{failed:?}"
     );
     assert!(kinds(&at.harness, "coord-s-w1", "turn.finished").is_empty());

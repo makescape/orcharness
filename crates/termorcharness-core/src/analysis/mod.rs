@@ -116,7 +116,7 @@ pub fn analyze(events: &[Event]) -> Report {
             turn: None,
             seq: None,
             message: format!(
-                "{without_flags} tâche(s) sans état des feature flags (journal antérieur, ou tâche créée ailleurs)"
+                "{without_flags} task(s) without a feature flag state (older journal, or task created elsewhere)"
             ),
         });
     }

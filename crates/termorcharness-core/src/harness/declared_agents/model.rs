@@ -75,7 +75,7 @@ impl ModelSpec {
             let (engine, model) = (engine.trim(), model.trim());
             if engine.is_empty() || model.is_empty() || model == "inherit" {
                 return Err(format!(
-                    "modèle « {text} » illisible : moteur:modèle, strong ou fast"
+                    "unreadable model \"{text}\": engine:model, strong or fast"
                 ));
             }
             if model == "default" {
@@ -100,7 +100,7 @@ impl ModelSpec {
                 model: text.to_owned(),
             }),
             Format::Termorcharness => Err(format!(
-                "modèle « {text} » sans moteur : écrire moteur:modèle, strong ou fast ; l'agent prend le modèle par défaut"
+                "model \"{text}\" without an engine: write engine:model, strong or fast; the agent takes the default model"
             )),
         }
     }
@@ -155,7 +155,7 @@ pub(super) fn resolve(
     let engine = spec.engine().unwrap_or(source.home_engine()).to_owned();
     if !engines.is_empty() && !engines.contains(&engine) {
         return Err(format!(
-            "moteur « {engine} » absent de cette machine ({}) : agent non chargé",
+            "engine \"{engine}\" missing from this machine ({}): agent not loaded",
             engines.join(", ")
         ));
     }
@@ -177,11 +177,11 @@ pub(super) fn resolve(
                     None
                 }
                 None => Some(format!(
-                    "catalogue de {engine} vide : modèle par défaut du moteur"
+                    "{engine} catalog empty: the engine's default model"
                 )),
             },
             Err(e) => Some(format!(
-                "catalogue de {engine} illisible ({e}) : modèle par défaut du moteur"
+                "{engine} catalog unreadable ({e}): the engine's default model"
             )),
         },
         ModelSpec::Model { model, .. } => match catalogs.get(source, &engine) {
@@ -190,12 +190,12 @@ pub(super) fn resolve(
                 None
             }
             Ok(_) => Some(format!(
-                "modèle « {model} » absent du catalogue de {engine} : modèle par défaut du moteur"
+                "model \"{model}\" missing from the {engine} catalog: the engine's default model"
             )),
             Err(e) => {
                 resolved.model = Some(model.clone());
                 Some(format!(
-                    "catalogue de {engine} illisible ({e}) : modèle « {model} » gardé sans vérification"
+                    "{engine} catalog unreadable ({e}): model \"{model}\" kept without a check"
                 ))
             }
         },
@@ -291,20 +291,20 @@ mod tests {
         // The task's engine (claude) cannot list its models: the default one.
         let (role, warning) = run("fort", Format::Termorcharness).unwrap();
         assert_eq!(role.model, None);
-        assert!(warning.unwrap().contains("illisible (not signed in)"));
+        assert!(warning.unwrap().contains("unreadable (not signed in)"));
         // Claude Code's own files name its models without an engine.
         let (haiku, warning) = run("haiku", Format::ClaudeCode).unwrap();
         assert_eq!(
             (haiku.engine.as_str(), haiku.model.as_deref()),
             ("claude", Some("haiku"))
         );
-        assert!(warning.unwrap().contains("sans vérification"));
+        assert!(warning.unwrap().contains("without a check"));
         let (unknown, warning) = run("codex:gpt-9", Format::Termorcharness).unwrap();
         assert_eq!(unknown.model, None);
-        assert!(warning.unwrap().contains("absent du catalogue"));
+        assert!(warning.unwrap().contains("missing from the codex catalog"));
         assert!(run("opencode:x", Format::Termorcharness)
             .unwrap_err()
-            .contains("absent de cette machine (codex, claude)"));
+            .contains("missing from this machine (codex, claude)"));
         assert!(ModelSpec::parse("haiku", Format::Termorcharness).is_err());
         assert!(ModelSpec::parse("codex:", Format::Termorcharness).is_err());
     }

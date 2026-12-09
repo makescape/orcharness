@@ -70,7 +70,7 @@ fn a_worker_says_how_its_last_turn_ended() {
         5,
         Some(1),
         "turn.failed",
-        json!({ "error": "moteur : quota" }),
+        json!({ "error": "engine: quota" }),
     );
     let status = |events: &[Event], state| worker_status(&record(), events, &state);
     let done = status(&[started.clone(), finished.clone()], WorkerState::Idle);
@@ -78,7 +78,7 @@ fn a_worker_says_how_its_last_turn_ended() {
     assert_eq!(
         status(&[started.clone(), failed], WorkerState::Idle).step,
         WorkerStep::Failed {
-            error: "moteur : quota".into()
+            error: "engine: quota".into()
         }
     );
     // Closed: after its turn, or in the middle of it (stopped).
@@ -91,9 +91,9 @@ fn a_worker_says_how_its_last_turn_ended() {
         WorkerStep::Closed { finished: false }
     );
     assert_eq!(
-        status(&[], WorkerState::Failed("pas de moteur".into())).step,
+        status(&[], WorkerState::Failed("no engine".into())).step,
         WorkerStep::Failed {
-            error: "pas de moteur".into()
+            error: "no engine".into()
         }
     );
     assert!(status(&[], WorkerState::Working).working());

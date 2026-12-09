@@ -169,11 +169,11 @@ impl DeclaredAgents {
             };
             let digest = sha256(&data);
             if candidate.sha256.as_ref().is_some_and(|d| *d != digest) {
-                warn("changé depuis sa lecture : il revient au message suivant".into());
+                warn("changed since it was read: it comes back at the next message".into());
                 continue;
             }
             let Ok(text) = String::from_utf8(data) else {
-                warn("pas en UTF-8".into());
+                warn("not UTF-8".into());
                 continue;
             };
             let file = match parse(&text, candidate.format) {
@@ -188,17 +188,17 @@ impl DeclaredAgents {
                     .system
                     .is_some_and(|system| system.manifest.agents.contains(&file.name))
             {
-                warn(format!("le système réserve le nom {}", file.name));
+                warn(format!("the system reserves the name {}", file.name));
                 continue;
             }
             if let Some(kept) = agents.iter().find(|a| a.name == file.name) {
-                warn(format!("même nom que {}, qui prévaut", kept.path));
+                warn(format!("same name as {}, which wins", kept.path));
                 continue;
             }
             let engine = file.model.engine().unwrap_or(at.source.home_engine());
             if outside.iter().any(|e| e == engine) {
                 warn(format!(
-                    "moteur « {engine} » hors du noyau isolé : une session isolée ne le lance pas, agent non chargé"
+                    "engine \"{engine}\" outside the isolated kernel: an isolated session does not start it, agent not loaded"
                 ));
                 withheld.push(file.name);
                 continue;
@@ -219,7 +219,7 @@ impl DeclaredAgents {
                     .into_iter()
                     .partition(|name| at.skills.skills.iter().any(|s| s.name == *name));
                 for name in unknown {
-                    warn(format!("skill « {name} » absent de la tâche : ignoré"));
+                    warn(format!("skill \"{name}\" missing from the task: ignored"));
                 }
                 known
             });
@@ -227,12 +227,12 @@ impl DeclaredAgents {
                 file.mcp.into_iter().partition(|name| at.mcp.contains(name));
             for name in unknown {
                 warn(format!(
-                    "serveur MCP « {name} » absent de la tâche : ignoré"
+                    "MCP server \"{name}\" missing from the task: ignored"
                 ));
             }
             if !mcp.is_empty() {
                 warn(format!(
-                    "serveurs MCP {} : un sous-agent ne les appelle pas encore, chaque appel demandant une carte",
+                    "MCP servers {}: a sub-agent does not call them yet, as each call needs a card",
                     mcp.join(", ")
                 ));
             }
@@ -368,7 +368,7 @@ fn user_candidates(dir: &Path, warnings: &mut Vec<AgentWarning>) -> Vec<Candidat
         Err(e) => {
             warnings.push(AgentWarning {
                 path: shown,
-                reason: format!("dossier illisible ({e})"),
+                reason: format!("unreadable folder ({e})"),
             });
             return Vec::new();
         }
@@ -378,7 +378,7 @@ fn user_candidates(dir: &Path, warnings: &mut Vec<AgentWarning>) -> Vec<Candidat
         Err(e) => {
             warnings.push(AgentWarning {
                 path: shown,
-                reason: format!("dossier illisible ({e})"),
+                reason: format!("unreadable folder ({e})"),
             });
             return Vec::new();
         }
@@ -386,7 +386,7 @@ fn user_candidates(dir: &Path, warnings: &mut Vec<AgentWarning>) -> Vec<Candidat
     if more {
         warnings.push(AgentWarning {
             path: shown,
-            reason: format!("plus de {MAX_USER_AGENTS} agents : les suivants sont ignorés"),
+            reason: format!("more than {MAX_USER_AGENTS} agents: the next ones are ignored"),
         });
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -401,7 +401,7 @@ fn user_candidates(dir: &Path, warnings: &mut Vec<AgentWarning>) -> Vec<Candidat
                 origin: AgentOrigin::User,
                 format: Format::Termorcharness,
                 read: Box::new(move || match link {
-                    true => Err("lien, non suivi".into()),
+                    true => Err("link, not followed".into()),
                     false => read_file(&root, &name),
                 }),
                 sha256: None,
@@ -412,7 +412,7 @@ fn user_candidates(dir: &Path, warnings: &mut Vec<AgentWarning>) -> Vec<Candidat
 
 fn read_file(root: &Path, source: &str) -> Result<Vec<u8>, String> {
     match read_beneath(root, source, AGENT_FILE_LIMIT) {
-        Ok((_, true)) => Err(format!("plus de {} Kio", AGENT_FILE_LIMIT / 1024)),
+        Ok((_, true)) => Err(format!("more than {} KiB", AGENT_FILE_LIMIT / 1024)),
         Ok((data, false)) => Ok(data),
         Err(e) => Err(format!("non lu ({e})")),
     }

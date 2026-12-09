@@ -145,7 +145,7 @@ fn cycle(nodes: &[PlanNode]) -> Option<Vec<String>> {
 pub(super) fn node(id: &str, after: &[&str]) -> PlanNode {
     PlanNode {
         id: id.into(),
-        title: format!("Tâche {id}"),
+        title: format!("Task {id}"),
         prompt: format!("fais {id}"),
         after: after.iter().map(|a| a.to_string()).collect(),
         agent: None,
@@ -162,12 +162,12 @@ mod tests {
     #[test]
     fn a_plan_is_a_graph_without_cycle_within_the_workers_left() {
         let mut a = node("a", &[]);
-        a.title = " Tâche
+        a.title = " Task
   a "
         .into();
         let plan = check(vec![a, node("b", &[]), node("c", &["a", "b", "a"])], 8).unwrap();
         assert_eq!(plan[2].after, ["a", "b"], "each dependency once");
-        assert_eq!(plan[0].title, "Tâche a", "on one line");
+        assert_eq!(plan[0].title, "Task a", "on one line");
 
         let refused = |nodes, room| check(nodes, room).unwrap_err();
         assert!(refused(vec![], 8).contains("at least one"));

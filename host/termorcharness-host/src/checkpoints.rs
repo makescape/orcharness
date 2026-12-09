@@ -255,7 +255,7 @@ mod tests {
         let call = |method| crate::rpc::dispatch(&host, method, json!({"taskId":task_id}));
         assert!(call("harness_undo_turn")
             .unwrap_err()
-            .contains("aucun tour terminé"));
+            .contains("no finished turn"));
         let (sender, receiver) = std::sync::mpsc::channel();
         host.subscribe(move |update| sender.send(update).is_ok())
             .unwrap();
@@ -341,7 +341,7 @@ mod tests {
         harness.close_task(task).unwrap();
         assert!(call("harness_redo_turn")
             .unwrap_err()
-            .contains("aucun tour à rétablir"));
+            .contains("no turn to redo"));
         assert!(!read().contains("deuxième message"));
 
         // A journal can still name a checkpoint whose Git object was lost.
@@ -358,7 +358,7 @@ mod tests {
         }
         let refused = call("harness_undo_turn").unwrap_err();
         assert!(
-            refused.contains("le checkpoint du tour a disparu"),
+            refused.contains("the turn's checkpoint is gone"),
             "{refused}"
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "replacement turn");
@@ -389,7 +389,7 @@ mod tests {
         let unknown = host
             .fork_task("desk-source-1", "7", "desk-fork-0")
             .unwrap_err();
-        assert!(unknown.contains("le tour 7"), "{unknown}");
+        assert!(unknown.contains("turn 7"), "{unknown}");
         let fork = host.fork_task("desk-source-1", "1", "desk-fork-1").unwrap();
         assert_eq!(
             (fork.task_id.as_str(), fork.source.as_str(), fork.turn),

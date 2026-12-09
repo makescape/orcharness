@@ -54,29 +54,26 @@ impl TaskCheck<'_> {
                         "engine.tools_unexpected",
                         event,
                         format!(
-                            "Claude Code expose {tools:?} : un outil hors de ceux du harnais, ou pas run_code"
+                            "Claude Code exposes {tools:?}: a tool outside the harness's, or no run_code"
                         ),
                     );
                 }
             }
             "engine.claude.model" if !payload["previous"].is_null() => {
                 let message = format!(
-                    "modèle changé en cours de session : {} → {}",
+                    "model changed during the session: {} → {}",
                     text(payload, "previous"),
                     text(payload, "model")
                 );
                 self.report(Severity::Warning, "engine.model_changed", event, message);
             }
             "engine.codex.model.rerouted" => {
-                let message = format!(
-                    "modèle redirigé par Codex : {}",
-                    short(&payload.to_string())
-                );
+                let message = format!("model rerouted by Codex: {}", short(&payload.to_string()));
                 self.report(Severity::Warning, "engine.model_changed", event, message);
             }
             "engine.claude.refusal" => {
                 let message = format!(
-                    "refus du fournisseur ({}) sur {}",
+                    "provider refusal ({}) on {}",
                     text(payload, "category"),
                     text(payload, "originalModel")
                 );
@@ -88,12 +85,12 @@ impl TaskCheck<'_> {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 if !status.is_empty() && status != "allowed" {
-                    let message = format!("limite d'abonnement : {status}");
+                    let message = format!("subscription limit: {status}");
                     self.report(Severity::Warning, "engine.rate_limit", event, message);
                 }
             }
             "engine.codex.warning" | "engine.codex.error" | "engine.codex.configWarning" => {
-                let message = format!("Codex : {}", short(text(payload, "message")));
+                let message = format!("Codex: {}", short(text(payload, "message")));
                 self.report(Severity::Warning, "engine.warning", event, message);
             }
             "engine.codex.declined" | "engine.claude.declined" => {
@@ -103,7 +100,7 @@ impl TaskCheck<'_> {
                 } else {
                     method
                 };
-                let message = format!("demande du moteur refusée par termorcharness : {method}");
+                let message = format!("engine request refused by termorcharness: {method}");
                 self.report(Severity::Info, "engine.declined", event, message);
             }
             _ => {}

@@ -31,9 +31,9 @@ pub(super) fn entries(text: &str) -> Result<Vec<Named>, String> {
     let root = DeTable::parse(text).map_err(|error| match error.span() {
         Some(span) => {
             let (line, column) = position(text, span.start);
-            format!("TOML illisible ligne {line}, colonne {column}")
+            format!("unreadable TOML at line {line}, column {column}")
         }
-        None => "TOML illisible".to_owned(),
+        None => "unreadable TOML".to_owned(),
     })?;
     let Some((_, servers)) = root
         .get_ref()
@@ -44,7 +44,7 @@ pub(super) fn entries(text: &str) -> Result<Vec<Named>, String> {
     };
     let DeValue::Table(table) = servers.get_ref() else {
         return Err(format!(
-            "{} : mcp_servers n'est pas une table",
+            "{}: mcp_servers is not a table",
             line(text, servers)
         ));
     };
@@ -56,7 +56,7 @@ pub(super) fn entries(text: &str) -> Result<Vec<Named>, String> {
             // variables' ([`Entry::resolve`]).
             let entry = common(text, server).and_then(|value| {
                 let mut entry = Entry::parse(&name, &value)
-                    .map_err(|e| format!("{} : {e}", line(text, server)))?;
+                    .map_err(|e| format!("{}: {e}", line(text, server)))?;
                 entry.line = Some(position(text, server.span().start).0);
                 Ok(entry)
             });
@@ -75,9 +75,9 @@ fn position(text: &str, offset: usize) -> (usize, usize) {
     )
 }
 
-/// `ligne N` of a value of `text`.
+/// `line N` of a value of `text`.
 fn line(text: &str, value: &Spanned<DeValue>) -> String {
-    format!("ligne {}", position(text, value.span().start).0)
+    format!("line {}", position(text, value.span().start).0)
 }
 
 /// A server's table in the common format. As Codex, a stdio field next to `url`, or
@@ -86,13 +86,13 @@ fn common(text: &str, server: &Spanned<DeValue>) -> Result<Value, String> {
     let at = |value: &Spanned<DeValue>| line(text, value);
     let fields = match server.get_ref() {
         DeValue::Table(fields) => fields,
-        DeValue::Array(_) => return Err(format!("{} : tableau de tables non lu", at(server))),
-        _ => return Err(format!("{} : une table est attendue", at(server))),
+        DeValue::Array(_) => return Err(format!("{}: array of tables not read", at(server))),
+        _ => return Err(format!("{}: a table is expected", at(server))),
     };
     // The field only: a key under `env` or a header may say more than its name.
     let string = |value: &Spanned<DeValue>, key: &str| match value.get_ref().as_str() {
         Some(text) => Ok(text.to_owned()),
-        None => Err(format!("{} : {key} attend une chaîne", at(value))),
+        None => Err(format!("{}: {key} expects a string", at(value))),
     };
     let strings = |value: &Spanned<DeValue>, key: &str| -> Result<Vec<(String, String)>, String> {
         match value.get_ref() {
@@ -100,7 +100,7 @@ fn common(text: &str, server: &Spanned<DeValue>) -> Result<Value, String> {
                 .iter()
                 .map(|(name, value)| Ok((name.get_ref().to_string(), string(value, key)?)))
                 .collect(),
-            _ => Err(format!("{} : {key} attend une table de chaînes", at(value))),
+            _ => Err(format!("{}: {key} expects a table of strings", at(value))),
         }
     };
     // A variable's name, never quoted: it may be a value written in the wrong place.
@@ -108,7 +108,7 @@ fn common(text: &str, server: &Spanned<DeValue>) -> Result<Value, String> {
         if redact::variable_name(&name) {
             Ok(name)
         } else {
-            Err(format!("{} : {key}, nom de variable invalide", at(value)))
+            Err(format!("{}: {key}, invalid variable name", at(value)))
         }
     };
     let mut out = Map::new();
@@ -125,7 +125,7 @@ fn common(text: &str, server: &Spanned<DeValue>) -> Result<Value, String> {
             }
             "args" => {
                 let DeValue::Array(args) = value.get_ref() else {
-                    return Err(format!("{} : args attend un tableau de chaînes", at(value)));
+                    return Err(format!("{}: args expects an array of strings", at(value)));
                 };
                 let args = args
                     .iter()
@@ -138,11 +138,11 @@ fn common(text: &str, server: &Spanned<DeValue>) -> Result<Value, String> {
                 Some(false) => {
                     out.insert("disabled".into(), json!(true));
                 }
-                None => return Err(format!("{} : enabled attend un booléen", at(value))),
+                None => return Err(format!("{}: enabled expects a boolean", at(value))),
             },
             "env" => {
                 let DeValue::Table(pairs) = value.get_ref() else {
-                    return Err(format!("{} : env attend une table de chaînes", at(value)));
+                    return Err(format!("{}: env expects a table of strings", at(value)));
                 };
                 for (name, text) in pairs {
                     let name = variable(name.get_ref().to_string(), text, key)?;
@@ -151,7 +151,7 @@ fn common(text: &str, server: &Spanned<DeValue>) -> Result<Value, String> {
             }
             "env_vars" => {
                 let DeValue::Array(names) = value.get_ref() else {
-                    return Err(format!("{} : env_vars attend un tableau", at(value)));
+                    return Err(format!("{}: env_vars expects an array", at(value)));
                 };
                 for item in names.iter() {
                     passed.push(variable(env_var(text, item)?, item, key)?);
@@ -164,7 +164,7 @@ fn common(text: &str, server: &Spanned<DeValue>) -> Result<Value, String> {
             }
             "env_http_headers" => {
                 let DeValue::Table(pairs) = value.get_ref() else {
-                    return Err(format!("{} : {key} attend une table de chaînes", at(value)));
+                    return Err(format!("{}: {key} expects a table of strings", at(value)));
                 };
                 for (header, name) in pairs {
                     let name = variable(string(name, key)?, name, key)?;
@@ -198,21 +198,21 @@ fn common(text: &str, server: &Spanned<DeValue>) -> Result<Value, String> {
         ("", &[])
     };
     if let Some((key, at)) = present.iter().find(|(k, _)| conflicts.contains(k)) {
-        return Err(format!("{at} : {key} ne va pas avec {transport}"));
+        return Err(format!("{at}: {key} does not go with {transport}"));
     }
     // What Codex can do and this harness cannot: never run in its place otherwise.
     let field = |wanted: &str| fields.iter().find(|(k, _)| *k.get_ref() == wanted);
     if let Some((_, id)) = field("environment_id") {
         if id.get_ref().as_str() != Some("local") {
             return Err(format!(
-                "{} : environment_id, exécuteur distant non pris en charge",
+                "{}: environment_id, remote executor not supported",
                 at(id)
             ));
         }
     }
     if let Some((_, helper)) = field("http_headers_helper") {
         return Err(format!(
-            "{} : http_headers_helper non pris en charge par termorcharness",
+            "{}: http_headers_helper not supported by termorcharness",
             at(helper)
         ));
     }
@@ -241,7 +241,7 @@ fn env_var(text: &str, item: &Spanned<DeValue>) -> Result<String, String> {
                 .iter()
                 .any(|(k, _)| !matches!(k.get_ref().as_ref(), "name" | "source"))
             {
-                return Err(format!("{at} : env_vars, champ inconnu"));
+                return Err(format!("{at}: env_vars, unknown field"));
             }
             let field = |wanted: &str| {
                 fields
@@ -257,12 +257,12 @@ fn env_var(text: &str, item: &Spanned<DeValue>) -> Result<String, String> {
                     Ok(name.to_string())
                 }
                 (Some(DeValue::String(_)), Some(_)) => {
-                    Err(format!("{at} : env_vars, seule la source local est lue"))
+                    Err(format!("{at}: env_vars, only the local source is read"))
                 }
-                _ => Err(format!("{at} : env_vars attend un nom en chaîne")),
+                _ => Err(format!("{at}: env_vars expects a name as a string")),
             }
         }
-        _ => Err(format!("{at} : env_vars attend une chaîne ou une table")),
+        _ => Err(format!("{at}: env_vars expects a string or a table")),
     }
 }
 
@@ -299,7 +299,7 @@ mod tests {
             "[mcp_servers.leak]\ncommand = \"x\"\nenv = { A \"secret-value-xyz\", B = \"y\" }\n";
         let reason = entries(broken).unwrap_err();
         assert!(
-            reason.starts_with("TOML illisible ligne 3, colonne "),
+            reason.starts_with("unreadable TOML at line 3, column "),
             "{reason}"
         );
         assert!(!reason.contains("secret-value-xyz"), "{reason}");
@@ -308,16 +308,16 @@ mod tests {
         assert_eq!(skipped.len(), 2);
         for (name, entry) in &skipped {
             let reason = entry.as_ref().unwrap_err();
-            assert!(reason.starts_with("ligne "), "{name}: {reason}");
+            assert!(reason.starts_with("line "), "{name}: {reason}");
             assert!(!reason.contains("secret-value-xyz"), "{name}: {reason}");
         }
         assert_eq!(
             skipped[0].1.as_ref().unwrap_err(),
-            "ligne 2 : command attend une chaîne"
+            "line 2: command expects a string"
         );
         assert_eq!(
             skipped[1].1.as_ref().unwrap_err(),
-            "ligne 5 : env attend une chaîne"
+            "line 5: env expects a string"
         );
         // A server that reads goes through the common check too.
         let checked = found("[mcp_servers.ok]\nurl = \"https://x\"\n[mcp_servers.bad]\nurl = \"https://x\"\ncommand = \"y\"\n");
@@ -374,7 +374,7 @@ command = "x"
         assert!(server(text, "bad").unwrap_err().contains("command"));
         assert!(server(text, "list")
             .unwrap_err()
-            .contains("tableau de tables"));
+            .contains("array of tables"));
         assert!(server(text, "fake").is_err(), "inside a string: no table");
     }
 
@@ -414,7 +414,7 @@ command = "x"
         let remote = "[mcp_servers.g]\ncommand = \"g\"\nenv_vars = [{ name = \"T\", source = \"remote\" }]\n";
         assert_eq!(
             server(remote, "g").unwrap_err(),
-            "ligne 3 : env_vars, seule la source local est lue"
+            "line 3: env_vars, only the local source is read"
         );
     }
 
@@ -425,36 +425,36 @@ command = "x"
         let refused = found(names);
         assert_eq!(
             refused[0].1.as_ref().unwrap_err(),
-            "ligne 3 : env_vars, nom de variable invalide"
+            "line 3: env_vars, invalid variable name"
         );
         assert_eq!(
             refused[1].1.as_ref().unwrap_err(),
-            "ligne 6 : env, nom de variable invalide"
+            "line 6: env, invalid variable name"
         );
         assert_eq!(
             refused[2].1.as_ref().unwrap_err(),
-            "ligne 9 : bearer_token_env_var, nom de variable invalide"
+            "line 9: bearer_token_env_var, invalid variable name"
         );
         // The common check's refusal keeps the server's line.
         let empty = found("model = \"x\"\n[mcp_servers.d]\ncommand = \"\"\n");
         let reason = empty[0].1.as_ref().unwrap_err();
-        assert!(reason.starts_with("ligne 2 : d : "), "{reason}");
+        assert!(reason.starts_with("line 2: d: "), "{reason}");
         // An unknown field of an `env_vars` table, a typo of `source` included.
         let typo = "[mcp_servers.e]\ncommand = \"e\"\nenv_vars = [{ name = \"TOKEN\", soruce = \"remote\" }]\n";
         assert_eq!(
             server(typo, "e").unwrap_err(),
-            "ligne 3 : env_vars, champ inconnu"
+            "line 3: env_vars, unknown field"
         );
         // Two transports: Codex refuses `url` next to `command`, `args` next to `url`.
         let both = "mcp_servers.f.command = \"f\"\nmcp_servers.f.url = \"https://f.example\"\n";
         assert_eq!(
             server(both, "f").unwrap_err(),
-            "ligne 2 : url ne va pas avec command"
+            "line 2: url does not go with command"
         );
         let args = "[mcp_servers.g]\nurl = \"https://g.example\"\nargs = []\n";
         assert_eq!(
             server(args, "g").unwrap_err(),
-            "ligne 3 : args ne va pas avec url"
+            "line 3: args does not go with url"
         );
     }
 
@@ -468,7 +468,7 @@ command = "x"
         let reason = entry.unwrap().resolve(&HashMap::new()).unwrap_err();
         assert_eq!(
             reason,
-            "ligne 2 : a : headers, variable absente sur cette machine"
+            "line 2: a: headers, variable missing on this machine"
         );
     }
 
@@ -491,7 +491,7 @@ command = "x"
             let key = field.split(' ').next().unwrap();
             assert_eq!(
                 refused(&format!("command = \"c\"\n{field}")),
-                format!("ligne 3 : {key} ne va pas avec command")
+                format!("line 3: {key} does not go with command")
             );
         }
         let remote = [
@@ -505,7 +505,7 @@ command = "x"
             let key = field.split(' ').next().unwrap();
             assert_eq!(
                 refused(&format!("url = \"https://s.example\"\n{field}")),
-                format!("ligne 3 : {key} ne va pas avec url")
+                format!("line 3: {key} does not go with url")
             );
         }
     }
@@ -515,7 +515,7 @@ command = "x"
         let text = "[mcp_servers.s]\ncommand = \"s\"\nenvironment_id = \"box\"\n";
         assert_eq!(
             server(text, "s").unwrap_err(),
-            "ligne 3 : environment_id, exécuteur distant non pris en charge"
+            "line 3: environment_id, remote executor not supported"
         );
         let local = "[mcp_servers.s]\ncommand = \"s\"\nenvironment_id = \"local\"\n";
         assert!(server(local, "s").is_ok());
@@ -526,7 +526,7 @@ command = "x"
         let text = "[mcp_servers.s]\nurl = \"https://s.example\"\nhttp_headers_helper = \"print-headers\"\n";
         assert_eq!(
             server(text, "s").unwrap_err(),
-            "ligne 3 : http_headers_helper non pris en charge par termorcharness"
+            "line 3: http_headers_helper not supported by termorcharness"
         );
     }
 
@@ -548,12 +548,12 @@ command = "x"
         let text = "[mcp_servers.a]\ncommand = \"a\"\nargs = [\"x\" \"y\"]\n";
         let reason = entries(text).unwrap_err();
         assert!(
-            reason.starts_with("TOML illisible ligne 3, colonne "),
+            reason.starts_with("unreadable TOML at line 3, column "),
             "{reason}"
         );
         assert_eq!(
             entries("mcp_servers = 1\n").unwrap_err(),
-            "ligne 1 : mcp_servers n'est pas une table"
+            "line 1: mcp_servers is not a table"
         );
         assert!(entries("model = \"x\"\n").unwrap().is_empty());
     }

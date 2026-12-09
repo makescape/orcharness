@@ -196,10 +196,10 @@ impl Declarations {
     /// A configuration file as text; `None` when it is not there or not read.
     fn config(&mut self, root: &Path, source: &str) -> Option<String> {
         match read_beneath(root, source, CONFIG_LIMIT) {
-            Ok((_, true)) => self.skip(source, format!("plus de {} Kio", CONFIG_LIMIT / 1024)),
+            Ok((_, true)) => self.skip(source, format!("more than {} KiB", CONFIG_LIMIT / 1024)),
             Ok((data, false)) => match String::from_utf8(data) {
                 Ok(text) => return Some(text),
-                Err(_) => self.skip(source, "pas en UTF-8"),
+                Err(_) => self.skip(source, "not UTF-8"),
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => self.skip(source, unread(&e)),
@@ -210,7 +210,7 @@ impl Declarations {
     fn mcp_json(&mut self, source: &str, text: &str) {
         let value: Value = match serde_json::from_str(text) {
             Ok(value) => value,
-            Err(e) => return self.skip(source, format!("JSON illisible : {e}")),
+            Err(e) => return self.skip(source, format!("unreadable JSON: {e}")),
         };
         match value.get("mcpServers") {
             None | Some(Value::Null) => {}
@@ -226,7 +226,7 @@ impl Declarations {
                     });
                 }
             }
-            Some(_) => self.skip(source, "mcpServers n'est pas un objet"),
+            Some(_) => self.skip(source, "mcpServers is not an object"),
         }
     }
 
@@ -278,14 +278,14 @@ impl Declarations {
         if more {
             self.skip(
                 dir,
-                format!("plus de {MAX_SKILLS} skills : les suivants sont ignorés"),
+                format!("more than {MAX_SKILLS} skills: the next ones are ignored"),
             );
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         for entry in entries {
             let folder = join(dir, &entry.name);
             match entry.kind {
-                EntryKind::Link => self.skip(&folder, "lien, non suivi"),
+                EntryKind::Link => self.skip(&folder, "link, not followed"),
                 EntryKind::File => {}
                 EntryKind::Dir => self.skill(root, &folder, entry.name),
             }
@@ -347,15 +347,15 @@ fn skill_files(
     let dir = join(folder, within);
     let (mut entries, more) = list_beneath(root, &dir, SKILL_FILES).map_err(|e| unread(&e))?;
     if more {
-        return Err(format!("plus de {SKILL_FILES} fichiers"));
+        return Err(format!("more than {SKILL_FILES} files"));
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     for entry in entries {
         let path = join(within, &entry.name);
         match entry.kind {
-            EntryKind::Link => return Err(format!("{path} est un lien, non suivi")),
+            EntryKind::Link => return Err(format!("{path} is a link, not followed")),
             EntryKind::Dir if depth + 1 >= SKILL_DEPTH => {
-                return Err(format!("dossiers sur plus de {SKILL_DEPTH} niveaux"))
+                return Err(format!("folders deeper than {SKILL_DEPTH} levels"))
             }
             EntryKind::Dir => skill_files(root, folder, &path, depth + 1, files, bytes)?,
             EntryKind::File => {
@@ -363,12 +363,12 @@ fn skill_files(
                 let (data, cut) =
                     read_beneath(root, &join(folder, &path), room).map_err(|e| unread(&e))?;
                 if cut {
-                    return Err(format!("plus de {} Mio", SKILL_BYTES / 1024 / 1024));
+                    return Err(format!("more than {} MiB", SKILL_BYTES / 1024 / 1024));
                 }
                 *bytes += data.len() as u64;
                 files.push((path, sha256(&data)));
                 if files.len() > SKILL_FILES {
-                    return Err(format!("plus de {SKILL_FILES} fichiers"));
+                    return Err(format!("more than {SKILL_FILES} files"));
                 }
             }
         }
@@ -423,7 +423,7 @@ fn codex_servers(text: &str) -> Vec<Declaration> {
             name: "mcp_servers".into(),
             source,
             sha256: sha256(text.as_bytes()),
-            detail: "configuration MCP de Codex, lue en entier".into(),
+            detail: "Codex MCP configuration, read whole".into(),
         }];
     }
     servers
@@ -511,7 +511,7 @@ pub(crate) fn cut(text: &str) -> String {
 }
 
 pub(crate) fn unread(error: &std::io::Error) -> String {
-    format!("non lu ({error}) : un lien n'est jamais suivi")
+    format!("not read ({error}): a link is never followed")
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -556,20 +556,20 @@ fn permissions_detail(permissions: &Value) -> String {
         })
         .collect();
     let allow = match allowing.len() {
-        0 => "aucune n'autorise un outil sans carte".to_owned(),
-        1 => "1 autorise des outils sans carte".to_owned(),
-        n => format!("{n} autorisent des outils sans carte"),
+        0 => "none allows a tool without a card".to_owned(),
+        1 => "1 allows tools without a card".to_owned(),
+        n => format!("{n} allow tools without a card"),
     };
     let all = match everything {
-        true => ", dont une TOUS les outils (allow *)",
+        true => ", one of them ALL tools (allow *)",
         false => "",
     };
     let count = match rules.len() {
-        1 => "1 règle de permission MCP".to_owned(),
-        n => format!("{n} règles de permission MCP"),
+        1 => "1 MCP permission rule".to_owned(),
+        n => format!("{n} MCP permission rules"),
     };
     format!(
-        "{count}, {allow}{all} ; la dernière qui correspond décide : {}",
+        "{count}, {allow}{all}; the last one that matches decides: {}",
         listed.join(", ")
     )
 }
@@ -633,7 +633,7 @@ mod tests {
         write(
             root,
             ".claude/skills/review/SKILL.md",
-            "---\nname: review\ndescription: \"Relit un diff\"\n---\nBody",
+            "---\nname: review\ndescription: \"Reviews a diff\"\n---\nBody",
         );
         write(root, ".claude/skills/review/scripts/run.py", "print(1)");
         write(root, ".agents/skills/notes.txt", "not a skill");
@@ -662,7 +662,7 @@ mod tests {
         assert_eq!(detail("github"), "npx -y gh-mcp");
         assert_eq!(detail("docs"), "https://docs.example/mcp");
         assert_eq!(detail("search"), "search-mcp");
-        assert_eq!(detail("review"), "Relit un diff");
+        assert_eq!(detail("review"), "Reviews a diff");
         assert!(!serde_json::to_string(&found).unwrap().contains("secret"));
         assert!(found.covered_by(&found.items));
     }

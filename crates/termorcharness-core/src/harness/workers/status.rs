@@ -66,7 +66,7 @@ impl WorkerStatus {
                 "queued: every place of the engine {engine} is taken; it starts when one frees"
             ),
             WorkerStep::WaitingForUser { request } => format!(
-                "waiting for the user's approval of « {request} ». Only the user can answer it, in the worker's \
+                "waiting for the user's approval of \"{request}\". Only the user can answer it, in the worker's \
 session: tell them, you cannot"
             ),
             WorkerStep::Done => "done: read it with `result`".into(),
@@ -90,7 +90,7 @@ pub fn worker_status(record: &WorkerRecord, events: &[Event], state: &WorkerStat
         "turn.finished" => Some(Some(Ok(()))),
         "turn.failed" => Some(Some(Err(e.payload["error"]
             .as_str()
-            .unwrap_or("raison inconnue")
+            .unwrap_or("unknown reason")
             .to_owned()))),
         _ => None,
     });

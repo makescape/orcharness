@@ -360,15 +360,15 @@ the machine host (desktop, SSH) has no setting and keeps 64; Terminal-Bench lift
 - **At the limit.** The call past it is not run and not journaled as `tool.requested`. Through `run_code`, the turn
   ends like any other stop: its usage is settled and the worktree gets the same checkpoint as any end of turn
   (`checkpoint.created`); background commands (`kernel.jobs`) outlive it, as at any end of turn
-  ([kernel-jobs.md](kernel-jobs.md)). Then `turn.failed` records `reason: tool_call_limit` and a French error that
-  says what became of the checkpoint (`LimitCheckpoint`): "Tour arrêté : le modèle a atteint la limite de N appels
-  d'outil dans un tour." followed by "Les fichiers écrits jusque-là sont dans le checkpoint du tour.", or, when a
-  background command was still running, "Checkpoint du tour fait, mais une commande de fond tournait encore : ce
-  qu'elle écrit ensuite n'y est pas.", then "Envoie un message pour qu'il continue." Until 28/11/2026 this path
+  ([kernel-jobs.md](kernel-jobs.md)). Then `turn.failed` records `reason: tool_call_limit` and an error that
+  says what became of the checkpoint (`LimitCheckpoint`): "Turn stopped: the model reached the limit of N tool
+  calls in a turn." followed by "The files written so far are in the turn's checkpoint.", or, when a
+  background command was still running, "Turn checkpoint made, but a background command was still running: what
+  it writes next is not in it.", then "Send a message for it to go on." Until 28/11/2026 this path
   returned before the checkpoint. A native permission past the limit still returns at once: the checkpoint waits for
   the engine to confirm its own tools stopped (`execution_confirmed_stopped`), as for any failed native turn, and the
-  message says "Aucun checkpoint : l'arrêt des outils du moteur n'est pas confirmé, des fichiers peuvent encore
-  changer." when it does not, or "Le checkpoint du tour a échoué : …" when its creation fails. If the ordinary
+  message says "No checkpoint: the stop of the engine's tools is not confirmed, files may still
+  change." when it does not, or "The turn checkpoint failed: …" when its creation fails. If the ordinary
   checkpoint itself fails, the turn fails with that Git error instead.
 - **What each engine receives.** Claude Code gets an error result for the call (`isError`, "Operation aborted", the
   text it gets for any call open during an interrupt), then an interrupt. Once the interrupted request's result
@@ -545,7 +545,7 @@ add up):
 asked to stop) or the interruption reached something (a cell, an OpenCode turn), `false` otherwise, as
 `harness_interrupt` answers; an unknown task is the same error as for `harness_interrupt`. Declared in `METHODS` as a
 call that starts no work, so it passes a reserved shutdown. The turn then ends by the stopped path above, unchanged: `turn.failed` with `reason: interrupted` and the error
-`tour arrêté avant sa fin : arrêté par l’utilisateur`, which tells a user's Stop from another stop when the turn loop
+`turn stopped before its end: arrêté par l’utilisateur`, which tells a user's Stop from another stop when the turn loop
 or the engine's wait saw it; no event changes shape. Where the interruption ends the turn first, the error is that
 path's own, as with `harness_interrupt`: a turn in line for its engine's place records the queue's interruption,
 without the stopped path's checkpoint. The transcript shows that error as the turn's notice (tested with Codex); for an ACP agent, and a Claude Code whose
@@ -643,7 +643,7 @@ What was queued behind it:
 - a message the host already holds (`Command::Turn`: a recovered turn of the durable queue, a mail wake) runs after
   it, as its own turn; a user's message sent meanwhile was refused (`la tâche travaille déjà`) and stays in the
   console's queue, which the Stop's interrupt paused (`stopped`, `message-queue.md`) until the user resumes it;
-- the goal loop pauses on a turn failed as `interrupted` (`tour interrompu`), as after any stopped turn;
+- the goal loop pauses on a turn failed as `interrupted` (`turn interrupted`), as after any stopped turn;
 - background commands, of this turn or an earlier one, keep running: they read the stop for good only; with job wakes
   on, their end can start a turn by itself (known limit below).
 

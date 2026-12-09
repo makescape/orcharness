@@ -79,7 +79,7 @@ impl Harness {
             digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
         };
         if !valid(key_digest) || !valid(request_digest) {
-            return Err(HarnessError::Mail("empreinte de demande invalide".into()));
+            return Err(HarnessError::Mail("invalid request hash".into()));
         }
         // Images first, as in `record`: see there.
         termorcharness_store::redact::strip_images(&mut request);
@@ -100,14 +100,12 @@ impl Harness {
     /// finished background commands from starting a turn on their own.
     pub fn set_wake(&self, task_id: &str, on: bool) -> Result<(), HarnessError> {
         if !self.jobs_enabled() {
-            return Err(HarnessError::Mail(
-                "les réveils sont désactivés sur cette machine".into(),
-            ));
+            return Err(HarnessError::Mail("wakes are off on this machine".into()));
         }
         let _mail = self.mail.lock().unwrap_or_else(|p| p.into_inner());
         let events = self.journal.task_events(task_id)?;
         if !events.iter().any(|e| e.kind == "task.created") {
-            return Err(HarnessError::Mail(format!("tâche {task_id} inconnue")));
+            return Err(HarnessError::Mail(format!("unknown task {task_id}")));
         }
         self.record(task_id, None, "task.wake_set", json!({"on": on}))?;
         Ok(())

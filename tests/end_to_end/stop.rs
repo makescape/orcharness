@@ -590,7 +590,7 @@ fn a_user_stop_ends_the_turn_and_the_same_task_runs_the_next_one() {
     assert_eq!(failed[0].payload["reason"], "interrupted");
     assert_eq!(
         failed[0].payload["error"],
-        format!("tour arrêté avant sa fin : {USER_STOP}")
+        format!("turn stopped before its end: {USER_STOP}")
     );
 
     let _admitted = control.admit();
