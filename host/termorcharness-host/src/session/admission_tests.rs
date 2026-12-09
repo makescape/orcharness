@@ -395,7 +395,7 @@ fn keyed_rpc_concurrent_requests_preserve_only_the_admitted_attachments() {
         if identical {
             assert_eq!(result.unwrap(), ("winner".into(), false));
         } else {
-            assert!(result.unwrap_err().contains("idempotence"));
+            assert!(result.unwrap_err().contains("idempotenc"));
         }
         assert_eq!(staged.read_dir().unwrap().count(), 1);
         assert_eq!(

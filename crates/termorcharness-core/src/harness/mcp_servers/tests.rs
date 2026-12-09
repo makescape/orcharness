@@ -2437,7 +2437,7 @@ fn a_task_s_servers_are_switched_by_its_id_while_its_hub_lives() {
         Status::Disabled
     );
     let refused = hub.call("echo", "echo", json!({}), &|| false).unwrap_err();
-    assert!(refused.contains("coupé"), "{refused}");
+    assert!(refused.contains("turned off"), "{refused}");
     assert_eq!(
         harness.mcp_connect("desk-mcp", "echo").unwrap(),
         Status::Pending
@@ -3420,7 +3420,7 @@ fn a_stop_ends_a_prompt_request_between_turns() {
         .unwrap_err()
         .to_string();
     stopper.join().unwrap();
-    assert!(error.contains("interrompu"), "{error}");
+    assert!(error.contains("interrupted"), "{error}");
     assert!(
         begun.elapsed() < std::time::Duration::from_secs(10),
         "{:?}",
@@ -3446,7 +3446,7 @@ fn a_stop_between_acceptance_and_start_still_ends_a_prompt_request() {
         .mcp_prompt(&mut task, Some(accepted), "docs", "slow", BTreeMap::new())
         .unwrap_err()
         .to_string();
-    assert!(error.contains("interrompu"), "{error}");
+    assert!(error.contains("interrupted"), "{error}");
     assert!(
         begun.elapsed() < std::time::Duration::from_secs(10),
         "{:?}",

@@ -1809,7 +1809,7 @@ mod tests {
         let host = HarnessHost::open(dir.path().join("data"));
         let out = json!({ "engine": "opencode", "provider": "--all", "credential": "x" });
         let refused = dispatch(&host, "harness_engine_sign_out", out).unwrap_err();
-        assert_eq!(refused, "connexion inconnue");
+        assert_eq!(refused, "unknown sign-in");
         let claude = dispatch(
             &host,
             "harness_engine_install",
