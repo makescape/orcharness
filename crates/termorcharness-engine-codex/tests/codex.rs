@@ -1030,7 +1030,7 @@ fn an_engine_compaction_is_journaled_once_and_shown_in_the_thread() {
             _ => None,
         })
         .collect();
-    assert_eq!(notices, ["Contexte compacté par Codex."]);
+    assert_eq!(notices, ["Context compacted by Codex."]);
 }
 
 fn harness_allowing(fake: &Fake, max_tool_calls: usize) -> Harness {

@@ -2213,8 +2213,8 @@ fn an_engine_compaction_is_journaled_and_shown_in_the_thread() {
     assert_eq!(
         notices,
         [
-            "Contexte compacté par Claude Code (automatique) : 181000 → 42000 jetons.",
-            "Échec de la compaction du contexte par Claude Code : Conversation too long to summarize",
+            "Context compacted by Claude Code (automatic): 181000 → 42000 tokens.",
+            "Claude Code failed to compact the context: Conversation too long to summarize",
         ]
     );
 }
