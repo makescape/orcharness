@@ -32,7 +32,7 @@ within its scope; Auto runs clean calls without a card. In both, each tainted we
 it a card no grant covers, which Auto does not lift. Plan refuses both methods.
 The sandboxed kernel has no direct network access, and `termorcharness.write_file` only writes under the task folder. When tainted, an exit goes through `guard` before
 the mode: a non-groupable card (not covered by `t`, `T`, `--grant`, or an authorization for the task), even if policy
-allows it by default; a refusal remains a refusal. The card carries `taint` ("contexte contaminé par `.env`" (context tainted by `.env`), shown by
+allows it by default; a refusal remains a refusal. The card carries `taint` ("context tainted by `.env`", shown by
 `HarnessCardDock`, the "Approbations" (Approvals) panel and the terminal), as does `permission.decided`, and a refusal tells the model in English
 (`model_note`). **Full access** lifts the card as elsewhere: taint is journaled, the exit is sent without a card, and
 `journal check` reports it as a warning (`taint.exit_full_access`); in other modes, an exit allowed by policy or by a
@@ -67,7 +67,7 @@ the same `can_leave`, `paths` named by a file tool's input, `texts`: a command l
 returned). `termorcharness-core` names no engine: `native_tool_files` (`src/taint.rs`) applies the kernel rules to these facts,
 `is_secret_path` to a path, `named_secret_files` to a text (same list, `.env.example` excluded), and `harness/turn/native.rs`
 adds `redacted`/`masked` with `at: "native"` and the tool as `method` when the redaction or the known values would change
-the event ("un secret expurgé de l'outil natif read"). Before this, native tool events were already redacted and masked
+the event ("a secret redacted from the native tool read"). Before this, native tool events were already redacted and masked
 in the journal (`Harness::record`, `Journal::append`), but silently: OpenCode sends the tool's result to the model
 itself, unredacted, and termorcharness cannot stand in that path; the task is now tainted instead. The sources are journaled
 (`task.tainted`, `toolId` the call id) before the event, so a `read` of `.env` followed by a `webfetch` in the same turn
@@ -304,10 +304,8 @@ A task already tainted by another source changes nothing for an image, except wh
 The model reads it at the end of the cell output (``[this task's context is tainted by an image of `.env.png` shown to the
 model: every request that sends data out of the machine needs its own approval]``, `CellImages::note`, in English, with no
 "termorcharness" near "sandbox"); this line is only in what the engine receives, not in `kernel.output` (the thread does not show
-it). The console sees it like any taint: the next exit card, non-groupable, says "contexte contaminé par une image de `.env.png` montrée
-au modèle" (context tainted by an image of `.env.png` shown to the model) (or "… par une cellule contaminée par `.env`"
-(by a cell tainted by `.env`), "une image de mcp.call dont les paramètres nomment `.env`" (an image from mcp.call whose
-parameters name `.env")), as does
+it). The console sees it like any taint: the next exit card, non-groupable, says "context tainted by an image of `.env.png` shown
+to the model" (or "… by a cell tainted by `.env`", "an image from mcp.call whose parameters name `.env`"), as does
 `permission.decided`. Image limits, `strip_images` and the exit rule do not change.
 
 Limits: an image of a secret made without the cell naming, printing or masking anything (constructed name, silent read)

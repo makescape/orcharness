@@ -26,7 +26,7 @@ export function appendLedger(data: string, entry: LedgerEntry) {
   let fd: number
   try { fd = openSync(ledgerFile(data), constants.O_WRONLY | constants.O_APPEND) } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-    throw new Error(`${ledgerFile(data)} a disparu pendant la campagne : sa dépense est inconnue, le runner s’arrête. Ne pas reprendre cette campagne.`)
+    throw new Error(`${ledgerFile(data)} disappeared during the campaign: its spending is unknown, the runner stops. Do not resume this campaign.`)
   }
   try {
     const size = fstatSync(fd).size
@@ -45,7 +45,7 @@ export function appendLedger(data: string, entry: LedgerEntry) {
 
 /** The ledger as `readLedger` reads it. A campaign without its ledger does not go on: nothing about it counts as zero. */
 export function book(data: string) {
-  if (!existsSync(ledgerFile(data))) throw new Error(`${ledgerFile(data)} absent : sans son registre, la dépense de cette campagne est inconnue. Ne pas la reprendre.`)
+  if (!existsSync(ledgerFile(data))) throw new Error(`${ledgerFile(data)} missing: without its ledger, this campaign's spending is unknown. Do not resume it.`)
   return readLedger(readFileSync(ledgerFile(data), 'utf8'))
 }
 
@@ -99,13 +99,13 @@ export async function settleLost(data: string, enginesChecked: boolean): Promise
       try {
         const read = readSessions(dir)
         sids = read.records.map((s) => s.sid)
-        if (read.incomplete) warnings.push(`Attention : ${join(dir, 'sessions.jsonl')} a une ligne illisible (coupée par l’arrêt ?), une session peut manquer à la liste.`)
-      } catch (error) { warnings.push(`Attention : ${(error as Error).message}`) }
-      return `- ${e.arm} · ${e.case} · relance ${e.repeat} : ${dir}${sids.length ? ` (sessions ${sids.join(', ')})` : ''}`
+        if (read.incomplete) warnings.push(`Warning: ${join(dir, 'sessions.jsonl')} has an unreadable line (cut by the stop?), a session may be missing from the list.`)
+      } catch (error) { warnings.push(`Warning: ${(error as Error).message}`) }
+      return `- ${e.arm} · ${e.case} · repeat ${e.repeat}: ${dir}${sids.length ? ` (sessions ${sids.join(', ')})` : ''}`
     })
-    throw new Error([`La campagne ${data} a ${open.length} passage(s) lancé(s) qu’aucun règlement ne clôt : le runner s’est arrêté pendant leur passage, leur moteur peut encore tourner.`, ...listed, ...warnings,
-      'Vérifier qu’aucun moteur ne tourne encore, par exemple avec pgrep -af "termorcharness|claude|codex|pi" et ps -s <session> pour chaque session listée, arrêter ce qui reste,',
-      `puis relancer avec --resume ${data} --engines-checked : chaque passage listé sera compté à sa réservation entière (borne haute) et marqué interrompu.`].join('\n'))
+    throw new Error([`Campaign ${data} has ${open.length} run(s) started that no settlement closes: the runner stopped during them, their engine may still be running.`, ...listed, ...warnings,
+      'Check that no engine is still running, for example with pgrep -af "termorcharness|claude|codex|pi" and ps -s <session> for each listed session, stop what is left,',
+      `then run again with --resume ${data} --engines-checked: each listed run will be counted at its whole reservation (upper bound) and marked interrupted.`].join('\n'))
   }
   const lost: PilotResult[] = []
   for (const e of open) {

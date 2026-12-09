@@ -75,7 +75,7 @@ TERMORCHARNESS_PACKAGE="$archive" TERMORCHARNESS_CONTRACT_REQUIRED=1 cargo test 
 `TERMORCHARNESS_CONTRACT_REQUIRED=1` turns any skip (no package, no sandbox, no Python 3) into a failure.
 On Linux the test binary confines through `target/debug/termorcharness-sandbox-launch`: in a fresh tree, build it
 first (`cargo build -p termorcharness-sandbox --bin termorcharness-sandbox-launch`), otherwise the required run fails
-with « lanceur termorcharness-sandbox-launch introuvable ».
+with "launcher termorcharness-sandbox-launch not found".
 
 What runs: the test file is `#![cfg(unix)]`, so on Windows it compiles to zero tests. On macOS or Linux, with a package, it runs three tests against scripted agents
 (`fake_claude.py`, `daemon_codex.py`: no model call, no account), each daemon started as Codescape starts it

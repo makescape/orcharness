@@ -172,7 +172,7 @@ impl KernelSupervisor {
             // still answers, with the cap, that this cell did not run.
             .filter(|k| k.started())
             .ok_or_else(|| {
-                KernelError::Handshake("kernel non démarré : appeler ensure_started".into())
+                KernelError::Handshake("kernel not started: call ensure_started".into())
             })?;
         if let Some(state) = &mut self.state {
             state.dirty = true;

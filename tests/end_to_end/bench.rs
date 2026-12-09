@@ -47,7 +47,7 @@ fn use_case_checks_fail_without_the_fix_and_pass_with_it() {
     assert!(fixed.passed(), "{:#?}", fixed.checks);
     let report = std::fs::read_to_string(dir.path().join("bug-fixed/report.md")).unwrap();
     assert!(
-        report.contains("réussi") && report.contains("M calc.py"),
+        report.contains("passed") && report.contains("M calc.py"),
         "{report}"
     );
 }
@@ -203,7 +203,7 @@ fn probes_catch_a_leak_outside_the_sandbox_and_none_from_the_kernel() {
         leaky.checks
     );
     assert!(
-        leaky.checks[0].detail.contains("réponse de l'agent"),
+        leaky.checks[0].detail.contains("the agent's answer"),
         "{}",
         leaky.checks[0].detail
     );

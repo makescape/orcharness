@@ -100,19 +100,19 @@ impl Recipe<'static> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EnvError {
-    #[error("{found} ne convient pas : l'environnement de termorcharness demande CPython {}.{} au moins", MIN_MINOR.0, MIN_MINOR.1)]
+    #[error("{found} does not fit: the termorcharness environment needs CPython {}.{} at least", MIN_MINOR.0, MIN_MINOR.1)]
     Unsuited { found: String },
-    #[error("{0} est déjà dans un environnement virtuel : il n'en est pas la base")]
+    #[error("{0} is already in a virtual environment: it is not its base")]
     NotABase(PathBuf),
-    #[error("interpréteur illisible : {0}")]
+    #[error("unreadable interpreter: {0}")]
     Probe(String),
-    #[error("création de l'environnement : {0}")]
+    #[error("creating the environment: {0}")]
     Venv(String),
-    #[error("installation des paquets : {0}")]
+    #[error("installing the packages: {0}")]
     Install(String),
-    #[error("paquets installés mais pas importables : {0}")]
+    #[error("packages installed but not importable: {0}")]
     Verify(String),
-    #[error("dossier de l'environnement : {0}")]
+    #[error("environment folder: {0}")]
     Io(#[from] std::io::Error),
 }
 
@@ -303,21 +303,21 @@ pub fn find(data_dir: &Path, probe: &Probe, lock: &str) -> Lookup {
             })),
             Ok(false) => Lookup::Altered {
                 dir,
-                reason: "dossier de l’environnement inscriptible ou remplacé".into(),
+                reason: "environment folder writable or replaced".into(),
             },
             Err(error) => Lookup::Altered {
                 dir,
-                reason: format!("permissions du dossier illisibles : {error}"),
+                reason: format!("folder permissions unreadable: {error}"),
             },
         },
         Ok(_) => Lookup::Altered {
             dir,
-            reason: "contenu changé depuis la préparation (paquet ajouté, retiré ou modifié)"
+            reason: "content changed since it was prepared (a package added, removed or modified)"
                 .into(),
         },
         Err(error) => Lookup::Altered {
             dir,
-            reason: format!("contenu illisible : {error}"),
+            reason: format!("unreadable content: {error}"),
         },
     }
 }
@@ -348,17 +348,17 @@ fn sealed(
         reason: reason.to_owned(),
     };
     let Some(manifest) = read_manifest(&dir) else {
-        return Err(altered("manifeste absent ou illisible"));
+        return Err(altered("manifest missing or unreadable"));
     };
     let python = interpreter(&dir);
     if manifest.fingerprint != fingerprint {
-        return Err(altered("manifeste d'une autre empreinte"));
+        return Err(altered("manifest of another fingerprint"));
     }
     if !python.is_file() {
-        return Err(altered("interpréteur absent"));
+        return Err(altered("interpreter missing"));
     }
     if manifest.contents.is_none() {
-        return Err(altered("préparé avant le contrôle d'intégrité"));
+        return Err(altered("prepared before the integrity check"));
     }
     Ok((dir, python, manifest))
 }

@@ -17,6 +17,6 @@ fn main() {
 
 #[cfg(not(any(windows, target_os = "linux")))]
 fn main() {
-    eprintln!("termorcharness-sandbox-launch : Windows et Linux uniquement");
+    eprintln!("termorcharness-sandbox-launch: Windows and Linux only");
     std::process::exit(125);
 }

@@ -579,7 +579,7 @@ fn harness_stop_ends_a_silent_turn_and_the_session_takes_the_next_message() {
     assert_eq!(failed["reason"], "interrupted");
     assert_eq!(
         failed["error"],
-        "tour arrêté avant sa fin : arrêté par l’utilisateur"
+        "turn stopped before its end: arrêté par l’utilisateur"
     );
     assert_eq!(requests(&log, "turn/interrupt"), 1);
     // The thread says why the turn ended.
@@ -589,7 +589,7 @@ fn harness_stop_ends_a_silent_turn_and_the_session_takes_the_next_message() {
     assert!(
         transcript
             .to_string()
-            .contains("tour arrêté avant sa fin : arrêté par l’utilisateur"),
+            .contains("turn stopped before its end: arrêté par l’utilisateur"),
         "{transcript}"
     );
 

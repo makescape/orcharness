@@ -655,7 +655,7 @@ mod tests {
         assert_eq!((choice.source, &choice.program), ("termorcharness", &copy));
         let seen = choice.machine.unwrap();
         assert_eq!(seen.status, Status::Broken);
-        assert!(seen.message.unwrap().contains("connu pour ne pas marcher"));
+        assert!(seen.message.unwrap().contains("known not to work"));
         // Validated on this machine by its local contract result: `supported`, said so.
         let mut validated = Manifest::embedded();
         validated.set_local_versions(vec![("opencode".into(), "2.2.9".into())]);

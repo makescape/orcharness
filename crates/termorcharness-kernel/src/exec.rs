@@ -33,7 +33,7 @@ impl Kernel {
         let mut writer = self
             .writer
             .lock()
-            .map_err(|_| FrameError::Io(std::io::Error::other("verrou du canal empoisonné")))?;
+            .map_err(|_| FrameError::Io(std::io::Error::other("channel lock poisoned")))?;
         protocol::write_frame(&mut *writer, message)
     }
 
@@ -375,7 +375,7 @@ impl Kernel {
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     self.kill();
-                    return Err(KernelError::Handshake("lecteur du canal disparu".into()));
+                    return Err(KernelError::Handshake("channel reader gone".into()));
                 }
             }
         }

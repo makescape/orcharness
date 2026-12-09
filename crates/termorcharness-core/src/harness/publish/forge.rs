@@ -114,7 +114,7 @@ pub(super) fn open_draft(
         "gh auth status",
     )?;
     if !status.status.success() {
-        return Err("gh n’est pas connecté à github.com (gh auth login)".into());
+        return Err("gh is not signed in to github.com (gh auth login)".into());
     }
     let created = run(
         &[
@@ -130,7 +130,7 @@ pub(super) fn open_draft(
     )?;
     let said = |bytes: &[u8]| redact_credentials(String::from_utf8_lossy(bytes).trim());
     if !created.status.success() {
-        return Err(format!("gh pr create : {}", said(&created.stderr)));
+        return Err(format!("gh pr create: {}", said(&created.stderr)));
     }
     let stdout = said(&created.stdout);
     let prefix = format!("https://github.com/{}/pull/", hosted.path);
@@ -140,7 +140,7 @@ pub(super) fn open_draft(
         .map(str::trim)
         .find(|line| line.starts_with(&prefix))
         .map(str::to_owned)
-        .ok_or_else(|| format!("gh pr create n’a pas donné d’adresse : {stdout}"))
+        .ok_or_else(|| format!("gh pr create gave no address: {stdout}"))
 }
 
 #[cfg(test)]

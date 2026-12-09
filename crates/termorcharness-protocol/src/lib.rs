@@ -167,13 +167,13 @@ pub enum FromKernel {
 
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {
-    #[error("E/S du canal : {0}")]
+    #[error("channel I/O: {0}")]
     Io(#[from] io::Error),
-    #[error("trame tronquée (fin de flux au milieu d'une trame)")]
+    #[error("truncated frame (end of stream in the middle of a frame)")]
     Truncated,
-    #[error("trame de {0} octets, limite {MAX_FRAME_BYTES}")]
+    #[error("frame of {0} bytes, limit {MAX_FRAME_BYTES}")]
     TooLarge(usize),
-    #[error("JSON invalide : {0}")]
+    #[error("invalid JSON: {0}")]
     Json(#[from] serde_json::Error),
 }
 
@@ -262,7 +262,7 @@ mod tests {
                 id: 1,
                 ok: false,
                 result: None,
-                error: Some("refusé".into()),
+                error: Some("refused".into()),
             },
             ToKernel::Shutdown,
         ];

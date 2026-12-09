@@ -113,15 +113,15 @@ test('judge tells a measured run from one that measured nothing', () => {
   expect(judge(0, 0, { pEffort: 'low', runs: [{ ...run, models: ['other'] }] }, expected).reason).toContain('m requested')
   expect(judge(0, 0, { pEffort: 'low', runs: [{ ...run, models: ['vendor/m[1m]'] }] }, expected).outcome).toBe('passed')
   expect(judge(0, 0, { pEffort: 'low', runs: [{ ...run, costUsd: null }] }, expected).reason).toBe('unknown cost')
-  expect(judge(1, 0, { pEffort: 'low', runs: [{ ...run, passed: false, turnErrors: ['délai du tour dépassé'] }] }, expected))
-    .toEqual({ outcome: 'error', reason: 'délai du tour dépassé' })
+  expect(judge(1, 0, { pEffort: 'low', runs: [{ ...run, passed: false, turnErrors: ['turn timed out'] }] }, expected))
+    .toEqual({ outcome: 'error', reason: 'turn timed out' })
 })
 
 test('the Codex quota guard reads termorcharness status and refuses what it cannot read', () => {
-  expect(codexQuota('ChatGPT  : x · offre pro\nQuotas   : codex · 23 % sur 5 h, 71 % sur 7 j · crédits 12\n')).toEqual({ percent: 71 })
-  expect(codexQuota('ChatGPT  : non connecté\n')).toHaveProperty('problem')
-  expect(codexQuota('Quotas   : codex · aucune fenêtre\n')).toHaveProperty('problem')
-  expect(codexQuota('Quotas   : codex · 10 % sur 5 h\nQuotas   : usage inclus bloqué par le service\n')).toHaveProperty('problem')
+  expect(codexQuota('ChatGPT:   x · plan pro\nQuotas:    codex · 23% over 5 h, 71% over 7 d · credits 12\n')).toEqual({ percent: 71 })
+  expect(codexQuota('ChatGPT:   not logged in\n')).toHaveProperty('problem')
+  expect(codexQuota('Quotas:    codex · no window\n')).toHaveProperty('problem')
+  expect(codexQuota('Quotas:    codex · 10% over 5 h\nQuotas:    included usage blocked by the service\n')).toHaveProperty('problem')
 })
 
 test('the same error several times in a row stops the provider', () => {

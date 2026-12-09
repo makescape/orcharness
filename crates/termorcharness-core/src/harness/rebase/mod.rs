@@ -33,7 +33,7 @@ use termorcharness_git::{
 };
 use termorcharness_store::journal::Event;
 
-/// Paths a refusal names before « et N autres ».
+/// Paths a refusal names before "and N others".
 const NAMED: usize = 10;
 /// Paths a journal event keeps; the count says how many there were.
 const JOURNALED: usize = 200;
@@ -76,7 +76,7 @@ fn named(paths: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     if paths.len() > NAMED {
-        text += &format!(" et {} autres", paths.len() - NAMED);
+        text += &format!(" and {} others", paths.len() - NAMED);
     }
     text
 }
@@ -112,9 +112,9 @@ pub fn unresolved_rebase(
     };
     Ok((!unresolved.is_empty()).then(|| {
         format!(
-            "la reprise sur le commit {} du projet a laissé des conflits non résolus dans : {}. \
-             Un tour doit les résoudre (un nouveau checkpoint sans leurs marqueurs), ou restaure \
-             le checkpoint de sauvegarde de la reprise pour l'annuler",
+            "the replay on the project's commit {} left unresolved conflicts in: {}. \
+             A turn must resolve them (a new checkpoint without their markers), or restore \
+             the replay's backup checkpoint to undo it",
             short(&conflict.ours),
             named(&unresolved)
         )
@@ -153,7 +153,7 @@ impl Harness {
         self.worktree_task(&task.id, &events)?;
         let old = Bases::read(&events)
             .current
-            .ok_or_else(|| refused(format!("{} : task.created sans base", task.id)))?;
+            .ok_or_else(|| refused(format!("{}: task.created without base", task.id)))?;
         let repo = task.worktree.repo.clone();
         let head = project_head(&repo)?;
         let refuse = |reason: String, extra: Value| -> HarnessError {
@@ -168,7 +168,7 @@ impl Harness {
         if head == old {
             return Err(refuse(
                 format!(
-                    "rien à faire : la tâche part déjà du commit actuel du projet ({})",
+                    "nothing to do: the task already starts from the project's current commit ({})",
                     short(&head)
                 ),
                 json!({}),
@@ -179,7 +179,7 @@ impl Harness {
         }
         // The folder as it is, on no ref: a conflict leaves the checkpoints as they were.
         let theirs = task.worktree.freeze_now(
-            &format!("termorcharness {} · dossier avant la reprise", task.id),
+            &format!("termorcharness {} · folder before the replay", task.id),
             &task.scratch,
         )?;
         let merged = merge_trees(&repo, &old, &head, &theirs)?;
@@ -187,8 +187,8 @@ impl Harness {
         if conflicted && !with_conflicts {
             return Err(refuse(
                 format!(
-                    "conflits entre la tâche et le commit {} du projet dans : {}. Rien n'a changé. \
-                     Pour les poser dans le dossier de la tâche et les faire résoudre par un tour : \
+                    "conflicts between the task and the project's commit {} in: {}. Nothing changed. \
+                     To put them in the task's folder and have a turn resolve them: \
                      termorcharness task rebase {} --with-conflicts",
                     short(&head),
                     named(&merged.conflicts),
@@ -203,7 +203,7 @@ impl Harness {
         let project_dirty = dirty_files(&repo)?;
         let backup = task.worktree.checkpoint(
             &format!(
-                "termorcharness {} · avant la reprise sur {}",
+                "termorcharness {} · before the replay on {}",
                 task.id,
                 short(&head)
             ),
@@ -215,13 +215,12 @@ impl Harness {
         };
         if tree_of(&backup.commit)? != tree_of(&theirs)? {
             return Err(refuse(
-                "le dossier de la tâche a changé pendant la reprise : rien n'est fait, réessaie"
-                    .into(),
+                "the task's folder changed during the replay: nothing is done, try again".into(),
                 json!({ "backup": backup.commit }),
             ));
         }
         let message = format!(
-            "termorcharness {} · reprise sur le commit {} du projet",
+            "termorcharness {} · replay on the project's commit {}",
             task.id,
             short(&head)
         );
@@ -243,7 +242,7 @@ impl Harness {
                     json!({ "oldBase": old, "newBase": head, "backup": backup.commit, "error": reason }),
                 );
                 return Err(refused(format!(
-                    "{reason} (le checkpoint {} garde le dossier d'avant)",
+                    "{reason} (checkpoint {} keeps the folder from before)",
                     short(&backup.commit)
                 )));
             }
@@ -331,8 +330,8 @@ impl Harness {
             return Ok(());
         }
         Err(refused(format!(
-            "la reprise sur le commit actuel du projet est expérimentale et coupée : active le \
-             flag {} (flags.json du dossier de données, {} ou --flag {})",
+            "the replay on the project's current commit is experimental and off: turn on the \
+             flag {} (flags.json of the data folder, {} or --flag {})",
             Flag::ChangesRebase.name(),
             crate::flags::FLAGS_ENV,
             Flag::ChangesRebase.name()
@@ -345,15 +344,15 @@ impl Harness {
         let created = events
             .iter()
             .find(|e| e.kind == "task.created")
-            .ok_or_else(|| refused(format!("{task_id} est absente du journal")))?;
+            .ok_or_else(|| refused(format!("{task_id} is missing from the journal")))?;
         let p = &created.payload;
         let reason = if p["inPlace"].as_bool() != Some(true) {
             return Ok(());
         } else if p["gitDir"].as_str().is_some_and(|d| !d.is_empty()) && self.in_sessions(p) {
-            "une session sans projet n'a pas de commit de projet sur lequel rejouer ses changements"
+            "a session without a project has no project commit to replay its changes on"
         } else {
-            "cette session travaille sur place dans son dossier : il n'y a pas de worktree à \
-             rejouer sur le projet"
+            "this session works in place in its folder: there is no worktree to \
+             replay on the project"
         };
         let _ = self.record(
             task_id,

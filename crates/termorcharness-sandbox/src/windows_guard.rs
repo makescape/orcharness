@@ -124,7 +124,7 @@ fn beneath(path: &str, root: &str) -> bool {
     !root.is_empty() && (path == root || path.starts_with(&format!("{root}\\")))
 }
 
-/// The known preconditions of the Windows backend that `facts` do not meet, one French
+/// The known preconditions of the Windows backend that `facts` do not meet, one English
 /// sentence each. Only what `docs/agents/windows.md` records is checked; each is cited.
 pub(crate) fn unmet(facts: &Facts) -> Vec<String> {
     let mut unmet = Vec::new();
@@ -134,8 +134,8 @@ pub(crate) fn unmet(facts: &Facts) -> Vec<String> {
     // launcher can work.
     if facts.launcher.is_none() {
         unmet.push(
-            "lanceur termorcharness-sandbox-launch.exe introuvable (ni TERMORCHARNESS_SANDBOX_LAUNCHER, \
-             ni à côté de l'exécutable) : aucun kernel ne pourra démarrer"
+            "launcher termorcharness-sandbox-launch.exe not found (neither TERMORCHARNESS_SANDBOX_LAUNCHER \
+             nor next to the executable): no kernel will be able to start"
                 .to_owned(),
         );
     }
@@ -147,16 +147,16 @@ pub(crate) fn unmet(facts: &Facts) -> Vec<String> {
         .filter(|home| beneath(&facts.data, home))
     {
         unmet.push(format!(
-            "le dossier de données {} est dans le profil {home} : git échoue dans AppContainer \
-             sous %USERPROFILE% ; utiliser C:\\termorcharness",
+            "the data folder {} is in the profile {home}: git fails in AppContainer \
+             under %USERPROFILE%; use C:\\termorcharness",
             facts.data
         ));
     // windows.md: "A folder under `C:\Users` is outside the sandbox's reach: neither git nor
     // Node can `stat` `C:\Users`, whose DACL only administrators can change."
     } else if beneath(&facts.data, &facts.profiles) {
         unmet.push(format!(
-            "le dossier de données {} est sous {} : hors de portée de la sandbox, git n'y \
-             fonctionne pas ; utiliser C:\\termorcharness",
+            "the data folder {} is under {}: out of the sandbox's reach, git does not \
+             work there; use C:\\termorcharness",
             facts.data, facts.profiles
         ));
     }
@@ -383,7 +383,7 @@ mod tests {
     fn a_missing_launcher_is_said() {
         let unmet = unmet(&facts(None, r"C:\termorcharness"));
         assert_eq!(unmet.len(), 1);
-        assert!(unmet[0].starts_with("lanceur termorcharness-sandbox-launch.exe introuvable"));
+        assert!(unmet[0].starts_with("launcher termorcharness-sandbox-launch.exe not found"));
     }
 
     /// The host starts the launcher with its own rights: where it lies is not a
@@ -416,10 +416,10 @@ mod tests {
         let launcher = Some(r"C:\termorcharness\launch.exe");
         let home = unmet(&facts(launcher, r"C:\Users\kev\AppData\termorcharness\"));
         assert_eq!(home.len(), 1);
-        assert!(home[0].contains("est dans le profil"), "{}", home[0]);
+        assert!(home[0].contains("is in the profile"), "{}", home[0]);
         let other = unmet(&facts(launcher, r"C:\Users\Public\termorcharness"));
         assert_eq!(other.len(), 1);
-        assert!(other[0].contains(r"est sous C:\Users"), "{}", other[0]);
+        assert!(other[0].contains(r"is under C:\Users"), "{}", other[0]);
         // No launcher and a data folder out of reach: two sentences.
         let both = unmet(&facts(None, r"C:\Users\kev\d"));
         assert_eq!(both.len(), 2);

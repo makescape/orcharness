@@ -69,12 +69,12 @@ pub(super) fn parse(text: &str, format: Format) -> Result<AgentFile, String> {
             .map(|(_, v)| v.trim().to_owned())
             .filter(|v| !v.is_empty())
     };
-    let name = field("name").ok_or("name manque dans l'en-tête")?;
+    let name = field("name").ok_or("name is missing from the header")?;
     check_name_format(&name)?;
-    let description = field("description").ok_or("description manque dans l'en-tête")?;
+    let description = field("description").ok_or("description is missing from the header")?;
     if description.chars().count() > DESCRIPTION_LIMIT {
         return Err(format!(
-            "description de plus de {DESCRIPTION_LIMIT} caractères"
+            "description longer than {DESCRIPTION_LIMIT} characters"
         ));
     }
     let mut notes = Vec::new();
@@ -92,7 +92,7 @@ pub(super) fn parse(text: &str, format: Format) -> Result<AgentFile, String> {
     for item in field(mcp_key).map(|v| list(&v)).unwrap_or_default() {
         match item.contains(':') || item.contains('{') {
             true => notes.push(format!(
-                "serveur MCP « {item} » défini dans le fichier : ignoré, un agent n'utilise que ceux de la tâche"
+                "MCP server \"{item}\" defined in the file: ignored, an agent only uses the task's"
             )),
             false => mcp.push(item),
         }
@@ -105,7 +105,7 @@ pub(super) fn parse(text: &str, format: Format) -> Result<AgentFile, String> {
             .unwrap_or(0);
         instructions.truncate(cut);
         notes.push(format!(
-            "consigne coupée à {} Kio",
+            "instructions cut at {} KiB",
             INSTRUCTIONS_LIMIT / 1024
         ));
     }
@@ -192,7 +192,7 @@ model: haiku\nmcpServers:\n  - github\n  - local: {command: x}\n---\nRun them.";
         assert!(matches!(&agent.model, ModelSpec::Model { model, .. } if model == "haiku"));
         assert_eq!(agent.mcp, ["github"]);
         assert_eq!(agent.notes.len(), 1, "{:?}", agent.notes);
-        assert!(agent.notes[0].contains("défini dans le fichier"));
+        assert!(agent.notes[0].contains("defined in the file"));
         // `Edit`: it writes, as a worker only.
         assert!(agent.writes);
         // The same model, in termorcharness's format, must name its engine.
@@ -202,7 +202,7 @@ model: haiku\nmcpServers:\n  - github\n  - local: {command: x}\n---\nRun them.";
         )
         .unwrap();
         assert_eq!(termorcharness.model, ModelSpec::Inherit);
-        assert!(termorcharness.notes[0].contains("moteur:modèle"));
+        assert!(termorcharness.notes[0].contains("engine:model"));
         let bypass = parse(
             "---\nname: t\ndescription: d\npermissionMode: bypassPermissions\n---\n",
             Format::ClaudeCode,
@@ -226,14 +226,14 @@ model: haiku\nmcpServers:\n  - github\n  - local: {command: x}\n---\nRun them.";
     #[test]
     fn what_is_missing_or_too_long_says_why() {
         let err = |text: &str| parse(text, Format::Termorcharness).unwrap_err();
-        assert!(err("no header").contains("première ligne"));
-        assert!(err("---\ndescription: d\n---\n").contains("name manque"));
-        assert!(err("---\nname: a\n---\n").contains("description manque"));
-        assert!(err("---\nname: Reviewer\ndescription: d\n---\n").contains("invalide"));
+        assert!(err("no header").contains("first line"));
+        assert!(err("---\ndescription: d\n---\n").contains("name is missing"));
+        assert!(err("---\nname: a\n---\n").contains("description is missing"));
+        assert!(err("---\nname: Reviewer\ndescription: d\n---\n").contains("invalid"));
         let long = format!("---\nname: a\ndescription: d\n---\n{}", "é".repeat(9000));
         let agent = parse(&long, Format::Termorcharness).unwrap();
         assert!(agent.instructions.len() <= INSTRUCTIONS_LIMIT);
-        assert!(agent.notes[0].contains("coupée"));
+        assert!(agent.notes[0].contains("cut at"));
         assert_eq!(Format::of(".claude/agents/a.md"), Format::ClaudeCode);
         assert_eq!(Format::of("app/.claude/agents/a.md"), Format::ClaudeCode);
         assert_eq!(

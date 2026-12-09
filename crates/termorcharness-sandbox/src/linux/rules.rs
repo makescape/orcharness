@@ -55,7 +55,7 @@ pub(crate) fn kernel_abi() -> std::io::Result<i32> {
 
 /// Restricts the calling process, then whatever it executes.
 pub(crate) fn restrict(plan: &Plan) -> Result<(), String> {
-    let error = |e: landlock::RulesetError| format!("Landlock : {e}");
+    let error = |e: landlock::RulesetError| format!("Landlock: {e}");
     // Files and TCP as of ABI 4 must hold; newer rights are taken when there.
     let net = match plan.services {
         Services::None | Services::Engine => AccessNet::from_all(ABI::V4),
@@ -127,7 +127,7 @@ pub(crate) fn restrict(plan: &Plan) -> Result<(), String> {
                 access & AccessFs::from_file(TARGET)
             };
             let refused =
-                |e: &dyn std::fmt::Display| format!("Landlock : {} : {e}", found.path.display());
+                |e: &dyn std::fmt::Display| format!("Landlock: {}: {e}", found.path.display());
             let fd = found.fd.try_clone().map_err(|e| refused(&e))?;
             created
                 .add_rule(PathBeneath::new(fd, access))
@@ -160,14 +160,14 @@ pub(crate) fn restrict(plan: &Plan) -> Result<(), String> {
     }
     let status = created.restrict_self().map_err(error)?;
     if status.ruleset == RulesetStatus::NotEnforced {
-        return Err("Landlock : règles non appliquées".into());
+        return Err("Landlock: rules not enforced".into());
     }
     if plan.landlock_only
         && (status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs)
     {
         return Err(format!(
-            "Landlock : règles appliquées en partie ({:?}, no_new_privs {}), refusé sans \
-             espaces de noms",
+            "Landlock: rules partly enforced ({:?}, no_new_privs {}), refused without \
+             namespaces",
             status.ruleset, status.no_new_privs
         ));
     }
@@ -243,7 +243,7 @@ impl Marks {
             match super::ns::open_at(None, path, 0).and_then(|fd| super::ns::stat(&fd)) {
                 Ok(stat) => Ok(Some((stat.st_dev, stat.st_ino))),
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(None),
-                Err(e) => Err(format!("chemin protégé {} : {e}", path.display())),
+                Err(e) => Err(format!("protected path {}: {e}", path.display())),
             }
         };
         let mut marks = Marks {
@@ -271,7 +271,7 @@ impl Marks {
     ) -> Result<(), String> {
         for root in writable {
             let fd = super::ns::open_at(None, root, 0)
-                .map_err(|e| format!("{} : {e}", root.display()))?;
+                .map_err(|e| format!("{}: {e}", root.display()))?;
             around(root, fd, self, read, write)?;
         }
         Ok(())
@@ -520,7 +520,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         // SAFETY: plain query.
         if unsafe { libc::geteuid() } == 0 {
-            crate::testing::skip("root passe outre les droits du dossier");
+            crate::testing::skip("root overrides the folder's permissions");
             return;
         }
         let dir = tempfile::tempdir().unwrap();

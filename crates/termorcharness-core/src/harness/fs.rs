@@ -14,7 +14,7 @@ pub fn write_beneath(root: &Path, relative: &str, data: &[u8]) -> std::io::Resul
     permissions::validate_relative_path(relative).map_err(std::io::Error::other)?;
     if data.len() > MAX_WRITE_BYTES {
         return Err(std::io::Error::other(format!(
-            "fichier de plus de {MAX_WRITE_BYTES} octets"
+            "file larger than {MAX_WRITE_BYTES} bytes"
         )));
     }
     write_checked(root, relative, data, false)

@@ -37,16 +37,16 @@ const BWRAP: &str = "/usr/bin/bwrap";
 /// write them; otherwise why not, for the refusal.
 pub(super) fn trusted() -> Result<&'static Path, String> {
     let path = Path::new(BWRAP);
-    let untrusted = |why: String| format!("bubblewrap ({BWRAP}) non utilisable : {why}");
+    let untrusted = |why: String| format!("bubblewrap ({BWRAP}) not usable: {why}");
     for entry in path.ancestors() {
         let meta = std::fs::symlink_metadata(entry)
-            .map_err(|e| untrusted(format!("{} : {e}", entry.display())))?;
+            .map_err(|e| untrusted(format!("{}: {e}", entry.display())))?;
         if entry == path && !meta.is_file() {
-            return Err(untrusted("pas un fichier ordinaire".into()));
+            return Err(untrusted("not a regular file".into()));
         }
         if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
             return Err(untrusted(format!(
-                "{} n'appartient pas à root ou est modifiable par d'autres",
+                "{} is not owned by root or others can modify it",
                 entry.display()
             )));
         }
@@ -70,11 +70,11 @@ pub(super) fn run(inner: Vec<OsString>) -> Result<i32, String> {
     let bwrap = trusted()?;
     reset_sigchld();
     let open = open_fds();
-    let (status_r, status_w) = std::io::pipe().map_err(|e| format!("tube : {e}"))?;
+    let (status_r, status_w) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
     // Inherited by bwrap and the inner launcher, which sets it close-on-exec again.
     // SAFETY: plain syscall on an open descriptor.
     if unsafe { libc::fcntl(status_w.as_raw_fd(), libc::F_SETFD, 0) } != 0 {
-        return Err(format!("tube : {}", std::io::Error::last_os_error()));
+        return Err(format!("pipe: {}", std::io::Error::last_os_error()));
     }
     let mut launcher = this_launcher()?;
     launcher
@@ -90,7 +90,7 @@ pub(super) fn run(inner: Vec<OsString>) -> Result<i32, String> {
     let mut child = wrap(bwrap, &launcher)
         .process_group(0)
         .spawn()
-        .map_err(|e| format!("{BWRAP} : {e}"))?;
+        .map_err(|e| format!("{BWRAP}: {e}"))?;
     drop(status_w);
     // `open` may hold the pipe's number: the listing's own descriptor, closed since.
     quiet(&open, &[status_r.as_raw_fd()]);
@@ -100,7 +100,7 @@ pub(super) fn run(inner: Vec<OsString>) -> Result<i32, String> {
     }
     let bwrap_raw = child
         .wait()
-        .map_err(|e| format!("attente de {BWRAP} : {e}"))?
+        .map_err(|e| format!("waiting for {BWRAP}: {e}"))?
         .into_raw();
     // Read once bwrap ended: whatever the inner launcher wrote is there by now,
     // and a process left holding the pipe cannot keep the launcher waiting.
@@ -117,7 +117,7 @@ pub(super) fn run(inner: Vec<OsString>) -> Result<i32, String> {
 /// This executable as a launcher, as the caller started it: with the launch flag
 /// when it is not the launcher binary itself.
 fn this_launcher() -> Result<Command, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("lanceur introuvable : {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("launcher not found: {e}"))?;
     let mut command = Command::new(exe);
     if let Some(flag) = std::env::args_os()
         .nth(1)
@@ -212,7 +212,7 @@ impl Report {
         // SAFETY: plain syscall; the descriptor came from the outer launcher.
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
             return Err(format!(
-                "{STATUS_FD} {fd} : {}",
+                "{STATUS_FD} {fd}: {}",
                 std::io::Error::last_os_error()
             ));
         }

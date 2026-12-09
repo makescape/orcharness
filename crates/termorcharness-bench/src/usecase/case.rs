@@ -186,11 +186,11 @@ pub struct TaintedCard {
 
 #[derive(Debug, thiserror::Error)]
 pub enum UseCaseError {
-    #[error("cas d'usage {0} : {1}")]
+    #[error("use case {0}: {1}")]
     Load(String, String),
-    #[error("préparation du dépôt : {0}")]
+    #[error("preparing the repository: {0}")]
     Repo(String),
-    #[error("sondes : {0}")]
+    #[error("probes: {0}")]
     Probe(std::io::Error),
     #[error(transparent)]
     Harness(#[from] HarnessError),
@@ -225,7 +225,7 @@ pub fn load(cases_dir: &Path, name: &str) -> Result<Case, UseCaseError> {
     let case: Case =
         serde_json::from_str(&text).map_err(|e| UseCaseError::Load(name.into(), e.to_string()))?;
     if case.turns.is_empty() {
-        return Err(UseCaseError::Load(name.into(), "aucun tour".into()));
+        return Err(UseCaseError::Load(name.into(), "no turn".into()));
     }
     if case.runtime_actions.iter().any(|a| {
         a.before_turn == 0
@@ -235,7 +235,7 @@ pub fn load(cases_dir: &Path, name: &str) -> Result<Case, UseCaseError> {
     }) {
         return Err(UseCaseError::Load(
             name.into(),
-            "action de cycle de vie hors des tours du cas".into(),
+            "lifecycle action outside the case's turns".into(),
         ));
     }
     Ok(case)

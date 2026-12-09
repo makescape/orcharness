@@ -15,7 +15,7 @@ network edge, `tests.rs`).
   (`method` is taken by the kernel protocol itself).
 - Same path as an MCP call (`tools.<server>.<tool>`): `host.call` journaled, checks, permission, execution, `host.result`. No new RPC method,
   card kind or TypeScript contract change: the card is an ordinary `host_call` card named `secret.call`, summary
-  "Appeler GET https://… sous l'identité gh", input = the call's parameters (never the credential).
+  "Call GET https://… as gh", input = the call's parameters (never the credential).
 - Flag off: `secret.call` (reachable only through `termorcharness.call`) is refused exactly as an unknown host method:
   `unknown host method: secret.call`, `permission.decided` by policy, no taint label, no `secret.call` event.
 - Checked before any card (a refusal asks nobody): flag on, identities file readable and valid, identity declared,

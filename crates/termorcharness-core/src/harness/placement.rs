@@ -65,23 +65,23 @@ pub struct FolderInfo {
 pub fn exists(folder: &Path) -> Result<bool, String> {
     match fs::metadata(folder) {
         Ok(found) if found.is_dir() => Ok(true),
-        Ok(_) => Err(format!("{} n'est pas un dossier", folder.display())),
+        Ok(_) => Err(format!("{} is not a folder", folder.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("{} : {e}", folder.display())),
+        Err(e) => Err(format!("{}: {e}", folder.display())),
     }
 }
 
 /// The refusal of a folder that is gone, said the same wherever it is met.
 pub fn missing(folder: &Path) -> String {
     format!(
-        "{} n'existe plus : il a été supprimé, déplacé ou renommé",
+        "{} no longer exists: it was deleted, moved or renamed",
         folder.display()
     )
 }
 
 /// A worktree needs a repository with a commit.
 fn has_commit(dir: &Path) -> Result<bool, String> {
-    termorcharness_git::has_commit(dir).map_err(|e| format!("{} : {e}", dir.display()))
+    termorcharness_git::has_commit(dir).map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 /// The branch checked out in `dir`, if any.
@@ -92,8 +92,8 @@ pub fn current_branch(dir: &Path) -> Result<Option<String>, String> {
 /// The folder of a session started without a project. Not a repository.
 pub fn session_folder(data_dir: &Path, task_id: &str) -> Result<PathBuf, String> {
     let path = data_dir.join(SESSIONS).join(task_id);
-    fs::create_dir_all(&path).map_err(|e| format!("{} : {e}", path.display()))?;
-    termorcharness_platform::canonicalize(&path).map_err(|e| format!("{} : {e}", path.display()))
+    fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    termorcharness_platform::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Removes the folder of a deleted session started without a project.
@@ -101,7 +101,7 @@ pub fn remove_session_folder(data_dir: &Path, task_id: &str) -> Result<(), Strin
     let path = data_dir.join(SESSIONS).join(task_id);
     match fs::remove_dir_all(&path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(format!("{} : {e}", path.display()))
+            Err(format!("{}: {e}", path.display()))
         }
         _ => Ok(()),
     }
@@ -116,7 +116,7 @@ pub fn confirmed(data_dir: &Path, folder: &Path, expected: Placement) -> Result<
         Ok(expected)
     } else {
         Err(format!(
-            "{} a changé depuis son choix : ouvre une nouvelle session",
+            "{} changed since it was chosen: open a new session",
             folder.display()
         ))
     }
@@ -143,7 +143,7 @@ pub fn placement_and_reason(
     match written_by_a_task(data_dir, &asked) {
         Some(Written::Worktree) => {
             return Err(format!(
-                "{} est le worktree d'une session : ouvre son projet",
+                "{} is the worktree of a session: open its project",
                 folder.display()
             ))
         }
@@ -151,7 +151,7 @@ pub fn placement_and_reason(
         None => {}
     }
     if !termorcharness_git::is_repository(&asked)
-        .map_err(|e| format!("{} : {e}", asked.display()))?
+        .map_err(|e| format!("{}: {e}", asked.display()))?
     {
         return Ok((Placement::Folder, Some(FolderReason::NoRepository)));
     }
@@ -170,7 +170,7 @@ pub fn placement_and_reason(
 pub fn check_size(folder: &Path) -> Result<(), String> {
     let too_big = || {
         format!(
-            "{} est trop gros pour une tâche sans git : initialise git ou choisis un sous-dossier",
+            "{} is too big for a task without git: initialize git or choose a subfolder",
             folder.display()
         )
     };
@@ -274,25 +274,23 @@ mod tests {
     }
 
     /// Deleted after it was chosen: refused with what happened, never with
-    /// git's « cannot change to », nor taken for a folder without git.
+    /// git's "cannot change to", nor taken for a folder without git.
     #[test]
     fn a_folder_that_is_gone_is_refused_as_such() {
         let data = tempfile::tempdir().unwrap();
         let parent = tempfile::tempdir().unwrap();
-        let folder = parent.path().join("projet");
+        let folder = parent.path().join("project");
         fs::create_dir(&folder).unwrap();
         assert_eq!(exists(&folder), Ok(true));
         fs::remove_dir(&folder).unwrap();
         assert_eq!(exists(&folder), Ok(false));
         let refused = placement(data.path(), &folder).unwrap_err();
-        assert!(refused.contains("n'existe plus"), "{refused}");
+        assert!(refused.contains("no longer exists"), "{refused}");
         assert!(confirmed(data.path(), &folder, Placement::Folder)
             .unwrap_err()
-            .contains("n'existe plus"));
-        fs::write(&folder, "un fichier").unwrap();
-        assert!(exists(&folder)
-            .unwrap_err()
-            .contains("n'est pas un dossier"));
+            .contains("no longer exists"));
+        fs::write(&folder, "a file").unwrap();
+        assert!(exists(&folder).unwrap_err().contains("is not a folder"));
     }
 
     #[test]

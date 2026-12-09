@@ -35,7 +35,7 @@ impl AgentSource for ReviewAgents {
                 let mut config = self
                     .claude
                     .clone()
-                    .ok_or("Claude n’est pas configuré comme relecteur")?;
+                    .ok_or("Claude is not configured as a reviewer")?;
                 config.mode = claude::Mode::Termorcharness;
                 config.capabilities = Capabilities::default();
                 config.extra_instructions = Some(notes.into());
@@ -56,7 +56,7 @@ impl AgentSource for ReviewAgents {
                 engine.set_cwd(worktree.to_owned());
                 Ok(Box::new(engine))
             }
-            _ => Err(format!("relecteur CLI inconnu : {engine} (codex, claude)")),
+            _ => Err(format!("unknown CLI reviewer: {engine} (codex, claude)")),
         }
     }
 }
@@ -75,7 +75,7 @@ pub(crate) fn configure(
             .flags()?
             .on(termorcharness_core::flags::Flag::RuntimeVerify)
     {
-        return Err("--review-config et --request-review exigent --flag runtime.verify=on".into());
+        return Err("--review-config and --request-review need --flag runtime.verify=on".into());
     }
     let mut claude = review.then(|| options.claude()).transpose()?;
     if let Some(config) = claude.as_mut() {
@@ -108,12 +108,12 @@ pub(crate) fn configure(
         let mut bytes = Vec::new();
         std::fs::File::open(path)
             .and_then(|file| file.take(512 * 1024 + 1).read_to_end(&mut bytes))
-            .map_err(|e| format!("{} : {e}", path.display()))?;
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         if bytes.len() > 512 * 1024 {
-            return Err("configuration de revue au-delà de 512 Kio".into());
+            return Err("review configuration beyond 512 KiB".into());
         }
         let config: termorcharness::harness::ReviewConfig =
-            serde_json::from_slice(&bytes).map_err(|e| format!("configuration de revue : {e}"))?;
+            serde_json::from_slice(&bytes).map_err(|e| format!("review configuration: {e}"))?;
         harness
             .configure_review(task, &config)
             .map_err(|e| e.to_string())?;

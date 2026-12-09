@@ -13,14 +13,14 @@ type Record = { format?: string; cases?: string[]; engines?: string[]; grant?: s
 const args = process.argv.slice(2)
 const split = args.indexOf('--')
 if (split < 1 || args.length - split - 1 !== 8) {
-  console.error('usage : estimate.ts <results> <cas…> -- <moteurs> <grant> <compte claude> <repeat> <ref jetons> <ref s> <ref $> <ref source>')
+  console.error('usage: estimate.ts <results> <cases...> -- <engines> <grant> <claude account> <repeat> <ref tokens> <ref s> <ref $> <ref source>')
   process.exit(2)
 }
 const [results, ...cases] = args.slice(0, split)
 const [engines, grant, account, repeatText, refTokens, refSeconds, refUsd, refSource] = args.slice(split + 1)
 const repeat = Number(repeatText)
 // Engines have been named provider@harness since 07/11/2026; an older table keeps the previous names (same table as
-// `ENGINE_ALIASES` de termorcharness-bench, `usecase/names.rs`).
+// `ENGINE_ALIASES` of termorcharness-bench, `usecase/names.rs`).
 const ALIASES: { [old: string]: string } = {
   termorcharness: 'codex@termorcharness',
   codex: 'codex@natif',
@@ -77,16 +77,16 @@ if (found) {
     seconds = sum((run) => run.seconds) / passes
     // A cost missing from the table is not zero.
     usd = valid.some((run) => typeof run.costUsd === 'number') ? sum((run) => run.costUsd) / passes : null
-    source = `results/${found.file} (${found.record.date ?? 'date inconnue'}, ${valid.length} passages valides${exact ? '' : `, moteurs ${wanted.join(', ')} seulement, extraits d'une campagne à ${found.record.engines?.length ?? '?'} moteurs`})`
+    source = `results/${found.file} (${found.record.date ?? 'unknown date'}, ${valid.length} valid runs${exact ? '' : `, engines ${wanted.join(', ')} only, taken from a campaign of ${found.record.engines?.length ?? '?'} engines`})`
   }
 }
 
 const k = (n: number) => `${(n / 1000).toFixed(0)} k`
 const minutes = (s: number) => `${Math.round(s / 60)} min`
-console.log(`Source        : ${source}`)
-if (!found && wanted.length !== 4) console.log('               (référence jouée sur les quatre moteurs : elle surestime une campagne à moins de moteurs)')
-if (!found && usesClaude && account !== 'default') console.log(`               (référence jouée sur le compte default ; aucune campagne encore sur ${account})`)
-const cost = (times: number) => usd === null ? 'coût Claude non mesuré' : `${(usd * times).toFixed(2)} $ côté Claude au prix public`
-console.log(`Par passage   : ${k(tokens)} jetons · ${minutes(seconds)} · ${cost(1)}`)
-console.log(`Campagne ×${repeat} : ${k(tokens * repeat)} jetons · ${minutes(seconds * repeat)} · ${cost(repeat)}`)
-console.log("Abonnements : ChatGPT et Claude ne sont pas facturés au jeton, mais la campagne consomme leurs quotas (voir `termorcharness status`).")
+console.log(`Source:        ${source}`)
+if (!found && wanted.length !== 4) console.log('               (reference played on the four engines: it overestimates a campaign with fewer engines)')
+if (!found && usesClaude && account !== 'default') console.log(`               (reference played on the default account; no campaign yet on ${account})`)
+const cost = (times: number) => usd === null ? 'Claude cost not measured' : `${(usd * times).toFixed(2)} $ on the Claude side at the public price`
+console.log(`Per run:       ${k(tokens)} tokens · ${minutes(seconds)} · ${cost(1)}`)
+console.log(`Campaign ×${repeat}: ${k(tokens * repeat)} tokens · ${minutes(seconds * repeat)} · ${cost(repeat)}`)
+console.log("Subscriptions: ChatGPT and Claude are not billed per token, but the campaign uses their quotas (see `termorcharness status`).")

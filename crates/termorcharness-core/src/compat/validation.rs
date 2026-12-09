@@ -44,14 +44,14 @@ pub fn read(data_dir: &Path) -> Result<Vec<Validation>, String> {
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_BYTES {
-        return Err("fichier de validations trop volumineux".into());
+        return Err("validation file too large".into());
     }
     serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
 /// What is said, on stderr and in the journal, of a file [`read`] refused.
 pub fn ignored(error: &str) -> String {
-    format!("validations locales des moteurs ignorées : {error}")
+    format!("local engine validations ignored: {error}")
 }
 
 /// The `(engine, version)` pairs of `data_dir` that validate here: this platform, a

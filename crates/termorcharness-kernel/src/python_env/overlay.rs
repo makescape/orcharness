@@ -33,13 +33,14 @@ impl TaskEnv {
     pub fn own_python(&self) -> Result<PathBuf, EnvError> {
         let python = interpreter(&self.own);
         let shared = site_packages(&self.shared).ok_or_else(|| {
-            EnvError::Venv(format!("{} sans site-packages", self.shared.display()))
+            EnvError::Venv(format!("{} without site-packages", self.shared.display()))
         })?;
         if python.is_file() && points_to(&self.own, &shared) {
             return Ok(python);
         }
-        let manifest = read_manifest(&self.shared)
-            .ok_or_else(|| EnvError::Venv(format!("{} sans manifeste", self.shared.display())))?;
+        let manifest = read_manifest(&self.shared).ok_or_else(|| {
+            EnvError::Venv(format!("{} without a manifest", self.shared.display()))
+        })?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let name = self
             .own
@@ -81,11 +82,11 @@ fn make(base: &Path, part: &Path, shared: &Path) -> Result<(), EnvError> {
     run(venv, Duration::from_secs(60)).map_err(EnvError::Venv)?;
     super::install::keep_only_interpreters(part)?;
     let own = site_packages(part)
-        .ok_or_else(|| EnvError::Venv(format!("{} sans site-packages", part.display())))?;
+        .ok_or_else(|| EnvError::Venv(format!("{} without site-packages", part.display())))?;
     let line = shared
         .to_str()
         .filter(|path| !path.contains('\n'))
-        .ok_or_else(|| EnvError::Venv(format!("chemin illisible : {}", shared.display())))?;
+        .ok_or_else(|| EnvError::Venv(format!("unreadable path: {}", shared.display())))?;
     std::fs::write(own.join(PTH), format!("{line}\n"))?;
     Ok(())
 }

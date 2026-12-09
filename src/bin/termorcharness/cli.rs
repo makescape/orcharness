@@ -120,10 +120,7 @@ pub fn parse() -> Result<Options, String> {
 fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut options = Options::default();
     while let Some(arg) = args.next() {
-        let mut value = |name: &str| {
-            args.next()
-                .ok_or_else(|| format!("{name} attend une valeur"))
-        };
+        let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} expects a value"));
         match arg.as_str() {
             "--yes" => options.yes = true,
             "--user-rules" => options.user_rules = true,
@@ -131,10 +128,10 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
             "--allow-tainted" => options.allow_tainted = true,
             "--grant" => {
                 let text = value("--grant")?;
-                options.grant = Some(
-                    Scope::parse(&text)
-                        .ok_or_else(|| format!("--grant attend once, turn ou task, pas {text}"))?,
-                );
+                options.grant =
+                    Some(Scope::parse(&text).ok_or_else(|| {
+                        format!("--grant expects once, turn or task, not {text}")
+                    })?);
             }
             "--flag" => options.flags.push(value("--flag")?),
             "--toolchain" => options.toolchains.push(value("--toolchain")?.into()),
@@ -155,7 +152,7 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
                         .parse()
                         .ok()
                         .filter(|n| *n > 0)
-                        .ok_or("--goal-max-continuations attend un entier positif")?,
+                        .ok_or("--goal-max-continuations expects a positive integer")?,
                 )
             }
             "--goal-max-minutes" => {
@@ -164,7 +161,7 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
                         .parse()
                         .ok()
                         .filter(|n| *n > 0)
-                        .ok_or("--goal-max-minutes attend un entier positif")?,
+                        .ok_or("--goal-max-minutes expects a positive integer")?,
                 )
             }
             "--goal-max-tokens" => {
@@ -173,7 +170,7 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
                         .parse()
                         .ok()
                         .filter(|n| *n > 0)
-                        .ok_or("--goal-max-tokens attend un entier positif")?,
+                        .ok_or("--goal-max-tokens expects a positive integer")?,
                 )
             }
             "--background-wait" => {
@@ -182,13 +179,13 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
                         .parse()
                         .ok()
                         .filter(|minutes| *minutes <= 24 * 60)
-                        .ok_or("--background-wait attend un nombre de minutes, de 0 à 1440")?,
+                        .ok_or("--background-wait expects a number of minutes, from 0 to 1440")?,
                 )
             }
             "--mcp" => {
                 let spec = ServerSpec::parse(&value("--mcp")?)?;
                 if options.mcp.iter().any(|s| s.name == spec.name) {
-                    return Err(format!("--mcp : serveur {} donné deux fois", spec.name));
+                    return Err(format!("--mcp: server {} given twice", spec.name));
                 }
                 options.mcp.push(spec);
             }
@@ -200,17 +197,17 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
             "--socket" => options.socket = Some(value("--socket")?.into()),
             "--after" => {
                 let text = value("--after")?;
-                options.after =
-                    Some(text.parse().map_err(|_| {
-                        format!("--after attend un numéro d'événement, pas {text}")
-                    })?);
+                options.after = Some(
+                    text.parse()
+                        .map_err(|_| format!("--after expects an event number, not {text}"))?,
+                );
             }
             "--device" => options.device = true,
             "--model" => options.model = Some(value("--model")?),
             "--claude-effort" => {
                 let effort = value("--claude-effort")?;
                 if !EFFORTS.contains(&effort.as_str()) {
-                    return Err(format!("effort Claude inconnu : {effort}"));
+                    return Err(format!("unknown Claude effort: {effort}"));
                 }
                 options.claude_effort = Some(effort);
             }
@@ -218,7 +215,7 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
                 let effort = value("--effort")?;
                 if !EFFORTS.contains(&effort.as_str()) {
                     return Err(format!(
-                        "--effort attend {}, pas {effort}",
+                        "--effort expects {}, not {effort}",
                         EFFORTS.join(", ")
                     ));
                 }
@@ -228,7 +225,7 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
                 let data = value("--data")?;
                 // An empty value (an unset variable) would put the data in the current folder.
                 if data.trim().is_empty() {
-                    return Err("--data vide : donne le dossier des données (harness_status.dataDir pour celui du daemon)".into());
+                    return Err("--data empty: give the data folder (harness_status.dataDir for the daemon's)".into());
                 }
                 options.data = Some(data.into());
             }
@@ -238,7 +235,7 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
                 options.turn_timeout = Some(
                     value("--turn-timeout")?
                         .parse()
-                        .map_err(|_| "--turn-timeout attend des secondes")?,
+                        .map_err(|_| "--turn-timeout expects seconds")?,
                 )
             }
             "--cell-timeout" => {
@@ -268,7 +265,7 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
                     .ok()
                     .filter(|usd| usd.is_finite() && *usd > 0.0)
                     .ok_or_else(|| {
-                        format!("--budget-usd attend un montant positif en dollars, pas {text}")
+                        format!("--budget-usd expects a positive amount in dollars, not {text}")
                     })?;
                 options.budget.usd = Some(usd);
             }
@@ -303,26 +300,26 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
                         .parse()
                         .ok()
                         .filter(|n| *n > 0)
-                        .ok_or("--repeat attend un entier positif")?,
+                        .ok_or("--repeat expects a positive integer")?,
                 )
             }
             "-h" | "--help" => options.positional = vec!["help".into()],
-            flag if flag.starts_with("--") => return Err(format!("option inconnue : {flag}")),
+            flag if flag.starts_with("--") => return Err(format!("unknown option: {flag}")),
             _ => options.positional.push(arg),
         }
     }
     if !options.consigne_files.is_empty()
         && options.positional.first().map(String::as_str) != Some("run")
     {
-        return Err("--consigne-file ne sert qu'avec run".into());
+        return Err("--consigne-file only works with run".into());
     }
     if options.background_wait.is_some()
         && options.positional.first().map(String::as_str) != Some("run")
     {
-        return Err("--background-wait ne sert qu'avec run".into());
+        return Err("--background-wait only works with run".into());
     }
     if options.goal && options.positional.first().map(String::as_str) != Some("run") {
-        return Err("--goal ne sert qu'avec run".into());
+        return Err("--goal only works with run".into());
     }
     if !options.goal
         && (!options.goal_checks.is_empty()
@@ -330,10 +327,10 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
             || options.goal_max_minutes.is_some()
             || options.goal_max_tokens.is_some())
     {
-        return Err("--goal-check et --goal-max-* ne servent qu'avec --goal".into());
+        return Err("--goal-check and --goal-max-* only work with --goal".into());
     }
     if options.grant.is_some() && !options.yes {
-        return Err("--grant ne sert qu'avec --yes (sinon, répondre t ou T à la carte)".into());
+        return Err("--grant only works with --yes (otherwise, answer t or T to the card)".into());
     }
     options.check_bench_options()?;
     #[cfg(feature = "tbench")]
@@ -351,16 +348,16 @@ const OAUTH_TOKEN_PREFIX: &str = "sk-ant-oat";
 fn take_secret_file(option: &str, path: &Path) -> Result<String, String> {
     let text = std::fs::read_to_string(path);
     let removed = std::fs::remove_file(path);
-    let text = text.map_err(|e| format!("{option} : {} illisible ({e})", path.display()))?;
+    let text = text.map_err(|e| format!("{option}: {} unreadable ({e})", path.display()))?;
     removed.map_err(|e| {
         format!(
-            "{option} : {} non supprimé ({e}) : le secret resterait lisible, arrêt",
+            "{option}: {} not deleted ({e}): the secret would stay readable, stopping",
             path.display()
         )
     })?;
     Some(text.trim().to_owned())
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| format!("{option} : {} vide", path.display()))
+        .ok_or_else(|| format!("{option}: {} empty", path.display()))
 }
 
 /// Reasoning efforts Codex accepts for `model_reasoning_effort`.
@@ -371,7 +368,7 @@ fn max_agents(text: &str) -> Result<BTreeMap<String, usize>, String> {
     let mut limits = BTreeMap::new();
     for pair in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         let (engine, limit) = pair.split_once('=').ok_or_else(|| {
-            format!("--max-agents attend moteur=nombre, séparés par des virgules, pas {pair}")
+            format!("--max-agents expects engine=number, separated by commas, not {pair}")
         })?;
         let engine = engine.trim();
         let id = !engine.is_empty()
@@ -379,15 +376,17 @@ fn max_agents(text: &str) -> Result<BTreeMap<String, usize>, String> {
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
         if !id {
-            return Err(format!("--max-agents : {engine} n'est pas un identifiant de moteur (codex, claude, opencode…)"));
+            return Err(format!(
+                "--max-agents: {engine} is not an engine id (codex, claude, opencode...)"
+            ));
         }
         let limit = positive(limit.trim(), "--max-agents")? as usize;
         if limits.insert(engine.to_owned(), limit).is_some() {
-            return Err(format!("--max-agents : {engine} donné deux fois"));
+            return Err(format!("--max-agents: {engine} given twice"));
         }
     }
     if limits.is_empty() {
-        return Err("--max-agents attend moteur=nombre, ex. codex=2,claude=3".into());
+        return Err("--max-agents expects engine=number, e.g. codex=2,claude=3".into());
     }
     Ok(limits)
 }
@@ -408,7 +407,7 @@ fn positive(text: &str, name: &str) -> Result<u64, String> {
     text.parse()
         .ok()
         .filter(|n| *n > 0)
-        .ok_or_else(|| format!("{name} attend un entier positif, pas {text}"))
+        .ok_or_else(|| format!("{name} expects a positive integer, not {text}"))
 }
 
 /// A positive integer, or `off` for no cap at all.
@@ -418,7 +417,7 @@ fn cap(text: &str, name: &str) -> Result<Cap<u64>, String> {
     }
     positive(text, name)
         .map(Cap::Set)
-        .map_err(|_| format!("{name} attend un entier positif ou off, pas {text}"))
+        .map_err(|_| format!("{name} expects a positive integer or off, not {text}"))
 }
 
 impl Options {
@@ -459,7 +458,7 @@ impl Options {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
         analysis::window_start(self.since.as_deref().unwrap_or("24h"), now)
-            .map_err(|e| format!("--since : {e}"))
+            .map_err(|e| format!("--since: {e}"))
     }
 
     pub fn socket(&self) -> PathBuf {
@@ -495,9 +494,7 @@ impl Options {
     pub fn codex_program(&self) -> Result<(CodexConfig, ProgramChoice, Offline), String> {
         if let Some(store) = &self.credentials {
             if !["keyring", "file", "auto"].contains(&store.as_str()) {
-                return Err(format!(
-                    "--credentials : keyring, file ou auto, pas {store}"
-                ));
+                return Err(format!("--credentials: keyring, file or auto, not {store}"));
             }
         }
         let sandbox = self.engine_sandbox(None)?;
@@ -551,7 +548,7 @@ impl Options {
         let account = self.claude_account()?;
         let data_dir = self.data_dir();
         if self.claude_home.is_some() && self.account.is_some() {
-            return Err("--claude-home et --account s’excluent".into());
+            return Err("--claude-home and --account exclude each other".into());
         }
         let mut config = ClaudeConfig::for_account(&data_dir, &account);
         if let Some(home) = &self.claude_home {
@@ -586,8 +583,7 @@ impl Options {
             let value = take_secret_file("--claude-api-key-file", path)?;
             if value.starts_with(OAUTH_TOKEN_PREFIX) {
                 return Err(
-                    "--claude-api-key-file : le fichier contient un jeton OAuth, pas une clé d'API"
-                        .into(),
+                    "--claude-api-key-file: the file holds an OAuth token, not an API key".into(),
                 );
             }
             self.claude_api_key = Some(SecretValue::new(value));
@@ -596,7 +592,7 @@ impl Options {
             let value = take_secret_file("--claude-oauth-token-file", path)?;
             if !value.starts_with(OAUTH_TOKEN_PREFIX) {
                 return Err(format!(
-                    "--claude-oauth-token-file : le fichier ne contient pas un jeton de claude setup-token ({OAUTH_TOKEN_PREFIX}…)"
+                    "--claude-oauth-token-file: the file does not hold a claude setup-token token ({OAUTH_TOKEN_PREFIX}...)"
                 ));
             }
             self.claude_oauth_token = Some(SecretValue::new(value));
@@ -615,11 +611,11 @@ impl Options {
                     })
                 })
                 .ok_or(
-                    "--codex-login-file : JSON attendu avec access_token et account_id non vides",
+                    "--codex-login-file: JSON expected with non-empty access_token and account_id",
                 )?;
             if login.expires_within(Duration::ZERO) {
                 return Err(format!(
-                    "--codex-login-file : {}",
+                    "--codex-login-file: {}",
                     termorcharness::codex::auth::GIVEN_LOGIN_EXPIRED
                 ));
             }
@@ -665,7 +661,7 @@ impl Options {
             let token = self
                 .claude_oauth_token
                 .clone()
-                .ok_or("--claude-oauth-token-file : jeton non lu")?;
+                .ok_or("--claude-oauth-token-file: token not read")?;
             return Ok(SecretEnv::new(vec![(
                 termorcharness::claude::OAUTH_TOKEN_ENV.to_owned(),
                 token,
@@ -677,7 +673,7 @@ impl Options {
         let key = self
             .claude_api_key
             .clone()
-            .ok_or("--claude-api-key-file : clé non lue")?;
+            .ok_or("--claude-api-key-file: key not read")?;
         Ok(SecretEnv::new(vec![(
             termorcharness::claude::API_KEY_ENV.to_owned(),
             key,
@@ -688,34 +684,36 @@ impl Options {
     /// before anything starts.
     fn check_bench_options(&self) -> Result<(), String> {
         if self.workers && !cfg!(feature = "orchestration") {
-            return Err("--workers : binaire compilé sans la fonctionnalité `orchestration` (ni travailleurs ni plans)".into());
+            return Err("--workers: binary built without the `orchestration` feature (neither workers nor plans)".into());
         }
         if self.workers && self.in_place {
-            return Err("--workers demande un worktree git, que --in-place n'a pas : un travailleur part d'une copie du dépôt".into());
+            return Err("--workers needs a git worktree, which --in-place does not have: a worker starts from a copy of the repository".into());
         }
         if self.claude_api_key_file.is_some() {
             if !cfg!(feature = "tbench") {
-                return Err("--claude-api-key-file : binaire de banc seulement (compilé avec --features tbench)".into());
+                return Err(
+                    "--claude-api-key-file: bench binary only (built with --features tbench)"
+                        .into(),
+                );
             }
             if self.account.as_deref() == Some("cli") {
-                return Err("--claude-api-key-file ne va pas avec --account cli : une clé d'API remplace le login".into());
+                return Err("--claude-api-key-file does not go with --account cli: an API key replaces the login".into());
             }
         }
         if self.claude_oauth_token_file.is_some() {
             if !cfg!(feature = "tbench") {
-                return Err("--claude-oauth-token-file : binaire de banc seulement (compilé avec --features tbench) ; termorcharness ne prend jamais de jeton Claude".into());
+                return Err("--claude-oauth-token-file: bench binary only (built with --features tbench); termorcharness never takes a Claude token".into());
             }
             if self.account.as_deref() == Some("cli") {
-                return Err("--claude-oauth-token-file ne va pas avec --account cli : le jeton remplace le login".into());
+                return Err("--claude-oauth-token-file does not go with --account cli: the token replaces the login".into());
             }
             if self.claude_api_key_file.is_some() {
-                return Err("--claude-api-key-file et --claude-oauth-token-file s'excluent : une seule identité pour Claude Code".into());
+                return Err("--claude-api-key-file and --claude-oauth-token-file exclude each other: one identity only for Claude Code".into());
             }
         }
         if self.codex_login_file.is_some() && !cfg!(feature = "tbench") {
             return Err(
-                "--codex-login-file : binaire de banc seulement (compilé avec --features tbench)"
-                    .into(),
+                "--codex-login-file: bench binary only (built with --features tbench)".into(),
             );
         }
         Ok(())
@@ -731,7 +729,7 @@ impl Options {
         };
         if self.workers && !kinds.iter().all(termorcharness) {
             return Err(
-                "--workers ne sert qu'avec codex@termorcharness ou claude@termorcharness".into(),
+                "--workers only works with codex@termorcharness or claude@termorcharness".into(),
             );
         }
         Ok(())
@@ -928,7 +926,7 @@ mod tests {
         let parse = |args: &[&str]| parse_from(args.iter().map(|a| a.to_string()));
         for empty in ["", "  "] {
             let error = parse(&["--data", empty, "login"]).map(drop).unwrap_err();
-            assert!(error.contains("--data vide"), "{error}");
+            assert!(error.contains("--data empty"), "{error}");
         }
         assert!(parse(&["--data", "/srv/termorcharness", "login"]).is_ok());
     }
@@ -968,7 +966,7 @@ mod tests {
         let Err(error) = parse(&["usecase", "bug", "--consigne-file", "/tmp/a.md"]) else {
             panic!("--consigne-file accepted outside run");
         };
-        assert!(error.contains("qu'avec run"), "{error}");
+        assert!(error.contains("only works with run"), "{error}");
         assert!(parse(&["run", "/repo", "--consigne-file"]).is_err());
     }
 
@@ -1024,7 +1022,7 @@ mod tests {
             let error = parse(&["run", option, path.to_str().unwrap()])
                 .err()
                 .unwrap();
-            assert!(error.contains("binaire de banc seulement"), "{error}");
+            assert!(error.contains("bench binary only"), "{error}");
             assert!(path.exists(), "{option}: the file was touched");
         }
         let options = Options {
@@ -1077,7 +1075,7 @@ mod tests {
         // Root deletes anyway: the refusal is only observable as another user.
         if locked.exists() {
             let error = refused.err().unwrap();
-            assert!(error.contains("non supprimé"), "{error}");
+            assert!(error.contains("not deleted"), "{error}");
         }
     }
 

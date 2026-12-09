@@ -39,7 +39,7 @@ the latest checkpoint. The checkpoint resolver names a rebase's backup and commi
 ## Refusals (`HarnessError::Rebase`, French)
 
 Flag off (nothing journaled); a turn running (`TurnRunning`, before any reopen); a task absent from the journal; an
-in-place folder or a session without project (reason journaled); base already the project's commit ("rien à faire");
+in-place folder or a session without project (reason journaled); base already the project's commit ("nothing to do");
 git older than 2.38 (no `merge-tree --write-tree`), with what to install; the folder changed between the freeze and the backup.
 Each journaled refusal is `task.rebase_refused { reason, oldBase, newBase, … }`.
 

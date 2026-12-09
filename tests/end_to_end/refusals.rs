@@ -211,7 +211,7 @@ fn a_stop_during_the_wait_ends_it_without_another_request() {
     }]);
     let stopper = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(200));
-        control.stop("arrêté par l’utilisateur");
+        control.stop("stopped by the user");
     });
     let started = Instant::now();
     let _ = h.run_turn(&mut task, "Travaille", &mut engine);

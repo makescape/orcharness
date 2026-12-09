@@ -23,7 +23,7 @@ fn engine_id(kind: EngineKind) -> Result<&'static str, String> {
     match kind {
         EngineKind::Termorcharness => Ok("codex"),
         EngineKind::TermorcharnessClaude => Ok("claude"),
-        _ => Err("--workers ne sert qu'avec codex@termorcharness ou claude@termorcharness".into()),
+        _ => Err("--workers only works with codex@termorcharness or claude@termorcharness".into()),
     }
 }
 
@@ -136,7 +136,7 @@ impl WorkerSource for CliWorkers {
     fn start(&self, mut task: Task, start: WorkerStart) -> Result<(), String> {
         if start.engine != self.home_engine() {
             return Err(format!(
-                "moteur {} refusé : les travailleurs de cette commande tournent sur {}",
+                "engine {} refused: the workers of this command run on {}",
                 start.engine,
                 self.home_engine()
             ));
@@ -145,15 +145,15 @@ impl WorkerSource for CliWorkers {
         // measure keeps the command's own.
         let (model, effort) = self.pinned();
         if start.choice.model.is_some() && start.choice.model.as_deref() != model {
-            return Err("cette commande fixe le modèle des travailleurs : omets `model`".into());
+            return Err("this command sets the workers' model: leave out `model`".into());
         }
         if start.choice.effort.is_some() && start.choice.effort.as_deref() != effort {
-            return Err("cette commande fixe l'effort des travailleurs".into());
+            return Err("this command sets the workers' effort".into());
         }
         if start.choice.fast.is_some() {
-            return Err("cette commande ne lance pas de travailleur en mode rapide".into());
+            return Err("this command starts no worker in fast mode".into());
         }
-        let harness = self.harness.upgrade().ok_or("harness fermé")?;
+        let harness = self.harness.upgrade().ok_or("harness closed")?;
         let state = Arc::new(Mutex::new(WorkerState::Working));
         let stop = Arc::new(AtomicBool::new(false));
         let interrupter = task.interrupter();
@@ -202,7 +202,7 @@ impl WorkerSource for CliWorkers {
             }
             Err(error) => {
                 self.runs().remove(&task_id);
-                return Err(format!("fil du travailleur : {error}"));
+                return Err(format!("worker thread: {error}"));
             }
         }
         Ok(())
@@ -219,7 +219,7 @@ impl WorkerSource for CliWorkers {
     fn stop(&self, task_id: &str) {
         if let Some(run) = self.runs().get(task_id) {
             run.control
-                .stop("la session qui a lancé ce travailleur a été arrêtée");
+                .stop("the session that started this worker was stopped");
             run.interrupter.interrupt();
             run.stop.store(true, Ordering::SeqCst);
         }
@@ -257,7 +257,7 @@ fn attach_with(
     engine_id(kind)?;
     if !task.set_workers(source.clone()) {
         return Err(
-            "--workers : cette tâche ne peut pas lancer de travailleurs (pas de worktree d'un dépôt git, ou binaire sans `orchestration`)"
+            "--workers: this task cannot start workers (no worktree of a git repository, or a binary without `orchestration`)"
                 .into(),
         );
     }
@@ -267,7 +267,7 @@ fn attach_with(
 /// The coordinator `coordinator` is done: its workers still open are stopped (journaled
 /// `worker.stopped`) and the command waits for each one's task to close.
 pub fn finish(harness: &Harness, coordinator: &str, source: &CliWorkers) -> Result<(), String> {
-    let stopped = harness.stop_workers(coordinator, source, "fin de la commande");
+    let stopped = harness.stop_workers(coordinator, source, "end of the command");
     source.join();
     stopped.map(drop).map_err(|e| e.to_string())
 }
@@ -360,10 +360,10 @@ mod tests {
                 tool(
                     "w-cell",
                     "run_code",
-                    json!({ "code": "termorcharness.write_file('part.txt', 'fait\\n')" }),
+                    json!({ "code": "termorcharness.write_file('part.txt', 'done\\n')" }),
                 ),
                 EngineStep::Say {
-                    text: "Rapport : part.txt écrit.".into(),
+                    text: "Report: part.txt written.".into(),
                 },
             ])))
         }
@@ -384,7 +384,7 @@ mod tests {
                 .into_iter()
                 .find(|p| p["toolId"] == tool_id)
                 .and_then(|p| p["output"].as_str().map(str::to_owned))
-                .unwrap_or_else(|| panic!("pas de tool.result pour {tool_id}"))
+                .unwrap_or_else(|| panic!("no tool.result for {tool_id}"))
         }
 
         /// `--workers` with `--yes`: the coordinator of `run` starts a worker, which runs as a
@@ -430,21 +430,21 @@ mod tests {
                 tool(
                     "spawn-other",
                     "spawn_task",
-                    json!({ "title": "Autre modèle", "prompt": "écrire", "model": "gpt-autre" }),
+                    json!({ "title": "Other model", "prompt": "write", "model": "gpt-other" }),
                 ),
                 tool(
                     "spawn",
                     "spawn_task",
-                    json!({ "title": "Partie", "prompt": "écrire part.txt" }),
+                    json!({ "title": "Part", "prompt": "write part.txt" }),
                 ),
                 tool("wait", "wait", json!({})),
                 tool("result", "result", json!({ "task": "coord-w2" })),
                 EngineStep::Say {
-                    text: "Fini.".into(),
+                    text: "Done.".into(),
                 },
             ]);
             harness
-                .run_turn(&mut task, "Coordonne", &mut coordinator)
+                .run_turn(&mut task, "Coordinate", &mut coordinator)
                 .unwrap();
             finish(&harness, &task.id, &source).unwrap();
 
@@ -460,7 +460,7 @@ mod tests {
             let worker_tree = dir.path().join("data/worktrees/coord-w2");
             assert_eq!(
                 std::fs::read_to_string(worker_tree.join("part.txt")).unwrap(),
-                "fait\n"
+                "done\n"
             );
             assert!(!task.worktree.path.join("part.txt").exists());
             // Its task was closed before the command could end.

@@ -95,7 +95,7 @@ impl ProfileLock {
             let lock = Self(mutex);
             match WaitForSingleObject(mutex, milliseconds) {
                 WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(lock),
-                WAIT_TIMEOUT => Err(io::Error::other("verrou des profils AppContainer occupé")),
+                WAIT_TIMEOUT => Err(io::Error::other("AppContainer profile lock busy")),
                 _ => Err(io::Error::last_os_error()),
             }
         }

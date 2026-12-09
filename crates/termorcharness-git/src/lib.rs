@@ -61,15 +61,15 @@ pub fn is_attachment_path(path: &str) -> bool {
 
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
-    #[error("git introuvable : {0}")]
+    #[error("git not found: {0}")]
     Spawn(std::io::Error),
-    #[error("git {command} : {stderr}")]
+    #[error("git {command}: {stderr}")]
     Failed { command: String, stderr: String },
-    #[error("identifiant de tâche invalide : {0}")]
+    #[error("invalid task id: {0}")]
     InvalidTaskId(String),
-    #[error("le commit de départ suit .termorcharness-attachments : retirer ces fichiers de l’index du projet avant de créer un checkpoint")]
+    #[error("the start commit tracks .termorcharness-attachments: remove these files from the project's index before creating a checkpoint")]
     TrackedAttachments,
-    #[error("suppression de {0} : {1}")]
+    #[error("removing {0}: {1}")]
     Remove(PathBuf, std::io::Error),
 }
 

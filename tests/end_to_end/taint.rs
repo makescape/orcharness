@@ -106,9 +106,9 @@ fn a_tainted_task_still_calls_mcp_while_web_fetch_keeps_its_own_card() {
         .collect();
     // The value went to the server, which echoed it: its result taints too. The result
     // reaches the cell masked (issue #150), so the cell's output holds no value of `.env`.
-    const LABEL: &str = "contexte contaminé par `.env`, une valeur de `.env` (en base64) \
-                         masquée dans les paramètres de mcp.call et une valeur de `.env` (en base64) \
-                         masquée dans le résultat de mcp.call";
+    const LABEL: &str = "context tainted by `.env`, a value of `.env` (in base64) \
+                         masked in the parameters of mcp.call and a value of `.env` (in base64) \
+                         masked in the result of mcp.call";
     assert_eq!(
         asked,
         [
@@ -200,8 +200,8 @@ fn a_secret_printed_by_a_cell_taints_the_task_before_its_next_host_call() {
     assert_eq!(
         cards[0].taint.as_deref(),
         Some(
-            "contexte contaminé par un secret expurgé de la sortie d'une cellule \
-             et une valeur de `.env` (telle quelle) masquée dans la sortie d'une cellule"
+            "context tainted by a secret redacted from a cell's output \
+             and a value of `.env` (as is) masked in a cell's output"
         )
     );
     let events = harness.journal().task_events("taint-2").unwrap();
@@ -253,8 +253,8 @@ fn full_access_journals_the_taint_and_its_exit_without_a_card() {
     assert_eq!(decided("host:web.fetch")["by"], "policy");
     assert_eq!(
         decided("host:web.fetch")["taint"],
-        "contexte contaminé par `.env`, une valeur de `.env` (inversée) masquée dans les \
-         paramètres de mcp.call et une valeur de `.env` (inversée) masquée dans le résultat de mcp.call"
+        "context tainted by `.env`, a value of `.env` (reversed) masked in the \
+         parameters of mcp.call and a value of `.env` (reversed) masked in the result of mcp.call"
     );
     assert_eq!(findings(&events), ["taint.exit_full_access"]);
     harness.close_task(task).unwrap();
@@ -374,7 +374,7 @@ fn a_tainted_task_asks_each_native_exit_card_by_card() {
         .iter()
         .map(|c| (c.name.as_str(), c.groupable, c.taint.as_deref()))
         .collect();
-    const LABEL: &str = "contexte contaminé par `.env`";
+    const LABEL: &str = "context tainted by `.env`";
     assert_eq!(
         asked,
         [
@@ -561,8 +561,8 @@ fn a_native_read_of_the_env_file_taints_before_the_next_exit_of_the_turn() {
     let label = cards[2].2.as_deref().unwrap();
     assert_eq!(
         label,
-        "contexte contaminé par `.env`, un secret expurgé de l'outil natif read et une valeur \
-         de `.env` (telle quelle) masquée dans l'outil natif read"
+        "context tainted by `.env`, a secret redacted from the native tool read and a value \
+         of `.env` (as is) masked in the native tool read"
     );
     assert!(answers.lock().unwrap().iter().all(Result::is_ok));
 
@@ -664,7 +664,7 @@ fn a_native_shell_naming_the_env_file_taints_and_full_access_exits_are_journaled
     assert_eq!(marked.len(), 3);
     assert!(marked[0].payload.get("taint").is_none());
     for call in &marked[1..] {
-        assert_eq!(call.payload["taint"], "contexte contaminé par `.env`");
+        assert_eq!(call.payload["taint"], "context tainted by `.env`");
     }
     assert_eq!(
         findings(&events),

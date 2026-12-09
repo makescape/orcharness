@@ -104,7 +104,7 @@ fn choose_backend(
 /// Why `termorcharness-server` runs [`HOST`], kept by `settle_server_backend`.
 static HOST_REASON: OnceLock<&'static str> = OnceLock::new();
 /// The reason of [`HOST`] chosen by its variable rather than for want of a sandbox.
-const HOST_ASKED: &str = "TERMORCHARNESS_SANDBOX=host : sans sandbox à la demande";
+const HOST_ASKED: &str = "TERMORCHARNESS_SANDBOX=host: no sandbox, as asked";
 
 /// The backend of `termorcharness-server`, chosen once when its daemon starts, before any
 /// thread: it may set [`SANDBOX_ENV`], which every child inherits. This machine's own
@@ -173,7 +173,7 @@ fn in_container() -> bool {
 /// Why [`backend`] is `None`, for the error shown before anything is created.
 pub fn unsupported_reason() -> &'static str {
     if std::env::var_os(SANDBOX_ENV).is_some_and(|v| v == NONE) {
-        return "TERMORCHARNESS_SANDBOX=none : sandbox refusée à la demande";
+        return "TERMORCHARNESS_SANDBOX=none: sandbox refused, as asked";
     }
     #[cfg(target_os = "linux")]
     let linux = linux::status().err();
@@ -181,13 +181,13 @@ pub fn unsupported_reason() -> &'static str {
     let linux: Option<&'static str> = None;
     let asked = std::env::var_os(SANDBOX_ENV).is_some_and(|v| v == CONTAINER);
     if asked && !CONTAINER_BUILD {
-        "TERMORCHARNESS_SANDBOX=container : mode réservé au banc Terminal-Bench, absent de ce binaire (compilé sans la fonctionnalité `tbench`)"
+        "TERMORCHARNESS_SANDBOX=container: mode reserved for the Terminal-Bench bench, absent from this binary (built without the `tbench` feature)"
     } else if asked && !in_container() {
-        "TERMORCHARNESS_SANDBOX=container hors d'un conteneur (ni /.dockerenv ni /run/.containerenv)"
+        "TERMORCHARNESS_SANDBOX=container outside a container (neither /.dockerenv nor /run/.containerenv)"
     } else if let Some(reason) = linux {
         reason
     } else {
-        "Seatbelt (macOS), AppContainer (Windows, lanceur termorcharness-sandbox-launch requis), Landlock (Linux) ou, dans un conteneur dédié, TERMORCHARNESS_SANDBOX=container"
+        "Seatbelt (macOS), AppContainer (Windows, launcher termorcharness-sandbox-launch required), Landlock (Linux) or, in a dedicated container, TERMORCHARNESS_SANDBOX=container"
     }
 }
 
@@ -236,8 +236,8 @@ pub fn command<A: AsRef<OsStr>>(
 /// Bench build only: why a read-only kernel cannot be confined under [`CONTAINER`]
 /// without namespaces. The default build has no such kernel at all.
 #[cfg(not(all(feature = "container", target_os = "linux")))]
-const NO_CONTAINER_READ_ONLY: &str = "kernel en lecture seule dans le conteneur du banc : réservé \
-    au binaire du banc sous Linux (fonctionnalité `tbench`), absent de ce binaire";
+const NO_CONTAINER_READ_ONLY: &str = "read-only kernel in the bench container: reserved \
+    for the bench binary on Linux (`tbench` feature), absent from this binary";
 
 /// Whether a read-only kernel (an auxiliary session's) can be confined under
 /// [`CONTAINER`], where no other child is: Landlock, seccomp and dropped
@@ -246,7 +246,7 @@ const NO_CONTAINER_READ_ONLY: &str = "kernel en lecture seule dans le conteneur 
 /// on Linux: such a kernel is then refused, never run unwrapped.
 pub fn container_read_only() -> Result<(), &'static str> {
     if backend() != Some(CONTAINER) {
-        return Err("kernel en lecture seule du conteneur : hors du mode container");
+        return Err("read-only kernel of the container: outside container mode");
     }
     #[cfg(all(feature = "container", target_os = "linux"))]
     return linux::landlock_only_status();
@@ -366,14 +366,14 @@ mod tests {
 
     #[test]
     fn termorcharness_server_keeps_the_machine_sandbox_and_falls_back_to_host_only_with_a_reason() {
-        let refusal = || "Linux : noyau sans Landlock";
-        let never = || -> Option<&'static str> { panic!("sondé malgré un choix explicite") };
+        let refusal = || "Linux: kernel without Landlock";
+        let never = || -> Option<&'static str> { panic!("probed despite an explicit choice") };
         // Landlock there: kept, as in the Linux app.
         assert_eq!(server_fallback(None, || Some(LANDLOCK), refusal), None);
         // None there: the account's rights, with the app's own diagnosis.
         assert_eq!(
             server_fallback(None, || None, refusal),
-            Some("Linux : noyau sans Landlock")
+            Some("Linux: kernel without Landlock")
         );
         // Asked for: the fallback without probing, or the refusal of `none`.
         assert_eq!(
@@ -387,7 +387,7 @@ mod tests {
         // Any other value is no choice of termorcharness-server's: probed as without one.
         assert_eq!(
             server_fallback(Some(OsStr::new(CONTAINER)), || None, refusal),
-            Some("Linux : noyau sans Landlock")
+            Some("Linux: kernel without Landlock")
         );
         if backend() != Some(HOST) {
             assert_eq!(host_reason(), None);

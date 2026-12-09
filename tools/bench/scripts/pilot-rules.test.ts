@@ -134,9 +134,9 @@ test('the next attempt of a job comes from its launches in the ledger', () => {
 
 test('a ledger line that cannot be read stops the campaign, with what the operator may do', () => {
   const cut = [line('a', 'reserve', 3.35), '{"id":"a","kind":"set'].join('\n')
-  expect(() => readLedger(cut)).toThrow(/ligne 2 illisible.*dernière ligne/)
-  expect(() => readLedger(`${cut}\n${line('b', 'reserve', 3.35)}`)).toThrow(/ligne 2 illisible.*Ne pas reprendre/)
-  expect(() => readLedger(JSON.stringify({ id: 'a', kind: 'reserve', usd: 'x' }))).toThrow(/ligne 1 illisible/)
+  expect(() => readLedger(cut)).toThrow(/line 2 unreadable.*the last line/)
+  expect(() => readLedger(`${cut}\n${line('b', 'reserve', 3.35)}`)).toThrow(/line 2 unreadable.*Do not resume/)
+  expect(() => readLedger(JSON.stringify({ id: 'a', kind: 'reserve', usd: 'x' }))).toThrow(/line 1 unreadable/)
 })
 
 test('a ledger gone during the campaign stops the runner instead of starting again from zero', () => {
@@ -145,9 +145,9 @@ test('a ledger gone during the campaign stops the runner instead of starting aga
     createLedger(data)
     appendLedger(data, JSON.parse(line('a', 'reserve', 5.92)))
     unlinkSync(ledgerFile(data))
-    expect(() => appendLedger(data, JSON.parse(line('a', 'settle', 0.4)))).toThrow(/a disparu/)
+    expect(() => appendLedger(data, JSON.parse(line('a', 'settle', 0.4)))).toThrow(/disappeared/)
     expect(existsSync(ledgerFile(data))).toBe(false)
-    expect(() => book(data)).toThrow(/absent/)
+    expect(() => book(data)).toThrow(/missing/)
   } finally { rmSync(data, { recursive: true, force: true }) }
 })
 
@@ -174,7 +174,7 @@ test('results rebuilt from the ledger take one settlement per launch, the one it
   // Round 7's case: the runner fell between a settlement and campaign.json; what it measured stays in the header.
   const killed = readLedger([line('b', 'reserve', 7.41), JSON.stringify({ ...JSON.parse(line('b', 'settle', 7.41)), costUsd: null, costFloorUsd: 3.6 })].join('\n'))
   const lost = settledWithoutResult(killed.entries, []).map((e) => lostResult(killed.entries, e, 'result lost after its settlement', ''))
-  expect(spendLine(killed.totalUsd, lost, 180, 130, null)).toContain('dont 3,60 USD mesurés et 3,81 USD de bornes hautes')
+  expect(spendLine(killed.totalUsd, lost, 180, 130, null)).toContain('of which 3.60 USD measured and 3.81 USD of upper bounds')
 })
 
 test('a session records its id and its start time before its program runs, for the operator', async () => {
@@ -233,16 +233,16 @@ test('the Claude arms are ready only on a Claude subscription login whose status
 })
 
 test('the Codex arms are ready only on the Codex CLI login with a quota that reads', () => {
-  const cli = 'ChatGPT  : someone · offre plus · via le CLI Codex\nQuotas   : codex · 23 % sur 5 h, 71 % sur 7 j\n'
+  const cli = 'ChatGPT:   someone · plan plus · through the Codex CLI (the CLI\'s login)\nQuotas:    codex · 23% over 5 h, 71% over 7 d\n'
   expect(codexAccount(0, cli, '', true)).toEqual({ percent: 71 })
   // Signed out, a home's own login instead of the CLI's, an unreadable quota, a failure or a timeout: not ready.
-  expect(codexAccount(0, 'ChatGPT  : non connecté (lancer `termorcharness login`)\n', '', true)).toHaveProperty('problem')
-  expect(codexAccount(0, 'ChatGPT  : someone · offre pro\nQuotas   : codex · 10 % sur 5 h\n', '', true)).toHaveProperty('problem')
-  expect(codexAccount(0, 'ChatGPT  : someone · offre plus · via le CLI Codex\nQuotas   : indisponible\n', '', true)).toHaveProperty('problem')
+  expect(codexAccount(0, 'ChatGPT:   not logged in (run `termorcharness login`)\n', '', true)).toHaveProperty('problem')
+  expect(codexAccount(0, 'ChatGPT:   someone · plan pro\nQuotas:    codex · 10% over 5 h\n', '', true)).toHaveProperty('problem')
+  expect(codexAccount(0, 'ChatGPT:   someone · plan plus · through the Codex CLI (the CLI\'s login)\nQuotas:    unavailable\n', '', true)).toHaveProperty('problem')
   expect(codexAccount(1, cli, 'boom', true)).toHaveProperty('problem')
   expect(codexAccount(null, '', 'no answer within 10 s', true)).toEqual({ problem: 'no answer within 10 s' })
   // A dry run's fake home has its own login, never the CLI's.
-  expect(codexAccount(0, 'ChatGPT  : someone · offre pro\nQuotas   : codex · 10 % sur 5 h\n', '', false)).toEqual({ percent: 10 })
+  expect(codexAccount(0, 'ChatGPT:   someone · plan pro\nQuotas:    codex · 10% over 5 h\n', '', false)).toEqual({ percent: 10 })
 })
 
 test('--data is refused under an engine account folder, from the roots the runner launches the arms with', () => {
@@ -388,13 +388,13 @@ test('pilot.ts --resume refuses a campaign with a launch left open until the eng
     writeFileSync(join(copy, 'tools/bench/pilot/protocol.json'), JSON.stringify({ ...JSON.parse(readFileSync(protocolFile, 'utf8')), format: 'unknown' }))
     const refused = lost.pilot(join(copy, 'tools/bench/scripts/pilot.ts'), '--resume', lost.data)
     expect(refused.code).not.toBe(0)
-    expect(refused.stderr).toContain(`- pi · multifile · relance 1 : ${lost.dir} (sessions 4242)`)
+    expect(refused.stderr).toContain(`- pi · multifile · repeat 1: ${lost.dir} (sessions 4242)`)
     expect(refused.stderr).toContain('pgrep -af')
     expect(refused.stderr).toContain(`--resume ${lost.data} --engines-checked`)
     expect(refused.stderr).not.toContain('Unknown protocol format')
     expect(readFileSync(ledgerFile(lost.data), 'utf8')).toBe(ledger)
     expect(existsSync(join(lost.data, 'runner.lock'))).toBe(false)
-    expect(lost.pilot(PILOT, '--engines-checked').stderr).toContain('--engines-checked va avec --resume')
+    expect(lost.pilot(PILOT, '--engines-checked').stderr).toContain('--engines-checked goes with --resume')
     // The operator checked: each open launch is settled at its whole reservation, nothing measured, its folder kept
     // as interrupted; the resume goes on (here it stops at its unknown arm).
     expect(lost.pilot(PILOT, '--resume', lost.data, '--engines-checked', '--arms', 'no-such-arm').stderr).toContain('Unknown arm no-such-arm')
@@ -419,9 +419,9 @@ test('pilot.ts --resume lists every open launch when a session record is cut', (
     appendLedger(lost.data, JSON.parse(line('b', 'reserve', 5.92, 2)))
     const refused = lost.pilot(PILOT, '--resume', lost.data)
     expect(refused.code).toBe(1)
-    expect(refused.stderr).toContain(`- pi · multifile · relance 1 : ${lost.dir} (sessions 4242)`)
-    expect(refused.stderr).toContain(`- pi · multifile · relance 2 : ${join(lost.data, 'runs', '2-multifile-pi-a1')}`)
-    expect(refused.stderr).toContain(`Attention : ${join(lost.dir, 'sessions.jsonl')} a une ligne illisible`)
+    expect(refused.stderr).toContain(`- pi · multifile · repeat 1: ${lost.dir} (sessions 4242)`)
+    expect(refused.stderr).toContain(`- pi · multifile · repeat 2: ${join(lost.data, 'runs', '2-multifile-pi-a1')}`)
+    expect(refused.stderr).toContain(`Warning: ${join(lost.dir, 'sessions.jsonl')} has an unreadable line`)
     expect(refused.stderr).toContain('--engines-checked')
   } finally { lost.done() }
 })
@@ -434,7 +434,7 @@ test('pilot.ts --resume names a session record that is a named pipe instead of w
     expect(Bun.spawnSync(['mkfifo', join(lost.dir, 'sessions.jsonl')]).exitCode).toBe(0)
     const run = Bun.spawnSync([...withTest, 'bun', PILOT, '--resume', lost.data], { env: { ...process.env, HOME: join(lost.base, 'home') }, stdout: 'pipe', stderr: 'pipe', timeout: 15_000 })
     expect(run.exitCode).toBe(1)
-    expect(run.stderr.toString()).toContain('sessions.jsonl n’est pas un fichier ordinaire')
+    expect(run.stderr.toString()).toContain('sessions.jsonl is not a regular file')
     expect(run.stderr.toString()).toContain('--engines-checked')
   } finally { lost.done() }
 })
@@ -445,7 +445,7 @@ test('pilot.ts --resume finds an open launch\u2019s folder an earlier resume ren
     // Round 12's case: the earlier resume renamed the folder, then stopped before writing the settlement.
     renameSync(lost.dir, `${lost.dir}-interrupted`)
     const refused = lost.pilot(PILOT, '--resume', lost.data)
-    expect(refused.stderr).toContain(`- pi · multifile · relance 1 : ${lost.dir}-interrupted (sessions 4242)`)
+    expect(refused.stderr).toContain(`- pi · multifile · repeat 1: ${lost.dir}-interrupted (sessions 4242)`)
     lost.pilot(PILOT, '--resume', lost.data, '--engines-checked', '--arms', 'no-such-arm')
     expect(book(lost.data).entries.at(-1)).toMatchObject({ kind: 'settle', dir: `${lost.dir}-interrupted` })
     expect(existsSync(`${lost.dir}-interrupted`)).toBe(true)
@@ -458,15 +458,15 @@ test('pilot.ts --resume and --run refuse a dry run\u2019s folder before writing 
     // Round 11's case: a campaign resumed inside a dry run's folder, its lock free.
     const dry = join(lost.base, 'home', '.cache', 'termorcharness-pilot-dry-a1B2c3', 'campaign')
     cpSync(lost.data, dry, { recursive: true })
-    for (const args of [['--run', '--resume', dry], ['--resume', dry, '--engines-checked'], ['--run', '--data', join(dry, '..', 'nouvelle')]]) {
+    for (const args of [['--run', '--resume', dry], ['--resume', dry, '--engines-checked'], ['--run', '--data', join(dry, '..', 'fresh')]]) {
       const refused = lost.pilot(PILOT, ...args)
       expect(refused.code).toBe(1)
-      expect(refused.stderr).toContain('dans le dossier d’un dry run')
+      expect(refused.stderr).toContain("in a dry run's folder")
     }
     expect(existsSync(join(dry, 'runner.lock'))).toBe(false)
     expect(book(dry).open.length).toBe(1)
     expect(existsSync(join(dry, 'runs', '1-multifile-pi-a1'))).toBe(true)
-    expect(existsSync(join(dry, '..', 'nouvelle'))).toBe(false)
+    expect(existsSync(join(dry, '..', 'fresh'))).toBe(false)
   } finally { lost.done() }
 })
 
@@ -478,7 +478,7 @@ test('pilot.ts --resume refuses a dry run moved out of its folder before writing
     const ledger = readFileSync(ledgerFile(lost.data), 'utf8')
     const refused = lost.pilot(PILOT, '--resume', lost.data, '--engines-checked')
     expect(refused.code).toBe(1)
-    expect(refused.stderr).toContain('un dry run ne se reprend pas')
+    expect(refused.stderr).toContain('a dry run is not resumed')
     expect(readFileSync(ledgerFile(lost.data), 'utf8')).toBe(ledger)
     expect(existsSync(lost.dir)).toBe(true)
     expect(existsSync(join(lost.data, 'runner.lock'))).toBe(false)
@@ -492,7 +492,7 @@ test('pilot.ts --dry-run --resume touches no campaign', () => {
     for (const mode of [['--resume', lost.data], ['--run']]) {
       const both = lost.pilot(PILOT, '--dry-run', ...mode)
       expect(both.code).not.toBe(0)
-      expect(both.stderr).toContain('--dry-run se lance seul')
+      expect(both.stderr).toContain('--dry-run runs alone')
     }
     expect(readFileSync(ledgerFile(lost.data), 'utf8')).toBe(ledger)
     expect(existsSync(join(lost.data, 'runner.lock'))).toBe(false)
@@ -531,7 +531,7 @@ function pilotCopy(base: string, patch: ((source: string) => string) | null, pla
   return { copy, script, key: key.toString('hex') }
 }
 const fakeServers = (copy: string) => Bun.spawnSync(['ps', '-eo', 'args']).stdout.toString().split('\n').filter((l) => l.includes(join(copy, 'tools/bench/pilot/fake_openai.py')))
-const dryFolder = (out: string) => out.match(/Dossier du dry run : (\S+)/)?.[1]
+const dryFolder = (out: string) => out.match(/Dry run folder: (\S+)/)?.[1]
 /** The test vault holds no oracle: its cases cannot pass their own validation, which these tests do not need. */
 const noCaseCheck = (source: string) => source.replace('if (vault && !checkCases(', 'if (vault && false && !checkCases(')
 /** One job only: the first case, once. */
@@ -557,7 +557,7 @@ test('pilot.ts --dry-run writes into a fresh folder of its own and touches no ot
       const again = dryFolder(dryRun().stdout.toString())!
       // It stops at the vault (no key on its standard input), in its own folder, named at start and at the end.
       expect(ran.exitCode).toBe(1)
-      expect(ran.stderr.toString()).toContain('l’entrée standard ne porte pas la clé du coffre')
+      expect(ran.stderr.toString()).toContain('standard input does not carry the pilot vault key')
       const out = ran.stdout.toString()
       const folder = dryFolder(out)!
       expect(folder.startsWith(join(home, '.cache', 'termorcharness-pilot-dry-'))).toBe(true)
@@ -565,7 +565,7 @@ test('pilot.ts --dry-run writes into a fresh folder of its own and touches no ot
       expect(again.startsWith(join(home, '.cache', 'termorcharness-pilot-dry-'))).toBe(true)
       expect(again).not.toBe(folder)
       expect(statSync(folder).mode & 0o777).toBe(0o700)
-      expect(out).toContain(`Dossier du dry run : ${folder} (à effacer à la main une fois lu)`)
+      expect(out).toContain(`Dry run folder: ${folder} (delete it by hand once read)`)
       expect(answersLeft(old, [REFERENCE]).length).toBe(1)
       expect(sessionPids(bench.pid)).toEqual([bench.pid])
     } finally { killSession(bench.pid) }
@@ -607,7 +607,7 @@ test('pilot.ts without Pi says so, and a campaign without its Pi arm starts with
     expect(ran.stderr.toString()).toContain('Not ready: codex-native (or choose --arms)')
     // Round 17's case: its reasons are its own (no key, no Codex), none of Pi's.
     const reasons = ran.stdout.toString().split('codex-native: NOT READY\n')[1]!.split('\n').filter((l) => l.startsWith('  - '))
-    expect(reasons).toEqual([expect.stringContaining('l’entrée standard ne porte pas la clé du coffre'), '  - Codex not found: install the official Codex CLI'])
+    expect(reasons).toEqual([expect.stringContaining('standard input does not carry the pilot vault key'), '  - Codex not found: install the official Codex CLI'])
   } finally { rmSync(base, { recursive: true, force: true }) }
 })
 
@@ -899,7 +899,7 @@ process.exit(spawnSync(process.execPath, [${JSON.stringify(piEntry(realpathSync(
     // A report name is a file name, never a path out of the folder.
     const escape = Bun.spawnSync([...withTest, process.execPath, script, '--dry-run', '--name', '../../escape'], { env, stdin: Buffer.from(key), stdout: 'pipe', stderr: 'pipe' })
     expect(escape.exitCode).toBe(1)
-    expect(escape.stderr.toString()).toContain('pas un chemin')
+    expect(escape.stderr.toString()).toContain('not a path')
     const results = snapshot(join(copy, 'tools/bench/pilot/results'))
     // Round 13's cases: the reports went to the repository's results; the quota probe to the system's temporary
     // folder (missing here, so a probe there fails).
@@ -958,7 +958,7 @@ test('pilot.ts --dry-run stops its chat server when the step after its start fai
     // end of its cleanup, still alive, so the server is seen stopped by the cleanup, not by the pilot's death.
     const { copy, script, key } = pilotCopy(base, (source) => noCaseCheck(source)
       .replace('      await models(chat.port)\n', "      await writeFile(join(agent, 'missing', 'models.json'), '')\n")
-      .replace("    console.log(`Dossier du dry run : ${folder} (à effacer à la main une fois lu)`)\n", "    console.log(`Dossier du dry run : ${folder} (à effacer à la main une fois lu)`)\n    console.log('cleanup done')\n    Bun.sleepSync(3000)\n"), oneJob)
+      .replace("    console.log(`Dry run folder: ${folder} (delete it by hand once read)`)\n", "    console.log(`Dry run folder: ${folder} (delete it by hand once read)`)\n    console.log('cleanup done')\n    Bun.sleepSync(3000)\n"), oneJob)
     const pilot = Bun.spawn([...withTest, 'bun', script, '--dry-run', '--arms', 'pi'], { env: { ...process.env, HOME: join(base, 'home') }, stdin: Buffer.from(key), stdout: 'pipe', stderr: 'pipe' })
     const reader = (pilot.stdout as ReadableStream<Uint8Array>).getReader()
     let out = ''
@@ -1067,7 +1067,7 @@ test('a stop seen empty only once at its deadline is not confirmed', async () =>
   const said = spyOn(console, 'error').mockImplementation(() => {})
   try {
     expect(stopChild(child, 50, members)).toEqual({ confirmed: false, left: [] })
-    expect(said.mock.calls.flat().join('\n')).toContain(`L’arrêt de la session ${child.pid} n’est pas confirmé`)
+    expect(said.mock.calls.flat().join('\n')).toContain(`The stop of session ${child.pid} is not confirmed`)
   } finally { said.mockRestore() }
 })
 
@@ -1079,7 +1079,7 @@ test('a session member alive at the deadline is returned and named to the operat
   try {
     const survivor = noPid()
     expect(stopChild(child, 50, () => [survivor])).toEqual({ confirmed: false, left: [survivor] })
-    expect(said.mock.calls.flat().join('\n')).toContain(`processus encore vus : ${survivor}`)
+    expect(said.mock.calls.flat().join('\n')).toContain(`processes still seen: ${survivor}`)
   } finally { said.mockRestore() }
 })
 
@@ -1259,11 +1259,11 @@ for (const [name, p] of Object.entries(JSON.parse(readFileSync(dir + '/models.js
   try {
     // Round 4's case: the profile raises the context to 700 k tokens.
     profile({ contextWindow: 700_000, maxTokens: 120_000 })
-    expect(piProfileProblem(pi, agent, 'fake/gpt-6.2-sol', protocol, env, agent)).toContain('700000 jetons de contexte')
+    expect(piProfileProblem(pi, agent, 'fake/gpt-6.2-sol', protocol, env, agent)).toContain('700000 context tokens')
     profile({ contextWindow: 500_000, maxTokens: 128_000 })
     expect(piProfileProblem(pi, agent, 'fake/gpt-6.2-sol', protocol, env, agent)).toBeNull()
     writeFileSync(join(agent, 'settings.json'), JSON.stringify({ retry: { maxRetries: 5 } }))
-    expect(piProfileProblem(pi, agent, 'fake/gpt-6.2-sol', protocol, env, agent)).toContain('relance 5 fois')
+    expect(piProfileProblem(pi, agent, 'fake/gpt-6.2-sol', protocol, env, agent)).toContain('retries a request 5 times')
     // Round 5's case: Pi's own retries at 3, its transport's raised to 6.
     writeFileSync(join(agent, 'settings.json'), JSON.stringify({ retry: { maxRetries: 3, provider: { maxRetries: 6 } } }))
     expect(piProfileProblem(pi, agent, 'fake/gpt-6.2-sol', protocol, env, agent)).toContain('retry.provider.maxRetries')
@@ -1293,7 +1293,7 @@ test('a Pi abort or compaction that may hide a request is never a measured zero'
 
 test('known secret values are masked before anything is written', () => {
   const token = 'eyJhbGciOi.secret-part.signature'
-  expect(mask(`{"Authorization":"Bearer ${token}","again":"${token}"}`, [token])).toBe('{"Authorization":"Bearer [masqué]","again":"[masqué]"}')
+  expect(mask(`{"Authorization":"Bearer ${token}","again":"${token}"}`, [token])).toBe('{"Authorization":"Bearer [masked]","again":"[masked]"}')
   expect(mask('short', ['abc'])).toBe('short')
 })
 
@@ -1364,13 +1364,13 @@ test('the report header splits what was measured from the bounds counted for unk
   const incomplete = { costUsd: null, costFloorUsd: 0.072 } as PilotRun
   const results = [result('pi', 0.4), result('codex-native', 5.6, { costUsd: null, reason: 'cost unknown', run: incomplete })]
   const line = spendLine(6, results, 180, 130, null)
-  expect(line).toBe('- Compté contre le plafond : 6,00 USD sur 180 USD (passages admis jusqu’à 130 USD : les 50 USD restants couvrent les requêtes qu’aucune réserve ne voit), dont 0,47 USD mesurés et 5,53 USD de bornes hautes pour 1 tentative de coût inconnu.')
+  expect(line).toBe('- Counted against the cap: 6.00 USD of 180 USD (runs admitted up to 130 USD: the 50 USD left cover the requests no reservation sees), of which 0.47 USD measured and 5.53 USD of upper bounds for 1 attempt of unknown cost.')
   const markdown = reportMarkdown({ dryRun: true, protocol, started: 'a', finished: 'b', spentUsd: 6, stop: null, stoppedProviders: {}, results, readiness: {}, notes: [] })
   expect(markdown).toContain(line)
-  expect(markdown).not.toContain('Dépense')
+  expect(markdown).not.toContain('Spending')
   // Round 6's case: a run killed before its report (run null) keeps the floor already measured.
   const killed = result('codex-native', 7.41, { costUsd: null, reason: 'killed', run: null, costFloorUsd: 3.6 })
-  expect(spendLine(7.41, [killed], 180, 130, null)).toContain('dont 3,60 USD mesurés et 3,81 USD de bornes hautes')
+  expect(spendLine(7.41, [killed], 180, 130, null)).toContain('of which 3.60 USD measured and 3.81 USD of upper bounds')
 })
 
 test('a bench run counts its actions as they start, an interrupted native Codex command included', () => {
@@ -1464,20 +1464,20 @@ test('success and cost share one population: every job played, every paid attemp
   // An arm with an attempt of unknown cost shows its cost as an upper bound.
   const unknown = reportMarkdown({ dryRun: true, protocol, started: 'a', finished: 'b', spentUsd: 5.92, stop: null, stoppedProviders: {},
     results: [result('pi', 5.92, { case: 'long-context', costUsd: null, reason: 'cost unknown' })], readiness: {}, notes: [] })
-  expect(unknown).toContain('| `long-context` | `pi` | 1/1 | au plus 5,920')
-  expect(unknown).toContain('borne haute : 1 tentative de coût inconnu) | au plus 5,920 |')
+  expect(unknown).toContain('| `long-context` | `pi` | 1/1 | at most 5.920')
+  expect(unknown).toContain('upper bound: 1 attempt of unknown cost) | at most 5.920 |')
   // The Stop column says how long after the counted action's start the Stop came.
   // Pi's delay runs from when the runner read the event, not from Pi's own start of the tool.
-  expect(markdown).toContain('2/2, délai max 12 ms après lecture de l’événement')
+  expect(markdown).toContain('2/2, longest delay 12 ms after reading the event')
   expect(markdown).not.toContain('\u2014')
   expect(markdown).not.toMatch(/[\u2013\u2014]/)
 })
 
 test('a journal audit holds when its only errors are the turns the case stopped', () => {
-  const stop = { severity: 'error', code: 'turn.failed', message: 'tour en échec : tour arrêté avant sa fin : arrêté par l’utilisateur' }
+  const stop = { severity: 'error', code: 'turn.failed', message: 'turn failed: stopped by the user' }
   const warning = { severity: 'warning', code: 'engine.refusal', message: 'refus' }
   expect(auditAccepts({ findings: [stop, warning] }, 1)).toBe(true)
   expect(auditAccepts({ findings: [stop] }, 0)).toBe(false)
-  expect(auditAccepts({ findings: [{ ...stop, message: 'tour en échec : délai dépassé' }] }, 1)).toBe(false)
+  expect(auditAccepts({ findings: [{ ...stop, message: 'turn failed: timed out' }] }, 1)).toBe(false)
   expect(auditAccepts(null, 1)).toBe(false)
 })

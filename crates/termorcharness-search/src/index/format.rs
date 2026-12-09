@@ -16,11 +16,11 @@ const ENTRY: usize = 16;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FormatError {
-    #[error("index : {0}")]
+    #[error("index: {0}")]
     Io(#[from] std::io::Error),
-    #[error("index endommagé : {0}")]
+    #[error("damaged index: {0}")]
     Corrupt(String),
-    #[error("index d'une autre version ({0}), à reconstruire")]
+    #[error("index of another version ({0}), to rebuild")]
     Version(u32),
 }
 
@@ -123,7 +123,7 @@ fn map(path: &Path) -> std::io::Result<Mmap> {
 impl Index {
     pub fn open(dir: &Path) -> Result<Self, FormatError> {
         let meta: Meta = serde_json::from_slice(&std::fs::read(dir.join("meta.json"))?)
-            .map_err(|e| corrupt(format!("meta.json : {e}")))?;
+            .map_err(|e| corrupt(format!("meta.json: {e}")))?;
         if meta.version != VERSION {
             return Err(FormatError::Version(meta.version));
         }
@@ -135,7 +135,7 @@ impl Index {
             }
             for name in names[..names.len() - 1].split(|b| *b == 0) {
                 files.push(
-                    String::from_utf8(name.to_vec()).map_err(|_| corrupt("files.bin : UTF-8"))?,
+                    String::from_utf8(name.to_vec()).map_err(|_| corrupt("files.bin: UTF-8"))?,
                 );
             }
         }

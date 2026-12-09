@@ -26,27 +26,29 @@ pub enum PublishError {
     #[error(transparent)]
     Git(#[from] GitError),
     #[error(
-        "nom de branche refusé ({0}) : lettres, chiffres, « . », « _ » et « - », 64 au plus, \
-         sans « .. », sans « . » ni « - » au début, ni « . » ou « .lock » à la fin"
+        "branch name refused ({0}): letters, digits, \".\", \"_\" and \"-\", 64 at most, \
+         without \"..\", without \".\" or \"-\" at the start, nor \".\" or \".lock\" at the end"
     )]
     InvalidBranch(String),
-    #[error("la branche {0} existe déjà dans le projet : choisis un autre nom")]
+    #[error("branch {0} already exists in the project: choose another name")]
     LocalBranchExists(String),
-    #[error("la branche {0} existe déjà sur origin : choisis un autre nom")]
+    #[error("branch {0} already exists on origin: choose another name")]
     RemoteBranchExists(String),
-    #[error("le projet n’a pas de dépôt distant « origin » : ajoute-le (git remote add origin …), puis réessaie")]
+    #[error(
+        "the project has no \"origin\" remote: add it (git remote add origin ...), then try again"
+    )]
     NoOrigin,
-    #[error("origin injoignable : {0}")]
+    #[error("origin unreachable: {0}")]
     Remote(String),
-    #[error("git push refusé : {0}")]
+    #[error("git push refused: {0}")]
     Push(String),
-    #[error("{0} n’a pas répondu en {1} s")]
+    #[error("{0} did not answer in {1} s")]
     Timeout(String, u64),
     #[error(
-        "publication refusée : la configuration du dépôt nomme un programme que git lancerait \
-         ({}). Une tâche travaillant dans un dossier autour du projet peut l’avoir écrit : \
-         vérifie .git/config, déplace ce réglage dans ta configuration globale s’il est le tien, \
-         ou publie avec ton propre git",
+        "publication refused: the repository's configuration names a program git would run \
+         ({}). A task working in a folder around the project may have written it: \
+         check .git/config, move this setting to your global configuration if it is yours, \
+         or publish with your own git",
         .0.join(", ")
     )]
     RepositoryPrograms(Vec<String>),
@@ -103,7 +105,7 @@ fn object_id(id: &str) -> Result<&str, GitError> {
     } else {
         Err(GitError::Failed {
             command: "publish".into(),
-            stderr: format!("identifiant d’objet inattendu : {id}"),
+            stderr: format!("unexpected object id: {id}"),
         })
     }
 }
@@ -319,13 +321,13 @@ pub fn added_or_modified(
 fn parse_raw_diff(raw: &[u8]) -> Result<Vec<ChangedEntry>, GitError> {
     let unexpected = |what: &str| GitError::Failed {
         command: "diff-tree".into(),
-        stderr: format!("sortie inattendue : {what}"),
+        stderr: format!("unexpected output: {what}"),
     };
     let mut fields = raw.split(|b| *b == 0).filter(|f| !f.is_empty());
     let mut entries = Vec::new();
     while let Some(head) = fields.next() {
         let head = String::from_utf8_lossy(head);
-        let path = fields.next().ok_or_else(|| unexpected("chemin absent"))?;
+        let path = fields.next().ok_or_else(|| unexpected("path missing"))?;
         let parts: Vec<&str> = head.trim_start_matches(':').split(' ').collect();
         let [old_mode, mode, old_object, object, _status] = parts.as_slice() else {
             return Err(unexpected(&head));
@@ -414,7 +416,7 @@ pub fn read_blobs(
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| failed("pas de sortie".into()))?;
+            .ok_or_else(|| failed("no output".into()))?;
         let mut reader = BufReader::with_capacity(chunk.max(8192), stdout);
         let mut buffer = vec![0u8; chunk.max(1)];
         for (index, blob) in blobs.iter().enumerate() {
@@ -427,10 +429,10 @@ pub fn read_blobs(
             let size: u64 = match parts.as_slice() {
                 [id, "blob", size] if id == blob => size
                     .parse()
-                    .map_err(|_| failed(format!("en-tête illisible : {header}")))?,
+                    .map_err(|_| failed(format!("unreadable header: {header}")))?,
                 _ => {
                     return Err(failed(format!(
-                        "objet {blob} illisible : {}",
+                        "object {blob} unreadable: {}",
                         header.trim()
                     )))
                 }
@@ -603,7 +605,7 @@ fn git_message(output: &Output) -> String {
         text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     }
     if text.is_empty() {
-        text = format!("code de sortie {:?}", output.status.code());
+        text = format!("exit code {:?}", output.status.code());
     }
     redact_credentials(&text)
 }

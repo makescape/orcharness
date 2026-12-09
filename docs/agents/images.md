@@ -21,9 +21,9 @@ than 20, earlier turns included, and names 3000 px as safe on every platform
 https://developers.openai.com/api/docs/guides/images-vision, "Image input requirements"). A 2880x1800 screenshot of a
 high-density screen passes. The bytes are not a cell's 2 MiB either, which a PNG screenshot often exceeds: 3,750,000,
 5 MB in base64, the per-image limit of Amazon Bedrock and Google-managed Vertex, the lowest a provider sets (the Claude
-API takes 10 MB; same page). A 3 MB PNG passes; one of 3,760,000 bytes is refused (« 3760000 octets, au-delà de la limite
-de 3750000 octets »). A message that fails is refused whole, in French, before anything is admitted, its error naming the element and never
-repeating what the client sent (« images[0] refusée : 4000x10 px, au-delà de 3000 px sur son plus grand côté »; a
+API takes 10 MB; same page). A 3 MB PNG passes; one of 3,760,000 bytes is refused ("3760000 bytes, over the limit
+of 3750000 bytes"). A message that fails is refused whole, in French, before anything is admitted, its error naming the element and never
+repeating what the client sent (« images[0] refusée : 4000x10 px, over 3000 px on its longest side »; a
 malformed element: « images[1].content : une chaîne est attendue »). Every RPC parameter error follows the same rule
 (`invalid_params` in `rpc.rs`): the kind of error and what was expected, never the value. A message may hold only images: its text is then
 empty. Unlike `attachments`, they are never written to the task folder. A keyed admission (`message-queue.md`) stages
@@ -42,7 +42,7 @@ text, in the `content` of its `user` frame; the SDK bridge passes those two bloc
 `agentCapabilities.promptCapabilities.image` (OpenCode 2.2.6 does) gets ACP `image` blocks (`mimeType`, base64 `data`)
 after the text of its `session/prompt`; one that does not refuses the turn before anything is sent ("<agent> takes no
 image attached to a message (its initialize does not announce promptCapabilities.image)"). Any other engine (OpenRouter,
-the API engines) refuses a turn with images (« ce moteur ne prend pas d’image jointe à un message »). The journal keeps `engine.user_images` in the turn (each image
+the API engines) refuses a turn with images ("this engine does not take an image attached to a message"). The journal keeps `engine.user_images` in the turn (each image
 by `sha256`, `mimeType`, size and `label`, never its bytes, through `ToolImage`'s serialization and `strip_images`),
 which the transcript shows as "Images attached: capture.png.". Not verified without a real turn: that either provider
 shows the image to the model.

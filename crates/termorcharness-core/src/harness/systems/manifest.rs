@@ -53,19 +53,19 @@ pub struct Memory {
 impl Manifest {
     pub(super) fn read(snapshot: &Snapshot) -> Result<Self, String> {
         let manifest: Self = serde_json::from_str(snapshot.text("system.json")?)
-            .map_err(|error| format!("system.json : {error}"))?;
+            .map_err(|error| format!("system.json: {error}"))?;
         if manifest.schema_version != 1 {
-            return Err("system.json : schemaVersion doit valoir 1".into());
+            return Err("system.json: schemaVersion must be 1".into());
         }
         if !slug(&manifest.id)
             || !label(&manifest.version, 64)
             || !label(&manifest.name, 128)
             || manifest.orchestrator != "orchestrator.md"
         {
-            return Err("system.json : id, version, name ou orchestrator invalide".into());
+            return Err("system.json: invalid id, version, name or orchestrator".into());
         }
         if manifest.max_mode == Some(PermissionMode::Full) {
-            return Err("system.json : maxMode doit être plan, ask ou auto".into());
+            return Err("system.json: maxMode must be plan, ask or auto".into());
         }
         if manifest
             .delegation
@@ -76,7 +76,7 @@ impl Manifest {
                 .max_running
                 .is_some_and(|limit| limit > MAX_RUNNING_WORKERS)
         {
-            return Err("system.json : plafond de délégation trop élevé".into());
+            return Err("system.json: delegation ceiling too high".into());
         }
         if manifest
             .delegation
@@ -84,7 +84,7 @@ impl Manifest {
             .as_ref()
             .is_some_and(|review| review.max_rounds == 0)
         {
-            return Err("system.json : maxRounds doit être positif".into());
+            return Err("system.json: maxRounds must be positive".into());
         }
 
         let agents = names(&manifest.agents, "agents")?;
@@ -92,25 +92,25 @@ impl Manifest {
         if let Some(allowed) = &manifest.delegation.agents {
             if !names(allowed, "delegation.agents")?.is_subset(&agents) {
                 return Err(
-                    "system.json : delegation.agents doit référencer les agents du système".into(),
+                    "system.json: delegation.agents must reference the system's agents".into(),
                 );
             }
         }
         for flag in &manifest.requires {
-            Flag::parse(flag).map_err(|error| format!("system.json : {error}"))?;
+            Flag::parse(flag).map_err(|error| format!("system.json: {error}"))?;
         }
         if snapshot.text(&manifest.orchestrator)?.trim().is_empty() {
-            return Err("orchestrator.md : aucune consigne".into());
+            return Err("orchestrator.md: no instructions".into());
         }
         for agent in &manifest.agents {
             let path = format!("agents/{agent}.md");
             validate_system_agent(snapshot.text(&path)?, agent)
-                .map_err(|error| format!("{path} : {error}"))?;
+                .map_err(|error| format!("{path}: {error}"))?;
         }
         for skill in &manifest.skills {
             let path = format!("skills/{skill}/SKILL.md");
             frontmatter::parse(snapshot.text(&path)?, skill)
-                .map_err(|error| format!("{path} : {error}"))?;
+                .map_err(|error| format!("{path}: {error}"))?;
         }
         if snapshot.contains("rules.md") {
             snapshot.text("rules.md")?;
@@ -127,7 +127,7 @@ impl Manifest {
             .as_ref()
             .is_some_and(|memory| !mcp.contains_key(&memory.mcp_server))
         {
-            return Err("system.json : memory.mcpServer est absent de mcp.json".into());
+            return Err("system.json: memory.mcpServer is missing from mcp.json".into());
         }
         Ok(manifest)
     }
@@ -151,7 +151,7 @@ fn names<'a>(items: &'a [String], field: &str) -> Result<BTreeSet<&'a str>, Stri
     let mut names = BTreeSet::new();
     for item in items {
         if !slug(item) || !names.insert(item.as_str()) {
-            return Err(format!("system.json : nom invalide ou répété dans {field}"));
+            return Err(format!("system.json: invalid or repeated name in {field}"));
         }
     }
     Ok(names)

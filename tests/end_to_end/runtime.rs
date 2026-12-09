@@ -415,7 +415,7 @@ fn assert_review_reasoning_cuts(cuts: usize) {
         .filter(|e| e.kind == "runtime.auxiliary_continued")
         .collect();
     assert_eq!(continued.len(), 1);
-    let error = "moteur : réflexion coupée par la limite de sortie";
+    let error = "engine: réflexion coupée par la limite de sortie";
     assert_eq!(
         continued[0].payload,
         serde_json::json!({"role":"review","error":error,"attempt":1,"max":1,"cause":"output_cut"}),
@@ -464,9 +464,7 @@ fn a_reviewer_that_keeps_calling_past_its_limit_is_stopped() {
     e.review_cells = vec!["print(0)".to_string(); 6];
     let error = h.run_turn(&mut t, "Review work", &mut e).unwrap_err();
     assert!(
-        error
-            .to_string()
-            .contains("limite de cellules de vérification"),
+        error.to_string().contains("verification cell limit"),
         "{error}"
     );
     let events = h.journal().task_events(&t.id).unwrap();
@@ -942,7 +940,7 @@ fn a_reviewer_around_the_data_is_refused_before_its_engine_connects() {
     let auxiliaries = Arc::clone(&engine.auxiliaries);
     let error = h
         .run_turn(&mut t, "Review", &mut engine)
-        .expect_err("le relecteur autour des données doit être refusé")
+        .expect_err("the reviewer around the data must be refused")
         .to_string();
     let events = h.journal().task_events(&t.id).unwrap();
     // Reached the reviewer: its verification started, then the folder was refused.
@@ -952,7 +950,7 @@ fn a_reviewer_around_the_data_is_refused_before_its_engine_connects() {
     );
     let folder = termorcharness_platform::canonicalize(dir.path()).unwrap();
     assert!(
-        error.contains("données de termorcharness") && error.contains(folder.to_str().unwrap()),
+        error.contains("termorcharness's data") && error.contains(folder.to_str().unwrap()),
         "{error}"
     );
     assert!(!events.iter().any(|e| e.kind == "runtime.auxiliary_started"));
@@ -968,9 +966,9 @@ fn bench_container_or_skip() -> bool {
     use termorcharness::sandbox;
     if sandbox::backend() != Some(sandbox::CONTAINER) {
         sandbox::testing::skip(format_args!(
-            "teste le relecteur confiné du conteneur du banc (binaire `tbench`, \
-             TERMORCHARNESS_SANDBOX=container, Linux) ; backend ici : {}",
-            sandbox::backend().unwrap_or("aucun")
+            "tests the confined reviewer of the bench container (`tbench` binary, \
+             TERMORCHARNESS_SANDBOX=container, Linux); backend here: {}",
+            sandbox::backend().unwrap_or("none")
         ));
         return false;
     }
@@ -1136,10 +1134,10 @@ fn in_the_bench_container_a_reviewer_that_cannot_be_confined_is_refused() {
         .to_string();
     println!("{error}");
     assert!(
-        error.contains("exigent un kernel réellement isolé en lecture seule"),
+        error.contains("require a truly isolated read-only kernel"),
         "{error}"
     );
-    assert!(error.contains("refusé"), "{error}");
+    assert!(error.contains("refused"), "{error}");
     let events = h.journal().events(&t.id, 0, u32::MAX).unwrap();
     assert!(!events
         .iter()

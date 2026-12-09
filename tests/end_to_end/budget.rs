@@ -101,7 +101,7 @@ fn a_turn_over_its_budget_stops_after_its_checkpoint() {
     assert!(at("checkpoint.created") < at("turn.failed"));
     let failed = last(&events, "turn.failed");
     assert_eq!(failed["reason"], "budget");
-    assert!(failed["error"].as_str().unwrap().contains("1200 jetons"));
+    assert!(failed["error"].as_str().unwrap().contains("1200 tokens"));
     // Each report is journaled with the total so far, even as the turn fails.
     let spent = last(&events, "budget.usage");
     assert_eq!(
@@ -277,7 +277,7 @@ impl Engine for Held {
 fn until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !done() {
-        assert!(Instant::now() < deadline, "attendu en vain : {what}");
+        assert!(Instant::now() < deadline, "waited in vain: {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -308,7 +308,7 @@ fn a_turn_without_a_free_place_waits_in_line_instead_of_starting() {
 
     let (release, held) = mpsc::channel();
     let a = run(&harness, first, Held(held));
-    until("a tient la place", || {
+    until("a holds the place", || {
         harness
             .engine_places()
             .iter()
@@ -331,7 +331,7 @@ fn a_turn_without_a_free_place_waits_in_line_instead_of_starting() {
     });
     stop.store(true, Ordering::SeqCst);
     let (third, ran) = c.join().unwrap();
-    assert!(ran.unwrap_err().contains("file d'attente"));
+    assert!(ran.unwrap_err().contains("while queued"));
     let events = harness.journal().task_events("place-c").unwrap();
     assert_eq!(last(&events, "turn.failed")["reason"], "interrupted");
 

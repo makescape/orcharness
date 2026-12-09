@@ -19,7 +19,7 @@ use termorcharness::{Harness, HarnessConfig};
 fn bare_environment(data: &Path, base: &Path) -> Option<(PathBuf, String)> {
     let probe = python_env::probe(base).unwrap();
     if let Err(error) = python_env::check_base(&probe) {
-        skip(format_args!("{} : {error}", base.display()));
+        skip(format_args!("{}: {error}", base.display()));
         return None;
     }
     let fingerprint = python_env::fingerprint(&probe, python_env::LOCK);
@@ -58,7 +58,7 @@ fn a_task_takes_the_prepared_environment_and_its_engine_is_told_so() {
     }
     let Some(Located::Machine(base)) = kernel::locate_python() else {
         return skip(
-            "le Python du kernel n'est pas celui de la machine (TERMORCHARNESS_PYTHON, venv activé)",
+            "the kernel's Python is not the machine's (TERMORCHARNESS_PYTHON, an activated venv)",
         );
     };
     let dir = tempdir();
@@ -129,11 +129,11 @@ fn a_task_takes_the_prepared_environment_and_its_engine_is_told_so() {
 fn prepared_harness(dir: &Path, sink: Arc<Collect>) -> Option<(Harness, PathBuf, PathBuf)> {
     python()?;
     let Some(Located::Machine(base)) = kernel::locate_python() else {
-        skip("le Python du kernel n'est pas celui de la machine (TERMORCHARNESS_PYTHON, venv activé)");
+        skip("the kernel's Python is not the machine's (TERMORCHARNESS_PYTHON, an activated venv)");
         return None;
     };
     if let Err(error) = python_env::probe(&base).and_then(|p| python_env::check_base(&p)) {
-        skip(format_args!("{} : {error}", base.display()));
+        skip(format_args!("{}: {error}", base.display()));
         return None;
     }
     let wheels = dir.join("wheels");
@@ -148,10 +148,10 @@ fn prepared_harness(dir: &Path, sink: Arc<Collect>) -> Option<(Harness, PathBuf,
             let env = prepared.env.dir.clone();
             Some((harness, env, wheels))
         }
-        Ok(PythonEnvOutcome::Skipped(reason)) => panic!("non préparé : {reason}"),
+        Ok(PythonEnvOutcome::Skipped(reason)) => panic!("not prepared: {reason}"),
         // A distribution may ship venv without its pip (Debian: python3-venv).
         Err(error) => {
-            skip(format_args!("environnement non préparé : {error}"));
+            skip(format_args!("environment not prepared: {error}"));
             None
         }
     }
@@ -270,7 +270,7 @@ fn an_environment_changed_by_hand_is_discarded_and_made_again() {
     assert!(altered[0]["reason"]
         .as_str()
         .unwrap()
-        .contains("contenu changé"));
+        .contains("content changed"));
     // Once per process: the next task does not journal it again.
     harness.create_task(&repo, "after2", "HEAD").unwrap();
 
@@ -300,7 +300,7 @@ fn an_environment_changed_by_hand_is_discarded_and_made_again() {
     assert!(installed[1]["replaced"]
         .as_str()
         .unwrap()
-        .contains("contenu changé"));
+        .contains("content changed"));
     harness.create_task(&repo, "rebuilt", "HEAD").unwrap();
     assert_eq!(created_python(&harness, "rebuilt")["source"], "managed");
     python_env::remove(&env).unwrap();

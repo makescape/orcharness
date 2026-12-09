@@ -23,13 +23,13 @@ pub(crate) struct Cgroup {
 impl Cgroup {
     /// Beside the caller's own cgroup, in the parent that must be the user's
     /// (delegated) and distribute the memory controller. The reason otherwise,
-    /// in the journal's language.
+    /// in English.
     pub(crate) fn create(memory: Option<u64>) -> Result<Self, String> {
         let root = Path::new(ROOT);
         if !root.join("cgroup.controllers").is_file() {
             return Err(
-                "cgroup v2 absent de /sys/fs/cgroup (hiérarchie v1 ou hybride) : \
-                        plafonds tenus par échantillonnage"
+                "cgroup v2 missing from /sys/fs/cgroup (v1 or hybrid hierarchy): \
+                        caps held by sampling"
                     .into(),
             );
         }
@@ -39,7 +39,9 @@ impl Cgroup {
                 text.lines()
                     .find_map(|line| line.strip_prefix("0::").map(str::to_owned))
             })
-            .ok_or("cgroup v2 du processus illisible (/proc/self/cgroup) : plafonds tenus par échantillonnage")?;
+            .ok_or(
+                "the process's cgroup v2 is unreadable (/proc/self/cgroup): caps held by sampling",
+            )?;
         let own = root.join(own.trim().trim_start_matches('/'));
         // At the root of its namespace a process may make children of it; else beside itself:
         // a cgroup holding processes cannot hand a controller to its children.
@@ -51,7 +53,7 @@ impl Cgroup {
             std::fs::read_to_string(parent.join("cgroup.subtree_control")).unwrap_or_default();
         if memory.is_some() && !delegated.split_whitespace().any(|c| c == "memory") {
             return Err(format!(
-                "cgroup v2 : le contrôleur memory n'est pas délégué à {} : plafonds tenus par échantillonnage",
+                "cgroup v2: the memory controller is not delegated to {}: caps held by sampling",
                 parent.display()
             ));
         }
@@ -64,7 +66,7 @@ impl Cgroup {
         ));
         std::fs::create_dir(&dir).map_err(|e| {
             format!(
-                "cgroup v2 non délégué à l'utilisateur ({} : {e}) : plafonds tenus par échantillonnage",
+                "cgroup v2 not delegated to the user ({}: {e}): caps held by sampling",
                 parent.display()
             )
         })?;
@@ -73,9 +75,7 @@ impl Cgroup {
             cgroup
                 .write("memory.max", &memory.to_string())
                 .map_err(|e| {
-                    format!(
-                        "cgroup v2 : memory.max refusé ({e}) : plafonds tenus par échantillonnage"
-                    )
+                    format!("cgroup v2: memory.max refused ({e}): caps held by sampling")
                 })?;
             // No swap beyond the cap, and the whole group stopped at once.
             let _ = cgroup.write("memory.swap.max", "0");

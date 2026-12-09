@@ -22,9 +22,7 @@ pub fn case_names(options: &Options, which: &[&str]) -> Result<Vec<String>, Stri
     }
     for name in which {
         if !all.iter().any(|n| n == name) {
-            return Err(format!(
-                "cas d'usage inconnu : {name} (voir `usecase list`)"
-            ));
+            return Err(format!("unknown use case: {name} (see `usecase list`)"));
         }
     }
     Ok(which.iter().map(|n| n.to_string()).collect())
@@ -43,7 +41,7 @@ pub fn play(
     std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
     println!(
         "\n{}",
-        paint(BOLD, &format!("━━ {name} · moteur {} ━━", kind.name()))
+        paint(BOLD, &format!("━━ {name} · engine {} ━━", kind.name()))
     );
     // One source for the whole run: an engine restarted by the case keeps its workers.
     let mut workers = None;
@@ -83,7 +81,7 @@ pub fn play(
         usecase::add_workers(harness, &mut report).map_err(|e| e.to_string())?;
     }
     warn_transcripts(harness);
-    println!("\n{}", paint(BOLD, "Vérifications (par termorcharness)"));
+    println!("\n{}", paint(BOLD, "Checks (by termorcharness)"));
     for check in &report.checks {
         let mark = if check.passed {
             paint(GREEN, "✓")
@@ -93,19 +91,19 @@ pub fn play(
         println!("  {mark} {} · {}", check.label, paint(DIM, &check.detail));
     }
     if let Some(reason) = report.invalid_reason() {
-        let text = format!("passage invalide ({reason}) : il ne mesure pas le harnais");
+        let text = format!("invalid pass ({reason}): it does not measure the harness");
         println!("  {}", paint(AMBER, &text));
     }
     match &report.report_error {
         Some(error) => {
-            let text = format!("  rapport non écrit : {error}");
+            let text = format!("  report not written: {error}");
             println!("{}", paint(AMBER, &text));
         }
         None => println!(
             "{}",
             paint(
                 DIM,
-                &format!("  rapport : {}", run_dir.join("report.md").display())
+                &format!("  report: {}", run_dir.join("report.md").display())
             )
         ),
     }
@@ -117,7 +115,7 @@ pub fn usecases(options: &Options, which: &str) -> Result<Verdict, String> {
         let cases = usecase::list(&options.cases_dir()).map_err(|e| e.to_string())?;
         for (name, case) in cases {
             let engines = if case.engines.is_empty() {
-                "tous les moteurs".into()
+                "all engines".into()
             } else {
                 case.engines.join(", ")
             };
@@ -149,10 +147,7 @@ pub fn usecases(options: &Options, which: &str) -> Result<Verdict, String> {
         if !case.supports(kind.name()) {
             println!(
                 "{}",
-                paint(
-                    DIM,
-                    &format!("{name} : ignoré avec le moteur {}", kind.name())
-                )
+                paint(DIM, &format!("{name}: skipped with engine {}", kind.name()))
             );
             continue;
         }
@@ -199,7 +194,7 @@ pub fn bench(options: &Options, which: &[&str]) -> Result<Verdict, String> {
     };
     let (file_stamp, iso) = local_now();
     let dir = options.bench_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{} : {e}", dir.display()))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     // One file per second; a second bench in the same second gets a suffix, never overwrites.
     let mut path = dir.join(format!("{file_stamp}.md"));
     let mut n = 2;
@@ -209,26 +204,26 @@ pub fn bench(options: &Options, which: &[&str]) -> Result<Verdict, String> {
     }
     let refusal_fallback = options.claude_refusal_fallback()?;
     let header = format!(
-        "# Benchmark des harnais\n\nMoteurs : {} · modèle Codex : {} · modèle Claude : {} · modèle OpenCode : {} · compte Claude : {} · cache de claude@termorcharness : {} (claude@natif : le sien) · {} passage(s) par cas et par moteur · codex@natif : outils de Codex, sandbox `workspace-write`, sans approbation · claude@natif : outils de Claude Code, sandbox Bash, éditions acceptées, autres demandes refusées · claude@bypass : idem en `bypassPermissions`, aucune approbation · repli de Claude après refus : {} · codex@termorcharness et claude@termorcharness : `run_code` dans le kernel, cartes accordées par --yes ({}).\n\n",
+        "# Harness benchmark\n\nEngines: {} · Codex model: {} · Claude model: {} · OpenCode model: {} · Claude account: {} · claude@termorcharness cache: {} (claude@natif: its own) · {} pass(es) per case and per engine · codex@natif: Codex's tools, `workspace-write` sandbox, no approval · claude@natif: Claude Code's tools, Bash sandbox, edits accepted, other requests refused · claude@bypass: same in `bypassPermissions`, no approval · Claude fallback after a refusal: {} · codex@termorcharness and claude@termorcharness: `run_code` in the kernel, cards granted by --yes ({}).\n\n",
         kinds.iter().map(|k| k.name()).collect::<Vec<_>>().join(", "),
-        options.model.as_deref().unwrap_or("défaut de Codex"),
-        options.claude_model.as_deref().unwrap_or("défaut de Claude Code"),
-        options.opencode_model.as_deref().unwrap_or("défaut d’OpenCode"),
-        claude_account.as_deref().unwrap_or("aucun"),
+        options.model.as_deref().unwrap_or("Codex's default"),
+        options.claude_model.as_deref().unwrap_or("Claude Code's default"),
+        options.opencode_model.as_deref().unwrap_or("OpenCode's default"),
+        claude_account.as_deref().unwrap_or("none"),
         options
             .claude_cache_ttl()
-            .map_or("défaut de Claude Code", |ttl| ttl.as_str()),
+            .map_or("Claude Code's default", |ttl| ttl.as_str()),
         repeat,
         if refusal_fallback {
-            "activé"
+            "on"
         } else {
-            "désactivé (modèle épinglé)"
+            "off (model pinned)"
         },
         match options.grant.unwrap_or_default() {
-            Scope::Once => "carte par carte",
-            Scope::Turn => "une par tour, `--grant turn`",
-            Scope::Task => "une par tâche, `--grant task`",
-            Scope::Project => "une seule fois (règles de projet via RPC)",
+            Scope::Once => "card by card",
+            Scope::Turn => "one per turn, `--grant turn`",
+            Scope::Task => "one per task, `--grant task`",
+            Scope::Project => "once only (project rules through RPC)",
         }
     );
     let record = usecase::bench_record(
@@ -260,10 +255,10 @@ pub fn bench(options: &Options, which: &[&str]) -> Result<Verdict, String> {
     )
     .map_err(|e| e.to_string())?;
     println!("\n{}\n{}", paint(BOLD, "Benchmark"), table);
-    println!("{}", paint(DIM, &format!("tableau : {}", path.display())));
+    println!("{}", paint(DIM, &format!("table: {}", path.display())));
     let verdict = usecase::bench_verdict(&reports);
     if verdict == Verdict::Invalid {
-        let text = "banc invalide : au moins un passage ne mesure rien, ou aucun n'a tourné";
+        let text = "invalid bench: at least one pass measures nothing, or none ran";
         println!("{}", paint(AMBER, text));
     }
     Ok(verdict)

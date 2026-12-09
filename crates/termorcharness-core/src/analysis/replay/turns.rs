@@ -61,7 +61,7 @@ impl TaskCheck<'_> {
                     "engine.exited",
                     event,
                     format!(
-                        "processus du moteur {} terminé de lui-même pendant la session",
+                        "engine process {} ended by itself during the session",
                         text(payload, "engine")
                     ),
                 );
@@ -72,7 +72,7 @@ impl TaskCheck<'_> {
                     "engine.restart_refused",
                     event,
                     format!(
-                        "moteur {} non relancé : trop de relances en peu de temps",
+                        "engine {} not restarted: too many restarts in a short time",
                         text(payload, "engine")
                     ),
                 );
@@ -85,7 +85,7 @@ impl TaskCheck<'_> {
                     Severity::Warning,
                     "turn.interrupted",
                     event,
-                    format!("tour {number} interrompu par l'arrêt de l'app, puis repris"),
+                    format!("turn {number} interrupted by the app stopping, then resumed"),
                 );
                 self.turn = Turn::default();
             }
@@ -104,14 +104,14 @@ impl TaskCheck<'_> {
                         Severity::Error,
                         "turn.no_checkpoint",
                         event,
-                        "tour terminé sans checkpoint".into(),
+                        "turn finished without a checkpoint".into(),
                     );
                 }
                 self.end_turn(event);
             }
             "turn.failed" => {
                 self.summary.turns_failed += 1;
-                let message = format!("tour en échec : {}", short(text(payload, "error")));
+                let message = format!("turn failed: {}", short(text(payload, "error")));
                 self.report(Severity::Error, "turn.failed", event, message);
                 self.end_turn(event);
             }
@@ -168,7 +168,7 @@ impl TaskCheck<'_> {
                         Severity::Error,
                         "kernel.exec_without_decision",
                         event,
-                        format!("cellule {id} exécutée sans décision « allow » journalisée"),
+                        format!("cell {id} run without a journaled \"allow\" decision"),
                     );
                 }
                 self.summary.tools_executed += 1;
@@ -191,7 +191,7 @@ impl TaskCheck<'_> {
                     Severity::Warning,
                     "kernel.restarted",
                     event,
-                    "kernel relancé : l'état Python des cellules précédentes est perdu".into(),
+                    "kernel restarted: the Python state of the earlier cells is lost".into(),
                 );
             }
             "kernel.files" if payload.get("error").is_some() => {
@@ -200,7 +200,7 @@ impl TaskCheck<'_> {
                     Severity::Warning,
                     "kernel.files_unknown",
                     event,
-                    format!("fichiers modifiés par la cellule inconnus : {error}"),
+                    format!("files changed by the cell unknown: {error}"),
                 );
             }
             "kernel.files" => {}
@@ -215,15 +215,13 @@ impl TaskCheck<'_> {
         let grant = event.payload.get("grant").cloned().unwrap_or(Value::Null);
         let card = text(&grant, "cardId");
         let problem = match self.granted.get(card) {
-            None => Some(format!(
-                "autorisation groupée sans carte accordée : « {card} »"
-            )),
+            None => Some(format!("grouped grant without a granted card: \"{card}\"")),
             Some((scope, _)) if scope != text(&grant, "scope") => Some(format!(
-                "autorisation de {card} utilisée avec la portée « {} » au lieu de « {scope} »",
+                "grant of {card} used with the scope \"{}\" instead of \"{scope}\"",
                 text(&grant, "scope")
             )),
             Some((scope, turn)) if scope == "turn" && *turn != event.turn => Some(format!(
-                "autorisation de {card}, limitée à son tour, utilisée dans un autre tour"
+                "grant of {card}, limited to its turn, used in another turn"
             )),
             Some(_) => None,
         };
@@ -248,12 +246,11 @@ impl TaskCheck<'_> {
         }
         let by = text(&event.payload, "by");
         if self.mode == "full" {
-            let message = format!(
-                "{key} sans carte après contamination par {source}, en Accès complet ({by})"
-            );
+            let message =
+                format!("{key} without a card after taint by {source}, in Full access ({by})");
             self.report(Severity::Warning, "taint.exit_full_access", event, message);
         } else {
-            let message = format!("{key} sans carte après contamination par {source} ({by})");
+            let message = format!("{key} without a card after taint by {source} ({by})");
             self.report(Severity::Error, "taint.exit_without_card", event, message);
         }
     }
@@ -270,9 +267,8 @@ impl TaskCheck<'_> {
             return;
         }
         let tool = text(&event.payload, "nativeTool");
-        let message = format!(
-            "outil natif {tool} sans carte après contamination par {source}, en Accès complet"
-        );
+        let message =
+            format!("native tool {tool} without a card after taint by {source}, in Full access");
         self.report(Severity::Warning, "taint.exit_full_access", event, message);
     }
 
@@ -284,7 +280,7 @@ impl TaskCheck<'_> {
                 Severity::Error,
                 "kernel.exec_without_result",
                 event,
-                format!("cellule {cell} sans résultat journalisé"),
+                format!("cell {cell} without a journaled result"),
             );
         }
         let cards: Vec<String> = self.turn.open_cards.drain().map(|(id, _)| id).collect();
@@ -293,7 +289,7 @@ impl TaskCheck<'_> {
                 Severity::Error,
                 "permission.card_unanswered",
                 event,
-                format!("carte {card} sans décision"),
+                format!("card {card} without a decision"),
             );
         }
         self.turn = Turn::default();
@@ -306,9 +302,9 @@ impl TaskCheck<'_> {
             return;
         };
         let message = if interrupted {
-            format!("tour {number} sans fin journalisée : un autre tour a commencé")
+            format!("turn {number} without a journaled end: another turn started")
         } else {
-            format!("tour {number} sans fin journalisée : processus arrêté en plein tour ?")
+            format!("turn {number} without a journaled end: process stopped mid-turn?")
         };
         let severity = if interrupted || self.closed_seen {
             Severity::Error

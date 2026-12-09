@@ -85,10 +85,10 @@ fn strings(name: &str, key: &str, value: Option<&Value>) -> Result<Vec<String>, 
             .map(|item| {
                 item.as_str()
                     .map(str::to_owned)
-                    .ok_or_else(|| format!("{name} : {key} attend des chaînes"))
+                    .ok_or_else(|| format!("{name}: {key} expects strings"))
             })
             .collect(),
-        Some(_) => Err(format!("{name} : {key} attend un tableau de chaînes")),
+        Some(_) => Err(format!("{name}: {key} expects an array of strings")),
     }
 }
 
@@ -99,10 +99,10 @@ fn pairs(name: &str, key: &str, value: Option<&Value>) -> Result<Vec<(String, St
             .iter()
             .map(|(k, v)| match v.as_str() {
                 Some(text) => Ok((k.clone(), text.to_owned())),
-                None => Err(format!("{name} : {key}.{k} attend une chaîne")),
+                None => Err(format!("{name}: {key}.{k} expects a string")),
             })
             .collect(),
-        Some(_) => Err(format!("{name} : {key} attend un objet de chaînes")),
+        Some(_) => Err(format!("{name}: {key} expects an object of strings")),
     }
 }
 
@@ -110,20 +110,20 @@ impl Entry {
     /// `server`, one value of `mcpServers`, checked; nothing resolved, nothing run.
     pub fn parse(name: &str, server: &Value) -> Result<Self, String> {
         if !termorcharness_mcp::valid_name(name) {
-            return Err("nom de serveur invalide (lettres, chiffres, - et _, 64 au plus)".into());
+            return Err("invalid server name (letters, digits, - and _, 64 at most)".into());
         }
         let object = server
             .as_object()
-            .ok_or_else(|| format!("{name} : un objet est attendu"))?;
+            .ok_or_else(|| format!("{name}: an object is expected"))?;
         let text = |key: &str| object.get(key).and_then(Value::as_str);
         let disabled = object.get("disabled").and_then(Value::as_bool) == Some(true);
         let declared_type = text("type");
         let kind = if let Some(command) = text("command") {
             if declared_type.is_some_and(|t| t != "stdio") {
-                return Err(format!("{name} : une commande va avec le type stdio"));
+                return Err(format!("{name}: a command goes with the stdio type"));
             }
             if command.trim().is_empty() {
-                return Err(format!("{name} : commande vide"));
+                return Err(format!("{name}: empty command"));
             }
             Kind::Stdio {
                 command: command.to_owned(),
@@ -135,7 +135,7 @@ impl Entry {
             let transport = match declared_type.unwrap_or("http") {
                 "http" | "streamable-http" | "streamableHttp" => TransportKind::StreamableHttp,
                 "sse" => TransportKind::Sse,
-                _ => return Err(format!("{name} : type inconnu")),
+                _ => return Err(format!("{name}: unknown type")),
             };
             Kind::Remote {
                 transport,
@@ -144,7 +144,7 @@ impl Entry {
             }
         } else {
             return Err(format!(
-                "{name} : command (stdio) ou url (http, sse) attendu"
+                "{name}: command (stdio) or url (http, sse) expected"
             ));
         };
         Ok(Self {
@@ -168,29 +168,29 @@ impl Entry {
     /// folder of its file, where a relative `{file:path}` starts.
     pub fn opencode(name: &str, server: &Value, base: &Path) -> Result<Self, String> {
         if !termorcharness_mcp::valid_name(name) {
-            return Err("nom de serveur invalide (lettres, chiffres, - et _, 64 au plus)".into());
+            return Err("invalid server name (letters, digits, - and _, 64 at most)".into());
         }
         let object = server
             .as_object()
-            .ok_or_else(|| format!("{name} : un objet est attendu"))?;
+            .ok_or_else(|| format!("{name}: an object is expected"))?;
         let text = |key: &str| match object.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(text)) => Ok(Some(text.clone())),
-            Some(_) => Err(format!("{name} : {key} attend une chaîne")),
+            Some(_) => Err(format!("{name}: {key} expects a string")),
         };
         let flag = |key: &str| match object.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::Bool(flag)) => Ok(Some(*flag)),
-            Some(_) => Err(format!("{name} : {key} attend true ou false")),
+            Some(_) => Err(format!("{name}: {key} expects true or false")),
         };
         let kind = match object.get("type").and_then(Value::as_str) {
             Some("local") => {
                 let command = strings(name, "command", object.get("command"))?;
                 let Some((program, args)) = command.split_first() else {
-                    return Err(format!("{name} : commande vide"));
+                    return Err(format!("{name}: empty command"));
                 };
                 if program.trim().is_empty() {
-                    return Err(format!("{name} : commande vide"));
+                    return Err(format!("{name}: empty command"));
                 }
                 Kind::Stdio {
                     command: program.clone(),
@@ -203,22 +203,22 @@ impl Entry {
                 transport: match text("transport")?.as_deref() {
                     None | Some("http") => TransportKind::StreamableHttp,
                     Some("sse") => TransportKind::Sse,
-                    Some(_) => return Err(format!("{name} : transport attend http ou sse")),
+                    Some(_) => return Err(format!("{name}: transport expects http or sse")),
                 },
-                url: text("url")?.ok_or_else(|| format!("{name} : url attendue"))?,
+                url: text("url")?.ok_or_else(|| format!("{name}: url expected"))?,
                 headers: pairs(name, "headers", object.get("headers"))?,
             },
-            _ => return Err(format!("{name} : type local ou remote attendu")),
+            _ => return Err(format!("{name}: type local or remote expected")),
         };
         let timeout = match object.get("timeout") {
             None | Some(Value::Null) => Timeout::default(),
-            Some(value) => Timeout::parse(&format!("{name} : timeout"), value)?,
+            Some(value) => Timeout::parse(&format!("{name}: timeout"), value)?,
         };
         let protocol =
             match text("protocol")? {
                 None => None,
                 Some(protocol) => Some(Protocol::parse(&protocol).ok_or_else(|| {
-                    format!("{name} : protocol attend legacy, auto ou 2026-07-28")
+                    format!("{name}: protocol expects legacy, auto or 2026-07-28")
                 })?),
             };
         // Connection pooling is not implemented: `pool` is checked, then ignored.
@@ -227,7 +227,7 @@ impl Entry {
             (_, None | Some(Value::Null)) | (Kind::Stdio { .. }, _) => None,
             (_, Some(Value::Bool(false))) => Some(OAuth::Off),
             (_, Some(Value::Object(oauth))) => Some(OAuth::Client(oauth_client(name, oauth)?)),
-            (_, Some(_)) => return Err(format!("{name} : oauth attend un objet ou false")),
+            (_, Some(_)) => return Err(format!("{name}: oauth expects an object or false")),
         };
         Ok(Self {
             name: name.to_owned(),
@@ -324,7 +324,7 @@ impl Entry {
     /// The server as `termorcharness-mcp` reaches it, its variables taken from `found`.
     pub fn resolve(&self, found: &HashMap<String, String>) -> Result<ServerSpec, String> {
         self.spec(found).map_err(|e| match self.line {
-            Some(line) => format!("ligne {line} : {e}"),
+            Some(line) => format!("line {line}: {e}"),
             None => e,
         })
     }
@@ -363,7 +363,7 @@ impl Entry {
                     // A redirect URI the loopback callback cannot receive is refused here,
                     // where the configuration is read, not at the login.
                     termorcharness_mcp::check_redirect(&resolved)
-                        .map_err(|e| format!("{} : {e}", self.name))?;
+                        .map_err(|e| format!("{}: {e}", self.name))?;
                     client_secret = resolved.client_secret.clone();
                     OAuth::Client(resolved)
                 }
@@ -483,7 +483,7 @@ impl Entry {
 /// a value of the file, which may be a secret.
 pub fn json_error(error: &serde_json::Error) -> String {
     format!(
-        "JSON illisible ligne {}, colonne {}",
+        "unreadable JSON at line {}, column {}",
         error.line(),
         error.column()
     )
@@ -504,7 +504,7 @@ fn oauth_client(name: &str, oauth: &Map<String, Value>) -> Result<OAuthClient, S
     let text = |key: &str| match oauth.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text.clone())),
-        Some(_) => Err(format!("{name} : oauth.{key} attend une chaîne")),
+        Some(_) => Err(format!("{name}: oauth.{key} expects a string")),
     };
     let callback_port = match oauth.get("callback_port") {
         None | Some(Value::Null) => None,
@@ -513,7 +513,7 @@ fn oauth_client(name: &str, oauth: &Map<String, Value>) -> Result<OAuthClient, S
                 .filter(|port| (1..=65535).contains(port))
                 .map(|port| port as u16)
                 .ok_or_else(|| {
-                    format!("{name} : oauth.callback_port attend un port (1 à 65535)")
+                    format!("{name}: oauth.callback_port expects a port (1 to 65535)")
                 })?,
         ),
     };
@@ -661,7 +661,7 @@ fn read_reference(base: &Path, path: &str) -> String {
 
 /// Every string of one of OpenCode's servers that a substitution may feed, with the
 /// field it feeds, in the user's words: `commande`, `argument`, `cwd`, `url`,
-/// `environnement NAME`, `en-tête NAME`, `oauth KEY`.
+/// `environment NAME`, `header NAME`, `oauth KEY`.
 fn fed_strings(server: &Value) -> Vec<(String, &str)> {
     let mut fed = Vec::new();
     let Some(object) = server.as_object() else {
@@ -671,14 +671,14 @@ fn fed_strings(server: &Value) -> Vec<(String, &str)> {
         match (key.as_str(), value) {
             ("command", Value::Array(items)) => {
                 for (index, item) in items.iter().enumerate() {
-                    let field = if index == 0 { "commande" } else { "argument" };
+                    let field = if index == 0 { "command" } else { "argument" };
                     fed.extend(item.as_str().map(|text| (field.to_owned(), text)));
                 }
             }
             ("environment" | "headers" | "oauth", Value::Object(map)) => {
                 let label = match key.as_str() {
-                    "environment" => "environnement",
-                    "headers" => "en-tête",
+                    "environment" => "environment",
+                    "headers" => "header",
                     _ => "oauth",
                 };
                 for (name, item) in map {
@@ -786,7 +786,7 @@ fn expand(
             (None, Some(default)) => out.push_str(default),
             (None, None) => {
                 return Err(format!(
-                    "{server} : {field}, variable absente sur cette machine"
+                    "{server}: {field}, variable missing on this machine"
                 ))
             }
         }
@@ -1043,7 +1043,7 @@ mod tests {
         assert_eq!(
             references_shown(&server),
             [
-                "{env:TOKEN} (en-tête Authorization)",
+                "{env:TOKEN} (header Authorization)",
                 "{file:endpoint.txt} (url)"
             ]
         );
@@ -1091,7 +1091,7 @@ mod tests {
         assert!(!journal.contains("k-1234567") && !journal.contains("t-abcdefgh"));
         let error = entry.resolve(&vars(&[("KEY", "k")])).unwrap_err();
         assert!(
-            error == "api : headers, variable absente sur cette machine",
+            error == "api: headers, variable missing on this machine",
             "{error}"
         );
         assert_eq!(entry.missing(&vars(&[("KEY", "k")])), ["TOKEN"]);

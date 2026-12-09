@@ -31,10 +31,7 @@ pub fn indent(text: &str, max_lines: usize) -> String {
         .map(|l| format!("    {l}"))
         .collect();
     if lines.len() > max_lines {
-        out.push(format!(
-            "    … {} ligne(s) de plus",
-            lines.len() - max_lines
-        ));
+        out.push(format!("    ... {} more line(s)", lines.len() - max_lines));
     }
     out.join("\n")
 }

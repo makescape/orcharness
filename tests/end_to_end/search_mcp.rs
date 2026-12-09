@@ -309,10 +309,7 @@ fn an_https_and_a_stdio_server_answer_mcp_tools() {
         2,
         "run_code, then mcp.call: listing takes none"
     );
-    assert_eq!(
-        cards[1].summary,
-        "Appeler l'outil MCP whoami du serveur local"
-    );
+    assert_eq!(cards[1].summary, "Call MCP tool whoami of server local");
     let created = journal.iter().find(|e| e.kind == "task.created").unwrap();
     assert_eq!(created.payload["mcpServers"][1]["transport"], "stdio");
     assert_eq!(created.payload["mcpServers"][1]["command"][0], "/bin/sh");
@@ -671,7 +668,7 @@ fn an_mcp_tool_is_called_from_the_kernel_through_a_card_and_the_journal() {
     // Listing is read-only; the call itself was a card, answered before it ran.
     let cards = approver.1.lock().unwrap();
     assert_eq!(cards.len(), 2);
-    assert_eq!(cards[1].summary, "Appeler l'outil MCP query du serveur db");
+    assert_eq!(cards[1].summary, "Call MCP tool query of server db");
     let call = journal
         .iter()
         .find(|e| e.kind == "host.result" && e.payload["method"] == "mcp.call")
@@ -940,7 +937,7 @@ fn the_catalog_and_a_search_keep_a_large_server_short_without_a_card() {
     let cards = approver.1.lock().unwrap();
     assert_eq!(cards.len(), 3, "run_code, run_code, then the call");
     assert!(
-        cards[2].summary.starts_with("Appeler l'outil MCP long_"),
+        cards[2].summary.starts_with("Call MCP tool long_"),
         "{}",
         cards[2].summary
     );
@@ -1054,7 +1051,7 @@ fn a_server_of_the_user_file_is_called_through_a_card_and_its_secret_stays_out()
     );
     let cards = approver.1.lock().unwrap();
     assert_eq!(cards.len(), 2, "run_code, then mcp.call");
-    assert_eq!(cards[1].summary, "Appeler l'outil MCP query du serveur db");
+    assert_eq!(cards[1].summary, "Call MCP tool query of server db");
     let servers = journal.iter().find(|e| e.kind == "mcp.servers").unwrap();
     assert_eq!(
         servers.payload["servers"][0]["headers"],

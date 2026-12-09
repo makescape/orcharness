@@ -36,7 +36,7 @@ impl Timeout {
     pub fn parse(field: &str, value: &Value) -> Result<Self, String> {
         let bound = |value: &Value| value.as_u64().filter(|ms| (1..=LONGEST).contains(ms));
         let refused = || {
-            format!("{field} attend des millisecondes (entier de 1 à {LONGEST}) pour startup, catalog et execution")
+            format!("{field} expects milliseconds (an integer from 1 to {LONGEST}) for startup, catalog and execution")
         };
         if let Some(ms) = bound(value) {
             return Ok(Self {
@@ -112,14 +112,14 @@ pub struct Document {
 pub fn parse_text(text: &str) -> Result<Value, String> {
     // A byte order mark, as some editors write one, is no JSON.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let json = crate::jsonc::without_jsonc(text).ok_or("commentaire /* jamais fermé")?;
+    let json = crate::jsonc::without_jsonc(text).ok_or("comment /* never closed")?;
     serde_json::from_str(&json).map_err(|e| json_error(&e))
 }
 
 /// The `mcp` section of `root`, a whole configuration file. `legacy` accepts OpenCode's
 /// older form, as OpenCode does in its own files.
 pub fn document(root: &Value, legacy: bool) -> Result<Document, String> {
-    let root = root.as_object().ok_or("un objet JSON est attendu")?;
+    let root = root.as_object().ok_or("a JSON object is expected")?;
     let mut document = Document {
         permissions: root.get("permissions").cloned(),
         ..Document::default()
@@ -130,7 +130,7 @@ pub fn document(root: &Value, legacy: bool) -> Result<Document, String> {
                 .as_u64()
                 .filter(|ms| (1..=LONGEST).contains(ms))
                 .ok_or_else(|| {
-                    format!("experimental.mcp_timeout attend des millisecondes (entier de 1 à {LONGEST})")
+                    format!("experimental.mcp_timeout expects milliseconds (an integer from 1 to {LONGEST})")
                 })?;
             // OpenCode never applied it to connecting.
             document.timeout.catalog = Some(ms);
@@ -140,7 +140,7 @@ pub fn document(root: &Value, legacy: bool) -> Result<Document, String> {
     let mcp = match root.get("mcp") {
         None | Some(Value::Null) => return Ok(document),
         Some(Value::Object(mcp)) => mcp,
-        Some(_) => return Err("mcp n'est pas un objet".into()),
+        Some(_) => return Err("mcp is not an object".into()),
     };
     let mut older = Vec::new();
     let mut current = Vec::new();
@@ -152,7 +152,7 @@ pub fn document(root: &Value, legacy: bool) -> Result<Document, String> {
         match key.as_str() {
             "servers" if !direct => match value {
                 Value::Object(servers) => current.extend(servers.clone()),
-                _ => return Err("mcp.servers n'est pas un objet".into()),
+                _ => return Err("mcp.servers is not an object".into()),
             },
             "timeout" if !direct => {
                 document.timeout = document.timeout.then(Timeout::parse("mcp.timeout", value)?)
@@ -168,7 +168,7 @@ pub fn document(root: &Value, legacy: bool) -> Result<Document, String> {
                     false => "?",
                 };
                 return Err(format!(
-                    "mcp.{key} : seuls mcp.timeout et mcp.servers sont lus (format OpenCode)"
+                    "mcp.{key}: only mcp.timeout and mcp.servers are read (OpenCode format)"
                 ));
             }
         }
@@ -237,7 +237,7 @@ pub fn project_servers(text: &str) -> Result<Vec<(String, Value)>, String> {
 /// given to ([`crate::harness::trust`]), and what the loader reads again.
 pub fn project_permissions(text: &str) -> Result<Option<Value>, String> {
     let root = parse_text(text)?;
-    let root = root.as_object().ok_or("un objet JSON est attendu")?;
+    let root = root.as_object().ok_or("a JSON object is expected")?;
     Ok(root
         .get("permissions")
         .filter(|value| !value.is_null())
@@ -271,16 +271,16 @@ const GLOBAL_LIMIT: u64 = 4 * 1024 * 1024;
 
 /// The `mcp` section of one of OpenCode's global files; an absent file has none.
 pub fn global_document(file: &Path) -> Result<Document, String> {
-    let shown = |e: &dyn std::fmt::Display| format!("{} : {e}", file.display());
+    let shown = |e: &dyn std::fmt::Display| format!("{}: {e}", file.display());
     let data = match std::fs::metadata(file) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Document::default()),
         Err(e) => return Err(shown(&e)),
         Ok(meta) if meta.len() > GLOBAL_LIMIT => {
-            return Err(shown(&format!("plus de {} Mio", GLOBAL_LIMIT >> 20)))
+            return Err(shown(&format!("more than {} MiB", GLOBAL_LIMIT >> 20)))
         }
         Ok(_) => std::fs::read(file).map_err(|e| shown(&e))?,
     };
-    let text = String::from_utf8(data).map_err(|_| shown(&"pas en UTF-8"))?;
+    let text = String::from_utf8(data).map_err(|_| shown(&"not UTF-8"))?;
     parse_text(&text)
         .and_then(|root| document(&root, true))
         .map_err(|e| shown(&e))
@@ -311,9 +311,9 @@ mod tests {
         );
         assert_eq!(
             parse_text("{ \"mcp\": /* never closed").unwrap_err(),
-            "commentaire /* jamais fermé"
+            "comment /* never closed"
         );
-        assert!(parse_text("{ \"mcp\": [ }").unwrap_err().contains("ligne"));
+        assert!(parse_text("{ \"mcp\": [ }").unwrap_err().contains("line"));
     }
 
     /// OpenCode's older form, in OpenCode's files only: `mcp.<name>`, `enabled`, a
@@ -352,7 +352,7 @@ mod tests {
         // termorcharness's own file takes the current form only.
         let error = document(&root, false).unwrap_err();
         assert!(
-            error.contains("seuls mcp.timeout et mcp.servers"),
+            error.contains("only mcp.timeout and mcp.servers"),
             "{error}"
         );
         assert!(

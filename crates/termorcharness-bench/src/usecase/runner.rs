@@ -12,7 +12,7 @@ use termorcharness_core::harness::{Harness, HarnessError, Task, TurnControl};
 use termorcharness_kernel::Interrupter;
 
 /// Why a turn the case stopped (`stopAfterActions`) ended: the app's own reason.
-const USER_STOP: &str = "arrêté par l’utilisateur";
+const USER_STOP: &str = "stopped by the user";
 /// How often the planned Stop reads the journal: well under a short tool's run, so that the
 /// Stop lands while the counted action runs, as Pi's lands on its event.
 const STOP_POLL: Duration = Duration::from_millis(20);
