@@ -464,9 +464,7 @@ fn a_reviewer_that_keeps_calling_past_its_limit_is_stopped() {
     e.review_cells = vec!["print(0)".to_string(); 6];
     let error = h.run_turn(&mut t, "Review work", &mut e).unwrap_err();
     assert!(
-        error
-            .to_string()
-            .contains("verification cell limit"),
+        error.to_string().contains("verification cell limit"),
         "{error}"
     );
     let events = h.journal().task_events(&t.id).unwrap();

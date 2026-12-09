@@ -77,8 +77,7 @@ impl Harness {
         cells_limit: usize,
         review: Option<&super::ReviewConfig>,
     ) -> Result<String, HarnessError> {
-        let refused =
-            "auxiliary sessions require a truly isolated read-only kernel";
+        let refused = "auxiliary sessions require a truly isolated read-only kernel";
         // The bench container (`tbench` build) confines this kernel alone, without
         // namespaces; checked before any engine starts. `host` never does.
         let container =
@@ -278,7 +277,7 @@ impl Harness {
                     | EngineStep::NativePermission { .. }
                     | EngineStep::NativeTool { .. } => {
                         return Err(
-                            EngineError("native tool forbidden during verification".into()).into()
+                            EngineError("native tool forbidden during verification".into()).into(),
                         )
                     }
                     EngineStep::UseTool { id, name, input } => {
@@ -288,10 +287,9 @@ impl Harness {
                         if cells >= cells_limit {
                             denied += 1;
                             if denied > MAX_DENIED_AFTER_LIMIT {
-                                return Err(EngineError(
-                                    "verification cell limit reached".into(),
-                                )
-                                .into());
+                                return Err(
+                                    EngineError("verification cell limit reached".into()).into()
+                                );
                             }
                             let reason = format!(
                                 "limit of {cells_limit} verification cells reached: write your report now"

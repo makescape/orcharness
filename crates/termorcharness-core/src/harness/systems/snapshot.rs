@@ -23,13 +23,8 @@ impl Snapshot {
         if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
             return Err("The system path must be absolute and without a parent (..)".into());
         }
-        let root = path
-            .ancestors()
-            .last()
-            .ok_or("Invalid system path")?;
-        let relative = path
-            .strip_prefix(root)
-            .map_err(|_| "Invalid system path")?;
+        let root = path.ancestors().last().ok_or("Invalid system path")?;
+        let relative = path.strip_prefix(root).map_err(|_| "Invalid system path")?;
         if relative.as_os_str().is_empty() {
             return Err("Choose a system folder below the volume root".into());
         }
@@ -84,9 +79,7 @@ impl Snapshot {
 
     fn walk(&mut self, root: &Path, prefix: &str, dir: &str, depth: usize) -> Result<(), String> {
         if depth > MAX_DEPTH {
-            return Err(format!(
-                "{dir}: folder depth greater than {MAX_DEPTH}"
-            ));
+            return Err(format!("{dir}: folder depth greater than {MAX_DEPTH}"));
         }
         let source = if dir.is_empty() {
             prefix.to_owned()
@@ -125,9 +118,7 @@ impl Snapshot {
         let (bytes, truncated) = read_package_file(root, &format!("{prefix}/{path}"), limit as u64)
             .map_err(|error| format!("{path}: {error}"))?;
         if truncated {
-            return Err(format!(
-                "{path}: maximum file or system size exceeded"
-            ));
+            return Err(format!("{path}: maximum file or system size exceeded"));
         }
         self.bytes += bytes.len();
         self.files.insert(path, bytes);

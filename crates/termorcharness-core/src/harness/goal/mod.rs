@@ -367,9 +367,7 @@ impl Harness {
     /// A new goal for the task. Refused while another one holds it (clear it first).
     pub fn set_goal(&self, task_id: &str, spec: GoalSpec) -> Result<GoalState, HarnessError> {
         if !self.goal_enabled() {
-            return Err(goal_error(
-                "the goal loop is disabled (runtime.goal)",
-            ));
+            return Err(goal_error("the goal loop is disabled (runtime.goal)"));
         }
         if spec.objective.trim().is_empty() {
             return Err(goal_error("empty objective"));
@@ -429,9 +427,7 @@ impl Harness {
         said: Option<&str>,
     ) -> Result<GoalState, HarnessError> {
         if !self.goal_enabled() {
-            return Err(goal_error(
-                "the goal loop is disabled (runtime.goal)",
-            ));
+            return Err(goal_error("the goal loop is disabled (runtime.goal)"));
         }
         let goal = self
             .goal(task_id)?

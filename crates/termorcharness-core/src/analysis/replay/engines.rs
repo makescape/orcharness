@@ -68,10 +68,7 @@ impl TaskCheck<'_> {
                 self.report(Severity::Warning, "engine.model_changed", event, message);
             }
             "engine.codex.model.rerouted" => {
-                let message = format!(
-                    "model rerouted by Codex: {}",
-                    short(&payload.to_string())
-                );
+                let message = format!("model rerouted by Codex: {}", short(&payload.to_string()));
                 self.report(Severity::Warning, "engine.model_changed", event, message);
             }
             "engine.claude.refusal" => {

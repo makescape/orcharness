@@ -36,7 +36,9 @@ impl Declarations {
             };
             let source = format!("{dir}/{}", entry.name);
             match entry.kind {
-                EntryKind::Link => self.skipped.push(skip(&source, "link, not followed".into())),
+                EntryKind::Link => self
+                    .skipped
+                    .push(skip(&source, "link, not followed".into())),
                 EntryKind::Dir => {}
                 EntryKind::File => match read_beneath(root, &source, AGENT_FILE_LIMIT) {
                     Ok((_, true)) => self.skipped.push(skip(

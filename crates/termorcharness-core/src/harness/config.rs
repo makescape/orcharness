@@ -263,10 +263,7 @@ pub fn toolchain(dir: &Path, data_dir: &Path) -> Result<PathBuf, String> {
     let resolved = termorcharness_platform::canonicalize(dir)
         .map_err(|e| format!("toolchain {}: {e}", dir.display()))?;
     if !resolved.is_dir() {
-        return Err(format!(
-            "toolchain {}: not a folder",
-            resolved.display()
-        ));
+        return Err(format!("toolchain {}: not a folder", resolved.display()));
     }
     let home = termorcharness_platform::home_dir()
         .and_then(|h| termorcharness_platform::canonicalize(&h).ok());

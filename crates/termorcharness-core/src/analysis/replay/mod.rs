@@ -87,10 +87,7 @@ impl<'a> TaskCheck<'a> {
                 Severity::Error,
                 "journal.secret",
                 event,
-                format!(
-                    "{}: a secret appears in clear in the journal",
-                    event.kind
-                ),
+                format!("{}: a secret appears in clear in the journal", event.kind),
             );
         }
         if !self.turn_event(event) {

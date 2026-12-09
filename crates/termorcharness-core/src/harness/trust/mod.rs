@@ -408,13 +408,7 @@ fn trust_card(
         (servers > 0).then(|| plural(servers, "MCP server", "MCP servers")),
         (skills > 0).then(|| plural(skills, "skill", "skills")),
         (agents > 0).then(|| plural(agents, "agent", "agents")),
-        (systems > 0).then(|| {
-            plural(
-                systems,
-                "orchestration system",
-                "orchestration systems",
-            )
-        }),
+        (systems > 0).then(|| plural(systems, "orchestration system", "orchestration systems")),
         // They can let MCP tools run without a card in Ask and Plan: said apart.
         (permissions > 0).then(|| "MCP permission rules".to_owned()),
     ]

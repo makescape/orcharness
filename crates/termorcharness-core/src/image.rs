@@ -175,12 +175,10 @@ save it smaller (matplotlib: a lower dpi or figsize; Pillow: Image.thumbnail)"
     pub fn joined(data: Vec<u8>, label: &str) -> Result<Self, String> {
         Self::verified(data, label, MAX_USER_IMAGE_EDGE, MAX_USER_IMAGE_BYTES).map_err(|refused| {
             match refused {
-                Refused::Incomplete => {
-                    "not a complete PNG, JPEG, GIF or WebP image".to_owned()
-                }
+                Refused::Incomplete => "not a complete PNG, JPEG, GIF or WebP image".to_owned(),
                 Refused::TooWide(width, height) => format!(
-                "{width}x{height} px, over {MAX_USER_IMAGE_EDGE} px on its longest side"
-            ),
+                    "{width}x{height} px, over {MAX_USER_IMAGE_EDGE} px on its longest side"
+                ),
                 Refused::TooHeavy(bytes) => {
                     format!("{bytes} bytes, over the limit of {MAX_USER_IMAGE_BYTES} bytes")
                 }

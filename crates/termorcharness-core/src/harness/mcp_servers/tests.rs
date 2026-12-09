@@ -3362,10 +3362,7 @@ fn two_prompts_of_one_command_are_both_refused() {
     let names: Vec<&str> = listed.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["other"]);
     let journal = journal_text(&harness, "mcp-prompts");
-    assert!(
-        journal.contains("shared with another prompt"),
-        "{journal}"
-    );
+    assert!(journal.contains("shared with another prompt"), "{journal}");
     harness.close_task(task).unwrap();
 }
 

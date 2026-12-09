@@ -515,9 +515,6 @@ fn a_goal_turn_whose_checkpoint_fails_pauses_the_goal() {
     assert!(prompts.lock().unwrap().is_empty());
     let goal = h.goal(&task.id).unwrap().unwrap();
     assert_eq!(goal.status, GoalStatus::Paused);
-    assert!(goal
-        .reason
-        .unwrap()
-        .starts_with("the turn could not start"));
+    assert!(goal.reason.unwrap().starts_with("the turn could not start"));
     assert!(kinds(&h, &task, "turn.started").is_empty());
 }

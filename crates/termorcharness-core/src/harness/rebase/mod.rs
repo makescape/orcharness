@@ -215,8 +215,7 @@ impl Harness {
         };
         if tree_of(&backup.commit)? != tree_of(&theirs)? {
             return Err(refuse(
-                "the task's folder changed during the replay: nothing is done, try again"
-                    .into(),
+                "the task's folder changed during the replay: nothing is done, try again".into(),
                 json!({ "backup": backup.commit }),
             ));
         }

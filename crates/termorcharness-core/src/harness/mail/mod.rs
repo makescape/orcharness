@@ -100,9 +100,7 @@ impl Harness {
     /// finished background commands from starting a turn on their own.
     pub fn set_wake(&self, task_id: &str, on: bool) -> Result<(), HarnessError> {
         if !self.jobs_enabled() {
-            return Err(HarnessError::Mail(
-                "wakes are off on this machine".into(),
-            ));
+            return Err(HarnessError::Mail("wakes are off on this machine".into()));
         }
         let _mail = self.mail.lock().unwrap_or_else(|p| p.into_inner());
         let events = self.journal.task_events(task_id)?;

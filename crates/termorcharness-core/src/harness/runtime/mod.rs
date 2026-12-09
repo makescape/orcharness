@@ -212,10 +212,9 @@ impl Harness {
             })
         {
             if context.len() > MAX_CHECKPOINT_CHARS {
-                return Err(EngineError(
-                    "resume context too large: compaction required".into(),
-                )
-                .into());
+                return Err(
+                    EngineError("resume context too large: compaction required".into()).into(),
+                );
             }
             engine.reset_context()?;
             self.record(
@@ -239,7 +238,11 @@ impl Harness {
         let events = self.journal.task_events(&task.id)?;
         if let Some((used, max)) = context::context_usage(&events) {
             if used.saturating_add(prompt.len() as u64) > max.saturating_mul(80) / 100 {
-                return Err(EngineError("context reserve of 20% too small: shorten the message or open a new task".into()).into());
+                return Err(EngineError(
+                    "context reserve of 20% too small: shorten the message or open a new task"
+                        .into(),
+                )
+                .into());
             }
         } else {
             self.record(
@@ -431,9 +434,7 @@ impl Harness {
             );
         }
         if history.len() > MAX_CHECKPOINT_CHARS {
-            return Err(
-                EngineError("history too large for a safe compaction".into()).into(),
-            );
+            return Err(EngineError("history too large for a safe compaction".into()).into());
         }
         self.record(
             &task.id,

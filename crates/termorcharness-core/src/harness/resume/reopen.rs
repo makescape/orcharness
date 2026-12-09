@@ -68,7 +68,9 @@ impl Harness {
         let created = events
             .iter()
             .find(|e| e.kind == "task.created")
-            .ok_or_else(|| HarnessError::Reopen(format!("{task_id} is missing from the journal")))?;
+            .ok_or_else(|| {
+                HarnessError::Reopen(format!("{task_id} is missing from the journal"))
+            })?;
         let p = &created.payload;
         let system = self.reopen_system(task_id, p)?;
         let git_dir = p["gitDir"].as_str().filter(|v| !v.is_empty());

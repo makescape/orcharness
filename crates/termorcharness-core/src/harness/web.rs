@@ -159,9 +159,7 @@ impl TurnHandler<'_> {
                     Some(fallback) => {
                         fallback(&self.harness.config.data_dir, &self.worktree, &deadline)
                     }
-                    None => Err(EngineError(
-                        "no fallback search engine configured".into(),
-                    )),
+                    None => Err(EngineError("no fallback search engine configured".into())),
                 },
             }
             .map_err(|error| format!("Web search unavailable: {error}"))?;

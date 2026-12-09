@@ -215,9 +215,7 @@ impl TaskCheck<'_> {
         let grant = event.payload.get("grant").cloned().unwrap_or(Value::Null);
         let card = text(&grant, "cardId");
         let problem = match self.granted.get(card) {
-            None => Some(format!(
-                "grouped grant without a granted card: \"{card}\""
-            )),
+            None => Some(format!("grouped grant without a granted card: \"{card}\"")),
             Some((scope, _)) if scope != text(&grant, "scope") => Some(format!(
                 "grant of {card} used with the scope \"{}\" instead of \"{scope}\"",
                 text(&grant, "scope")
@@ -248,9 +246,8 @@ impl TaskCheck<'_> {
         }
         let by = text(&event.payload, "by");
         if self.mode == "full" {
-            let message = format!(
-                "{key} without a card after taint by {source}, in Full access ({by})"
-            );
+            let message =
+                format!("{key} without a card after taint by {source}, in Full access ({by})");
             self.report(Severity::Warning, "taint.exit_full_access", event, message);
         } else {
             let message = format!("{key} without a card after taint by {source} ({by})");
@@ -270,9 +267,8 @@ impl TaskCheck<'_> {
             return;
         }
         let tool = text(&event.payload, "nativeTool");
-        let message = format!(
-            "native tool {tool} without a card after taint by {source}, in Full access"
-        );
+        let message =
+            format!("native tool {tool} without a card after taint by {source}, in Full access");
         self.report(Severity::Warning, "taint.exit_full_access", event, message);
     }
 

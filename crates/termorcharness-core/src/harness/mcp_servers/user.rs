@@ -26,7 +26,11 @@ pub fn read(data_dir: &Path) -> Result<Map<String, Value>, String> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Map::new()),
         Err(e) => return Err(format!("{}: {e}", file.display())),
         Ok(meta) if meta.len() > LIMIT => {
-            return Err(format!("{}: more than {} KiB", file.display(), LIMIT / 1024))
+            return Err(format!(
+                "{}: more than {} KiB",
+                file.display(),
+                LIMIT / 1024
+            ))
         }
         Ok(_) => std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?,
     };

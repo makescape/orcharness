@@ -65,9 +65,7 @@ pub(super) fn delete_cache(data: &Path, task_id: &str, cache: &Cache) -> std::io
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() || b == b'-')
         {
-            return Err(std::io::Error::other(
-                "invalid Claude cache id",
-            ));
+            return Err(std::io::Error::other("invalid Claude cache id"));
         }
         for entry in std::fs::read_dir(path)? {
             let entry = entry?;

@@ -49,10 +49,11 @@ impl Harness {
         }
         super::assembly_recovery::ensure_resolved(&events)?;
         match super::apply::pending_apply(&events) {
-            Ok(Some(_)) => return Err(HarnessError::Apply(
-                "apply interrupted: reconcile the files before deleting the task"
-                    .into(),
-            )),
+            Ok(Some(_)) => {
+                return Err(HarnessError::Apply(
+                    "apply interrupted: reconcile the files before deleting the task".into(),
+                ))
+            }
             Err(reason) => return Err(HarnessError::Apply(reason.into())),
             Ok(None) => {}
         }

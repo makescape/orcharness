@@ -17,7 +17,11 @@ impl Harness {
             .flatten()
             .map(|note| format!("Operator note: {note}\n\n{consigne}"));
         if (task.runtime.context || task.runtime.verify) && !engine.supports_runtime() {
-            return Err(crate::engine::EngineError("this engine does not support the experimental loop; Claude needs the Agent SDK".into()).into());
+            return Err(crate::engine::EngineError(
+                "this engine does not support the experimental loop; Claude needs the Agent SDK"
+                    .into(),
+            )
+            .into());
         }
         engine.set_request_trace(self.config.flags.on(crate::flags::Flag::RuntimeTrace));
         engine.set_mode(task.mode)?;

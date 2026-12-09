@@ -118,12 +118,7 @@ fn resolve(events: &[Event], name: &str) -> Result<Known, HarnessError> {
             .rev()
             .find(|k| k.turn == Some(turn))
             .cloned()
-            .ok_or_else(|| {
-                unknown(format!(
-                    "turn {turn} has no checkpoint ({})",
-                    turns()
-                ))
-            });
+            .ok_or_else(|| unknown(format!("turn {turn} has no checkpoint ({})", turns())));
     }
     let hex = name.len() >= 7 && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_hexdigit());
     if hex {

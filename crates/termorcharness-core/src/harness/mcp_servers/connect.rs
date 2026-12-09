@@ -51,9 +51,7 @@ impl McpRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .get(task)
             .and_then(WeakControls::upgrade)
-            .ok_or_else(|| {
-                HarnessError::Mcp(format!("task {task} has no open MCP server"))
-            })
+            .ok_or_else(|| HarnessError::Mcp(format!("task {task} has no open MCP server")))
     }
 }
 
@@ -150,17 +148,19 @@ impl Harness {
         server: &str,
     ) -> Result<Status, HarnessError> {
         let stopped = super::prompts::request_stop(task, since);
-        let hub = task.mcp.as_mut().ok_or_else(|| {
-            HarnessError::Mcp(format!("task {} has no MCP server", task.id))
-        })?;
+        let hub = task
+            .mcp
+            .as_mut()
+            .ok_or_else(|| HarnessError::Mcp(format!("task {} has no MCP server", task.id)))?;
         // Its error is its status: told below, journaled with the events.
         let _ = hub.tools(Some(server), &stopped);
         for (kind, payload) in self.shown_mcp_events(&task.id, hub) {
             self.record(&task.id, None, kind, payload)?;
         }
-        let status = hub.controls().status(server).ok_or_else(|| {
-            HarnessError::Mcp(format!("no server {server} in this task"))
-        })?;
+        let status = hub
+            .controls()
+            .status(server)
+            .ok_or_else(|| HarnessError::Mcp(format!("no server {server} in this task")))?;
         Ok(projected(status))
     }
 
@@ -222,9 +222,11 @@ impl Harness {
                     "the source can only be chosen outside a task: a task has one server per name"
                         .into(),
                 )),
-                (Some(task), None) => self.mcp.controls(task)?.server(name).ok_or_else(|| {
-                    HarnessError::Mcp(format!("no server {name} in this task"))
-                })?,
+                (Some(task), None) => {
+                    self.mcp.controls(task)?.server(name).ok_or_else(|| {
+                        HarnessError::Mcp(format!("no server {name} in this task"))
+                    })?
+                }
                 (None, source) => self.user_server(name, source, logout)?,
             };
         match spec.url {

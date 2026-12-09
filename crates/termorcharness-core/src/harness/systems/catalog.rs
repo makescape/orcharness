@@ -171,15 +171,10 @@ fn read_index(root: &Path) -> Result<Index, HarnessError> {
     let data = match read_beneath(root, INDEX, INDEX_LIMIT) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Index::new()),
         Err(error) => return Err(error.into()),
-        Ok((_, true)) => {
-            return Err(HarnessError::System(
-                "System catalog too large".into(),
-            ))
-        }
+        Ok((_, true)) => return Err(HarnessError::System("System catalog too large".into())),
         Ok((data, false)) => data,
     };
-    serde_json::from_slice(&data)
-        .map_err(|error| HarnessError::System(format!("{INDEX}: {error}")))
+    serde_json::from_slice(&data).map_err(|error| HarnessError::System(format!("{INDEX}: {error}")))
 }
 
 fn write_index(root: &Path, index: &Index) -> Result<(), HarnessError> {

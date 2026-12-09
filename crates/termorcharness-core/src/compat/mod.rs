@@ -140,12 +140,8 @@ impl Manifest {
     /// checks its policies.
     fn check(&self) -> Result<(), String> {
         for policy in &self.compatibility {
-            let fault = |what: &str| {
-                Err(format!(
-                    "compatibility manifest, {}: {what}",
-                    policy.engine
-                ))
-            };
+            let fault =
+                |what: &str| Err(format!("compatibility manifest, {}: {what}", policy.engine));
             let ranges = policy.ranges.iter().map(|r| r.range.as_str());
             let mut all = std::iter::once(policy.termorcharness_range.as_str())
                 .chain(policy.recommended_range.as_deref())

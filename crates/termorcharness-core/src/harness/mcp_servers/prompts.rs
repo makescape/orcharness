@@ -207,9 +207,10 @@ impl Harness {
     ) -> Result<String, HarnessError> {
         let stopped = request_stop(task, since);
         let values = self.secret_values(&task.id);
-        let hub = task.mcp.as_mut().ok_or_else(|| {
-            HarnessError::Mcp(format!("task {} has no MCP server", task.id))
-        })?;
+        let hub = task
+            .mcp
+            .as_mut()
+            .ok_or_else(|| HarnessError::Mcp(format!("task {} has no MCP server", task.id)))?;
         // Every server: a command it shares with another server's prompt refuses both.
         let servers: Vec<String> = hub.servers().iter().map(|s| s.name.clone()).collect();
         let listing = hub.prompts(None, &stopped);

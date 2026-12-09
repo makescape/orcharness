@@ -70,7 +70,8 @@ impl Harness {
             .is_some_and(|review| review.required)
         {
             return Err(HarnessError::System(
-                "This system requires mission review, which this harness no longer provides.".into(),
+                "This system requires mission review, which this harness no longer provides."
+                    .into(),
             ));
         }
         for name in &manifest.requires {
@@ -224,9 +225,8 @@ fn journaled_binding(created: &Value) -> Result<Option<SystemBinding>, HarnessEr
         .get("system")
         .or_else(|| created["worker"].get("system"))
         .map(|value| {
-            serde_json::from_value(value.clone()).map_err(|error| {
-                HarnessError::System(format!("Invalid system binding: {error}"))
-            })
+            serde_json::from_value(value.clone())
+                .map_err(|error| HarnessError::System(format!("Invalid system binding: {error}")))
         })
         .transpose()
 }

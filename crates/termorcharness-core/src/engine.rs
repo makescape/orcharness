@@ -816,9 +816,7 @@ pub trait Engine: Send {
     /// loads next, in place of the ones it was connected with: kept only once it is loaded.
     fn set_loaded_notes(&mut self, _notes: Option<String>) {}
     fn reset_context(&mut self) -> Result<(), EngineError> {
-        Err(EngineError(
-            "context rebuild unavailable".into(),
-        ))
+        Err(EngineError("context rebuild unavailable".into()))
     }
     fn name(&self) -> &str;
     /// Its id in the registry of engines (`codex`, `claude`, an ACP agent's), which

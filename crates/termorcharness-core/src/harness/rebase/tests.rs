@@ -218,8 +218,7 @@ fn a_task_of_an_engine_on_standby_is_neither_restored_nor_rebased() {
     for refused in refusals {
         let refused = refused.to_string();
         assert!(
-            refused.contains("Antigravity (agy), on standby")
-                && refused.contains("new session"),
+            refused.contains("Antigravity (agy), on standby") && refused.contains("new session"),
             "{refused}"
         );
     }

@@ -164,9 +164,8 @@ fn title_and_body(message: &str, task_id: &str) -> (String, String) {
     let mut lines = message.lines();
     let title = lines.next().unwrap_or_default().trim().to_owned();
     let rest = lines.collect::<Vec<_>>().join("\n").trim().to_owned();
-    let note = format!(
-        "Published from termorcharness task {task_id}, as a draft: review before merging."
-    );
+    let note =
+        format!("Published from termorcharness task {task_id}, as a draft: review before merging.");
     let body = if rest.is_empty() {
         note
     } else {

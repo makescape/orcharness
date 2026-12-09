@@ -290,9 +290,7 @@ mod tests {
             .unwrap_err()
             .contains("no longer exists"));
         fs::write(&folder, "a file").unwrap();
-        assert!(exists(&folder)
-            .unwrap_err()
-            .contains("is not a folder"));
+        assert!(exists(&folder).unwrap_err().contains("is not a folder"));
     }
 
     #[test]

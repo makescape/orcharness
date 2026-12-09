@@ -1280,10 +1280,7 @@ fn a_kernel_is_granted_nothing_around_the_data_nor_an_account_folder_in_it() {
         .map(drop)
         .unwrap_err()
         .to_string();
-    assert!(
-        error.contains("outside this session's folders"),
-        "{error}"
-    );
+    assert!(error.contains("outside this session's folders"), "{error}");
     assert!(harness
         .journal()
         .task_events("account-1")
@@ -1419,10 +1416,7 @@ fn a_worktree_to_come_is_judged_where_it_will_be() {
         .map(drop)
         .unwrap_err()
         .to_string();
-    assert!(
-        error.contains("outside this session's folders"),
-        "{error}"
-    );
+    assert!(error.contains("outside this session's folders"), "{error}");
     assert!(harness
         .journal()
         .task_events("linked-1")
@@ -1448,10 +1442,7 @@ fn an_account_folder_is_never_a_task_folder_even_unconfined() {
         .map(drop)
         .unwrap_err()
         .to_string();
-    assert!(
-        error.contains("outside this session's folders"),
-        "{error}"
-    );
+    assert!(error.contains("outside this session's folders"), "{error}");
     assert!(harness
         .journal()
         .task_events("account-full")
@@ -1666,10 +1657,7 @@ fn a_projectless_fork_is_refused_before_its_export() {
         .map(drop)
         .unwrap_err()
         .to_string();
-    assert!(
-        error.contains("outside this session's folders"),
-        "{error}"
-    );
+    assert!(error.contains("outside this session's folders"), "{error}");
     assert!(!data.join("sessions/solo-2").exists());
     assert!(harness.journal().task_events("solo-2").unwrap().is_empty());
 }
@@ -1702,10 +1690,7 @@ fn a_projectless_fork_whose_own_history_leads_elsewhere_is_refused_before_its_ex
         .map(drop)
         .unwrap_err()
         .to_string();
-    assert!(
-        error.contains("outside this session's folders"),
-        "{error}"
-    );
+    assert!(error.contains("outside this session's folders"), "{error}");
     assert!(!dest.exists());
     assert!(harness.journal().task_events("solo-2").unwrap().is_empty());
 }

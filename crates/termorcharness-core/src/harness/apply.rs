@@ -69,11 +69,8 @@ pub(super) fn project_file_lock(repo: &Path) -> Result<ProjectFileLock, HarnessE
             ));
         }
     }
-    file.try_lock().map_err(|error| {
-        HarnessError::Apply(format!(
-            "project apply lock unavailable: {error}"
-        ))
-    })?;
+    file.try_lock()
+        .map_err(|error| HarnessError::Apply(format!("project apply lock unavailable: {error}")))?;
     Ok(ProjectFileLock(file))
 }
 
@@ -93,8 +90,7 @@ struct ApplyHistory<'a> {
 /// Replay application intents and outcomes without letting a late receipt
 /// settle another attempt. Legacy unkeyed events remain readable in order.
 fn apply_history(events: &[Event]) -> Result<ApplyHistory<'_>, &'static str> {
-    let inconsistent =
-        "inconsistent apply journal: check the events before going on";
+    let inconsistent = "inconsistent apply journal: check the events before going on";
     let mut pending: Option<&Event> = None;
     let mut completed: HashMap<i64, (&str, &str, &str)> = HashMap::new();
     let mut legacy_outcomes = std::collections::HashSet::new();
@@ -229,7 +225,10 @@ impl Harness {
             .iter()
             .any(|event| event.kind == "plan.declared" && event.payload.get("automatic").is_some());
         if automatic_worker || automatic_coordinator {
-            return Err("automatic plans were retired: this candidate can no longer leave its working copy".into());
+            return Err(
+                "automatic plans were retired: this candidate can no longer leave its working copy"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -297,24 +296,18 @@ impl Harness {
         }
         if let Some(intent) = pending_apply(&events).map_err(refused)? {
             let images: ApplyImages = serde_json::from_value(intent.payload["images"].clone())
-                .map_err(|error| {
-                    refused(&format!("unreadable apply intent: {error}"))
-                })?;
+                .map_err(|error| refused(&format!("unreadable apply intent: {error}")))?;
             let previous_from = intent.payload["from"]
                 .as_str()
                 .ok_or_else(|| refused("intent without base"))?;
             let previous_to = intent.payload["to"]
                 .as_str()
                 .ok_or_else(|| refused("intent without checkpoint"))?;
-            validate_apply_images(repo, previous_from, previous_to, &images).map_err(|error| {
-                refused(&format!("inconsistent apply intent: {error}"))
-            })?;
+            validate_apply_images(repo, previous_from, previous_to, &images)
+                .map_err(|error| refused(&format!("inconsistent apply intent: {error}")))?;
             let matches = |tree: &str| {
-                matches_apply_image(repo, tree, &images.paths).map_err(|error| {
-                    refused(&format!(
-                        "apply check interrupted: {error}"
-                    ))
-                })
+                matches_apply_image(repo, tree, &images.paths)
+                    .map_err(|error| refused(&format!("apply check interrupted: {error}")))
             };
             // Files already applied before the stop: only their missing receipt is written,
             // before the automatic-plan refusal below, even for a retired automatic plan.
@@ -753,9 +746,7 @@ mod tests {
             .unwrap();
         let error = harness.apply_changes("task").unwrap_err();
         assert!(
-            error
-                .to_string()
-                .contains("inconsistent apply journal"),
+            error.to_string().contains("inconsistent apply journal"),
             "{error}"
         );
         assert_eq!(
@@ -802,9 +793,7 @@ mod tests {
                 .unwrap();
             let error = harness.apply_changes("task").unwrap_err();
             assert!(
-                error
-                    .to_string()
-                    .contains("inconsistent apply intent"),
+                error.to_string().contains("inconsistent apply intent"),
                 "{corruption}: {error}"
             );
             assert_eq!(
@@ -926,10 +915,7 @@ mod tests {
             .unwrap()
             .unwrap_err();
         worker.join().unwrap();
-        assert!(
-            error.to_string().contains("apply interrupted"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("apply interrupted"), "{error}");
         assert!(!harness.journal.task_events("task").unwrap().is_empty());
         assert_eq!(
             std::fs::read_to_string(repo.join("a.txt")).unwrap(),

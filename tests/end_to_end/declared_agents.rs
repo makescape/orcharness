@@ -220,10 +220,7 @@ fn a_declared_agent_runs_on_its_engine_read_only_with_its_skills_and_is_journale
     assert_eq!(journaled.len(), 1);
     // The task's engine (claude) cannot list its models: said once, at the load.
     let warnings = journaled[0]["warnings"].to_string();
-    assert!(
-        warnings.contains("claude catalog unreadable"),
-        "{warnings}"
-    );
+    assert!(warnings.contains("claude catalog unreadable"), "{warnings}");
 
     let delegate = json!({ "agents": [
         { "agent": "reviewer", "title": "Revue", "prompt": "Relis" },

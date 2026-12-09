@@ -567,7 +567,10 @@ fn read_file(path: &Path) -> Result<FileValues, FlagError> {
     let value: Value =
         serde_json::from_str(&text).map_err(|e| FlagError::File(path.into(), e.to_string()))?;
     let object = value.as_object().ok_or_else(|| {
-        FlagError::File(path.into(), "expected a JSON object { \"name\": true }".into())
+        FlagError::File(
+            path.into(),
+            "expected a JSON object { \"name\": true }".into(),
+        )
     })?;
     let mut values = Vec::new();
     let mut retired = Vec::new();
