@@ -23,13 +23,13 @@ const option = (name: string) => {
   const at = args.indexOf(name)
   if (at < 0) return undefined
   const value = args[at + 1]
-  if (!value) throw new Error(`${name} attend une valeur`)
+  if (!value) throw new Error(`${name} expects a value`)
   return value
 }
 
 function run(cmd: string[], env: Record<string, string> = {}, cwd = root): string {
   const result = Bun.spawnSync(cmd, { cwd, env: { ...process.env, ...env }, stdout: 'pipe', stderr: 'inherit' })
-  if (result.exitCode !== 0) throw new Error(`${cmd.join(' ')} a échoué (code ${result.exitCode})`)
+  if (result.exitCode !== 0) throw new Error(`${cmd.join(' ')} failed (code ${result.exitCode})`)
   return result.stdout.toString().trim()
 }
 
@@ -63,14 +63,14 @@ const [termorcharnessd] = executables
 
 const sdkDir = resolve(option('--sdk') ?? join(root, 'claude-sdk', 'dist'))
 const sdkManifest = JSON.parse(readFileSync(join(sdkDir, 'manifest.json'), 'utf8')) as { harnessVersion: string; target: string; executable: string; sha256: string; sdkVersion: string; protocolVersion?: number }
-if (sdkManifest.harnessVersion !== version) throw new Error(`le pont Claude SDK a été construit pour ${sdkManifest.harnessVersion}, pas ${version} : reconstruis-le (cd claude-sdk && bun run build)`)
-if (sdkManifest.target !== target) throw new Error(`le pont Claude SDK de ${sdkDir} vise ${sdkManifest.target}, pas ${target} : reconstruis-le (cd claude-sdk && bun run build)`)
+if (sdkManifest.harnessVersion !== version) throw new Error(`the Claude SDK bridge was built for ${sdkManifest.harnessVersion}, not ${version}: build it again (cd claude-sdk && bun run build)`)
+if (sdkManifest.target !== target) throw new Error(`the Claude SDK bridge in ${sdkDir} targets ${sdkManifest.target}, not ${target}: build it again (cd claude-sdk && bun run build)`)
 const sdk = join(sdkDir, sdkManifest.executable)
 // Never a bridge of another protocol than this harness's: the host would pass it over. The
 // metadata is read once and what is checked is what ships; the binary is checked as copied.
 const protocol = rustProtocol(readFileSync(join(root, 'crates/termorcharness-engine-claude/src/sdk.rs'), 'utf8'))
 const bridgeMetadata = join(sdkDir, METADATA)
-if (!existsSync(bridgeMetadata)) throw new Error(`${bridgeMetadata} absent : reconstruis le pont (cd claude-sdk && bun run build)`)
+if (!existsSync(bridgeMetadata)) throw new Error(`${bridgeMetadata} missing: build the bridge again (cd claude-sdk && bun run build)`)
 const sdkMetadata = checkBridge(JSON.parse(readFileSync(bridgeMetadata, 'utf8')), sdkManifest, protocol)
 
 const id = 'termorcharness'
@@ -92,7 +92,7 @@ for (const [source, path] of [[termorcharnessd, program], [sdk, `bin/termorcharn
   files[path] = { sha256: sha256(destination), executable: true }
 }
 const shippedBridge = files[`bin/termorcharness-claude-sdk${suffix}`].sha256
-if (shippedBridge !== sdkMetadata.sha256) throw new Error(`${sdk} ne correspond pas à son ${METADATA} ni à son manifest.json : reconstruis-le`)
+if (shippedBridge !== sdkMetadata.sha256) throw new Error(`${sdk} matches neither its ${METADATA} nor its manifest.json: build it again`)
 // Beside the bridge, as the host reads it (`sdk.rs`): the metadata checked above.
 {
   const destination = join(staging, 'bin', METADATA)
