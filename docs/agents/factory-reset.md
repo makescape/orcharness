@@ -53,7 +53,9 @@ their exact task IDs, ordered phases done and named leftovers.
 Malformed manifests, non-sibling quarantine destinations, invalid references and
 borrowed account ids are refused. Sibling `.reset.lock` and
 `.reset-host-<pid>.lock` files are coordination sentinels, contain no user data,
-and may remain after reset.
+and may remain after reset. A host start removes the `.reset-host-<pid>.lock` files
+no process holds whose pid names no running process (`remove_stale_host_locks`, 09/12/2026:
+one per start had piled up).
 
 Phases are persisted in this order:
 

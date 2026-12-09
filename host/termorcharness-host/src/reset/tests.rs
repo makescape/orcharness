@@ -636,6 +636,47 @@ fn a_second_real_reset_is_refused_while_the_first_is_logging_out() {
     });
 }
 
+/// 09/12/2026: every host start left `<data>.reset-host-<pid>.lock` beside the data folder and
+/// none was ever removed (60 beside termorcli's). A start now removes those of gone processes.
+#[test]
+fn a_host_start_removes_the_lock_files_of_processes_that_are_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let data = termorcharness_platform::canonicalize(root.path())
+        .unwrap()
+        .join("data");
+    let gone = || {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        child.id()
+    };
+    let lock = |pid: u32| fs::sibling(&data, &format!(".reset-host-{pid}.lock"));
+    let stale = lock(gone());
+    std::fs::write(&stale, "").unwrap();
+    // Kept: a running process's file, even unlocked, and a file someone holds.
+    let mut running = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let alive = lock(running.id());
+    std::fs::write(&alive, "").unwrap();
+    let held = lock(gone());
+    let holder = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&held)
+        .unwrap();
+    holder.try_lock().unwrap();
+
+    let host = HarnessHost::open(data.clone());
+    host.ready_ref().unwrap();
+    running.kill().unwrap();
+    running.wait().unwrap();
+    assert!(!stale.exists(), "the lock file of a gone process stayed");
+    assert!(alive.exists());
+    assert!(held.exists());
+    assert!(lock(std::process::id()).exists());
+}
+
 #[test]
 fn another_live_process_is_refused_before_a_manifest_or_cleanup_is_created() {
     let root = tempfile::tempdir().unwrap();
