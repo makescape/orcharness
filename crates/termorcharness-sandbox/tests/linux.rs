@@ -1115,6 +1115,102 @@ fn a_child_cannot_signal_the_harness() {
     assert!(!status.success());
 }
 
+/// A fake home under the temporary folder (a hidden root), with a project, the task's
+/// worktree beside it, and a secret store, a secret file and a store nested in a
+/// readable folder.
+struct FakeHome {
+    home: PathBuf,
+    worktree: PathBuf,
+}
+
+impl FakeHome {
+    /// Filled in the child's `HOME` (`testing::run_with_home`): only the user's home may
+    /// be read around the denied paths it holds.
+    fn new(home: PathBuf) -> Self {
+        let worktree = home.join("lab/task");
+        for folder in [
+            "lab/task",
+            "lab/other",
+            ".ssh",
+            ".config/gh",
+            ".config/tool",
+        ] {
+            std::fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        for (file, text) in [
+            ("lab/other/README.md", "other project"),
+            (".ssh/id_ed25519", "key"),
+            (".config/gh/hosts.yml", "token"),
+            (".config/tool/settings", "plain"),
+            (".netrc", "password"),
+        ] {
+            std::fs::write(home.join(file), text).unwrap();
+        }
+        FakeHome { home, worktree }
+    }
+
+    /// The kernel's profile with this home readable and its secrets denied.
+    fn profile(&self) -> SandboxProfile {
+        let mut profile = profile(&[&self.worktree], Services::None);
+        profile.readable = vec![self.home.clone()];
+        // As a task's kernel: the home is no denied root, its secret stores are.
+        profile.denied.retain(|root| root != &self.home);
+        profile
+            .denied
+            .extend([".ssh", ".config/gh", ".netrc"].map(|s| self.home.join(s)));
+        profile
+    }
+}
+
+#[test]
+fn a_readable_home_is_read_not_written_and_its_secret_stores_stay_unreadable() {
+    if !landlock_or_skip() || python().is_none() {
+        return;
+    }
+    let Some(home) = termorcharness_sandbox::testing::child_home() else {
+        let dir = tempfile::tempdir().unwrap();
+        let root = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        termorcharness_sandbox::testing::run_with_home(
+            "a_readable_home_is_read_not_written_and_its_secret_stores_stay_unreadable",
+            &root.join("home"),
+        );
+        return;
+    };
+    let fake = FakeHome::new(home);
+    let home = fake.home.display().to_string();
+    let code = format!(
+        "{TRY}h = {home:?}\n\
+         r = dict(\n\
+         home=sorted(os.listdir(h)),\n\
+         other=open(h + '/lab/other/README.md').read(),\n\
+         tool=open(h + '/.config/tool/settings').read(),\n\
+         write_other=attempt(lambda: open(h + '/lab/other/new.txt', 'w')),\n\
+         write_home=attempt(lambda: open(h + '/new.txt', 'w')),\n\
+         write_task=attempt(lambda: open('made.txt', 'w').write('ok')),\n\
+         ssh_list=os.listdir(h + '/.ssh'),\n\
+         ssh=attempt(lambda: open(h + '/.ssh/id_ed25519').read()),\n\
+         gh=attempt(lambda: open(h + '/.config/gh/hosts.yml').read()),\n\
+         netrc=attempt(lambda: open(h + '/.netrc').read()),\n\
+         )\n\
+         print(sorted(r.items()))",
+    );
+    let answer = run_python(&code, &fake.profile(), &fake.worktree);
+    // With namespaces a denied folder is an empty tmpfs: no name in it; the denied file
+    // is refused by Landlock.
+    assert_eq!(
+        answer,
+        "[('gh', 'ENOENT'), ('home', ['.config', '.netrc', '.ssh', 'lab']), \
+         ('netrc', 'EACCES'), ('other', 'other project'), ('ssh', 'ENOENT'), \
+         ('ssh_list', []), ('tool', 'plain'), ('write_home', 'EACCES'), \
+         ('write_other', 'EACCES'), ('write_task', 'ok')]"
+    );
+    assert!(!fake.home.join("lab/other/new.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(fake.worktree.join("made.txt")).unwrap(),
+        "ok"
+    );
+}
+
 /// A path given twice, or inside another one, under a hidden root (`/tmp`):
 /// bound back once, and the program still finds it.
 #[test]

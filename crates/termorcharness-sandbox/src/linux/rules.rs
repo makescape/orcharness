@@ -87,7 +87,15 @@ pub(crate) fn restrict(plan: &Plan) -> Result<(), String> {
     let mut grants: Vec<(PathBuf, landlock::BitFlags<AccessFs>)> = Vec::new();
     grants.extend(system_roots(&plan.denied).into_iter().map(|p| (p, read)));
     grants.extend(DEVICES.iter().map(|d| (PathBuf::from(d), device)));
-    grants.extend(plan.readable.iter().map(|p| (p.clone(), read)));
+    for root in &plan.readable {
+        let (on_the_way, around) = readable_around(root, &plan.denied);
+        grants.extend(
+            on_the_way
+                .into_iter()
+                .map(|p| (p, AccessFs::ReadDir.into())),
+        );
+        grants.extend(around.into_iter().map(|p| (p, read)));
+    }
     if !plan.landlock_only {
         grants.extend(plan.writable.iter().map(|p| (p.clone(), all)));
     }
@@ -326,11 +334,41 @@ fn around(
 pub(crate) fn system_roots(denied: &[PathBuf]) -> Vec<PathBuf> {
     let mut found = BTreeSet::new();
     let mut visited = BTreeSet::new();
-    walk(Path::new("/"), denied, &mut found, &mut visited);
+    walk(
+        Path::new("/"),
+        Path::new("/"),
+        denied,
+        &mut found,
+        &mut visited,
+    );
     found.into_iter().collect()
 }
 
+/// What a readable root grants: itself whole, or, when it holds denied paths (the
+/// user's home and the secret stores in it), the same walk as [`system_roots`] from it.
+/// Each of its folders on the way to a denied path is then only listable (the first
+/// list), its other entries readable whole (the second). Landlock's `ReadDir` covers
+/// what lies beneath too: the names in a denied folder can be listed, never read; with
+/// namespaces it is an empty tmpfs anyway (`ns::hide`). A folder reached through a link
+/// out of the root is walked but never made listable.
+pub(crate) fn readable_around(root: &Path, denied: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    if !denied.iter().any(|d| d.starts_with(root) && d != root) {
+        return (Vec::new(), vec![root.to_path_buf()]);
+    }
+    let mut found = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    walk(root, root, denied, &mut found, &mut visited);
+    let on_the_way = visited
+        .into_iter()
+        .filter(|p| p.starts_with(root))
+        .collect();
+    (on_the_way, found.into_iter().collect())
+}
+
+/// The walk from `origin`, granted already beneath the denied roots that hold it (a
+/// home under `/home`): those deny only what lies out of it, reached through a link.
 fn walk(
+    origin: &Path,
     dir: &Path,
     denied: &[PathBuf],
     found: &mut BTreeSet<PathBuf>,
@@ -346,12 +384,14 @@ fn walk(
         let Ok(path) = termorcharness_platform::canonicalize(entry.path()) else {
             continue;
         };
-        if denied.iter().any(|root| path.starts_with(root)) {
+        if denied.iter().any(|root| {
+            path.starts_with(root) && !(origin.starts_with(root) && path.starts_with(origin))
+        }) {
             continue;
         }
         if denied.iter().any(|root| root.starts_with(&path)) {
             if path.is_dir() {
-                walk(&path, denied, found, visited);
+                walk(origin, &path, denied, found, visited);
             }
             continue;
         }
@@ -390,6 +430,39 @@ mod tests {
         assert!(roots.contains(&root.join("run/lock")));
         assert!(!roots.iter().any(|p| p.ends_with("var-run")));
         assert!(roots.contains(&PathBuf::from("/proc")) || !Path::new("/proc").exists());
+    }
+
+    /// A home under a denied `/home` is granted around its secret store; a link out of it
+    /// reaches what the system grants, never another home.
+    #[test]
+    fn a_readable_home_is_granted_around_what_it_holds_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        let home = root.join("home/u");
+        for path in [
+            "home/u/.ssh",
+            "home/u/lab",
+            "home/u/.config/gh",
+            "home/v",
+            "usr",
+        ] {
+            std::fs::create_dir_all(root.join(path)).unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("home/v"), home.join("peek")).unwrap();
+        std::os::unix::fs::symlink(root.join("usr"), home.join("tools")).unwrap();
+        let denied = [
+            root.join("home"),
+            home.join(".ssh"),
+            home.join(".config/gh"),
+        ];
+        let (on_the_way, around) = readable_around(&home, &denied);
+        assert_eq!(on_the_way, [home.clone(), home.join(".config")]);
+        assert_eq!(around, [home.join("lab"), root.join("usr")]);
+        // Nothing denied in it: whole.
+        assert_eq!(
+            readable_around(&home.join("lab"), &denied),
+            (vec![], vec![home.join("lab")])
+        );
     }
 
     /// The paths [`writable_around`] grants read only, then whole, sorted, with

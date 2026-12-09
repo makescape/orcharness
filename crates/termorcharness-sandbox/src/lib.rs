@@ -636,15 +636,36 @@ pub fn refuse_around(root: &Path, denied: &[PathBuf]) -> Result<(), SandboxError
 /// [`container_read_only_command`]): a kernel, a sub-agent, a reviewer, an engine, its
 /// web search, an MCP server, whatever built it.
 pub fn check_profile(profile: &SandboxProfile) -> Result<(), SandboxError> {
-    let granted = profile
-        .writable
-        .iter()
-        .chain(&profile.writable_siblings)
-        .chain(&profile.readable);
     let own = required_roots()?;
-    for root in granted {
+    for root in profile.writable.iter().chain(&profile.writable_siblings) {
         refuse_around(root, &profile.denied)?;
         refuse_around(root, &own)?;
+    }
+    // The user's home alone may hold denied paths (its secret stores, termorcharness's
+    // data): Landlock grants it around them (`linux::rules::readable_around`). Any other
+    // readable root around a denied one stays a mistake, refused.
+    let home = cfg!(target_os = "linux")
+        .then(termorcharness_platform::home_dir)
+        .flatten()
+        .and_then(|home| resolve_existing(&home).ok());
+    for root in &profile.readable {
+        if home.is_some() && resolve_existing(root).ok() == home {
+            refuse_denied_root(root, &profile.denied)?;
+        } else {
+            refuse_around(root, &profile.denied)?;
+        }
+        refuse_around(root, &own)?;
+    }
+    Ok(())
+}
+
+/// Refuses `root` when it is one of `denied`, links resolved.
+fn refuse_denied_root(root: &Path, denied: &[PathBuf]) -> Result<(), SandboxError> {
+    let resolved = resolve_existing(root)?;
+    for held in denied {
+        if resolve_existing(held)? == resolved {
+            return refuse_around(root, std::slice::from_ref(held));
+        }
     }
     Ok(())
 }
