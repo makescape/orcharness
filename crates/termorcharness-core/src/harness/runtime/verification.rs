@@ -48,7 +48,7 @@ pub(super) fn validate_checks(checks: &[VerificationCheck]) -> Result<(), Engine
             .iter()
             .any(|c| c.name.trim().is_empty() || c.name.len() > 256 || c.code.len() > 32_000)
     {
-        return Err(EngineError("critères de vérification invalides".into()));
+        return Err(EngineError("invalid verification criteria".into()));
     }
     Ok(())
 }
@@ -61,9 +61,9 @@ fn parse_review(text: &str) -> Result<Review, EngineError> {
         .or_else(|| text.strip_prefix("```").and_then(|s| s.strip_suffix("```")))
         .unwrap_or(text);
     let review: Review = serde_json::from_str(text)
-        .map_err(|_| EngineError("rapport de vérification JSON invalide".into()))?;
+        .map_err(|_| EngineError("invalid JSON verification report".into()))?;
     if review.summary.len() > 16_000 {
-        return Err(EngineError("rapport de vérification trop long".into()));
+        return Err(EngineError("verification report too long".into()));
     }
     Ok(review)
 }

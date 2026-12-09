@@ -20,22 +20,22 @@ const STDERR_SETTLE: Duration = Duration::from_millis(200);
 #[derive(Debug, thiserror::Error)]
 pub enum StreamError {
     #[error(
-        "claude introuvable ou non exécutable ({0}) : installer Claude Code ou définir TERMORCHARNESS_CLAUDE"
+        "claude not found or not executable ({0}): install Claude Code or set TERMORCHARNESS_CLAUDE"
     )]
     Spawn(std::io::Error),
     #[error(
-        "pont Claude Agent SDK introuvable ou non exécutable ({0}) : réinstaller termorcharness ou définir \
-         TERMORCHARNESS_CLAUDE_SDK ; pour revenir à `claude -p`, désactiver le flag claude.sdk (claude.sdk=off){hint}",
+        "Claude Agent SDK bridge not found or not executable ({0}): reinstall termorcharness or set \
+         TERMORCHARNESS_CLAUDE_SDK; to go back to `claude -p`, turn off the claude.sdk flag (claude.sdk=off){hint}",
         hint = bridge_loader_hint(.0)
     )]
     SpawnBridge(std::io::Error),
-    #[error("Claude Code arrêté : {0}")]
+    #[error("Claude Code stopped: {0}")]
     Closed(String),
-    #[error("{what} : délai de {seconds} s dépassé")]
+    #[error("{what}: timed out after {seconds} s")]
     Timeout { what: String, seconds: u64 },
-    #[error("{what} : {message}")]
+    #[error("{what}: {message}")]
     Control { what: String, message: String },
-    #[error("écriture vers Claude Code : {0}")]
+    #[error("writing to Claude Code: {0}")]
     Write(std::io::Error),
     /// The wait was given up on: the running turn was stopped (`control_watched`).
     #[error("{0}")]
@@ -44,7 +44,7 @@ pub enum StreamError {
 
 fn bridge_loader_hint(error: &std::io::Error) -> &'static str {
     if cfg!(target_os = "linux") && error.kind() == std::io::ErrorKind::NotFound {
-        "; si le fichier existe, vérifier aussi son interpréteur ou son chargeur ELF et les bibliothèques requises"
+        "; if the file exists, also check its interpreter or ELF loader and the libraries it needs"
     } else {
         ""
     }
@@ -218,9 +218,9 @@ impl ClaudeProcess {
             loop {
                 line.clear();
                 let closed = match reader.by_ref().take(MAX_LINE as u64).read_line(&mut line) {
-                    Ok(0) => Some("fin de flux".to_owned()),
+                    Ok(0) => Some("end of stream".to_owned()),
                     Ok(_) if !line.ends_with('\n') && line.len() >= MAX_LINE => {
-                        Some("ligne de plus de 64 Mio".to_owned())
+                        Some("line longer than 64 MiB".to_owned())
                     }
                     Ok(_) if line.trim().is_empty() => None,
                     Ok(_) => match serde_json::from_str::<Value>(line.trim_end()) {
@@ -231,7 +231,7 @@ impl ClaudeProcess {
                             None
                         }
                         Err(_) => Some(format!(
-                            "ligne JSON invalide : {}",
+                            "invalid JSON line: {}",
                             line.chars().take(200).collect::<String>()
                         )),
                     },
@@ -405,7 +405,7 @@ impl ClaudeProcess {
             // SAFETY: as above; the flags read before are put back.
             unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
             if !matches!(sent, Ok(true)) && written > 0 {
-                self.closed = Some("écriture vers Claude Code interrompue".into());
+                self.closed = Some("writing to Claude Code cut off".into());
             }
             sent
         }
@@ -455,7 +455,7 @@ impl ClaudeProcess {
     ) -> Result<Value, StreamError> {
         self.next_id += 1;
         let id = format!("termorcharness-{}", self.next_id);
-        let what = request["subtype"].as_str().unwrap_or("contrôle").to_owned();
+        let what = request["subtype"].as_str().unwrap_or("control").to_owned();
         let deadline = Instant::now() + timeout;
         let message = json!({ "type": "control_request", "request_id": id, "request": request });
         if !self.send_until(&message, deadline)? {
@@ -482,7 +482,7 @@ impl ClaudeProcess {
                 }
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err(self.closed_error("lecteur arrêté"))
+                    return Err(self.closed_error("reader stopped"))
                 }
             };
             if message["type"] == "control_response" && message["response"]["request_id"] == id {
@@ -494,7 +494,7 @@ impl ClaudeProcess {
                     what,
                     message: response["error"]
                         .as_str()
-                        .unwrap_or("erreur sans message")
+                        .unwrap_or("error without a message")
                         .to_owned(),
                 });
             }
@@ -520,7 +520,7 @@ impl ClaudeProcess {
                 Err(self.closed_error(&reason))
             }
             Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => Err(self.closed_error("lecteur arrêté")),
+            Err(RecvTimeoutError::Disconnected) => Err(self.closed_error("reader stopped")),
         }
     }
 
@@ -710,7 +710,7 @@ mod tests {
             Err(StreamError::SpawnBridge(error)) => StreamError::SpawnBridge(error),
             _ => panic!("expected a bridge spawn error"),
         };
-        assert!(error.to_string().contains("chargeur ELF"));
+        assert!(error.to_string().contains("ELF loader"));
 
         let mut missing = Command::new(dir.path().join("missing"));
         missing.env("TERMORCHARNESS_SDK_BRIDGE", "1");

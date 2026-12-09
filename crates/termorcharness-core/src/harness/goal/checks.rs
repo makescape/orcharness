@@ -21,7 +21,7 @@ impl Harness {
                 None,
                 &goal.id,
                 GoalStatus::Completed,
-                Some("terminé, sans vérification déclarée"),
+                Some("done, no check declared"),
                 json!({}),
             )?;
             return Ok(GoalStep::Idle);
@@ -30,7 +30,7 @@ impl Harness {
         let tree = task
             .worktree
             .snapshot(&task.scratch.join("goal.index"))
-            .map_err(|e| HarnessError::Goal(format!("état du worktree illisible : {e}")))?;
+            .map_err(|e| HarnessError::Goal(format!("unreadable worktree state: {e}")))?;
         if goal.last_failed_tree.as_deref() == Some(tree.as_str()) {
             self.record(
                 &task.id,
@@ -45,7 +45,7 @@ impl Harness {
                     None,
                     &goal.id,
                     GoalStatus::Blocked,
-                    Some("vérifications en échec et worktree inchangé, trois fois de suite"),
+                    Some("checks failing and worktree unchanged, three times in a row"),
                     json!({}),
                 )?;
                 return Ok(GoalStep::Idle);
@@ -63,7 +63,7 @@ impl Harness {
                 None,
                 &goal.id,
                 GoalStatus::Error,
-                Some("vérifications impossibles : pas de commandes en arrière-plan sur cette machine"),
+                Some("cannot run the checks: no background commands on this machine"),
                 json!({}),
             )?;
             return Ok(GoalStep::Idle);
@@ -108,7 +108,7 @@ impl Harness {
                 None,
                 &goal.id,
                 GoalStatus::Completed,
-                Some("vérifications réussies"),
+                Some("checks passed"),
                 json!({}),
             )?;
             return Ok(GoalStep::Idle);

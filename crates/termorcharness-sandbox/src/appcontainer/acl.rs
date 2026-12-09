@@ -132,7 +132,7 @@ pub(crate) fn capability(name: &str) -> io::Result<String> {
         let text = if sid_count > 0 {
             LocalSid(*sids).text()
         } else {
-            Err(io::Error::other("capacité sans SID"))
+            Err(io::Error::other("capability without a SID"))
         };
         for i in 1..sid_count as usize {
             LocalFree(*sids.add(i) as HLOCAL);
@@ -359,7 +359,7 @@ unsafe fn rewrite(
 ) -> io::Result<()> {
     if dacl.is_null() {
         // No DACL is everyone's full access: nothing to take back from.
-        return Err(io::Error::other("DACL absente"));
+        return Err(io::Error::other("no DACL"));
     }
     let all = entries(dacl);
     let of_sid = |ace: &Ace| ace.grant.is_some_and(|(_, of)| EqualSid(of, sid) != 0);
@@ -392,8 +392,8 @@ unsafe fn rewrite(
             .map(|ace| (*ace.header).AceSize as usize)
             .sum::<usize>()
         + wanted.len() * added;
-    let size = u16::try_from(size.next_multiple_of(4))
-        .map_err(|_| io::Error::other("DACL trop longue"))?;
+    let size =
+        u16::try_from(size.next_multiple_of(4)).map_err(|_| io::Error::other("DACL too long"))?;
     // DWORD-aligned, as an ACL and its entries must be.
     let mut buffer = vec![0u32; size as usize / 4];
     let acl = buffer.as_mut_ptr() as *mut ACL;

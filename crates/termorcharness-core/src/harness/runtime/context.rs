@@ -38,7 +38,7 @@ pub(super) fn delete_cache(data: &Path, task_id: &str, cache: &Cache) -> std::io
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        return Err(std::io::Error::other("chemin de cache natif invalide"));
+        return Err(std::io::Error::other("invalid native cache path"));
     }
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -65,9 +65,7 @@ pub(super) fn delete_cache(data: &Path, task_id: &str, cache: &Cache) -> std::io
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() || b == b'-')
         {
-            return Err(std::io::Error::other(
-                "identifiant de cache Claude invalide",
-            ));
+            return Err(std::io::Error::other("invalid Claude cache id"));
         }
         for entry in std::fs::read_dir(path)? {
             let entry = entry?;
@@ -85,7 +83,7 @@ pub(super) fn delete_cache(data: &Path, task_id: &str, cache: &Cache) -> std::io
                     Err(e) => return Err(e),
                 };
                 if m.file_type().is_symlink() || directory != m.is_dir() {
-                    return Err(std::io::Error::other("cache Claude de type inattendu"));
+                    return Err(std::io::Error::other("Claude cache of an unexpected type"));
                 }
                 if directory {
                     std::fs::remove_dir_all(owned)?;
@@ -106,7 +104,7 @@ pub(super) fn delete_cache(data: &Path, task_id: &str, cache: &Cache) -> std::io
         });
     if metadata.file_type().is_symlink() || !root_ok || (!directory && !file) {
         return Err(std::io::Error::other(
-            "cache natif non reconnu : suppression refusée",
+            "native cache not recognized: deletion refused",
         ));
     }
     if directory {
@@ -147,7 +145,7 @@ pub(super) fn changes_history(kind: &str) -> bool {
 pub(super) fn save(path: &Path, state: &Saved) -> std::io::Result<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| std::io::Error::other("contexte sans dossier"))?;
+        .ok_or_else(|| std::io::Error::other("context without a folder"))?;
     termorcharness_platform::private_dir(parent)?;
     let tmp = path.with_extension(format!(
         "part-{}-{}",
@@ -181,7 +179,7 @@ pub(super) fn load(path: &Path) -> std::io::Result<Option<Saved>> {
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
             {
-                return Err(std::io::Error::other("état de session native invalide"));
+                return Err(std::io::Error::other("invalid native session state"));
             }
             Ok(Some(state))
         }

@@ -295,7 +295,7 @@ impl TurnHandler<'_> {
     fn held_write(&self, params: &Value) -> Option<String> {
         let path = params.get("path").and_then(Value::as_str)?;
         crate::permissions::starts_with_any(path, self.held).then(|| {
-            format!("{path} : dépôt git d'une autre session, que celle-ci ne peut pas écrire")
+            format!("{path}: git repository of another session, which this one cannot write")
         })
     }
 
@@ -882,17 +882,37 @@ impl TurnHandler<'_> {
             name: method.into(),
             input: seen,
         };
-        let authorized = if method == "command.once"
+        let unshowable = method == "command.once"
             && (crate::taint::value_holds_secret(&request.input)
                 || !self
                     .secrets
                     .values()
                     .find_in_value(&request.input)
-                    .is_empty())
-        {
+                    .is_empty());
+        // The user's `PreToolUse` guards see a host command as Claude Code's `Bash`; one with
+        // a secret never reaches them, it is refused before.
+        let guarded = match method == "command.once" && !unshowable {
+            true => match self.harness.guard_tool(
+                &self.task_id,
+                self.turn,
+                &self.worktree,
+                &request,
+                None,
+            ) {
+                Ok(guarded) => guarded,
+                Err(error) => {
+                    self.failure = Some(error);
+                    return Err("journal unavailable: call refused".into());
+                }
+            },
+            false => None,
+        };
+        let authorized = if unshowable {
             Ok(Decision::Deny {
                 reason: "a host command must be displayable without redaction".into(),
             })
+        } else if let Some(refusal) = guarded {
+            Ok(refusal)
         } else if method == "rlm.job_start" {
             self.harness.authorize_grouped(
                 &self.task_id,

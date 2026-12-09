@@ -8,7 +8,7 @@ use termorcharness::harness::{KernelPython, PythonEnvOutcome};
 fn show(python: &KernelPython) {
     let source = serde_json::json!(python.source);
     println!(
-        "Kernel   : {} ({}{})",
+        "Kernel:    {} ({}{})",
         python.path.display(),
         source.as_str().unwrap_or("?"),
         python
@@ -17,17 +17,17 @@ fn show(python: &KernelPython) {
             .map_or(String::new(), |v| format!(", Python {v}"))
     );
     match &python.env {
-        Some(env) => println!("Paquets  : {}", paint(GREEN, &env.packages_phrase())),
+        Some(env) => println!("Packages:  {}", paint(GREEN, &env.packages_phrase())),
         None => println!(
             "{}",
             paint(
                 DIM,
-                "Paquets  : ceux de cet interpréteur, sans promesse au modèle"
+                "Packages:  this interpreter's, with no promise to the model"
             )
         ),
     }
     if let Some(note) = python.note() {
-        println!("{}", paint(DIM, &format!("Au modèle : {note}")));
+        println!("{}", paint(DIM, &format!("To the model: {note}")));
     }
 }
 
@@ -44,29 +44,29 @@ pub fn prepare(options: &Options) -> Result<(), String> {
         "{}",
         paint(
             DIM,
-            "Environnement Python du kernel : vérifié, ou préparé depuis pypi.org (paquets épinglés par sha256)…"
+            "Kernel Python environment: checked, or prepared from pypi.org (packages pinned by sha256)..."
         )
     );
     match harness.prepare_python_env().map_err(|e| e.to_string())? {
         PythonEnvOutcome::Ready(prepared) => {
             match (prepared.installed, &prepared.replaced) {
                 (true, Some(reason)) => println!(
-                    "Refait en {} s ({reason}) : {}",
+                    "Rebuilt in {} s ({reason}): {}",
                     prepared.duration.as_secs(),
                     prepared.env.dir.display()
                 ),
                 (true, None) => println!(
-                    "Préparé en {} s : {}",
+                    "Prepared in {} s: {}",
                     prepared.duration.as_secs(),
                     prepared.env.dir.display()
                 ),
-                (false, _) => println!("Déjà prêt : {}", prepared.env.dir.display()),
+                (false, _) => println!("Already ready: {}", prepared.env.dir.display()),
             }
             if let Some(fonts) = prepared.fonts.journal() {
-                println!("{}", paint(DIM, &format!("Cache de polices : {fonts}")));
+                println!("{}", paint(DIM, &format!("Font cache: {fonts}")));
             }
         }
-        PythonEnvOutcome::Skipped(reason) => println!("Rien à préparer : {reason}"),
+        PythonEnvOutcome::Skipped(reason) => println!("Nothing to prepare: {reason}"),
     }
     show(&harness.kernel_python().map_err(|e| e.to_string())?);
     Ok(())

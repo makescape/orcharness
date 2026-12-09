@@ -22,7 +22,7 @@ fn require_broker(flags: &Flags) -> Result<(), String> {
     }
     let name = Flag::SecretsBroker.name();
     Err(format!(
-        "le courtier de secrets est expérimental et coupé sur cette machine : active le flag {name} \
+        "the secret broker is experimental and off on this machine: turn on the flag {name} \
          (termorcharness flags set {name} on)"
     ))
 }
@@ -36,14 +36,14 @@ pub fn set(options: &Options, name: &str) -> Result<(), String> {
     let stdin = std::io::stdin();
     let value = if stdin.is_terminal() {
         prompt_hidden(&format!(
-            "Valeur de l’identité {name} (rien ne s’affiche) : "
+            "Value of the identity {name} (nothing is shown): "
         ))?
     } else {
         read_value(&mut stdin.lock())?
     };
     secret_identities::store(&data, &vault, name, &value)?;
     println!(
-        "{} identité {name} : valeur enregistrée ({})",
+        "{} identity {name}: value stored ({})",
         paint(GREEN, "✓"),
         backend(&vault)
     );
@@ -54,8 +54,8 @@ pub fn remove(options: &Options, name: &str) -> Result<(), String> {
     require_broker(&options.flags()?)?;
     let vault = Vault::for_machine(&options.data_dir());
     match secret_identities::remove(&vault, name)? {
-        true => println!("{} identité {name} : valeur retirée", paint(GREEN, "✓")),
-        false => println!("identité {name} : aucune valeur enregistrée"),
+        true => println!("{} identity {name}: value removed", paint(GREEN, "✓")),
+        false => println!("identity {name}: no value stored"),
     }
     Ok(())
 }
@@ -69,7 +69,7 @@ pub fn list(options: &Options) -> Result<(), String> {
         paint(
             DIM,
             &format!(
-                "Fichier : {} · coffre : {}",
+                "File: {} · vault: {}",
                 data.join(termorcharness_core::harness::SECRET_IDENTITIES_FILE)
                     .display(),
                 backend(&vault)
@@ -78,9 +78,9 @@ pub fn list(options: &Options) -> Result<(), String> {
     );
     for identity in secret_identities::list(&data, &vault)? {
         let state = match &identity.stored {
-            Ok(true) => paint(GREEN, "valeur enregistrée"),
-            Ok(false) => paint(DIM, "sans valeur"),
-            Err(error) => format!("coffre illisible : {error}"),
+            Ok(true) => paint(GREEN, "value stored"),
+            Ok(false) => paint(DIM, "no value"),
+            Err(error) => format!("vault unreadable: {error}"),
         };
         println!("{}  {}  {state}", identity.name, identity.hosts.join(", "));
     }
@@ -89,8 +89,8 @@ pub fn list(options: &Options) -> Result<(), String> {
 
 fn backend(vault: &Vault) -> &'static str {
     match vault.backend() {
-        termorcharness_host::providers::vault::Backend::Keychain => "trousseau de session",
-        termorcharness_host::providers::vault::Backend::File => "fichiers privés, non chiffrés",
+        termorcharness_host::providers::vault::Backend::Keychain => "session keychain",
+        termorcharness_host::providers::vault::Backend::File => "private files, not encrypted",
     }
 }
 
@@ -100,11 +100,11 @@ fn read_value(input: &mut impl Read) -> Result<SecretValue, String> {
     input
         .take(MAX_INPUT + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("entrée illisible : {e}"))?;
+        .map_err(|e| format!("unreadable input: {e}"))?;
     if bytes.len() as u64 > MAX_INPUT {
-        return Err("valeur de plus de 16 Kio sur l’entrée".into());
+        return Err("value of more than 16 KiB on the input".into());
     }
-    let mut text = String::from_utf8(bytes).map_err(|_| "valeur qui n’est pas de l’UTF-8")?;
+    let mut text = String::from_utf8(bytes).map_err(|_| "value that is not UTF-8")?;
     for end in ["\r\n", "\n"] {
         if let Some(stripped) = text.strip_suffix(end) {
             text.truncate(stripped.len());
@@ -112,7 +112,7 @@ fn read_value(input: &mut impl Read) -> Result<SecretValue, String> {
         }
     }
     if text.is_empty() {
-        return Err("aucune valeur sur l’entrée".into());
+        return Err("no value on the input".into());
     }
     Ok(SecretValue::new(text))
 }
@@ -127,7 +127,7 @@ fn prompt_hidden(prompt: &str) -> Result<SecretValue, String> {
     // SAFETY: `termios` is plain data filled by `tcgetattr` on a valid descriptor.
     let mut saved: libc::termios = unsafe { std::mem::zeroed() };
     if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
-        return Err("terminal illisible : passe la valeur sur l’entrée standard".into());
+        return Err("unreadable terminal: pass the value on standard input".into());
     }
     let mut quiet = saved;
     quiet.c_lflag &= !libc::ECHO;
@@ -135,15 +135,13 @@ fn prompt_hidden(prompt: &str) -> Result<SecretValue, String> {
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
     if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) } != 0 {
-        return Err(
-            "écho du terminal impossible à couper : passe la valeur sur l’entrée standard".into(),
-        );
+        return Err("cannot turn the terminal's echo off: pass the value on standard input".into());
     }
     let mut line = String::new();
     let read = stdin.lock().read_line(&mut line);
     // SAFETY: restores the attributes read above on the same descriptor.
     unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
-    read.map_err(|e| format!("saisie illisible : {e}"))?;
+    read.map_err(|e| format!("unreadable typing: {e}"))?;
     let value = read_value(&mut line.as_bytes())?;
     line.replace_range(.., &"\0".repeat(line.len()));
     Ok(value)
@@ -151,7 +149,7 @@ fn prompt_hidden(prompt: &str) -> Result<SecretValue, String> {
 
 #[cfg(not(unix))]
 fn prompt_hidden(_: &str) -> Result<SecretValue, String> {
-    Err("saisie masquée indisponible ici : passe la valeur sur l’entrée standard (ex. Get-Content fichier | termorcharness secret set <nom>)".into())
+    Err("masked typing unavailable here: pass the value on standard input (e.g. Get-Content file | termorcharness secret set <name>)".into())
 }
 
 #[cfg(test)]
@@ -175,10 +173,10 @@ mod tests {
         assert_eq!(read(b"tok-12345678").unwrap(), "tok-12345678");
         // Kept as given: the vault and `store` refuse what is wrong, never retouched here.
         assert_eq!(read(b"two\nlines\n").unwrap(), "two\nlines");
-        assert!(read(b"").unwrap_err().contains("aucune valeur"));
-        assert!(read(b"\n").unwrap_err().contains("aucune valeur"));
+        assert!(read(b"").unwrap_err().contains("no value"));
+        assert!(read(b"\n").unwrap_err().contains("no value"));
         assert!(read(&[0xff, 0xfe]).unwrap_err().contains("UTF-8"));
         let big = vec![b'a'; (MAX_INPUT + 1) as usize];
-        assert!(read(&big).unwrap_err().contains("16 Kio"));
+        assert!(read(&big).unwrap_err().contains("16 KiB"));
     }
 }

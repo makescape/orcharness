@@ -40,14 +40,14 @@ impl Tls {
         for root in roots {
             store
                 .add(root)
-                .map_err(|e| format!("racine TLS refusée : {e}"))?;
+                .map_err(|e| format!("TLS root refused: {e}"))?;
         }
         let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(store), provider())
             .build()
-            .map_err(|e| format!("vérificateur TLS : {e}"))?;
+            .map_err(|e| format!("TLS verifier: {e}"))?;
         let config = ClientConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
-            .map_err(|e| format!("TLS : {e}"))?
+            .map_err(|e| format!("TLS: {e}"))?
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
@@ -63,7 +63,7 @@ impl Tls {
                     let config = ClientConfig::builder_with_provider(provider())
                         .with_safe_default_protocol_versions()
                         .and_then(|builder| builder.with_platform_verifier())
-                        .map_err(|e| format!("certificats du système : {e}"))?
+                        .map_err(|e| format!("system certificates: {e}"))?
                         .with_no_client_auth();
                     Ok(finish(config))
                 })
@@ -80,7 +80,7 @@ impl Tls {
     ) -> io::Result<StreamOwned<ClientConnection, TcpStream>> {
         let config = self.config().map_err(io::Error::other)?;
         let name = ServerName::try_from(host.to_string())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{host} : {e}")))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{host}: {e}")))?;
         let connection = ClientConnection::new(config, name).map_err(io::Error::other)?;
         Ok(StreamOwned::new(connection, socket))
     }

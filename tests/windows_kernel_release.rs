@@ -22,7 +22,7 @@ fn profiles() -> HashSet<PathBuf> {
 #[test]
 fn a_clean_shutdown_releases_the_appcontainer_profile() {
     let Some(python) = kernel::find_python() else {
-        eprintln!("ignoré : aucun Python 3 trouvé");
+        eprintln!("skipped: no Python 3 found");
         return;
     };
     use termorcharness::sandbox::testing;
@@ -61,12 +61,12 @@ fn a_clean_shutdown_releases_the_appcontainer_profile() {
     let before = profiles();
     kernel.ensure_started().unwrap().unwrap();
     let created: Vec<PathBuf> = profiles().difference(&before).cloned().collect();
-    assert!(!created.is_empty(), "le profil du kernel n'a pas été créé");
+    assert!(!created.is_empty(), "the kernel's profile was not created");
 
     kernel.shutdown();
     let left = profiles();
     assert!(
         created.iter().all(|path| !left.contains(path)),
-        "profil encore présent : {created:?}"
+        "profile still there: {created:?}"
     );
 }

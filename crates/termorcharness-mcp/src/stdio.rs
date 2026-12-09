@@ -50,13 +50,13 @@ impl StdioServer {
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         let mut child = command
             .spawn()
-            .map_err(|e| Failure::Launch(format!("lancement impossible : {e}")))?;
+            .map_err(|e| Failure::Launch(format!("cannot launch: {e}")))?;
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(Failure::Launch("tubes du process absents".into()));
+            return Err(Failure::Launch("process pipes missing".into()));
         };
         let (tx, inbox) = mpsc::channel();
         std::thread::spawn(move || {
@@ -131,8 +131,8 @@ impl StdioServer {
             }
         }
         let mut message = match &status {
-            Some(status) => format!("le serveur stdio s'est arrêté ({status})"),
-            None => format!("le serveur stdio ne répond plus : {what}"),
+            Some(status) => format!("the stdio server stopped ({status})"),
+            None => format!("the stdio server no longer answers: {what}"),
         };
         let tail: Vec<u8> = {
             let tail = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
@@ -140,7 +140,7 @@ impl StdioServer {
         };
         let tail = String::from_utf8_lossy(&tail);
         if !tail.trim().is_empty() {
-            message.push_str(&format!(" ; stderr : {}", tail.trim()));
+            message.push_str(&format!("; stderr: {}", tail.trim()));
         }
         match (status, late) {
             (None, true) => Failure::Timeout(message),
@@ -189,10 +189,10 @@ fn write_line(
     writer
         .as_ref()
         .and_then(|writer| writer.send((line, written)).ok())
-        .ok_or_else(|| transport("entrée du serveur fermée"))?;
+        .ok_or_else(|| transport("server input closed"))?;
     match wait.next(&done)? {
         Some(result) => result.map_err(transport),
-        None => Err(transport("entrée du serveur fermée")),
+        None => Err(transport("server input closed")),
     }
 }
 

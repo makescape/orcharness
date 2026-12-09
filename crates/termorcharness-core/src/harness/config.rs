@@ -20,7 +20,7 @@ pub enum HarnessError {
     Kernel(#[from] KernelError),
     #[error(transparent)]
     Engine(#[from] EngineError),
-    #[error("la tâche {0} existe déjà")]
+    #[error("task {0} already exists")]
     TaskExists(String),
     #[error("{0}")]
     Toolchain(String),
@@ -28,65 +28,65 @@ pub enum HarnessError {
     /// checkpoint, what to do.
     #[error("{}", step_limit_message(*.0, *.1))]
     StepLimit(usize, LimitCheckpoint),
-    #[error("Le modèle a terminé sans envoyer sa réponse finale avec termorcharness.say().")]
+    #[error("The model finished without sending its final answer with termorcharness.say().")]
     MissingFinalMessage,
-    #[error("budget épuisé : {0}")]
+    #[error("budget spent: {0}")]
     Budget(String),
     #[error("{0}")]
     InvalidBudget(String),
-    #[error("tour interrompu en file d'attente : aucune place libre pour le moteur {0}")]
+    #[error("turn interrupted while queued: no free slot for engine {0}")]
     Queued(String),
-    #[error("tour arrêté avant sa fin : {0}")]
+    #[error("turn stopped before its end: {0}")]
     Stopped(String),
-    #[error("--in-place ne sert que dans un conteneur dédié (TERMORCHARNESS_SANDBOX=container, binaire de banc compilé avec --features tbench) : ailleurs, la tâche changerait le dépôt sans revue")]
+    #[error("--in-place only works in a dedicated container (TERMORCHARNESS_SANDBOX=container, bench binary built with --features tbench): elsewhere, the task would change the repository without review")]
     InPlace,
-    #[error("{0} est le worktree d'une session : ouvre son projet")]
+    #[error("{0} is the worktree of a session: open its project")]
     TaskWorktree(std::path::PathBuf),
-    #[error("{0} : une session y a travaillé sur place, son dépôt git n'est pas repris")]
+    #[error("{0}: a session worked in place there, its git repository is not taken up")]
     WorkedInPlace(std::path::PathBuf),
-    #[error("la configuration git de {1} inclut {0}, qu'une session confinée dans ce dossier pourrait écrire (fichier absent, atteint par un lien du dossier, ou configuration illisible), et git l'exécuterait pour une autre session. Crée ce fichier, retire l'inclusion, ou ouvre la session en accès complet")]
+    #[error("the git configuration of {1} includes {0}, which a session confined to this folder could write (file missing, reached through a link of the folder, or unreadable configuration), and git would run it for another session. Create this file, remove the include, or open the session with full access")]
     UnholdableInclude(std::path::PathBuf, std::path::PathBuf),
-    #[error("tâche non rouverte : {0}")]
+    #[error("task not reopened: {0}")]
     Reopen(String),
     /// The project's folder, or the worktree of the task, deleted or moved
-    /// since the task began: said as such, never as git's « cannot change to ».
-    #[error("{} : la session ne peut plus continuer, ses messages restent lisibles", super::placement::missing(.0))]
+    /// since the task began: said as such, never as git's "cannot change to".
+    #[error("{}: the session cannot go on, its messages stay readable", super::placement::missing(.0))]
     FolderGone(std::path::PathBuf),
-    #[error("changements non appliqués : {0}")]
+    #[error("changes not applied: {0}")]
     Apply(String),
-    #[error("plan : {0}")]
+    #[error("plan: {0}")]
     Plan(String),
-    #[error("messagerie : {0}")]
+    #[error("mail: {0}")]
     Mail(String),
-    #[error("objectif : {0}")]
+    #[error("goal: {0}")]
     Goal(String),
-    #[error("publication refusée : {0}")]
+    #[error("publish refused: {0}")]
     Publish(String),
-    #[error("le tour {0} de cette tâche n'est pas fini (ou termorcharness s'est arrêté pendant ce tour : rouvre la session d'abord) : rien n'est fait pendant un tour")]
+    #[error("turn {0} of this task is not finished (or termorcharness stopped during that turn: reopen the session first): nothing is done during a turn")]
     TurnRunning(u32),
     #[error("{0}")]
     UnknownCheckpoint(String),
-    #[error("retour au checkpoint impossible : {0}")]
+    #[error("cannot go back to the checkpoint: {0}")]
     Restore(String),
-    #[error("fork impossible : {0}")]
+    #[error("cannot fork: {0}")]
     Fork(String),
     #[error("{0}")]
     SessionMetadata(String),
-    #[error("reprise sur le projet impossible : {0}")]
+    #[error("cannot replay on the project: {0}")]
     Rebase(String),
     #[error(transparent)]
     Rules(#[from] super::rules::RulesError),
-    #[error("confiance du projet : {0}")]
+    #[error("project trust: {0}")]
     Trust(String),
-    #[error("serveurs MCP : {0}")]
+    #[error("MCP servers: {0}")]
     Mcp(String),
-    #[error("système d’orchestration : {0}")]
+    #[error("orchestration system: {0}")]
     System(String),
-    #[error("environnement Python du kernel : {0}")]
+    #[error("kernel Python environment: {0}")]
     PythonEnv(String),
     #[error(transparent)]
     Transcript(#[from] termorcharness_store::transcript::TranscriptError),
-    #[error("dossier de données : {0}")]
+    #[error("data folder: {0}")]
     Io(#[from] std::io::Error),
 }
 
@@ -217,19 +217,19 @@ fn step_limit_message(max: usize, checkpoint: LimitCheckpoint) -> String {
         LimitCheckpoint::Pending => "",
         LimitCheckpoint::Created {
             jobs_running: false,
-        } => " Les fichiers écrits jusque-là sont dans le checkpoint du tour.",
+        } => " The files written so far are in the turn's checkpoint.",
         LimitCheckpoint::Created { jobs_running: true } => {
-            " Checkpoint du tour fait, mais une commande de fond tournait encore : ce qu'elle écrit ensuite n'y est pas."
+            " Turn checkpoint made, but a background command was still running: what it writes next is not in it."
         }
         LimitCheckpoint::Unconfirmed => {
-            " Aucun checkpoint : l'arrêt des outils du moteur n'est pas confirmé, des fichiers peuvent encore changer."
+            " No checkpoint: the stop of the engine's tools is not confirmed, files may still change."
         }
         LimitCheckpoint::Failed => {
-            " Le checkpoint du tour a échoué : les fichiers restent dans le worktree, sans checkpoint."
+            " The turn checkpoint failed: the files stay in the worktree, without a checkpoint."
         }
     };
     format!(
-        "Tour arrêté : le modèle a atteint la limite de {max} appels d'outil dans un tour.{kept} Envoie un message pour qu'il continue."
+        "Turn stopped: the model reached the limit of {max} tool calls in a turn.{kept} Send a message for it to go on."
     )
 }
 
@@ -261,12 +261,9 @@ impl HarnessError {
 /// data directory, nor sits in a known secret store.
 pub fn toolchain(dir: &Path, data_dir: &Path) -> Result<PathBuf, String> {
     let resolved = termorcharness_platform::canonicalize(dir)
-        .map_err(|e| format!("chaîne d'outils {} : {e}", dir.display()))?;
+        .map_err(|e| format!("toolchain {}: {e}", dir.display()))?;
     if !resolved.is_dir() {
-        return Err(format!(
-            "chaîne d'outils {} : pas un dossier",
-            resolved.display()
-        ));
+        return Err(format!("toolchain {}: not a folder", resolved.display()));
     }
     let home = termorcharness_platform::home_dir()
         .and_then(|h| termorcharness_platform::canonicalize(&h).ok());
@@ -283,7 +280,7 @@ pub fn toolchain(dir: &Path, data_dir: &Path) -> Result<PathBuf, String> {
     });
     if too_wide || secret {
         return Err(format!(
-            "chaîne d'outils {} refusée : elle ouvrirait au kernel le dossier personnel, les données de termorcharness ou un magasin de secrets",
+            "toolchain {} refused: it would open the home folder, termorcharness's data or a secret store to the kernel",
             resolved.display()
         ));
     }
@@ -367,7 +364,7 @@ mod tests {
             dir.path().to_path_buf(),
         ] {
             let error = toolchain(&refused, &data).unwrap_err();
-            assert!(error.contains("refusée"), "{} : {error}", refused.display());
+            assert!(error.contains("refused"), "{}: {error}", refused.display());
         }
         assert!(toolchain(&dir.path().join("absent"), &data).is_err());
     }

@@ -409,7 +409,7 @@ esac
             .unwrap()
             .unwrap_err()
             .to_string()
-            .contains("interrompue"));
+            .contains("interrupted"));
         let (installer, descendant) = pids.trim().split_once('\n').unwrap();
         let pid = installer.parse::<libc::pid_t>().unwrap();
         // SAFETY: signal zero checks whether the fake installer's PID exists.

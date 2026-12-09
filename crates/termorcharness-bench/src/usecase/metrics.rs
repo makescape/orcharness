@@ -397,7 +397,7 @@ impl Metrics {
 }
 
 pub(super) fn percent(rate: Option<f64>) -> String {
-    rate.map_or("—".into(), |r| format!("{:.0} %", r * 100.0))
+    rate.map_or("—".into(), |r| format!("{:.0}%", r * 100.0))
 }
 
 /// A compaction the engine reported, in the task's own session or nested in an auxiliary
@@ -413,7 +413,7 @@ fn engine_compaction(e: &Event) -> bool {
 /// One decimal, rounded down: 99.96 % must not read as 100 %.
 pub(super) fn percent_tenth(rate: Option<f64>) -> String {
     rate.map_or("—".into(), |r| {
-        format!("{:.1} %", (r * 1000.0).floor() / 10.0).replace('.', ",")
+        format!("{:.1}%", (r * 1000.0).floor() / 10.0)
     })
 }
 

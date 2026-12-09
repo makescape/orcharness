@@ -188,7 +188,7 @@ impl SecretEnv {
                 || !allowed.contains(&name.as_str())
                 || !passes(name.as_ref(), value.expose().as_ref())
             {
-                return Err(format!("variable {name} refusée pour ce moteur"));
+                return Err(format!("variable {name} refused for this engine"));
             }
         }
         for (name, value) in &self.0 {

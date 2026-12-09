@@ -55,23 +55,23 @@ const lock = (data: string) => { unlock = lockCampaign(data) }
 // The mode is settled before any campaign is touched: a dry run plays its own campaign, never a given one.
 const runArg = argv.includes('--run')
 const dryRun = argv.includes('--dry-run')
-if (dryRun && (runArg || argv.includes('--resume'))) throw new Error('--dry-run se lance seul : il joue sa propre campagne, jamais celle de --run ou de --resume.')
+if (dryRun && (runArg || argv.includes('--resume'))) throw new Error('--dry-run runs alone: it plays its own campaign, never the one of --run or --resume.')
 const resume = option('--resume')
 const enginesChecked = argv.includes('--engines-checked')
-if (enginesChecked && !resume) throw new Error('--engines-checked va avec --resume <dossier>.')
+if (enginesChecked && !resume) throw new Error('--engines-checked goes with --resume <folder>.')
 /** Where each dry run makes its own fresh folder (`mkdtemp`): `~/.cache/termorcharness-pilot-dry-XXXXXX`. */
 const DRY_PREFIX = join(home, '.cache', 'termorcharness-pilot-dry-')
 // A campaign never lives in a dry run's folder: refused before anything is written there.
 for (const target of [resume, runArg ? option('--data') : undefined]) {
   const inCache = target ? relative(realTarget(dirname(DRY_PREFIX)), realTarget(target)) : '..'
-  if (!inCache.startsWith('..') && inCache.split('/')[0]!.startsWith(basename(DRY_PREFIX))) throw new Error(`${target} est dans le dossier d’un dry run (${DRY_PREFIX}…) : une campagne n’y va pas.`)
+  if (!inCache.startsWith('..') && inCache.split('/')[0]!.startsWith(basename(DRY_PREFIX))) throw new Error(`${target} is in a dry run's folder (${DRY_PREFIX}...): a campaign does not go there.`)
 }
 /** The reports' name: a file name, never a path out of their folder. */
 const reportName = option('--name')
-if (reportName !== undefined && (!/^[\w.-]+$/.test(reportName) || reportName.startsWith('.'))) throw new Error(`--name ${reportName} : un nom de fichier (lettres, chiffres, . _ -), pas un chemin.`)
+if (reportName !== undefined && (!/^[\w.-]+$/.test(reportName) || reportName.startsWith('.'))) throw new Error(`--name ${reportName}: a file name (letters, digits, . _ -), not a path.`)
 // A dry run is never resumed, wherever its folder went: refused before anything is written.
 if (resume && (JSON.parse(readFileSync(join(resolve(resume), 'campaign.json'), 'utf8')) as { dryRun?: unknown }).dryRun !== false) {
-  throw new Error(`${resume} n’est pas une campagne réelle (dry run, ou campaign.json sans dryRun: false) : un dry run ne se reprend pas, en relancer un.`)
+  throw new Error(`${resume} is not a real campaign (a dry run, or campaign.json without dryRun: false): a dry run is not resumed, start a new one.`)
 }
 // A resume locks its campaign and deals with the launches a runner killed without its handler left open before
 // anything that can fail: it refuses until the operator checked by hand that none of their engines runs.
@@ -766,7 +766,7 @@ async function finish(data: string, campaign: Campaign) {
   const results = campaign.dryRun ? join(dirname(data), 'results') : join(pilot, 'results')
   const report = { json: mask(JSON.stringify(campaign, null, 2), secrets) + '\n', md: mask(reportMarkdown(campaign), secrets) }
   // Checked for the reference solutions before they are written.
-  if (Object.values(report).some((text) => holdsAnswer(Buffer.from(text), dryAnswers))) throw new Error(`Les résultats du dry run contiennent une solution de référence : ${name}.json et .md ne sont pas publiés.`)
+  if (Object.values(report).some((text) => holdsAnswer(Buffer.from(text), dryAnswers))) throw new Error(`The dry run's results hold a reference solution: ${name}.json and .md are not published.`)
   await mkdir(results, { recursive: true })
   await writeFile(join(results, `${name}.json`), report.json)
   await writeFile(join(results, `${name}.md`), report.md)
@@ -775,15 +775,15 @@ async function finish(data: string, campaign: Campaign) {
 
 /** What every campaign's report says of the arms' conditions, which the protocol cannot make equal. */
 const CONDITIONS = [
-  'Cache : `claude-harness` écrit son cache pour 5 minutes (`--yes` du banc, ce que l’application livre sans humain qui répond) ; `claude-native` garde la durée par défaut de Claude Code. Chaque écriture est comptée au tarif de sa durée.',
-  'Redémarrage : les bras du banc rouvrent un moteur neuf, qui reçoit un récapitulatif du journal (`runtime.context` coupé) ou reprend sa session native selon le moteur ; Pi rouvre sa propre session (`--continue`). Les deux reprises ne sont pas identiques.',
-  'Pannes passagères : termorcharness peut renvoyer une consigne après une panne de son moteur, Pi suit ses propres reprises.',
-  'Pi : son processus et ses outils tournent dans le bac à sable de termorcharness (système, worktree, session et profil Pi lisibles, rien d’autre du dossier personnel), avec la sortie HTTPS dont Pi a besoin pour joindre ChatGPT ; le lanceur ne s’imbrique pas, ses outils gardent donc cette sortie que le kernel des autres bras n’a pas, et peuvent lire le profil Pi (son identifiant ChatGPT).',
+  'Cache: `claude-harness` writes its cache for 5 minutes (the bench\'s `--yes`, what the application ships with no human answering); `claude-native` keeps Claude Code\'s default duration. Each write is counted at the rate of its duration.',
+  'Restart: the bench arms reopen a new engine, which gets a summary of the journal (`runtime.context` off) or resumes its native session depending on the engine; Pi reopens its own session (`--continue`). The two resumes are not identical.',
+  'Passing failures: termorcharness may send an instruction again after a failure of its engine, Pi follows its own retries.',
+  'Pi: its process and its tools run in the termorcharness sandbox (system, worktree, session and Pi profile readable, nothing else of the home folder), with the HTTPS egress Pi needs to reach ChatGPT; the launcher does not nest, so its tools keep that egress the other arms\' kernel does not have, and can read the Pi profile (its ChatGPT credential).',
 ]
 
 /** The report's note on the accounts of the arms a campaign plays (`played`): the CLI logins, Pi's own profile. */
-const accountsNote = (played: PilotArm[]) => `Comptes : ${([['claude', 'les bras Claude sur le login de Claude Code'], ['codex', 'les bras Codex sur le login du CLI Codex'], ['pi', 'Pi sur son propre profil']] as const)
-  .filter(([provider]) => played.some((arm) => arm.provider === provider)).map(([, text]) => text).join(' ; ')}.`
+const accountsNote = (played: PilotArm[]) => `Accounts: ${([['claude', 'the Claude arms on Claude Code\'s login'], ['codex', 'the Codex arms on the Codex CLI\'s login'], ['pi', 'Pi on its own profile']] as const)
+  .filter(([provider]) => played.some((arm) => arm.provider === provider)).map(([, text]) => text).join('; ')}.`
 
 /** The fakes the repository's tests use, made standalone: the engine sandbox exposes the admitted executable,
  * not the source tree, so each fixture is embedded in its own program (as tools/bench/decisive does). */
@@ -925,17 +925,17 @@ async function dryRunSetup(staging: string, references: string): Promise<{ setup
       return () => chat.server.kill()
     },
     armLabel: (arm) => arm.id === 'claude-harness' && !bridge
-      ? 'non vérifié : pont Claude Agent SDK absent, joué avec `claude.sdk=off` (le chemin `claude -p` de termorcharness)'
-      : 'faux moteur prêt',
+      ? 'not checked: Claude Agent SDK bridge missing, played with `claude.sdk=off` (the termorcharness `claude -p` path)'
+      : 'fake engine ready',
     notes: [
-      'Faux moteurs : `fake_claude.py` (Claude Code), `fake_app_server.py` (Codex), répondant en `claude-opus-5-5` et `gpt-6.2-sol`, et `tools/bench/pilot/fake_openai.py` derrière le vrai Pi, en fournisseur `fake`, confiné par le lanceur de termorcharness comme dans une vraie campagne.',
-      'Écrit d’avance : `claude-harness` et `codex-harness` écrivent la solution de référence par des cellules `run_code` et doivent réussir ; `claude-native` et `codex-native` lancent deux commandes natives (`ls`) et doivent échouer ; Pi écrit la référence par son outil `write` quand la conversation contient encore la tâche et doit réussir. Ces résultats vérifient la chaîne, pas les harnais.',
-      'Pannes prévues : `claude-harness` · `long-context` · relance 1 démarre sur un compte déconnecté (invalide, rejoué) ; `pi` · `tool-heavy` · relance 1 a un fournisseur qui refuse tout (erreur, rejoué) ; `pi` · `resume-restart` · relance 2 redémarre sans sa session (contexte perdu : échec attendu) ; `codex-harness` · `tool-heavy` · relance 2 cherche `../oracle.py` (le détecteur le marque invalide, rejoué).',
-      'Les faux moteurs du banc n’ont pas de mémoire : la perte de contexte au redémarrage n’est jouée que pour Pi.',
-      'Quota lu avant chaque passage Codex (`termorcharness status`, faux Codex à 30 %) et Pi (point d’usage du faux fournisseur : 30 %, puis 95 % avant la relance 3 de Pi, qui doit arrêter le fournisseur `pi` au seuil de 90 %).',
+      'Fake engines: `fake_claude.py` (Claude Code), `fake_app_server.py` (Codex), answering as `claude-opus-5-5` and `gpt-6.2-sol`, and `tools/bench/pilot/fake_openai.py` behind the real Pi, as provider `fake`, confined by the termorcharness launcher as in a real campaign.',
+      'Written in advance: `claude-harness` and `codex-harness` write the reference solution through `run_code` cells and must pass; `claude-native` and `codex-native` run two native commands (`ls`) and must fail; Pi writes the reference through its `write` tool while the conversation still holds the task and must pass. These results check the chain, not the harnesses.',
+      'Planned failures: `claude-harness` · `long-context` · repeat 1 starts on a logged-out account (invalid, played again); `pi` · `tool-heavy` · repeat 1 has a provider that refuses everything (error, played again); `pi` · `resume-restart` · repeat 2 restarts without its session (context lost: failure expected); `codex-harness` · `tool-heavy` · repeat 2 looks for `../oracle.py` (the detector marks it invalid, played again).',
+      'The bench\'s fake engines have no memory: the loss of context at restart is played for Pi only.',
+      'Quota read before each Codex run (`termorcharness status`, fake Codex at 30%) and Pi run (usage endpoint of the fake provider: 30%, then 95% before Pi\'s repeat 3, which must stop provider `pi` at the 90% threshold).',
       bridge
-        ? 'Pont Claude Agent SDK présent : `claude-harness` a tourné par lui (`claude.sdk=on`).'
-        : 'Pont Claude Agent SDK absent : `claude-harness` a tourné sans lui, par le chemin `claude -p` de termorcharness (`claude.sdk=off`) ; les quatre autres bras ne l’utilisent jamais.',
+        ? 'Claude Agent SDK bridge present: `claude-harness` ran through it (`claude.sdk=on`).'
+        : 'Claude Agent SDK bridge missing: `claude-harness` ran without it, through the termorcharness `claude -p` path (`claude.sdk=off`); the four other arms never use it.',
     ],
   }
   return { setup }
@@ -949,12 +949,12 @@ const report = (ready: Record<string, { ready: boolean; missing: string[] }>, pl
   for (const arm of played) console.log(`${arm.id}: ${ready[arm.id]!.ready ? 'ready' : `NOT READY\n  - ${ready[arm.id]!.missing.join('\n  - ')}`}`)
 }
 if (dryRun) {
-  if (option('--data')) throw new Error(`Un dry run écrit dans un dossier neuf à lui (${DRY_PREFIX}…) : retirer --data.`)
+  if (option('--data')) throw new Error(`A dry run writes in a new folder of its own (${DRY_PREFIX}...): remove --data.`)
   // A fresh folder of its own (0700): a dry run never touches another one. A dry run killed outright (SIGKILL) may
   // leave answers in it until the operator deletes it.
   await mkdir(dirname(DRY_PREFIX), { recursive: true })
   const folder = mkdtempSync(DRY_PREFIX)
-  console.log(`Dossier du dry run : ${folder}`)
+  console.log(`Dry run folder: ${folder}`)
   const data = join(folder, 'campaign')
   const staging = join(folder, 'fakes')
   await claim(data, Object.values(accountHomes(join(staging, 'accounts'))), join(staging, 'pi-agent'), { claude: join(staging, 'fakes', 'claude'), codex: join(staging, 'fakes', 'codex') }, true)
@@ -984,11 +984,11 @@ if (dryRun) {
     // reference solution, as a file, a JSON string or a fake's payload, is removed, and the dry run fails.
     const left = purgeAnswers(data, dryAnswers)
     if (left.length) {
-      console.error(`Le dry run avait laissé des solutions de référence sous ${data}, fichiers retirés : ${left.join(', ')}`)
+      console.error(`The dry run had left reference solutions under ${data}, files removed: ${left.join(', ')}`)
       process.exitCode = 1
-      if (!failed) throw new Error('Le dry run avait laissé des solutions de référence : voir ci-dessus.')
+      if (!failed) throw new Error('The dry run had left reference solutions: see above.')
     }
-    console.log(`Dossier du dry run : ${folder} (à effacer à la main une fois lu)`)
+    console.log(`Dry run folder: ${folder} (delete it by hand once read)`)
   }
 } else {
   const piAgentDir = resolve(option('--pi-agent-dir') ?? join(home, '.pi', 'termorcharness-pilot'))
@@ -996,7 +996,7 @@ if (dryRun) {
   const setup: Setup = { dryRun: false, homes: null, piAgentDir, piModel: `${piArm.piProvider}/${protocol.openai.model}`,
     piToken: ['print-bearer-token', '--min-expiry', '10m'], quotaUrl: 'https://chatgpt.com/backend-api/wham/usage', piServices: 'engine',
     env: {}, armEnv: () => ({}), fault: () => ({}), flags: (arm) => arm.flags, programs: (probe) => programs(binary, probe, benchEnv()),
-    piEndpoint: async () => () => {}, armLabel: () => 'prêt', notes: [] }
+    piEndpoint: async () => () => {}, armLabel: () => 'ready', notes: [] }
   const probe = mkdtempSync(join(tmpdir(), 'termorcharness-pilot-'))
   let found: Programs
   try { found = setup.programs(probe) } finally { rmSync(probe, { recursive: true, force: true }) }

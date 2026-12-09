@@ -146,7 +146,7 @@ fn answer(request: &Value) -> String {
     let messages = request["messages"].as_array().cloned().unwrap_or_default();
     let usage = json!({ "choices": [], "usage": { "prompt_tokens": 120, "completion_tokens": 8, "total_tokens": 128 } });
     let chunks = if let Some(result) = messages.last().filter(|m| m["role"] == "tool") {
-        let text = format!("Fini : {}", text_of(&result["content"]));
+        let text = format!("Done: {}", text_of(&result["content"]));
         vec![
             json!({ "choices": [{ "delta": { "role": "assistant", "content": text }, "finish_reason": null }] }),
             json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
@@ -209,7 +209,7 @@ impl OpenCode {
             .filter(|o| o.status.success())
         else {
             skip(format_args!(
-                "OpenCode introuvable ({program:?}) ; donner OpenCode {OPENCODE_VERSION} par TERMORCHARNESS_OPENCODE"
+                "OpenCode not found ({program:?}); give OpenCode {OPENCODE_VERSION} with TERMORCHARNESS_OPENCODE"
             ));
             return None;
         };
@@ -218,7 +218,7 @@ impl OpenCode {
         let version = printed.split_whitespace().last().unwrap_or("?");
         if version.trim_start_matches('v') != expected_version() {
             skip(format_args!(
-                "OpenCode {version} trouvé ({program:?}), contrat demandé pour {} ; donner cette version par TERMORCHARNESS_OPENCODE",
+                "OpenCode {version} found ({program:?}), contract asked for {}; give that version with TERMORCHARNESS_OPENCODE",
                 expected_version()
             ));
             return None;
@@ -257,11 +257,11 @@ impl OpenCode {
         let mut document = json!({
             "model": "termorcharness-test/test-model",
             "providers": { "termorcharness-test": {
-                "name": "Fournisseur de test",
+                "name": "Test provider",
                 "package": "aisdk:@ai-sdk/openai-compatible",
                 "settings": { "apiKey": "test", "baseURL": url },
                 "models": { "test-model": {
-                    "name": "Modèle de test",
+                    "name": "Test model",
                     "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
                     "cost": { "input": 0, "output": 0 },
                     "limit": { "context": 100000, "output": 10000 },
@@ -306,7 +306,7 @@ impl OpenCode {
         let output = command.output().unwrap();
         assert!(
             output.status.success(),
-            "opencode {args:?} : {}",
+            "opencode {args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         output.stdout
@@ -417,7 +417,7 @@ fn opencode_answers_initialize_as_the_validated_version_and_lists_its_models() {
     assert!(
         error
             .0
-            .contains(&format!("OpenCode {} refusé", expected_version()))
+            .contains(&format!("OpenCode {} refused", expected_version()))
             && error.0.contains(rejected),
         "{}",
         error.0
@@ -452,7 +452,7 @@ fn a_whole_turn_without_an_account_goes_through_the_kernel_only() {
     let mut task = harness.create_task(&repo, "oc-1", "HEAD").unwrap();
     let mut engine = opencode.engine(&task.worktree.path);
     let summary = harness
-        .run_turn(&mut task, "Écris hello.txt", &mut engine)
+        .run_turn(&mut task, "Write hello.txt", &mut engine)
         .unwrap();
 
     assert_eq!((summary.executed, summary.denied), (1, 0));
@@ -512,7 +512,7 @@ fn a_reopened_task_loads_its_opencode_session() {
     let mut first = opencode.engine(&task.worktree.path);
     assert!(first.supports_runtime());
     let earlier = harness
-        .run_turn(&mut task, "Écris hello.txt", &mut first)
+        .run_turn(&mut task, "Write hello.txt", &mut first)
         .unwrap();
     let session = first.runtime_session().unwrap();
     drop(first);
@@ -529,7 +529,7 @@ fn a_reopened_task_loads_its_opencode_session() {
         .rev()
         .find(|r| r.to_string().contains("MARQUEUR-SUITE") && !tools(r).is_empty())
         .expect("the second turn reaches the model");
-    assert!(last.to_string().contains("Écris hello.txt"), "{last}");
+    assert!(last.to_string().contains("Write hello.txt"), "{last}");
     // The replayed answer is not said again: the turn has its own messages only.
     assert_eq!(later.messages.len(), earlier.messages.len(), "{later:?}");
     assert_eq!(later.executed, 1);
@@ -571,7 +571,7 @@ fn a_project_or_global_configuration_does_not_reopen_opencode_tools() {
     let mut task = harness.create_task(&repo, "oc-2", "HEAD").unwrap();
     let mut engine = opencode.engine(&task.worktree.path);
     let summary = harness
-        .run_turn(&mut task, "Écris hello.txt", &mut engine)
+        .run_turn(&mut task, "Write hello.txt", &mut engine)
         .unwrap();
     assert_eq!(summary.executed, 1);
     let tool_sets = opencode.provider.tool_sets();
@@ -613,7 +613,7 @@ fn a_project_or_global_configuration_does_not_reopen_opencode_tools() {
         ] {
             assert!(
                 !offered(action, &rules),
-                "{} : {action} {rules:?}",
+                "{}: {action} {rules:?}",
                 agent["id"]
             );
         }
@@ -649,7 +649,7 @@ fn opencode_runs_a_turn_under_the_engine_sandbox() {
     });
     let mut engine = opencode.engine(&task.worktree.path);
     let summary = harness
-        .run_turn(&mut task, "Écris hello.txt", &mut engine)
+        .run_turn(&mut task, "Write hello.txt", &mut engine)
         .unwrap();
     assert_eq!(summary.executed, 1);
     assert!(task.worktree.path.join("hello.txt").exists());
@@ -678,8 +678,8 @@ fn two_sessions_on_one_folder_each_reach_their_own_kernel() {
     let mut engines = [opencode.engine(&folder), opencode.engine(&folder)];
     let [one, two] = &mut engines;
     let (a, b) = std::thread::scope(|scope| {
-        let a = scope.spawn(|| harness.run_turn(&mut first, "Écris hello.txt", one));
-        let b = scope.spawn(|| harness.run_turn(&mut second, "Écris hello.txt", two));
+        let a = scope.spawn(|| harness.run_turn(&mut first, "Write hello.txt", one));
+        let b = scope.spawn(|| harness.run_turn(&mut second, "Write hello.txt", two));
         (a.join().unwrap().unwrap(), b.join().unwrap().unwrap())
     });
     assert_eq!((a.executed, b.executed), (1, 1));
@@ -720,7 +720,7 @@ fn assert_no_service(work_dir: &Path) {
     std::thread::sleep(Duration::from_millis(500));
     assert!(
         !work_dir.join("xdg/state/opencode/service.json").exists(),
-        "OpenCode a démarré son service en arrière-plan"
+        "OpenCode started its background service"
     );
     assert_eq!(
         processes_under(work_dir, "serve --service"),
@@ -761,7 +761,7 @@ fn the_commands_of_the_settings_are_standalone_and_leave_no_service() {
     executable_fixture::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nif [ \"${{{TOKEN}+x}}\" = x ]; then\n  echo 'Jeton hôte transmis à OpenCode' >&2\n  exit 1\nfi\nprintf '%s\\n' \"$*\" >> {log} || exit 1\nexec {real} \"$@\"\n"
+            "#!/bin/sh\nif [ \"${{{TOKEN}+x}}\" = x ]; then\n  echo 'Host token passed on to OpenCode' >&2\n  exit 1\nfi\nprintf '%s\\n' \"$*\" >> {log} || exit 1\nexec {real} \"$@\"\n"
         ),
         0o700,
     );
@@ -797,7 +797,7 @@ fn the_commands_of_the_settings_are_standalone_and_leave_no_service() {
     }
     assert_eq!(clean_calls.lines().collect::<Vec<_>>(), expected);
     eprintln!(
-        "Jeton factice absent du script et des commandes OpenCode lancées hors du sandbox moteur ({})",
+        "Fake token missing from the script and from the OpenCode commands launched outside the engine sandbox ({})",
         expected.join(", ")
     );
 
@@ -807,7 +807,7 @@ fn the_commands_of_the_settings_are_standalone_and_leave_no_service() {
     );
     assert_eq!(providers.unwrap(), Vec::new());
     let refused = sign_out.unwrap_err();
-    assert!(refused.contains("introuvable"), "{refused}");
+    assert!(refused.contains("not found"), "{refused}");
     // A fresh folder declares nothing, and OpenCode Zen needs a connection.
     let (none, _) = configured.unwrap().unwrap();
     assert_eq!(none, Vec::<String>::new());
@@ -874,7 +874,7 @@ fn the_login_script_starts_opencode_login_in_a_terminal() {
         return;
     };
     let Some(python) = termorcharness_kernel::find_python() else {
-        skip("Python 3 introuvable : le pseudo-terminal du test en a besoin");
+        skip("Python 3 not found: the test's pseudo-terminal needs it");
         return;
     };
     let mut config = AcpConfig::new(&OPENCODE, &opencode.dir.path().join("connexion"));

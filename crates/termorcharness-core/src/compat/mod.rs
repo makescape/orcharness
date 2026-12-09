@@ -120,14 +120,14 @@ impl Manifest {
     /// Reads and checks a manifest; refused whole at the first fault.
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let manifest: Self = serde_json::from_slice(bytes)
-            .map_err(|e| format!("manifeste de compatibilité illisible : {e}"))?;
+            .map_err(|e| format!("unreadable compatibility manifest: {e}"))?;
         manifest.check()?;
         Ok(manifest)
     }
 
     /// The manifest of this build.
     pub fn embedded() -> Self {
-        Self::parse(EMBEDDED.as_bytes()).expect("le manifeste embarqué se lit")
+        Self::parse(EMBEDDED.as_bytes()).expect("the embedded manifest reads")
     }
 
     /// The `(engine, version)` pairs a local contract result validated on this machine
@@ -140,25 +140,21 @@ impl Manifest {
     /// checks its policies.
     fn check(&self) -> Result<(), String> {
         for policy in &self.compatibility {
-            let fault = |what: &str| {
-                Err(format!(
-                    "manifeste de compatibilité, {} : {what}",
-                    policy.engine
-                ))
-            };
+            let fault =
+                |what: &str| Err(format!("compatibility manifest, {}: {what}", policy.engine));
             let ranges = policy.ranges.iter().map(|r| r.range.as_str());
             let mut all = std::iter::once(policy.termorcharness_range.as_str())
                 .chain(policy.recommended_range.as_deref())
                 .chain(ranges);
             if policy.engine.is_empty() {
-                return fault("moteur sans nom");
+                return fault("engine without a name");
             }
             if let Some(bad) = all.find(|range| !valid_range(range)) {
-                return fault(&format!("plage invalide « {bad} »"));
+                return fault(&format!("invalid range \"{bad}\""));
             }
             if let Some(recommended) = &policy.recommended_version {
                 let Some(version) = Version::parse_stable(recommended) else {
-                    return fault(&format!("version recommandée invalide « {recommended} »"));
+                    return fault(&format!("invalid recommended version \"{recommended}\""));
                 };
                 let in_range = policy
                     .recommended_range
@@ -166,7 +162,7 @@ impl Manifest {
                     .is_none_or(|range| satisfies(version, range));
                 if !in_range || policy.status_of(version) != Status::Supported {
                     return fault(&format!(
-                        "la version recommandée {recommended} n’est pas prise en charge"
+                        "the recommended version {recommended} is not supported"
                     ));
                 }
             }
@@ -258,28 +254,28 @@ impl Manifest {
         };
         let named = match version {
             Some(version) => format!("{name} {version}"),
-            None => format!("{name}, de version illisible,"),
+            None => format!("{name}, of unreadable version,"),
         };
         let message = match status {
             Status::Supported => None,
             Status::Graceful => Some(format!(
-                "{named} n’est pris en charge qu’en partie par cette version de termorcharness."
+                "{named} is only partly supported by this version of termorcharness."
             )),
             Status::Unsupported => Some(format!(
-                "{named} est hors de la plage prise en charge par cette version de termorcharness."
+                "{named} is outside the range this version of termorcharness supports."
             )),
             Status::Broken => Some(format!(
-                "{named} est connu pour ne pas marcher avec cette version de termorcharness."
+                "{named} is known not to work with this version of termorcharness."
             )),
             Status::Unknown => Some(format!(
-                "{named} n’a pas été vérifié avec cette version de termorcharness."
+                "{named} was not checked with this version of termorcharness."
             )),
         };
         let recommendation = recommended_version.as_ref().or(recommended_range.as_ref());
         Compatibility {
             status,
             message: message.map(|message| match recommendation {
-                Some(recommended) => format!("{message} Version recommandée : {recommended}."),
+                Some(recommended) => format!("{message} Recommended version: {recommended}."),
                 None => message,
             }),
             recommended_version,
@@ -463,7 +459,7 @@ mod tests {
             let read = offline(Some(dir.path()), contract);
             assert_eq!(status(&read, "2.2.8"), Status::Unknown);
             assert_eq!(read.ignored.len(), 1);
-            assert!(read.ignored[0].starts_with("validations locales des moteurs ignorées"));
+            assert!(read.ignored[0].starts_with("local engine validations ignored"));
         }
     }
 }

@@ -43,7 +43,7 @@ pub(super) fn check_stop() -> io::Result<()> {
             .as_ref()
             .is_some_and(|stop| stop.0.load(Ordering::Acquire))
     }) {
-        return Err(io::Error::other("préparation Python interrompue"));
+        return Err(io::Error::other("Python preparation interrupted"));
     }
     Ok(())
 }
@@ -148,7 +148,7 @@ pub(super) fn run(mut command: Command, timeout: Duration) -> Result<String, Str
         let args: Vec<_> = command.get_args().collect();
         let mut launcher =
             termorcharness_sandbox::unconfined_command(Path::new(command.get_program()), &args)
-                .map_err(|error| format!("{program} : {error}"))?;
+                .map_err(|error| format!("{program}: {error}"))?;
         launcher
             .env_clear()
             .envs(
@@ -165,7 +165,7 @@ pub(super) fn run(mut command: Command, timeout: Duration) -> Result<String, Str
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let mut child = command.spawn().map_err(|e| format!("{program} : {e}"))?;
+    let mut child = command.spawn().map_err(|e| format!("{program}: {e}"))?;
     let read = |stream: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
@@ -195,7 +195,7 @@ pub(super) fn run(mut command: Command, timeout: Duration) -> Result<String, Str
             // its own deadline and refuses to exit while this job is active.
             let _ = stdout.join();
             let _ = stderr.join();
-            return Err(format!("{program} : {error}"));
+            return Err(format!("{program}: {error}"));
         }
         // A descendant can still hold the pipes. Keep the leader unreaped
         // until they close so its process group can still be killed safely.
@@ -205,14 +205,14 @@ pub(super) fn run(mut command: Command, timeout: Duration) -> Result<String, Str
                 Ok(None) => {}
                 Err(error) => {
                     kill(&mut child);
-                    return Err(format!("{program} : {error}"));
+                    return Err(format!("{program}: {error}"));
                 }
             }
         }
         if Instant::now() >= deadline {
             kill(&mut child);
             return Err(format!(
-                "{program} : délai de {} s dépassé",
+                "{program}: timed out after {} s",
                 timeout.as_secs()
             ));
         }
@@ -224,7 +224,7 @@ pub(super) fn run(mut command: Command, timeout: Duration) -> Result<String, Str
         return Ok(out);
     }
     let said = if err.trim().is_empty() { out } else { err };
-    Err(format!("{program} ({status}) : {}", tail(said.trim())))
+    Err(format!("{program} ({status}): {}", tail(said.trim())))
 }
 
 fn kill(child: &mut std::process::Child) {

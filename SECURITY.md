@@ -94,7 +94,7 @@ Per platform, for the kernel:
 - **Linux without unprivileged user namespaces, bwrap's included** (the restriction above without a profile for bwrap
   or the launcher, a container's seccomp profile): partial confinement, Landlock and
   seccomp alone, which needs Landlock ABI 6 (Linux 6.12); without it nothing starts. The harness reports it in
-  `harness_status` (`sandboxReason`: "confinement partiel", the cause, what is lost). Still held: the file and TCP rules
+  `harness_status` (`sandboxReason`: "partial confinement", the cause, what is lost). Still held: the file and TCP rules
   above, no socket for the kernel, no Unix socket for anything, signals and abstract sockets kept inside (Landlock
   scopes), no new namespace, no capability, `no_new_privs`. Lost: denied roots are unreadable but not hidden (the
   names, sizes, times and modes of their entries visible to `stat`; never their content nor their extended

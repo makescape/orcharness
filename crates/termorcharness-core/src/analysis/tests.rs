@@ -489,7 +489,7 @@ fn an_exit_without_a_card_after_a_taint_is_reported() {
     assert_eq!(leaked.codes(), ["taint.exit_without_card"; 2]);
     let report = analyze(&leaked.0);
     assert!(
-        report.findings[0].message.contains("par `.env`"),
+        report.findings[0].message.contains("by `.env`"),
         "{}",
         report.findings[0].message
     );
@@ -552,12 +552,12 @@ fn a_native_exit_after_a_taint_is_reported_and_an_older_journal_stays_clean() {
         (
             "permission.decided",
             json!({ "cardId": "card-2", "by": "human", "decision": allow, "scope": "once",
-                    "nativeExit": true, "taint": "contexte contaminé par `.env`" }),
+                    "nativeExit": true, "taint": "context tainted by `.env`" }),
         ),
     ];
     let call = json!({
         "event": "session.tool.called", "nativeExit": true, "nativeTool": "webfetch",
-        "taint": "contexte contaminé par `.env`",
+        "taint": "context tainted by `.env`",
         "data": { "id": "call_1", "name": "webfetch", "input": { "url": "https://example.com" } },
     });
     let card = card_events(&carded, &call);
@@ -586,7 +586,7 @@ fn a_native_exit_after_a_taint_is_reported_and_an_older_journal_stays_clean() {
         report.findings[0]
             .message
             .contains("tool:opencode.webfetch")
-            && report.findings[0].message.contains("par `.env`"),
+            && report.findings[0].message.contains("by `.env`"),
         "{}",
         report.findings[0].message
     );
@@ -602,7 +602,7 @@ fn a_native_exit_after_a_taint_is_reported_and_an_older_journal_stays_clean() {
     assert_eq!(full.codes(), ["taint.exit_full_access"]);
     assert!(analyze(&full.0).findings[0]
         .message
-        .contains("outil natif webfetch"));
+        .contains("native tool webfetch"));
 
     // Journals written before the mark: the same sessions check clean.
     let called = [("engine.opencode.native_tool", call.clone())];

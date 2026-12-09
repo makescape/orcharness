@@ -54,11 +54,11 @@ pub fn mode_refusal(agent: &str, mode: PermissionMode) -> Option<String> {
         PermissionMode::Ask => return None,
         PermissionMode::Plan => "Plan",
         PermissionMode::Auto => "Auto",
-        PermissionMode::Full => "Accès complet",
+        PermissionMode::Full => "Full access",
     };
     Some(format!(
-        "{name} n’est pas encore pris en charge pour {agent} : seules les sessions en mode Demander \
-         tournent pour l’instant."
+        "{name} is not supported for {agent} yet: only sessions in Ask mode \
+         run for now."
     ))
 }
 
@@ -84,7 +84,7 @@ fn initialize(process: &mut AgentProcess, config: &AcpConfig) -> Result<Value, S
 pub fn check(agent: &AcpAgent, accepted: &[String], answer: &Value) -> Result<(), String> {
     if answer["protocolVersion"].as_u64() != Some(PROTOCOL_VERSION) {
         return Err(format!(
-            "{} parle le protocole ACP {}, termorcharness la version {PROTOCOL_VERSION}",
+            "{} speaks ACP protocol {}, termorcharness version {PROTOCOL_VERSION}",
             agent.name, answer["protocolVersion"]
         ));
     }
@@ -93,12 +93,12 @@ pub fn check(agent: &AcpAgent, accepted: &[String], answer: &Value) -> Result<()
     let known = version.is_some_and(|version| accepted.iter().any(|v| v == version));
     if name != Some(agent.agent_name) || !known {
         return Err(format!(
-            "agent {} {} refusé : termorcharness lance {} {}",
-            name.unwrap_or("sans nom"),
-            version.unwrap_or("sans version"),
+            "agent {} {} refused: termorcharness launches {} {}",
+            name.unwrap_or("no name"),
+            version.unwrap_or("no version"),
             agent.agent_name,
             if accepted.is_empty() {
-                "(aucune version)".to_owned()
+                "(no version)".to_owned()
             } else {
                 accepted.join(", ")
             }
@@ -154,7 +154,7 @@ pub fn models(config: &AcpConfig) -> Result<Vec<ModelInfo>, String> {
     };
     if models.is_empty() {
         let name = config.agent.name.to_owned();
-        let description = format!("Le modèle que {name} choisit lui-même");
+        let description = format!("The model {name} picks itself");
         return Ok(vec![info(DEFAULT_MODEL.into(), name, description)]);
     }
     Ok(models
@@ -283,7 +283,7 @@ impl NativeAcpEngine {
         let reason = self.stopped.clone();
         self.process.as_mut().ok_or_else(|| {
             EngineError(format!(
-                "agent ACP arrêté : {}",
+                "ACP agent stopped: {}",
                 reason.as_deref().unwrap_or("?")
             ))
         })
@@ -296,7 +296,7 @@ impl NativeAcpEngine {
         let cwd = self
             .cwd
             .clone()
-            .ok_or_else(|| EngineError("dossier de travail non défini (set_cwd)".into()))?;
+            .ok_or_else(|| EngineError("working folder not set (set_cwd)".into()))?;
         let timeout = self.config.request_timeout;
         let answer = self
             .process()?
@@ -308,7 +308,7 @@ impl NativeAcpEngine {
             .map_err(err)?;
         let id = answer["sessionId"]
             .as_str()
-            .ok_or_else(|| EngineError("session/new : sessionId absent".into()))?;
+            .ok_or_else(|| EngineError("session/new: sessionId missing".into()))?;
         let (models, _) = session_models(&answer);
         self.session = Some(Session {
             id: id.to_owned(),
@@ -349,7 +349,7 @@ impl NativeAcpEngine {
             ),
             ModelSlot::None => {
                 return Err(EngineError(format!(
-                    "{} ne propose pas de choix de modèle",
+                    "{} offers no model choice",
                     self.config.agent.name
                 )))
             }
@@ -495,7 +495,7 @@ impl Engine for NativeAcpEngine {
         self.prompt_accepted = false;
         self.model_refused = false;
         if let Some(reason) = &self.stopped {
-            return Err(EngineError(format!("agent ACP arrêté : {reason}")));
+            return Err(EngineError(format!("ACP agent stopped: {reason}")));
         }
         if let Some(refusal) = mode_refusal(self.config.agent.name, self.mode) {
             return Err(EngineError(refusal));
@@ -560,7 +560,7 @@ impl Engine for NativeAcpEngine {
             let pending = self
                 .waiting
                 .take()
-                .ok_or_else(|| EngineError("décision sans demande en attente".into()))?;
+                .ok_or_else(|| EngineError("decision without a pending request".into()))?;
             // A card can take minutes: the limit is on the agent's own time.
             self.last_activity = None;
             self.deadline = Some(Instant::now() + self.turn_timeout);
@@ -597,7 +597,7 @@ impl Engine for NativeAcpEngine {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 let reason = format!(
-                    "tour de {} de plus de {} s : interrompu",
+                    "{} turn longer than {} s: interrupted",
                     self.config.agent.name,
                     self.turn_timeout.as_secs()
                 );

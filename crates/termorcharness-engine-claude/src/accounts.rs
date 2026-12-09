@@ -42,21 +42,19 @@ pub struct AccountId(String);
 
 #[derive(Debug, thiserror::Error)]
 pub enum AccountError {
-    #[error("identifiant de compte Claude invalide : {0:?}")]
+    #[error("invalid Claude account id: {0:?}")]
     InvalidId(String),
-    #[error("nom de compte invalide : 1 à {MAX_LABEL} caractères, sans retour à la ligne")]
+    #[error("invalid account name: 1 to {MAX_LABEL} characters, no line break")]
     InvalidLabel,
-    #[error("le compte Claude « {0} » n’existe pas sur cette machine : choisis un autre compte dans le sélecteur de modèle")]
+    #[error("Claude account \"{0}\" does not exist on this machine: pick another account in the model picker")]
     Unknown(AccountId),
-    #[error("le compte Claude principal ne se retire pas : il peut seulement se déconnecter")]
+    #[error("the main Claude account cannot be removed: it can only sign out")]
     DefaultIsPermanent,
-    #[error("le compte du CLI appartient à Claude Code : termorcharness ne le renomme, ne le déconnecte ni ne le retire (`claude auth logout` dans un terminal)")]
+    #[error("the CLI account belongs to Claude Code: termorcharness does not rename, sign out or remove it (`claude auth logout` in a terminal)")]
     Borrowed,
-    #[error(
-        "compte Claude « {id} » : déconnexion impossible ({source}) ; le compte n’est pas retiré"
-    )]
+    #[error("Claude account \"{id}\": cannot sign out ({source}); the account is not removed")]
     Logout { id: AccountId, source: AuthError },
-    #[error("compte Claude : {0}")]
+    #[error("Claude account: {0}")]
     Io(#[from] std::io::Error),
 }
 
@@ -160,10 +158,11 @@ pub const CLI_TOKEN_ONLY: bool = cfg!(windows) || cfg!(target_os = "linux");
 pub const RENEW_MARGIN: Duration = Duration::from_secs(5 * 60);
 
 /// The CLI's login could not be renewed: only the user's own Claude Code renews it.
-pub const CLI_RENEW_FAILED: &str = "la connexion de Claude Code a expiré et ne s'est pas renouvelée : ouvre Claude Code une fois pour renouveler la connexion";
+pub const CLI_RENEW_FAILED: &str =
+    "the Claude Code sign-in expired and was not renewed: open Claude Code once to renew it";
 
 /// The CLI's credentials file holds no login.
-pub const CLI_SIGNED_OUT: &str = "le Claude Code de la machine n’est pas connecté : `claude auth login` dans un terminal, ou choisis un autre compte";
+pub const CLI_SIGNED_OUT: &str = "the machine's Claude Code is not signed in: `claude auth login` in a terminal, or pick another account";
 
 /// Only what the engine gets of the CLI's login: the parser skips the refresh token,
 /// and the access token is moved, uncopied, into a [`SecretValue`].
@@ -227,13 +226,13 @@ impl<'de> Deserialize<'de> for Token {
 fn unreadable(file: &Path, error: &serde_json::Error) -> String {
     use serde_json::error::Category;
     let kind = match error.classify() {
-        Category::Io => "lecture",
-        Category::Syntax => "syntaxe",
-        Category::Data => "contenu inattendu",
-        Category::Eof => "fin de fichier prématurée",
+        Category::Io => "read",
+        Category::Syntax => "syntax",
+        Category::Data => "unexpected content",
+        Category::Eof => "premature end of file",
     };
     format!(
-        "{} illisible ({kind}, ligne {}, colonne {})",
+        "{} unreadable ({kind}, line {}, column {})",
         file.display(),
         error.line(),
         error.column()
@@ -255,7 +254,7 @@ fn read_access_token(file: &Path) -> Result<Option<(CliLogin, Option<i64>)>, Str
     let bytes = match std::fs::read(file) {
         Ok(bytes) => Wiped(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{} illisible ({e})", file.display())),
+        Err(e) => return Err(format!("{} unreadable ({e})", file.display())),
     };
     let credentials: CliCredentials =
         serde_json::from_slice(&bytes.0).map_err(|e| unreadable(file, &e))?;
@@ -366,9 +365,9 @@ fn read_meta(dir: &Path) -> Result<Option<Meta>, String> {
     match std::fs::read_to_string(dir.join(META_FILE)) {
         Ok(text) => serde_json::from_str(&text)
             .map(Some)
-            .map_err(|e| format!("{META_FILE} illisible ({e})")),
+            .map_err(|e| format!("{META_FILE} unreadable ({e})")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{META_FILE} illisible ({e})")),
+        Err(e) => Err(format!("{META_FILE} unreadable ({e})")),
     }
 }
 
@@ -547,7 +546,7 @@ pub fn create(data_dir: &Path, name: &str) -> Result<Account, AccountError> {
         return Ok(entry(&id, &dir));
     }
     Err(AccountError::Io(std::io::Error::other(
-        "aucun identifiant libre pour le nouveau compte",
+        "no free id for the new account",
     )))
 }
 
@@ -717,22 +716,25 @@ mod tests {
             (DEFAULT_ACCOUNT, None)
         );
 
-        let work = create(data, "  Travail (Team)  ").unwrap();
-        assert!(work.id.starts_with("travail-team-"), "{}", work.id);
-        assert_eq!(work.label.as_deref(), Some("Travail (Team)"));
-        let perso = create(data, "Perso").unwrap();
+        let work = create(data, "  Work (Team)  ").unwrap();
+        assert!(work.id.starts_with("work-team-"), "{}", work.id);
+        assert_eq!(work.label.as_deref(), Some("Work (Team)"));
+        let perso = create(data, "Personal").unwrap();
         assert_ne!(work.id, perso.id);
         // Same name, another account: never the same folder.
-        let twin = create(data, "Perso").unwrap();
+        let twin = create(data, "Personal").unwrap();
         assert_ne!(twin.id, perso.id);
 
         let ids: Vec<String> = list(data).unwrap().into_iter().map(|a| a.id).collect();
         assert_eq!(ids[0], DEFAULT_ACCOUNT);
         assert_eq!(ids.len(), 4);
 
-        let default = rename(data, &AccountId::default(), "Perso Max").unwrap();
-        assert_eq!(default.label.as_deref(), Some("Perso Max"));
-        assert_eq!(list(data).unwrap()[0].label.as_deref(), Some("Perso Max"));
+        let default = rename(data, &AccountId::default(), "Personal Max").unwrap();
+        assert_eq!(default.label.as_deref(), Some("Personal Max"));
+        assert_eq!(
+            list(data).unwrap()[0].label.as_deref(),
+            Some("Personal Max")
+        );
         assert!(rename(data, &AccountId::default(), " \n ").is_err());
         let gone = AccountId::parse("absent-1").unwrap();
         assert!(matches!(
@@ -746,11 +748,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let work = create(dir.path(), "Travail").unwrap();
         let id = AccountId::parse(&work.id).unwrap();
-        std::fs::write(
-            account_dir(dir.path(), &id).join(META_FILE),
-            "{ pas du json",
-        )
-        .unwrap();
+        std::fs::write(account_dir(dir.path(), &id).join(META_FILE), "{ not json").unwrap();
         // A folder that is not an id is not an account.
         std::fs::create_dir_all(dir.path().join(ACCOUNTS_DIR).join("Not An Id")).unwrap();
         let listed = list(dir.path()).unwrap();
@@ -765,10 +763,10 @@ mod tests {
     #[test]
     fn a_removed_account_is_refused_never_replaced() {
         let dir = tempfile::tempdir().unwrap();
-        let gone = AccountId::parse("travail-1").unwrap();
+        let gone = AccountId::parse("work-1").unwrap();
         let error = require(dir.path(), &gone).unwrap_err().to_string();
         assert!(
-            error.contains("travail-1") && error.contains("autre compte"),
+            error.contains("work-1") && error.contains("another account"),
             "{error}"
         );
         assert!(require(dir.path(), &AccountId::default()).is_ok());
@@ -834,19 +832,19 @@ mod tests {
         )
         .unwrap();
         let error = read_access_token(&file).unwrap_err();
-        assert!(error.contains("ligne 1, colonne"), "{error}");
+        assert!(error.contains("line 1, column"), "{error}");
         assert!(!error.contains("fake-"), "{error}");
         std::fs::write(&file, r#"{"claudeAiOauth":{"accessToken":12345678901}}"#).unwrap();
         let error = read_access_token(&file).unwrap_err();
         assert!(
-            error.contains("contenu inattendu") && !error.contains("12345678901"),
+            error.contains("unexpected content") && !error.contains("12345678901"),
             "{error}"
         );
     }
 
     #[test]
     fn slugs_are_ids() {
-        for name in ["Travail", "Équipe & co", "!!!", "default", &"x".repeat(80)] {
+        for name in ["Work", "Équipe & co", "!!!", "default", &"x".repeat(80)] {
             let id = format!("{}-{}", slug(name), suffix(0));
             assert!(AccountId::parse(&id).is_ok(), "{id}");
         }
@@ -865,7 +863,7 @@ mod tests {
         let ids = |list: Vec<Account>| list.into_iter().map(|a| a.id).collect::<Vec<_>>();
         let cli = account(CLI_ACCOUNT, true, None);
         let default = account(DEFAULT_ACCOUNT, false, None);
-        let work = account("travail", false, Some("account.json illisible"));
+        let work = account("work", false, Some("account.json unreadable"));
         let both = || vec![cli.clone(), default.clone()];
 
         assert_eq!(ids(shown(both(), Some(false))), ["cli"]);
@@ -875,12 +873,12 @@ mod tests {
         // Alone, it is the way to sign in.
         assert_eq!(ids(shown(vec![default.clone()], Some(false))), ["default"]);
         // A CLI login that cannot run is no replacement.
-        let unusable = account(CLI_ACCOUNT, true, Some("illisible"));
+        let unusable = account(CLI_ACCOUNT, true, Some("unreadable"));
         assert_eq!(
             ids(shown(vec![unusable, default.clone()], Some(false))),
             ["cli", "default"]
         );
         // An account of termorcharness runs even with an unreadable name.
-        assert_eq!(ids(shown(vec![default, work], Some(false))), ["travail"]);
+        assert_eq!(ids(shown(vec![default, work], Some(false))), ["work"]);
     }
 }

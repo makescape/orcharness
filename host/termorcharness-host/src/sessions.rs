@@ -1819,8 +1819,8 @@ mod tests {
                     )
                     .unwrap_err();
                 assert!(
-                    refused.contains("Antigravity (agy), en veille")
-                        && refused.contains("nouvelle session"),
+                    refused.contains("Antigravity (agy), on standby")
+                        && refused.contains("new session"),
                     "{refused}"
                 );
             }

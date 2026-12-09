@@ -266,7 +266,7 @@ pub(super) fn scan(
             let hit = Found {
                 path: entry.path.clone(),
                 file,
-                form: form.label(),
+                form: form.describe(),
             };
             if !found.contains(&hit) {
                 found.push(hit);
@@ -333,7 +333,7 @@ pub(super) fn named(paths: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     if paths.len() > NAMED {
-        text.push_str(&format!(" et {} autres", paths.len() - NAMED));
+        text.push_str(&format!(" and {} others", paths.len() - NAMED));
     }
     text
 }

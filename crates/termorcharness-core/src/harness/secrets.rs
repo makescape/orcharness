@@ -236,7 +236,7 @@ impl Harness {
             .any(|v| v.chars().count() < crate::secret_values::forms::MIN_FORM_CHARS)
         {
             return Err(HarnessError::Engine(crate::engine::EngineError(format!(
-                "valeur secrète de {source} trop courte pour être masquée"
+                "secret value of {source} too short to be masked"
             ))));
         }
         let provided = &mut task.secrets.provided;

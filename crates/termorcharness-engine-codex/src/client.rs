@@ -19,22 +19,22 @@ const STDERR_SETTLE: Duration = Duration::from_millis(200);
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     #[error(
-        "codex introuvable ou non exécutable ({0}) : installer Codex CLI ou définir TERMORCHARNESS_CODEX"
+        "codex not found or not executable ({0}): install Codex CLI or set TERMORCHARNESS_CODEX"
     )]
     Spawn(std::io::Error),
-    #[error("préparation de codex : {0}")]
+    #[error("preparing codex: {0}")]
     Setup(std::io::Error),
-    #[error("app-server arrêté : {0}")]
+    #[error("app-server stopped: {0}")]
     Closed(String),
-    #[error("{method} : délai de {seconds} s dépassé")]
+    #[error("{method}: timed out after {seconds} s")]
     Timeout { method: String, seconds: u64 },
-    #[error("{method} : erreur {code} : {message}")]
+    #[error("{method}: error {code}: {message}")]
     Rpc {
         method: String,
         code: i64,
         message: String,
     },
-    #[error("écriture vers app-server : {0}")]
+    #[error("writing to app-server: {0}")]
     Write(std::io::Error),
     #[error("{0}")]
     Control(String),
@@ -87,7 +87,7 @@ enum Input {
 fn classify(line: &str) -> Incoming {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return Incoming::Closed(format!(
-            "ligne JSON invalide : {}",
+            "invalid JSON line: {}",
             line.chars().take(200).collect::<String>()
         ));
     };
@@ -107,14 +107,14 @@ fn classify(line: &str) -> Incoming {
                     error
                         .get("message")
                         .and_then(Value::as_str)
-                        .unwrap_or("erreur sans message")
+                        .unwrap_or("error without a message")
                         .to_owned(),
                 )),
                 None => Ok(value.get("result").cloned().unwrap_or(Value::Null)),
             };
             Incoming::Response { id, outcome }
         }
-        (None, None) => Incoming::Closed("message sans id ni méthode".into()),
+        (None, None) => Incoming::Closed("message without an id or a method".into()),
     }
 }
 
@@ -162,11 +162,11 @@ impl AppServer {
                 line.clear();
                 match reader.by_ref().take(MAX_LINE as u64).read_line(&mut line) {
                     Ok(0) => {
-                        let _ = sender.send(Incoming::Closed("fin de flux".into()));
+                        let _ = sender.send(Incoming::Closed("end of stream".into()));
                         return;
                     }
                     Ok(_) if !line.ends_with('\n') && line.len() >= MAX_LINE => {
-                        let _ = sender.send(Incoming::Closed("ligne de plus de 64 Mio".into()));
+                        let _ = sender.send(Incoming::Closed("line longer than 64 MiB".into()));
                         return;
                     }
                     Ok(_) if line.trim().is_empty() => {}
@@ -308,7 +308,7 @@ impl AppServer {
                 let (reply, answer) = mpsc::channel();
                 writer
                     .send((line, reply))
-                    .map_err(|_| self.closed_error("écrivain arrêté"))?;
+                    .map_err(|_| self.closed_error("writer stopped"))?;
                 self.recv(&answer, Instant::now() + remaining)?
                     .map_err(|e| self.closed_error(&e.to_string()))?
                     .map_err(ClientError::Write)
@@ -371,7 +371,7 @@ impl AppServer {
                     });
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err(self.closed_error("lecteur arrêté"))
+                    return Err(self.closed_error("reader stopped"))
                 }
             }
         }
@@ -399,7 +399,7 @@ impl AppServer {
                 }
                 Err(RecvTimeoutError::Timeout) => return Ok(None),
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err(self.closed_error("lecteur arrêté"))
+                    return Err(self.closed_error("reader stopped"))
                 }
             }
         }
@@ -521,6 +521,6 @@ mod tests {
             classify(r#"{"method":"turn/completed","params":{}}"#),
             Incoming::Message(Message::Notification { .. })
         ));
-        assert!(matches!(classify("pas du json"), Incoming::Closed(_)));
+        assert!(matches!(classify("not json"), Incoming::Closed(_)));
     }
 }

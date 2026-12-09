@@ -330,7 +330,7 @@ def run_turn(thread_id, turn_id, prompt):
                 return
             log({"tool_answers": [item.get("text") for item in tool["result"]["contentItems"]]})
         send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "completedAtMs": 1,
-              "item": {"type": "agentMessage", "id": f"m{turns_started}", "text": f"{calls} appels faits."}}})
+              "item": {"type": "agentMessage", "id": f"m{turns_started}", "text": f"{calls} calls made."}}})
         send({"method": "turn/completed", "params": {"threadId": thread_id,
               "turn": {"id": turn_id, "status": "completed", "items": []}}})
         return
@@ -363,7 +363,7 @@ def run_turn(thread_id, turn_id, prompt):
     log({"tool_answer": tool})
     text = tool["result"]["contentItems"][0]["text"]
     send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "completedAtMs": 1,
-          "item": {"type": "agentMessage", "id": "m1", "text": f"Consigne « {prompt} ». J'ai obtenu :\n{text}"}}})
+          "item": {"type": "agentMessage", "id": "m1", "text": f"Instruction \"{prompt}\". I got:\n{text}"}}})
     send({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {"id": turn_id, "status": "completed", "items": []}}})
 
 

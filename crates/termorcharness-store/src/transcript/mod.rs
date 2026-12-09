@@ -32,14 +32,14 @@ pub const MAX_TEXT: usize = 32 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TranscriptError {
-    #[error("identifiant de tâche invalide pour un fichier : {0:?}")]
+    #[error("invalid task id for a file: {0:?}")]
     InvalidTaskId(String),
-    #[error("transcription : {0}")]
+    #[error("transcript: {0}")]
     Io(#[from] std::io::Error),
-    #[error("transcription : JSON {0}")]
+    #[error("transcript: JSON {0}")]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Journal(#[from] JournalError),
-    #[error("verrou des transcriptions empoisonné")]
+    #[error("transcripts lock poisoned")]
     Lock,
 }

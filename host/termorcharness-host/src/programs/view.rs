@@ -302,7 +302,7 @@ mod tests {
                     "version": "0.171.0",
                     "compatibility": {
                         "status": "unknown",
-                        "message": "Codex 0.171.0 n’a pas été vérifié avec cette version de termorcharness. Version recommandée : 0.164.0.",
+                        "message": "Codex 0.171.0 was not checked with this version of termorcharness. Recommended version: 0.164.0.",
                         "recommendedVersion": "0.164.0",
                         "recommendedRange": "=0.164.0",
                     },

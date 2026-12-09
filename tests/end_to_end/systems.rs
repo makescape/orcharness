@@ -48,7 +48,7 @@ fn a_system_cannot_bind_machine_variables_to_an_mcp_server() {
             .err()
             .unwrap()
             .to_string();
-        assert!(error.contains("réglages MCP"), "{error}");
+        assert!(error.contains("MCP settings"), "{error}");
     }
     std::fs::write(
         package.join("mcp.json"),

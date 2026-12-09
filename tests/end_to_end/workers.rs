@@ -162,7 +162,7 @@ impl WorkerSource for Workers {
     }
 
     fn start(&self, mut task: Task, start: WorkerStart) -> Result<(), String> {
-        let harness = self.harness.upgrade().ok_or("harness fermé")?;
+        let harness = self.harness.upgrade().ok_or("harness closed")?;
         let state = Arc::new(Mutex::new(WorkerState::Working));
         let stop = Arc::new(AtomicBool::new(false));
         let run = Run {
@@ -204,7 +204,7 @@ impl WorkerSource for Workers {
         if let Some(run) = self.runs.lock().unwrap().get(task_id) {
             // As the host does: the turn ends where it stands, then its cell is cut.
             run.control
-                .stop("la session qui a lancé ce travailleur a été arrêtée");
+                .stop("the session that started this worker was stopped");
             run.interrupter.interrupt();
             run.stop.store(true, Ordering::SeqCst);
         }
@@ -273,7 +273,7 @@ pub(crate) fn answer(harness: &Harness, task: &str, tool_id: &str) -> String {
         .rev()
         .find(|e| e.kind == "tool.result" && e.payload["toolId"] == tool_id)
         .map(|e| e.payload["output"].as_str().unwrap_or_default().to_owned())
-        .unwrap_or_else(|| panic!("pas de tool.result pour {tool_id}"))
+        .unwrap_or_else(|| panic!("no tool.result for {tool_id}"))
 }
 
 pub(crate) fn kinds(harness: &Harness, task: &str, kind: &str) -> Vec<Value> {
@@ -291,7 +291,7 @@ pub(crate) fn kinds(harness: &Harness, task: &str, kind: &str) -> Vec<Value> {
 pub(crate) fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !done() {
-        assert!(Instant::now() < deadline, "attendu : {what}");
+        assert!(Instant::now() < deadline, "expected: {what}");
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -554,7 +554,7 @@ impl termorcharness::harness::AgentSource for NoAgents {
         _notes: &str,
         _rules: Option<&str>,
     ) -> Result<Box<dyn termorcharness::engine::Engine>, String> {
-        Err(format!("{engine} absent du test"))
+        Err(format!("{engine} missing from the test"))
     }
 
     fn home_engine(&self) -> &str {
@@ -698,7 +698,7 @@ impl termorcharness::harness::AgentSource for KernelAgents {
         _notes: &str,
         _rules: Option<&str>,
     ) -> Result<Box<dyn termorcharness::engine::Engine>, String> {
-        Err(format!("{engine} absent du test"))
+        Err(format!("{engine} missing from the test"))
     }
 
     fn home_engine(&self) -> &str {
@@ -880,7 +880,7 @@ fn a_stopped_worker_ends_its_turn_and_runs_nothing_more() {
         failed[0]["error"]
             .as_str()
             .unwrap()
-            .contains("tour arrêté avant sa fin"),
+            .contains("turn stopped before its end"),
         "{failed:?}"
     );
     assert!(kinds(&at.harness, "coord-s-w1", "turn.finished").is_empty());

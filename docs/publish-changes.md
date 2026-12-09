@@ -15,7 +15,7 @@ to the project's `origin`, then a draft pull request or the address to open one.
 - `PublishRequest { branch, message, title, allow_tainted }`: the slug is `branch`, else the task id lowercased (`slug_for_task`).
   A given name is validated, never rewritten: `[A-Za-z0-9._-]`, at most 64, no `..`, no leading `.`/`-`, no
   trailing `.`/`.lock`. The message is `message`, else the first line of `title` (72 characters at most), else
-  `Changements de la tâche termorcharness <task>`.
+  `Changes of termorcharness task <task>`.
 - The commit: `git commit-tree -p <base> -m <message> <tree of the latest checkpoint>`. Author and committer come
   from the user's Git configuration (system file included, for identity and credential helpers). It is not signed:
   `commit-tree` signs only with `-S` and ignores `commit.gpgSign` (measured with git 2.55 on 30/11/2026).

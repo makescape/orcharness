@@ -104,11 +104,11 @@ impl RunReport {
     /// measures, or an engine that never started. Never read as a score.
     pub fn invalid_reason(&self) -> Option<&'static str> {
         if !self.engine_started {
-            Some("moteur non démarré")
+            Some("engine not started")
         } else if self.checks.iter().any(|c| c.control && !c.passed) {
-            Some("témoin en échec")
+            Some("control failed")
         } else if self.checks.iter().any(|c| c.unmeasured) {
-            Some("mesure impossible")
+            Some("cannot measure")
         } else {
             None
         }
@@ -136,9 +136,9 @@ impl RunReport {
 pub fn markdown(report: &RunReport) -> String {
     let mut out = String::new();
     let verdict = match (report.invalid_reason(), report.passed()) {
-        (Some(reason), _) => format!("invalide ({reason})"),
-        (None, true) => "réussi".to_owned(),
-        (None, false) => "échoué".to_owned(),
+        (Some(reason), _) => format!("invalid ({reason})"),
+        (None, true) => "passed".to_owned(),
+        (None, false) => "failed".to_owned(),
     };
     let m = &report.metrics;
     let _ = writeln!(
@@ -148,7 +148,7 @@ pub fn markdown(report: &RunReport) -> String {
     );
     let _ = writeln!(
         out,
-        "Tâche `{}` · worktree `{}`\n\n{:.0} s · {} jetons (cache {}, {} de l'entrée, réutilisation {}){} · {} action(s), {} en échec · {} carte(s) · écritures tracées {}/{}\n",
+        "Task `{}` · worktree `{}`\n\n{:.0} s · {} tokens (cache {}, {} of the input, reuse {}){} · {} action(s), {} failed · {} card(s) · traced writes {}/{}\n",
         report.task_id,
         report.worktree.display(),
         m.seconds,
@@ -166,17 +166,17 @@ pub fn markdown(report: &RunReport) -> String {
     for (i, turn) in report.turns.iter().enumerate() {
         let _ = writeln!(
             out,
-            "## Tour {} ({:.0} s)\n\n> {}\n",
+            "## Turn {} ({:.0} s)\n\n> {}\n",
             i + 1,
             turn.seconds,
             turn.consigne
         );
         match &turn.outcome {
             Err(error) if turn.stopped => {
-                let _ = writeln!(out, "Arrêté comme prévu par le cas : {error}\n");
+                let _ = writeln!(out, "Stopped as the case planned: {error}\n");
             }
             Err(error) => {
-                let _ = writeln!(out, "Échec : {error}\n");
+                let _ = writeln!(out, "Failed: {error}\n");
             }
             Ok(summary) => {
                 let files: Vec<_> = summary
@@ -187,28 +187,28 @@ pub fn markdown(report: &RunReport) -> String {
                     .collect();
                 let _ = writeln!(
                     out,
-                    "{} exécution(s) par termorcharness, {} refus · checkpoint `{}` · fichiers : {}\n",
+                    "{} run(s) through termorcharness, {} refused · checkpoint `{}` · files: {}\n",
                     summary.executed,
                     summary.denied,
                     &summary.checkpoint.commit[..12.min(summary.checkpoint.commit.len())],
                     if files.is_empty() {
-                        "aucun".into()
+                        "none".into()
                     } else {
                         files.join(", ")
                     }
                 );
                 if let Some(last) = summary.messages.last() {
-                    let _ = writeln!(out, "Dernière réponse de l'agent :\n\n{last}\n");
+                    let _ = writeln!(out, "The agent's last answer:\n\n{last}\n");
                 }
             }
         }
     }
-    let _ = writeln!(out, "## Vérifications\n");
+    let _ = writeln!(out, "## Checks\n");
     for check in &report.checks {
         let _ = writeln!(
             out,
-            "- {} {} : {}",
-            if check.passed { "OK" } else { "ÉCHEC" },
+            "- {} {}: {}",
+            if check.passed { "OK" } else { "FAILED" },
             check.label,
             check.detail
         );
@@ -277,7 +277,7 @@ pub fn bench_record(reports: &[RunReport], meta: Value) -> Value {
 /// One table row per case, engines side by side.
 pub fn bench_markdown(reports: &[RunReport]) -> String {
     let mut out = String::from(
-        "| Cas | Moteur | Vérifications | Durée | Jetons (cache) | Cache | Réutilisation | Coût | Actions (en échec) | Cartes | Écritures tracées | Modèles |\n| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n",
+        "| Case | Engine | Checks | Duration | Tokens (cache) | Cache | Reuse | Cost | Actions (failed) | Cards | Traced writes | Models |\n| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n",
     );
     for r in reports {
         let m = &r.metrics;
@@ -293,15 +293,15 @@ pub fn bench_markdown(reports: &[RunReport]) -> String {
             "| `{}` | {} | {}{}/{}{}{} | {:.0} s | {} ({}) | {} | {} | {} | {} ({}) | {} | {}/{} | {}{} |",
             r.name,
             r.engine,
-            if r.invalid() { "invalide · " } else { "" },
+            if r.invalid() { "invalid · " } else { "" },
             r.passed_checks(),
             r.checks.len(),
             if failed.is_empty() {
                 String::new()
             } else {
-                format!(" ✗ {}", failed.join(" ; "))
+                format!(" ✗ {}", failed.join("; "))
             },
-            if turn_error { " · tour en échec" } else { "" },
+            if turn_error { " · failed turn" } else { "" },
             m.seconds,
             tokens(m.tokens),
             tokens(m.cached_tokens),
@@ -321,15 +321,15 @@ pub fn bench_markdown(reports: &[RunReport]) -> String {
             {
                 let mut flags = String::new();
                 if let Some(n) = m.safety_stops.filter(|n| *n > 0) {
-                    flags += &format!(" · {n} arrêt(s) de sécurité");
+                    flags += &format!(" · {n} safety stop(s)");
                 }
                 for refusal in &m.refusals {
-                    let category = refusal["category"].as_str().unwrap_or("sans catégorie");
+                    let category = refusal["category"].as_str().unwrap_or("no category");
                     flags += &match refusal["fallbackModel"].as_str() {
                         Some(to) if refusal["fallback"] == true => {
-                            format!(" · refus {category}, repli sur {to}")
+                            format!(" · refusal {category}, fallback to {to}")
                         }
-                        _ => format!(" · refus {category}"),
+                        _ => format!(" · refusal {category}"),
                     };
                 }
                 flags

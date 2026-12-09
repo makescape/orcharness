@@ -44,7 +44,7 @@ impl Worktree {
             Err(GitError::Failed { stderr, .. }) if stderr.is_empty() => {
                 return Err(GitError::Failed {
                     command: "fork".into(),
-                    stderr: format!("{at} ne part pas de {base}"),
+                    stderr: format!("{at} does not start from {base}"),
                 });
             }
             Err(error) => return Err(error),
@@ -84,7 +84,7 @@ pub fn export_tree(
     if entries.next().is_some() {
         return Err(GitError::Failed {
             command: "export".into(),
-            stderr: format!("{} n'est pas vide", dest.display()),
+            stderr: format!("{} is not empty", dest.display()),
         });
     }
     let _ = std::fs::remove_file(index);

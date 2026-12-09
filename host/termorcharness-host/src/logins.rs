@@ -692,7 +692,7 @@ mod tests {
             .is_err());
         let gone = AccountId::parse("travail-1").unwrap();
         let error = host.remove_engine_account(claude(), &gone).unwrap_err();
-        assert!(error.contains("autre compte"), "{error}");
+        assert!(error.contains("another account"), "{error}");
         let created = host.create_engine_account(claude(), "Travail").unwrap();
         let renamed = host
             .rename_engine_account(claude(), &AccountId::parse(&created.id).unwrap(), "Équipe")

@@ -127,7 +127,7 @@ impl std::fmt::Debug for ServerSpec {
     }
 }
 
-const SYNTAX: &str = "nom=sse:URL, nom=http:URL ou nom=stdio:[\"commande\",\"argument\"]";
+const SYNTAX: &str = "name=sse:URL, name=http:URL or name=stdio:[\"command\",\"argument\"]";
 
 /// Header names the client sets itself: a declaration may not replace them. `Host`
 /// is not one: a declared one names the virtual host behind a proxy, as in OpenCode.
@@ -180,25 +180,25 @@ impl ServerSpec {
     pub fn parse(text: &str) -> Result<Self, String> {
         let (name, rest) = text
             .split_once('=')
-            .ok_or_else(|| format!("--mcp attend {SYNTAX}, pas {text}"))?;
+            .ok_or_else(|| format!("--mcp expects {SYNTAX}, not {text}"))?;
         if !valid_name(name) {
-            return Err(format!("--mcp : nom de serveur invalide « {name} »"));
+            return Err(format!("--mcp: invalid server name \"{name}\""));
         }
         let (kind, target) = rest
             .split_once(':')
-            .ok_or_else(|| format!("--mcp {name} : transport attendu (sse:, http:, stdio:)"))?;
+            .ok_or_else(|| format!("--mcp {name}: transport expected (sse:, http:, stdio:)"))?;
         let transport = match kind {
             "sse" => TransportKind::Sse,
             "http" | "streamable-http" => TransportKind::StreamableHttp,
             "stdio" => {
                 let command: Vec<String> = serde_json::from_str(target).map_err(|_| {
                     format!(
-                        "--mcp {name} : stdio attend sa commande en tableau JSON de chaînes, par exemple stdio:[\"npx\",\"-y\",\"@modelcontextprotocol/server-everything\"], pas {target}"
+                        "--mcp {name}: stdio expects its command as a JSON array of strings, for example stdio:[\"npx\",\"-y\",\"@modelcontextprotocol/server-everything\"], not {target}"
                     )
                 })?;
                 return Self::stdio(name, command).map_err(|e| format!("--mcp {e}"));
             }
-            other => return Err(format!("--mcp {name} : transport inconnu « {other} »")),
+            other => return Err(format!("--mcp {name}: unknown transport \"{other}\"")),
         };
         Self::remote(name, transport, target).map_err(|e| format!("--mcp {e}"))
     }
@@ -206,12 +206,12 @@ impl ServerSpec {
     /// An SSE or streamable HTTP server at `url` (`http://` or `https://`).
     pub fn remote(name: &str, transport: TransportKind, url: &str) -> Result<Self, String> {
         if !valid_name(name) {
-            return Err(format!("nom de serveur invalide « {name} »"));
+            return Err(format!("invalid server name \"{name}\""));
         }
         if transport == TransportKind::Stdio {
-            return Err(format!("{name} : un serveur stdio n'a pas d'URL"));
+            return Err(format!("{name}: a stdio server has no URL"));
         }
-        Url::parse(url).map_err(|e| format!("{name} : {e}"))?;
+        Url::parse(url).map_err(|e| format!("{name}: {e}"))?;
         Ok(Self {
             name: name.into(),
             transport,
@@ -234,20 +234,20 @@ impl ServerSpec {
     /// there (no process group; a `npx` server leaves its `node` behind).
     pub fn stdio(name: &str, command: Vec<String>) -> Result<Self, String> {
         if !valid_name(name) {
-            return Err(format!("nom de serveur invalide « {name} »"));
+            return Err(format!("invalid server name \"{name}\""));
         }
         if cfg!(windows) {
             return Err(format!(
-                "{name} : les serveurs stdio ne sont pas encore pris en charge sous Windows (l'arrêt de leurs sous-processus n'y est pas géré) ; utilise sse: ou http:"
+                "{name}: stdio servers are not supported on Windows yet (stopping their subprocesses is not handled there); use sse: or http:"
             ));
         }
         match command.first() {
-            None => return Err(format!("{name} : commande stdio vide")),
+            None => return Err(format!("{name}: empty stdio command")),
             Some(program) if program.is_empty() => {
-                return Err(format!("{name} : programme stdio vide"))
+                return Err(format!("{name}: empty stdio program"))
             }
             Some(_) if command.iter().any(|a| a.contains('\0')) => {
-                return Err(format!("{name} : caractère nul dans la commande"))
+                return Err(format!("{name}: null character in the command"))
             }
             Some(_) => {}
         }
@@ -274,7 +274,7 @@ impl ServerSpec {
     pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Result<Self, String> {
         let name = &self.name;
         if self.transport == TransportKind::Stdio && !headers.is_empty() {
-            return Err(format!("{name} : un serveur stdio n'a pas d'en-têtes"));
+            return Err(format!("{name}: a stdio server has no headers"));
         }
         let hosts: Vec<&str> = headers
             .iter()
@@ -282,11 +282,11 @@ impl ServerSpec {
             .map(|(_, value)| value.as_str())
             .collect();
         if hosts.len() > 1 {
-            return Err(format!("{name} : un seul en-tête Host"));
+            return Err(format!("{name}: only one Host header"));
         }
         if hosts.first().is_some_and(|value| !host_and_port(value)) {
             return Err(format!(
-                "{name} : l'en-tête Host attend un hôte avec un port facultatif (sans espace, chemin ni caractère de contrôle)"
+                "{name}: the Host header expects a host with an optional port (no space, path or control character)"
             ));
         }
         for (header, value) in &headers {
@@ -295,11 +295,11 @@ impl ServerSpec {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
             if !token || RESERVED_HEADERS.contains(&header.to_ascii_lowercase().as_str()) {
-                return Err(format!("{name} : en-tête refusé « {header} »"));
+                return Err(format!("{name}: header refused \"{header}\""));
             }
             if value.contains(['\r', '\n', '\0']) {
                 return Err(format!(
-                    "{name} : la valeur de l'en-tête {header} tient sur une ligne"
+                    "{name}: the value of header {header} must fit on one line"
                 ));
             }
         }
@@ -311,18 +311,14 @@ impl ServerSpec {
     pub fn with_env(mut self, env: Vec<(String, String)>) -> Result<Self, String> {
         let name = &self.name;
         if self.transport != TransportKind::Stdio && !env.is_empty() {
-            return Err(format!(
-                "{name} : seul un serveur stdio reçoit des variables (env)"
-            ));
+            return Err(format!("{name}: only a stdio server gets variables (env)"));
         }
         for (variable, value) in &env {
             if !redact::variable_name(variable) {
-                return Err(format!("{name} : nom de variable invalide « {variable} »"));
+                return Err(format!("{name}: invalid variable name \"{variable}\""));
             }
             if value.contains('\0') {
-                return Err(format!(
-                    "{name} : caractère nul dans la variable {variable}"
-                ));
+                return Err(format!("{name}: null character in variable {variable}"));
             }
         }
         self.env = env;

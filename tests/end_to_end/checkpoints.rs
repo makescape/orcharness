@@ -166,7 +166,7 @@ fn nothing_goes_back_during_a_turn_nor_to_an_unknown_checkpoint() {
             "{error}"
         );
         assert!(
-            error.to_string().contains("tours qui en ont : 1"),
+            error.to_string().contains("turns that have one: 1"),
             "{error}"
         );
     }
@@ -350,7 +350,7 @@ fn a_session_without_a_project_forks_into_its_own_folder_and_a_user_folder_does_
     harness.close_task(task).unwrap();
     let refused = harness.fork_task("mine-1", "1", "mine-2").err();
     assert!(
-        matches!(&refused, Some(HarnessError::Fork(why)) if why.contains("dossier à toi")),
+        matches!(&refused, Some(HarnessError::Fork(why)) if why.contains("a folder of yours")),
         "{refused:?}"
     );
     assert!(harness.journal().task_events("mine-2").unwrap().is_empty());
@@ -389,6 +389,6 @@ fn a_task_in_a_folder_gone_leaves_nothing() {
         .unwrap_err()
         .to_string();
     // Refused for its folder, not for anything checked before it.
-    assert!(error.contains("dossier introuvable"), "{error}");
+    assert!(error.contains("folder not found"), "{error}");
     assert!(!dir.path().join("data/scratch/gone-1").exists());
 }

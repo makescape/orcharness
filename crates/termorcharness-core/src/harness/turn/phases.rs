@@ -17,7 +17,11 @@ impl Harness {
             .flatten()
             .map(|note| format!("Operator note: {note}\n\n{consigne}"));
         if (task.runtime.context || task.runtime.verify) && !engine.supports_runtime() {
-            return Err(crate::engine::EngineError("ce moteur ne prend pas en charge la boucle expérimentale ; Claude nécessite Agent SDK".into()).into());
+            return Err(crate::engine::EngineError(
+                "this engine does not support the experimental loop; Claude needs the Agent SDK"
+                    .into(),
+            )
+            .into());
         }
         engine.set_request_trace(self.config.flags.on(crate::flags::Flag::RuntimeTrace));
         engine.set_mode(task.mode)?;
@@ -152,7 +156,7 @@ impl Harness {
         }
         let turn = task.turn;
         let checkpoint = task.worktree.checkpoint(
-            &format!("termorcharness {} · tour {turn}", task.id),
+            &format!("termorcharness {} · turn {turn}", task.id),
             &task.scratch,
         )?;
         self.record(

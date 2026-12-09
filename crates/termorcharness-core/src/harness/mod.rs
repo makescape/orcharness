@@ -318,7 +318,7 @@ impl Harness {
         };
         if !id(engine) || !id(what) {
             return Err(HarnessError::Engine(crate::engine::EngineError(format!(
-                "événement de moteur invalide : engine.{engine}.{what}"
+                "invalid engine event: engine.{engine}.{what}"
             ))));
         }
         self.record(task_id, None, &format!("engine.{engine}.{what}"), payload)

@@ -2,7 +2,7 @@
 
 This repository owns the standalone Rust execution harness, machine host, RPC contract and Claude bridge.
 Read `docs/agents/architecture.md` and the relevant topic documentation before changing behavior.
-Use Bun for TypeScript. Keep code, comments and documentation in English; user-visible messages are French.
+Use Bun for TypeScript. Keep code, comments and documentation in English; user-visible messages are English (owner decision of 09/12/2026, #213: as Codex CLI and OpenCode, the harness speaks English only; termorcli shows its texts as received).
 Use isolated kernels for agent execution. Preserve permission, journal and platform guarantees.
 Native ACP agents (`agy` first) are an explicit exception granted 01/12/2026: `native`, dev mode only, their own
 tools behind harness cards. agy is on standby (the owner has no account yet): compiled only with the cargo feature

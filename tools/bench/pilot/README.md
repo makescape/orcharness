@@ -23,8 +23,8 @@ borrows the CLI's login, as `docs/agents/engine-accounts.md` describes (decision
 engine sandbox, Claude Code gets the CLI's access token only and Codex the CLI's login over app-server, read on the
 host; neither engine is granted `~/.claude` or `~/.codex`). The readiness holds a provider back unless its login is
 certain: Claude only when `claude auth status --json` exits 0 with `loggedIn: true` and `authMethod: claude.ai`
-(`claudeProblem`), Codex only when `termorcharness status` with no home exits 0, shows a ChatGPT account `via le CLI
-Codex` and a quota that reads (`codexAccount`, also before each Codex run). Anything else, a timeout included, is not
+(`claudeProblem`), Codex only when `termorcharness status` with no home exits 0, shows a ChatGPT account `through the
+Codex CLI` and a quota that reads (`codexAccount`, also before each Codex run). Anything else, a timeout included, is not
 ready, with the reason and the CLI's own sign-in command. The report's notes name the logins of the arms played. Pi
 runs on a profile of its own (`--pi-agent-dir`, default `~/.pi/termorcharness-pilot`), signed in once to ChatGPT. API
 keys are never used. The CLI login path itself is covered by the Rust tests (`tests/cli_login.rs`,
@@ -132,13 +132,13 @@ The measured stop point is the start of the counted tool for every arm. The benc
 (`STOP_POLL` in `termorcharness-bench`), well inside the half second the shortest tool of these cases takes; Pi gets
 its `abort` on the `tool_execution_start` event itself. A stop that lands after the counted tool already ended (the
 bench saw its end, or Pi reported it ended without its own abort status, an ordinary error included: `lateStop`) is
-counted apart (`lateStops`) and the report says it (`n/N, dont k après la fin de l’outil`).
+counted apart (`lateStops`) and the report says it (`n/N, k of them after the tool ended`).
 
 The arms do not get the Stop at the same instant, and the pilot measures the gap rather than hide it: the bench arms
 get it at the next journal poll after the counted action was journaled as started, Pi on its start event. Each run
 records the longest delay between that start and its Stop (`stopLagMs`: the bench's `StopWatch`, from the action's
 journal time; for Pi, from when the runner read the event), and the report gives the largest per case and arm
-(`délai max N ms`, `après lecture de l’événement` for Pi). Pi's figure does not measure the time between Pi starting
+(`longest delay N ms`, `after reading the event` for Pi). Pi's figure does not measure the time between Pi starting
 the tool and the runner reading its event (Pi writing it, the RPC pipe, the decoding): it is the runner's reaction
 after reading, not a Stop that reached Pi's tool with no delay. A native tool short enough to
 start and end between two polls is a late stop; if the turn also ends before the next poll, the stop never fired
@@ -187,7 +187,7 @@ duration Claude Code does not report counts at the one-hour rate, the dearer one
 
 The report's header gives what the ledger counts against the cap and the admission ceiling, split into the spend
 measured (whole costs, and the priced floors of the incomplete runs) and the provision charged on top of them for
-the attempts whose cost is unknown (`Compté contre le plafond : … dont … mesurés et … de bornes hautes`).
+the attempts whose cost is unknown (`Counted against the cap: ... of which ... measured and ... of upper bounds`).
 
 The cost is the API equivalent computed from token counts, not a bill: subscriptions spend a quota.
 

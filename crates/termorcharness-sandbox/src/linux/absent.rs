@@ -79,7 +79,7 @@ impl Placeholders {
     ) -> Result<Self, String> {
         let error = |what: &str, e: std::io::Error| {
             format!(
-                "registre des chemins protégés absents {} : {what} : {e}",
+                "registry of the missing protected paths {}: {what}: {e}",
                 registry.display()
             )
         };
@@ -87,20 +87,20 @@ impl Placeholders {
             .recursive(true)
             .mode(0o700)
             .create(registry)
-            .map_err(|e| error("dossier", e))?;
+            .map_err(|e| error("folder", e))?;
         let folder = open_at(None, registry, libc::O_PATH | libc::O_DIRECTORY)
-            .map_err(|e| error("dossier", e))?;
+            .map_err(|e| error("folder", e))?;
         let lock = open_at(
             Some(&folder),
             Path::new(LOCK),
             libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW,
         )
         .map(std::fs::File::from)
-        .map_err(|e| error("verrou", e))?;
+        .map_err(|e| error("lock", e))?;
         let proc = open_at(None, Path::new("/proc"), libc::O_PATH | libc::O_DIRECTORY)
             .map_err(|e| error("/proc", e))?;
-        let me = launcher_id(&proc).map_err(|e| error("identité du lanceur", e))?;
-        let record = CString::new(me).map_err(|e| error("nom", e.into()))?;
+        let me = launcher_id(&proc).map_err(|e| error("launcher identity", e))?;
+        let record = CString::new(me).map_err(|e| error("name", e.into()))?;
         let started_in = mount_namespace(&proc);
         let mut made = Self {
             registry: folder,
@@ -112,7 +112,7 @@ impl Placeholders {
             bind: Vec::new(),
         };
         made.locked(|made| made.fill(absent, protected))
-            .map_err(|e| error("création", e))?;
+            .map_err(|e| error("creation", e))?;
         Ok(made)
     }
 

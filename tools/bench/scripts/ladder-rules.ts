@@ -195,8 +195,8 @@ export function judge(exit: number, auditExit: number, record: BenchRecord | nul
 export function codexQuota(statusText: string): { percent: number } | { problem: string } {
   const lines = statusText.split('\n').filter((l) => l.startsWith('Quotas'))
   if (!lines.length) return { problem: 'no quota line in termorcharness status (not logged in?)' }
-  if (lines.some((l) => l.includes('bloqué'))) return { problem: 'included usage blocked by the service' }
-  const percents = lines.flatMap((l) => [...l.matchAll(/(\d+) % sur/g)].map((m) => Number(m[1])))
+  if (lines.some((l) => l.includes('blocked'))) return { problem: 'included usage blocked by the service' }
+  const percents = lines.flatMap((l) => [...l.matchAll(/(\d+)% over/g)].map((m) => Number(m[1])))
   if (!percents.length) return { problem: `unreadable quota: ${lines.join(' / ')}` }
   return { percent: Math.max(...percents) }
 }

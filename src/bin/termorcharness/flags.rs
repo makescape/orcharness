@@ -6,7 +6,7 @@ use termorcharness::flags::{self, Flag, FLAGS};
 pub fn list(options: &Options) -> Result<(), String> {
     let flags = options.flags()?;
     let path = options.data_dir().join(flags::FLAGS_FILE);
-    println!("{}", paint(DIM, &format!("Fichier : {}", path.display())));
+    println!("{}", paint(DIM, &format!("File: {}", path.display())));
     for spec in FLAGS {
         let on = flags.on(spec.flag);
         let state = if on {
@@ -34,11 +34,7 @@ pub fn set(options: &Options, name: &str, value: &str) -> Result<(), String> {
         "on" => Some(true),
         "off" => Some(false),
         "default" => None,
-        _ => {
-            return Err(format!(
-                "flags set {name} : on, off ou default, pas {value}"
-            ))
-        }
+        _ => return Err(format!("flags set {name}: on, off or default, not {value}")),
     };
     flags::write_file(&options.data_dir(), flag, on).map_err(|e| e.to_string())?;
     list(options)

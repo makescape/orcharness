@@ -31,13 +31,13 @@ fn check_tools(init: &Value, offered: impl Fn(&str) -> bool) -> Result<(), Engin
     let extra: Vec<&str> = tools.iter().copied().filter(|t| !offered(t)).collect();
     if !extra.is_empty() {
         return Err(EngineError(format!(
-            "Claude Code expose d'autres outils que {TOOL_ID} : {} ; session arrêtée",
+            "Claude Code exposes tools other than {TOOL_ID}: {}; session stopped",
             extra.join(", ")
         )));
     }
     if !tools.contains(&TOOL_ID) {
         return Err(EngineError(format!(
-            "{TOOL_ID} absent de la session Claude (serveur MCP {MCP_SERVER} : {})",
+            "{TOOL_ID} missing from the Claude session (MCP server {MCP_SERVER}: {})",
             init["mcp_servers"]
         )));
     }
@@ -66,7 +66,7 @@ impl ClaudeEngine {
                 Ok(())
             } else {
                 Err(EngineError(
-                    "Claude Code doit exposer WebSearch comme seul outil".into(),
+                    "Claude Code must expose WebSearch as its only tool".into(),
                 ))
             };
         }

@@ -15,7 +15,7 @@ use termorcharness_engine_claude::engine::{probe, ClaudeEngine};
 use termorcharness_engine_claude::{ClaudeConfig, EngineSandbox};
 
 #[test]
-#[ignore = "un tour Haiku sur le login du CLI (~/.claude)"]
+#[ignore = "a Haiku turn on the CLI login (~/.claude)"]
 fn the_cli_login_runs_a_plan_turn_under_the_engine_sandbox() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
@@ -73,7 +73,7 @@ fn the_cli_login_runs_a_plan_turn_under_the_engine_sandbox() {
     assert!(account.subscription.is_some(), "{account:?}");
 
     let mut engine = ClaudeEngine::connect(config, Duration::from_secs(120))
-        .expect("`claude auth login` dans un terminal d'abord");
+        .expect("`claude auth login` in a terminal first");
     engine.set_cwd(task.worktree.path.clone());
     let summary = harness
         .run_turn(

@@ -92,8 +92,8 @@ its engine and stops at the first failure, restarts nothing. To word it, the fai
 result is handled, an interrupt's drain included. It only reads the CLI's file (`cli_current_token`) and compares: a
 different usable token there says `CLI_TOKEN_STALE`, even after a failed renewal (the CLI renewed since; the next check
 clears the failure). Otherwise, after a failed renewal, it reports that renewal's error (`CLI_RENEW_FAILED` and its
-instruction), which also covers an expired token left unchanged in the file. The failed turn is not replayed. "aucun compte Claude
-connecté" (`NOT_LOGGED_IN`) and `CLI_NOT_LOGGED_IN` stay for a login that is really gone, with no renewal failure
+instruction), which also covers an expired token left unchanged in the file. The failed turn is not replayed. "no Claude account
+signed in" (`NOT_LOGGED_IN`) and `CLI_NOT_LOGGED_IN` stay for a login that is really gone, with no renewal failure
 kept; an unusable CLI login says `CLI_SIGNED_OUT` or `CLI_RENEW_FAILED`. Measured on Linux with a fake Claude
 Code (`tests/cli_token.rs`, `a_token_the_cli_renewed_while_claude_ran_restarts_it_on_the_current_one`); not measured
 on Windows. On macOS
@@ -110,12 +110,12 @@ nothing was named, so no session of the window ever fell back and a machine sign
 refused with `NOT_LOGGED_IN`); the CLI's runs, with or without `--account default`. Another account's instance, an
 API key, an OpenRouter gateway or a home named with `--claude-home` never falls back. With neither signed in the start
 is refused with `NOT_LOGGED_IN`, which names `claude auth login` beside termorcharness's own sign-in. The listing already leaves a signed-out default account out beside the CLI account
-(`shown`), which is then the first one. `termorcharness login --engine claude` without `--account` says "Déjà connecté
-via Claude Code" instead of starting a sign-in, only once the start path's own check passes (`cli_login_usable`: the
+(`shown`), which is then the first one. `termorcharness login --engine claude` without `--account` says "Already logged in
+through Claude Code" instead of starting a sign-in, only once the start path's own check passes (`cli_login_usable`: the
 token readable and fresh, or renewed by the CLI); otherwise it says why and signs in termorcharness's own account
 (`--account default` does so anyway). `termorcharness status` says "via Claude Code (login du CLI)". The same for Codex:
 the CLI's runs take `codex-home`, else `~/.codex/auth.json` (`with_cli_login`), whose login is read, and renewed by the
-CLI, only once `codex-home` says it has none; `termorcharness login` says "Déjà connecté à ChatGPT via le CLI Codex"
+CLI, only once `codex-home` says it has none; `termorcharness login` says "Already logged in to ChatGPT through the Codex CLI"
 once the login is usable as a start would find it (`cli_login_usable`), and its sign-in and sign-out only ever touch
 `codex-home` (`tests/cli_login.rs`). Errors never carry the borrowed token: secret values are masked in Claude Code's stderr before it is cut short
 (`stream::Masker`, values cut between two reads included), errors keep a short redacted tail
@@ -169,7 +169,7 @@ Windows (AppContainer). Linux uses `file` since 02/12/2026: a login an earlier b
 migrated, since the sandbox could never use it; sign that account in again.
 Two identities: with the managed `default` account signed in as A in the keyring and the Codex CLI signed in as B,
 the account's home now looks signed out, so its runs fall back on the CLI's login (`with_cli_login`) and use B, and
-`termorcharness login` alone says "Déjà connecté à ChatGPT via le CLI Codex". To get A back, sign the managed account
+`termorcharness login` alone says "Already logged in to ChatGPT through the Codex CLI". To get A back, sign the managed account
 in from a window (`harness_login` on that account), or from the CLI on the daemon's own data:
 `termorcharness --data <dataDir> login --account default`, `<dataDir>` as `harness_status` answers it, the absolute folder the
 daemon opened (its `TERMORCHARNESS_DATA`, relative or set by a service where this terminal does not see it); when the daemon runs on the default

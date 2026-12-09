@@ -256,8 +256,7 @@ pub static CONTRACT: Contract = Contract::new(
 /// `auth list --format json`: `[{"id", "name", "connections": [{"type", "id", "label",
 /// "method"}]}]`, no secret in it; other fields are ignored.
 pub fn parse_providers(bytes: &[u8]) -> Result<Vec<AuthProvider>, String> {
-    serde_json::from_slice(bytes)
-        .map_err(|e| format!("liste des connexions d’OpenCode illisible : {e}"))
+    serde_json::from_slice(bytes).map_err(|e| format!("OpenCode connection list unreadable: {e}"))
 }
 
 /// `models --standalone`: one `provider/model` per line, the providers it reaches. Not
@@ -494,7 +493,7 @@ mod tests {
         assert_eq!(parse_providers(b"[]").unwrap(), Vec::new());
         assert!(parse_providers(b"Error: no")
             .unwrap_err()
-            .contains("illisible"));
+            .contains("unreadable"));
         // The window gets `kind`, not OpenCode's `type`.
         let sent = serde_json::to_value(connection).unwrap();
         assert_eq!(sent["kind"], "credential");
@@ -656,7 +655,7 @@ mod tests {
         assert_eq!((choice.source, &choice.program), ("termorcharness", &copy));
         let seen = choice.machine.unwrap();
         assert_eq!(seen.status, Status::Broken);
-        assert!(seen.message.unwrap().contains("connu pour ne pas marcher"));
+        assert!(seen.message.unwrap().contains("known not to work"));
         // Validated on this machine by its local contract result: `supported`, said so.
         let mut validated = Manifest::embedded();
         validated.set_local_versions(vec![("opencode".into(), "2.2.9".into())]);

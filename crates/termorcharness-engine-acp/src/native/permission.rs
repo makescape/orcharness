@@ -62,19 +62,19 @@ pub fn read(
         })
     };
     if !turn_running {
-        return refuse("aucun tour en cours");
+        return refuse("no turn running");
     }
     if session.is_none() || params["sessionId"].as_str() != session {
-        return refuse("demande d’une autre session");
+        return refuse("request from another session");
     }
     let Some(call) = params["toolCall"]["toolCallId"].as_str() else {
-        return refuse("demande sans toolCallId");
+        return refuse("request without a toolCallId");
     };
     let Some(reject) = reject.clone() else {
-        return refuse("demande sans option de refus");
+        return refuse("request without a reject option");
     };
     let Some(allow) = option(&["allow_once"]) else {
-        return refuse("demande sans option allow_once");
+        return refuse("request without an allow_once option");
     };
     Ok(Pending {
         rpc: rpc.clone(),
@@ -227,7 +227,7 @@ impl Calls {
             && !call.allowed
         {
             return Err(format!(
-                "l’agent a utilisé son outil « {} » ({}) sans demander la permission : session arrêtée",
+                "the agent used its tool \"{}\" ({}) without asking for permission: session stopped",
                 call.title, call.kind
             ));
         }
@@ -283,7 +283,7 @@ mod tests {
         let refused = read(&json!(1), &request(no_reject), Some("s1"), true).unwrap_err();
         assert_eq!(refused.answer, None);
         let other = read(&json!(1), &request(all_options()), Some("s2"), true).unwrap_err();
-        assert_eq!(other.reason, "demande d’une autre session");
+        assert_eq!(other.reason, "request from another session");
         let idle = read(&json!(1), &request(all_options()), Some("s1"), false).unwrap_err();
         assert_eq!(idle.reason, "aucun tour en cours");
     }
@@ -311,7 +311,7 @@ mod tests {
         let error = calls
             .update(&json!({ "toolCallId": "e", "status": "completed" }))
             .unwrap_err();
-        assert!(error.contains("session arrêtée"), "{error}");
+        assert!(error.contains("session stopped"), "{error}");
         calls.allow("w");
         calls
             .update(&json!({ "toolCallId": "w", "kind": "edit", "status": "completed" }))

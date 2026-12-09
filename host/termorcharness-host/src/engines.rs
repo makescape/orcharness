@@ -1430,7 +1430,7 @@ mod tests {
         assert_eq!(ttl(&at).unwrap().as_deref(), Some("1h"));
         std::env::set_var(CLAUDE_CACHE_TTL_ENV, "2h");
         let refused = ttl(&at).unwrap_err();
-        assert!(refused.contains("durée de cache inconnue"), "{refused}");
+        assert!(refused.contains("unknown cache duration"), "{refused}");
         std::env::remove_var(CLAUDE_CACHE_TTL_ENV);
     }
 

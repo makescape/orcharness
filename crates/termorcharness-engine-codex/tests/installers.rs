@@ -11,7 +11,7 @@ use termorcharness_engine_codex::{CodexConfig, EngineSandbox, CODEX_VERSION};
 use termorcharness_sandbox::testing::{backend_or_skip, install_global, INSTALLERS};
 
 #[test]
-#[ignore = "installe Codex par npm, pnpm et bun (réseau)"]
+#[ignore = "installs Codex with npm, pnpm and bun (network)"]
 fn codex_installed_by_each_package_manager_starts_under_the_engine_sandbox() {
     if backend_or_skip().is_none() {
         return;
@@ -37,7 +37,7 @@ fn codex_installed_by_each_package_manager_starts_under_the_engine_sandbox() {
             config.sandbox = Some(EngineSandbox::default());
             let (_server, version) = config
                 .connect_versioned()
-                .unwrap_or_else(|e| panic!("{installer}, NODE_OPTIONS {options:?} : {e}"));
+                .unwrap_or_else(|e| panic!("{installer}, NODE_OPTIONS {options:?}: {e}"));
             assert_eq!(version.as_deref(), Some(CODEX_VERSION), "{installer}");
         }
     }

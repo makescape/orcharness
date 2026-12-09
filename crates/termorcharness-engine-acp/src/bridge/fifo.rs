@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 fn c_name(name: &str) -> io::Result<CString> {
-    CString::new(name).map_err(|_| io::Error::other("nom invalide"))
+    CString::new(name).map_err(|_| io::Error::other("invalid name"))
 }
 
 fn open_at(dir: Option<&OwnedFd>, name: &CString, flags: libc::c_int) -> io::Result<OwnedFd> {
@@ -25,8 +25,8 @@ fn open_at(dir: Option<&OwnedFd>, name: &CString, flags: libc::c_int) -> io::Res
 
 /// The folder at `path`, not a link to one.
 pub(super) fn open_dir(path: &Path) -> io::Result<OwnedFd> {
-    let path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::other("chemin invalide"))?;
+    let path =
+        CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::other("invalid path"))?;
     open_at(
         None,
         &path,
@@ -50,7 +50,7 @@ fn require_fifo(fd: &OwnedFd) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     if stat.st_mode & libc::S_IFMT != libc::S_IFIFO {
-        return Err(io::Error::other("pas un tube nommé"));
+        return Err(io::Error::other("not a named pipe"));
     }
     Ok(())
 }

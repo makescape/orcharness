@@ -105,7 +105,7 @@ fn termorcharness_show_of_a_secret_file_taints_the_task_and_the_next_exit_takes_
             (
                 "web.fetch",
                 false,
-                Some("contexte contaminé par une image de `.env.png` montrée au modèle")
+                Some("context tainted by an image of `.env.png` shown to the model")
             ),
         ],
         "the grant of turn 1 never covers the exit after the image"

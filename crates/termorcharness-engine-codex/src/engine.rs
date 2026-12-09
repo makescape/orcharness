@@ -112,14 +112,14 @@ fn search_mcp_servers(response: &Value) -> Result<Option<&Map<String, Value>>, E
         || config["approval_policy"] != "never"
     {
         return Err(EngineError(
-            "configuration de recherche isolée refusée par Codex".into(),
+            "isolated search configuration refused by Codex".into(),
         ));
     }
     match config.get("mcp_servers") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Object(servers)) => Ok(Some(servers)),
         _ => Err(EngineError(
-            "Codex a renvoyé une liste de serveurs MCP illisible pour la recherche".into(),
+            "Codex sent back an unreadable MCP server list for the search".into(),
         )),
     }
 }
@@ -149,7 +149,7 @@ fn search_mcp_error(names: &[String], error: EngineError) -> EngineError {
         .join(", ");
     let reason = error.0;
     EngineError(format!(
-        "impossible de confirmer la désactivation MCP pour {names} : {reason}"
+        "cannot confirm that MCP is turned off for {names}: {reason}"
     ))
 }
 
@@ -167,7 +167,7 @@ fn verify_search_config(response: &Value, names: &[String]) -> Result<(), Engine
         });
     if let Some(name) = unconfirmed {
         return Err(EngineError(format!(
-            "désactivation du serveur MCP {name:?} non confirmée par Codex pour la recherche"
+            "Codex did not confirm that MCP server {name:?} is turned off for the search"
         )));
     }
     Ok(())
@@ -187,7 +187,7 @@ pub(crate) fn web_search_config(
 ) -> Result<CodexConfig, EngineError> {
     if config.gateway.is_some() {
         return Err(EngineError(
-            "ce fournisseur Codex n’offre pas de recherche native".into(),
+            "this Codex provider offers no native search".into(),
         ));
     }
     // The parent's denied roots stay (a private folder it was kept out of), the data's added.
@@ -289,9 +289,9 @@ impl CodexEngine {
         let check_version = |version: Option<&str>| {
             if config.mode == Mode::Termorcharness && !config.accepts(version) {
                 return Err(EngineError(format!(
-                    "Codex {} n'est pas une version qu'termorcharness fait tourner ({}) : installer la \
-                     version {CODEX_VERSION} depuis termorcharness, ou valider la nouvelle avec le test de contrat",
-                    version.unwrap_or("de version inconnue"),
+                    "Codex {} is not a version termorcharness runs ({}): install \
+                     version {CODEX_VERSION} from termorcharness, or validate the new one with the contract test",
+                    version.unwrap_or("of unknown version"),
                     config.accepted_versions.join(", ")
                 )));
             }
@@ -344,7 +344,7 @@ impl CodexEngine {
         let account = auth::account(&mut server).map_err(err)?;
         if account.kind.is_none() && account.requires_openai_auth {
             return Err(EngineError(
-                "aucun compte ChatGPT connecté : se connecter dans Forfait et usage, ou lancer `termorcharness login`".into(),
+                "no ChatGPT account signed in: sign in under Plan and usage, or run `termorcharness login`".into(),
             ));
         }
         Ok(Self {
@@ -424,7 +424,7 @@ impl CodexEngine {
             .as_ref()
             .map(|search| &search.cwd)
             .or(self.cwd.as_ref())
-            .ok_or_else(|| EngineError("dossier de travail non défini (set_cwd)".into()))?;
+            .ok_or_else(|| EngineError("working folder not set (set_cwd)".into()))?;
         let mut params = thread_start_params(&self.config, cwd);
         if let Some(search) = &self.web_search {
             let config = read_search_config(&mut self.server, cwd, self.config.request_timeout)
@@ -445,7 +445,7 @@ impl CodexEngine {
         let id = result
             .pointer("/thread/id")
             .and_then(Value::as_str)
-            .ok_or_else(|| EngineError(format!("thread/start sans id : {result}")))?
+            .ok_or_else(|| EngineError(format!("thread/start without an id: {result}")))?
             .to_owned();
         self.thread_model = result
             .get("model")
@@ -537,7 +537,7 @@ impl CodexEngine {
             Some(result) => self.server.respond(id, result).map_err(err)?,
             None => self
                 .server
-                .respond_error(id, -32601, &format!("{method} refusé par termorcharness"))
+                .respond_error(id, -32601, &format!("{method} refused by termorcharness"))
                 .map_err(err)?,
         }
         Ok(Some(EngineStep::Event {
@@ -565,7 +565,7 @@ impl CodexEngine {
                     _ => &method,
                 };
                 Err(self.refuse_tools(format!(
-                    "Codex a appelé un outil interdit pendant la recherche web : {tool}"
+                    "Codex called a tool forbidden during the web search: {tool}"
                 )))
             }
             Message::Request { id, method, params } if method == "item/tool/requestUserInput" => {
@@ -601,7 +601,7 @@ impl CodexEngine {
                     .respond(&id, dynamic_response(false, text))
                     .map_err(err)?;
                 Err(self.refuse_tools(
-                    "appel d'outil avant la vérification des outils Codex : tour arrêté".into(),
+                    "tool call before the Codex tools were checked: turn stopped".into(),
                 ))
             }
             Message::Request { id, method, params } if method == "item/tool/call" => {
@@ -655,7 +655,7 @@ impl CodexEngine {
                 if self.web_search.is_some() {
                     if let Some(tool) = forbidden_search_call(item) {
                         return Err(self.refuse_tools(format!(
-                            "Codex a appelé un outil interdit pendant la recherche web : {tool}"
+                            "Codex called a tool forbidden during the web search: {tool}"
                         )));
                     }
                 }
@@ -776,7 +776,7 @@ impl CodexEngine {
                             Some(EngineStep::Done)
                         }
                         Some("interrupted") => {
-                            return Err(EngineError("tour Codex interrompu".into()))
+                            return Err(EngineError("Codex turn interrupted".into()))
                         }
                         _ => {
                             let detail =
@@ -784,7 +784,7 @@ impl CodexEngine {
                             self.refusal = turn.get("error").and_then(|error| {
                                 crate::refusal::classify(error, self.rate_limits.as_ref())
                             });
-                            return Err(EngineError(format!("tour Codex en échec {detail}")));
+                            return Err(EngineError(format!("Codex turn failed {detail}")));
                         }
                     }
                 }
@@ -1093,7 +1093,7 @@ impl Engine for CodexEngine {
     }
     fn reset_context(&mut self) -> Result<(), EngineError> {
         if self.pending_call.is_some() {
-            return Err(EngineError("appel d'outil encore en attente".into()));
+            return Err(EngineError("tool call still pending".into()));
         }
         self.thread_id = None;
         self.thread_model = None;
@@ -1274,7 +1274,7 @@ impl Engine for CodexEngine {
         let turn = result
             .pointer("/turn/id")
             .and_then(Value::as_str)
-            .ok_or_else(|| EngineError(format!("turn/start sans id : {result}")))?;
+            .ok_or_else(|| EngineError(format!("turn/start without an id: {result}")))?;
         self.turn_id = Some(turn.to_owned());
         self.last_activity = None;
         self.deadline = Some(Instant::now() + self.turn_timeout);
@@ -1362,7 +1362,7 @@ impl CodexEngine {
             let pending = self
                 .pending_call
                 .take()
-                .ok_or_else(|| EngineError("résultat d'outil sans appel en attente".into()))?;
+                .ok_or_else(|| EngineError("tool result without a pending call".into()))?;
             // A sub-agent or a card can take minutes: the limit is on the engine's own time.
             self.last_activity = None;
             self.deadline = Some(Instant::now() + self.turn_timeout);
@@ -1397,7 +1397,7 @@ impl CodexEngine {
                 self.interrupt();
                 self.deadline = None;
                 return Err(EngineError(format!(
-                    "tour Codex de plus de {} s : interrompu",
+                    "Codex turn longer than {} s: interrupted",
                     self.turn_timeout.as_secs()
                 )));
             }
@@ -1681,7 +1681,7 @@ mod tests {
             return;
         }
         let Some(python) = termorcharness_kernel::find_python() else {
-            termorcharness_sandbox::testing::skip("Python indisponible pour le transport scripté");
+            termorcharness_sandbox::testing::skip("Python unavailable for the scripted transport");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -1703,7 +1703,7 @@ mod tests {
         for (mode, expected) in [
             ("valid", "Codex result"),
             ("malformed", "invalid JSON list"),
-            ("signed-out", "aucun compte ChatGPT connecté"),
+            ("signed-out", "no ChatGPT account signed in"),
             ("forbidden-tool", "functions.exec_command"),
         ] {
             std::fs::write(data.join("fixture-mode"), mode).unwrap();
@@ -1810,7 +1810,7 @@ mod tests {
             return None;
         }
         let Some(python) = termorcharness_kernel::find_python() else {
-            termorcharness_sandbox::testing::skip("Python indisponible pour le transport scripté");
+            termorcharness_sandbox::testing::skip("Python unavailable for the scripted transport");
             return None;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -1900,7 +1900,7 @@ mod tests {
             return;
         };
         let error = result.unwrap_err().0;
-        assert!(error.contains("serveur MCP \"two.words\""), "{error}");
+        assert!(error.contains("MCP server \"two.words\""), "{error}");
         assert_eq!(observed, [json!([true, true]), json!([false, true])]);
     }
 
@@ -1912,7 +1912,7 @@ mod tests {
         };
         assert_eq!(
             result.unwrap_err().0,
-            "Codex expose un outil interdit pendant la recherche web : functions.exec_command"
+            "Codex exposes a tool forbidden during the web search: functions.exec_command"
         );
     }
 
@@ -1928,7 +1928,7 @@ mod tests {
             };
             assert_eq!(
                 result.unwrap_err().0,
-                format!("Codex a appelé un outil interdit pendant la recherche web : {tool}")
+                format!("Codex called a tool forbidden during the web search: {tool}")
             );
         }
     }
@@ -1954,7 +1954,7 @@ mod tests {
         assert!(verify_search_config(&config, &[])
             .unwrap_err()
             .0
-            .contains("isolée"));
+            .contains("isolated"));
     }
 
     #[test]

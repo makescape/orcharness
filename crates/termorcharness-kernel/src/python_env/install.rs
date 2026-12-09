@@ -145,7 +145,7 @@ fn build(
     run(venv, left().min(Duration::from_secs(120))).map_err(|error| {
         // Debian and Ubuntu ship venv's pip apart (python3-venv).
         let hint = match error.contains("ensurepip") {
-            true => " (installer le paquet python3-venv de la distribution)",
+            true => " (install the distribution's python3-venv package)",
             false => "",
         };
         EnvError::Venv(format!("{error}{hint}"))

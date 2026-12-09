@@ -95,7 +95,7 @@ impl Lane {
             Lane::Loopback => (
                 Arc::new(move |job: &Job| match job.kind {
                     ASK_LOOPBACK => answer(job, &ports),
-                    _ => Err((REFUSED, "demande inconnue".into())),
+                    _ => Err((REFUSED, "unknown request".into())),
                 }),
                 LOOPBACK_WORKERS,
             ),
@@ -117,7 +117,7 @@ impl HelperEnd {
     pub(crate) fn new(channel: OwnedFd, pid: libc::pid_t) -> Result<Self, String> {
         Ok(HelperEnd {
             channel,
-            process: pidfd(pid).map_err(|e| format!("pidfd de la sortie réseau : {e}"))?,
+            process: pidfd(pid).map_err(|e| format!("pidfd of the network egress: {e}"))?,
         })
     }
 
@@ -147,7 +147,7 @@ pub(crate) fn start_helper(plan: &Plan, lane: Lane) -> Result<(OwnedFd, libc::pi
     let launcher = unsafe { libc::getpid() };
     // SAFETY: no other thread exists in the launcher.
     match unsafe { libc::fork() } {
-        -1 => Err(format!("fork : {}", std::io::Error::last_os_error())),
+        -1 => Err(format!("fork: {}", std::io::Error::last_os_error())),
         0 => {
             drop(ours);
             // SAFETY: plain syscalls.
@@ -168,7 +168,7 @@ pub(crate) fn start_helper(plan: &Plan, lane: Lane) -> Result<(OwnedFd, libc::pi
             };
             let confined = confine(&own);
             if let Err(reason) = confined {
-                eprintln!("termorcharness-sandbox-launch : sortie réseau : {reason}");
+                eprintln!("termorcharness-sandbox-launch: network egress: {reason}");
                 std::process::exit(SETUP_FAILED);
             }
             let (answer, workers) = lane.helper(plan.loopback_ports.clone());
@@ -193,10 +193,7 @@ fn socket_pair() -> Result<(OwnedFd, OwnedFd), String> {
     let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
     // SAFETY: plain syscall filling two descriptors, owned below.
     if unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) } != 0 {
-        return Err(format!(
-            "paire de sockets : {}",
-            std::io::Error::last_os_error()
-        ));
+        return Err(format!("socket pair: {}", std::io::Error::last_os_error()));
     }
     // SAFETY: descriptors just opened and owned by nobody else.
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
@@ -246,7 +243,7 @@ fn workers(
                 };
                 // Its client left meanwhile: nothing resolved nor connected for it.
                 let result = match job.over() {
-                    true => Err((FAILED, "demande abandonnée".into())),
+                    true => Err((FAILED, "request dropped".into())),
                     false => answer(&job),
                 };
                 if done.send((job.id, result)).is_err() {
@@ -284,7 +281,7 @@ fn serve(socket: &OwnedFd, answer: Arc<Answer>, count: usize) {
     let wake_r = match started {
         Ok(wake_r) => wake_r,
         Err(e) => {
-            let reason = format!("workers non démarrés : {e}");
+            let reason = format!("workers not started: {e}");
             let _ = send(socket, &message(NOT_READY, 0, reason.as_bytes()), None, 0);
             return;
         }
@@ -324,7 +321,7 @@ fn serve(socket: &OwnedFd, answer: Arc<Answer>, count: usize) {
                 // The socket could not travel (`ETOOMANYREFS`, `ENOBUFS`, `EMFILE`…):
                 // that request fails, the others go on.
                 Err(e) if fd.is_some() && !peer_gone(&e) => {
-                    *bytes = message(FAILED, *id, format!("socket non transmis : {e}").as_bytes());
+                    *bytes = message(FAILED, *id, format!("socket not passed on: {e}").as_bytes());
                     *stream = None;
                 }
                 Err(_) => return,
@@ -385,7 +382,7 @@ fn serve(socket: &OwnedFd, answer: Arc<Answer>, count: usize) {
             let cancelled = Arc::new(AtomicBool::new(false));
             held.insert(id, cancelled.clone());
             let Ok(text) = std::str::from_utf8(text) else {
-                outbox.push_back((id, message(REFUSED, id, b"demande illisible"), None));
+                outbox.push_back((id, message(REFUSED, id, b"unreadable request"), None));
                 continue;
             };
             let job = Job {
@@ -466,13 +463,17 @@ fn answer(job: &Job, ports: &[u16]) -> Result<TcpStream, (u8, String)> {
         ASK_HOST => {
             let found = (text, HTTPS)
                 .to_socket_addrs()
-                .map_err(|e| (FAILED, format!("{text} : {e}")))?;
+                .map_err(|e| (FAILED, format!("{text}: {e}")))?;
             // Read again at each request: an address the machine takes meanwhile counts.
-            let own = host_addresses()
-                .map_err(|e| (FAILED, format!("adresses de la machine illisibles : {e}")))?;
+            let own = host_addresses().map_err(|e| {
+                (
+                    FAILED,
+                    format!("this machine's addresses are unreadable: {e}"),
+                )
+            })?;
             let allowed: Vec<SocketAddr> = found.filter(|a| !refused(a.ip(), &own)).collect();
             if allowed.is_empty() {
-                return Err(refusal(format!("{text} : adresse locale refusée")));
+                return Err(refusal(format!("{text}: local address refused")));
             }
             connect(&allowed, job)
         }
@@ -481,21 +482,21 @@ fn answer(job: &Job, ports: &[u16]) -> Result<TcpStream, (u8, String)> {
                 .parse::<u16>()
                 .ok()
                 .filter(|port| ports.contains(port))
-                .ok_or_else(|| refusal(format!("port local {text} non transmis")))?;
+                .ok_or_else(|| refusal(format!("local port {text} not forwarded")))?;
             // The address it was declared for, never another service on `::1`.
             connect(
                 &[SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)],
                 job,
             )
         }
-        _ => Err(refusal("demande inconnue".into())),
+        _ => Err(refusal("unknown request".into())),
     }
 }
 
 /// The first of `addresses` that answers, each given at most [`CONNECT_TIMEOUT`] and
 /// never past `job`'s deadline; none tried once `job` is over.
 fn connect(addresses: &[SocketAddr], job: &Job) -> Result<TcpStream, (u8, String)> {
-    let mut last = String::from("demande abandonnée");
+    let mut last = String::from("request dropped");
     for address in addresses {
         let left = until(job.deadline);
         if job.over() || left.is_zero() {
@@ -503,7 +504,7 @@ fn connect(addresses: &[SocketAddr], job: &Job) -> Result<TcpStream, (u8, String
         }
         match TcpStream::connect_timeout(address, CONNECT_TIMEOUT.min(left)) {
             Ok(stream) => return Ok(stream),
-            Err(e) => last = format!("{address} : {e}"),
+            Err(e) => last = format!("{address}: {e}"),
         }
     }
     Err((FAILED, last))
@@ -765,9 +766,9 @@ fn status_answer(status: &str, reason: &str) -> Vec<u8> {
 /// `process` (a pidfd), that process still running: a helper that died once ready
 /// (killed for memory, say) is not.
 fn helper_ready(helper: &OwnedFd, process: Option<&OwnedFd>) -> Result<(), String> {
-    let failed = |reason: &str| format!("sortie réseau du sandbox non démarrée : {reason}");
+    let failed = |reason: &str| format!("sandbox network egress not started: {reason}");
     if !readable(helper.as_raw_fd(), READY_TIMEOUT) {
-        return Err(failed("pas de réponse"));
+        return Err(failed("no answer"));
     }
     let mut buffer = [0u8; 512];
     match receive(helper.as_raw_fd(), &mut buffer, libc::MSG_DONTWAIT) {
@@ -777,13 +778,13 @@ fn helper_ready(helper: &OwnedFd, process: Option<&OwnedFd>) -> Result<(), Strin
                 // A pidfd is readable once its process ended.
                 let ended = process.is_some_and(|p| revents(p.as_raw_fd(), libc::POLLIN) != 0);
                 match hung_up != 0 || ended {
-                    true => Err(failed("arrêtée après s'être dite prête")),
+                    true => Err(failed("stopped after saying it was ready")),
                     false => Ok(()),
                 }
             }
             Some((NOT_READY, _, reason)) => Err(failed(&String::from_utf8_lossy(reason))),
-            _ if read == 0 => Err(failed("arrêtée avant d'être prête")),
-            _ => Err(failed("réponse inattendue")),
+            _ if read == 0 => Err(failed("stopped before it was ready")),
+            _ => Err(failed("unexpected answer")),
         },
         Err(e) => Err(failed(&e.to_string())),
     }
@@ -842,7 +843,7 @@ pub(crate) fn start_forwarders(
 ) -> Result<u16, String> {
     let bind = |port: u16| {
         TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-            .map_err(|e| format!("port local {port} du sandbox : {e}"))
+            .map_err(|e| format!("sandbox local port {port}: {e}"))
     };
     let proxy = bind(0)?;
     let proxy_port = proxy.local_addr().map_err(|e| e.to_string())?.port();
@@ -867,7 +868,7 @@ fn start_forwarder(
     helper: OwnedFd,
     listeners: Vec<(TcpListener, Option<u16>)>,
 ) -> Result<(), String> {
-    let failed = |reason: &str| format!("relais réseau du sandbox non démarré : {reason}");
+    let failed = |reason: &str| format!("sandbox network relay not started: {reason}");
     let (ready_r, mut ready_w) = std::io::pipe().map_err(|e| failed(&e.to_string()))?;
     // SAFETY: the init has a single thread.
     match unsafe { libc::fork() } {
@@ -885,7 +886,7 @@ fn start_forwarder(
             };
             let confined = confine(&nothing);
             if let Err(reason) = confined {
-                eprintln!("termorcharness-sandbox-launch : relais réseau : {reason}");
+                eprintln!("termorcharness-sandbox-launch: network relay: {reason}");
                 std::process::exit(SETUP_FAILED);
             }
             let forwarder = Forwarder::new(listeners, helper, LIMITS);
@@ -902,7 +903,7 @@ fn start_forwarder(
                 && (&ready_r).read(&mut byte).is_ok_and(|read| read == 1)
             {
                 true => Ok(()),
-                false => Err(failed("arrêté avant d'être prêt")),
+                false => Err(failed("stopped before it was ready")),
             }
         }
     }
@@ -1227,7 +1228,7 @@ impl Forwarder {
             return;
         };
         if self.helper.is_none() {
-            link.refuse(BAD_GATEWAY, "sortie réseau du sandbox arrêtée");
+            link.refuse(BAD_GATEWAY, "sandbox network egress stopped");
             return;
         }
         let deadline = link.deadline.unwrap_or_else(|| after(self.limits.setup));
@@ -1272,7 +1273,7 @@ impl Forwarder {
         self.outbox.clear();
         for id in std::mem::take(&mut self.pending) {
             if let Some(link) = self.links.get_mut(&id) {
-                link.refuse(BAD_GATEWAY, "sortie réseau du sandbox arrêtée");
+                link.refuse(BAD_GATEWAY, "sandbox network egress stopped");
             }
         }
     }
@@ -1314,7 +1315,7 @@ impl Forwarder {
                 }
                 // Its socket did not fit in this table (`MSG_CTRUNC`): the kernel closed it.
                 (CONNECTED, None) => {
-                    link.refuse(BAD_GATEWAY, "socket de la sortie réseau perdu en route")
+                    link.refuse(BAD_GATEWAY, "network egress socket lost on the way")
                 }
                 (REFUSED, _) => link.refuse(FORBIDDEN, &reason),
                 _ => link.refuse(BAD_GATEWAY, &reason),
@@ -1358,7 +1359,7 @@ impl Forwarder {
             Ok(None) => return,
             Err(()) => {
                 link.header = None;
-                link.refuse(BAD_REQUEST, "requête CONNECT trop longue");
+                link.refuse(BAD_REQUEST, "CONNECT request too long");
                 return;
             }
         };
@@ -1368,7 +1369,7 @@ impl Forwarder {
         link.up = rest;
         match target {
             Ok(host) => self.ask(id, ASK_HOST, &host),
-            Err(status) => link.refuse(status, "seul CONNECT vers le port 443 passe"),
+            Err(status) => link.refuse(status, "only CONNECT to port 443 passes"),
         }
     }
 }
@@ -1541,11 +1542,11 @@ mod tests {
     #[test]
     fn a_forwarded_port_reaches_127_0_0_1_only() {
         let Ok(v6) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) else {
-            return crate::testing::skip("pas d'IPv6 sur la boucle locale");
+            return crate::testing::skip("no IPv6 on the loopback");
         };
         let port = v6.local_addr().unwrap().port();
         if TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
-            return crate::testing::skip("port pris aussi sur 127.0.0.1");
+            return crate::testing::skip("port also taken on 127.0.0.1");
         }
         assert!(answer(&job(ASK_LOOPBACK, &port.to_string()), &[port]).is_err());
         let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -1610,7 +1611,7 @@ mod tests {
                         while !job.over() {
                             std::thread::sleep(Duration::from_millis(10));
                         }
-                        return Err((FAILED, "injoignable".into()));
+                        return Err((FAILED, "unreachable".into()));
                     }
                     TcpStream::connect(local).map_err(|e| (FAILED, e.to_string()))
                 }),
@@ -1634,7 +1635,7 @@ mod tests {
                     while !job.over() {
                         std::thread::sleep(Duration::from_millis(10));
                     }
-                    Err((FAILED, "injoignable".into()))
+                    Err((FAILED, "unreachable".into()))
                 }),
             )
         });
@@ -2116,7 +2117,7 @@ mod tests {
     fn a_socket_that_cannot_travel_fails_its_request_only() {
         if exempt_from_the_inflight_limit() {
             return crate::testing::skip(
-                "CAP_SYS_RESOURCE ou CAP_SYS_ADMIN en vigueur : aucune limite de sockets en transit",
+                "CAP_SYS_RESOURCE or CAP_SYS_ADMIN in effect: no limit on sockets in flight",
             );
         }
         // Few descriptors, enough for one worker; at most LIMIT + 1 sockets in flight.
@@ -2176,7 +2177,7 @@ mod tests {
             };
             let (code, _, reason) = parse(&answer).unwrap();
             let reason = String::from_utf8_lossy(reason).into_owned();
-            if code == FAILED && reason.contains("socket non transmis") {
+            if code == FAILED && reason.contains("socket not passed on") {
                 failed += 1;
             }
             reasons.insert(reason);
@@ -2308,14 +2309,14 @@ mod tests {
                 &theirs,
                 Arc::new(move |_: &Job| {
                     seen.store(true, Ordering::Relaxed);
-                    Err((FAILED, "résolu".into()))
+                    Err((FAILED, "resolved".into()))
                 }),
             )
         });
         let (answer, _) = wait_message(&ours, Duration::from_secs(2)).expect("no answer");
         let (code, id, reason) = parse(&answer).unwrap();
         assert_eq!((code, id), (FAILED, 9));
-        assert_eq!(String::from_utf8_lossy(reason), "demande abandonnée");
+        assert_eq!(String::from_utf8_lossy(reason), "request dropped");
         assert!(!asked.load(Ordering::Relaxed));
     }
 
@@ -2459,17 +2460,17 @@ mod tests {
 
     /// A helper whose workers cannot start (no thread left to this user: a full
     /// `RLIMIT_NPROC`) says why as its first message, and the init's wait reads it as
-    /// a failed lane, in French.
+    /// a failed lane, in English.
     #[test]
     fn a_helper_whose_workers_cannot_start_fails_its_lane() {
         if exempt_from_the_inflight_limit() {
             return crate::testing::skip(
-                "CAP_SYS_RESOURCE ou CAP_SYS_ADMIN en vigueur : RLIMIT_NPROC non appliqué",
+                "CAP_SYS_RESOURCE or CAP_SYS_ADMIN in effect: RLIMIT_NPROC not applied",
             );
         }
         // SAFETY: plain syscall.
         if unsafe { libc::getuid() } == 0 {
-            return crate::testing::skip("uid réel 0 : RLIMIT_NPROC non appliqué");
+            return crate::testing::skip("real uid 0: RLIMIT_NPROC not applied");
         }
         let (ours, theirs) = socket_pair().unwrap();
         let child = super::super::run::fork_for_test();
@@ -2483,7 +2484,7 @@ mod tests {
             unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &none) };
             serve(
                 &theirs,
-                Arc::new(|_: &Job| Err((FAILED, "jamais".into()))),
+                Arc::new(|_: &Job| Err((FAILED, "never".into()))),
                 2,
             );
             // SAFETY: no exit handler in a forked child (a lock another thread held stays held).
@@ -2498,7 +2499,7 @@ mod tests {
         }
         let reason = ready.unwrap_err();
         assert!(
-            reason.starts_with("sortie réseau du sandbox non démarrée : workers non démarrés"),
+            reason.starts_with("sandbox network egress not started: workers not started"),
             "{reason}"
         );
     }
@@ -2513,7 +2514,7 @@ mod tests {
         drop(theirs);
         assert!(helper_ready(&ours, None)
             .unwrap_err()
-            .contains("arrêtée avant d'être prête"));
+            .contains("stopped before it was ready"));
     }
 
     /// A helper that said it is ready then ended is not ready: its process ended (its
@@ -2550,7 +2551,7 @@ mod tests {
             drop(kept);
             let reason = ready.unwrap_err();
             assert!(
-                reason.contains("arrêtée après s'être dite prête"),
+                reason.contains("stopped after saying it was ready"),
                 "{reason}"
             );
         }

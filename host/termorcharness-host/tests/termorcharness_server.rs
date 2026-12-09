@@ -219,7 +219,7 @@ fn termorcharness_server_keeps_landlock_or_says_why_it_runs_without_sandbox() {
     let partial = status["sandboxReason"].as_str().map(str::to_owned);
     match &partial {
         Some(reason) => {
-            assert!(reason.contains("confinement partiel"), "{status}");
+            assert!(reason.contains("partial confinement"), "{status}");
             assert!(server.log().contains(reason.as_str()), "{}", server.log());
         }
         None => assert!(

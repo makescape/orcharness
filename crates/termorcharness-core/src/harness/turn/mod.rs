@@ -254,7 +254,7 @@ impl Harness {
         folders_present(task)?;
         if task.system.is_some() {
             if engine.uses_native_tools() || termorcharness_sandbox::host_reason().is_some() {
-                return Err(HarnessError::System("Ce moteur ou cette machine ne peut pas appliquer les restrictions du système d’orchestration".into()));
+                return Err(HarnessError::System("This engine or this machine cannot apply the orchestration system's restrictions".into()));
             }
             self.set_mode(task, task.mode())?;
             self.settle_trust(task)?;

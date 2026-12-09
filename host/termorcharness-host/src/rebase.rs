@@ -113,7 +113,7 @@ mod tests {
         assert_eq!(changes.base, rebased.new_base, "the changes view follows");
         assert_eq!(changes.files.len(), 1);
         let again = host.rebase_task("desk-on-1", false).unwrap_err();
-        assert!(again.contains("rien à faire"), "{again}");
+        assert!(again.contains("nothing to do"), "{again}");
     }
 
     fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
@@ -267,7 +267,7 @@ mod tests {
                     == 2
         });
         let again = host.rebase_task(task_id, false).unwrap_err();
-        assert!(again.contains("rien à faire"), "{again}");
+        assert!(again.contains("nothing to do"), "{again}");
         host.close(task_id).unwrap();
         wait_for("the close", || {
             state(&host, task_id) == Some(TaskState::Closed)

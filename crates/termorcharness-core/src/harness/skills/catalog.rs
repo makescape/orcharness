@@ -141,7 +141,7 @@ impl Skills {
             };
             if let Some(kept) = skills.iter().find(|s| s.name == skill.name) {
                 warnings.push(SkillWarning {
-                    reason: format!("même nom que {}, qui prévaut", kept.path),
+                    reason: format!("same name as {}, which wins", kept.path),
                     path: skill.path,
                 });
                 continue;
@@ -398,7 +398,7 @@ fn user_candidates(
         Err(e) => {
             warnings.push(SkillWarning {
                 path: dir.display().to_string(),
-                reason: format!("dossier illisible ({e})"),
+                reason: format!("unreadable folder ({e})"),
             });
             return Vec::new();
         }
@@ -427,7 +427,7 @@ fn user_candidates(
         }
         let reason = match std::fs::symlink_metadata(root.join(&skipped.source)) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                "lien hors des dossiers de skills de l'utilisateur, non suivi".to_owned()
+                "link outside the user's skill folders, not followed".to_owned()
             }
             _ => skipped.reason.clone(),
         };
@@ -475,9 +475,9 @@ fn read(candidate: &Candidate) -> Result<Read, String> {
         .iter()
         .any(|(file, digest)| file == "SKILL.md" && *digest == sha256(&data));
     if listing_digest(&files) != *expected || !digested {
-        return Err("changé depuis sa lecture : il revient au message suivant".into());
+        return Err("changed since it was read: it comes back at the next message".into());
     }
-    let text = String::from_utf8(data).map_err(|_| "SKILL.md n'est pas en UTF-8".to_owned())?;
+    let text = String::from_utf8(data).map_err(|_| "SKILL.md is not UTF-8".to_owned())?;
     let name = folder.rsplit('/').next().unwrap_or(folder);
     let front = frontmatter::parse(&text, name)?;
     let skill = Skill {
@@ -569,15 +569,15 @@ mod tests {
             .map(|w| (w.path.as_str(), w.reason.as_str()))
             .collect();
         assert_eq!(reasons.len(), 3, "{reasons:?}");
-        assert!(reasons[0].0 == ".agents/skills/bad" && reasons[0].1.contains("en-tête"));
+        assert!(reasons[0].0 == ".agents/skills/bad" && reasons[0].1.contains("header"));
         assert!(
             reasons[1]
                 == (
                     ".claude/skills/review",
-                    "même nom que app/.agents/skills/review, qui prévaut"
+                    "same name as app/.agents/skills/review, which wins"
                 )
         );
-        assert!(reasons[2].0.ends_with("review") && reasons[2].1.contains("prévaut"));
+        assert!(reasons[2].0.ends_with("review") && reasons[2].1.contains("wins"));
         let block = skills.block().unwrap();
         assert!(block.starts_with("# Skills\n\n"));
         assert!(block.contains(
@@ -635,7 +635,7 @@ mod tests {
         // Resolved with the digest it was trusted with, it is a warning, not a skill.
         let again = Skills::resolve(root, &trusted, &[], &[]);
         assert!(again.skills.is_empty());
-        assert!(again.warnings[0].reason.contains("changé"));
+        assert!(again.warnings[0].reason.contains("changed"));
         assert!(!again.same_as(&skills.journal()));
         assert!(again.change_note().contains("no longer apply"));
         assert!(Skills::default().same_as(&Value::Null));
@@ -712,7 +712,7 @@ mod tests {
             skills.warnings,
             [SkillWarning {
                 path: stray,
-                reason: "lien hors des dossiers de skills de l'utilisateur, non suivi".into(),
+                reason: "link outside the user's skill folders, not followed".into(),
             }]
         );
         // Without another folder to lead to, no link is followed.

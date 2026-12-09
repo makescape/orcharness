@@ -150,7 +150,7 @@ but do not stop it.
   On Linux this includes `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR` when set, so agy can reach the user's keyring.
   Host program discovery applies the same allowlist with a private home and XDG folders.
 - Milestone 1 login: the user signs in once by running `agy` in their own terminal; an agent that answers that it is
-  not signed in fails the turn with that hint in French. An in-app login script (`agy acp --login`, 0700, no secret)
+  not signed in fails the turn with that hint. An in-app login script (`agy acp --login`, 0700, no secret)
   comes later.
 - The agent's own settings (`~/.gemini/antigravity-cli/settings.json` for agy) are its user's and are not rewritten:
   its own rules and hooks also apply.

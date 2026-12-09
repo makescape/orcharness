@@ -83,7 +83,7 @@ fn info(id: String, name: String, description: String) -> ModelInfo {
 pub fn catalog(agent_name: &str, answer: &Value) -> Vec<ModelInfo> {
     let (_, models) = session_models(answer);
     if models.is_empty() {
-        let description = format!("Le modèle que {agent_name} choisit lui-même");
+        let description = format!("The model {agent_name} picks itself");
         return vec![info(DEFAULT_MODEL.into(), agent_name.into(), description)];
     }
     models
@@ -161,7 +161,7 @@ mod tests {
     #[test]
     fn the_older_models_state_and_an_agent_without_choice() {
         let answer = json!({ "models": { "currentModelId": "a", "availableModels": [
-            { "modelId": "a", "name": "A" }, { "name": "sans id" },
+            { "modelId": "a", "name": "A" }, { "name": "no id" },
         ] } });
         let (slot, models) = session_models(&answer);
         assert_eq!((slot, models.len()), (ModelSlot::Model, 1));

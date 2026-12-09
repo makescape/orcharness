@@ -44,7 +44,7 @@ impl Harness {
         let created = events
             .iter()
             .find(|e| e.kind == "task.created")
-            .ok_or_else(|| HarnessError::Fork(format!("{source} est absente du journal")))?;
+            .ok_or_else(|| HarnessError::Fork(format!("{source} is missing from the journal")))?;
         let known = resolve(&events, checkpoint)?;
         let until = known.journal_until(&events);
         let recap = fork_recap(&until, source, &known.named());
@@ -56,7 +56,7 @@ impl Harness {
         ) {
             let events = self.journal.task_events(&coordinator)?;
             if !events.iter().any(|event| event.kind == "task.created") {
-                return Err(HarnessError::Fork("coordinateur introuvable".into()));
+                return Err(HarnessError::Fork("coordinator not found".into()));
             }
             system.inherited_mode = Some(system.mode(journaled_mode(&events)));
         }
@@ -87,7 +87,7 @@ impl Harness {
             Some(git_dir) => self.fork_folder(p, git_dir, &known, task_id, python, start)?,
             None if p["inPlace"].as_bool() == Some(true) => {
                 return Err(HarnessError::Fork(
-                    "une tâche lancée sur place dans un conteneur ne se forke pas".into(),
+                    "a task started in place in a container cannot be forked".into(),
                 ))
             }
             None => self.fork_worktree(p, base.as_deref(), &known, task_id, python, start)?,
@@ -125,7 +125,7 @@ impl Harness {
             p[name]
                 .as_str()
                 .filter(|v| !v.is_empty())
-                .ok_or_else(|| HarnessError::Fork(format!("task.created sans {name}")))
+                .ok_or_else(|| HarnessError::Fork(format!("task.created without {name}")))
         };
         let (repo, created) = (field("repo")?, field("base")?);
         let base = base.unwrap_or(created);
@@ -158,9 +158,9 @@ impl Harness {
         let sessions = termorcharness_platform::canonicalize(data.join("sessions"));
         if !sessions.is_ok_and(|root| folder.starts_with(root)) {
             return Err(HarnessError::Fork(format!(
-                "{} est un dossier à toi, travaillé sur place : un fork y travaillerait avec la \
-                 session d'origine, ou dans une copie loin de ton dossier. Reviens plutôt à ce \
-                 checkpoint (task restore), ou démarre une session sans projet",
+                "{} is a folder of yours, worked in place: a fork would work there along with the \
+                 original session, or in a copy far from your folder. Go back to this \
+                 checkpoint instead (task restore), or start a session without a project",
                 folder.display()
             )));
         }
@@ -168,7 +168,7 @@ impl Harness {
         let history = Path::new(git_dir)
             .file_name()
             .map(|name| data.join("repos").join(name))
-            .ok_or_else(|| HarnessError::Fork("task.created sans gitDir".into()))?;
+            .ok_or_else(|| HarnessError::Fork("task.created without gitDir".into()))?;
         // Before the session folder, the export and the index are made: where the fork and
         // its history will be, judged where links lead (a `repos` moved by a link).
         let confined = self.confined_start(start.mode, start.system.as_ref());
@@ -229,7 +229,7 @@ mod tests {
             .unwrap();
         let refused = harness.fork_task("bench-1", "base", "bench-2").err();
         assert!(
-            matches!(&refused, Some(HarnessError::Fork(why)) if why.contains("conteneur")),
+            matches!(&refused, Some(HarnessError::Fork(why)) if why.contains("container")),
             "{refused:?}"
         );
         let absent = harness.fork_task("absent-1", "base", "bench-3").err();

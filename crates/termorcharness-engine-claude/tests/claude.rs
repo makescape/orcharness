@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
-use termorcharness_core::engine::{Engine, EngineStep};
+use termorcharness_core::engine::{Engine, EngineError, EngineStep};
 use termorcharness_core::flags::Flags;
 use termorcharness_core::harness::{Budget, TurnControl};
 use termorcharness_core::permissions::{Confinement, Decision, PermissionMode, StaticApprover};
@@ -27,7 +27,7 @@ impl Fake {
     fn new(env: &[(&str, &str)]) -> Option<Self> {
         let Some(python) = termorcharness_kernel::find_python() else {
             termorcharness_sandbox::testing::skip(
-                "le faux CLI est un script Python 3, introuvable ici",
+                "the fake CLI is a Python 3 script, not found here",
             );
             return None;
         };
@@ -211,9 +211,7 @@ fn a_claude_turn_runs_the_tool_in_the_kernel_and_declines_claude_permissions() {
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     assert_eq!(engine.account.subscription.as_deref(), Some("max"));
     engine.set_cwd(task.worktree.path.clone());
-    let summary = harness
-        .run_turn(&mut task, "Additionne", &mut engine)
-        .unwrap();
+    let summary = harness.run_turn(&mut task, "Add up", &mut engine).unwrap();
 
     assert_eq!((summary.executed, summary.denied), (1, 0));
     let reply = &summary.messages[0];
@@ -256,7 +254,7 @@ fn a_claude_turn_runs_the_tool_in_the_kernel_and_declines_claude_permissions() {
     );
 
     // Claude Code reports the session's running total; each turn journals its share.
-    harness.run_turn(&mut task, "Encore", &mut engine).unwrap();
+    harness.run_turn(&mut task, "Again", &mut engine).unwrap();
     let costs: Vec<(f64, f64)> = harness
         .journal()
         .events("claude-1", 0, 1000)
@@ -331,9 +329,7 @@ fn each_streamed_request_journals_its_own_output_start_and_usage() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
-    harness
-        .run_turn(&mut task, "Additionne", &mut engine)
-        .unwrap();
+    harness.run_turn(&mut task, "Add up", &mut engine).unwrap();
     let events = harness
         .journal()
         .events("claude-streamed", 0, 1000)
@@ -498,9 +494,7 @@ fn claude_auto_keeps_its_human_prompt_and_runs_only_an_approved_cell() {
             ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
         engine.set_cwd(task.worktree.path.clone());
 
-        let summary = harness
-            .run_turn(&mut task, "Additionne", &mut engine)
-            .unwrap();
+        let summary = harness.run_turn(&mut task, "Add up", &mut engine).unwrap();
         assert_eq!(
             (summary.executed, summary.denied),
             (usize::from(allow), usize::from(!allow))
@@ -567,7 +561,7 @@ fn claude_auto_by_default_runs_a_confined_cell_without_a_classifier_card() {
     harness.set_mode(&mut task, PermissionMode::Plan).unwrap();
     harness.run_turn(&mut task, "Explore", &mut engine).unwrap();
     harness.set_mode(&mut task, PermissionMode::Auto).unwrap();
-    let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+    let summary = harness.run_turn(&mut task, "Add up", &mut engine);
     assert!(fake.log().iter().any(|entry| {
         let request = &entry["received"]["request"];
         request["subtype"] == "set_permission_mode" && request["mode"] == "default"
@@ -635,7 +629,7 @@ fn claude_auto_keeps_the_classifier_when_enabled_or_without_kernel_confinement()
         engine.set_cwd(task.worktree.path.clone());
 
         let summary = harness
-            .run_turn(&mut task, "Additionne", &mut engine)
+            .run_turn(&mut task, "Add up", &mut engine)
             .unwrap_or_else(|error| panic!("{error}; fake log: {:?}", fake.log()));
         assert_eq!(
             (summary.executed, summary.denied),
@@ -735,7 +729,7 @@ fn a_session_that_exposes_another_tool_is_stopped() {
     assert!(fake.received("interrupt"));
     let kinds = kinds(&harness, "claude-2");
     assert!(!kinds.contains(&"tool.requested".to_string()), "{kinds:?}");
-    assert!(engine.start_turn("encore").is_err());
+    assert!(engine.start_turn("again").is_err());
 }
 
 #[test]
@@ -749,20 +743,20 @@ fn a_turn_that_never_ends_is_interrupted_and_a_signed_out_turn_says_how_to_log_i
     };
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(1)).unwrap();
     engine.set_cwd(fake.dir.path().to_path_buf());
-    engine.start_turn("Attends").unwrap();
+    engine.start_turn("Wait").unwrap();
     let error = loop {
         match engine.next(None) {
             Ok(_) => continue,
             Err(error) => break error,
         }
     };
-    assert!(error.to_string().contains("interrompu"), "{error}");
+    assert!(error.to_string().contains("interrupted"), "{error}");
     assert!(fake.received("interrupt"));
     // Answered as Claude Code does: the receipt, then the running turn ended. The session
     // stays: the same process takes the next prompt.
     assert_eq!(fake.entry("interrupt"), "stopped");
     assert_eq!(engine.exited(), None);
-    engine.start_turn("encore").unwrap();
+    engine.start_turn("again").unwrap();
 
     std::env::set_var("FAKE_TURN", "auth");
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(5)).unwrap();
@@ -793,14 +787,14 @@ fn a_claude_process_that_dies_during_a_turn_reports_its_exit() {
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(30)).unwrap();
     engine.set_cwd(fake.dir.path().to_path_buf());
     assert_eq!(engine.exited(), None);
-    engine.start_turn("Plante").unwrap();
+    engine.start_turn("Crash").unwrap();
     let error = loop {
         match engine.next(None) {
             Ok(_) => continue,
             Err(error) => break error,
         }
     };
-    assert!(error.to_string().contains("fin de flux"), "{error}");
+    assert!(error.to_string().contains("end of stream"), "{error}");
     let exit = engine.exited().unwrap();
     assert_eq!((exit.code, exit.cap), (Some(3), false));
     assert!(
@@ -845,9 +839,7 @@ fn warming_starts_claude_code_without_a_prompt_and_the_first_turn_uses_it() {
     engine.warm().unwrap();
     assert_eq!(launches(&fake), 1);
 
-    let summary = harness
-        .run_turn(&mut task, "Additionne", &mut engine)
-        .unwrap();
+    let summary = harness.run_turn(&mut task, "Add up", &mut engine).unwrap();
     assert_eq!((summary.executed, summary.denied), (1, 0));
     assert_eq!(
         launches(&fake),
@@ -887,9 +879,7 @@ fn a_prepared_connection_starts_claude_code_while_its_sign_in_is_checked() {
     assert!(prompts(&fake).is_empty(), "no message before the user's");
     engine.warm().unwrap();
     assert_eq!(launches(&fake), 1, "nothing more to start");
-    let summary = harness
-        .run_turn(&mut task, "Additionne", &mut engine)
-        .unwrap();
+    let summary = harness.run_turn(&mut task, "Add up", &mut engine).unwrap();
     assert_eq!((summary.executed, summary.denied), (1, 0));
     assert_eq!(launches(&fake), 1, "the turn runs on that process");
     assert_eq!(prompts(&fake).len(), 1);
@@ -935,7 +925,9 @@ fn through_the_bridge(fake: &mut Fake) -> bool {
                 .join("../../claude-sdk/dist/termorcharness-claude-sdk")
         });
     if !bridge.is_file() {
-        termorcharness_sandbox::testing::skip("pont SDK absent : `cd claude-sdk && bun run build`");
+        termorcharness_sandbox::testing::skip(
+            "SDK bridge missing: `cd claude-sdk && bun run build`",
+        );
         return false;
     }
     let cli = fake.dir.path().join("claude");
@@ -973,7 +965,7 @@ fn a_cut_response_continues_through_the_sdk_bridge() {
         .unwrap();
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
-    let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+    let summary = harness.run_turn(&mut task, "Add up", &mut engine);
     let summary = summary.unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
     assert_eq!((summary.executed, summary.denied), (1, 0));
     let continued = harness
@@ -1012,7 +1004,7 @@ fn a_reasoning_cut_at_the_output_limit_continues(bridge: bool, run_cell: bool) {
             ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(60)).unwrap();
         engine.set_cwd(task.worktree.path.clone());
         let started = std::time::Instant::now();
-        let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+        let summary = harness.run_turn(&mut task, "Add up", &mut engine);
         assert!(fake.received("interrupt"));
         assert!(
             started.elapsed() < Duration::from_secs(30),
@@ -1024,7 +1016,7 @@ fn a_reasoning_cut_at_the_output_limit_continues(bridge: bool, run_cell: bool) {
         assert_eq!(
             prompts,
             [
-                "Additionne",
+                "Add up",
                 "Your response hit the output limit and was cut off. Nothing ran in that response. Continue the task now with `run_code` in small, verified steps.",
             ]
         );
@@ -1052,7 +1044,7 @@ fn a_reasoning_cut_at_the_output_limit_continues(bridge: bool, run_cell: bool) {
         assert_eq!(
             continued[0].payload,
             serde_json::json!({
-                "error": "moteur : réflexion coupée par la limite de sortie",
+                "error": EngineError("reasoning cut by the output limit".into()).to_string(),
                 "attempt": 1,
                 "max": 1,
                 "cause": "output_cut",
@@ -1105,9 +1097,9 @@ fn assert_reasoning_cut_limit(mode: &str, native_resumptions: u8) {
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
     let error = harness
-        .run_turn(&mut task, "Additionne", &mut engine)
+        .run_turn(&mut task, "Add up", &mut engine)
         .unwrap_err();
-    let expected = "moteur : réflexion coupée par la limite de sortie";
+    let expected = EngineError("reasoning cut by the output limit".into()).to_string();
     assert_eq!(error.to_string(), expected);
     let events = harness.journal().events(id, 0, 1000).unwrap();
     let recovery: Vec<_> = events
@@ -1183,7 +1175,7 @@ fn a_resumable_reasoning_cut_recovers(bridge: bool, run_cell: bool) {
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
     let summary = harness
-        .run_turn(&mut task, "Additionne", &mut engine)
+        .run_turn(&mut task, "Add up", &mut engine)
         .unwrap_or_else(|error| panic!("{error}; fake log: {:?}", fake.log()));
     if run_cell {
         assert_eq!((summary.executed, summary.denied), (1, 0));
@@ -1191,7 +1183,7 @@ fn a_resumable_reasoning_cut_recovers(bridge: bool, run_cell: bool) {
         assert_eq!(summary.messages, ["Answer after the output limit."]);
     }
     assert!(!fake.received("interrupt"));
-    assert_eq!(prompts(&fake), ["Additionne"]);
+    assert_eq!(prompts(&fake), ["Add up"]);
     let events = harness.journal().events(id, 0, 1000).unwrap();
     assert!(!events.iter().any(|e| e.kind == "runtime.turn_continued"));
     let thinking: Vec<_> = events
@@ -1284,10 +1276,10 @@ fn a_stopped_turn_is_charged_what_its_final_result_counts() {
     let control = task.turn_control();
     let stopper = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(500));
-        control.stop("arrêté par l’utilisateur");
+        control.stop("stopped by the user");
     });
     let error = harness
-        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .run_turn(&mut task, "Think", &mut engine)
         .unwrap_err();
     stopper.join().unwrap();
     assert!(
@@ -1305,7 +1297,7 @@ fn a_stopped_turn_is_charged_what_its_final_result_counts() {
         matches!(refused, termorcharness_core::HarnessError::Budget(_)),
         "{refused}"
     );
-    assert_eq!(prompts(&fake), ["Réfléchis"]);
+    assert_eq!(prompts(&fake), ["Think"]);
 }
 
 #[test]
@@ -1366,10 +1358,10 @@ fn a_refusal_read_while_a_timed_out_turn_is_drained_is_not_retried() {
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(1)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
     let error = harness
-        .run_turn(&mut task, "Attends", &mut engine)
+        .run_turn(&mut task, "Wait", &mut engine)
         .unwrap_err();
     assert!(
-        error.to_string().contains("tour Claude de plus de 1 s"),
+        error.to_string().contains("Claude turn longer than 1 s"),
         "{error}"
     );
     assert_eq!(prompts(&fake).len(), 1, "no retry of the abandoned turn");
@@ -1401,7 +1393,7 @@ fn interrupt_rejects_retry_requests_and_waits_for_its_own_result() {
             }
             Ok(_) => {}
             Err(error) => {
-                assert!(error.0.contains("réflexion coupée"), "{error}");
+                assert!(error.0.contains("reasoning cut"), "{error}");
                 assert!(engine.continuable_failure());
                 break;
             }
@@ -1430,7 +1422,7 @@ fn a_stalled_request_is_interrupted_and_the_turn_continues() {
     let mut task = harness.create_task(&repo, "claude-stall", "HEAD").unwrap();
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(8)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
-    let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+    let summary = harness.run_turn(&mut task, "Add up", &mut engine);
     let summary = summary.unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
     assert_eq!(summary.messages, ["Answer after the pings."]);
     let elapsed = fake.entry("interrupt_at").as_f64().unwrap()
@@ -1449,7 +1441,7 @@ fn a_stalled_request_is_interrupted_and_the_turn_continues() {
         .map(|e| e.payload)
         .collect();
     assert_eq!(continued.len(), 1, "{continued:?}");
-    assert!(continued[0]["error"].as_str().unwrap().contains("figée"));
+    assert!(continued[0]["error"].as_str().unwrap().contains("stalled"));
     assert_eq!(continued[0]["cause"], "failure");
 }
 
@@ -1474,7 +1466,7 @@ fn api_retries_are_journaled_and_keep_the_stall_watchdog_quiet() {
     let mut task = harness.create_task(&repo, "claude-retry", "HEAD").unwrap();
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
-    let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+    let summary = harness.run_turn(&mut task, "Add up", &mut engine);
     let summary = summary.unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
     assert_eq!(summary.executed, 1);
     assert!(!fake.received("interrupt"));
@@ -1517,7 +1509,7 @@ fn the_hard_turn_deadline_takes_priority_over_the_stall_watchdog() {
             Ok(EngineStep::Done) => panic!("the request hung"),
             Ok(_) => {}
             Err(error) => {
-                assert!(error.0.contains("tour Claude de plus de"), "{error}");
+                assert!(error.0.contains("Claude turn longer than"), "{error}");
                 assert!(!engine.continuable_failure());
                 break;
             }
@@ -1565,7 +1557,7 @@ fn a_turn_that_keeps_producing_past_the_turn_timeout_is_not_cut() {
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(1)).unwrap();
     engine.set_cwd(fake.dir.path().to_path_buf());
     let started = std::time::Instant::now();
-    engine.start_turn("Écris longtemps").unwrap();
+    engine.start_turn("Write for a long time").unwrap();
     let (end, said, elapsed) = until_the_end(&mut engine, started);
     assert_eq!(end, Ok(()), "after {elapsed:?}; fake log: {:?}", fake.log());
     assert_eq!(said, ["Answer after a long stream."]);
@@ -1588,11 +1580,11 @@ fn a_silent_turn_is_cut_at_the_turn_timeout_as_before() {
     engine.set_activity_window(Duration::from_secs(1));
     engine.set_cwd(fake.dir.path().to_path_buf());
     let started = std::time::Instant::now();
-    engine.start_turn("Attends").unwrap();
+    engine.start_turn("Wait").unwrap();
     let (end, _, elapsed) = until_the_end(&mut engine, started);
     assert_eq!(
         end,
-        Err("tour Claude de plus de 1 s : interrompu".to_owned())
+        Err("Claude turn longer than 1 s: interrupted".to_owned())
     );
     assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
     // The interrupt, answered at once by the fake, is all that follows the deadline.
@@ -1622,11 +1614,11 @@ fn frames_that_are_not_the_model_producing_do_not_extend_the_turn() {
     engine.set_activity_window(Duration::from_secs(1));
     engine.set_cwd(fake.dir.path().to_path_buf());
     let started = std::time::Instant::now();
-    engine.start_turn("Attends").unwrap();
+    engine.start_turn("Wait").unwrap();
     let (end, _, elapsed) = until_the_end(&mut engine, started);
     assert_eq!(
         end,
-        Err("tour Claude de plus de 1 s : interrompu".to_owned())
+        Err("Claude turn longer than 1 s: interrupted".to_owned())
     );
     // Counted, the noise would have kept it until 4 s + 1 s.
     assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
@@ -1653,11 +1645,11 @@ fn a_turn_that_falls_silent_is_cut_the_activity_window_after_its_last_frame() {
     engine.set_activity_window(Duration::from_secs(1));
     engine.set_cwd(fake.dir.path().to_path_buf());
     let started = std::time::Instant::now();
-    engine.start_turn("Écris puis tais-toi").unwrap();
+    engine.start_turn("Write, then go quiet").unwrap();
     let (end, _, elapsed) = until_the_end(&mut engine, started);
     assert_eq!(
         end,
-        Err("tour Claude de plus de 1 s : interrompu".to_owned())
+        Err("Claude turn longer than 1 s: interrupted".to_owned())
     );
     // The last frame near 2 s, then the 1 s window.
     assert!(elapsed >= Duration::from_millis(2800), "{elapsed:?}");
@@ -1685,7 +1677,7 @@ fn stop_after_marker(
             std::thread::sleep(Duration::from_millis(20));
         }
         std::thread::sleep(Duration::from_secs(1));
-        control.stop("la session a été fermée");
+        control.stop("the session was closed");
         std::time::Instant::now()
     })
 }
@@ -1722,7 +1714,7 @@ fn a_stop_is_seen_within_a_second_in_a_turn_its_activity_extends() {
         task.turn_control(),
     );
     let error = harness
-        .run_turn(&mut task, "Écris puis tais-toi", &mut engine)
+        .run_turn(&mut task, "Write, then go quiet", &mut engine)
         .unwrap_err();
     let after = stopper.join().unwrap().elapsed();
     assert!(
@@ -1754,11 +1746,11 @@ fn another_sessions_output_neither_accepts_nor_extends_the_turn() {
     engine.set_activity_window(Duration::from_secs(1));
     engine.set_cwd(fake.dir.path().to_path_buf());
     let started = std::time::Instant::now();
-    engine.start_turn("Attends").unwrap();
+    engine.start_turn("Wait").unwrap();
     let (end, _, elapsed) = until_the_end(&mut engine, started);
     assert_eq!(
         end,
-        Err("tour Claude de plus de 1 s : interrompu".to_owned())
+        Err("Claude turn longer than 1 s: interrupted".to_owned())
     );
     assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
     assert!(!engine.prompt_accepted());
@@ -1804,11 +1796,11 @@ fn an_extended_turn_waits_without_spinning_once_the_stall_watchdog_is_past() {
     engine.set_cwd(fake.dir.path().to_path_buf());
     let before = cpu_time();
     let started = std::time::Instant::now();
-    engine.start_turn("Écris puis tais-toi").unwrap();
+    engine.start_turn("Write, then go quiet").unwrap();
     let (end, _, elapsed) = until_the_end(&mut engine, started);
     assert_eq!(
         end,
-        Err("tour Claude de plus de 1 s : interrompu".to_owned())
+        Err("Claude turn longer than 1 s: interrupted".to_owned())
     );
     assert!(elapsed >= Duration::from_millis(3900), "{elapsed:?}");
     // Spinning from 2 s to 4 s would take about 2 s of CPU.
@@ -1838,11 +1830,11 @@ fn a_turn_that_never_stops_producing_is_cut_at_four_turn_timeouts() {
     engine.set_activity_window(Duration::from_secs(1));
     engine.set_cwd(fake.dir.path().to_path_buf());
     let started = std::time::Instant::now();
-    engine.start_turn("Écris sans fin").unwrap();
+    engine.start_turn("Write without end").unwrap();
     let (end, _, elapsed) = until_the_end(&mut engine, started);
     assert_eq!(
         end,
-        Err("tour Claude de plus de 1 s : interrompu".to_owned())
+        Err("Claude turn longer than 1 s: interrupted".to_owned())
     );
     assert!(elapsed >= Duration::from_millis(3900), "{elapsed:?}");
     assert!(elapsed < Duration::from_millis(5500), "{elapsed:?}");
@@ -1874,12 +1866,9 @@ fn a_recovery_never_waits_past_the_turn_timeout() {
     engine.set_activity_window(Duration::from_secs(2));
     engine.set_cwd(fake.dir.path().to_path_buf());
     let started = std::time::Instant::now();
-    engine.start_turn("Réfléchis").unwrap();
+    engine.start_turn("Think").unwrap();
     let (end, _, elapsed) = until_the_end(&mut engine, started);
-    assert_eq!(
-        end,
-        Err("réflexion coupée par la limite de sortie".to_owned())
-    );
+    assert_eq!(end, Err("reasoning cut by the output limit".to_owned()));
     assert!(!engine.continuable_failure());
     assert!(engine.exited().unwrap().cap);
     assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
@@ -1917,7 +1906,7 @@ fn a_stalled_request_is_interrupted_through_the_sdk_bridge() {
         .unwrap();
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(60)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
-    let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+    let summary = harness.run_turn(&mut task, "Add up", &mut engine);
     let summary = summary.unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
     assert_eq!((summary.executed, summary.denied), (1, 0));
 }
@@ -1950,11 +1939,11 @@ fn a_refused_cell_reaches_the_model_through_the_sdk_bridge() {
         .unwrap();
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
-    let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+    let summary = harness.run_turn(&mut task, "Add up", &mut engine);
     let summary = summary.unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
     assert_eq!((summary.executed, summary.denied), (0, 1));
     assert!(
-        summary.messages.iter().any(|m| m.contains("Additionne")),
+        summary.messages.iter().any(|m| m.contains("Add up")),
         "{:?}",
         summary.messages
     );
@@ -1974,9 +1963,7 @@ fn a_response_cut_by_the_output_limit_continues_in_the_same_turn() {
     let mut task = harness.create_task(&repo, "claude-cut", "HEAD").unwrap();
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
-    let summary = harness
-        .run_turn(&mut task, "Additionne", &mut engine)
-        .unwrap();
+    let summary = harness.run_turn(&mut task, "Add up", &mut engine).unwrap();
     // The continuation ran the cell the cut response never did.
     assert_eq!((summary.executed, summary.denied), (1, 0));
     // Claude Code's error text is not an answer of the agent.
@@ -2000,7 +1987,7 @@ fn a_response_cut_by_the_output_limit_continues_in_the_same_turn() {
         .contains("output token maximum"));
     let sent = prompts(&fake);
     assert_eq!(sent.len(), 2, "{sent:?}");
-    assert_eq!(sent[0], "Additionne");
+    assert_eq!(sent[0], "Add up");
     assert!(
         sent[1].contains("An API error ended your last response"),
         "{sent:?}"
@@ -2025,7 +2012,7 @@ fn continuations_stop_after_four_and_the_turn_fails() {
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
     let error = harness
-        .run_turn(&mut task, "Additionne", &mut engine)
+        .run_turn(&mut task, "Add up", &mut engine)
         .unwrap_err();
     assert!(
         error.to_string().contains("output token maximum"),
@@ -2062,9 +2049,7 @@ fn the_refusal_fallback_flag_leaves_claude_code_its_fallback() {
         .unwrap();
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
-    harness
-        .run_turn(&mut task, "Additionne", &mut engine)
-        .unwrap();
+    harness.run_turn(&mut task, "Add up", &mut engine).unwrap();
     let agent = fake
         .log()
         .into_iter()
@@ -2097,7 +2082,7 @@ fn the_refusal_fallback_flag_reaches_claude_code_through_the_sdk_bridge() {
         let mut engine =
             ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
         engine.set_cwd(task.worktree.path.clone());
-        let summary = harness.run_turn(&mut task, "Additionne", &mut engine);
+        let summary = harness.run_turn(&mut task, "Add up", &mut engine);
         summary.unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
         let agent = fake
             .log()
@@ -2138,9 +2123,7 @@ fn a_refusal_answered_on_the_fallback_model_goes_on_and_is_journaled() {
         .unwrap();
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
-    let summary = harness
-        .run_turn(&mut task, "Additionne", &mut engine)
-        .unwrap();
+    let summary = harness.run_turn(&mut task, "Add up", &mut engine).unwrap();
     assert_eq!((summary.executed, summary.denied), (1, 0));
     let refusal = harness
         .journal()
@@ -2171,9 +2154,7 @@ fn an_engine_compaction_is_journaled_and_shown_in_the_thread() {
     let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
-    let summary = harness
-        .run_turn(&mut task, "Additionne", &mut engine)
-        .unwrap();
+    let summary = harness.run_turn(&mut task, "Add up", &mut engine).unwrap();
     assert_eq!((summary.executed, summary.denied), (1, 0));
     let events = harness.journal().events(id, 0, 1000).unwrap();
     let compactions: Vec<_> = events
@@ -2213,8 +2194,8 @@ fn an_engine_compaction_is_journaled_and_shown_in_the_thread() {
     assert_eq!(
         notices,
         [
-            "Contexte compacté par Claude Code (automatique) : 181000 → 42000 jetons.",
-            "Échec de la compaction du contexte par Claude Code : Conversation too long to summarize",
+            "Context compacted by Claude Code (automatic): 181000 → 42000 tokens.",
+            "Claude Code failed to compact the context: Conversation too long to summarize",
         ]
     );
 }
@@ -2236,7 +2217,7 @@ fn a_refusal_ends_the_turn_and_is_never_continued() {
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
     let error = harness
-        .run_turn(&mut task, "Additionne", &mut engine)
+        .run_turn(&mut task, "Add up", &mut engine)
         .unwrap_err();
     assert!(error.to_string().contains("safeguards"), "{error}");
     let kinds = kinds(&harness, "claude-refused");
@@ -2245,7 +2226,7 @@ fn a_refusal_ends_the_turn_and_is_never_continued() {
         "{kinds:?}"
     );
     assert!(kinds.contains(&"turn.failed".to_string()), "{kinds:?}");
-    assert_eq!(prompts(&fake), ["Additionne"]);
+    assert_eq!(prompts(&fake), ["Add up"]);
 }
 
 #[test]
@@ -2292,7 +2273,7 @@ fn native_mode_keeps_claude_code_tools_and_sandbox_as_the_benchmark_baseline() {
     let mut task = harness.create_task(&repo, "claude-3", "HEAD").unwrap();
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
-    let summary = harness.run_turn(&mut task, "Liste", &mut engine).unwrap();
+    let summary = harness.run_turn(&mut task, "List", &mut engine).unwrap();
     assert_eq!(summary.executed, 0);
     assert!(summary.messages[0].contains("a.txt"));
 
@@ -2344,7 +2325,7 @@ fn bypass_mode_drops_every_prompt_but_keeps_claude_code_sandbox() {
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     assert_eq!(engine.name(), "claude-bypass");
     engine.set_cwd(fake.dir.path().to_path_buf());
-    engine.start_turn("Liste").unwrap();
+    engine.start_turn("List").unwrap();
     while !matches!(
         engine.next(None).unwrap(),
         termorcharness_core::engine::EngineStep::Done
@@ -2466,9 +2447,12 @@ fn the_tool_call_limit_interrupts_claude_code_and_the_next_message_keeps_its_ses
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
     let error = harness
-        .run_turn(&mut task, "Boucle", &mut engine)
+        .run_turn(&mut task, "Loop", &mut engine)
         .unwrap_err();
-    assert!(error.to_string().contains("limite de 6 appels"), "{error}");
+    assert!(
+        matches!(error, termorcharness_core::HarnessError::StepLimit(6, _)),
+        "{error}"
+    );
 
     // What Claude Code read back: six results, each with the harness's note in a text block
     // of its own (the elapsed time, the calls left on the last five); what the cell printed
@@ -2508,7 +2492,10 @@ fn the_tool_call_limit_interrupts_claude_code_and_the_next_message_keeps_its_ses
     let again = harness
         .run_turn(&mut task, "Continue", &mut engine)
         .unwrap_err();
-    assert!(again.to_string().contains("limite de 6 appels"), "{again}");
+    assert!(
+        matches!(again, termorcharness_core::HarnessError::StepLimit(6, _)),
+        "{again}"
+    );
     assert_eq!(engine.session_id().map(str::to_owned), session);
     assert_eq!(sessions(&fake), 1);
     assert_eq!(aborted_answers(&fake), 2);
@@ -2537,7 +2524,7 @@ fn a_tool_call_cut_in_its_arguments_never_runs_and_the_turn_continues() {
         .unwrap();
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
-    let summary = harness.run_turn(&mut task, "Écris", &mut engine).unwrap();
+    let summary = harness.run_turn(&mut task, "Write", &mut engine).unwrap();
     assert_eq!((summary.executed, summary.denied), (1, 0));
     assert!(!task.worktree.path.join("big.txt").exists());
     let events = harness
@@ -2589,7 +2576,7 @@ fn after_the_continuations_are_spent_the_next_message_goes_on_in_the_same_sessio
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
     let error = harness
-        .run_turn(&mut task, "Écris", &mut engine)
+        .run_turn(&mut task, "Write", &mut engine)
         .unwrap_err();
     assert!(
         error.to_string().contains("output token maximum"),
@@ -2666,15 +2653,15 @@ fn a_user_stop_during_a_tool_call_keeps_claude_code_and_its_session_for_the_next
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
-            assert!(control.stop_admitted("arrêté par l’utilisateur"));
+            assert!(control.stop_admitted("stopped by the user"));
         })
     };
     let error = harness
-        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .run_turn(&mut task, "Think", &mut engine)
         .unwrap_err();
     stopper.join().unwrap();
     assert!(
-        matches!(&error, termorcharness_core::HarnessError::Stopped(r) if r == "arrêté par l’utilisateur"),
+        matches!(&error, termorcharness_core::HarnessError::Stopped(r) if r == "stopped by the user"),
         "{error}"
     );
     drop(admitted);
@@ -2692,7 +2679,7 @@ fn a_user_stop_during_a_tool_call_keeps_claude_code_and_its_session_for_the_next
     let summary = harness
         .run_turn(&mut task, "Continue", &mut engine)
         .unwrap();
-    assert_eq!(summary.messages, ["1 appels faits."]);
+    assert_eq!(summary.messages, ["1 calls made."]);
     assert_eq!(engine.session_id().map(str::to_owned), session);
     assert_eq!(sessions(&fake), 1);
     harness.close_task(task).unwrap();
@@ -2726,7 +2713,7 @@ fn a_stop_before_the_first_frame_is_seen_at_once_and_keeps_the_session() {
     let (error, after) = std::thread::scope(|scope| {
         let stopper = scope.spawn(|| stop_once_stalled(&fake, &control));
         let error = harness
-            .run_turn(&mut task, "Réfléchis", &mut engine)
+            .run_turn(&mut task, "Think", &mut engine)
             .unwrap_err();
         (error, stopper.join().unwrap().elapsed())
     });
@@ -2740,9 +2727,7 @@ fn a_stop_before_the_first_frame_is_seen_at_once_and_keeps_the_session() {
     assert_eq!(engine.exited(), None);
 
     let _admitted = control.admit();
-    let summary = harness
-        .run_turn(&mut task, "Additionne", &mut engine)
-        .unwrap();
+    let summary = harness.run_turn(&mut task, "Add up", &mut engine).unwrap();
     assert_eq!(summary.executed, 1);
     assert_eq!(sessions(&fake), 1);
     harness.close_task(task).unwrap();
@@ -2757,7 +2742,7 @@ fn stop_once_stalled(fake: &Fake, control: &TurnControl) -> std::time::Instant {
         assert!(std::time::Instant::now() < deadline, "{:?}", fake.log());
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(control.stop_admitted("arrêté par l’utilisateur"));
+    assert!(control.stop_admitted("stopped by the user"));
     std::time::Instant::now()
 }
 
@@ -2800,7 +2785,7 @@ fn a_stopped_turn_is_drained_until_its_own_result(bridge: bool) {
     let error = std::thread::scope(|scope| {
         let stopper = scope.spawn(|| stop_once_stalled(&fake, &control));
         let error = harness
-            .run_turn(&mut task, "Réfléchis", &mut engine)
+            .run_turn(&mut task, "Think", &mut engine)
             .unwrap_err();
         stopper.join().unwrap();
         error
@@ -2811,9 +2796,7 @@ fn a_stopped_turn_is_drained_until_its_own_result(bridge: bool) {
     );
     drop(admitted);
     let _admitted = control.admit();
-    let summary = harness
-        .run_turn(&mut task, "Additionne", &mut engine)
-        .unwrap();
+    let summary = harness.run_turn(&mut task, "Add up", &mut engine).unwrap();
     assert_eq!(summary.executed, 1);
     assert_eq!(
         summary.messages[0], "Resumed answer.",
@@ -2874,11 +2857,11 @@ fn a_stopped_turn_without_its_result_stops_claude_code_within_the_request_timeou
     let control = task.turn_control();
     let stopper = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(500));
-        control.stop("arrêté par l’utilisateur");
+        control.stop("stopped by the user");
         std::time::Instant::now()
     });
     let error = harness
-        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .run_turn(&mut task, "Think", &mut engine)
         .unwrap_err();
     let after = stopper.join().unwrap().elapsed();
     assert!(
@@ -2890,10 +2873,10 @@ fn a_stopped_turn_without_its_result_stops_claude_code_within_the_request_timeou
     let exit = engine.exited().expect("Claude Code stopped");
     assert!(exit.cap && exit.code.is_none(), "{exit:?}");
     assert!(engine
-        .start_turn("encore")
+        .start_turn("again")
         .unwrap_err()
         .to_string()
-        .contains("arrêtée"));
+        .contains("stopped"));
 }
 
 /// A Stop while a cold Claude Code has not answered `initialize` yet ends the turn within
@@ -2926,12 +2909,12 @@ fn a_stop_during_a_cold_start_ends_the_turn_before_its_prompt() {
         let control = control.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(500));
-            assert!(control.stop_admitted("arrêté par l’utilisateur"));
+            assert!(control.stop_admitted("stopped by the user"));
             std::time::Instant::now()
         })
     };
     let error = harness
-        .run_turn(&mut task, "Additionne", &mut engine)
+        .run_turn(&mut task, "Add up", &mut engine)
         .unwrap_err();
     let after = stopper.join().unwrap().elapsed();
     assert!(after < Duration::from_millis(2000), "{after:?}");
@@ -2947,9 +2930,7 @@ fn a_stop_during_a_cold_start_ends_the_turn_before_its_prompt() {
     drop(admitted);
 
     let _admitted = control.admit();
-    let summary = harness
-        .run_turn(&mut task, "Additionne", &mut engine)
-        .unwrap();
+    let summary = harness.run_turn(&mut task, "Add up", &mut engine).unwrap();
     assert_eq!(summary.executed, 1);
     harness.close_task(task).unwrap();
 }
@@ -2995,11 +2976,11 @@ fn a_stop_answered_by_a_late_initialize_still_sends_no_prompt() {
                 );
                 std::thread::sleep(Duration::from_millis(10));
             }
-            assert!(control.stop_admitted("arrêté par l’utilisateur"));
+            assert!(control.stop_admitted("stopped by the user"));
         })
     };
     let error = harness
-        .run_turn(&mut task, "Additionne", &mut engine)
+        .run_turn(&mut task, "Add up", &mut engine)
         .unwrap_err();
     stopper.join().unwrap();
     assert!(
@@ -3034,7 +3015,7 @@ fn a_stop_during_set_permission_mode_makes_the_next_turn_send_its_mode_again() {
     let flag = stopped.clone();
     engine.watch_stop(termorcharness_core::engine::StopProbe::new(move || {
         flag.load(std::sync::atomic::Ordering::SeqCst)
-            .then(|| "arrêté par l’utilisateur".to_owned())
+            .then(|| "stopped by the user".to_owned())
     }));
     let modes = |fake: &Fake| -> Vec<String> {
         fake.log()
@@ -3063,23 +3044,23 @@ fn a_stop_during_set_permission_mode_makes_the_next_turn_send_its_mode_again() {
         })
     };
     engine.set_mode(PermissionMode::Plan).unwrap();
-    let error = engine.start_turn("Planifie").unwrap_err();
+    let error = engine.start_turn("Plan it").unwrap_err();
     stopper.join().unwrap();
-    assert!(error.0.contains("arrêté par l’utilisateur"), "{error}");
+    assert!(error.0.contains("stopped by the user"), "{error}");
     assert!(prompts(&fake).is_empty());
 
     // Back to the mode the engine had applied before: sent again, the cut wait left it unknown.
     // Plan with our tools keeps Claude Code in `default` (DEV-TOAUTH-14), so both frames say it.
     engine.watch_stop(Default::default());
     engine.set_mode(PermissionMode::Full).unwrap();
-    engine.start_turn("Écris").unwrap();
+    engine.start_turn("Write").unwrap();
     assert_eq!(modes(&fake), ["default", "default"]);
     // Sent: the fake logs it once it read it.
     let waited = std::time::Instant::now();
     while prompts(&fake).is_empty() && waited.elapsed() < Duration::from_secs(5) {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(prompts(&fake), ["Écris"]);
+    assert_eq!(prompts(&fake), ["Write"]);
 }
 
 /// Stops `control` once the fake read the turn's prompt (its `prompt_at` line), so the Stop
@@ -3101,7 +3082,7 @@ fn stop_once_prompted(
         }
         // The model's first frame, so the request runs.
         std::thread::sleep(Duration::from_millis(200));
-        control.stop("arrêté par l’utilisateur");
+        control.stop("stopped by the user");
         std::time::Instant::now()
     })
 }
@@ -3132,7 +3113,7 @@ fn a_failed_interrupt_still_drains_the_stopped_turn_until_its_result() {
     engine.set_cwd(task.worktree.path.clone());
     let stopper = stop_once_prompted(&fake, task.turn_control());
     let error = harness
-        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .run_turn(&mut task, "Think", &mut engine)
         .unwrap_err();
     stopper.join().unwrap();
     assert!(
@@ -3167,10 +3148,10 @@ fn a_turn_cut_before_its_first_frame_is_charged_what_its_result_counts() {
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(1)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
     let error = harness
-        .run_turn(&mut task, "Attends", &mut engine)
+        .run_turn(&mut task, "Wait", &mut engine)
         .unwrap_err();
     assert!(
-        error.to_string().contains("tour Claude de plus de 1 s"),
+        error.to_string().contains("Claude turn longer than 1 s"),
         "{error}"
     );
     assert_eq!(engine.exited(), None);
@@ -3202,7 +3183,7 @@ fn the_wait_after_a_stop_is_bounded_by_the_request_timeout_when_claude_never_ans
     engine.set_cwd(task.worktree.path.clone());
     let stopper = stop_once_prompted(&fake, task.turn_control());
     let error = harness
-        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .run_turn(&mut task, "Think", &mut engine)
         .unwrap_err();
     let after = stopper.join().unwrap().elapsed();
     assert!(
@@ -3258,7 +3239,7 @@ fn a_user_image_reaches_claude_code_in_the_user_frame_and_the_journal_keeps_only
         ToolImage::from_data_url(&format!("data:image/png;base64,{data}"), "capture.png").unwrap();
     engine.attach_images(vec![image.clone()]).unwrap();
     harness
-        .run_turn(&mut task, "Regarde la capture", &mut engine)
+        .run_turn(&mut task, "Look at the capture", &mut engine)
         .unwrap();
 
     let frames: Vec<Value> = fake
@@ -3270,7 +3251,7 @@ fn a_user_image_reaches_claude_code_in_the_user_frame_and_the_journal_keeps_only
         frames[0]["message"]["content"],
         serde_json::json!([
             { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": data } },
-            { "type": "text", "text": "Regarde la capture" },
+            { "type": "text", "text": "Look at the capture" },
         ])
     );
     let events = harness
@@ -3319,9 +3300,9 @@ fn images_of_a_prompt_that_failed_before_its_frame_are_not_sent_by_the_next_one(
         ToolImage::from_data_url(&format!("data:image/png;base64,{data}"), "capture.png").unwrap();
     engine.attach_images(vec![image]).unwrap();
     engine.set_mode(PermissionMode::Plan).unwrap();
-    assert!(engine.start_turn("Avec l’image").is_err());
+    assert!(engine.start_turn("With the image").is_err());
     engine.set_mode(PermissionMode::Plan).unwrap();
-    engine.start_turn("Sans image").unwrap();
+    engine.start_turn("No image").unwrap();
     // The fake logs a frame once it reads it.
     let frames = (0..100)
         .map(|_| {
@@ -3338,7 +3319,7 @@ fn images_of_a_prompt_that_failed_before_its_frame_are_not_sent_by_the_next_one(
         .find(|frames| !frames.is_empty())
         .unwrap_or_default();
     assert_eq!(frames.len(), 1, "{frames:?}");
-    assert_eq!(frames[0]["message"]["content"], "Sans image");
+    assert_eq!(frames[0]["message"]["content"], "No image");
 }
 
 /// argv of every `-p` process, in order.
@@ -3384,7 +3365,7 @@ fn a_kept_session_is_resumed_by_a_new_engine_with_its_notes_and_from_its_cost() 
     let mut first = ClaudeEngine::connect(config.clone(), Duration::from_secs(20)).unwrap();
     first.set_cwd(task.worktree.path.clone());
     harness
-        .run_turn(&mut task, "Premier MARQUEUR-A", &mut first)
+        .run_turn(&mut task, "First MARKER-A", &mut first)
         .unwrap();
     let session = first.session_id().unwrap().to_owned();
     assert_eq!(session.len(), 36, "{session}");
@@ -3418,7 +3399,7 @@ fn a_kept_session_is_resumed_by_a_new_engine_with_its_notes_and_from_its_cost() 
     second.set_session_cost(0.01);
     second.set_loaded_notes(opened.notes.clone());
     second.restore_session(&session).unwrap();
-    harness.run_turn(&mut task, "Suite", &mut second).unwrap();
+    harness.run_turn(&mut task, "Next", &mut second).unwrap();
 
     let argvs = agent_argvs(&fake);
     assert_eq!(argvs.len(), 2, "{argvs:?}");
@@ -3430,14 +3411,11 @@ fn a_kept_session_is_resumed_by_a_new_engine_with_its_notes_and_from_its_cost() 
     let system = flag(&argvs[1], "--append-system-prompt").unwrap();
     assert!(system.contains("NOTES-OF-THE-SESSION"), "{system}");
     assert!(!system.contains("RECAP-NOT-WANTED"), "{system}");
-    assert_eq!(
-        fake.entry("history"),
-        serde_json::json!(["Premier MARQUEUR-A"])
-    );
+    assert_eq!(fake.entry("history"), serde_json::json!(["First MARKER-A"]));
     let prompts = prompts(&fake);
     assert!(
         prompts[1].starts_with(termorcharness_core::engine::RESUMED_NOTE)
-            && prompts[1].ends_with("Suite"),
+            && prompts[1].ends_with("Next"),
         "{prompts:?}"
     );
     let costs: Vec<(Value, Value)> = harness
@@ -3493,7 +3471,7 @@ fn a_session_claude_code_lost_is_refused_once_and_a_new_one_starts() {
     assert!(refused.contains("No conversation found"), "{refused}");
     assert!(engine.restore_session(lost).is_err(), "one attempt");
     assert!(engine.exited().is_none(), "the engine itself did not end");
-    harness.run_turn(&mut task, "Suite", &mut engine).unwrap();
+    harness.run_turn(&mut task, "Next", &mut engine).unwrap();
     let argvs = agent_argvs(&fake);
     assert_eq!(argvs.len(), 2, "{argvs:?}");
     let fresh = flag(&argvs[1], "--session-id").unwrap();
@@ -3685,7 +3663,7 @@ fn claude_relays_questions_and_offers_the_plan_tool_only_in_plan_mode() {
     assert!(!events
         .iter()
         .any(|event| event.kind == "permission.card" || event.kind == "engine.message"));
-    let plan = "# Plan \"Claude\"\nDécision: 🚗";
+    let plan = "# Plan \"Claude\"\nDecision: 🚗";
     let updates = updates.0.lock().unwrap();
     let (committed, deltas) = updates.split_last().unwrap();
     assert_eq!(*committed, json!({"plan": plan}));

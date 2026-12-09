@@ -53,25 +53,25 @@ impl Turn {
             }
             // What the user sent: it opens the goal's turns in the thread, as a message would.
             "goal.created" => vec![emit.text(Role::User, &format!("/goal {}", p["spec"]["objective"].as_str().unwrap_or_default()))],
-            "goal.claimed" => vec![emit.notice("Objectif déclaré atteint par le modèle.".into())],
-            "goal.checked" if p["skipped"] == true => vec![emit.notice("Vérifications de l’objectif non relancées : worktree inchangé.".into())],
-            "goal.checked" if p["ok"] == true => vec![emit.notice("Vérifications de l’objectif réussies.".into())],
-            "goal.checked" => vec![emit.notice("Vérifications de l’objectif en échec.".into())],
+            "goal.claimed" => vec![emit.notice("The model says the goal is reached.".into())],
+            "goal.checked" if p["skipped"] == true => vec![emit.notice("Goal checks not run again: worktree unchanged.".into())],
+            "goal.checked" if p["ok"] == true => vec![emit.notice("Goal checks passed.".into())],
+            "goal.checked" => vec![emit.notice("Goal checks failed.".into())],
             "goal.status" if p["message"].is_string() => vec![
                 emit.text(Role::User, str_of(p, "message")),
                 emit.notice(goal_status(p)),
             ],
             "goal.status" => vec![emit.notice(goal_status(p))],
-            "problem.reported" => vec![emit.notice(format!("Problème d’environnement signalé par le modèle ({}) : {}", str_of(p, "kind"), str_of(p, "detail")))],
-            "kernel.job_finished" => vec![emit.notice(format!("Commande {} terminée ({})", str_of(p, "id"), match p["status"].as_str() {
-                Some("succeeded") => "succès", Some("timed_out") => "délai dépassé", Some("interrupted") => "interruption", Some("cpu_limit") => "temps CPU dépassé", Some("memory_limit") => "mémoire dépassée", _ => "échec",
+            "problem.reported" => vec![emit.notice(format!("Environment problem reported by the model ({}): {}", str_of(p, "kind"), str_of(p, "detail")))],
+            "kernel.job_finished" => vec![emit.notice(format!("Command {} finished ({})", str_of(p, "id"), match p["status"].as_str() {
+                Some("succeeded") => "succeeded", Some("timed_out") => "timed out", Some("interrupted") => "interrupted", Some("cpu_limit") => "CPU time exceeded", Some("memory_limit") => "memory exceeded", _ => "failed",
             }))],
-            "kernel.state_unavailable" => vec![emit.notice("Les données Python sauvegardées sont indisponibles.".into())],
+            "kernel.state_unavailable" => vec![emit.notice("The saved Python data is unavailable.".into())],
             "kernel.started" if p["state"].is_object() => vec![emit.notice(kernel_state(&p["state"]))],
-            "mail.wake" if p["rlmJobs"].is_array() => vec![emit.notice("Réveil : des commandes en arrière-plan ont terminé.".into())],
-            "mail.wake" if p["reason"] == "question" => vec![emit.notice("Réveil : un travailleur attend une réponse de contenu.".into())],
-            "mail.wake" => vec![emit.notice("Réveil : des travailleurs ont terminé.".into())],
-            "mail.wake_held" => vec![emit.notice("Réveil retenu : limite de 10 réveils en 30 minutes. Les nouvelles seront livrées avec ton prochain message.".into())],
+            "mail.wake" if p["rlmJobs"].is_array() => vec![emit.notice("Wake-up: background commands finished.".into())],
+            "mail.wake" if p["reason"] == "question" => vec![emit.notice("Wake-up: a worker is waiting for a content answer.".into())],
+            "mail.wake" => vec![emit.notice("Wake-up: workers finished.".into())],
+            "mail.wake_held" => vec![emit.notice("Wake-up held: limit of 10 wake-ups in 30 minutes. The news will come with your next message.".into())],
             "turn.steered" => vec![emit.text(Role::User, str_of(p, "text"))],
             "user.shell_requested" => vec![emit.entry(Role::User, vec![Block::ToolUse {
                 id: format!("user-shell-{}", emit.event.seq),
@@ -97,16 +97,16 @@ impl Turn {
                         if is_final { MessageKind::Final } else { MessageKind::Progress }
                     });
                 }
-                if p["candidate"]==true { entry.content.insert(0,Block::Notice{kind:"verification.candidate".into(),text:"Réponse candidate · vérification à suivre".into()}); }
+                if p["candidate"]==true { entry.content.insert(0,Block::Notice{kind:"verification.candidate".into(),text:"Candidate answer · verification to follow".into()}); }
                 vec![entry]
             },
-            "verification.started" => vec![emit.notice("Vérification indépendante en cours…".into())],
+            "verification.started" => vec![emit.notice("Independent verification running…".into())],
             "runtime.continued" => vec![emit.notice(format!("Correction {}/2",p["cycle"]))],
             "verification.finished" => {
                 let status = match p["status"].as_str() {
-                    Some("verified") => "Critères vérifiés",
-                    Some("needs_human") => "Vérification à compléter avec ton aide",
-                    _ => "Résultat non vérifié",
+                    Some("verified") => "Criteria verified",
+                    Some("needs_human") => "Verification needs your help to finish",
+                    _ => "Result not verified",
                 };
                 let text = if p["summaryInActivity"] == true {
                     status.to_owned()
@@ -115,11 +115,11 @@ impl Turn {
                 };
                 vec![emit.notice(text)]
             },
-            "verification.stopped" => vec![emit.notice("Corrections arrêtées : limite atteinte ou absence de progrès.".into())],
-            "runtime.compaction_started" => vec![emit.notice("Compaction du contexte en cours…".into())],
-            "runtime.compacted" => vec![emit.notice("Contexte résumé ; historique conservé.".into())],
-            "runtime.resumed" => vec![emit.notice("Conversation native reprise.".into())],
-            "runtime.reconstructed" => vec![emit.notice("Contexte reconstruit depuis le journal.".into())],
+            "verification.stopped" => vec![emit.notice("Corrections stopped: limit reached or no progress.".into())],
+            "runtime.compaction_started" => vec![emit.notice("Compacting the context…".into())],
+            "runtime.compacted" => vec![emit.notice("Context summarized; history kept.".into())],
+            "runtime.resumed" => vec![emit.notice("Native conversation resumed.".into())],
+            "runtime.reconstructed" => vec![emit.notice("Context rebuilt from the journal.".into())],
             "tool.requested" => {
                 let id = str_of(p, "toolId").to_owned();
                 self.pending.push((id.clone(), Pending::default()));
@@ -236,8 +236,8 @@ impl Turn {
             }
             "runtime.turn_continued" if p["cause"] == "output_cut" => {
                 self.output_cut = p["error"].as_str().map(|error| (emit.event.turn, error.to_owned()));
-                vec![emit.notice("Réponse coupée : le modèle a atteint sa limite de sortie en plein \
-                    raisonnement, sans rien exécuter. Nouvelle tentative en cours.".into())]
+                vec![emit.notice("Answer cut: the model reached its output limit while \
+                    reasoning, without running anything. Trying again.".into())]
             }
             "turn.failed" | "turn.finished" | "turn.interrupted" => {
                 let output_cut = self.output_cut.take();
@@ -251,9 +251,9 @@ impl Turn {
                     let text = if output_cut.is_some_and(|(turn, previous)| {
                         turn == emit.event.turn && Some(previous.as_str()) == error
                     }) {
-                        "Tour arrêté : le modèle a de nouveau atteint sa limite de sortie en \
-                            raisonnant, sans rien exécuter. Découpe la demande en étapes plus \
-                            petites, ou demande-lui de commencer par écrire du code."
+                        "Turn stopped: the model reached its output limit again while \
+                            reasoning, without running anything. Split the request into smaller \
+                            steps, or ask it to start by writing code."
                     } else {
                         error.unwrap_or_default()
                     };
@@ -325,10 +325,10 @@ impl Turn {
             // The declared agents `delegate` may run, and those left out with why.
             "agents.loaded" => agents(p).map(|text| emit.notice(text)).into_iter().collect(),
             // The user's answer about the project's skills and MCP servers.
-            "review.blocked" => vec![emit.notice("Limite de révisions atteinte · décision attendue".to_owned())],
+            "review.blocked" => vec![emit.notice("Review limit reached · decision awaited".to_owned())],
             "system.revoked" => vec![emit.notice(format!(
-                "Système révoqué · session suspendue ({})",
-                p["id"].as_str().unwrap_or("système inconnu")
+                "System revoked · session suspended ({})",
+                p["id"].as_str().unwrap_or("unknown system")
             ))],
             "project.trusted" | "project.trust_declined" => vec![emit.notice(declarations(p))],
             // Rules cut from the start: the user is told once, as the model is. A fork says
@@ -395,7 +395,7 @@ pub(super) fn checkpoint_named(turn: &Value, commit: &Value) -> String {
     }
 }
 
-/// `codex · code 3 · fin de flux · <its last line on stderr>`: the engine, then what is
+/// `codex · code 3 · end of stream · <its last line on stderr>`: the engine, then what is
 /// known of the end of its process, `cap` when termorcharness stopped it for a cap.
 pub(super) fn engine_exit(p: &Value) -> String {
     let mut parts = vec![str_of(p, "engine").to_owned()];
@@ -436,10 +436,10 @@ pub(super) fn engine_change(p: &Value) -> String {
 /// ` (cut at 32768 bytes)` when the model did not get them whole. `(user)` is the
 /// user's own file, whose path says nothing of the project; `(user, Claude)` and
 /// `(user, Codex)` the one that agent reads natively, for that engine only.
-/// `cache.miss`, in French: how many tokens went without the cache, and the likely cause.
+/// `cache.miss`: how many tokens went without the cache, and the likely cause.
 pub(super) fn cache_miss(p: &Value) -> String {
     let missed = p["missedTokens"].as_u64().unwrap_or(0).to_string();
-    // Thousands apart, as French writes them.
+    // Thousands apart by a narrow no-break space.
     let mut grouped = String::new();
     for (index, digit) in missed.chars().enumerate() {
         if index > 0 && (missed.len() - index).is_multiple_of(3) {
@@ -448,14 +448,14 @@ pub(super) fn cache_miss(p: &Value) -> String {
         grouped.push(digit);
     }
     let cause = match p["reason"].as_str() {
-        Some("model_changed") => "changement de modèle".to_owned(),
+        Some("model_changed") => "model changed".to_owned(),
         Some("idle") => format!(
-            "{} min sans requête",
+            "{} min without a request",
             p["idleMs"].as_i64().unwrap_or(0) / 60_000
         ),
-        _ => "début du contexte modifié".to_owned(),
+        _ => "start of the context changed".to_owned(),
     };
-    format!("Cache du prompt manqué : {grouped} jetons renvoyés sans cache ({cause})")
+    format!("Prompt cache missed: {grouped} tokens sent again without the cache ({cause})")
 }
 
 /// Why a context hook gave nothing, `None` when it ran.
@@ -463,10 +463,10 @@ fn hook_failure(p: &Value) -> Option<String> {
     let error = p["error"].as_str()?;
     Some(match p["file"].as_str() {
         Some(file) => capped(&format!(
-            "hooks de contexte ignorés : {file} illisible ({error})"
+            "context hooks skipped: {file} unreadable ({error})"
         )),
         None => capped(&format!(
-            "hook de contexte {} n° {} sans effet : {error}",
+            "context hook {} #{} had no effect: {error}",
             str_of(p, "event"),
             p["index"].as_u64().unwrap_or(0) + 1
         )),
@@ -499,40 +499,40 @@ pub(super) fn rules(p: &Value) -> String {
 }
 
 /// Claude Code's memory index, at a Claude turn that read it in a new state
-/// (`docs/agents/memory.md`), in French: the window shows a notice of a kind it does
-/// not know as is. `None` when there is nothing to say (no index from the start).
+/// (`docs/agents/memory.md`): the window shows a notice of a kind it does not know as
+/// is. `None` when there is nothing to say (no index from the start).
 pub(super) fn native_memory(p: &Value) -> Option<String> {
     let first = p["first"] == true;
     let lines = p["lines"].as_u64().unwrap_or(0);
     let cut = match p["truncated"] == true {
         true => format!(
-            ", coupée à {} lignes ou {} octets : Claude n'en lit pas la fin",
+            ", cut at {} lines or {} bytes: Claude does not read the end",
             p["limitLines"], p["limitBytes"]
         ),
         false => String::new(),
     };
     let shared = format!(
-        "notes du dossier de mémoire {}, que Claude Code partage entre les chemins de même clé",
+        "notes of the memory folder {}, which Claude Code shares between the paths of the same key",
         str_of(p, "key")
     );
-    let reason = p["reason"].as_str().unwrap_or("raison inconnue");
+    let reason = p["reason"].as_str().unwrap_or("unknown reason");
     Some(match (p["state"].as_str(), first) {
         (Some("read"), true) => format!(
-            "Mémoire native de Claude Code lue pour Claude (MEMORY.md, {lines} lignes{cut}) : \
-{shared} · données non vérifiées, en lecture seule."
+            "Claude Code native memory read for Claude (MEMORY.md, {lines} lines{cut}): \
+{shared} · unverified data, read-only."
         ),
         (Some("read"), false) => format!(
-            "Mémoire native de Claude Code modifiée (MEMORY.md, {lines} lignes{cut}) : {shared} \
-· Claude reçoit la nouvelle version."
+            "Claude Code native memory changed (MEMORY.md, {lines} lines{cut}): {shared} \
+· Claude gets the new version."
         ),
         (Some("skipped" | "off"), true) => {
-            format!("Mémoire native de Claude Code non lue : {reason}.")
+            format!("Claude Code native memory not read: {reason}.")
         }
         (_, true) => return None,
         (Some("skipped" | "off"), false) => {
-            format!("Mémoire native de Claude Code retirée ({reason}) · Claude ne la reçoit plus.")
+            format!("Claude Code native memory removed ({reason}) · Claude no longer gets it.")
         }
-        _ => "Mémoire native de Claude Code retirée · Claude ne la reçoit plus.".to_owned(),
+        _ => "Claude Code native memory removed · Claude no longer gets it.".to_owned(),
     })
 }
 
@@ -616,22 +616,22 @@ fn kernel_state(state: &serde_json::Value) -> String {
             .collect();
         let mut text = all.iter().take(30).copied().collect::<Vec<_>>().join(", ");
         if all.len() > 30 {
-            text += &format!(" et {} autres", all.len() - 30);
+            text += &format!(" and {} more", all.len() - 30);
         }
         text
     };
     if let Some(refused) = state["refused"].as_str() {
         let why = match refused {
-            "other_task" => "le fichier appartient à une autre tâche",
-            "python_changed" => "l’interpréteur Python a changé",
-            "mode_changed" => "le mode du bac à sable a changé",
-            "kernel_lost" => "leur chargement a arrêté le noyau",
-            _ => "le fichier est endommagé",
+            "other_task" => "the file belongs to another task",
+            "python_changed" => "the Python interpreter changed",
+            "mode_changed" => "the sandbox mode changed",
+            "kernel_lost" => "loading them stopped the kernel",
+            _ => "the file is damaged",
         };
-        return format!("Variables Python sauvegardées non restaurées : {why}.");
+        return format!("Saved Python variables not restored: {why}.");
     }
     let mut text = format!(
-        "Variables Python restaurées (fin du tour {}) : {}.",
+        "Python variables restored (end of turn {}): {}.",
         state["turn"],
         names(&state["restored"], None)
     );
@@ -639,10 +639,7 @@ fn kernel_state(state: &serde_json::Value) -> String {
         .as_array()
         .is_some_and(|missing| !missing.is_empty())
     {
-        text += &format!(
-            " Non restaurées : {}.",
-            names(&state["missing"], Some("name"))
-        );
+        text += &format!(" Not restored: {}.", names(&state["missing"], Some("name")));
     }
     text
 }
@@ -650,28 +647,28 @@ fn kernel_state(state: &serde_json::Value) -> String {
 fn goal_turn(goal: &serde_json::Value) -> String {
     let n = goal["n"].as_u64().unwrap_or(0);
     match goal["reason"].as_str() {
-        Some("started") => "Objectif : premier tour.".into(),
-        Some("checks_failed") => format!("Objectif : relance {n}, vérifications en échec."),
-        Some("checks_unchanged") => format!("Objectif : relance {n}, worktree inchangé."),
-        Some("wrap_up") => format!("Objectif : relance {n}, limite atteinte, bilan demandé."),
-        _ => format!("Objectif : relance {n}."),
+        Some("started") => "Goal: first turn.".into(),
+        Some("checks_failed") => format!("Goal: retry {n}, checks failed."),
+        Some("checks_unchanged") => format!("Goal: retry {n}, worktree unchanged."),
+        Some("wrap_up") => format!("Goal: retry {n}, limit reached, wrap-up requested."),
+        _ => format!("Goal: retry {n}."),
     }
 }
 
 fn goal_status(p: &serde_json::Value) -> String {
     let status = match p["status"].as_str().unwrap_or_default() {
-        "active" => "actif",
-        "paused" => "en pause",
-        "blocked" => "bloqué",
-        "budget_limited" => "limite atteinte",
-        "completed" => "atteint",
-        "error" => "en erreur",
-        "cleared" => "effacé",
+        "active" => "active",
+        "paused" => "paused",
+        "blocked" => "blocked",
+        "budget_limited" => "limit reached",
+        "completed" => "reached",
+        "error" => "in error",
+        "cleared" => "cleared",
         other => other,
     };
     match p["reason"].as_str() {
-        Some(reason) => format!("Objectif {status} : {reason}"),
-        None => format!("Objectif {status}."),
+        Some(reason) => format!("Goal {status}: {reason}"),
+        None => format!("Goal {status}."),
     }
 }
 
@@ -684,11 +681,12 @@ mod tests {
         let p = json!({ "missedTokens": 23_000, "reason": "model_changed", "idleMs": 1000 });
         assert_eq!(
             cache_miss(&p),
-            "Cache du prompt manqué : 23\u{202f}000 jetons renvoyés sans cache (changement de modèle)"
+            "Prompt cache missed: 23\u{202f}000 tokens sent again without the cache (model changed)"
         );
         let idle = json!({ "missedTokens": 1_500_000, "reason": "idle", "idleMs": 420_000 });
-        assert!(cache_miss(&idle)
-            .ends_with("1\u{202f}500\u{202f}000 jetons renvoyés sans cache (7 min sans requête)"));
+        assert!(cache_miss(&idle).ends_with(
+            "1\u{202f}500\u{202f}000 tokens sent again without the cache (7 min without a request)"
+        ));
     }
 
     #[test]
@@ -696,13 +694,13 @@ mod tests {
         assert_eq!(
             kernel_state(&json!({ "turn": 3, "restored": ["df", "x"],
                 "missing": [{ "name": "f", "reason": "defined_in_cell" }] })),
-            "Variables Python restaurées (fin du tour 3) : df, x. Non restaurées : f."
+            "Python variables restored (end of turn 3): df, x. Not restored: f."
         );
         assert_eq!(
             kernel_state(
                 &json!({ "turn": 0, "restored": [], "missing": [], "refused": "damaged" })
             ),
-            "Variables Python sauvegardées non restaurées : le fichier est endommagé."
+            "Saved Python variables not restored: the file is damaged."
         );
     }
 
@@ -713,11 +711,11 @@ mod tests {
                 { "name": "reviewer", "origin": "project" }, { "name": "explorer", "origin": "user" },
                 { "name": "codex-review", "origin": "builtin" },
             ],
-            "warnings": [{ "path": ".claude/agents/bad.md", "reason": "name manque" }],
+            "warnings": [{ "path": ".claude/agents/bad.md", "reason": "name missing" }],
         });
         assert_eq!(
             agents(&p).unwrap(),
-            "agents: reviewer, explorer (user), codex-review (termorcharness)\nwarning: .claude/agents/bad.md: name manque"
+            "agents: reviewer, explorer (user), codex-review (termorcharness)\nwarning: .claude/agents/bad.md: name missing"
         );
         let shipped =
             json!({ "agents": [{ "name": "codex-review", "origin": "builtin" }], "warnings": [] });
@@ -734,12 +732,12 @@ mod tests {
     fn a_skills_notice_names_them_and_each_warning() {
         let p = json!({
             "skills": [{ "name": "review", "origin": "project" }, { "name": "notes", "origin": "user" }],
-            "warnings": [{ "path": ".claude/skills/bad", "reason": "name manque" }],
+            "warnings": [{ "path": ".claude/skills/bad", "reason": "name missing" }],
             "truncated": true, "limit": 8192,
         });
         assert_eq!(
             skills(&p),
-            "skills: review, notes (user) (cut at 8192 bytes)\nwarning: .claude/skills/bad: name manque"
+            "skills: review, notes (user) (cut at 8192 bytes)\nwarning: .claude/skills/bad: name missing"
         );
         assert_eq!(skills(&json!({ "skills": [] })), "skills: none");
     }

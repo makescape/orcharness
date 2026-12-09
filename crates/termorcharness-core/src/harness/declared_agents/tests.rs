@@ -153,17 +153,17 @@ fn trusted_agents_come_first_then_the_users_then_termorcharness_s() {
         .collect();
     let has = |part: &str| reasons.iter().any(|r| r.contains(part));
     assert!(
-        has(".termorcharness/agents/broken.md: pas d'en-tête"),
+        has(".termorcharness/agents/broken.md: no YAML header"),
         "{reasons:?}"
     );
     assert!(has(
-        ".claude/agents/reviewer.md: même nom que app/.termorcharness/agents/reviewer.md"
+        ".claude/agents/reviewer.md: same name as app/.termorcharness/agents/reviewer.md"
     ));
-    assert!(has("catalogue de claude illisible (not signed in)"));
-    assert!(has("skill « review » absent de la tâche"));
-    assert!(has("serveur MCP « absent » absent de la tâche"));
-    assert!(has("un sous-agent ne les appelle pas encore"));
-    assert!(has("termorcharness:codex-review: même nom que"));
+    assert!(has("claude catalog unreadable (not signed in)"));
+    assert!(has("skill \"review\" missing from the task"));
+    assert!(has("MCP server \"absent\" missing from the task"));
+    assert!(has("a sub-agent does not call them yet"));
+    assert!(has("termorcharness:codex-review: same name as"));
 
     let block = agents.block().unwrap();
     assert!(block.starts_with("# Agents\n\n"));
@@ -241,7 +241,7 @@ fn an_agent_changed_since_its_trust_is_left_out() {
         names(&after),
         [("codex-review", "termorcharness:codex-review")]
     );
-    assert!(after.warnings[0].reason.contains("changé"));
+    assert!(after.warnings[0].reason.contains("changed"));
 }
 
 #[test]

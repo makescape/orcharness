@@ -10,7 +10,7 @@ use termorcharness::transcript::{self, Block, Executor, Role};
 pub fn check(options: &Options) -> Result<bool, String> {
     let path = options.data_dir().join("journal.sqlite3");
     if !path.exists() {
-        return Err(format!("aucun journal : {}", path.display()));
+        return Err(format!("no journal: {}", path.display()));
     }
     let journal = Journal::open_query_only(&path).map_err(|e| e.to_string())?;
     let since = options.since_ms()?;
@@ -30,12 +30,12 @@ pub fn check(options: &Options) -> Result<bool, String> {
         return Ok(errors == 0);
     }
     let window = match (&options.task, since) {
-        (Some(task), _) => format!("tâche {task}"),
-        (None, None) => "tout le journal".into(),
-        (None, Some(_)) => format!("depuis {}", options.since.as_deref().unwrap_or("24h")),
+        (Some(task), _) => format!("task {task}"),
+        (None, None) => "the whole journal".into(),
+        (None, Some(_)) => format!("since {}", options.since.as_deref().unwrap_or("24h")),
     };
     println!(
-        "{} · {} · {} tâche(s), {} événement(s)",
+        "{} · {} · {} task(s), {} event(s)",
         path.display(),
         window,
         report.tasks.len(),
@@ -43,32 +43,32 @@ pub fn check(options: &Options) -> Result<bool, String> {
     );
     for task in &report.tasks {
         let mut details = vec![format!(
-            "{} tour(s){}",
+            "{} turn(s){}",
             task.turns,
             if task.turns_failed > 0 {
-                format!(" dont {} en échec", task.turns_failed)
+                format!(", {} failed", task.turns_failed)
             } else {
                 String::new()
             }
         )];
         details.push(format!(
-            "{} cellule(s), {} refus, {} carte(s)",
+            "{} cell(s), {} refusal(s), {} card(s)",
             task.tools_executed, task.tools_denied, task.cards
         ));
         if let Some(tokens) = task.tokens {
             let cached = task.cached_tokens.unwrap_or(0);
             details.push(format!(
-                "{:.1} k jetons dont {:.1} k en cache ({:.1} k hors cache)",
+                "{:.1} k tokens, {:.1} k from cache ({:.1} k outside the cache)",
                 tokens as f64 / 1000.0,
                 cached as f64 / 1000.0,
                 tokens.saturating_sub(cached) as f64 / 1000.0
             ));
         }
         if let Some(cost) = task.cost_usd {
-            details.push(format!("{cost:.2} $ (prix catalogue)"));
+            details.push(format!("{cost:.2} $ (list price)"));
         }
         if !task.closed {
-            details.push("non fermée".into());
+            details.push("not closed".into());
         }
         let on: Vec<&str> = task
             .flags
@@ -100,8 +100,8 @@ pub fn check(options: &Options) -> Result<bool, String> {
         };
         let place = match (finding.task_id.as_str(), finding.turn) {
             ("", _) => String::new(),
-            (task, Some(turn)) => format!("{task} tour {turn} : "),
-            (task, None) => format!("{task} : "),
+            (task, Some(turn)) => format!("{task} turn {turn}: "),
+            (task, None) => format!("{task}: "),
         };
         println!(
             "{} {} {place}{}",
@@ -111,7 +111,7 @@ pub fn check(options: &Options) -> Result<bool, String> {
         );
     }
     let warnings = report.count(Severity::Warning);
-    let verdict = format!("{errors} erreur(s), {warnings} avertissement(s)");
+    let verdict = format!("{errors} error(s), {warnings} warning(s)");
     println!(
         "{}",
         if errors > 0 {
@@ -132,7 +132,7 @@ pub fn show_transcript(options: &Options, task: &str) -> Result<(), String> {
         .task_events(task)
         .map_err(|e| e.to_string())?;
     if events.is_empty() {
-        return Err(format!("aucune tâche {task} dans le journal"));
+        return Err(format!("no task {task} in the journal"));
     }
     for entry in transcript::project(&events) {
         if options.json {
@@ -145,7 +145,7 @@ pub fn show_transcript(options: &Options, task: &str) -> Result<(), String> {
         for block in &entry.content {
             let line = match (entry.role, block) {
                 (Role::User, Block::Text { text }) => {
-                    format!("\n{} {text}", paint(BOLD, "▌ Consigne"))
+                    format!("\n{} {text}", paint(BOLD, "▌ Instruction"))
                 }
                 (_, Block::Text { text } | Block::Plan { text }) => text.clone(),
                 (_, Block::Reasoning { text }) => paint(DIM, &format!("  … {text}")),
@@ -165,7 +165,7 @@ pub fn show_transcript(options: &Options, task: &str) -> Result<(), String> {
                         .unwrap_or_else(|| input.to_string());
                     let by = match executor {
                         Executor::Harness => "kernel termorcharness",
-                        Executor::Engine => "moteur",
+                        Executor::Engine => "engine",
                     };
                     format!(
                         "{}\n{}",
@@ -194,7 +194,7 @@ pub fn show_transcript(options: &Options, task: &str) -> Result<(), String> {
                     }
                     text
                 }
-                (_, Block::Notice { kind, text }) => paint(AMBER, &format!("  ! {kind} : {text}")),
+                (_, Block::Notice { kind, text }) => paint(AMBER, &format!("  ! {kind}: {text}")),
                 (
                     _,
                     Block::Agent {
@@ -203,7 +203,7 @@ pub fn show_transcript(options: &Options, task: &str) -> Result<(), String> {
                         text,
                         ..
                     },
-                ) => paint(DIM, &format!("  ⤷ {agent_id} {step} : {text}")),
+                ) => paint(DIM, &format!("  ⤷ {agent_id} {step}: {text}")),
             };
             println!("{line}");
         }
@@ -231,6 +231,6 @@ pub fn rebuild_transcripts(options: &Options) -> Result<(), String> {
         let path = transcript::rebuild(&dir, &journal, task).map_err(|e| e.to_string())?;
         println!("{}", paint(DIM, &path.display().to_string()));
     }
-    println!("{} transcription(s) réécrite(s)", tasks.len());
+    println!("{} transcript(s) rewritten", tasks.len());
     Ok(())
 }

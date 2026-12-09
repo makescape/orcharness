@@ -44,7 +44,7 @@ struct Silent {
     restop: Option<Restop>,
 }
 
-const FIRST_STOP: &str = "la session qui a lancé ce travailleur a été arrêtée";
+const FIRST_STOP: &str = "the session that started this worker was stopped";
 
 struct Restop {
     control: termorcharness::harness::TurnControl,
@@ -501,7 +501,7 @@ fn a_second_stop_of_another_reason_still_reports_a_sub_agent_stopped() {
 }
 
 /// The user's Stop as the host raises it (`harness_stop`): a stop of the admitted turn alone.
-const USER_STOP: &str = "arrêté par l’utilisateur";
+const USER_STOP: &str = "stopped by the user";
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn stop_admitted_after(
@@ -590,7 +590,7 @@ fn a_user_stop_ends_the_turn_and_the_same_task_runs_the_next_one() {
     assert_eq!(failed[0].payload["reason"], "interrupted");
     assert_eq!(
         failed[0].payload["error"],
-        format!("tour arrêté avant sa fin : {USER_STOP}")
+        format!("turn stopped before its end: {USER_STOP}")
     );
 
     let _admitted = control.admit();

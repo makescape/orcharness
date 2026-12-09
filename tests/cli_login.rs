@@ -16,7 +16,7 @@ fn sandbox_or_skip() -> bool {
     let launcher = Path::new(env!("CARGO_BIN_EXE_termorcharness"))
         .with_file_name("termorcharness-sandbox-launch");
     if !launcher.is_file() {
-        testing::skip("termorcharness-sandbox-launch absent à côté du binaire");
+        testing::skip("termorcharness-sandbox-launch missing next to the binary");
         return false;
     }
     std::env::set_var("TERMORCHARNESS_SANDBOX_LAUNCHER", launcher);
@@ -132,7 +132,7 @@ fn a_signed_in_claude_code_is_used_and_no_sign_in_is_offered() {
     machine.claude_cli_signed_in(60);
     let text = machine.login_claude(&[]);
     assert!(
-        text.contains("Déjà connecté via Claude Code (cli@example.test · max)"),
+        text.contains("Already logged in through Claude Code (cli@example.test · max)"),
         "{text}"
     );
     assert!(!machine.outside("login-ran"));
@@ -151,11 +151,11 @@ fn an_expired_claude_code_login_is_not_announced_and_a_sign_in_follows() {
     machine.claude_cli_signed_in(-10);
     let text = machine.login_claude(&[]);
     assert!(
-        text.contains("Le login de Claude Code ne sert pas"),
+        text.contains("Claude Code's login cannot be used"),
         "{text}"
     );
-    assert!(text.contains("ouvre Claude Code une fois"), "{text}");
-    assert!(!text.contains("Déjà connecté"), "{text}");
+    assert!(text.contains("open Claude Code once"), "{text}");
+    assert!(!text.contains("Already logged in"), "{text}");
     assert!(machine.outside("login-ran"));
 }
 
@@ -170,8 +170,11 @@ fn a_named_default_account_signs_claude_in_beside_the_claude_code_login() {
     let machine = Machine::new();
     machine.claude_cli_signed_in(60);
     let text = machine.login_claude(&["--account", "default"]);
-    assert!(!text.contains("Déjà connecté via Claude Code"), "{text}");
-    assert!(text.contains("Connecté à Claude"), "{text}");
+    assert!(
+        !text.contains("Already logged in through Claude Code"),
+        "{text}"
+    );
+    assert!(text.contains("Logged in to Claude"), "{text}");
     assert!(machine.outside("login-ran"));
 }
 
@@ -191,7 +194,7 @@ fn claude_code_signs_in_outside_the_engine_sandbox_and_reads_its_status_inside()
         text.contains("https://claude.ai/oauth/authorize?fake"),
         "{text}"
     );
-    assert!(text.contains("Connecté à Claude"), "{text}");
+    assert!(text.contains("Logged in to Claude"), "{text}");
     assert!(
         !machine.outside("status-outside"),
         "status read in the sandbox"
@@ -203,7 +206,7 @@ fn claude_code_signs_in_outside_the_engine_sandbox_and_reads_its_status_inside()
 /// start outside the sandbox. `None` (test skipped) without Python.
 fn fake_codex(machine: &Machine) -> Option<PathBuf> {
     let Some(python) = termorcharness::kernel::find_python() else {
-        testing::skip("le faux app-server est un script Python 3, introuvable ici");
+        testing::skip("the fake app-server is a Python 3 script, not found here");
         return None;
     };
     let codex = machine.dir.path().join("codex");
@@ -265,7 +268,7 @@ fn a_chatgpt_login_of_the_codex_cli_is_used_from_a_sandboxed_app_server() {
     std::fs::write(machine.home().join(".codex/auth.json"), CLI_CHATGPT).unwrap();
     let (text, log) = machine.login_codex(&codex, "0", &[]);
     assert!(
-        text.contains("Déjà connecté à ChatGPT via le CLI Codex"),
+        text.contains("Already logged in to ChatGPT through the Codex CLI"),
         "{text}"
     );
     assert!(
@@ -291,8 +294,8 @@ fn a_named_default_account_signs_chatgpt_in_beside_the_codex_cli_login() {
     };
     std::fs::write(machine.home().join(".codex/auth.json"), CLI_CHATGPT).unwrap();
     let (text, log) = machine.login_codex(&codex, "0", &["--account", "default"]);
-    assert!(!text.contains("via le CLI Codex"), "{text}");
-    assert!(text.contains("Connecté à ChatGPT"), "{text}");
+    assert!(!text.contains("through the Codex CLI"), "{text}");
+    assert!(text.contains("Logged in to ChatGPT"), "{text}");
     assert!(log.contains("account/login/start"), "{log}");
     assert!(!log.contains("fake-access"), "{log}");
 }
@@ -323,7 +326,7 @@ fn a_named_account_never_goes_with_another_codex_home() {
     assert!(!output.status.success(), "{output:?}");
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
-        error.contains("--codex-home et --account s’excluent"),
+        error.contains("--codex-home and --account exclude each other"),
         "{error}"
     );
 }
@@ -354,7 +357,7 @@ fn logout_never_takes_a_named_account_to_another_codex_home() {
     assert!(!output.status.success(), "{output:?}");
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
-        error.contains("--codex-home et --account s’excluent"),
+        error.contains("--codex-home and --account exclude each other"),
         "{error}"
     );
 }
@@ -372,7 +375,7 @@ fn a_codex_home_with_an_api_key_never_announces_the_cli_login() {
     };
     std::fs::write(machine.home().join(".codex/auth.json"), CLI_CHATGPT).unwrap();
     let (text, log) = machine.login_codex(&codex, "apikey", &[]);
-    assert!(!text.contains("via le CLI Codex"), "{text}");
+    assert!(!text.contains("through the Codex CLI"), "{text}");
     assert!(
         !log.contains("chatgptAuthTokens") && !log.contains("fake-access"),
         "{log}"
@@ -395,7 +398,7 @@ fn chatgpt_signs_in_by_device_code_from_a_sandboxed_app_server() {
         text.contains("https://auth.openai.com/codex/device") && text.contains("FAKE-CODE"),
         "{text}"
     );
-    assert!(text.contains("Connecté à ChatGPT"), "{text}");
+    assert!(text.contains("Logged in to ChatGPT"), "{text}");
     assert!(log.contains("chatgptDeviceCode"), "{log}");
     assert!(
         !machine.outside("codex-outside"),

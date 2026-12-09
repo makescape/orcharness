@@ -157,7 +157,7 @@ pub use termorcharness_platform::terminal::shell_quote;
 fn text(value: &OsStr) -> io::Result<&str> {
     value
         .to_str()
-        .ok_or_else(|| io::Error::other("valeur non UTF-8 dans le script de connexion"))
+        .ok_or_else(|| io::Error::other("value not UTF-8 in the sign-in script"))
 }
 
 const TERMINAL_ENV: &[(&str, &str)] = &[
@@ -178,8 +178,8 @@ pub fn login_script_text(
     let mut lines = vec![
         "#!/bin/sh".to_owned(),
         "set +x".to_owned(),
-        format!("# termorcharness : connexion d’un fournisseur de {agent}."),
-        format!("# La clé se tape ici, dans {agent} : termorcharness ne la voit jamais."),
+        format!("# termorcharness: sign-in of a {agent} provider."),
+        format!("# The key is typed here, in {agent}: termorcharness never sees it."),
         format!("cd {} || exit 1", shell_quote(text(cwd.as_os_str())?)),
         // Shell builtins quote the values for the pipe without putting them in process arguments.
         // Keep the terminal on fd 3 while the clean shell reads its commands from the pipe.
@@ -222,7 +222,7 @@ pub fn login_script_text(
             .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
             || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
         {
-            return Err(io::Error::other(format!("variable invalide : {key}")));
+            return Err(io::Error::other(format!("invalid variable: {key}")));
         }
         if !crate::INHERITED_ENV
             .iter()
@@ -243,12 +243,11 @@ pub fn login_script_text(
         "status=$?".to_owned(),
         "echo".to_owned(),
         "if [ \"$status\" -eq 0 ]; then".to_owned(),
-        "  echo \"Terminé : reviens dans termorcharness et vérifie, la connexion y apparaît.\""
-            .to_owned(),
+        "  echo \"Done: go back to termorcharness and check, the sign-in shows there.\"".to_owned(),
         "else".to_owned(),
-        format!("  echo \"{agent} s’est arrêté (code $status).\""),
+        format!("  echo \"{agent} stopped (code $status).\""),
         "fi".to_owned(),
-        "echo \"Tu peux fermer cette fenêtre.\"".to_owned(),
+        "echo \"You can close this window.\"".to_owned(),
         "exit \"$status\"".to_owned(),
     ]);
     Ok(lines.join("\n") + "\n")
@@ -299,7 +298,7 @@ fn run(mut command: Command, timeout: Duration) -> io::Result<Output> {
             let _ = child.wait();
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("sans réponse après {} s", timeout.as_secs()),
+                format!("no answer after {} s", timeout.as_secs()),
             ));
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -316,7 +315,7 @@ fn failure(name: &str, output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let tail: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
     let tail = tail[tail.len().saturating_sub(3)..].join(" · ");
-    format!("{name} a échoué ({}) : {tail}", output.status)
+    format!("{name} failed ({}): {tail}", output.status)
 }
 
 /// Why the version could not be read.
@@ -331,7 +330,7 @@ impl AcpConfig {
     fn setup(&self) -> Result<&'static AgentSetup, String> {
         self.agent
             .setup
-            .ok_or_else(|| format!("{} ne se règle pas depuis termorcharness", self.agent.name))
+            .ok_or_else(|| format!("{} cannot be set up from termorcharness", self.agent.name))
     }
 
     /// `<program> <args>` with the agent's environment, out of any sandbox: a command of
@@ -340,7 +339,7 @@ impl AcpConfig {
         let program = self
             .program
             .first()
-            .ok_or_else(|| io::Error::other("programme de l’agent ACP vide"))?;
+            .ok_or_else(|| io::Error::other("empty ACP agent program"))?;
         let mut command = Command::new(program);
         command.args(args);
         self.prepare(&mut command, None)?;
@@ -404,7 +403,7 @@ impl AcpConfig {
     pub fn sign_out(&self, provider: &str, credential: &str) -> Result<(), String> {
         let setup = self.setup()?;
         if !valid_id(provider) || !valid_id(credential) {
-            return Err("connexion inconnue".into());
+            return Err("unknown sign-in".into());
         }
         let known = self
             .providers()?
@@ -412,7 +411,7 @@ impl AcpConfig {
             .any(|p| p.id == provider && p.connections.iter().any(|c| c.id == credential));
         if !known {
             return Err(format!(
-                "connexion introuvable chez {} : déjà retirée ?",
+                "sign-in not found at {}: already removed?",
                 self.agent.name
             ));
         }
@@ -433,7 +432,7 @@ impl AcpConfig {
         let program = self
             .program
             .first()
-            .ok_or_else(|| io::Error::other("programme de l’agent ACP vide"))?;
+            .ok_or_else(|| io::Error::other("empty ACP agent program"))?;
         let mut env = vec![(
             "PATH".into(),
             termorcharness_platform::shell_path::login_path(),
@@ -538,9 +537,9 @@ mod tests {
             "https://fixture:p'ass word@proxy.invalid:8080\nUNRELATED=not-an-assignment\n";
         const CA: &str = "/test/company CA.pem";
         let dir = tempfile::tempdir().unwrap();
-        let folder = dir.path().join("dossier de l'agent");
+        let folder = dir.path().join("the agent's folder");
         std::fs::create_dir_all(&folder).unwrap();
-        let program = dir.path().join("faux programme");
+        let program = dir.path().join("fake program");
         crate::executable_fixture::write(
             &program,
             r#"#!/bin/sh
@@ -564,7 +563,7 @@ IFS= read -r input && printf '%s' "$input" > "$OUT/input"
             (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
             (
                 OsString::from("CONFIG"),
-                OsString::from(r#"{"a": "l'eau $HOME"}"#),
+                OsString::from(r#"{"a": "it's $HOME"}"#),
             ),
             (
                 "HTTPS_PROXY".into(),
@@ -579,7 +578,7 @@ IFS= read -r input && printf '%s' "$input" > "$OUT/input"
             &["auth", "login", "--x y"],
         )
         .unwrap();
-        assert!(text.contains("termorcharness ne la voit jamais"));
+        assert!(text.contains("termorcharness never sees it"));
         assert!(!text.contains("fixture:"));
         assert!(!text.contains("stale:"));
         assert!(!text.contains(CA));
@@ -637,7 +636,7 @@ IFS= read -r input && printf '%s' "$input" > "$OUT/input"
             folder.canonicalize().unwrap()
         );
         let env = read("env");
-        assert!(env.contains("CONFIG={\"a\": \"l'eau $HOME\"}\n"), "{env}");
+        assert!(env.contains("CONFIG={\"a\": \"it's $HOME\"}\n"), "{env}");
         assert!(env.contains("TERM=xterm-test\n"), "{env}");
         assert!(!env.contains("API_KEY"));
         assert!(!env.contains("NODE_OPTIONS"));
@@ -683,10 +682,10 @@ IFS= read -r input && printf '%s' "$input" > "$OUT/input"
         assert_eq!(config.providers().unwrap(), Vec::new());
         // Nothing listed: nothing signs out, whatever the window names.
         let refused = config.sign_out("anthropic", "cred_1").unwrap_err();
-        assert!(refused.contains("introuvable"), "{refused}");
+        assert!(refused.contains("not found"), "{refused}");
         assert_eq!(
             config.sign_out("--all", "x").unwrap_err(),
-            "connexion inconnue"
+            "unknown sign-in"
         );
         let mut gone = config.clone();
         gone.program = vec![dir.path().join("absent").into()];

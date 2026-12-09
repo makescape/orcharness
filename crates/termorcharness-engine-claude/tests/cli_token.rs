@@ -194,7 +194,7 @@ fn a_token_the_cli_does_not_renew_is_refused_with_what_to_do() {
     std::fs::write(home().join("renew-mode"), "none\n").unwrap();
     let error = setup.run().unwrap_err();
     assert!(error.contains(CLI_RENEW_FAILED), "{error}");
-    assert!(error.contains("ouvre Claude Code une fois"), "{error}");
+    assert!(error.contains("open Claude Code once"), "{error}");
     // Not even what the CLI wrote while it failed.
     assert!(!error.contains("fake-access") && !error.contains(REFRESH));
     assert!(!setup.claude_cli().join("engine-env").exists());
@@ -291,7 +291,7 @@ fn the_default_account_keeps_its_own_login_and_nothing_signed_in_is_refused() {
         Err(error) => error.0,
     };
     assert!(
-        refused.contains("aucun compte Claude connecté") && refused.contains("claude auth login"),
+        refused.contains("no Claude account signed in") && refused.contains("claude auth login"),
         "{refused}"
     );
     std::fs::remove_file(home().join("cli-signed-out")).unwrap();
@@ -345,7 +345,7 @@ esac
 
 /// The bug of 08/12/2026: the CLI renewed its login on the machine while Claude Code ran on
 /// the former access token, which the renewal revoked. The turn refused on it says so, not
-/// "aucun compte Claude connecté", and only reads the CLI's file: no renewal while a result is
+/// "no Claude account signed in", and only reads the CLI's file: no renewal while a result is
 /// handled. The host's check after it (`exited`, asked twice) renews the token about to expire
 /// once and stops the process as a cap; the restarted engine runs on the current token. A
 /// renewal that failed is tried once for the two checks of a message, restarts nothing onto an
@@ -360,16 +360,14 @@ fn a_token_the_cli_renewed_while_claude_ran_restarts_it_on_the_current_one() {
         return;
     };
     let Some(python) = termorcharness_kernel::find_python() else {
-        termorcharness_sandbox::testing::skip(
-            "le faux CLI est un script Python 3, introuvable ici",
-        );
+        termorcharness_sandbox::testing::skip("the fake CLI is a Python 3 script, not found here");
         return;
     };
     setup.config.program = vec![conversing(setup.dir.path(), &setup.claude_cli(), &python).into()];
     let cwd = setup.dir.path().to_path_buf();
     let turn = |engine: &mut ClaudeEngine| -> Result<(), String> {
         use termorcharness_core::engine::EngineStep;
-        engine.start_turn("Bonjour").map_err(|e| e.0)?;
+        engine.start_turn("Hello").map_err(|e| e.0)?;
         loop {
             match engine.next(None) {
                 Ok(EngineStep::Done) => return Ok(()),
@@ -398,11 +396,11 @@ fn a_token_the_cli_renewed_while_claude_ran_restarts_it_on_the_current_one() {
     .unwrap();
     let error = turn(&mut engine).unwrap_err();
     assert!(
-        error.contains("renouvelée") && !error.contains("aucun compte"),
+        error.contains("renewed") && !error.contains("no Claude account"),
         "{error}"
     );
     assert!(
-        !error.contains("fake-access") && !error.contains("prochain message"),
+        !error.contains("fake-access") && !error.contains("next message"),
         "{error}"
     );
     assert_eq!(renewals(), 0, "the failed turn only read the file");
@@ -466,7 +464,7 @@ fn a_token_the_cli_renewed_while_claude_ran_restarts_it_on_the_current_one() {
     assert_eq!(renewals(), 4);
     let error = turn(&mut engine).unwrap_err();
     assert!(
-        error.contains(CLI_RENEW_FAILED) && !error.contains("n’est plus connecté"),
+        error.contains(CLI_RENEW_FAILED) && !error.contains("no longer signed in"),
         "{error}"
     );
     assert_eq!(renewals(), 4);
@@ -479,7 +477,7 @@ fn a_token_the_cli_renewed_while_claude_ran_restarts_it_on_the_current_one() {
     .unwrap();
     let error = turn(&mut engine).unwrap_err();
     assert!(
-        error.contains("renouvelée") && !error.contains(CLI_RENEW_FAILED),
+        error.contains("renewed") && !error.contains(CLI_RENEW_FAILED),
         "{error}"
     );
     assert_eq!(renewals(), 4);

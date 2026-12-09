@@ -164,7 +164,7 @@ accounts() {
       line=$(awk -v id="$id" '$1 == id' <<<"$listing")
       if [[ -z "$line" ]]; then
         tried="$tried $id (inconnu)"
-      elif [[ "$line" == *"non connecté"* ]]; then
+      elif [[ "$line" == *"not logged in"* ]]; then
         tried="$tried $id (non connecté)"
       else
         CLAUDE_ACCOUNT=$id
