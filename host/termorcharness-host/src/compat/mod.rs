@@ -150,7 +150,7 @@ mod tests {
         assert_eq!(other.status, Status::Unknown);
         assert_eq!(
             other.message,
-            Some(format!("Codex {newer} n’a pas été vérifié avec cette version de termorcharness. Version recommandée : {pinned}."))
+            Some(format!("Codex {newer} was not checked with this version of termorcharness. Recommended version: {pinned}."))
         );
         assert_eq!(
             manifest.resolve("gemini", "Gemini", Some("1.0.0")).status,
@@ -215,7 +215,7 @@ mod tests {
         let broken = manifest.resolve("claude", "Claude Code", Some("1.9.0"));
         assert_eq!(
             broken.message.as_deref(),
-            Some("Claude Code 1.9.0 est connu pour ne pas marcher avec cette version de termorcharness. Version recommandée : >=2.1.300.")
+            Some("Claude Code 1.9.0 is known not to work with this version of termorcharness. Recommended version: >=2.1.300.")
         );
     }
 

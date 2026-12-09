@@ -145,7 +145,7 @@ save it smaller (matplotlib: a lower dpi or figsize; Pillow: Image.thumbnail)"
     /// nothing the client sent (the caller names the image). The type the
     /// URL claims must be one of the four formats, and the bytes decide which.
     pub fn from_data_url(url: &str, label: &str) -> Result<Self, String> {
-        const UNREADABLE: &str = "illisible, une URL data: en base64 est attendue";
+        const UNREADABLE: &str = "unreadable, a base64 data: URL is expected";
         let (head, payload) = url
             .strip_prefix("data:")
             .and_then(|rest| rest.split_once(','))
@@ -159,13 +159,13 @@ save it smaller (matplotlib: a lower dpi or figsize; Pillow: Image.thumbnail)"
         ];
         // The client's type is never repeated.
         if !KNOWN.iter().any(|format| format.mime() == mime) {
-            return Err("type non pris en charge (PNG, JPEG, GIF ou WebP attendu)".into());
+            return Err("unsupported type (PNG, JPEG, GIF or WebP expected)".into());
         }
         // Its base64 alone, before decoding: an oversized payload is refused unread.
         if payload.len() / 4 * 3 > MAX_USER_IMAGE_BYTES + 3 {
-            return Err(format!("plus de {MAX_USER_IMAGE_BYTES} octets"));
+            return Err(format!("more than {MAX_USER_IMAGE_BYTES} bytes"));
         }
-        let data = decode_base64(payload).map_err(|_| "illisible, base64 invalide")?;
+        let data = decode_base64(payload).map_err(|_| "unreadable, invalid base64")?;
         Self::joined(data, label)
     }
 
@@ -176,13 +176,13 @@ save it smaller (matplotlib: a lower dpi or figsize; Pillow: Image.thumbnail)"
         Self::verified(data, label, MAX_USER_IMAGE_EDGE, MAX_USER_IMAGE_BYTES).map_err(|refused| {
             match refused {
                 Refused::Incomplete => {
-                    "ce n’est pas une image PNG, JPEG, GIF ou WebP complète".to_owned()
+                    "not a complete PNG, JPEG, GIF or WebP image".to_owned()
                 }
                 Refused::TooWide(width, height) => format!(
-                "{width}x{height} px, au-delà de {MAX_USER_IMAGE_EDGE} px sur son plus grand côté"
+                "{width}x{height} px, over {MAX_USER_IMAGE_EDGE} px on its longest side"
             ),
                 Refused::TooHeavy(bytes) => {
-                    format!("{bytes} octets, au-delà de la limite de {MAX_USER_IMAGE_BYTES} octets")
+                    format!("{bytes} bytes, over the limit of {MAX_USER_IMAGE_BYTES} bytes")
                 }
             }
         })
@@ -527,7 +527,7 @@ pub(crate) mod tests {
         assert!(ToolImage::joined(png_weighing(MAX_USER_IMAGE_BYTES), "capture.png").is_ok());
         assert_eq!(
             ToolImage::joined(png_weighing(3_760_000), "capture.png").unwrap_err(),
-            "3760000 octets, au-delà de la limite de 3750000 octets"
+            "3760000 bytes, over the limit of 3750000 bytes"
         );
         let url = format!(
             "data:image/png;base64,{}",
@@ -535,7 +535,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             ToolImage::from_data_url(&url, "capture.png").unwrap_err(),
-            "plus de 3750000 octets"
+            "more than 3750000 bytes"
         );
     }
 
@@ -548,7 +548,7 @@ pub(crate) mod tests {
         assert!(ToolImage::joined(png_of(3000, 20), "capture.png").is_ok());
         assert_eq!(
             ToolImage::joined(png_of(3001, 20), "capture.png").unwrap_err(),
-            "3001x20 px, au-delà de 3000 px sur son plus grand côté"
+            "3001x20 px, over 3000 px on its longest side"
         );
     }
 

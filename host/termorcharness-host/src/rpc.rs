@@ -1623,7 +1623,7 @@ mod tests {
         let text = refused(json!([{ "content": "data:text/plain;base64,aGk=" }]));
         assert_eq!(
             text,
-            "images[0] refusée : type non pris en charge (PNG, JPEG, GIF ou WebP attendu)"
+            "images[0] refusée : unsupported type (PNG, JPEG, GIF or WebP expected)"
         );
         let text =
             refused(json!([{ "name": "faux.png", "content": "data:image/png;base64,aGk=" }]));
@@ -1755,7 +1755,7 @@ mod tests {
                 "images",
                 json!([{ "content": "data:text/plain;base64,aGk=" }])
             ),
-            "images[0] refusée : type non pris en charge (PNG, JPEG, GIF ou WebP attendu)"
+            "images[0] refusée : unsupported type (PNG, JPEG, GIF or WebP expected)"
         );
     }
 

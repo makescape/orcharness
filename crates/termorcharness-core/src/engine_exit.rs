@@ -120,7 +120,7 @@ impl EngineExit {
             parts.push(line.to_owned());
         }
         match parts.is_empty() {
-            true => "cause inconnue".to_owned(),
+            true => "unknown cause".to_owned(),
             false => parts.join(" · "),
         }
     }
@@ -266,15 +266,15 @@ mod tests {
 
         let exit = EngineExit {
             code: Some(3),
-            reason: Some("fin de flux".into()),
+            reason: Some("end of stream".into()),
             stderr: tail,
             ..EngineExit::default()
         };
         assert_eq!(
             exit.summary(),
-            "code 3 · fin de flux · panic: token [secret expurgé]"
+            "code 3 · end of stream · panic: token [secret expurgé]"
         );
-        assert_eq!(EngineExit::default().summary(), "cause inconnue");
+        assert_eq!(EngineExit::default().summary(), "unknown cause");
         assert_eq!(exit.status(), "exit code 3");
     }
 
@@ -297,8 +297,8 @@ mod tests {
             .arg("30")
             .spawn()
             .unwrap();
-        let exit = EngineExit::of_child(&mut stuck, Some("fin de flux"), "").unwrap();
-        assert_eq!(exit.reason.as_deref(), Some("fin de flux"));
+        let exit = EngineExit::of_child(&mut stuck, Some("end of stream"), "").unwrap();
+        assert_eq!(exit.reason.as_deref(), Some("end of stream"));
         assert_eq!(exit.signal, Some(9));
     }
 }
