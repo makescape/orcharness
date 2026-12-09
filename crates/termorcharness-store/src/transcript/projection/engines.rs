@@ -26,7 +26,7 @@ pub(super) fn project(emit: &Emit) -> Vec<Entry> {
             )]
         }
         "engine.claude.thinking_resumed" => {
-            vec![emit.notice("Raisonnement repris après une coupure.".into())]
+            vec![emit.notice("Reasoning resumed after a cut.".into())]
         }
         "engine.codex.todo" => {
             let id = format!("codex-todo-{}", emit.event.seq);
@@ -74,11 +74,11 @@ pub(super) fn project(emit: &Emit) -> Vec<Entry> {
             }
         }
         "engine.opencode.error" => vec![emit.notice(flat_text(p))],
-        "engine.opencode.interrupted" => vec![emit.notice("Tour interrompu".into())],
+        "engine.opencode.interrupted" => vec![emit.notice("Turn interrupted".into())],
         "engine.opencode.form" => vec![emit.notice(str_of(p, "title").into())],
         "engine.opencode.form_answered" => {
             if p["answer"].is_null() {
-                vec![emit.notice("Question ignorée".into())]
+                vec![emit.notice("Question skipped".into())]
             } else {
                 vec![emit.entry(
                     Role::User,
@@ -126,9 +126,9 @@ pub(super) fn project(emit: &Emit) -> Vec<Entry> {
         "runtime.auxiliary_event" => compaction(str_of(p, "kind"), &p["payload"])
             .map(|text| {
                 let role = match str_of(p, "role") {
-                    "review" => "Relecteur".to_owned(),
-                    "summary" => "Résumé du contexte".to_owned(),
-                    other => format!("Session auxiliaire {other}"),
+                    "review" => "Reviewer".to_owned(),
+                    "summary" => "Context summary".to_owned(),
+                    other => format!("Auxiliary session {other}"),
                 };
                 vec![emit.notice(format!("{role} · {text}"))]
             })
@@ -152,7 +152,7 @@ pub(super) fn project(emit: &Emit) -> Vec<Entry> {
                 .flatten()
                 .map(|image| str_of(image, "label"))
                 .collect();
-            vec![emit.notice(format!("Images jointes : {}.", labels.join(", ")))]
+            vec![emit.notice(format!("Images attached: {}.", labels.join(", ")))]
         }
         // A quota window of Codex past one of Claude Code's warning thresholds.
         "engine.codex.rate_limits" => p["windows"]
@@ -161,7 +161,7 @@ pub(super) fn project(emit: &Emit) -> Vec<Entry> {
             .flatten()
             .map(|window| {
                 emit.notice(format!(
-                    "Quota {} utilisé à {} % (seuil d’alerte : {} %).",
+                    "Quota {} at {}% used (warning threshold: {}%).",
                     str_of(window, "limit"),
                     flat_text(&window["usedPercent"]),
                     flat_text(&window["threshold"])
@@ -209,30 +209,30 @@ fn compaction(kind: &str, p: &Value) -> Option<String> {
         "claude.compacted" => claude_compaction(p),
         "claude.compaction_failed" => match p["error"].as_str().filter(|e| !e.trim().is_empty()) {
             Some(error) => format!(
-                "Échec de la compaction du contexte par Claude Code : {}",
+                "Claude Code failed to compact the context: {}",
                 capped(error)
             ),
-            None => "Échec de la compaction du contexte par Claude Code.".into(),
+            None => "Claude Code failed to compact the context.".into(),
         },
-        "codex.compacted" => "Contexte compacté par Codex.".into(),
+        "codex.compacted" => "Context compacted by Codex.".into(),
         _ => return None,
     })
 }
 
-/// `Contexte compacté par Claude Code (automatique) : 181000 → 42000 jetons.`, with only
+/// `Context compacted by Claude Code (automatic): 181000 → 42000 tokens.`, with only
 /// what the boundary said: no trigger, no size after, or neither.
 fn claude_compaction(p: &Value) -> String {
     let trigger = match p["trigger"].as_str() {
-        Some("auto") => " (automatique)",
-        Some("manual") => " (manuelle)",
+        Some("auto") => " (automatic)",
+        Some("manual") => " (manual)",
         _ => "",
     };
     let sizes = match (p["preTokens"].as_u64(), p["postTokens"].as_u64()) {
-        (Some(pre), Some(post)) => format!(" : {pre} → {post} jetons"),
-        (Some(pre), None) => format!(" : {pre} jetons avant"),
+        (Some(pre), Some(post)) => format!(": {pre} → {post} tokens"),
+        (Some(pre), None) => format!(": {pre} tokens before"),
         _ => String::new(),
     };
-    format!("Contexte compacté par Claude Code{trigger}{sizes}.")
+    format!("Context compacted by Claude Code{trigger}{sizes}.")
 }
 
 /// `engine.<agent>.<what>` of an ACP agent (DEV-ESC-69): its reasoning, a refusal and
@@ -348,7 +348,7 @@ mod tests {
         );
         add(
             "engine.claude.tool_result",
-            json!({ "toolUseId": "u1", "isError": true, "content": [{ "type": "text", "text": "non" }] }),
+            json!({ "toolUseId": "u1", "isError": true, "content": [{ "type": "text", "text": "no" }] }),
         );
         add(
             "engine.codex.item",
@@ -400,7 +400,7 @@ mod tests {
         ));
         assert!(matches!(
             &entries[1].content[0],
-            Block::ToolResult { status, output, .. } if status == "error" && output == "non"
+            Block::ToolResult { status, output, .. } if status == "error" && output == "no"
         ));
         assert!(matches!(
             &entries[3].content[0],
@@ -427,7 +427,7 @@ mod tests {
             entries[0].content[0],
             Block::Notice {
                 kind: "engine.user_images".into(),
-                text: "Images jointes : capture.png, image 2.".into()
+                text: "Images attached: capture.png, image 2.".into()
             }
         );
     }
@@ -453,7 +453,7 @@ mod tests {
             entries[0].content[0],
             Block::Notice {
                 kind: "engine.codex.rate_limits".into(),
-                text: "Quota codex-secondary utilisé à 85 % (seuil d’alerte : 75 %).".into()
+                text: "Quota codex-secondary at 85% used (warning threshold: 75%).".into()
             }
         );
     }
@@ -479,7 +479,7 @@ mod tests {
         );
         add(
             "engine.claude.compaction_failed",
-            json!({ "error": "trop long" }),
+            json!({ "error": "too long" }),
         );
         add("engine.claude.compaction_failed", json!({ "error": null }));
         add(
@@ -496,12 +496,12 @@ mod tests {
         assert_eq!(
             notices,
             [
-                "Contexte compacté par Claude Code (automatique) : 181000 → 42000 jetons.",
-                "Contexte compacté par Claude Code (manuelle) : 90000 jetons avant.",
-                "Contexte compacté par Claude Code.",
-                "Échec de la compaction du contexte par Claude Code : trop long",
-                "Échec de la compaction du contexte par Claude Code.",
-                "Contexte compacté par Codex.",
+                "Context compacted by Claude Code (automatic): 181000 → 42000 tokens.",
+                "Context compacted by Claude Code (manual): 90000 tokens before.",
+                "Context compacted by Claude Code.",
+                "Claude Code failed to compact the context: too long",
+                "Claude Code failed to compact the context.",
+                "Context compacted by Codex.",
             ]
         );
     }
@@ -521,7 +521,7 @@ mod tests {
             json!({ "role": "summary", "kind": "codex.compacted", "payload": { "id": "cc-2", "turnId": "U2" } }),
         );
         add(
-            json!({ "role": "review", "kind": "claude.compaction_failed", "payload": { "error": "trop long" } }),
+            json!({ "role": "review", "kind": "claude.compaction_failed", "payload": { "error": "too long" } }),
         );
         add(json!({ "role": "other", "kind": "codex.compacted", "payload": { "id": "cc-3" } }));
         // Every other event of an auxiliary session stays out of the thread.
@@ -538,10 +538,10 @@ mod tests {
         assert_eq!(
             notices,
             [
-                "Relecteur · Contexte compacté par Claude Code (automatique) : 150000 → 30000 jetons.",
-                "Résumé du contexte · Contexte compacté par Codex.",
-                "Relecteur · Échec de la compaction du contexte par Claude Code : trop long",
-                "Session auxiliaire other · Contexte compacté par Codex.",
+                "Reviewer · Context compacted by Claude Code (automatic): 150000 → 30000 tokens.",
+                "Context summary · Context compacted by Codex.",
+                "Reviewer · Claude Code failed to compact the context: too long",
+                "Auxiliary session other · Context compacted by Codex.",
             ]
         );
     }
@@ -563,7 +563,7 @@ mod tests {
             json!({
                 "decision": "wait", "from": "claude", "to": null, "dueMs": 1_800_000_030_000_i64,
                 "resetsAtMs": 1_800_000_000_000_i64,
-                "reason": "quota de claude épuisé, aucune instance de secours disponible : attente",
+                "reason": "claude quota spent, no fallback instance available: waiting",
                 "cause": { "failedSeq": 7, "refusal": { "kind": "quota", "limit": "seven_day" } },
             }),
         );
@@ -572,7 +572,7 @@ mod tests {
             json!({
                 "decision": "switch", "from": "scripted", "to": "scripted-b",
                 "window": { "limit": "seven_day", "resetsAtMs": null },
-                "reason": "quota de scripted épuisé : bascule sur scripted-b",
+                "reason": "scripted quota spent: switching to scripted-b",
                 "cause": { "failedSeq": 9, "refusal": { "kind": "quota", "limit": "seven_day" } },
             }),
         );
@@ -583,7 +583,7 @@ mod tests {
             Block::Notice {
                 kind: "engine.claude.quota_fallback".into(),
                 text: "relay decision=wait from=claude to=- limit=seven_day resets=1800000000000 \
-                    due=1800000030000 · quota de claude épuisé, aucune instance de secours disponible : attente"
+                    due=1800000030000 · claude quota spent, no fallback instance available: waiting"
                     .into()
             }
         );
@@ -592,7 +592,7 @@ mod tests {
             Block::Notice {
                 kind: "engine.scripted.quota_fallback".into(),
                 text: "relay decision=switch from=scripted to=scripted-b limit=seven_day resets=- \
-                    due=- · quota de scripted épuisé : bascule sur scripted-b"
+                    due=- · scripted quota spent: switching to scripted-b"
                     .into()
             }
         );
@@ -607,7 +607,7 @@ mod tests {
         };
         add(
             "engine.opencode.reasoning",
-            json!({ "text": "Je lis le CSV." }),
+            json!({ "text": "Reading the CSV." }),
         );
         add("engine.opencode.reasoning", json!({ "text": "  " }));
         add(
@@ -638,7 +638,7 @@ mod tests {
         assert_eq!(
             entries[0].content[0],
             Block::Reasoning {
-                text: "Je lis le CSV.".into()
+                text: "Reading the CSV.".into()
             }
         );
         assert!(matches!(

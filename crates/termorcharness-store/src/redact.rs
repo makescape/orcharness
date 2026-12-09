@@ -205,7 +205,7 @@ pub fn strip_images(value: &mut Value) {
     match value {
         Value::String(text) if is_image_url(text) => {
             let mime = text["data:".len()..text.find(';').unwrap_or(5)].to_owned();
-            *text = format!("[image {mime} omise : {} caractères]", text.len());
+            *text = format!("[image {mime} omitted: {} characters]", text.len());
         }
         Value::Array(items) => items.iter_mut().for_each(strip_images),
         Value::Object(map) => {
@@ -235,7 +235,7 @@ fn is_image_url(text: &str) -> bool {
 
 fn omit(data: Option<&mut Value>) {
     if let Some(Value::String(text)) = data {
-        *text = format!("[image omise : {} caractères]", text.len());
+        *text = format!("[image omitted: {} characters]", text.len());
     }
 }
 
@@ -275,25 +275,25 @@ mod tests {
         );
         assert_eq!(
             value["contentItems"][1]["imageUrl"],
-            "[image image/png omise : 34 caractères]"
+            "[image image/png omitted: 34 characters]"
         );
-        assert_eq!(value["content"][0]["data"], "[image omise : 12 caractères]");
+        assert_eq!(value["content"][0]["data"], "[image omitted: 12 characters]");
         assert_eq!(value["content"][0]["mimeType"], "image/png");
         assert_eq!(
             value["block"]["source"]["data"],
-            "[image omise : 8 caractères]"
+            "[image omitted: 8 characters]"
         );
         assert_eq!(value["other"]["data"], "kept");
     }
 
     #[test]
     fn known_tokens_are_replaced_and_short_lookalikes_kept() {
-        let text = "clé sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv fin, scikit sk-learn, ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let text = "key sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv end, scikit sk-learn, ghp_abcdefghijklmnopqrstuvwxyz0123456789";
         let out = redact(text);
         assert!(!out.contains("AbCdEf"));
         assert!(!out.contains("ghp_abc"));
         assert!(out.contains("sk-learn"));
-        assert!(out.starts_with("clé [secret expurgé] fin"));
+        assert!(out.starts_with("key [secret expurgé] end"));
     }
 
     /// The formats `termorcharness-mcp` masks in a server's command or URL are masked in a
@@ -318,7 +318,7 @@ mod tests {
         ];
         for (prefix, len) in formats {
             let token = format!("{prefix}{}", &body[..len]);
-            let out = redact(&format!("remote https://x:{token}@host fin"));
+            let out = redact(&format!("remote https://x:{token}@host end"));
             assert!(!out.contains(&body[..len]), "{prefix}: {out}");
             assert!(out.contains(REDACTED), "{prefix}: {out}");
         }
@@ -410,9 +410,9 @@ mod tests {
 
     #[test]
     fn a_token_start_is_found_back_over_its_run_and_bearer() {
-        let text = "voici (sk-ant-abc";
+        let text = "token (sk-ant-abc";
         assert_eq!(token_start(text, text.len()), 7);
-        assert_eq!(token_start("fin. ", 5), 5);
+        assert_eq!(token_start("end. ", 5), 5);
         assert_eq!(token_start("", 0), 0);
         let text = "x Bearer ";
         assert_eq!(token_start(text, text.len()), 2);

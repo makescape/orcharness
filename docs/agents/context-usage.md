@@ -19,8 +19,8 @@ engine compacts its own context when it fills. Termorcharness does not start or 
 reports (28/11/2026), as a journal event and a thread notice (`projection/engines.rs`), and the bench counts it apart
 (`engineCompactions` in the run's `runtime` block, next to the harness's `compactions`). An auxiliary session
 (reviewer, context summary) journals its engine events nested in `runtime.auxiliary_event` (`role`, `kind` without
-`engine.`, `payload`): its compactions count too and reach the thread with their role ("Relecteur · …", "Résumé du
-contexte · …"), its other events stay out of it. `engineCompactions` adds the workers' (`add_worker`); the harness's
+`engine.`, `payload`): its compactions count too and reach the thread with their role ("Reviewer · …", "Context
+summary · …"), its other events stay out of it. `engineCompactions` adds the workers' (`add_worker`); the harness's
 `compactions` does not.
 
 - **Claude** (CLI and SDK bridge, which forwards every SDK message): `system` frame `compact_boundary`

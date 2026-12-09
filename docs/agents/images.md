@@ -44,5 +44,5 @@ after the text of its `session/prompt`; one that does not refuses the turn befor
 pas d’image jointe à un message (son initialize n’annonce pas promptCapabilities.image) »). Any other engine (OpenRouter,
 the API engines) refuses a turn with images (« ce moteur ne prend pas d’image jointe à un message »). The journal keeps `engine.user_images` in the turn (each image
 by `sha256`, `mimeType`, size and `label`, never its bytes, through `ToolImage`'s serialization and `strip_images`),
-which the transcript shows as « Images jointes : capture.png. ». Not verified without a real turn: that either provider
+which the transcript shows as "Images attached: capture.png.". Not verified without a real turn: that either provider
 shows the image to the model.

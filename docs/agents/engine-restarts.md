@@ -322,13 +322,13 @@ The turn loop (`harness/turn/mod.rs`) then journals `runtime.turn_continued` (`e
 starts a continuation in the same session. `cause` is `output_cut` when `Engine::output_cut_before_answer` selects
 the short prompt above and `failure` when the loop uses `CONTINUE_AFTER_FAILURE` (`harness/messages.rs`). A reasoning
 cut has one continuation per turn. Its thread notice reads
-“Réponse coupée : le modèle a atteint sa limite de sortie en plein raisonnement, sans rien exécuter. Nouvelle tentative en cours.”
+"Answer cut: the model reached its output limit while reasoning, without running anything. Trying again."
 A second such cut fails the turn with the engine's error. If the journaled `turn.failed` error equals the last
 `output_cut` continuation's error in that turn, the `turn.failed` notice reads
-“Tour arrêté : le modèle a de nouveau atteint sa limite de sortie en raisonnant, sans rien exécuter. Découpe la demande en étapes plus petites, ou demande-lui de commencer par écrire du code.”
+"Turn stopped: the model reached its output limit again while reasoning, without running anything. Split the request into smaller steps, or ask it to start by writing code."
 Other failures display the journaled error. Only `output_cut` continuations produce a notice, so older events without
 `cause` remain silent. When Claude Code natively resumes thinking, `engine.claude.thinking_resumed` displays
-“Raisonnement repris après une coupure.” The preceding `engine.claude.thinking_resumable` event is silent.
+"Reasoning resumed after a cut." The preceding `engine.claude.thinking_resumable` event is silent.
 Other continuable errors have a separate allowance of four per turn
 (`MAX_CONTINUED`; one Terminal-Bench turn met five stalled streams). The journal uses the attempt and maximum for the
 applicable allowance. The budget and the runtime's room are checked first,

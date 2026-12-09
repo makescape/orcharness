@@ -439,7 +439,7 @@ fn an_image_whose_base64_looks_like_a_token_is_still_left_out_of_the_journal() {
         .expect("the engine's event is journaled");
     let journaled = item.payload["imageUrl"].as_str().unwrap();
     assert!(
-        journaled.starts_with("[image image/png omise"),
+        journaled.starts_with("[image image/png omitted"),
         "the image stays in the journal: {journaled}"
     );
     assert!(!item.payload.to_string().contains(&"A".repeat(200)));

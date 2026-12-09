@@ -38,7 +38,7 @@ the engine:
   their message.
 - A command that exits with an error, outlives its timeout (it is killed) or leaves its output open gives no
   context; an unreadable or invalid file gives none at all. The message goes all the same, and the thread says
-  why (`hook de contexte … sans effet`, `hooks de contexte ignorés`).
+  why (`context hook … had no effect`, `context hooks skipped`).
 
 ## Journal
 

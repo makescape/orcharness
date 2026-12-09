@@ -21,23 +21,23 @@ const ERASE_LOG: &str = "PRAGMA wal_checkpoint(TRUNCATE);";
 
 #[derive(Debug, thiserror::Error)]
 pub enum JournalError {
-    #[error("SQLite : {0}")]
+    #[error("SQLite: {0}")]
     Sql(#[from] rusqlite::Error),
-    #[error("JSON : {0}")]
+    #[error("JSON: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("fichier du journal : {0}")]
+    #[error("journal file: {0}")]
     Io(#[from] std::io::Error),
-    #[error("schéma du journal {0} plus récent que cette version")]
+    #[error("journal schema {0} is newer than this version")]
     FutureSchema(i64),
-    #[error("verrou du journal empoisonné")]
+    #[error("journal lock poisoned")]
     Lock,
-    #[error("le journal est fermé : redémarre termorcharness")]
+    #[error("the journal is closed: restart termorcharness")]
     Closed,
-    #[error("la clé d’idempotence a déjà servi pour une autre demande")]
+    #[error("the idempotency key was already used for another request")]
     IdempotencyConflict,
-    #[error("la tâche démarre encore ou a été supprimée")]
+    #[error("the task is still starting or was deleted")]
     TaskMissing,
-    #[error("intention de plan invalide")]
+    #[error("invalid plan intent")]
     InvalidPlanIntent,
 }
 
@@ -99,7 +99,7 @@ fn create_kind_index(connection: &Connection) -> bool {
     match made.and(restored) {
         Ok(()) => true,
         Err(error) => {
-            eprintln!("journal : index par type non créé pour l'instant ({error})");
+            eprintln!("journal: index by kind not created yet ({error})");
             false
         }
     }
@@ -197,7 +197,7 @@ impl Journal {
         if !path.is_file() {
             return Err(JournalError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                format!("aucun journal : {}", path.display()),
+                format!("no journal: {}", path.display()),
             )));
         }
         let connection = Connection::open_with_flags(
@@ -596,7 +596,7 @@ impl Journal {
         };
         let path = path.ok_or_else(|| {
             JournalError::Io(std::io::Error::other(
-                "journal sans fichier : lecture d'usage impossible",
+                "journal without a file: cannot read usage",
             ))
         })?;
         let mut reader = Connection::open_with_flags(
@@ -967,15 +967,15 @@ mod tests {
                 "t",
                 None,
                 "kernel.output",
-                json!({"text": "moyenne des ventes"}),
+                json!({"text": "average of the sales"}),
             )
             .unwrap();
         journal
-            .append("t", None, "kernel.output", json!({"text": "autre chose"}))
+            .append("t", None, "kernel.output", json!({"text": "something else"}))
             .unwrap();
-        let found = journal.search("ventes", 10).unwrap();
+        let found = journal.search("sales", 10).unwrap();
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].payload["text"], "moyenne des ventes");
+        assert_eq!(found[0].payload["text"], "average of the sales");
     }
 
     #[test]
@@ -1471,9 +1471,9 @@ mod tests {
             }],
         })
         .to_string();
-        let started = json!({ "engine": "termorcharness-claude", "consigne": "une consigne" });
+        let started = json!({ "engine": "termorcharness-claude", "consigne": "an instruction" });
         let started = started.to_string();
-        let output = json!({ "text": "une ligne de sortie du noyau, de longueur moyenne" });
+        let output = json!({ "text": "a line of kernel output, of average length" });
         let output = output.to_string();
         {
             let mut connection = journal.connection().unwrap();
