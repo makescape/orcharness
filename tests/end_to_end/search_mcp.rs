@@ -1085,17 +1085,23 @@ fn a_search_matches_parameters_and_prefixes_and_a_server_search_never_comes_back
           "inputSchema": { "type": "object", "properties": { "code": { "type": "string" } } } },
     ]);
     let brain = fake_mcp_server_listing("brain", None, listed, Arc::default());
+    let empty = fake_mcp_server_listing("empty", None, json!([]), Arc::default());
     let mut config = HarnessConfig::new(dir.path().join("data"));
-    config.mcp_servers = vec![termorcharness::mcp::ServerSpec::parse(&brain).unwrap()];
+    config.mcp_servers = vec![
+        termorcharness::mcp::ServerSpec::parse(&brain).unwrap(),
+        termorcharness::mcp::ServerSpec::parse(&empty).unwrap(),
+    ];
     let approver = Arc::new(termorcharness::permissions::StaticApprover(Decision::Allow));
     let harness = Harness::open(config, approver, Arc::new(Collect::default())).unwrap();
     let mut task = harness.create_task(&repo, "mcp-rank", "HEAD").unwrap();
     let mut engine = ScriptedEngine::from_cells(&["import json\n\
          none = tools.search('recall journal project', server='brain')\n\
+         nowhere = [t['name'] for t in tools.search('code', server='empty')]\n\
          print('RESULT ' + json.dumps({'param': [t['name'] for t in tools.search('code')],\n\
              'prefix': [t['name'] for t in tools.search('catalog')],\n\
              'none': [t['name'] for t in none], 'printed': str(none),\n\
-             'global': [t['name'] for t in tools.search('recall journal project')]}))"]);
+             'global': [t['name'] for t in tools.search('recall journal project')],\n\
+             'nowhere': nowhere}))"]);
     harness.run_turn(&mut task, "Cherche", &mut engine).unwrap();
     let output: String = harness
         .journal()
@@ -1122,5 +1128,7 @@ fn a_search_matches_parameters_and_prefixes_and_a_server_search_never_comes_back
     );
     // Without a server, nothing matching stays nothing.
     assert_eq!(result["global"], json!([]), "{result}");
+    // A server that lists no tool: an empty result, not a ZeroDivisionError.
+    assert_eq!(result["nowhere"], json!([]), "{result}");
     harness.close_task(task).unwrap();
 }

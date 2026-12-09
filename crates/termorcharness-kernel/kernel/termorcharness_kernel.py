@@ -1097,6 +1097,8 @@ def _mcp_rank(tools, query):
     terms = _mcp_words(query)
     if not terms:
         return sorted(tools, key=by_path)
+    if not tools:
+        return []
     fields = [{"name": _mcp_words(tool.get("name")), "server": _mcp_words(server),
                "description": _mcp_words(tool.get("description")),
                "parameters": _mcp_words(_mcp_parameters(tool.get("inputSchema")))}
