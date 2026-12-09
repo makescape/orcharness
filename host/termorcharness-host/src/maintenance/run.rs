@@ -52,7 +52,7 @@ impl Updates {
     ) -> Result<Running, String> {
         let mut running = self.running.lock().unwrap_or_else(|p| p.into_inner());
         if running.contains_key(key) {
-            return Err("une mise à jour par le même outil est déjà en cours".into());
+            return Err("an update by the same tool is already running".into());
         }
         running.insert(key.to_owned(), engine);
         Ok(Running {
@@ -150,7 +150,7 @@ fn last_line(ran: &process::Ran) -> Option<String> {
 fn failure(ran: &process::Ran, timeout: Duration) -> Option<String> {
     if ran.timed_out() {
         return Some(format!(
-            "mise à jour arrêtée après {} s sans fin",
+            "update stopped after {} s without an end",
             timeout.as_secs()
         ));
     }
@@ -158,12 +158,12 @@ fn failure(ran: &process::Ran, timeout: Duration) -> Option<String> {
         return None;
     }
     let code = ran.status.and_then(|status| status.code()).map_or_else(
-        || "arrêtée par un signal".to_owned(),
+        || "stopped by a signal".to_owned(),
         |code| format!("code {code}"),
     );
     Some(match last_line(ran) {
-        Some(reason) => format!("la mise à jour a échoué ({code}) : {reason}"),
-        None => format!("la mise à jour a échoué ({code})"),
+        Some(reason) => format!("the update failed ({code}): {reason}"),
+        None => format!("the update failed ({code})"),
     })
 }
 
@@ -215,7 +215,7 @@ pub(crate) fn run_update(
         Err(error) => (
             false,
             String::new(),
-            Some(format!("{} n’a pas démarré : {error}", action.command)),
+            Some(format!("{} did not start: {error}", action.command)),
         ),
     }
 }
@@ -233,10 +233,10 @@ mod tests {
 
     fn action(executable: PathBuf, args: &[&str]) -> UpdateAction {
         UpdateAction {
-            command: "faux update".into(),
+            command: "fake update".into(),
             executable,
             args: args.iter().map(|a| (*a).to_owned()).collect(),
-            lock_key: "faux".into(),
+            lock_key: "fake".into(),
             env: vec![("CODEX_HOME".into(), "/tmp/codex-home".into())],
         }
     }
@@ -246,7 +246,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (tool, seen) = (dir.path().join("brew"), dir.path().join("seen"));
         let body = format!(
-            "for a in \"$@\"; do printf '%s\\n' \"$a\" >> '{seen}'; done\necho \"home=$CODEX_HOME\" >> '{seen}'\nprintf '\\033[32mÀ jour\\033[0m\\r\\n'",
+            "for a in \"$@\"; do printf '%s\\n' \"$a\" >> '{seen}'; done\necho \"home=$CODEX_HOME\" >> '{seen}'\nprintf '\\033[32mUp to date\\033[0m\\r\\n'",
             seen = seen.display()
         );
         script(&tool, &body);
@@ -256,7 +256,7 @@ mod tests {
             false,
         );
         assert!(ok && error.is_none(), "{error:?}");
-        assert_eq!(output, "À jour");
+        assert_eq!(output, "Up to date");
         let seen = std::fs::read_to_string(seen).unwrap();
         assert_eq!(seen, "upgrade\na b; rm -rf /\nhome=/tmp/codex-home\n");
     }
@@ -267,13 +267,13 @@ mod tests {
         let tool = dir.path().join("npm");
         script(
             &tool,
-            "echo 'npm notice token ghp_0123456789abcdefghijklmnopqrstuvwxyz'\necho 'EACCES: permission refusée' >&2\nexit 243",
+            "echo 'npm notice token ghp_0123456789abcdefghijklmnopqrstuvwxyz'\necho 'EACCES: permission denied' >&2\nexit 243",
         );
         let (ok, output, error) = run_update(&action(tool, &[]), Duration::from_secs(10), false);
         assert!(!ok);
         assert_eq!(
             error.as_deref(),
-            Some("la mise à jour a échoué (code 243) : EACCES: permission refusée")
+            Some("the update failed (code 243): EACCES: permission denied")
         );
         assert!(output.starts_with("EACCES"), "{output}");
         assert!(!output.contains("ghp_0123"), "{output}");
@@ -283,21 +283,21 @@ mod tests {
     fn an_update_past_its_deadline_is_stopped() {
         let dir = tempfile::tempdir().unwrap();
         let tool = dir.path().join("claude");
-        script(&tool, "echo téléchargement\nsleep 30");
+        script(&tool, "echo downloading\nsleep 30");
         let (ok, output, error) = run_update(
             &action(tool, &["update"]),
             Duration::from_millis(1500),
             false,
         );
         assert!(!ok);
-        assert_eq!(output, "téléchargement");
-        assert!(error.unwrap().contains("arrêtée après 1 s"));
+        assert_eq!(output, "downloading");
+        assert!(error.unwrap().contains("stopped after 1 s"));
         let missing = run_update(
             &action(dir.path().join("absent"), &[]),
             Duration::from_secs(1),
             false,
         );
-        assert!(missing.2.unwrap().contains("n’a pas démarré"));
+        assert!(missing.2.unwrap().contains("did not start"));
     }
 
     #[test]
@@ -309,7 +309,7 @@ mod tests {
             installed_version("codex", &tool).as_deref(),
             Some("0.164.0")
         );
-        script(&tool, "echo 'aucune'");
+        script(&tool, "echo 'none'");
         assert_eq!(installed_version("codex", &tool), None);
         script(&tool, "echo 1.0.0; exit 1");
         assert_eq!(installed_version("codex", &tool), None);
@@ -331,9 +331,9 @@ mod tests {
     #[test]
     fn the_output_loses_colors_and_carriage_returns() {
         assert_eq!(
-            plain("\u{1b}[1Gdl 10%\rdl 100%\r\nfin\u{7}"),
-            "dl 10%\ndl 100%\nfin"
+            plain("\u{1b}[1Gdl 10%\rdl 100%\r\nend\u{7}"),
+            "dl 10%\ndl 100%\nend"
         );
-        assert_eq!(plain("\u{1b}]0;titre\u{7}ok"), "ok");
+        assert_eq!(plain("\u{1b}]0;title\u{7}ok"), "ok");
     }
 }

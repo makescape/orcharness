@@ -113,7 +113,7 @@ fn the_standalone_codex_keeps_its_codex_home() {
         ..
     } = of("codex", &located, &Machine::default())
     else {
-        panic!("Codex standalone attendu");
+        panic!("Codex standalone expected");
     };
     assert_eq!(installer, "codex-standalone");
     assert_eq!(codex_home.as_deref(), Some(Path::new("/Users/k/.codex")));
@@ -181,7 +181,7 @@ fn a_global_npm_package_gives_its_prefix_and_its_npm() {
     );
     let machine = Machine::default().tool("npm", "/opt/homebrew/bin/npm");
     let Owner::Npm { prefix, npm, .. } = of("claude", &located, &machine) else {
-        panic!("npm attendu");
+        panic!("npm expected");
     };
     assert_eq!(prefix, "/Users/k/.npm-global");
     assert_eq!(npm.as_deref(), Some(Path::new("/opt/homebrew/bin/npm")));
@@ -194,7 +194,7 @@ fn the_npm_package_of_opencode_is_the_one_its_path_names() {
         "/usr/local/lib/node_modules/opencode-ai/bin/opencode",
     );
     let Owner::Npm { package, .. } = of("opencode", &located, &Machine::default()) else {
-        panic!("npm attendu");
+        panic!("npm expected");
     };
     assert_eq!(package, "opencode-ai");
 }
@@ -289,7 +289,7 @@ fn bun_pnpm_and_yarn_globals_are_theirs() {
         "/Users/k/.config/yarn/global/node_modules/@opencode/cli/bin/opencode",
     );
     let Owner::Yarn { package, .. } = of("opencode", &yarn, &machine) else {
-        panic!("yarn attendu");
+        panic!("yarn expected");
     };
     assert_eq!(package, "@opencode/cli");
     // OpenCode has two packages: a bun shim that names none is the user's to update.
@@ -338,7 +338,7 @@ fn a_homebrew_cask_is_upgraded_as_a_cask() {
         .tool("brew", "/opt/homebrew/bin/brew")
         .answer("/opt/homebrew/bin/brew", "--prefix", "/opt/homebrew\n");
     let Owner::Homebrew { cask, name, .. } = of("codex", &located, &machine) else {
-        panic!("Homebrew attendu");
+        panic!("Homebrew expected");
     };
     assert!(cask);
     assert_eq!(name, "codex");
@@ -367,7 +367,7 @@ fn windows_npm_shims_winget_and_chocolatey() {
         "C:/Users/k/AppData/Roaming/npm/claude.cmd",
     );
     let Owner::Npm { prefix, npm, .. } = of_on("claude", &shim, &machine, Os::Windows) else {
-        panic!("npm attendu");
+        panic!("npm expected");
     };
     assert_eq!(prefix, "C:/Users/k/AppData/Roaming/npm");
     assert_eq!(
@@ -379,7 +379,7 @@ fn windows_npm_shims_winget_and_chocolatey() {
         "C:\\Users\\k\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Anthropic.ClaudeCode_x\\claude.exe",
     );
     let Owner::Manual { via, .. } = of_on("claude", &winget, &machine, Os::Windows) else {
-        panic!("à la main attendu");
+        panic!("by hand expected");
     };
     assert_eq!(via, Some(ManualVia::Winget));
     let choco = at(
@@ -387,7 +387,7 @@ fn windows_npm_shims_winget_and_chocolatey() {
         "C:\\ProgramData\\chocolatey\\bin\\claude.exe",
     );
     let Owner::Manual { via, .. } = of_on("claude", &choco, &machine, Os::Windows) else {
-        panic!("à la main attendu");
+        panic!("by hand expected");
     };
     assert_eq!(via, Some(ManualVia::Chocolatey));
 }

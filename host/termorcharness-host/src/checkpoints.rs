@@ -13,7 +13,7 @@ use crate::sessions::Hold;
 use crate::HarnessHost;
 use termorcharness_core::harness::{CheckpointRestored, Forked, TurnEdit};
 
-const RUNNING: &str = "l’agent travaille encore : attends la fin du tour";
+const RUNNING: &str = "the agent is still working: wait for the end of the turn";
 
 impl HarnessHost {
     pub fn edit_turn(&self, task_id: &str, redo: bool) -> Result<TurnEdit, String> {
@@ -26,7 +26,7 @@ impl HarnessHost {
             };
             match session.view().state {
                 TaskState::Running | TaskState::Starting => {
-                    Err(format!("{RUNNING} pour modifier un tour"))
+                    Err(format!("{RUNNING} to change a turn"))
                 }
                 TaskState::Idle => {
                     open = Some(session.edit_turn(redo)?);
@@ -36,9 +36,9 @@ impl HarnessHost {
             }
         })?;
         match open {
-            Some(answer) => answer.recv().map_err(|_| {
-                "la tâche s’est fermée avant la modification du tour : réessaie".to_string()
-            })?,
+            Some(answer) => answer
+                .recv()
+                .map_err(|_| "the task closed before the turn change: try again".to_string())?,
             None => ready
                 .harness
                 .edit_closed_turn(task_id, redo)
@@ -62,7 +62,7 @@ impl HarnessHost {
             };
             match session.view().state {
                 TaskState::Running | TaskState::Starting => {
-                    Err(format!("{RUNNING} pour revenir à un checkpoint"))
+                    Err(format!("{RUNNING} to go back to a checkpoint"))
                 }
                 TaskState::Idle => {
                     open = Some(session.restore(checkpoint)?);
@@ -73,7 +73,7 @@ impl HarnessHost {
         })?;
         match open {
             Some(answer) => answer.recv().map_err(|_| {
-                "la tâche s’est fermée avant le retour au checkpoint : réessaie".to_string()
+                "the task closed before going back to the checkpoint: try again".to_string()
             })?,
             None => ready
                 .harness
@@ -95,7 +95,7 @@ impl HarnessHost {
         let _held = self.hold(task_id, Hold::Fork, |session| {
             match session.map(|s| s.view().state) {
                 Some(TaskState::Running | TaskState::Starting) => {
-                    Err(format!("{RUNNING} pour forker cette session"))
+                    Err(format!("{RUNNING} to fork this session"))
                 }
                 _ => Ok(()),
             }
@@ -103,7 +103,7 @@ impl HarnessHost {
         // The sandbox first, as for a new task: no worktree without it.
         termorcharness_sandbox::require().map_err(|e| e.to_string())?;
         if self.sessions()?.contains_key(fork_id) {
-            return Err(format!("la tâche {fork_id} existe déjà"));
+            return Err(format!("task {fork_id} already exists"));
         }
         let Forked { task, .. } = ready
             .harness
@@ -176,7 +176,7 @@ mod tests {
     fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(60);
         while !done() {
-            assert!(Instant::now() < deadline, "attendu en vain : {what}");
+            assert!(Instant::now() < deadline, "waited in vain: {what}");
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -210,7 +210,7 @@ mod tests {
     fn source_with_a_turn(host: &HarnessHost, repo: &Path, data: &Path, log: &Path) {
         let harness = Arc::clone(&host.ready_ref().unwrap().harness);
         let mut task = harness.create_task(repo, "desk-source-1", "HEAD").unwrap();
-        std::fs::write(task.worktree.path.join("notes.txt"), "tour 1\n").unwrap();
+        std::fs::write(task.worktree.path.join("notes.txt"), "turn 1\n").unwrap();
         let mut engine = engines::connect(
             engines::scripted("text", log),
             &engines::EngineIdentity::default(),
@@ -227,7 +227,7 @@ mod tests {
         )
         .unwrap();
         harness
-            .run_turn(&mut task, "Écris les notes", engine.as_mut())
+            .run_turn(&mut task, "Write the notes", engine.as_mut())
             .unwrap();
         drop(engine);
         harness.close_task(task).unwrap();
@@ -272,7 +272,7 @@ mod tests {
                     input: json!({"code":code}),
                 },
                 EngineStep::Say {
-                    text: format!("Réponse à {prompt}"),
+                    text: format!("Answer to {prompt}"),
                 },
                 EngineStep::Done,
             ]);
@@ -292,24 +292,24 @@ mod tests {
             };
             crate::session::run_with_images(harness, task, &mut engine, turn, None, false).unwrap();
         };
-        run(&mut task, "premier message", "first turn", false);
+        run(&mut task, "first message", "first turn", false);
         std::fs::write(&file, "between turns").unwrap();
-        run(&mut task, "deuxième message", "second turn", true);
+        run(&mut task, "second message", "second turn", true);
         let attachment_dir = task.worktree.path.join(".termorcharness-attachments");
         assert!(attachment_dir.exists());
         harness.close_task(task).unwrap();
 
         assert_eq!(
             call("harness_undo_turn").unwrap(),
-            json!({"turn":2,"prompt":"deuxième message"})
+            json!({"turn":2,"prompt":"second message"})
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "between turns");
         assert!(attachment_dir.exists());
         let read = || serde_json::to_string(&host.transcript(task_id).unwrap()).unwrap();
-        assert!(!read().contains("deuxième message"));
-        assert!(read().contains("premier message"));
+        assert!(!read().contains("second message"));
+        assert!(read().contains("first message"));
         let recap = harness.engine_restart_recap(task_id).unwrap();
-        assert!(recap.contains("premier message") && !recap.contains("deuxième message"));
+        assert!(recap.contains("first message") && !recap.contains("second message"));
         let journal = harness.journal().task_events(task_id).unwrap();
         assert_eq!(
             transcript::verify(harness.transcripts().dir(), task_id, &journal).unwrap(),
@@ -327,22 +327,22 @@ mod tests {
         assert!(json["seq"].as_i64().unwrap() > 0);
         assert_eq!(call("harness_undo_turn").unwrap()["turn"], 1);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "before first");
-        assert!(!read().contains("premier message"));
+        assert!(!read().contains("first message"));
         assert_eq!(call("harness_redo_turn").unwrap()["turn"], 1);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "between turns");
         assert_eq!(call("harness_redo_turn").unwrap()["turn"], 2);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "second turn");
         assert!(attachment_dir.exists());
-        assert!(read().contains("deuxième message"));
+        assert!(read().contains("second message"));
 
         call("harness_undo_turn").unwrap();
         let mut task = harness.reopen_task(task_id).unwrap().task;
-        run(&mut task, "troisième message", "replacement turn", false);
+        run(&mut task, "third message", "replacement turn", false);
         harness.close_task(task).unwrap();
         assert!(call("harness_redo_turn")
             .unwrap_err()
             .contains("aucun tour à rétablir"));
-        assert!(!read().contains("deuxième message"));
+        assert!(!read().contains("second message"));
 
         // A journal can still name a checkpoint whose Git object was lost.
         let journal = harness.journal();
@@ -351,7 +351,7 @@ mod tests {
                 "checkpoint.before_turn",
                 json!({"commit":"0123456789abcdef0123456789abcdef01234567"}),
             ),
-            ("turn.started", json!({"consigne":"Ancien message"})),
+            ("turn.started", json!({"consigne":"Former message"})),
             ("turn.finished", json!({})),
         ] {
             journal.append(task_id, Some(4), kind, payload).unwrap();
@@ -375,7 +375,7 @@ mod tests {
         }
         if termorcharness_kernel::find_python().is_none() {
             termorcharness_sandbox::testing::skip(
-                "l’agent scripté est un script Python 3, introuvable ici",
+                "the scripted agent is a Python 3 script, not found here",
             );
             return;
         }
@@ -403,7 +403,7 @@ mod tests {
         let worktree = data.join("worktrees").join("desk-fork-1");
         assert_eq!(
             std::fs::read_to_string(worktree.join("notes.txt")).unwrap(),
-            "tour 1\n"
+            "turn 1\n"
         );
 
         // Its first message reopens it: the engine is told the turns of its source.
@@ -435,18 +435,18 @@ mod tests {
                 .filter(|card| card.task_id == "desk-fork-1")
                 .collect::<Vec<_>>()
         };
-        wait_for("une carte du tour du fork", || !waiting().is_empty());
+        wait_for("a card of the fork's turn", || !waiting().is_empty());
         let refused = host.compact("desk-fork-1").unwrap_err();
-        assert!(refused.contains("travaille encore"), "{refused}");
+        assert!(refused.contains("still working"), "{refused}");
         let refused = host.edit_turn("desk-fork-1", false).unwrap_err();
-        assert!(refused.contains("travaille encore"), "{refused}");
+        assert!(refused.contains("still working"), "{refused}");
         let refused = host.restore_checkpoint("desk-fork-1", "base").unwrap_err();
-        assert!(refused.contains("travaille encore"), "{refused}");
+        assert!(refused.contains("still working"), "{refused}");
         let refused = host
             .fork_task("desk-fork-1", "base", "desk-fork-2")
             .unwrap_err();
-        assert!(refused.contains("travaille encore"), "{refused}");
-        wait_for("la fin du tour du fork", || {
+        assert!(refused.contains("still working"), "{refused}");
+        wait_for("the end of the fork's turn", || {
             for card in waiting() {
                 let allow = Answer {
                     decision: Decision::Allow,
@@ -456,7 +456,7 @@ mod tests {
             }
             state(&host, "desk-fork-1") == Some(TaskState::Idle)
         });
-        assert!(worktree.join("hello.txt").exists(), "le tour a écrit");
+        assert!(worktree.join("hello.txt").exists(), "the turn wrote");
 
         let prompt = first_prompt(&log);
         assert!(
@@ -466,7 +466,7 @@ mod tests {
             "{prompt}"
         );
         assert!(
-            prompt.contains("Turn 1 request:\nÉcris les notes"),
+            prompt.contains("Turn 1 request:\nWrite the notes"),
             "{prompt}"
         );
         assert!(!prompt.contains("reopened"), "{prompt}");
@@ -487,7 +487,7 @@ mod tests {
         assert_eq!(source.turn, Some(0));
 
         host.close("desk-fork-1").unwrap();
-        wait_for("la fermeture du fork", || {
+        wait_for("the fork's close", || {
             state(&host, "desk-fork-1") == Some(TaskState::Closed)
         });
     }

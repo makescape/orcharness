@@ -134,7 +134,7 @@ mod tests {
             assert_eq!(native.program(), product.binary);
             assert!(!product.packages.is_empty(), "{id}");
         }
-        let unknown = of("autre");
+        let unknown = of("other");
         assert!(unknown.native.is_none() && unknown.packages.is_empty());
     }
 

@@ -21,7 +21,7 @@ fn updatable(program: &Path, state: &Path, seen: &Path) {
         program,
         &format!(
             "if [ \"$1\" = --version ]; then echo \"$(cat '{state}') (Claude Code)\"; exit 0; fi\n\
-             echo \"$@\" >> '{seen}'\necho 2.1.1 > '{state}'\necho 'Mis à jour vers 2.1.1'",
+             echo \"$@\" >> '{seen}'\necho 2.1.1 > '{state}'\necho 'Updated to 2.1.1'",
             state = state.display(),
             seen = seen.display()
         ),
@@ -57,7 +57,7 @@ fn a_native_claude_updates_itself_and_its_version_is_read_again() {
             ok: true,
             before: Some("2.1.0".into()),
             after: Some("2.1.1".into()),
-            output: "Mis à jour vers 2.1.1".into(),
+            output: "Updated to 2.1.1".into(),
             error: None,
         }
     );
@@ -78,7 +78,7 @@ fn an_update_started_runs_in_the_background_and_the_view_keeps_its_outcome() {
         &program,
         &format!(
             "if [ \"$1\" = --version ]; then echo \"$(cat '{state}') (Claude Code)\"; exit 0; fi\n\
-             sleep 1\necho \"$@\" >> '{seen}'\necho 2.1.1 > '{state}'\necho fini",
+             sleep 1\necho \"$@\" >> '{seen}'\necho 2.1.1 > '{state}'\necho done",
             state = state.display(),
             seen = seen.display()
         ),
@@ -88,10 +88,10 @@ fn an_update_started_runs_in_the_background_and_the_view_keeps_its_outcome() {
     let updates = Arc::clone(&host.ready_ref().unwrap().updates);
     assert!(updates.updating("claude") && updates.last("claude").is_none());
     let again = host.start_update_at(claude(), &program, false, UPDATE_TIMEOUT);
-    assert!(again.unwrap_err().contains("déjà en cours"));
+    assert!(again.unwrap_err().contains("already running"));
     let deadline = Instant::now() + Duration::from_secs(30);
     while updates.updating("claude") {
-        assert!(Instant::now() < deadline, "la mise à jour ne finit pas");
+        assert!(Instant::now() < deadline, "the update does not end");
         std::thread::sleep(Duration::from_millis(50));
     }
     let last = updates.last("claude").unwrap();
@@ -118,7 +118,7 @@ fn termorcharness_s_copy_and_an_unproven_install_are_never_updated() {
     updatable(&copy, &dir.path().join("state"), &seen);
     let refused = host.update_engine_at(codex, &copy, false).unwrap_err();
     assert!(
-        refused.contains("suit la version de termorcharness"),
+        refused.contains("follows the version of termorcharness"),
         "{refused}"
     );
     let view = host
@@ -134,8 +134,8 @@ fn termorcharness_s_copy_and_an_unproven_install_are_never_updated() {
     let elsewhere = dir.path().join("bin/codex");
     updatable(&elsewhere, &dir.path().join("state2"), &seen);
     let refused = host.update_engine_at(codex, &elsewhere, false).unwrap_err();
-    assert!(refused.contains("rien ne dit qui a installé"), "{refused}");
-    assert!(!seen.exists(), "rien n’a été lancé");
+    assert!(refused.contains("nothing says who installed"), "{refused}");
+    assert!(!seen.exists(), "nothing was run");
 
     let gone = host
         .engine_update_view(codex, Some(&dir.path().join("absent")), None)
@@ -163,7 +163,7 @@ fn keg(dir: &Path, engine: &str, seen: &Path) -> PathBuf {
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !done() {
-        assert!(Instant::now() < deadline, "{what} n’est pas arrivé");
+        assert!(Instant::now() < deadline, "{what} did not happen");
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -177,7 +177,7 @@ fn an_update_waits_for_the_turns_of_its_engine_and_the_turns_for_it() {
     }
     if termorcharness_kernel::find_python().is_none() {
         termorcharness_sandbox::testing::skip(
-            "l’agent scripté est un script Python 3, introuvable ici",
+            "the scripted agent is a Python 3 script, not found here",
         );
         return;
     }
@@ -195,7 +195,7 @@ fn an_update_waits_for_the_turns_of_its_engine_and_the_turns_for_it() {
         runtime: None,
         review: None,
         request_review: false,
-        consigne: "Calcule".into(),
+        consigne: "Compute".into(),
         attachments: Vec::new(),
         images: Vec::new(),
         model: None,
@@ -223,13 +223,13 @@ fn an_update_waits_for_the_turns_of_its_engine_and_the_turns_for_it() {
             .filter(|card| card.task_id == task)
             .collect::<Vec<_>>()
     };
-    wait_for("une carte du tour", || !waiting().is_empty());
+    wait_for("a card of the turn", || !waiting().is_empty());
     let refused = host
         .update_engine_at(scripted, &program, false)
         .unwrap_err();
-    assert!(refused.contains("travaille(nt)"), "{refused}");
+    assert!(refused.contains("session(s) of"), "{refused}");
     assert!(!seen.exists());
-    wait_for("la fin du tour", || {
+    wait_for("the end of the turn", || {
         for card in waiting() {
             let allow = Answer {
                 decision: Decision::Allow,
@@ -256,7 +256,7 @@ fn an_update_waits_for_the_turns_of_its_engine_and_the_turns_for_it() {
     let ready = host.ready_ref().unwrap();
     let held = ready.updates.begin("homebrew", scripted.id()).unwrap();
     let refused = host.send(task, turn()).unwrap_err();
-    assert!(refused.contains("en cours de mise à jour"), "{refused}");
+    assert!(refused.contains("is being updated"), "{refused}");
     let refused = host
         .start(
             "desk-maint-2".into(),
@@ -270,11 +270,11 @@ fn an_update_waits_for_the_turns_of_its_engine_and_the_turns_for_it() {
             false,
         )
         .unwrap_err();
-    assert!(refused.contains("en cours de mise à jour"), "{refused}");
+    assert!(refused.contains("is being updated"), "{refused}");
     let refused = host
         .update_engine_at(scripted, &program, false)
         .unwrap_err();
-    assert!(refused.contains("déjà en cours"), "{refused}");
+    assert!(refused.contains("already running"), "{refused}");
     let view = host
         .engine_update_view(scripted, Some(&program), Some("1.0.0"))
         .unwrap();
@@ -321,7 +321,7 @@ fn an_update_out_of_termorcharness_s_reach_is_said_and_refused_unconfirmed() {
     assert_eq!(view.target.afterwards, Afterwards::Nothing);
     let note = view.target.note.clone().unwrap();
     assert!(
-        note.contains("ne pourra plus faire tourner Codex"),
+        note.contains("will no longer be able to run Codex"),
         "{note}"
     );
     // The window reads it under `update.target`.
@@ -337,7 +337,7 @@ fn an_update_out_of_termorcharness_s_reach_is_said_and_refused_unconfirmed() {
             .lines()
             .any(|line| line.starts_with("upgrade"))
     };
-    assert!(!upgraded(), "rien n’a été lancé");
+    assert!(!upgraded(), "nothing was run");
     // The lock is let go: the confirmed update runs.
     assert!(!host.ready_ref().unwrap().updates.updating("codex"));
 
@@ -356,10 +356,10 @@ fn the_rpc_names_the_engine_and_refuses_an_unknown_one() {
         serde_json::json!({ "engine": "api" }),
     )
     .unwrap_err();
-    assert!(refused.contains("non branché"), "{refused}");
+    assert!(refused.contains("not plugged"), "{refused}");
     let refused =
         crate::rpc::dispatch(&host, "harness_engine_update", serde_json::json!({})).unwrap_err();
-    assert!(refused.contains("paramètres invalides"), "{refused}");
+    assert!(refused.contains("invalid parameters"), "{refused}");
     assert!(crate::daemon::STARTS_WORK.contains(&"harness_engine_update"));
 }
 
@@ -367,7 +367,7 @@ fn the_rpc_names_the_engine_and_refuses_an_unknown_one() {
 /// `brew --prefix`, `brew info`), no network in a test:
 /// `cargo test -p termorcharness-host the_owners_of_this_machine -- --ignored --nocapture`.
 #[test]
-#[ignore = "lit les installations de cette machine"]
+#[ignore = "reads the installs of this machine"]
 fn the_owners_of_this_machine() {
     let dir = tempfile::tempdir().unwrap();
     let host = HarnessHost::open(dir.path().to_path_buf());

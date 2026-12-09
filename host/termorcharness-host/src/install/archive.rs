@@ -25,7 +25,7 @@ fn is_entry(path: &Path, name: &str) -> bool {
 }
 
 fn unexpected(path: impl std::fmt::Debug) -> String {
-    format!("entrée inattendue dans l’archive : {path:?}")
+    format!("unexpected entry in the archive: {path:?}")
 }
 
 /// Writes `reader` to a new file `to`, executable, within [`MAX_PROGRAM`].
@@ -37,7 +37,7 @@ fn write_program(reader: &mut impl Read, to: &Path) -> Result<(), String> {
     let mut file = options.open(to).map_err(text)?;
     let copied = io::copy(&mut reader.take(MAX_PROGRAM + 1), &mut file).map_err(text)?;
     if copied > MAX_PROGRAM {
-        return Err("programme trop grand dans l’archive".into());
+        return Err("program too large in the archive".into());
     }
     file.sync_all().map_err(text)
 }
@@ -70,7 +70,7 @@ fn from_tar(file: File, name: &str, to: &Path) -> Result<(), String> {
     }
     found
         .then_some(())
-        .ok_or_else(|| format!("{name} absent de l’archive"))
+        .ok_or_else(|| format!("{name} missing from the archive"))
 }
 
 fn from_zip(file: File, name: &str, to: &Path) -> Result<(), String> {
@@ -164,24 +164,24 @@ mod tests {
             tar_gz(&archive, entries);
             let to = dir.path().join(format!("out-{index}"));
             let error = extract_program(Archive::TarGz, &archive, "opencode", &to).unwrap_err();
-            assert!(error.contains("inattendue"), "{index} : {error}");
+            assert!(error.contains("unexpected"), "{index}: {error}");
             assert!(!to.exists(), "{index}");
         }
         let empty = dir.path().join("empty.tar.gz");
         tar_gz(&empty, &[]);
         let error =
             extract_program(Archive::TarGz, &empty, "opencode", &dir.path().join("e")).unwrap_err();
-        assert!(error.contains("absent"), "{error}");
+        assert!(error.contains("missing"), "{error}");
     }
 
     #[test]
     fn the_only_entry_of_a_zip_is_the_program() {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("a.zip");
-        zip_file(&archive, &[("opencode", b"programme")]);
+        zip_file(&archive, &[("opencode", b"program")]);
         let to = dir.path().join("opencode");
         extract_program(Archive::Zip, &archive, "opencode", &to).unwrap();
-        assert_eq!(std::fs::read(&to).unwrap(), b"programme");
+        assert_eq!(std::fs::read(&to).unwrap(), b"program");
         #[cfg(unix)]
         assert_eq!(mode(&to), 0o755);
     }
@@ -200,7 +200,7 @@ mod tests {
             zip_file(&archive, entries);
             let to = dir.path().join(format!("out-{index}"));
             let error = extract_program(Archive::Zip, &archive, "opencode", &to).unwrap_err();
-            assert!(error.contains("inattendue"), "{index} : {error}");
+            assert!(error.contains("unexpected"), "{index}: {error}");
             assert!(!to.exists(), "{index}");
         }
         let link = dir.path().join("link.zip");
@@ -214,10 +214,10 @@ mod tests {
         zip.finish().unwrap();
         let error =
             extract_program(Archive::Zip, &link, "opencode", &dir.path().join("l")).unwrap_err();
-        assert!(error.contains("inattendue"), "{error}");
+        assert!(error.contains("unexpected"), "{error}");
         // Not an archive at all.
         let junk = dir.path().join("junk.zip");
-        std::fs::write(&junk, b"pas une archive").unwrap();
+        std::fs::write(&junk, b"not an archive").unwrap();
         assert!(extract_program(Archive::Zip, &junk, "opencode", &dir.path().join("j")).is_err());
     }
 }

@@ -60,10 +60,7 @@ impl EngineMaintenance {
                     .policy(choice.engine, termorcharness_core::VERSION);
                 Compatibility {
                     status: Status::Unknown,
-                    message: Some(format!(
-                        "{} n’est pas installé sur cette machine.",
-                        choice.name
-                    )),
+                    message: Some(format!("{} is not installed on this machine.", choice.name)),
                     recommended_version: policy.and_then(|p| p.recommended_version.clone()),
                     recommended_range: policy.and_then(|p| p.recommended_range.clone()),
                 }
@@ -102,12 +99,9 @@ impl HarnessHost {
         let engine = engine.runtime();
         let ready = self.ready_ref()?;
         let manifest = compat::current(&ready.data_dir);
-        let mut choice = engine.program_rechecked(&ready.data_dir).ok_or_else(|| {
-            format!(
-                "{} n’a pas de programme qu’termorcharness lise",
-                engine.name()
-            )
-        })?;
+        let mut choice = engine
+            .program_rechecked(&ready.data_dir)
+            .ok_or_else(|| format!("{} has no program termorcharness reads", engine.name()))?;
         choice.machine = crate::maintenance::program::for_update(engine, &choice, &ready.data_dir)?;
         let mut view = EngineMaintenance::of(&choice, &manifest);
         if let Some(machine) = &choice.machine {
@@ -146,12 +140,9 @@ impl HarnessHost {
                 .or_insert_with(|| super::version::read_engine(engine.id(), path, &scratch, true))
                 .clone()
         };
-        let mut choice = engine.program_reading(data_dir, read).ok_or_else(|| {
-            format!(
-                "{} n’a pas de programme qu’termorcharness lise",
-                engine.name()
-            )
-        })?;
+        let mut choice = engine
+            .program_reading(data_dir, read)
+            .ok_or_else(|| format!("{} has no program termorcharness reads", engine.name()))?;
         let needs_path = !choice.named
             && choice.machine.as_ref().is_none_or(|program| {
                 engine.id() == "codex"
@@ -208,13 +199,13 @@ impl HarnessHost {
         let ready = self.ready_ref()?;
         if !engine.has_managed_program() {
             return Err(format!(
-                "termorcharness n’installe pas {} : rien à retirer",
+                "termorcharness does not install {}: nothing to remove",
                 engine.name()
             ));
         }
         // Held across the removal: no installation starts meanwhile.
         if ready.installing.swap(true, Ordering::SeqCst) {
-            return Err("une installation est en cours : réessaie une fois finie".into());
+            return Err("an installation is running: try again once it is done".into());
         }
         let removed = self
             .refuse_removal_while_used(engine)
@@ -234,7 +225,7 @@ impl HarnessHost {
             .count();
         if own > 0 {
             return Err(format!(
-                "{own} session(s) de {} ouverte(s) : ferme-les avant de retirer sa copie",
+                "{own} open session(s) of {}: close them before removing its copy",
                 engine.name()
             ));
         }
@@ -243,13 +234,13 @@ impl HarnessHost {
             .any(|view| matches!(view.state, TaskState::Starting | TaskState::Running))
         {
             return Err(format!(
-                "une session travaille et peut lancer un sous-agent sur {} : réessaie à la fin de son tour",
+                "a session is working and may start a subagent on {}: try again at the end of its turn",
                 engine.name()
             ));
         }
         if self.provider_busy(engine.provider())? {
             return Err(format!(
-                "une connexion à {} est en cours : termine-la ou annule-la d’abord",
+                "a sign-in to {} is in progress: finish it or cancel it first",
                 engine.name()
             ));
         }
@@ -345,7 +336,11 @@ mod tests {
             view.compatibility.recommended_version.as_deref(),
             Some("2.2.6")
         );
-        assert!(view.compatibility.message.unwrap().contains("pas installé"));
+        assert!(view
+            .compatibility
+            .message
+            .unwrap()
+            .contains("not installed"));
         assert!(!view.managed.available && !view.managed.installed);
     }
 
@@ -359,7 +354,7 @@ mod tests {
         std::fs::write(&copy, "").unwrap();
         let claude = EngineChoice::parse("claude").unwrap();
         let refused = host.remove_runtime(claude).unwrap_err();
-        assert!(refused.contains("n’installe pas"), "{refused}");
+        assert!(refused.contains("does not install"), "{refused}");
         // Not during an installation, which writes the same folder.
         let ready = host.ready_ref().unwrap();
         ready.installing.store(true, Ordering::SeqCst);

@@ -78,8 +78,8 @@ mod tests {
             probe.output(sh, &["-c", "echo /opt/homebrew"]).as_deref(),
             Some("/opt/homebrew\n")
         );
-        assert_eq!(probe.output(sh, &["-c", "echo non; exit 1"]), None);
-        assert_eq!(probe.output(Path::new("/nulle/part/brew"), &[]), None);
+        assert_eq!(probe.output(sh, &["-c", "echo no; exit 1"]), None);
+        assert_eq!(probe.output(Path::new("/nowhere/brew"), &[]), None);
     }
 
     #[test]

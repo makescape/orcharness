@@ -63,11 +63,11 @@ fn newer(version: &str, than: Option<&str>) -> bool {
 /// Why termorcharness does not take `version`, after version 0.167.0.
 fn reason(status: Status) -> &'static str {
     match status {
-        Status::Broken => "est connue pour ne pas marcher avec cette version de termorcharness",
+        Status::Broken => "is known not to work with this version of termorcharness",
         Status::Unsupported | Status::Graceful => {
-            "n’est pas prise en charge par cette version de termorcharness"
+            "is not supported by this version of termorcharness"
         }
-        _ => "n’a pas été vérifiée avec cette version de termorcharness",
+        _ => "was not checked with this version of termorcharness",
     }
 }
 
@@ -104,8 +104,8 @@ pub(crate) fn target(manifest: &Manifest, weigh: &Weigh) -> Target {
     };
     let version = version.as_deref();
     let which = version.map_or_else(
-        || "la dernière version publiée, inconnue ici,".to_owned(),
-        |v| format!("la {v}"),
+        || "the latest published version, unknown here,".to_owned(),
+        |v| format!("version {v}"),
     );
     let why = reason(status(version));
     let name = weigh.name;
@@ -119,36 +119,36 @@ pub(crate) fn target(manifest: &Manifest, weigh: &Weigh) -> Target {
     let note = match afterwards {
         Afterwards::Taken if pinned => Some(match weigh.latest {
             Some(latest) => format!(
-                "termorcharness installe la {}, la plus récente vérifiée avec cette version de termorcharness, et non la {latest}, la dernière publiée.",
+                "termorcharness installs version {}, the newest checked with this version of termorcharness, and not version {latest}, the latest published.",
                 version.unwrap_or_default()
             ),
             None => format!(
-                "termorcharness installe la {}, la plus récente vérifiée avec cette version de termorcharness.",
+                "termorcharness installs version {}, the newest checked with this version of termorcharness.",
                 version.unwrap_or_default()
             ),
         }),
         Afterwards::Taken if !checked => Some(format!(
-            "{name} reste le programme de la machine : termorcharness fera tourner {which} même si elle {why}."
+            "{name} stays the machine's program: termorcharness will run {which} even though it {why}."
         )),
         Afterwards::Taken => None,
         Afterwards::TermorcharnessCopy => Some(format!(
-            "Après cette mise à jour, termorcharness ne prendra plus le {name} de la machine, car {which} {why} : il fera tourner sa propre copie, {}.",
+            "After this update, termorcharness will no longer take the machine's {name}, because {which} {why}: it will run its own copy, {}.",
             weigh.copy.unwrap_or_default()
         )),
         Afterwards::Nothing => Some(format!(
-            "Après cette mise à jour, termorcharness ne pourra plus faire tourner {name} sur cette machine, car {which} {why}{}.",
+            "After this update, termorcharness will no longer be able to run {name} on this machine, because {which} {why}{}.",
             match weigh.validated {
                 Some(validated) => format!(
-                    " : il faudra installer la copie de termorcharness, {validated}"
+                    ": the termorcharness copy will have to be installed, {validated}"
                 ),
                 None => String::new(),
             }
         )),
         Afterwards::Unchanged => Some(format!(
-            "termorcharness ne prendra pas non plus le {name} de la machine après cette mise à jour, car {which} {why} : {}.",
+            "termorcharness will not take the machine's {name} after this update either, because {which} {why}: {}.",
             match weigh.copy {
-                Some(copy) => format!("il garde sa propre copie, {copy}"),
-                None => format!("il n’aura toujours pas de programme de {name} ici"),
+                Some(copy) => format!("it keeps its own copy, {copy}"),
+                None => format!("it will still have no {name} program here"),
             }
         )),
     };
@@ -212,10 +212,10 @@ mod tests {
         assert_eq!(update.afterwards, Afterwards::Taken);
         let note = update.note.unwrap();
         assert!(
-            note.starts_with("Codex reste le programme de la machine"),
+            note.starts_with("Codex stays the machine's program"),
             "{note}"
         );
-        assert!(note.contains("n’a pas été vérifiée"), "{note}");
+        assert!(note.contains("was not checked"), "{note}");
     }
 
     /// DEV-ESC-99: a supported Codex whose last version the manifest refuses. Without a
@@ -230,15 +230,17 @@ mod tests {
         assert_eq!(nothing.afterwards, Afterwards::Nothing);
         let note = nothing.note.unwrap();
         assert!(
-            note.contains("ne pourra plus faire tourner Codex"),
+            note.contains("will no longer be able to run Codex"),
             "{note}"
         );
         assert!(
-            note.contains("la 0.171.0 est connue pour ne pas marcher"),
+            note.contains("version 0.171.0 is known not to work"),
             "{note}"
         );
         assert!(
-            note.contains(&format!("installer la copie de termorcharness, {CODEX}")),
+            note.contains(&format!(
+                "the termorcharness copy will have to be installed, {CODEX}"
+            )),
             "{note}"
         );
 
@@ -255,7 +257,7 @@ mod tests {
         assert!(copy
             .note
             .unwrap()
-            .contains(&format!("sa propre copie, {CODEX}")));
+            .contains(&format!("its own copy, {CODEX}")));
     }
 
     /// An older program goes to the latest when termorcharness runs it; to the recommended
@@ -277,7 +279,7 @@ mod tests {
         assert!(pinned
             .note
             .unwrap()
-            .contains(&format!("et non la {broken}")));
+            .contains(&format!("and not version {broken}")));
         // The last version unknown here: the recommended one still.
         let offline = target(&embedded(), &codex(true, Some("0.100.0"), None));
         assert_eq!(
@@ -293,7 +295,7 @@ mod tests {
         assert!(unpinned
             .note
             .unwrap()
-            .contains("n’aura toujours pas de programme de Codex"));
+            .contains("will still have no Codex program"));
         // Never a downgrade, never ahead of what is published.
         let newer_installed = target(
             &embedded(),
@@ -342,7 +344,7 @@ mod tests {
         assert!(update
             .note
             .unwrap()
-            .starts_with("Claude Code reste le programme de la machine"));
+            .starts_with("Claude Code stays the machine's program"));
     }
 
     /// The last version unknown (no network): an update of a supported program is said.
@@ -354,6 +356,6 @@ mod tests {
         assert!(update
             .note
             .unwrap()
-            .contains("la dernière version publiée, inconnue ici,"));
+            .contains("the latest published version, unknown here,"));
     }
 }

@@ -171,8 +171,8 @@ mod tests {
 
     #[test]
     fn stdin_is_closed() {
-        let ran = run(sh("cat; echo fin"), Duration::from_secs(5), 64).unwrap();
-        assert_eq!(ran.stdout.text(), "fin\n");
+        let ran = run(sh("cat; echo end"), Duration::from_secs(5), 64).unwrap();
+        assert_eq!(ran.stdout.text(), "end\n");
     }
 
     /// The command and what it started in its group are killed at the deadline.
@@ -186,14 +186,14 @@ mod tests {
         assert!(ran.timed_out() && !ran.succeeded());
         assert!(started.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(2500));
-        assert!(!mark.exists(), "un descendant a survécu");
+        assert!(!mark.exists(), "a descendant survived");
     }
 
     /// A descendant that keeps the pipes open does not hold the call.
     #[test]
     fn a_descendant_holding_the_pipes_does_not_hold_the_call() {
         let started = Instant::now();
-        let ran = run(sh("sleep 30 & echo prêt"), Duration::from_secs(10), 64).unwrap();
+        let ran = run(sh("sleep 30 & echo ready"), Duration::from_secs(10), 64).unwrap();
         assert!(ran.succeeded());
         assert!(started.elapsed() < Duration::from_secs(8));
     }

@@ -259,7 +259,7 @@ mod tests {
             serde_json::json!({ "engine": "", "termorcharnessRange": ">=0.1.0", "ranges": [] })
         )
         .is_err());
-        assert!(Manifest::parse(b"pas du json").is_err());
+        assert!(Manifest::parse(b"not json").is_err());
         // Fields it does not know are left aside: a later manifest may add some.
         let later = parse(
             serde_json::json!({ "version": 3, "models": {}, "compatibility": [

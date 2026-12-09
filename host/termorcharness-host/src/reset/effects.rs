@@ -23,7 +23,7 @@ impl Effects for System {
         };
         let id = AccountId::parse(account).map_err(|e| e.to_string())?;
         if id.is_cli() || account == "codex-cli" {
-            return Err("compte emprunté : déconnexion refusée".into());
+            return Err("borrowed account: sign-out refused".into());
         }
         let home = account_dir(original, &id);
         if fs::exists(original)? {
@@ -67,7 +67,7 @@ pub(super) fn run(
         "claude_logout" => {
             for account in &manifest.claude_accounts {
                 results.push((
-                    format!("Claude Code · compte {account}"),
+                    format!("Claude Code · account {account}"),
                     effects.logout(&manifest.original, account),
                 ));
             }
@@ -75,7 +75,7 @@ pub(super) fn run(
         "keychain" => {
             for reference in &manifest.keychain_references {
                 results.push((
-                    format!("trousseau · {reference}"),
+                    format!("keychain · {reference}"),
                     effects.remove_key(&manifest.original, reference),
                 ));
             }
@@ -98,11 +98,11 @@ pub(super) fn run(
         }
         "quarantine" => fs::quarantine(&manifest.original, &manifest.quarantine)?,
         "purge" => fs::purge(&manifest.quarantine)?,
-        _ => return Err(format!("phase de réinitialisation inconnue : {phase}")),
+        _ => return Err(format!("unknown reset phase: {phase}")),
     }
     for (name, result) in results {
         if let Err(reason) = result {
-            let leftover = format!("{name} : {reason}");
+            let leftover = format!("{name}: {reason}");
             if !manifest.leftovers.contains(&leftover) {
                 manifest.leftovers.push(leftover);
             }

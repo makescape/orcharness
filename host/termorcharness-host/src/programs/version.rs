@@ -95,19 +95,16 @@ fn run(program: &Path, scratch: &Path, acp: bool) -> Result<String, String> {
         command.env(name, &home);
     }
     let ran = crate::maintenance::process::run(command, TIMEOUT, MAX_OUTPUT)
-        .map_err(|e| format!("{} ne démarre pas : {e}", program.display()))?;
+        .map_err(|e| format!("{} does not start: {e}", program.display()))?;
     let Some(status) = ran.status else {
         return Err(format!(
-            "{} --version : sans réponse après {} s",
+            "{} --version: no answer after {} s",
             program.display(),
             TIMEOUT.as_secs()
         ));
     };
     if !status.success() {
-        return Err(format!(
-            "{} --version a échoué ({status})",
-            program.display()
-        ));
+        return Err(format!("{} --version failed ({status})", program.display()));
     }
     Ok(ran.stdout.text())
 }
@@ -143,7 +140,7 @@ pub(crate) mod tests {
         assert_eq!(parse("opencode v2.2.6").as_deref(), Some("2.2.6"));
         assert_eq!(parse("1.0.0-beta.2").as_deref(), Some("1.0.0-beta.2"));
         assert_eq!(parse("tool, version (v3.4.5)").as_deref(), Some("3.4.5"));
-        assert_eq!(parse("aucune version ici 12"), None);
+        assert_eq!(parse("no version here 12"), None);
         assert_eq!(parse(""), None);
     }
 
@@ -233,12 +230,10 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let scratch = dir.path().join("scratch");
         let failing = fake(dir.path(), "panne", "echo 1.0.0; exit 3");
-        assert!(read(&failing, &scratch).unwrap_err().contains("a échoué"));
+        assert!(read(&failing, &scratch).unwrap_err().contains("failed"));
         let hanging = fake(dir.path(), "lent", "exec sleep 30");
         let started = Instant::now();
-        assert!(read(&hanging, &scratch)
-            .unwrap_err()
-            .contains("sans réponse"));
+        assert!(read(&hanging, &scratch).unwrap_err().contains("no answer"));
         assert!(started.elapsed() < Duration::from_secs(15));
         assert!(read(&dir.path().join("absent"), &scratch).is_err());
         // Fixed in place: read again, the failure was not kept.

@@ -31,7 +31,7 @@ fn copy_hashed(
     let (mut received, mut reported) = (0u64, 0u64);
     loop {
         if cancelled.load(Ordering::Relaxed) {
-            return Err("installation annulée".into());
+            return Err("installation cancelled".into());
         }
         let read = reader.read(&mut buffer).map_err(text)?;
         if read == 0 {
@@ -76,7 +76,7 @@ fn download(
     })?;
     if digest != package.sha256 {
         return Err(format!(
-            "archive de {} corrompue : somme de contrôle différente",
+            "archive of {} corrupted: checksum differs",
             package.name
         ));
     }
@@ -97,12 +97,12 @@ pub fn codex(
     on_progress: impl Fn(u64, Option<u64>),
 ) -> Result<PathBuf, String> {
     let release =
-        termorcharness_engine_codex::release().ok_or("pas de Codex officiel pour cette machine")?;
+        termorcharness_engine_codex::release().ok_or("no official Codex for this machine")?;
     let target = release.dir(data_dir);
     if target.join("codex-package.json").exists() {
         return Ok(target);
     }
-    let parent = target.parent().ok_or("dossier d'installation invalide")?;
+    let parent = target.parent().ok_or("invalid installation folder")?;
     let staging = parent.join(format!("{}.part", release.name));
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(text)?;
@@ -131,17 +131,12 @@ pub fn agent(
     let release = agent
         .setup
         .and_then(|setup| (setup.release)())
-        .ok_or_else(|| {
-            format!(
-                "pas de paquet officiel de {} pour cette machine",
-                agent.name
-            )
-        })?;
+        .ok_or_else(|| format!("no official package of {} for this machine", agent.name))?;
     let (target, program) = (release.dir(data_dir), release.program(data_dir));
     if program.is_file() {
         return Ok(program);
     }
-    let parent = target.parent().ok_or("dossier d'installation invalide")?;
+    let parent = target.parent().ok_or("invalid installation folder")?;
     std::fs::create_dir_all(parent).map_err(text)?;
     let staging = parent.join(format!("{}.part", release.name));
     let _ = std::fs::remove_dir_all(&staging);
@@ -203,7 +198,7 @@ mod tests {
             &AtomicBool::new(true),
             |_| {},
         );
-        assert_eq!(result.unwrap_err(), "installation annulée");
+        assert_eq!(result.unwrap_err(), "installation cancelled");
     }
 
     #[test]
@@ -232,7 +227,7 @@ mod tests {
     /// Downloads OpenCode's real package (about 90 MB) into `TERMORCHARNESS_INSTALL_TEST_DIR`,
     /// then runs it with the agent's environment: `--version` is the validated one.
     #[test]
-    #[ignore = "télécharge le paquet officiel d'OpenCode"]
+    #[ignore = "downloads the official OpenCode package"]
     fn the_official_package_of_opencode_installs_and_runs() {
         let dir = PathBuf::from(std::env::var_os("TERMORCHARNESS_INSTALL_TEST_DIR").unwrap());
         let agent = &termorcharness_engine_acp::opencode::OPENCODE;
@@ -252,7 +247,7 @@ mod tests {
 
     /// Downloads the real package (about 150 MB) into `TERMORCHARNESS_INSTALL_TEST_DIR`.
     #[test]
-    #[ignore = "télécharge le paquet officiel de Codex"]
+    #[ignore = "downloads the official Codex package"]
     fn the_official_package_installs_and_runs() {
         let dir = PathBuf::from(std::env::var_os("TERMORCHARNESS_INSTALL_TEST_DIR").unwrap());
         let target = codex(&dir, &AtomicBool::new(false), |_, _| {}).unwrap();
