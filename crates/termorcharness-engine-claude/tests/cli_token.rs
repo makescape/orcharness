@@ -558,3 +558,62 @@ fn without_the_fallback_or_without_scopes_no_scopes_are_passed() {
         assert_eq!(var(&env, "CLAUDE_CODE_OAUTH_TOKEN"), Some("fake-access-1"));
     }
 }
+
+/// 09/12/2026 (termorcharness#204): on the token alone Claude Code ran Sonnet 5.5 by
+/// default, the CLI on its own Max login Opus 5.5. The login's plan and tier go with the
+/// token, on both transports; a value that is not a plain word does not.
+#[test]
+fn the_token_carries_its_login_s_plan_and_tier_on_both_transports() {
+    for bridge in [false, true] {
+        let Some(mut setup) = Setup::new("fake-access-1", Duration::from_secs(3600), false) else {
+            return;
+        };
+        let at = now_ms() + 3_600_000;
+        std::fs::write(
+            home().join(".claude/.credentials.json"),
+            format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"fake-access-1","refreshToken":"{REFRESH}","expiresAt":{at},"subscriptionType":"max","rateLimitTier":"default_claude_max_20x"}}}}"#
+            ),
+        )
+        .unwrap();
+        let env = if bridge {
+            setup.config.mode = Mode::Termorcharness;
+            setup.config.sdk_bridge = Some(setup.config.program[0].clone().into());
+            let cwd = setup.dir.path().to_path_buf();
+            let output = setup
+                .config
+                .agent_command(&cwd, Duration::from_secs(10))
+                .unwrap()
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            std::fs::read_to_string(setup.claude_cli().join("engine-env")).unwrap()
+        } else {
+            setup.run().unwrap()
+        };
+        assert_eq!(
+            var(&env, "CLAUDE_CODE_SUBSCRIPTION_TYPE"),
+            Some("max"),
+            "bridge: {bridge}"
+        );
+        assert_eq!(
+            var(&env, "CLAUDE_CODE_RATE_LIMIT_TIER"),
+            Some("default_claude_max_20x"),
+            "bridge: {bridge}"
+        );
+    }
+    let Some(setup) = Setup::new("fake-access-1", Duration::from_secs(3600), false) else {
+        return;
+    };
+    let at = now_ms() + 3_600_000;
+    std::fs::write(
+        home().join(".claude/.credentials.json"),
+        format!(
+            r#"{{"claudeAiOauth":{{"accessToken":"fake-access-1","refreshToken":"{REFRESH}","expiresAt":{at},"subscriptionType":"max plan","rateLimitTier":""}}}}"#
+        ),
+    )
+    .unwrap();
+    let env = setup.run().unwrap();
+    assert_eq!(var(&env, "CLAUDE_CODE_SUBSCRIPTION_TYPE"), None);
+    assert_eq!(var(&env, "CLAUDE_CODE_RATE_LIMIT_TIER"), None);
+}

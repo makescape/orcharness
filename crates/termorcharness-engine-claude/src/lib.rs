@@ -333,6 +333,10 @@ pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 pub const CLI_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 /// The scopes of [`CLI_TOKEN_ENV`]'s login, space-separated, as Claude Code reads them.
 pub const CLI_SCOPES_ENV: &str = "CLAUDE_CODE_OAUTH_SCOPES";
+/// The plan of [`CLI_TOKEN_ENV`]'s login (`max`), as Claude Code reads it.
+pub const CLI_SUBSCRIPTION_ENV: &str = "CLAUDE_CODE_SUBSCRIPTION_TYPE";
+/// The rate-limit tier of [`CLI_TOKEN_ENV`]'s login, as Claude Code reads it.
+pub const CLI_RATE_LIMIT_TIER_ENV: &str = "CLAUDE_CODE_RATE_LIMIT_TIER";
 
 /// Bench binary only (feature `tbench`, `tools/bench/decisive/README.md`, G1): the Claude Code
 /// OAuth token the operator made with `claude setup-token` and handed to the benchmark,
@@ -650,6 +654,15 @@ impl ClaudeConfig {
             // not inventoried yet.
             if let Some(scopes) = login.scopes.filter(|_| self.refusal_fallback) {
                 command.env(CLI_SCOPES_ENV, scopes.join(" "));
+            }
+            // Without its plan, Claude Code 2.1.340 on a token alone runs Sonnet 5.5 as its
+            // default while the CLI on its own Max login, and the catalog this process
+            // lists, say Opus 5.5 (09/12/2026, termorcharness#204).
+            if let Some(plan) = login.subscription_type {
+                command.env(CLI_SUBSCRIPTION_ENV, plan);
+            }
+            if let Some(tier) = login.rate_limit_tier {
+                command.env(CLI_RATE_LIMIT_TIER_ENV, tier);
             }
         }
         Ok(command)
