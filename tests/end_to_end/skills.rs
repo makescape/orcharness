@@ -185,7 +185,7 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
     assert!(last["warnings"][0]["reason"]
         .as_str()
         .unwrap()
-        .contains("description manque"));
+        .contains("description is missing"));
     let context = task
         .project_context(termorcharness::harness::RulesFor::Codex)
         .unwrap();

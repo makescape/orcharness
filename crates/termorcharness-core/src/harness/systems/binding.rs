@@ -70,7 +70,7 @@ impl Harness {
             .is_some_and(|review| review.required)
         {
             return Err(HarnessError::System(
-                "Ce système exige la revue des missions, que ce harnais ne fournit plus.".into(),
+                "This system requires mission review, which this harness no longer provides.".into(),
             ));
         }
         for name in &manifest.requires {
@@ -78,7 +78,7 @@ impl Harness {
                 Flag::parse(name).map_err(|error| HarnessError::System(error.to_string()))?;
             if !self.config.flags.on(flag) {
                 return Err(HarnessError::System(format!(
-                    "Le système « {} » nécessite le flag {name}",
+                    "The system \"{}\" needs the flag {name}",
                     binding.id
                 )));
             }
@@ -107,12 +107,12 @@ impl Harness {
         {
             system.inherited_mode =
                 Some(serde_json::from_value(ceiling.clone()).map_err(|error| {
-                    HarnessError::System(format!("Plafond du travailleur invalide : {error}"))
+                    HarnessError::System(format!("Invalid worker ceiling: {error}"))
                 })?);
         } else if created["worker"].is_object() {
             system.inherited_mode = Some(
                 serde_json::from_value(created["permissionMode"].clone()).map_err(|error| {
-                    HarnessError::System(format!("Mode du travailleur invalide : {error}"))
+                    HarnessError::System(format!("Invalid worker mode: {error}"))
                 })?,
             );
         }
@@ -184,7 +184,7 @@ impl Harness {
         let events = self.journal.task_events(coordinator)?;
         if !events.iter().any(|event| event.kind == "task.created") {
             return Err(HarnessError::System(
-                "Le coordinateur de cette mission est introuvable".into(),
+                "The coordinator of this mission cannot be found".into(),
             ));
         }
         Ok(mode.narrowest(super::super::resume::journaled_mode(&events)))
@@ -211,7 +211,7 @@ impl Harness {
                 self.record_system_revoked(task, system)?;
             }
             return Err(HarnessError::System(format!(
-                "Le système « {} » a été révoqué",
+                "The system \"{}\" was revoked",
                 system.id
             )));
         }
@@ -225,7 +225,7 @@ fn journaled_binding(created: &Value) -> Result<Option<SystemBinding>, HarnessEr
         .or_else(|| created["worker"].get("system"))
         .map(|value| {
             serde_json::from_value(value.clone()).map_err(|error| {
-                HarnessError::System(format!("Liaison de système invalide : {error}"))
+                HarnessError::System(format!("Invalid system binding: {error}"))
             })
         })
         .transpose()

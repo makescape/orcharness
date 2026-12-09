@@ -21,17 +21,17 @@ impl Snapshot {
     /// are subject to the same no-follow rules as files inside the package.
     pub fn capture(path: &Path) -> Result<Self, String> {
         if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
-            return Err("Le chemin du système doit être absolu et sans parent (..)".into());
+            return Err("The system path must be absolute and without a parent (..)".into());
         }
         let root = path
             .ancestors()
             .last()
-            .ok_or("Chemin du système invalide")?;
+            .ok_or("Invalid system path")?;
         let relative = path
             .strip_prefix(root)
-            .map_err(|_| "Chemin du système invalide")?;
+            .map_err(|_| "Invalid system path")?;
         if relative.as_os_str().is_empty() {
-            return Err("Choisis un dossier de système sous la racine du volume".into());
+            return Err("Choose a system folder below the volume root".into());
         }
         let prefix = relative
             .components()
@@ -40,7 +40,7 @@ impl Snapshot {
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()
-            .ok_or("Chemin du système invalide")?
+            .ok_or("Invalid system path")?
             .join("/");
         let mut snapshot = Self {
             files: BTreeMap::new(),
@@ -74,8 +74,8 @@ impl Snapshot {
         let bytes = self
             .files
             .get(path)
-            .ok_or_else(|| format!("{path} est absent du système"))?;
-        std::str::from_utf8(bytes).map_err(|_| format!("{path} doit être en UTF-8"))
+            .ok_or_else(|| format!("{path} is missing from the system"))?;
+        std::str::from_utf8(bytes).map_err(|_| format!("{path} must be UTF-8"))
     }
 
     pub(in crate::harness) fn contains(&self, path: &str) -> bool {
@@ -85,7 +85,7 @@ impl Snapshot {
     fn walk(&mut self, root: &Path, prefix: &str, dir: &str, depth: usize) -> Result<(), String> {
         if depth > MAX_DEPTH {
             return Err(format!(
-                "{dir} : profondeur de dossier supérieure à {MAX_DEPTH}"
+                "{dir}: folder depth greater than {MAX_DEPTH}"
             ));
         }
         let source = if dir.is_empty() {
@@ -94,14 +94,14 @@ impl Snapshot {
             format!("{prefix}/{dir}")
         };
         let (entries, more) = list_beneath(root, &source, MAX_ENTRIES - self.entries)
-            .map_err(|error| format!("{source} : {error}"))?;
+            .map_err(|error| format!("{source}: {error}"))?;
         if more {
-            return Err(format!("Le système dépasse {MAX_ENTRIES} entrées"));
+            return Err(format!("The system exceeds {MAX_ENTRIES} entries"));
         }
         self.entries += entries.len();
         for entry in entries {
             if entry.name.contains(['\\', '\u{fffd}']) || entry.name.chars().any(char::is_control) {
-                return Err(format!("{source} : nom de fichier invalide"));
+                return Err(format!("{source}: invalid file name"));
             }
             let path = if dir.is_empty() {
                 entry.name
@@ -109,7 +109,7 @@ impl Snapshot {
                 format!("{dir}/{}", entry.name)
             };
             match entry.kind {
-                EntryKind::Link => return Err(format!("{path} est un lien")),
+                EntryKind::Link => return Err(format!("{path} is a link")),
                 EntryKind::Dir => self.walk(root, prefix, &path, depth + 1)?,
                 EntryKind::File => self.capture_file(root, prefix, path)?,
             }
@@ -119,14 +119,14 @@ impl Snapshot {
 
     fn capture_file(&mut self, root: &Path, prefix: &str, path: String) -> Result<(), String> {
         if self.files.len() == MAX_FILES {
-            return Err(format!("Le système dépasse {MAX_FILES} fichiers"));
+            return Err(format!("The system exceeds {MAX_FILES} files"));
         }
         let limit = MAX_FILE.min(MAX_BYTES - self.bytes);
         let (bytes, truncated) = read_package_file(root, &format!("{prefix}/{path}"), limit as u64)
-            .map_err(|error| format!("{path} : {error}"))?;
+            .map_err(|error| format!("{path}: {error}"))?;
         if truncated {
             return Err(format!(
-                "{path} : taille maximale du fichier ou du système dépassée"
+                "{path}: maximum file or system size exceeded"
             ));
         }
         self.bytes += bytes.len();
