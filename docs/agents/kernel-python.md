@@ -378,7 +378,9 @@ kernel's folder could not be read safely. On Linux and macOS it is on, with no f
 Since 04/12/2026 the kernel instructions (`engine.rs`, `INSTRUCTIONS` and the container's) say that Python refuses to
 convert an integer of more than 4300 digits between text and `int` (`int(text)`, `str(n)`, f-strings; the default of
 `sys.int_info.default_max_str_digits` since Python 3.11), and that every module of code meant for numbers of any size calls `sys.set_int_max_str_digits(0)` when it is
-imported, each function that reads, compares or prints numbers from text tested with a 5000-digit number. Earlier
+imported, each function that reads, compares or prints numbers from text tested with a 5000-digit number. Since
+09/12/2026 (DEV-TOAUTH-47) the rule opens with its condition (code that reads, compares or prints integers of any size
+from text) and ends with its reason, so a task that never parses numbers does not read it as a duty. Earlier
 wordings left the choice between raising the limit and avoiding the conversion: run 42 fixed three of the four cases,
 not the version comparison; in runs 43 and 44 the model lifted the limit in `shopkit/money.py` at most, never in
 `corelib.py` nor `rex.py`, and lost the other cases. Measured on the harness v2 bench

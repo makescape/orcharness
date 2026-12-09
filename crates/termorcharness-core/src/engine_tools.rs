@@ -24,7 +24,7 @@ pub const MAX_WORKERS: usize = 8;
 pub const MAX_WAIT_SECS: u64 = 600;
 
 /// Decision guidance applies to both read-only delegation and writing workers.
-pub(crate) const ORCHESTRATION_MATRIX: &str = "Choose the smallest justified orchestration: work solo while the diagnosis is open or edits overlap, and provide a reproducible diagnosis or tested fix. Delegate a precise independent question read-only and require a finding with a file, reproduction or test. Use isolated workers only for distinct write scopes, then integrate accepted checkpoints and test their combined candidate. A conflict, uncertain attempt or insufficient authority must remain on hold until resolved. State the observable signal, scope and expected evidence for each choice; do not claim independent scopes or successful checks without evidence.";
+pub(crate) const ORCHESTRATION_MATRIX: &str = "Choose the smallest justified orchestration: work solo while the diagnosis is open or edits overlap, and provide a reproducible diagnosis or tested fix. Delegate a precise independent question read-only and require a finding with a file, reproduction or test. Use isolated workers only for distinct write scopes, then integrate accepted checkpoints and test their combined candidate. A conflict, uncertain attempt or insufficient authority must remain on hold until resolved. Do not claim independent scopes or successful checks without evidence.";
 
 /// One tool of the engine: what `tools/list` (MCP) or `dynamicTools` (Codex) give it.
 #[derive(Debug, Clone, PartialEq, Eq)]

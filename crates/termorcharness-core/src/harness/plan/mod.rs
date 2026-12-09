@@ -20,7 +20,7 @@
 //! A plan an earlier version declared as automatic, with a combining node, or revised
 //! after its declaration is still read back, and never advanced again.
 #[cfg(test)]
-mod golden;
+pub(crate) mod golden;
 mod graph;
 mod replay;
 mod run;

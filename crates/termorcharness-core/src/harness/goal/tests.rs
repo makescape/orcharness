@@ -137,6 +137,15 @@ fn the_objective_cannot_close_its_own_tag() {
 }
 
 #[test]
+fn the_continuation_leaves_the_checks_to_the_harness() {
+    let goal = GoalState::fold(&[created(1, "g1")]).unwrap();
+    let prompt = prompts::continuation(&goal, goal.created_ms);
+    assert!(!prompt.contains("run the checks again"), "{prompt}");
+    assert!(prompt.contains("termorcharness.goal.complete(summary)"));
+    assert!(prompt.contains("termorcharness.goal.block(reason)"));
+}
+
+#[test]
 fn a_goal_message_is_read_and_others_are_left_alone() {
     assert_eq!(
         GoalMessage::parse("/goal Fix the parser\nwith tests"),
