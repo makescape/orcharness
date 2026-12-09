@@ -257,7 +257,7 @@ pub static CONTRACT: Contract = Contract::new(
 /// "method"}]}]`, no secret in it; other fields are ignored.
 pub fn parse_providers(bytes: &[u8]) -> Result<Vec<AuthProvider>, String> {
     serde_json::from_slice(bytes)
-        .map_err(|e| format!("liste des connexions d’OpenCode illisible : {e}"))
+        .map_err(|e| format!("OpenCode connection list unreadable: {e}"))
 }
 
 /// `models --standalone`: one `provider/model` per line, the providers it reaches. Not
@@ -494,7 +494,7 @@ mod tests {
         assert_eq!(parse_providers(b"[]").unwrap(), Vec::new());
         assert!(parse_providers(b"Error: no")
             .unwrap_err()
-            .contains("illisible"));
+            .contains("unreadable"));
         // The window gets `kind`, not OpenCode's `type`.
         let sent = serde_json::to_value(connection).unwrap();
         assert_eq!(sent["kind"], "credential");

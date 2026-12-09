@@ -107,7 +107,7 @@ impl Bridge {
     #[cfg(not(unix))]
     pub fn start(_: &Path, _: Capabilities, _: Sender<Incoming>) -> std::io::Result<Self> {
         Err(std::io::Error::other(
-            "les agents ACP ne sont pas encore pris en charge sous Windows",
+            "ACP agents are not supported on Windows yet",
         ))
     }
 

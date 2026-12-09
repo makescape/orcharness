@@ -99,11 +99,11 @@ pub fn loopback_confinable() -> bool {
 pub fn loopback_unsandboxable(agent: &str) -> String {
     let missing = termorcharness_sandbox::loopback_status()
         .err()
-        .unwrap_or("boucle locale du sandbox indisponible");
+        .unwrap_or("sandbox loopback unavailable");
     format!(
-        "{agent} ne tourne pas sous le sandbox du moteur ici : son serveur local demande une \
-         boucle locale confinée, refusée sur cette machine ({missing}). Pour l'utiliser ici, \
-         coupe le flag engine.sandbox (Réglages → Sandbox dit comment) : le kernel reste isolé."
+        "{agent} does not run under the engine sandbox here: its local server needs a \
+         confined loopback, refused on this machine ({missing}). To use it here, \
+         turn off the engine.sandbox flag (Config → Sandbox says how): the kernel stays isolated."
     )
 }
 
@@ -227,7 +227,7 @@ impl AcpConfig {
         let (program, leading) = self
             .program
             .split_first()
-            .ok_or_else(|| std::io::Error::other("programme de l’agent ACP vide"))?;
+            .ok_or_else(|| std::io::Error::other("empty ACP agent program"))?;
         let (mut command, sandbox_tmp) = match &self.sandbox {
             Some(sandbox) => {
                 if self.agent.loopback && !loopback_confinable() {
@@ -236,7 +236,7 @@ impl AcpConfig {
                     )));
                 }
                 let binary = termorcharness_sandbox::resolve_program(program).ok_or_else(|| {
-                    std::io::Error::other(format!("{} introuvable : {program:?}", self.agent.name))
+                    std::io::Error::other(format!("{} not found: {program:?}", self.agent.name))
                 })?;
                 let tmp = self.work_dir.join("tmp");
                 std::fs::create_dir_all(&tmp)?;

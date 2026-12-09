@@ -43,7 +43,7 @@ pub(crate) fn takes_images(
         return Ok(());
     }
     Err(EngineError(format!(
-        "{agent} ne prend pas d’image jointe à un message (son initialize n’annonce pas \
+        "{agent} takes no image attached to a message (its initialize does not announce \
          promptCapabilities.image)"
     )))
 }
@@ -234,7 +234,7 @@ impl AcpEngine {
         let reason = self.stopped.clone();
         self.process.as_mut().ok_or_else(|| {
             EngineError(format!(
-                "agent ACP arrêté : {}",
+                "ACP agent stopped: {}",
                 reason.as_deref().unwrap_or("?")
             ))
         })
@@ -256,7 +256,7 @@ impl AcpEngine {
         let cwd = self
             .cwd
             .clone()
-            .ok_or_else(|| EngineError("dossier de travail non défini (set_cwd)".into()))?;
+            .ok_or_else(|| EngineError("working folder not set (set_cwd)".into()))?;
         Ok(json!({ "cwd": cwd, "mcpServers": [self.bridge.server()] }))
     }
 
@@ -340,7 +340,7 @@ impl AcpEngine {
             .map_err(err)?;
         let id = answer["sessionId"]
             .as_str()
-            .ok_or_else(|| EngineError("session/new : sessionId absent".into()))?
+            .ok_or_else(|| EngineError("session/new: sessionId missing".into()))?
             .to_owned();
         Ok((id, answer))
     }
@@ -367,7 +367,7 @@ impl AcpEngine {
             ),
             ModelSlot::None => {
                 return Err(EngineError(format!(
-                    "{} ne propose pas de choix de modèle",
+                    "{} offers no model choice",
                     self.config.agent.name
                 )))
             }
@@ -529,13 +529,13 @@ impl Engine for AcpEngine {
     fn restore_session(&mut self, session: &str) -> Result<(), EngineError> {
         if self.session.is_some() {
             return Err(EngineError(format!(
-                "{} a déjà une session ouverte",
+                "{} already has an open session",
                 self.config.agent.name
             )));
         }
         if std::mem::replace(&mut self.load_tried, true) {
             return Err(EngineError(format!(
-                "{} : chargement de session déjà tenté pour cette tâche",
+                "{}: session load already tried for this task",
                 self.config.agent.name
             )));
         }
@@ -545,7 +545,7 @@ impl Engine for AcpEngine {
     /// The next turn opens a new session, the history coming with its message.
     fn reset_context(&mut self) -> Result<(), EngineError> {
         if self.waiting.is_some() {
-            return Err(EngineError("appel d'outil encore en attente".into()));
+            return Err(EngineError("tool call still pending".into()));
         }
         self.session = None;
         self.resumed = false;
@@ -574,7 +574,7 @@ impl Engine for AcpEngine {
         self.prompt_accepted = false;
         self.model_refused = false;
         if let Some(reason) = &self.stopped {
-            return Err(EngineError(format!("agent ACP arrêté : {reason}")));
+            return Err(EngineError(format!("ACP agent stopped: {reason}")));
         }
         self.steps.clear();
         self.open_session()?;
@@ -652,7 +652,7 @@ impl Engine for AcpEngine {
             let waiting = self
                 .waiting
                 .take()
-                .ok_or_else(|| EngineError("résultat d'outil sans appel en attente".into()))?;
+                .ok_or_else(|| EngineError("tool result without a pending call".into()))?;
             // A card or a sub-agent can take minutes: the limit is on the agent's own time.
             self.last_activity = None;
             self.deadline = Some(Instant::now() + self.turn_timeout);
@@ -691,7 +691,7 @@ impl Engine for AcpEngine {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 let reason = format!(
-                    "tour de {} de plus de {} s : interrompu",
+                    "{} turn longer than {} s: interrupted",
                     self.config.agent.name,
                     self.turn_timeout.as_secs()
                 );

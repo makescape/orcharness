@@ -21,7 +21,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<AcpEngine> {
 /// [`scripted`], with more settings of the fake agent (`FAKE_…`).
 fn scripted_with(dir: &std::path::Path, mode: &str, env: &[(&str, &str)]) -> Option<AcpEngine> {
     let Some(python) = termorcharness_kernel::find_python() else {
-        termorcharness_sandbox::testing::skip("Python indisponible pour le transport scripté");
+        termorcharness_sandbox::testing::skip("Python unavailable for the scripted transport");
         return None;
     };
     let mut command = Command::new(python);
@@ -192,7 +192,7 @@ fn an_agent_that_does_not_take_images_refuses_them_before_anything_is_sent() {
     let error = engine.attach_images(vec![image]).unwrap_err();
     assert_eq!(
         error.0,
-        "Scripted ne prend pas d’image jointe à un message (son initialize n’annonce pas \
+        "Scripted takes no image attached to a message (its initialize does not announce \
          promptCapabilities.image)"
     );
     engine.attach_images(Vec::new()).unwrap();
