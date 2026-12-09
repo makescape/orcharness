@@ -50,13 +50,13 @@ fn only_a_recent_cpython_outside_any_venv_bases_an_environment() {
 #[test]
 fn the_lock_pins_every_file_and_holds_what_the_model_is_told() {
     for line in LOCK.lines().filter(|l| l.contains("==")) {
-        assert!(line.trim_end().ends_with('\\'), "sans empreinte : {line}");
+        assert!(line.trim_end().ends_with('\\'), "no hash: {line}");
     }
     for requirement in PACKAGES {
         assert!(
             LOCK.lines()
                 .any(|l| l.starts_with(&format!("{}==", requirement.dist))),
-            "{} absent du verrou",
+            "{} missing from the lock",
             requirement.dist
         );
     }
@@ -65,14 +65,14 @@ fn the_lock_pins_every_file_and_holds_what_the_model_is_told() {
 /// A Python that may base an environment, or why this test cannot run here.
 fn base_python() -> Option<PathBuf> {
     let Some(python) = crate::locate_python() else {
-        skip("aucun Python 3 ici");
+        skip("no Python 3 here");
         return None;
     };
     let python = python.into_path();
     match probe(&python).and_then(|p| check_base(&p)) {
         Ok(()) => Some(python),
         Err(error) => {
-            skip(format_args!("{} : {error}", python.display()));
+            skip(format_args!("{}: {error}", python.display()));
             None
         }
     }
@@ -123,11 +123,11 @@ fn an_environment_is_made_whole_from_checked_wheels_then_found_again() {
         find(&data, &probe, recipe.lock),
         Lookup::Ready(Box::new(env.clone()))
     );
-    assert_eq!(find(&data, &probe, "autre==1\n"), Lookup::Absent);
+    assert_eq!(find(&data, &probe, "other==1\n"), Lookup::Absent);
     let bin = env.python.parent().unwrap();
     for entry in std::fs::read_dir(bin).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().to_lowercase();
-        assert!(name.starts_with("python"), "{name} reste dans bin");
+        assert!(name.starts_with("python"), "{name} stays in bin");
     }
     assert!(crate::python::in_environment(&env.python));
     let output = Command::new(&env.python)
@@ -152,7 +152,7 @@ fn an_environment_is_made_whole_from_checked_wheels_then_found_again() {
 fn prepared(data: &Path, python: &Path, recipe: &Recipe) -> Option<Prepared> {
     match prepare(data, python, recipe) {
         Err(EnvError::Venv(error)) => {
-            skip(format_args!("venv indisponible : {error}"));
+            skip(format_args!("venv unavailable: {error}"));
             None
         }
         other => Some(other.unwrap()),
@@ -204,9 +204,9 @@ fn an_altered_environment_is_seen_set_aside_and_made_again() {
     match find(&data, &probe, recipe.lock) {
         Lookup::Altered { dir, reason } => {
             assert_eq!(dir, env.dir);
-            assert!(reason.contains("contenu changé"), "{reason}");
+            assert!(reason.contains("content changed"), "{reason}");
         }
-        other => panic!("modifié mais pris : {other:?}"),
+        other => panic!("modified but taken: {other:?}"),
     }
     // Shown as recorded, without the digest: only `find` lets a kernel take it.
     assert_eq!(
@@ -215,7 +215,7 @@ fn an_altered_environment_is_seen_set_aside_and_made_again() {
     );
     let again = prepare(&data, &python, &recipe).unwrap();
     assert!(again.installed);
-    assert!(again.replaced.unwrap().contains("contenu changé"));
+    assert!(again.replaced.unwrap().contains("content changed"));
     assert!(!intruder.exists());
     assert_eq!(
         find(&data, &probe, recipe.lock),
@@ -236,7 +236,7 @@ fn an_altered_environment_is_seen_set_aside_and_made_again() {
     .unwrap();
     assert!(matches!(
         find(&data, &probe, recipe.lock),
-        Lookup::Altered { reason, .. } if reason.contains("avant le contrôle")
+        Lookup::Altered { reason, .. } if reason.contains("before the integrity check")
     ));
     assert_eq!(recorded(&data, &probe, recipe.lock), None);
     remove(&again.env.dir).unwrap();
@@ -266,7 +266,7 @@ fn a_writable_root_after_a_font_refresh_is_rebuilt() {
     );
     assert!(
         matches!(find(&data, &probe, recipe.lock), Lookup::Altered { reason, .. }
-        if reason.contains("inscriptible"))
+        if reason.contains("writable"))
     );
     let rebuilt = prepare(&data, &python, &recipe).unwrap();
     assert!(rebuilt.installed);
@@ -363,9 +363,9 @@ fn a_wheel_that_does_not_match_the_lock_leaves_nothing_behind() {
         &wheels,
     );
     match prepare(&data, &python, &recipe) {
-        Err(EnvError::Venv(error)) => return skip(format_args!("venv indisponible : {error}")),
+        Err(EnvError::Venv(error)) => return skip(format_args!("venv unavailable: {error}")),
         Err(EnvError::Install(error)) => assert!(error.contains("hash"), "{error}"),
-        other => panic!("installé malgré une empreinte fausse : {other:?}"),
+        other => panic!("installed despite a wrong hash: {other:?}"),
     }
     assert_eq!(left_in(&root(&data)), [".install.lock"]);
     assert_eq!(
@@ -377,7 +377,7 @@ fn a_wheel_that_does_not_match_the_lock_leaves_nothing_behind() {
 /// The real installation, from pypi.org (network, ~1 min): run by hand,
 /// `cargo test -p termorcharness-kernel the_real_lock -- --ignored --nocapture`.
 #[test]
-#[ignore = "réseau : télécharge les paquets du verrou depuis pypi.org"]
+#[ignore = "network: downloads the lock's packages from pypi.org"]
 fn the_real_lock_installs_from_pypi_and_imports() {
     let Some(python) = base_python() else {
         return;
@@ -385,7 +385,7 @@ fn the_real_lock_installs_from_pypi_and_imports() {
     let dir = tempfile::tempdir().unwrap();
     let prepared = prepare(dir.path(), &python, &Recipe::standard()).unwrap();
     eprintln!(
-        "{} en {:?} : {}",
+        "{} in {:?}: {}",
         prepared.env.dir.display(),
         prepared.duration,
         prepared.env.packages_phrase()

@@ -91,8 +91,8 @@ impl Kernel {
             #[cfg(target_os = "linux")]
             Err(KernelError::Spawn(error)) if setup.cgroup.is_some() => {
                 setup = setup.without_cgroup(format!(
-                    "cgroup v2 : le kernel n'a pas pu y entrer ({error}) : plafonds tenus par \
-                     échantillonnage"
+                    "cgroup v2: the kernel could not enter it ({error}): caps held by \
+                     sampling"
                 ));
                 Self::launch(config, &setup)?
             }
@@ -205,26 +205,24 @@ impl Kernel {
             Ok(Event::Frame(other)) => {
                 kernel.kill();
                 Err(KernelError::Handshake(format!(
-                    "trame inattendue {other:?}"
+                    "unexpected frame {other:?}"
                 )))
             }
             Ok(Event::Closed(reason)) => {
                 kernel.kill();
                 Err(KernelError::Handshake(format!(
                     "{} {}",
-                    reason.unwrap_or_else(|| "canal fermé".into()),
+                    reason.unwrap_or_else(|| "channel closed".into()),
                     kernel.stderr()
                 )))
             }
             Ok(Event::Limit { .. }) => {
                 kernel.kill();
-                Err(KernelError::Handshake(
-                    "plafond dépassé au démarrage".into(),
-                ))
+                Err(KernelError::Handshake("cap exceeded at start".into()))
             }
             Err(_) => {
                 kernel.kill();
-                Err(KernelError::Handshake("délai de démarrage dépassé".into()))
+                Err(KernelError::Handshake("start timed out".into()))
             }
         }
     }
@@ -238,7 +236,7 @@ impl Kernel {
         let python = match (&config.python_env, config.sandboxed) {
             (Some(env), false) => env.own_python().map_err(|error| {
                 KernelError::Spawn(std::io::Error::other(format!(
-                    "environnement Python de la tâche : {error}"
+                    "the task's Python environment: {error}"
                 )))
             })?,
             _ => config.python.clone(),
@@ -294,7 +292,7 @@ impl Kernel {
         let mut command = if confined_in_container {
             if !config.read_only {
                 return Err(KernelError::Sandbox(SandboxError::Unsupported(
-                    "kernel confiné dans le conteneur : lecture seule exigée",
+                    "kernel confined in the container: read-only required",
                 )));
             }
             sandbox::container_read_only_command(&python, &arguments, &profile)?

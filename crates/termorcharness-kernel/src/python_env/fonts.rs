@@ -112,7 +112,7 @@ fn make(python: &Path, work: &Path, timeout: Duration) -> Result<PathBuf, String
     let name = said
         .cache
         .file_name()
-        .ok_or("cache sans nom")?
+        .ok_or("cache without a name")?
         .to_string_lossy()
         .into_owned();
     let dirs = said
