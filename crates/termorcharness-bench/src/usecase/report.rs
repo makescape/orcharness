@@ -262,6 +262,7 @@ pub fn bench_record(reports: &[RunReport], meta: Value) -> Value {
                 "models": m.models,
                 "safetyStops": m.safety_stops,
                 "refusals": m.refusals,
+                "problems": m.problems,
                 "taskId": r.task_id,
                 "runDir": r.run_dir,
             })

@@ -212,7 +212,8 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
     // Only the kernel differs: theirs is read-only (DEV-ESC-101), and has neither background
     // commands nor web access, so no paragraph about `termorcharness.run` (`kernel.jobs`) or about
     // `termorcharness.fetch` and `termorcharness.web_search` (`web.access`), nor about the git
-    // commands a writable kernel would expect to work.
+    // commands a writable kernel would expect to work, nor about `termorcharness.report`, which
+    // a sub-agent puts in its report instead.
     let jobs = context
         .split("\n\n")
         .find(|paragraph| paragraph.starts_with("Run builds, test suites"));
@@ -245,6 +246,12 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
         .expect("the task's own kernel has web access")
         .to_owned();
     let shown = shown.replacen(&format!("{web}\n\n"), "", 1);
+    let report = shown
+        .split("\n\n")
+        .find(|paragraph| paragraph.contains("`termorcharness.report(kind, detail)`"))
+        .expect("the task's own kernel may report a problem")
+        .to_owned();
+    let shown = shown.replacen(&format!("{report}\n\n"), "", 1);
     assert_ne!(shown, context);
     assert_eq!(
         heard,

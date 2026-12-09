@@ -27,6 +27,12 @@ const NO_MCP: &str = "this task has no MCP server (harness option --mcp)";
 /// The engine cuts again for the model; this only bounds memory.
 const ENGINE_OUTPUT_LIMIT: usize = 256 * 1024;
 
+/// A reported problem's `kind`: one word an operator or the bench groups by.
+const REPORT_KIND_CHARS: usize = 32;
+/// What `problem.reported` keeps of its `detail`: room for a path, the error line and why
+/// it matters, as much as a goal claim keeps of its summary.
+const REPORT_DETAIL_CHARS: usize = 2000;
+
 pub(super) struct TurnHandler<'a> {
     pub host_command: bool,
     pub harness: &'a Harness,
@@ -247,6 +253,42 @@ impl TurnHandler<'_> {
         Ok(Value::Null.into())
     }
 
+    /// `termorcharness.report(kind, detail)`: an environment problem the model hit, kept
+    /// for the operator as `problem.reported`. Masked whole, then cut, so no cut leaves part
+    /// of a secret legible. Nothing is notified and the cell goes on.
+    fn report(&mut self, params: &Value) -> Result<Reply, String> {
+        let kind = params["kind"]
+            .as_str()
+            .map(str::trim)
+            .filter(|kind| {
+                (1..=REPORT_KIND_CHARS).contains(&kind.len())
+                    && kind
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+            .ok_or(format!(
+                "kind must be one short word (letters, digits, - or _, at most {REPORT_KIND_CHARS} characters), such as file, credential or tool"
+            ))?;
+        let detail = params["detail"]
+            .as_str()
+            .map(str::trim)
+            .filter(|detail| !detail.is_empty())
+            .ok_or("detail must say what failed")?;
+        let mask = |text: &str| super::messages::masked_message(text, self.secrets.values());
+        let detail = mask(detail);
+        let detail = match detail.char_indices().nth(REPORT_DETAIL_CHARS) {
+            Some((end, _)) => format!("{}…", &detail[..end]),
+            None => detail,
+        };
+        if !self.record(
+            "problem.reported",
+            json!({"kind": mask(kind), "detail": detail}),
+        ) {
+            return Err("journal unavailable: problem not recorded".into());
+        }
+        Ok(Value::Null.into())
+    }
+
     /// The refusal of an `fs.write` beneath a held git place, compared as the policy
     /// compares its protected paths (case and Unicode aliases included). Checked when
     /// the write is authorized and again when it runs.
@@ -266,6 +308,7 @@ impl TurnHandler<'_> {
     ) -> Result<Reply, String> {
         match method {
             "chat.say" => self.say(params),
+            "problem.report" => self.report(params),
             "env.info" => Ok(json!({
                 "taskId": self.task_id, "turn": self.turn,
                 "worktree": self.worktree, "sandbox": sandbox::backend(),

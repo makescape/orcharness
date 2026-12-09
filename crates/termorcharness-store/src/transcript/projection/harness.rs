@@ -62,6 +62,7 @@ impl Turn {
                 emit.notice(goal_status(p)),
             ],
             "goal.status" => vec![emit.notice(goal_status(p))],
+            "problem.reported" => vec![emit.notice(format!("Problème d’environnement signalé par le modèle ({}) : {}", str_of(p, "kind"), str_of(p, "detail")))],
             "kernel.job_finished" => vec![emit.notice(format!("Commande {} terminée ({})", str_of(p, "id"), match p["status"].as_str() {
                 Some("succeeded") => "succès", Some("timed_out") => "délai dépassé", Some("interrupted") => "interruption", Some("cpu_limit") => "temps CPU dépassé", Some("memory_limit") => "mémoire dépassée", _ => "échec",
             }))],

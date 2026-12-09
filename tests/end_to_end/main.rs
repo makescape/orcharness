@@ -21,6 +21,7 @@ mod modes_agents;
 mod permissions;
 #[cfg(feature = "orchestration")]
 mod plans;
+mod problem_report;
 mod publish_rebase;
 mod python_env;
 mod refusals;
