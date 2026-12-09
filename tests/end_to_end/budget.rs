@@ -101,7 +101,7 @@ fn a_turn_over_its_budget_stops_after_its_checkpoint() {
     assert!(at("checkpoint.created") < at("turn.failed"));
     let failed = last(&events, "turn.failed");
     assert_eq!(failed["reason"], "budget");
-    assert!(failed["error"].as_str().unwrap().contains("1200 jetons"));
+    assert!(failed["error"].as_str().unwrap().contains("1200 tokens"));
     // Each report is journaled with the total so far, even as the turn fails.
     let spent = last(&events, "budget.usage");
     assert_eq!(

@@ -577,7 +577,7 @@ fn a_sub_agent_whose_own_rules_file_does_not_read_is_refused_with_its_error() {
         refused.payload["output"]
             .as_str()
             .unwrap()
-            .contains("illisibles"),
+            .contains("unreadable user rules"),
         "{refused:?}"
     );
     assert!(!events.iter().any(|e| e.kind == "agent.started"));

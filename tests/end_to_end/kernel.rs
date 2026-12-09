@@ -1281,7 +1281,7 @@ fn a_kernel_is_granted_nothing_around_the_data_nor_an_account_folder_in_it() {
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("hors des dossiers de cette session"),
+        error.contains("outside this session's folders"),
         "{error}"
     );
     assert!(harness
@@ -1420,7 +1420,7 @@ fn a_worktree_to_come_is_judged_where_it_will_be() {
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("hors des dossiers de cette session"),
+        error.contains("outside this session's folders"),
         "{error}"
     );
     assert!(harness
@@ -1449,7 +1449,7 @@ fn an_account_folder_is_never_a_task_folder_even_unconfined() {
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("hors des dossiers de cette session"),
+        error.contains("outside this session's folders"),
         "{error}"
     );
     assert!(harness
@@ -1501,7 +1501,7 @@ fn a_run_repository_is_a_git_dir_place_never_a_task_folder() {
             .map(drop)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("jamais le dossier"), "{error}");
+        assert!(error.contains("never a task's folder"), "{error}");
         assert!(harness.journal().task_events(id).unwrap().is_empty());
     }
 }
@@ -1546,7 +1546,7 @@ fn only_a_case_repository_git_dir_is_accepted_under_runs() {
     for shape in ["runs", "runs/case-1", "runs/case-1/other/.git"] {
         let (_dir, _, result) = try_git_dir(shape);
         let error = result.expect_err(shape);
-        assert!(error.contains("jamais le dossier"), "{shape}: {error}");
+        assert!(error.contains("never a task's folder"), "{shape}: {error}");
     }
     let (_dir, git_dir, result) = try_git_dir("runs/case-1/repo/.git");
     let common = result.unwrap();
@@ -1571,7 +1571,7 @@ fn an_account_folder_is_never_a_task_git_dir() {
         .map(drop)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("jamais le dossier"), "{error}");
+    assert!(error.contains("never a task's folder"), "{error}");
     assert!(harness
         .journal()
         .task_events("account-git")
@@ -1600,7 +1600,7 @@ fn a_runs_link_to_an_account_folder_is_refused() {
         .map(drop)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("jamais le dossier"), "{error}");
+    assert!(error.contains("never a task's folder"), "{error}");
     assert!(harness
         .journal()
         .task_events("linked-run")
@@ -1667,7 +1667,7 @@ fn a_projectless_fork_is_refused_before_its_export() {
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("hors des dossiers de cette session"),
+        error.contains("outside this session's folders"),
         "{error}"
     );
     assert!(!data.join("sessions/solo-2").exists());
@@ -1703,7 +1703,7 @@ fn a_projectless_fork_whose_own_history_leads_elsewhere_is_refused_before_its_ex
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("hors des dossiers de cette session"),
+        error.contains("outside this session's folders"),
         "{error}"
     );
     assert!(!dest.exists());
