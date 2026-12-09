@@ -13,6 +13,12 @@ On Windows `termorcharnessd` has no socket: a window starts `termorcharnessd --s
 
 A folder under `C:SERS` is outside the sandbox's reach: neither git nor Node can `stat` `C:SERS`, whose DACL only administrators can change. Granting access to profile parents is therefore useless (measured: git then fails on `C:/Users`, and writing a DACL on `C:\Users\kev` takes 3 minutes because `SetNamedSecurityInfoW` traverses the whole tree). `parents()` excludes them on purpose. `set_home` sets `GIT_DISCOVERY_ACROSS_FILESYSTEM=1`, which suffices for `git status` and read commands. `git init` and Node (`EPERM` on `lstat`) remain blocked in the sandbox: these uses require Full access.
 
+The user's home stays hidden from a sandboxed kernel on Windows and macOS (09/12/2026, issue #179): only Linux lets it
+read the home but for the secret stores ([Linux](linux.md#the-users-home)). An AppContainer has no deny rule to take
+the secret stores back out of a granted profile, and its profile is under `C:\Users`, out of git's reach anyway; Seatbelt
+has deny rules, but no Mac ran it with a readable home. The kernel sentence keeps saying that the sandbox hides the home
+on both (`PermissionMode::kernel_note`).
+
 ### Measured on Windows 11 (build 26300) on 30/11/2026
 
 - **Deny entries do not protect a path.** In an AppContainer, a deny ACE on a capability SID, or on `ALL APPLICATION PACKAGES`, is ignored: with the former `deny` of `appcontainer/acl.rs`, a kernel appended to a protected `Cargo.lock`, rewrote a file under `.github` and wrote a read-only skill folder as if the entry were absent. Fixed the same day by the protected DACL described above; `paths_denied_to_writes_stay_read_only_for_the_child_only` now probes rewrite, delete, rename, replace and nested delete with .NET calls, and ordinary files of the same folder stay writable, renamable and deletable. PowerShell's `Remove-Item` and `Rename-Item` fail in the container whatever the DACL says: never use them as probes. Not verified: a path protected by a build that still set deny entries is cleaned at the next launch (the rewrite drops every entry of the capability), and the cost of the first rewrite on a large worktree, which Windows spreads over the tree once.
