@@ -106,30 +106,40 @@ pub(crate) fn opening(data: &Path) -> Result<Option<std::fs::File>, String> {
     Ok(Some(file))
 }
 
-fn refuse_other_processes(data: &Path) -> Result<(), String> {
+/// The host lock files beside `data` (`<data>.reset-host-<pid>.lock`, `gate::Machine::attach`)
+/// other than this process's own, with their pid.
+fn other_host_locks(data: &Path) -> Result<Vec<(String, std::fs::DirEntry)>, String> {
     let prefix = format!(
         "{}.reset-host-",
         data.file_name()
             .ok_or("dossier invalide")?
             .to_string_lossy()
     );
-    let own = format!("{}.lock", std::process::id());
-    let mut others = Vec::new();
+    let own = std::process::id().to_string();
+    let mut locks = Vec::new();
     for entry in
         std::fs::read_dir(data.parent().ok_or("dossier sans parent")?).map_err(|e| e.to_string())?
     {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
-        let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) else {
+        let Some(pid) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(&prefix))
+            .and_then(|rest| rest.strip_suffix(".lock"))
+        else {
             continue;
         };
-        if suffix == own
-            || !suffix
-                .strip_suffix(".lock")
-                .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
-        {
+        if pid == own || pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
+        locks.push((pid.to_owned(), entry));
+    }
+    Ok(locks)
+}
+
+fn refuse_other_processes(data: &Path) -> Result<(), String> {
+    let mut others = Vec::new();
+    for (pid, entry) in other_host_locks(data)? {
         if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
             return Err("verrou d’hôte invalide : réinitialisation refusée".into());
         }
@@ -138,7 +148,7 @@ fn refuse_other_processes(data: &Path) -> Result<(), String> {
             .open(entry.path())
             .map_err(|e| e.to_string())?;
         if file.try_lock().is_err() {
-            others.push(suffix.to_owned());
+            others.push(format!("{pid}.lock"));
         }
     }
     if !others.is_empty() {
@@ -146,6 +156,39 @@ fn refuse_other_processes(data: &Path) -> Result<(), String> {
         return Err(format!("réinitialisation refusée : {} autre(s) processus termorcharness utilisent ce dossier ({}) ; ferme-les puis réessaie", others.len(), others.join(", ")));
     }
     Ok(())
+}
+
+/// Removes the host lock files of processes that are gone. Every host start writes its own
+/// and nothing removed it when the process ended: 60 had piled up beside termorcli's data
+/// folder on 09/12/2026. A file goes only when no process holds its lock and its pid names
+/// no running process, so a host that created its file and has not locked it yet keeps it.
+/// Housekeeping only: a listing or a file that fails is left as it was, never a reason to
+/// refuse the start.
+#[cfg(unix)]
+pub(crate) fn remove_stale_host_locks(data: &Path) {
+    let Ok(locks) = other_host_locks(data) else {
+        return;
+    };
+    for (pid, entry) in locks {
+        let Ok(pid) = pid.parse::<libc::pid_t>() else {
+            continue;
+        };
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let Ok(file) = std::fs::OpenOptions::new().write(true).open(entry.path()) else {
+            continue;
+        };
+        if file.try_lock().is_err() {
+            continue;
+        }
+        // SAFETY: signal 0 sends nothing, it only asks whether the process exists.
+        let gone = unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if gone {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 pub(crate) fn canonical_original(data: &Path) -> Result<PathBuf, String> {

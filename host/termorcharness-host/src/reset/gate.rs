@@ -154,6 +154,8 @@ impl Machine {
             };
             file.try_lock().map_err(|e| e.to_string())?;
             *held = Some(file);
+            #[cfg(unix)]
+            super::remove_stale_host_locks(data);
         }
         Ok(())
     }
