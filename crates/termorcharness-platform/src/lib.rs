@@ -92,7 +92,7 @@ pub fn directory_identity(path: &Path) -> io::Result<String> {
 /// anything else could start a program of its choice.
 pub fn open_https(url: &str) -> Result<(), String> {
     if !url.starts_with("https://") {
-        return Err(format!("lien de connexion refusé : {url}"));
+        return Err(format!("login link refused: {url}"));
     }
     let mut command = if cfg!(windows) {
         let mut command = std::process::Command::new("rundll32");

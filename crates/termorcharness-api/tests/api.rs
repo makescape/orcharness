@@ -252,12 +252,12 @@ async fn the_socket_is_replaced_only_when_stale_and_removed_on_shutdown() {
     api.stop().await;
 
     // Anything else at that path is never deleted.
-    std::fs::write(&socket, "à garder").unwrap();
+    std::fs::write(&socket, "keep me").unwrap();
     assert!(matches!(
         bind(dir.path(), None),
         Err(ApiError::NotASocket(_))
     ));
-    assert_eq!(std::fs::read_to_string(&socket).unwrap(), "à garder");
+    assert_eq!(std::fs::read_to_string(&socket).unwrap(), "keep me");
     std::fs::remove_file(&socket).unwrap();
 
     let long = dir.path().join("x".repeat(120));

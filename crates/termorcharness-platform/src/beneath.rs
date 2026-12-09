@@ -70,7 +70,7 @@ fn open_at(
     if !valid_name(name) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("nom de fichier refusé sous Windows : {name:?}"),
+            format!("file name refused on Windows: {name:?}"),
         ));
     }
     let mut text: Vec<u16> = OsStr::new(name).encode_wide().collect();

@@ -18,9 +18,9 @@ use std::time::Instant;
 pub enum SearchError {
     #[error(transparent)]
     Request(#[from] RequestError),
-    #[error("git : {0}")]
+    #[error("git: {0}")]
     Git(#[from] termorcharness_git::GitError),
-    #[error("worktree : {0}")]
+    #[error("worktree: {0}")]
     Io(#[from] std::io::Error),
 }
 

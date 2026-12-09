@@ -48,18 +48,16 @@ pub const MAX_WAIT: Duration = Duration::from_secs(30);
 pub enum ApiError {
     #[error(transparent)]
     Journal(#[from] JournalError),
-    #[error("socket de l'API : {0}")]
+    #[error("API socket: {0}")]
     Io(#[from] std::io::Error),
-    #[error(
-        "chemin du socket trop long ({0} octets, 103 au plus) : choisis un --socket plus court"
-    )]
+    #[error("socket path too long ({0} bytes, 103 at most): choose a shorter --socket")]
     PathTooLong(usize),
-    #[error("une API écoute déjà sur {0}")]
+    #[error("an API already listens on {0}")]
     AlreadyRunning(PathBuf),
-    #[error("{0} existe et n'est pas un socket : rien n'est supprimé")]
+    #[error("{0} exists and is not a socket: nothing is deleted")]
     NotASocket(PathBuf),
-    #[error("requête HTTP : {0}")]
+    #[error("HTTP request: {0}")]
     Http(#[from] hyper::Error),
-    #[error("réponse de l'API : {0}")]
+    #[error("API answer: {0}")]
     Response(String),
 }

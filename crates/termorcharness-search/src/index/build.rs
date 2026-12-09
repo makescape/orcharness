@@ -14,13 +14,13 @@ const BATCH: usize = 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
-    #[error("git : {0}")]
+    #[error("git: {0}")]
     Git(#[from] GitError),
     #[error(transparent)]
     Format(#[from] FormatError),
-    #[error("plus de {0} octets de texte : pas d'index")]
+    #[error("more than {0} bytes of text: no index")]
     TooLarge(u64),
-    #[error("construction annulée (tâche fermée)")]
+    #[error("build cancelled (task closed)")]
     Cancelled,
 }
 
