@@ -24,6 +24,7 @@ import math
 import os
 import pickle
 import queue
+import re
 import signal
 import struct
 import subprocess
@@ -845,10 +846,11 @@ class McpCatalog:
         return name in self._names()
 
     def search(self, query="", server=None, limit=MCP_SEARCH_LIMIT, offset=0):
-        """The tools whose name or description holds words of `query` (case ignored),
-        best first, then by server and name; an exact path (`tools.gh.search_issues` or
-        `gh.search_issues`) gives that tool alone, and an empty query every tool.
-        `server` keeps one server's. An McpSearch of at most `limit` (1 to
+        """The tools that match words of `query`, ranked as OpenCode's code mode does
+        (`_mcp_rank`), else those holding a word as a substring; an exact path
+        (`tools.gh.search_issues` or `gh.search_issues`) gives that tool alone, and an
+        empty query every tool. `server` keeps one server's, and lists all of them when
+        nothing of it matches. An McpSearch of at most `limit` (1 to
         MCP_SEARCH_MAX) {path, server, name, description, inputSchema} items from
         `offset`, with `remaining` and `next` ({"offset": n} or None) as OpenCode's.
         Reads the servers' listings: it calls no tool and asks no approval."""
@@ -858,7 +860,7 @@ class McpCatalog:
             raise HostError("offset must be an integer from 0")
         params = {} if server is None else {"server": str(server)}
         listing = self._host._mcp_call("mcp.tools", **params)
-        return McpSearch(listing, str(query or ""), limit, offset)
+        return McpSearch(listing, str(query or ""), limit, offset, scoped=server is not None)
 
     def __repr__(self):
         tools, errors = _mcp_entries(self._host._mcp_call("mcp.tools"))
@@ -1009,24 +1011,20 @@ class McpSearch(list):
     ({"offset": n} or None), `unavailable` {server: error} for the servers out of
     reach. Prints one quoted line per match and its schema, MCP_PRINT_BYTES in all."""
 
-    def __init__(self, listing, query, limit, offset):
+    def __init__(self, listing, query, limit, offset, scoped=False):
         tools, self.unavailable = _mcp_entries(listing)
+        self.unmatched = False
         exact = _mcp_exact(query)
         found = [(server, tool) for server, tool in tools
                  if exact is not None and (server, tool.get("name")) == exact]
         if found:
             ranked = found[:1]
         else:
-            terms = [term for term in query.lower().split() if term]
-            scored = []
-            for server, tool in tools:
-                name = str(tool.get("name") or "").lower()
-                text = str(tool.get("description") or "").lower()
-                score = sum(2 if term in name else 1 if term in text else 0 for term in terms)
-                if score or not terms:
-                    scored.append((-score, server, name, tool))
-            scored.sort(key=lambda item: item[:3])
-            ranked = [(server, tool) for _, server, _, tool in scored]
+            ranked = _mcp_rank(tools, query) or _mcp_substring(tools, query)
+            if not ranked and scoped and tools:
+                # One server's tools are few: show them all rather than nothing.
+                self.unmatched = True
+                ranked = sorted(tools, key=lambda item: (item[0], str(item[1].get("name"))))
         page = ranked[offset:offset + limit]
         self.remaining = max(0, len(ranked) - offset - len(page))
         self.next = {"offset": offset + len(page)} if self.remaining else None
@@ -1039,6 +1037,8 @@ class McpSearch(list):
             lines.append(f"{t['path']}: {_mcp_quoted(t.get('description'), MCP_SEARCH_CHARS)}"
                          f"{_mcp_collision(t)}")
             lines.append(f"  inputSchema: {_mcp_schema(t.get('inputSchema'))}")
+        if self.unmatched:
+            lines.insert(0, "no tool of this server matches the query: here are all its tools")
         if not self:
             lines.append("no tool matches: try other words, or print(tools)")
         if self.remaining:
@@ -1047,6 +1047,110 @@ class McpSearch(list):
         return _mcp_bounded(lines + _mcp_error_lines(self.unavailable), 0, "lines")
 
     __repr__ = __str__
+
+
+# tools.search ranks as OpenCode's code mode does (packages/codemode/src/codemode/tool-runtime.ts,
+# MIT): field-weighted BM25 (k1 1.2, b 0.75) over a tool's name, server, description and
+# parameters, a query word of 4+ letters also matching the longer words it starts with,
+# and a preference for short names. Codex's tool search is BM25 over the same fields.
+MCP_FIELD_WEIGHTS = (("name", 3.0), ("server", 2.0), ("description", 1.0), ("parameters", 0.3))
+MCP_K1 = 1.2
+MCP_LENGTH_NORMALIZATION = 0.75
+MCP_BREVITY_BOOST = 0.5
+MCP_PREFIX_WEIGHT = 0.3
+
+
+def _mcp_stem(word):
+    """Plural endings only: `settings` -> `setting`, `statuses` -> `status`."""
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > 4 and re.search(r"(?:ss|sh|ch|x|z|us)es$", word):
+        return word[:-2]
+    if len(word) > 2 and word.endswith("s") and not re.search(r"(?:ss|us|is)$", word):
+        return word[:-1]
+    return word
+
+
+def _mcp_words(text):
+    """Words split at case changes and non-alphanumerics (`listUserGroups` -> list, user,
+    groups), accented letters kept, plus each camelCase word whole, stemmed."""
+    text = str(text or "")
+    split = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    words = re.findall(r"[^\W_]+", unicodedata.normalize("NFC", split).lower())
+    words += [w.lower() for w in re.findall(r"[A-Za-z0-9]*[a-z0-9][A-Z][A-Za-z0-9]*", text)]
+    return [_mcp_stem(word) for word in words]
+
+
+def _mcp_parameters(schema):
+    """The names and descriptions of a tool's top-level parameters."""
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(properties, dict):
+        return ""
+    return " ".join(f"{name} {spec.get('description', '') if isinstance(spec, dict) else ''}"
+                    for name, spec in properties.items())
+
+
+def _mcp_rank(tools, query):
+    """(server, tool) pairs that match words of `query`, best first, then by path; every
+    tool by path for an empty query."""
+    by_path = lambda item: (item[0], str(item[1].get("name")))
+    terms = _mcp_words(query)
+    if not terms:
+        return sorted(tools, key=by_path)
+    fields = [{"name": _mcp_words(tool.get("name")), "server": _mcp_words(server),
+               "description": _mcp_words(tool.get("description")),
+               "parameters": _mcp_words(_mcp_parameters(tool.get("inputSchema")))}
+              for server, tool in tools]
+    average = {field: (sum(len(entry[field]) for entry in fields) / len(fields)) or 1
+               for field, _ in MCP_FIELD_WEIGHTS}
+    postings = {}
+    for position, entry in enumerate(fields):
+        weights = {}
+        for field, field_weight in MCP_FIELD_WEIGHTS:
+            weight = field_weight / (1 - MCP_LENGTH_NORMALIZATION
+                                     + MCP_LENGTH_NORMALIZATION * len(entry[field]) / average[field])
+            for word in entry[field]:
+                weights[word] = weights.get(word, 0) + weight
+        for word, weight in weights.items():
+            postings.setdefault(word, {})[position] = weight
+    scores = {}
+    for term in terms:
+        # Each tool counts a query word once, through its best-scoring match.
+        best = {}
+        candidates = [(term, 1.0)]
+        if len(term) >= 4:
+            candidates += [(word, MCP_PREFIX_WEIGHT) for word in postings
+                           if word != term and word.startswith(term)]
+        for word, factor in candidates:
+            posting = postings.get(word)
+            if not posting:
+                continue
+            idf = math.log(1 + (len(fields) - len(posting) + 0.5) / (len(posting) + 0.5))
+            for position, weight in posting.items():
+                score = factor * idf * weight * (MCP_K1 + 1) / (weight + MCP_K1)
+                if score > best.get(position, 0):
+                    best[position] = score
+        for position, score in best.items():
+            scores[position] = scores.get(position, 0) + score
+    boosted = {position: score * (1 + MCP_BREVITY_BOOST / max(1, len(fields[position]["name"])))
+               for position, score in scores.items()}
+    order = sorted(boosted, key=lambda position: (-boosted[position], by_path(tools[position])))
+    return [tools[position] for position in order]
+
+
+def _mcp_substring(tools, query):
+    """When no whole word matches: tools whose name (2 points) or description (1 point)
+    holds a word of `query` as a substring (`n` in `000nnn`), best first, then by path."""
+    terms = [term for term in query.lower().split() if term]
+    scored = []
+    for server, tool in tools:
+        name = str(tool.get("name") or "").lower()
+        text = str(tool.get("description") or "").lower()
+        score = sum(2 if term in name else 1 if term in text else 0 for term in terms)
+        if score:
+            scored.append((-score, server, name, tool))
+    scored.sort(key=lambda item: item[:3])
+    return [(server, tool) for _, server, _, tool in scored]
 
 
 def _mcp_schema(schema):

@@ -265,7 +265,7 @@ pub const FLAGS: &[FlagSpec] = &[
     FlagSpec {
         flag: Flag::SearchGrep,
         name: "search.grep",
-        default: false,
+        default: true,
         stage: Stage::Beta,
         block: "Fichiers et outils sous contrôle du harness · termorcharness-search (écart validé)",
         summary: "termorcharness.grep(motif, …) dans le kernel : le harness cherche dans le worktree (fichiers \
@@ -647,7 +647,7 @@ mod tests {
             flags.snapshot(),
             json!({
                 "engine.sandbox": { "on": true, "source": "cli" },
-                "search.grep": { "on": false, "source": "default" },
+                "search.grep": { "on": true, "source": "default" },
                 "search.index": { "on": false, "source": "default" },
                 "kernel.python_env": { "on": true, "source": "default" },
                 "claude.sdk": { "on": true, "source": "default" },

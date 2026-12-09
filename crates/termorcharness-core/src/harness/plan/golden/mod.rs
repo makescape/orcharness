@@ -32,6 +32,8 @@ pub(crate) fn historical(text: &str) -> String {
 #[test]
 fn the_engines_get_the_tools_they_always_got() {
     let off = Capabilities {
+        // termorcharness.grep is on by default since 09/12/2026; the snapshot predates it.
+        grep: false,
         agents: true,
         workers: true,
         agent_engines: &["codex", "claude"],
