@@ -122,24 +122,24 @@ impl Daemon {
             .count()
             < count
         {
-            assert!(Instant::now() < deadline, "tour {count} jamais fini");
+            assert!(Instant::now() < deadline, "turn {count} never finished");
             std::thread::sleep(Duration::from_millis(200));
         }
         // The journal says the turn ended before its session lets go of it (`end_turn`):
         // the next message waits for the task to be idle, as a window does (seen under
-        // load: "la tâche travaille déjà"). Missing, failed or closed, it never will be.
+        // load: "the task is already working"). Missing, failed or closed, it never will be.
         loop {
             let state = self.state();
             match state.as_deref() {
                 Some("idle") => return,
                 None | Some("failed" | "closed") => {
-                    panic!("tâche jamais revenue au repos : état {state:?}")
+                    panic!("task never back to idle: state {state:?}")
                 }
                 _ => {}
             }
             assert!(
                 Instant::now() < deadline,
-                "tâche jamais revenue au repos : état {state:?}"
+                "task never back to idle: state {state:?}"
             );
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -159,7 +159,7 @@ impl Daemon {
     fn finished(&self, count: usize) {
         self.ended(count);
         let failed = self.kinds("turn.failed");
-        assert!(failed.is_empty(), "tour en échec : {failed:?}");
+        assert!(failed.is_empty(), "turn failed: {failed:?}");
     }
 
     /// Ends by its standard input, as when its window goes away.
@@ -167,7 +167,7 @@ impl Daemon {
         self.input.0.lock().unwrap().take();
         let deadline = Instant::now() + WAIT;
         while self.child.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "termorcharnessd ne s’arrête pas");
+            assert!(Instant::now() < deadline, "termorcharnessd does not stop");
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -198,7 +198,7 @@ impl Setup {
     fn new() -> Option<Self> {
         backend_or_skip()?;
         let Some(python) = termorcharness_kernel::find_python() else {
-            skip("le faux Claude Code est un script Python 3, introuvable ici");
+            skip("the fake Claude Code is a Python 3 script, not found here");
             return None;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -308,7 +308,7 @@ fn executable(path: &Path, script: String) {
 }
 
 fn repository(dir: &Path) -> PathBuf {
-    let repo = dir.join("projet");
+    let repo = dir.join("project");
     std::fs::create_dir_all(&repo).unwrap();
     for args in [
         &["init", "-q", "-b", "main"][..],
@@ -343,7 +343,7 @@ fn turn(engine: &str, consigne: &str) -> Value {
 /// The first turn, on Claude Code, in a new daemon.
 fn first_turn(setup: &Setup) -> Daemon {
     let daemon = Daemon::start(setup);
-    let mut start = turn("claude", "Écris hello.txt");
+    let mut start = turn("claude", "Write hello.txt");
     for (key, value) in [
         ("repo", json!(setup.repo)),
         ("placement", json!("worktree")),
@@ -398,7 +398,7 @@ fn a_closed_claude_task_resumes_in_its_own_session_through_the_daemon() {
     let session = journaled_session(&first);
     first.close();
     let second = Daemon::start(&setup);
-    second.call("harness_resume", turn("claude", "MARQUEUR-SUITE"));
+    second.call("harness_resume", turn("claude", "MARKER-NEXT"));
     second.finished(2);
 
     let launches = setup.launches();
@@ -413,7 +413,7 @@ fn a_closed_claude_task_resumes_in_its_own_session_through_the_daemon() {
     let prompts = setup.prompts();
     assert!(
         prompts[1].starts_with(termorcharness_core::engine::RESUMED_NOTE)
-            && prompts[1].ends_with("MARQUEUR-SUITE"),
+            && prompts[1].ends_with("MARKER-NEXT"),
         "{prompts:?}"
     );
     assert!(!prompts[1].contains(RECAP), "{prompts:?}");
@@ -422,7 +422,7 @@ fn a_closed_claude_task_resumes_in_its_own_session_through_the_daemon() {
         .into_iter()
         .find(|e| e.get("resumed").is_some())
         .unwrap();
-    assert_eq!(resumed["history"], json!(["Écris hello.txt"]));
+    assert_eq!(resumed["history"], json!(["Write hello.txt"]));
     let resume = &second.kinds("engine.claude.resume")[0];
     assert_eq!(resume["sessionId"], json!(session));
     assert_eq!(resume["sessionUsd"], 0.01);
@@ -455,7 +455,7 @@ fn a_restarted_claude_engine_goes_on_in_its_own_session() {
     let session = journaled_session(&daemon);
     daemon.call(
         "harness_send",
-        json!({ "taskId": TASK, "consigne": "MARQUEUR-SUITE", "attachments": [],
+        json!({ "taskId": TASK, "consigne": "MARKER-NEXT", "attachments": [],
                 "model": null, "effort": null, "fast": null }),
     );
     daemon.ended(2);
@@ -483,7 +483,7 @@ fn started_from_the_recap(setup: &Setup, refused: Option<&str>) {
     assert_ne!(Some(fresh.as_str()), refused);
     let system = flag(last, "--append-system-prompt").unwrap();
     assert!(
-        system.contains(RECAP) && system.contains("Écris hello.txt"),
+        system.contains(RECAP) && system.contains("Write hello.txt"),
         "{system}"
     );
     let prompt = setup.prompts().pop().unwrap();
@@ -506,7 +506,7 @@ fn a_session_claude_code_refuses_falls_back_to_the_recap() {
     first.close();
     setup.switch("resume_fail");
     let second = Daemon::start(&setup);
-    second.call("harness_resume", turn("claude", "MARQUEUR-SUITE"));
+    second.call("harness_resume", turn("claude", "MARKER-NEXT"));
     second.finished(2);
     let launches = setup.launches();
     assert_eq!(launches.len(), 3, "{launches:?}");
@@ -538,7 +538,7 @@ fn a_claude_task_restored_to_a_checkpoint_resumes_from_its_recap() {
         "harness_restore_checkpoint",
         json!({ "taskId": TASK, "checkpoint": start }),
     );
-    second.call("harness_resume", turn("claude", "MARQUEUR-SUITE"));
+    second.call("harness_resume", turn("claude", "MARKER-NEXT"));
     second.finished(2);
     assert_eq!(setup.launches().len(), 2);
     started_from_the_recap(&setup, None);
@@ -556,11 +556,11 @@ fn a_claude_task_that_changed_engine_resumes_from_its_recap() {
     first.finished(1);
     first.close();
     let codex = Daemon::start(&setup);
-    codex.call("harness_resume", turn("codex", "Tour sur Codex"));
+    codex.call("harness_resume", turn("codex", "Turn on Codex"));
     codex.finished(2);
     codex.close();
     let second = Daemon::start(&setup);
-    second.call("harness_resume", turn("claude", "MARQUEUR-SUITE"));
+    second.call("harness_resume", turn("claude", "MARKER-NEXT"));
     second.finished(3);
     assert_eq!(setup.launches().len(), 2);
     started_from_the_recap(&setup, None);
@@ -595,7 +595,7 @@ fn a_hot_restore_ends_the_session_and_the_reopened_task_never_loads_it() {
     };
     let daemon = first_turn(&setup);
     daemon.finished(1);
-    send(&daemon, "Deuxième tour");
+    send(&daemon, "Second turn");
     daemon.finished(2);
     let old = journaled_session(&daemon);
     let first = daemon.kinds("checkpoint.created")[0]["commit"]
@@ -606,7 +606,7 @@ fn a_hot_restore_ends_the_session_and_the_reopened_task_never_loads_it() {
         "harness_restore_checkpoint",
         json!({ "taskId": TASK, "checkpoint": first }),
     );
-    send(&daemon, "Après la restauration");
+    send(&daemon, "After the restore");
     daemon.finished(3);
     let launches = setup.launches();
     assert_eq!(launches.len(), 2, "{launches:?}");
@@ -621,7 +621,7 @@ fn a_hot_restore_ends_the_session_and_the_reopened_task_never_loads_it() {
     assert_eq!(sessions(&daemon), [old.clone(), renewed.clone()]);
     daemon.close();
     let second = Daemon::start(&setup);
-    second.call("harness_resume", turn("claude", "MARQUEUR-SUITE"));
+    second.call("harness_resume", turn("claude", "MARKER-NEXT"));
     second.finished(4);
     let launches = setup.launches();
     assert_eq!(flag(&launches[2], "--resume"), Some(renewed));
@@ -646,7 +646,7 @@ fn a_resume_in_another_mode_starts_from_the_recap() {
         .contains(full));
     setup.switch("text_turns");
     let second = Daemon::start(&setup);
-    let mut ask = turn("claude", "En mode Ask");
+    let mut ask = turn("claude", "In Ask mode");
     ask["permissionMode"] = json!("ask");
     second.call("harness_resume", ask);
     second.finished(2);
@@ -659,7 +659,7 @@ fn a_resume_in_another_mode_starts_from_the_recap() {
     let renewed = flag(&launches[1], "--session-id").unwrap();
     second.close();
     let third = Daemon::start(&setup);
-    third.call("harness_resume", turn("claude", "MARQUEUR-SUITE"));
+    third.call("harness_resume", turn("claude", "MARKER-NEXT"));
     third.finished(3);
     assert_eq!(flag(&setup.launches()[2], "--resume"), Some(renewed));
 }
@@ -676,7 +676,7 @@ fn a_secret_in_a_message_removes_the_transcripts_at_close_and_bars_resume() {
     first.finished(1);
     send(
         &first,
-        "Le jeton est ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+        "The token is ghp_abcdefghijklmnopqrstuvwxyz0123456789",
     );
     first.finished(2);
     assert_eq!(first.kinds("turn.started")[1]["secretInMessage"], true);
@@ -685,13 +685,13 @@ fn a_secret_in_a_message_removes_the_transcripts_at_close_and_bars_resume() {
     first.call("harness_close", json!({ "taskId": TASK }));
     let deadline = Instant::now() + WAIT;
     while first.kinds("task.closed").is_empty() {
-        assert!(Instant::now() < deadline, "tâche jamais fermée");
+        assert!(Instant::now() < deadline, "task never closed");
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(setup.transcripts().is_empty(), "{:?}", setup.transcripts());
     first.end();
     let second = Daemon::start(&setup);
-    second.call("harness_resume", turn("claude", "MARQUEUR-SUITE"));
+    second.call("harness_resume", turn("claude", "MARKER-NEXT"));
     second.finished(3);
     assert_eq!(setup.launches().len(), 2);
     started_from_the_recap(&setup, None);
@@ -711,10 +711,10 @@ fn a_crash_before_the_next_usage_keeps_the_cost_baseline() {
     first.close();
     setup.switch("crash_once");
     let second = Daemon::start(&setup);
-    second.call("harness_resume", turn("claude", "Tour qui plante"));
+    second.call("harness_resume", turn("claude", "Turn that crashes"));
     second.ended(2);
     assert_eq!(second.kinds("turn.failed").len(), 1);
-    send(&second, "MARQUEUR-SUITE");
+    send(&second, "MARKER-NEXT");
     second.ended(3);
     assert_eq!(second.kinds("turn.finished").len(), 2);
     assert_eq!(second.kinds("task.engine_restarted")[0]["resume"], "native");
@@ -735,12 +735,12 @@ fn a_barred_task_left_open_loses_its_transcripts_when_it_reopens() {
     let old = journaled_session(&first);
     send(
         &first,
-        "Le jeton est ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+        "The token is ghp_abcdefghijklmnopqrstuvwxyz0123456789",
     );
     first.finished(2);
     first.close();
     let second = Daemon::start(&setup);
-    second.call("harness_resume", turn("claude", "MARQUEUR-SUITE"));
+    second.call("harness_resume", turn("claude", "MARKER-NEXT"));
     second.finished(3);
     let kept = setup.transcripts();
     assert!(
@@ -763,7 +763,7 @@ fn a_crash_before_the_first_prompt_leaves_the_session_id_journaled() {
     let mut first = Daemon::start(&setup);
     let mut start = turn(
         "claude",
-        "Le jeton est ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+        "The token is ghp_abcdefghijklmnopqrstuvwxyz0123456789",
     );
     for (key, value) in [
         ("repo", json!(setup.repo)),
@@ -777,7 +777,7 @@ fn a_crash_before_the_first_prompt_leaves_the_session_id_journaled() {
     first.call("harness_start", start);
     let deadline = Instant::now() + WAIT;
     while first.child.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "le daemon n’a pas été tué");
+        assert!(Instant::now() < deadline, "the daemon was not killed");
         std::thread::sleep(Duration::from_millis(50));
     }
     drop(first);
@@ -786,7 +786,7 @@ fn a_crash_before_the_first_prompt_leaves_the_session_id_journaled() {
     let second = Daemon::start(&setup);
     let session = journaled_session(&second);
     assert!(kept[0].ends_with(format!("{session}.jsonl")), "{kept:?}");
-    second.call("harness_resume", turn("claude", "MARQUEUR-SUITE"));
+    second.call("harness_resume", turn("claude", "MARKER-NEXT"));
     // The first turn never ended: the daemon died in it.
     second.ended(1);
     assert_eq!(second.kinds("turn.finished").len(), 1);
@@ -817,12 +817,12 @@ fn a_recovered_turn_never_loads_the_session_of_a_mode_the_resume_changes() {
     let before = setup.launches().len();
 
     let second = Daemon::start(&setup);
-    let mut full = turn("claude", "MARQUEUR-FULL");
+    let mut full = turn("claude", "MARKER-FULL");
     full["permissionMode"] = json!("full");
     second.call("harness_resume", full);
     let deadline = Instant::now() + WAIT;
     while second.kinds("turn.finished").len() < 2 {
-        assert!(Instant::now() < deadline, "tours repris jamais finis");
+        assert!(Instant::now() < deadline, "resumed turns never finished");
         std::thread::sleep(Duration::from_millis(200));
     }
     let launches = setup.launches();
@@ -853,8 +853,8 @@ fn a_recovered_turn_never_loads_the_session_of_a_mode_the_resume_changes() {
             .unwrap_or_else(|| panic!("{kind} {marker} absent"))
     };
     let to_plan = seq("task.mode_changed", "\"to\":\"plan\"");
-    assert!(to_plan < seq("turn.started", "MARQUEUR-ADMIS"));
-    assert!(seq("turn.started", "MARQUEUR-ADMIS") < seq("turn.started", "MARQUEUR-FULL"));
+    assert!(to_plan < seq("turn.started", "MARKER-ADMITTED"));
+    assert!(seq("turn.started", "MARKER-ADMITTED") < seq("turn.started", "MARKER-FULL"));
 }
 
 /// The same Full resume, with an idempotency key, and a second crash during the recovered
@@ -867,12 +867,12 @@ fn a_keyed_full_resume_replayed_after_a_second_crash_runs_no_wider_than_plan() {
         return;
     };
     let plan = plan_task_with_an_admitted_message(&setup);
-    let full = keyed_full("MARQUEUR-FULL");
+    let full = keyed_full("MARKER-FULL");
 
     setup.switch("hang_turns");
     let second = Daemon::start(&setup);
     second.call("harness_resume", full.clone());
-    wait_started(&second, "MARQUEUR-ADMIS");
+    wait_started(&second, "MARKER-ADMITTED");
     let session = journaled_session_of(&second);
     drop(second);
     std::fs::remove_file(setup.dir.path().join("hang_turns")).unwrap();
@@ -880,7 +880,7 @@ fn a_keyed_full_resume_replayed_after_a_second_crash_runs_no_wider_than_plan() {
 
     let third = Daemon::start(&setup);
     third.call("harness_resume", full);
-    wait_finished(&third, "MARQUEUR-FULL");
+    wait_finished(&third, "MARKER-FULL");
     let launches = setup.launches();
     let reopened = &launches[before..];
     assert!(!reopened.is_empty(), "{launches:?}");
@@ -894,7 +894,7 @@ fn a_keyed_full_resume_replayed_after_a_second_crash_runs_no_wider_than_plan() {
             assert_eq!(resumed, session, "{launches:?}");
         }
     }
-    assert_eq!(mode_it_ran_in(&third, "MARQUEUR-FULL"), "plan");
+    assert_eq!(mode_it_ran_in(&third, "MARKER-FULL"), "plan");
 }
 
 /// An older keyed Full resume and an admitted message wait; the user then resumes in Plan
@@ -906,31 +906,31 @@ fn an_older_full_resume_replayed_never_overrides_a_newer_plan() {
         return;
     };
     plan_task_with_an_admitted_message(&setup);
-    let full = keyed_full("MARQUEUR-FULL");
+    let full = keyed_full("MARKER-FULL");
     // Admitted, then the daemon dies as Claude Code starts: both requests wait.
     setup.switch("kill_daemon");
     let mut second = Daemon::start(&setup);
     second.call("harness_resume", full.clone());
     let deadline = Instant::now() + WAIT;
     while second.child.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "le daemon n’a pas été tué");
+        assert!(Instant::now() < deadline, "the daemon was not killed");
         std::thread::sleep(Duration::from_millis(50));
     }
     drop(second);
 
     setup.switch("hang_turns");
     let third = Daemon::start(&setup);
-    let mut plan = turn("claude", "MARQUEUR-PLAN");
+    let mut plan = turn("claude", "MARKER-PLAN");
     plan["permissionMode"] = json!("plan");
     third.call("harness_resume", plan);
-    wait_started(&third, "MARQUEUR-ADMIS");
+    wait_started(&third, "MARKER-ADMITTED");
     drop(third);
     std::fs::remove_file(setup.dir.path().join("hang_turns")).unwrap();
 
     let fourth = Daemon::start(&setup);
     fourth.call("harness_resume", full);
-    wait_finished(&fourth, "MARQUEUR-FULL");
-    assert_eq!(mode_it_ran_in(&fourth, "MARQUEUR-FULL"), "plan");
+    wait_finished(&fourth, "MARKER-FULL");
+    assert_eq!(mode_it_ran_in(&fourth, "MARKER-FULL"), "plan");
 }
 
 /// Its notes in Full mode (`PermissionMode::Full`).
@@ -939,7 +939,7 @@ const FULL_NOTE: &str = "Nobody approves your commands";
 fn keyed_full(consigne: &str) -> Value {
     let mut full = turn("claude", consigne);
     full["permissionMode"] = json!("full");
-    full["idempotencyKey"] = json!("reprise-full");
+    full["idempotencyKey"] = json!("resume-full");
     full
 }
 
@@ -951,7 +951,7 @@ fn wait_started(daemon: &Daemon, marker: &str) {
         .iter()
         .any(|p| p["consigne"].to_string().contains(marker))
     {
-        assert!(Instant::now() < deadline, "{marker} jamais commencé");
+        assert!(Instant::now() < deadline, "{marker} never started");
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -967,7 +967,7 @@ fn wait_finished(daemon: &Daemon, marker: &str) {
         if started.is_some_and(|at| events[at..].iter().any(|e| e["kind"] == "turn.finished")) {
             return;
         }
-        assert!(Instant::now() < deadline, "{marker} jamais fini");
+        assert!(Instant::now() < deadline, "{marker} never finished");
         std::thread::sleep(Duration::from_millis(200));
     }
 }
@@ -1009,7 +1009,7 @@ fn plan_task_with_an_admitted_message(setup: &Setup) -> String {
     setup.switch("text_turns");
     setup.switch("crash_once");
     let mut first = Daemon::start(setup);
-    let mut start = turn("claude", "Premier tour");
+    let mut start = turn("claude", "First turn");
     for (key, value) in [
         ("repo", json!(setup.repo)),
         ("placement", json!("worktree")),
@@ -1026,12 +1026,12 @@ fn plan_task_with_an_admitted_message(setup: &Setup) -> String {
     setup.switch("kill_daemon");
     first.call(
         "harness_send",
-        json!({ "taskId": TASK, "consigne": "MARQUEUR-ADMIS", "attachments": [],
+        json!({ "taskId": TASK, "consigne": "MARKER-ADMITTED", "attachments": [],
                 "model": null, "effort": null, "fast": null, "idempotencyKey": "admis" }),
     );
     let deadline = Instant::now() + WAIT;
     while first.child.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "le daemon n’a pas été tué");
+        assert!(Instant::now() < deadline, "the daemon was not killed");
         std::thread::sleep(Duration::from_millis(50));
     }
     drop(first);

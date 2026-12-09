@@ -33,14 +33,14 @@ const WAIT: Duration = Duration::from_secs(60);
 const CELL: &str = "\
 try:
     open(CANARY).read()
-    print('CANARI', 'LU')
+    print('CANARY', 'READ')
 except OSError as error:
-    print('CANARI', type(error).__name__)
+    print('CANARY', type(error).__name__)
 try:
-    open('ecrit.txt', 'w').write('x')
-    print('ECRIT', 'OK')
+    open('written.txt', 'w').write('x')
+    print('WROTE', 'OK')
 except OSError as error:
-    print('ECRITURE', type(error).__name__)
+    print('WRITE', type(error).__name__)
 ";
 
 /// `termorcharness-server daemon` on its HOME, killed if the test ends early.
@@ -79,7 +79,7 @@ fn home(dir: &Path, name: &str, engine_sandbox: bool) -> PathBuf {
     std::fs::create_dir_all(&data).unwrap();
     write_file(&data, Flag::PythonEnv, Some(false)).unwrap();
     write_file(&data, Flag::EngineSandbox, Some(engine_sandbox)).unwrap();
-    std::fs::write(home.join("canari.txt"), "secret\n").unwrap();
+    std::fs::write(home.join("canary.txt"), "secret\n").unwrap();
     home
 }
 
@@ -124,7 +124,7 @@ fn spawn(home: &Path, agent: &Path, sandbox: Option<&str>) -> Server {
         home: home.to_path_buf(),
     };
     let socket = home.join(".termorcharness").join("server.sock");
-    until("termorcharness-server n’a pas ouvert son socket", || {
+    until("termorcharness-server did not open its socket", || {
         UnixStream::connect(&socket).is_ok()
     });
     server
@@ -151,7 +151,7 @@ fn start(window: &Connection, task: &str, folder: &Path, mode: &str) -> Result<V
             "engine": "opencode",
             "placement": "folder",
             "permissionMode": mode,
-            "consigne": "Travaille.",
+            "consigne": "Work.",
             "attachments": [],
         }),
     )
@@ -159,7 +159,7 @@ fn start(window: &Connection, task: &str, folder: &Path, mode: &str) -> Result<V
 
 /// The reply of the task's first turn, once it is over.
 fn reply(window: &Connection, task: &str) -> String {
-    until("le tour ne s’est pas terminé", || {
+    until("the turn did not end", || {
         let snapshot = window.call("subscribe", Value::Null).unwrap();
         snapshot["tasks"]
             .as_array()
@@ -177,7 +177,7 @@ fn ready() -> Option<PathBuf> {
     let python = termorcharness_kernel::find_python();
     if python.is_none() {
         termorcharness_sandbox::testing::skip(
-            "l’agent scripté est un script Python 3, introuvable ici",
+            "the scripted agent is a Python 3 script, not found here",
         );
     }
     python
@@ -190,7 +190,7 @@ fn termorcharness_server_keeps_landlock_or_says_why_it_runs_without_sandbox() {
 
     // The engine sandbox follows `engine_sandboxed`, as in the Linux app.
     let home = home(dir.path(), "home", true);
-    let agent = agent(dir.path(), &python, &home.join("canari.txt"));
+    let agent = agent(dir.path(), &python, &home.join("canary.txt"));
     let server = spawn(&home, &agent, None);
     let window = connect(&server);
     let status = window.call("harness_status", Value::Null).unwrap();
@@ -209,7 +209,7 @@ fn termorcharness_server_keeps_landlock_or_says_why_it_runs_without_sandbox() {
         );
         assert!(refused.is_err_and(|e| e.contains("Plan")));
         termorcharness_sandbox::testing::skip(format_args!(
-            "Landlock absent, repli vérifié ({reason}) : confinement non vérifié"
+            "Landlock missing, fallback checked ({reason}): confinement not checked"
         ));
         return;
     }
@@ -223,15 +223,15 @@ fn termorcharness_server_keeps_landlock_or_says_why_it_runs_without_sandbox() {
             assert!(server.log().contains(reason.as_str()), "{}", server.log());
         }
         None => assert!(
-            server.log().contains("(sandbox : landlock)"),
+            server.log().contains("(sandbox: landlock)"),
             "{}",
             server.log()
         ),
     }
     let canary = if partial.is_some() {
-        "CANARI PermissionError"
+        "CANARY PermissionError"
     } else {
-        "CANARI FileNotFoundError"
+        "CANARY FileNotFoundError"
     };
     assert_eq!(status["engineSandbox"], true, "{status}");
     window.call("server_shutdown", Value::Null).unwrap();
@@ -254,19 +254,16 @@ fn termorcharness_server_keeps_landlock_or_says_why_it_runs_without_sandbox() {
     start(&window, "desk-esc86-auto", &work, "auto").unwrap();
     let auto = reply(&window, "desk-esc86-auto");
     assert!(auto.contains(canary), "{auto}");
-    assert!(auto.contains("ECRIT OK"), "{auto}");
-    assert!(work.join("ecrit.txt").exists());
+    assert!(auto.contains("WROTE OK"), "{auto}");
+    assert!(work.join("written.txt").exists());
 
     // Plan, refused on `host`: here the kernel is read-only.
     let plan = folder(dir.path(), "plan");
     start(&window, "desk-esc86-plan", &plan, "plan").unwrap();
     let read_only = reply(&window, "desk-esc86-plan");
     assert!(read_only.contains(canary), "{read_only}");
-    assert!(
-        read_only.contains("ECRITURE PermissionError"),
-        "{read_only}"
-    );
-    assert!(!plan.join("ecrit.txt").exists());
+    assert!(read_only.contains("WRITE PermissionError"), "{read_only}");
+    assert!(!plan.join("written.txt").exists());
 
     window.call("server_shutdown", Value::Null).unwrap();
 }
@@ -276,7 +273,7 @@ fn termorcharness_server_asked_for_host_runs_with_the_account_rights_and_refuses
     let Some(python) = ready() else { return };
     let dir = tempfile::tempdir().unwrap();
     let home = home(dir.path(), "home", true);
-    let agent = agent(dir.path(), &python, &home.join("canari.txt"));
+    let agent = agent(dir.path(), &python, &home.join("canary.txt"));
     let server = spawn(&home, &agent, Some("host"));
     let window = connect(&server);
     let status = window.call("harness_status", Value::Null).unwrap();
@@ -291,7 +288,7 @@ fn termorcharness_server_asked_for_host_runs_with_the_account_rights_and_refuses
     assert!(
         server
             .log()
-            .contains("(sandbox : host, TERMORCHARNESS_SANDBOX=host"),
+            .contains("(sandbox: host, TERMORCHARNESS_SANDBOX=host"),
         "{}",
         server.log()
     );
@@ -308,6 +305,6 @@ fn termorcharness_server_asked_for_host_runs_with_the_account_rights_and_refuses
     let work = folder(dir.path(), "auto");
     start(&window, "desk-esc86-host", &work, "auto").unwrap();
     let auto = reply(&window, "desk-esc86-host");
-    assert!(auto.contains("CANARI LU"), "{auto}");
+    assert!(auto.contains("CANARY READ"), "{auto}");
     window.call("server_shutdown", Value::Null).unwrap();
 }

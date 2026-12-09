@@ -27,7 +27,7 @@ fn ready() -> Option<PathBuf> {
     let python = termorcharness_kernel::find_python();
     if python.is_none() {
         termorcharness_sandbox::testing::skip(
-            "l’agent scripté est un script Python 3, introuvable ici",
+            "the scripted agent is a Python 3 script, not found here",
         );
     }
     python
@@ -105,7 +105,7 @@ fn spawn_from(data: &Path, agent: &Path, blocked: bool) -> Daemon {
     while !local::socket(data).exists() {
         assert!(
             Instant::now() < deadline,
-            "termorcharnessd n’a pas ouvert son socket"
+            "termorcharnessd did not open its socket"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -169,7 +169,7 @@ fn start_in(window: &Connection, task: &str, folder: &Path, mode: &str) -> Value
                 "engine": "codex",
                 "placement": "folder",
                 "permissionMode": mode,
-                "consigne": "Travaille.",
+                "consigne": "Work.",
                 "attachments": [],
             }),
         )
@@ -285,7 +285,7 @@ fn a_turn_goes_on_without_a_window_and_the_next_one_reads_it_back() {
     let snapshot = first.call("subscribe", Value::Null).unwrap();
     assert_eq!(snapshot["tasks"], json!([]));
     start(&first, task, &folder);
-    until("le tour n’a pas commencé", || {
+    until("the turn did not start", || {
         updates.try_iter().any(|u| {
             assert!(u["type"] != "error" && u["state"] != "failed", "{u}");
             u["type"] == "status" && u["taskId"] == task && u["state"] == "running"
@@ -297,7 +297,7 @@ fn a_turn_goes_on_without_a_window_and_the_next_one_reads_it_back() {
     std::fs::write(&release, "").unwrap();
 
     let (second, _updates) = window(&data);
-    until("le tour ne s’est pas terminé sans fenêtre", || {
+    until("the turn did not end without a window", || {
         let snapshot = second.call("subscribe", Value::Null).unwrap();
         state_of(&snapshot, task).as_deref() == Some("idle")
     });
@@ -330,19 +330,16 @@ fn killing_termorcharnessd_ends_its_kernels_and_engines_and_it_listens_on_no_por
     window.call("subscribe", Value::Null).unwrap();
     start(&window, task, &folder);
     let kernel_pid = folder.join("kernel.pid");
-    until("le kernel n’a pas démarré sa cellule", || {
+    until("the kernel did not start its cell", || {
         std::fs::read_to_string(&kernel_pid).is_ok_and(|p| !p.is_empty())
     });
     let mut kernel = None;
-    until(
-        "le PID du kernel n’est pas visible depuis l’hôte",
-        || {
-            kernel = std::fs::read_to_string(&kernel_pid)
-                .ok()
-                .and_then(|inner| host_kernel_pid(&data, task, &inner));
-            kernel.is_some()
-        },
-    );
+    until("the kernel PID is not visible from the host", || {
+        kernel = std::fs::read_to_string(&kernel_pid)
+            .ok()
+            .and_then(|inner| host_kernel_pid(&data, task, &inner));
+        kernel.is_some()
+    });
     let kernel = kernel.unwrap();
     let engine = std::fs::read_to_string(&agent_pid).unwrap();
     assert!(alive(&kernel), "kernel {kernel} is not running");
@@ -362,7 +359,7 @@ fn killing_termorcharnessd_ends_its_kernels_and_engines_and_it_listens_on_no_por
             String::from_utf8_lossy(&listening.stdout)
         ),
         Err(error) => termorcharness_sandbox::testing::skip(format_args!(
-            "lsof introuvable ({error}) : ports en écoute non vérifiés"
+            "lsof not found ({error}): listening ports not checked"
         )),
     }
 
@@ -375,7 +372,7 @@ fn killing_termorcharnessd_ends_its_kernels_and_engines_and_it_listens_on_no_por
 
     daemon.0.kill().unwrap();
     daemon.0.wait().unwrap();
-    until("le kernel ou le moteur survit à termorcharnessd", || {
+    until("the kernel or the engine outlives termorcharnessd", || {
         !alive(&kernel) && !alive(&engine)
     });
 }
@@ -399,7 +396,7 @@ fn the_window_starts_termorcharnessd_once_and_replaces_an_idle_one_of_another_bu
         .output()
         .unwrap();
     assert!(second.status.success());
-    assert!(String::from_utf8_lossy(&second.stderr).contains("répond déjà"));
+    assert!(String::from_utf8_lossy(&second.stderr).contains("already answers"));
     drop(first);
 
     // This test is another build than the binary: an idle daemon is replaced.
@@ -412,7 +409,7 @@ fn the_window_starts_termorcharnessd_once_and_replaces_an_idle_one_of_another_bu
     // Read once it answered: it binds its socket, logs its start, then serves, so a
     // connection may come between the first two (seen under load: 1 start read).
     let log = std::fs::read_to_string(data.join(local::LOG)).unwrap();
-    let starts = log.lines().filter(|l| l.contains("(sandbox :")).count();
+    let starts = log.lines().filter(|l| l.contains("(sandbox:")).count();
     assert_eq!(starts, 2, "{log}");
     assert_ne!(status["sandbox"], "host");
     // A window back without the mode dev stops the idle daemon and takes the data back.
@@ -435,7 +432,7 @@ fn a_card_left_by_a_closed_window_waits_for_the_next_one() {
     first.call("subscribe", Value::Null).unwrap();
     // Demander: the cell asks for its card, and the turn waits on it.
     start_in(&first, task, &folder, "ask");
-    until("la carte n’est pas arrivée", || {
+    until("the card did not come", || {
         updates.try_iter().any(|u| {
             assert!(u["type"] != "error" && u["state"] != "failed", "{u}");
             u["type"] == "card"
@@ -458,7 +455,7 @@ fn a_card_left_by_a_closed_window_waits_for_the_next_one() {
             json!({ "cardId": card, "decision": "allow", "scope": "once" }),
         )
         .unwrap();
-    until("le tour ne s’est pas terminé après la carte", || {
+    until("the turn did not end after the card", || {
         let snapshot = second.call("subscribe", Value::Null).unwrap();
         state_of(&snapshot, task).as_deref() == Some("idle")
     });
@@ -546,7 +543,7 @@ fn harness_stop_ends_a_silent_turn_and_the_session_takes_the_next_message() {
     );
 
     start(&window, task, &folder);
-    until("Codex n’a pas pris le tour", || {
+    until("Codex did not take the turn", || {
         requests(&log, "turn/start") == 1
     });
     std::thread::sleep(Duration::from_millis(300));
@@ -559,7 +556,7 @@ fn harness_stop_ends_a_silent_turn_and_the_session_takes_the_next_message() {
         .call("harness_stop", json!({ "taskId": task }))
         .unwrap();
     assert!(second.is_boolean(), "{second}");
-    until("le tour arrêté ne s’est pas terminé", || {
+    until("the stopped turn did not end", || {
         !turn_ends(&data, task).is_empty()
     });
     // As the engine's own stop test: `STOP_POLL`, then a cleanup the fake answers; and the
@@ -569,7 +566,7 @@ fn harness_stop_ends_a_silent_turn_and_the_session_takes_the_next_message() {
         "{:?}",
         stopped.elapsed()
     );
-    until("la session n’est pas revenue au repos", || {
+    until("the session did not come back to idle", || {
         state(&window, task).as_deref() == Some("idle")
     });
     let journal = events(&data, task);
@@ -579,7 +576,7 @@ fn harness_stop_ends_a_silent_turn_and_the_session_takes_the_next_message() {
     assert_eq!(failed["reason"], "interrupted");
     assert_eq!(
         failed["error"],
-        "tour arrêté avant sa fin : arrêté par l’utilisateur"
+        "tour arrêté avant sa fin : stopped by the user"
     );
     assert_eq!(requests(&log, "turn/interrupt"), 1);
     // The thread says why the turn ended.
@@ -589,7 +586,7 @@ fn harness_stop_ends_a_silent_turn_and_the_session_takes_the_next_message() {
     assert!(
         transcript
             .to_string()
-            .contains("tour arrêté avant sa fin : arrêté par l’utilisateur"),
+            .contains("tour arrêté avant sa fin : stopped by the user"),
         "{transcript}"
     );
 
@@ -599,7 +596,7 @@ fn harness_stop_ends_a_silent_turn_and_the_session_takes_the_next_message() {
         .unwrap();
     assert_eq!(idle, json!(false));
     send(&window, task, "Continue.");
-    until("le tour suivant ne s’est pas terminé", || {
+    until("the next turn did not end", || {
         turn_ends(&data, task).len() == 2
     });
     assert_eq!(
@@ -619,12 +616,12 @@ fn harness_stop_ends_a_silent_turn_and_the_session_takes_the_next_message() {
     );
     assert_eq!(requests(&log, "thread/start"), 1);
     assert_eq!(requests(&log, "turn/start"), 2);
-    until("la session n’est pas revenue au repos", || {
+    until("the session did not come back to idle", || {
         state(&window, task).as_deref() == Some("idle")
     });
     // The stop raised with no turn running reached neither of them.
-    send(&window, task, "Encore.");
-    until("le troisième tour ne s’est pas terminé", || {
+    send(&window, task, "Once more.");
+    until("the third turn did not end", || {
         turn_ends(&data, task).len() == 3
     });
     assert_eq!(turn_ends(&data, task)[2].0, "turn.finished");
@@ -653,7 +650,7 @@ fn harness_stop_ends_a_running_cell_without_its_result_and_interrupt_lets_the_tu
         let (window, _updates) = window(&data);
         window.call("subscribe", Value::Null).unwrap();
         start(&window, task, &folder);
-        until("la cellule n’a pas démarré", || {
+        until("the cell did not start", || {
             std::fs::read_to_string(folder.join("kernel.pid")).is_ok_and(|p| !p.is_empty())
         });
         let kernel = std::fs::read_to_string(folder.join("kernel.pid"))
@@ -670,7 +667,7 @@ fn harness_stop_ends_a_running_cell_without_its_result_and_interrupt_lets_the_tu
         let raised = Instant::now();
         let answer = window.call(method, json!({ "taskId": task })).unwrap();
         assert_eq!(answer, json!(true), "{method}");
-        until("le tour ne s’est pas terminé", || {
+        until("the turn did not end", || {
             !turn_ends(&data, task).is_empty()
         });
         // The cell slept 300 s: it was interrupted, not waited for.
@@ -689,10 +686,9 @@ fn harness_stop_ends_a_running_cell_without_its_result_and_interrupt_lets_the_tu
             // The withheld call was dropped by `turn/interrupt`, and answered only once Codex
             // confirmed it: a failed "Operation aborted", never its result.
             assert_eq!(logged(&log, "pending_at_interrupt"), [json!("s-2-U1")]);
-            until(
-                "l’appel retenu n’a pas reçu sa réponse d’abandon",
-                || !logged(&log, "late_answer").is_empty(),
-            );
+            until("the held call did not get its abandon answer", || {
+                !logged(&log, "late_answer").is_empty()
+            });
             let replies: Vec<Value> = logged(&log, "received")
                 .into_iter()
                 .filter(|m| m["id"] == "s-2-U1" && m.get("method").is_none())
@@ -710,13 +706,13 @@ fn harness_stop_ends_a_running_cell_without_its_result_and_interrupt_lets_the_tu
             );
             assert_eq!(answers.len(), 1, "{answers:?}");
         }
-        until("la session n’est pas revenue au repos", || {
+        until("the session did not come back to idle", || {
             state(&window, task).as_deref() == Some("idle")
         });
         // The cell ended by its SIGINT, not with its kernel: the same process is there.
         assert!(alive(&kernel), "{method}: kernel {kernel} is gone");
         send(&window, task, "Continue.");
-        until("le tour suivant ne s’est pas terminé", || {
+        until("the next turn did not end", || {
             turn_ends(&data, task).len() == 2
         });
         assert_eq!(turn_ends(&data, task)[1].0, "turn.finished", "{method}");
@@ -758,18 +754,18 @@ fn after_harness_stop_with_runtime_context_the_next_message_rebuilds_its_context
     let (window, _updates) = window(&data);
     window.call("subscribe", Value::Null).unwrap();
     start(&window, task, &folder);
-    until("Codex n’a pas pris le tour", || {
+    until("Codex did not take the turn", || {
         requests(&log, "turn/start") == 1
     });
     std::thread::sleep(Duration::from_millis(300));
     window
         .call("harness_stop", json!({ "taskId": task }))
         .unwrap();
-    until("la session n’est pas revenue au repos", || {
+    until("the session did not come back to idle", || {
         !turn_ends(&data, task).is_empty() && state(&window, task).as_deref() == Some("idle")
     });
     send(&window, task, "Continue.");
-    until("le tour suivant ne s’est pas terminé", || {
+    until("the next turn did not end", || {
         turn_ends(&data, task).len() == 2
     });
     let failures: Vec<Value> = events(&data, task)
@@ -790,7 +786,7 @@ fn after_harness_stop_with_runtime_context_the_next_message_rebuilds_its_context
         .iter()
         .map(|m| m["params"]["input"][0]["text"].as_str().unwrap().to_owned())
         .collect();
-    assert!(prompts[1].contains("Travaille."), "{}", prompts[1]);
+    assert!(prompts[1].contains("Work."), "{}", prompts[1]);
     assert!(
         prompts[1].contains("Current user request:\nContinue."),
         "{}",
@@ -820,13 +816,13 @@ fn a_resumed_session_with_runtime_context_names_what_removed_features_left_pendi
     let (window, _updates) = window(&data);
     window.call("subscribe", Value::Null).unwrap();
     start(&window, task, &folder);
-    until("le premier tour ne s’est pas terminé", || {
+    until("the first turn did not end", || {
         turn_ends(&data, task).len() == 1 && state(&window, task).as_deref() == Some("idle")
     });
     window
         .call("harness_close", json!({ "taskId": task }))
         .unwrap();
-    until("la session n’est pas fermée", || {
+    until("the session is not closed", || {
         state(&window, task).as_deref() == Some("closed")
     });
     // What an earlier version left: a question never read, Python data saved.
@@ -841,7 +837,7 @@ fn a_resumed_session_with_runtime_context_names_what_removed_features_left_pendi
             None,
             "mail.sent",
             json!({"id": "q-1", "from": "w", "to": task, "kind": "question",
-                "text": "texte secret"}),
+                "text": "secret text"}),
         )
         .unwrap();
     drop(journal);
@@ -852,7 +848,7 @@ fn a_resumed_session_with_runtime_context_names_what_removed_features_left_pendi
                 "attachments": []}),
         )
         .unwrap();
-    until("le tour repris ne s’est pas terminé", || {
+    until("the resumed turn did not end", || {
         turn_ends(&data, task).len() == 2
     });
     let starts: Vec<Value> = logged(&log, "received")
@@ -876,7 +872,7 @@ fn a_resumed_session_with_runtime_context_names_what_removed_features_left_pendi
     );
     assert!(notes.contains("question q-1 from w"), "{notes}");
     assert!(notes.contains("`rlm.state_save`"), "{notes}");
-    assert!(!notes.contains("texte secret"), "{notes}");
+    assert!(!notes.contains("secret text"), "{notes}");
 }
 
 /// `harness_prepare` (30/11/2026): the task and its engine are set up before the first
@@ -915,7 +911,7 @@ fn a_prepared_task_runs_its_first_message_and_an_unused_one_leaves_nothing() {
             .any(|e| e["taskId"] == task)
     };
     let waits = |task: &str| {
-        until("la tâche préparée n’est pas prête", || {
+        until("the prepared task is not ready", || {
             updates.try_iter().any(|u| {
                 assert!(u["type"] != "error" && u["state"] != "failed", "{u}");
                 u["type"] == "status" && u["taskId"] == task && u["state"] == "idle"
@@ -956,7 +952,7 @@ fn a_prepared_task_runs_its_first_message_and_an_unused_one_leaves_nothing() {
 
     // Its first message runs on what was prepared: one task, one thread.
     assert_eq!(start(&window, used, &folder)["state"], "running");
-    until("le premier tour ne s’est pas terminé", || {
+    until("the first turn did not end", || {
         !turn_ends(&data, used).is_empty()
     });
     assert_eq!(turn_ends(&data, used)[0].0, "turn.finished");
@@ -969,12 +965,12 @@ fn a_prepared_task_runs_its_first_message_and_an_unused_one_leaves_nothing() {
     assert_eq!(requests(&log, "turn/start"), 1);
     assert!(listed(used));
     // A session like any other from here: in a window's snapshot, and it takes a message.
-    until("la session ne s’est pas remise en attente", || {
+    until("the session did not go back to waiting", || {
         state(&window, used).as_deref() == Some("idle")
     });
     assert!(!data.join("prepared").join(used).exists());
-    send(&window, used, "Encore.");
-    until("le deuxième tour ne s’est pas terminé", || {
+    send(&window, used, "Once more.");
+    until("the second turn did not end", || {
         turn_ends(&data, used).len() == 2
     });
 
@@ -996,7 +992,7 @@ fn a_prepared_task_runs_its_first_message_and_an_unused_one_leaves_nothing() {
     prepare(moved, "ask").unwrap();
     waits(moved);
     start(&window, moved, &folder);
-    until("le tour dans un autre mode ne s’est pas terminé", || {
+    until("the turn in another mode did not end", || {
         !turn_ends(&data, moved).is_empty()
     });
     let kinds = kinds(moved);
@@ -1031,21 +1027,18 @@ fn harness_start_turns_off_the_mcp_servers_it_names() {
                 "engine": "codex",
                 "placement": "folder",
                 "permissionMode": "auto",
-                "consigne": "Travaille.",
+                "consigne": "Work.",
                 "attachments": [],
                 "mcpDisabled": off,
             }),
         )
     };
     let refused = start("desk-mcp-off-wire-1", json!(["a b"])).unwrap_err();
-    assert!(
-        refused.contains("nom de serveur invalide « a b »"),
-        "{refused}"
-    );
+    assert!(refused.contains("invalid server name \"a b\""), "{refused}");
     assert!(events(&data, "desk-mcp-off-wire-1").is_empty());
     let task = "desk-mcp-off-wire-2";
     start(task, json!(["docs"])).unwrap();
-    until("le premier tour ne s’est pas terminé", || {
+    until("the first turn did not end", || {
         !turn_ends(&data, task).is_empty()
     });
     let statuses = window
@@ -1099,7 +1092,7 @@ fn a_daemon_ends_with_the_process_it_watches() {
     assert!(window.call("server_version", Value::Null).is_ok());
     watched.kill().unwrap();
     watched.wait().unwrap();
-    until("le daemon survit au processus qu’il surveille", || {
+    until("the daemon outlives the process it watches", || {
         std::os::unix::net::UnixStream::connect(local::socket(&data)).is_err()
     });
     assert!(data.exists());

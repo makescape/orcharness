@@ -32,25 +32,25 @@ fn parse() -> Result<Args, String> {
     let (mut termorcharnessd, mut embedded_data, mut daemon_data) = (None, None, None);
     let (mut tasks, mut browse, mut iters, mut settle) = (Vec::new(), None, 300, 30);
     while let Some(arg) = it.next() {
-        let mut value = || it.next().ok_or(format!("{arg} attend une valeur"));
+        let mut value = || it.next().ok_or(format!("{arg} expects a value"));
         match arg.as_str() {
             "--termorcharnessd" => termorcharnessd = Some(PathBuf::from(value()?)),
             "--embedded-data" => embedded_data = Some(PathBuf::from(value()?)),
             "--daemon-data" => daemon_data = Some(PathBuf::from(value()?)),
             "--task" => tasks.push(value()?),
             "--browse" => browse = Some(value()?),
-            "--iters" => iters = value()?.parse().map_err(|e| format!("--iters : {e}"))?,
-            "--settle" => settle = value()?.parse().map_err(|e| format!("--settle : {e}"))?,
-            other => return Err(format!("argument inconnu : {other}")),
+            "--iters" => iters = value()?.parse().map_err(|e| format!("--iters: {e}"))?,
+            "--settle" => settle = value()?.parse().map_err(|e| format!("--settle: {e}"))?,
+            other => return Err(format!("unknown argument: {other}")),
         }
     }
     if iters == 0 {
-        return Err("--iters attend au moins 1".into());
+        return Err("--iters expects at least 1".into());
     }
     Ok(Args {
-        termorcharnessd: termorcharnessd.ok_or("--termorcharnessd manquant")?,
-        embedded_data: embedded_data.ok_or("--embedded-data manquant")?,
-        daemon_data: daemon_data.ok_or("--daemon-data manquant")?,
+        termorcharnessd: termorcharnessd.ok_or("--termorcharnessd missing")?,
+        embedded_data: embedded_data.ok_or("--embedded-data missing")?,
+        daemon_data: daemon_data.ok_or("--daemon-data missing")?,
         tasks,
         browse,
         iters,
@@ -75,7 +75,7 @@ fn summary(samples: &mut [f64]) -> String {
 
 #[cfg(not(unix))]
 fn main() {
-    eprintln!("ipc_latency : Unix seulement, comme le socket de termorcharnessd");
+    eprintln!("ipc_latency: Unix only, like the socket of termorcharnessd");
     std::process::exit(2);
 }
 
@@ -94,9 +94,9 @@ fn main() {
     let host = HarnessHost::open(args.embedded_data.clone());
     let first = rpc::dispatch(&host, "harness_status", json!({}));
     println!(
-        "démarrage à froid, embarqué : {:>8.1} ms ({})",
+        "cold start, embedded: {:>8.1} ms ({})",
         ms(t.elapsed()),
-        if first.is_ok() { "ok" } else { "erreur" }
+        if first.is_ok() { "ok" } else { "error" }
     );
     if let Err(e) = first {
         eprintln!("  {e}");
@@ -104,15 +104,15 @@ fn main() {
 
     let t = Instant::now();
     let stream =
-        local::reach(&args.termorcharnessd, &args.daemon_data).expect("daemon injoignable");
+        local::reach(&args.termorcharnessd, &args.daemon_data).expect("daemon unreachable");
     let reached = t.elapsed();
-    let daemon = Connection::open(stream, |_| {}, || {}).expect("connexion au daemon");
+    let daemon = Connection::open(stream, |_| {}, || {}).expect("connection to the daemon");
     let first = daemon.call("harness_status", json!({}));
     println!(
-        "démarrage à froid, daemon   : {:>8.1} ms (socket joignable à {:.1} ms, {})",
+        "cold start, daemon:   {:>8.1} ms (socket reachable at {:.1} ms, {})",
         ms(t.elapsed()),
         ms(reached),
-        if first.is_ok() { "ok" } else { "erreur" }
+        if first.is_ok() { "ok" } else { "error" }
     );
     if let Err(e) = first {
         eprintln!("  {e}");
@@ -139,8 +139,8 @@ fn main() {
                 ready = matches!(found, termorcharness_kernel::python_env::Lookup::Ready(_));
             }
             println!(
-                "python_env::find (environnement {}) : {}",
-                if ready { "prêt" } else { "absent ou modifié" },
+                "python_env::find (environment {}): {}",
+                if ready { "ready" } else { "missing or changed" },
                 summary(&mut times)
             );
         }
@@ -164,14 +164,14 @@ fn main() {
     }
 
     println!(
-        "\n{} itérations alternées par cas, en ms, jusqu'aux octets remis au client\n",
+        "\n{} alternating iterations per case, in ms, until the bytes reach the client\n",
         args.iters
     );
     for (label, method, params) in &cases {
         let reference = match rpc::dispatch(&host, method, params.clone()) {
             Ok(value) => value,
             Err(e) => {
-                println!("{label} : erreur embarquée : {e}");
+                println!("{label}: embedded error: {e}");
                 continue;
             }
         };
@@ -179,9 +179,9 @@ fn main() {
         match daemon.call_raw(method, params.clone()) {
             Ok(raw)
                 if serde_json::from_str::<Value>(raw.get()).ok().as_ref() == Some(&reference) => {}
-            Ok(_) => println!("  (réponses différentes entre les deux modes)"),
+            Ok(_) => println!("  (different answers between the two modes)"),
             Err(e) => {
-                println!("{label} : erreur daemon : {e}");
+                println!("{label}: daemon error: {e}");
                 continue;
             }
         }
@@ -229,15 +229,15 @@ fn main() {
         };
         let (dp, dr) = (overhead(1), overhead(2));
         let [mut e, mut p, mut r] = times;
-        println!("{label}  ({:.1} Kio de réponse)", bytes as f64 / 1024.0);
-        println!("  embarqué          : {}", summary(&mut e));
+        println!("{label}  ({:.1} KiB of answer)", bytes as f64 / 1024.0);
+        println!("  embedded:          {}", summary(&mut e));
         println!(
-            "  daemon, Value     : {}   surcoût {:+.3}",
+            "  daemon, Value:     {}   overhead {:+.3}",
             summary(&mut p),
             dp
         );
         println!(
-            "  daemon, texte brut: {}   surcoût {:+.3}\n",
+            "  daemon, raw text:  {}   overhead {:+.3}\n",
             summary(&mut r),
             dr
         );

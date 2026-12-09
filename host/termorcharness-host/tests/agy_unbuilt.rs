@@ -59,8 +59,8 @@ fn agy_is_unknown_everywhere_and_never_runs() {
         .arg("--version")
         .output()
         .unwrap();
-    assert!(ran.status.success(), "faux agy en échec : {ran:?}");
-    assert!(marker.is_file(), "le faux agy n’a pas laissé son témoin");
+    assert!(ran.status.success(), "fake agy failed: {ran:?}");
+    assert!(marker.is_file(), "the fake agy left no witness");
     std::fs::remove_file(&marker).unwrap();
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut paths = vec![bin.clone()];
@@ -96,13 +96,13 @@ fn agy_is_unknown_everywhere_and_never_runs() {
     };
     assert!(
         found.iter().any(|program| same(program, &agy)),
-        "le faux agy manque au PATH de connexion : {login:?}"
+        "the fake agy is missing from the login PATH: {login:?}"
     );
     if same(&found[0], &agy) {
         every_path(&host, &repo, &data);
     } else {
         termorcharness_sandbox::testing::skip(format_args!(
-            "{} précède le faux agy sur le PATH de connexion",
+            "{} comes before the fake agy on the login PATH",
             found[0].display()
         ));
     }
@@ -112,7 +112,7 @@ fn agy_is_unknown_everywhere_and_never_runs() {
 
     assert!(
         !marker.exists(),
-        "agy lancé : {}",
+        "agy launched: {}",
         std::fs::read_to_string(&marker).unwrap_or_default()
     );
 }
@@ -124,8 +124,8 @@ fn every_path(host: &HarnessHost, repo: &Path, data: &Path) {
     let unknown = |method: &str, params: Value| {
         let refused = call(method, params).unwrap_err();
         assert!(
-            refused.starts_with("moteur agy non branché au harness"),
-            "{method} : {refused}"
+            refused.starts_with("engine agy is not plugged into the harness"),
+            "{method}: {refused}"
         );
     };
     unknown("harness_models", json!({ "engine": "agy" }));
@@ -133,7 +133,7 @@ fn every_path(host: &HarnessHost, repo: &Path, data: &Path) {
         "harness_start",
         json!({
             "taskId": "desk-agy-1", "repo": repo, "engine": "agy", "placement": "folder",
-            "permissionMode": "ask", "consigne": "bonjour", "attachments": [],
+            "permissionMode": "ask", "consigne": "hello", "attachments": [],
         }),
     );
     unknown(

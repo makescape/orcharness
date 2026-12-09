@@ -47,14 +47,14 @@ const KILL_WAIT: Duration = Duration::from_secs(10);
 fn ready() -> Option<(PathBuf, PathBuf)> {
     let Some(package) = std::env::var_os(PACKAGE_ENV).map(PathBuf::from) else {
         termorcharness_sandbox::testing::skip(format_args!(
-            "{PACKAGE_ENV} absent : bun scripts-package.ts --archive, puis {PACKAGE_ENV}=<archive>"
+            "{PACKAGE_ENV} missing: bun scripts-package.ts --archive, then {PACKAGE_ENV}=<archive>"
         ));
         return None;
     };
     termorcharness_sandbox::testing::backend_or_skip()?;
     let Some(python) = termorcharness_kernel::find_python() else {
         termorcharness_sandbox::testing::skip(
-            "les agents scriptés sont des scripts Python 3, introuvables ici",
+            "the scripted agents are Python 3 scripts, not found here",
         );
         return None;
     };
@@ -103,7 +103,7 @@ fn install(package: &Path, dir: &Path) -> (PathBuf, Value) {
         assert_eq!(entry["sha256"].as_str(), Some(digest.as_str()), "{path}");
         if entry["executable"] == true {
             let mode = std::fs::metadata(&file).unwrap().permissions().mode();
-            assert_ne!(mode & 0o100, 0, "{path} n’est pas exécutable ({mode:o})");
+            assert_ne!(mode & 0o100, 0, "{path} is not executable ({mode:o})");
         }
     }
     (root, manifest)
@@ -180,7 +180,7 @@ impl Deadline {
         let left = self.at.saturating_duration_since(Instant::now());
         if left.is_zero() {
             panic!(
-                "échéance de {} s du cycle dépassée : {}",
+                "cycle deadline of {} s passed: {}",
                 self.limit.as_secs(),
                 step()
             );
@@ -309,12 +309,7 @@ impl Daemon {
             sampling,
         };
         while std::os::unix::net::UnixStream::connect(local::socket(data)).is_err() {
-            deadline.left(|| {
-                format!(
-                    "termorcharnessd n’a pas ouvert son socket\n{}",
-                    daemon.log()
-                )
-            });
+            deadline.left(|| format!("termorcharnessd did not open its socket\n{}", daemon.log()));
             std::thread::sleep(Duration::from_millis(50));
         }
         daemon
@@ -347,7 +342,7 @@ impl Daemon {
                 assert!(status.success(), "{status}\n{}", self.log());
                 break;
             }
-            deadline.left(|| format!("termorcharnessd ne sort pas\n{}", self.log()));
+            deadline.left(|| format!("termorcharnessd does not exit\n{}", self.log()));
             std::thread::sleep(Duration::from_millis(50));
         }
         self.sampling.store(false, Ordering::Relaxed);
@@ -357,7 +352,7 @@ impl Daemon {
             if left.is_empty() {
                 break;
             }
-            deadline.left(|| format!("des processus survivent à termorcharnessd : {left:?}"));
+            deadline.left(|| format!("processes outlive termorcharnessd: {left:?}"));
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -446,7 +441,7 @@ fn turn(
             "engine": engine,
             "placement": "folder",
             "permissionMode": "auto",
-            "consigne": "Additionne.",
+            "consigne": "Add.",
             "attachments": [],
         }),
     );
@@ -472,13 +467,13 @@ fn turn(
                     assert!(
                         !transcript.to_string().contains("\"turn.failed\""),
                         "{}",
-                        explain(&format!("le tour {engine} a échoué : {transcript}"))
+                        explain(&format!("the {engine} turn failed: {transcript}"))
                     );
                     return transcript;
                 }
             }
         }
-        deadline.left(|| explain(&format!("le tour {engine} du paquet ne s’est pas terminé")));
+        deadline.left(|| explain(&format!("the {engine} turn of the package did not end")));
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -552,7 +547,7 @@ fn claude_cycle(
         parents
             .lines()
             .any(|line| line.starts_with(&*bridge.to_string_lossy())),
-        "aucun lancement par {} :\n{parents}",
+        "no launch by {}:\n{parents}",
         bridge.display()
     );
     daemon.shut_down(&window, &deadline);
@@ -620,7 +615,7 @@ fn a_bridge_that_hangs_fails_within_the_cycle_and_leaves_no_process() {
             .unwrap();
         assert!(
             seen.lock().unwrap().contains_key(&pid),
-            "{pid} jamais suivi : {message}"
+            "{pid} never followed: {message}"
         );
     }
     assert_eq!(alive(&seen), Vec::<u32>::new(), "{message}");

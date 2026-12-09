@@ -107,7 +107,7 @@ impl Daemon {
             if let Some(status) = self.child.try_wait().unwrap() {
                 return status;
             }
-            assert!(Instant::now() < deadline, "termorcharnessd ne s’arrête pas");
+            assert!(Instant::now() < deadline, "termorcharnessd does not stop");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -175,7 +175,7 @@ fn the_daemon_ends_with_its_standard_input() {
     // The data are free again for a window's own harness.
     let deadline = Instant::now() + WAIT;
     while local::hold_in_process(&data).unwrap().is_none() {
-        assert!(Instant::now() < deadline, "verrou gardé après la sortie");
+        assert!(Instant::now() < deadline, "lock kept after the exit");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -209,7 +209,7 @@ fn a_second_daemon_on_the_same_data_is_refused() {
     assert!(!second.status.success());
     assert!(second.stdout.is_empty());
     let error = String::from_utf8_lossy(&second.stderr);
-    assert!(error.contains("déjà ouvert"), "{error}");
+    assert!(error.contains("already open"), "{error}");
     // The first one never noticed.
     assert!(first.call("harness_status", Value::Null).is_ok());
 }
