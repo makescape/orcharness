@@ -135,7 +135,8 @@ matplotlib figures still open at the end of a cell. No command-line search tool 
 A cell running longer than 60 s is interrupted. Environment notices about the engine's read-only sandbox or approvals \
 describe its disabled built-in tools. The task context describes the `run_code` kernel at engine startup. A later \
 operator permission-mode note gives the updated capabilities. If an action is refused, do not work around it: \
-explain what was blocked. Reply in the language of the user's request, concisely, and end with a summary of what you \
+explain what was blocked. Asking the operator through a route the task context offers for it (such as \
+`termorcharness.host_command`) is not working around a refusal. Reply in the language of the user's request, concisely, and end with a summary of what you \
 did and verified. Never write an em dash (—) in your replies: use a comma, a colon or parentheses instead.");
 
 /// Note for a task without a repository: the instructions speak of a git worktree.

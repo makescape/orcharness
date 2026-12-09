@@ -150,6 +150,13 @@ impl Harness {
         // with the values read during the cell too: the file may be gone since.
         let values = task.secrets.values_with(&seen);
         let (mut output, held) = engine_output(&outcome, &output, state_lost, &values);
+        if host_command
+            && output["stdout"]
+                .as_str()
+                .is_some_and(super::host_command::socket_refusal)
+        {
+            output["hostCommand"] = json!(super::host_command::HINT);
+        }
         let mut result = json!({ "toolId": tool_id, "outcome": outcome });
         if user_turn.is_some() {
             result["userShell"] = json!(true);
