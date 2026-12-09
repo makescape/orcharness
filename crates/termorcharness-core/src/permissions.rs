@@ -67,7 +67,7 @@ pub struct Card {
     /// Whether an answer may cover the same request beyond this card.
     pub groupable: bool,
     /// For a request that leaves the machine from a tainted task: why this card
-    /// is asked on its own (`contexte contaminé par `.env``, [`crate::taint`]).
+    /// is asked on its own (`context tainted by `.env``, [`crate::taint`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub taint: Option<String>,
     /// On a card of `secret.call` whose identity has no value yet: the card also asks

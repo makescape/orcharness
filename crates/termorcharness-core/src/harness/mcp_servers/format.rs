@@ -661,7 +661,7 @@ fn read_reference(base: &Path, path: &str) -> String {
 
 /// Every string of one of OpenCode's servers that a substitution may feed, with the
 /// field it feeds, in the user's words: `commande`, `argument`, `cwd`, `url`,
-/// `environnement NAME`, `en-tête NAME`, `oauth KEY`.
+/// `environment NAME`, `header NAME`, `oauth KEY`.
 fn fed_strings(server: &Value) -> Vec<(String, &str)> {
     let mut fed = Vec::new();
     let Some(object) = server.as_object() else {

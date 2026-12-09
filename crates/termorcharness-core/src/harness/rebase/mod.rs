@@ -33,7 +33,7 @@ use termorcharness_git::{
 };
 use termorcharness_store::journal::Event;
 
-/// Paths a refusal names before « et N autres ».
+/// Paths a refusal names before "and N others".
 const NAMED: usize = 10;
 /// Paths a journal event keeps; the count says how many there were.
 const JOURNALED: usize = 200;
