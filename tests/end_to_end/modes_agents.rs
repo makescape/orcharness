@@ -310,7 +310,7 @@ fn a_sub_agent_is_never_confined_around_the_data_directory() {
     assert_eq!(result.payload["status"], "error");
     let output = result.payload["output"].as_str().unwrap();
     assert!(
-        output.contains("delegate") && output.contains("termorcharness data"),
+        output.contains("delegate") && output.contains("termorcharness's data"),
         "{output}"
     );
     harness.close_task(task).unwrap();

@@ -952,7 +952,7 @@ fn a_reviewer_around_the_data_is_refused_before_its_engine_connects() {
     );
     let folder = termorcharness_platform::canonicalize(dir.path()).unwrap();
     assert!(
-        error.contains("termorcharness data") && error.contains(folder.to_str().unwrap()),
+        error.contains("termorcharness's data") && error.contains(folder.to_str().unwrap()),
         "{error}"
     );
     assert!(!events.iter().any(|e| e.kind == "runtime.auxiliary_started"));

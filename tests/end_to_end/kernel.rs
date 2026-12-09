@@ -1223,7 +1223,7 @@ fn a_task_in_a_folder_holding_the_data_directory_is_refused() {
         .map(drop)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("termorcharness data"), "{error}");
+    assert!(error.contains("termorcharness's data"), "{error}");
     assert!(harness
         .journal()
         .task_events("around-1")
@@ -1270,7 +1270,7 @@ fn a_kernel_is_granted_nothing_around_the_data_nor_an_account_folder_in_it() {
         .map(drop)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("termorcharness data"), "{error}");
+    assert!(error.contains("termorcharness's data"), "{error}");
     assert!(!data.join("worktrees/inside-1").exists());
 
     let account = data.join("codex-home");
@@ -1309,7 +1309,7 @@ fn a_kernel_never_becomes_confined_in_a_folder_holding_the_data_directory() {
         .set_mode(&mut task, PermissionMode::Plan)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("termorcharness data"), "{error}");
+    assert!(error.contains("termorcharness's data"), "{error}");
     assert_eq!(task.mode(), PermissionMode::Full);
     harness.close_task(task).unwrap();
 }
@@ -1332,7 +1332,7 @@ fn a_full_access_task_whose_engine_is_confined_is_refused_before_anything_is_wri
         .map(drop)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("termorcharness data"), "{error}");
+    assert!(error.contains("termorcharness's data"), "{error}");
     assert!(harness
         .journal()
         .task_events("full-early")
@@ -1377,7 +1377,7 @@ fn a_fork_or_a_reopening_around_the_data_is_refused_before_anything_is_written()
         .map(drop)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("termorcharness data"), "{error}");
+    assert!(error.contains("termorcharness's data"), "{error}");
     assert!(harness.journal().task_events("fork-1").unwrap().is_empty());
     assert!(!data.join("worktrees/fork-1").exists());
     let reopened = |harness: &Harness| {
@@ -1395,7 +1395,7 @@ fn a_fork_or_a_reopening_around_the_data_is_refused_before_anything_is_written()
         .map(drop)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("termorcharness data"), "{error}");
+    assert!(error.contains("termorcharness's data"), "{error}");
     assert_eq!(reopened(&harness), before);
 }
 

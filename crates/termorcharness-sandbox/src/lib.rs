@@ -730,7 +730,7 @@ pub fn refuse_enclosing(folder: &Path, data_dir: &Path) -> Result<(), SandboxErr
     let data = resolve_existing(data_dir)?;
     if data.starts_with(&folder) {
         return Err(SandboxError::InvalidPath(format!(
-            "{} holds the termorcharness data ({}), including the accounts' logins: choose a folder that does not hold it",
+            "{} holds termorcharness's data ({}), including the accounts' logins: choose a folder that does not hold it",
             folder.display(),
             data.display()
         )));
@@ -940,7 +940,7 @@ mod enclosing {
         }
         for folder in [dir.path(), &dir.path().join("var"), &data] {
             let error = refuse_enclosing(folder, &data).unwrap_err().to_string();
-            assert!(error.contains("termorcharness data"), "{error}");
+            assert!(error.contains("termorcharness's data"), "{error}");
         }
         for folder in [&inside, &beside] {
             assert!(refuse_enclosing(folder, &data).is_ok(), "{folder:?}");
