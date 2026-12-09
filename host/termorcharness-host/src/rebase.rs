@@ -25,7 +25,7 @@ impl HarnessHost {
             };
             match session.view().state {
                 TaskState::Running | TaskState::Starting => Err(
-                    "l’agent travaille encore : attends la fin du tour pour rejouer ses changements"
+                    "the agent is still working: wait for the end of the turn to replay its changes"
                         .to_string(),
                 ),
                 TaskState::Idle => {
@@ -37,7 +37,7 @@ impl HarnessHost {
         })?;
         match open {
             Some(answer) => answer.recv().map_err(|_| {
-                "la tâche s’est fermée avant la reprise sur le projet : réessaie".to_string()
+                "the task closed before the replay on the project: try again".to_string()
             })?,
             None => ready
                 .harness
@@ -121,7 +121,7 @@ mod tests {
         while !done() {
             assert!(
                 std::time::Instant::now() < deadline,
-                "attendu en vain : {what}"
+                "waited in vain: {what}"
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
@@ -194,7 +194,7 @@ mod tests {
             engines::scripted("tool", &log),
             None,
             None,
-            turn("Écris"),
+            turn("Write"),
             false,
         )
         .unwrap();
@@ -206,20 +206,20 @@ mod tests {
                 .filter(|card| card.task_id == task_id)
                 .collect::<Vec<_>>()
         };
-        wait_for("une carte du tour", || !waiting().is_empty());
+        wait_for("a card of the turn", || !waiting().is_empty());
         // The project moves while the turn waits for its card.
         std::fs::write(repo.join("b.txt"), "b\n").unwrap();
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-q", "-m", "moved"]);
         let refused = host.rebase_task(task_id, false).unwrap_err();
-        assert!(refused.contains("travaille encore"), "{refused}");
+        assert!(refused.contains("still working"), "{refused}");
         assert!(
             rebase_events(&host, task_id).is_empty(),
             "nothing journaled"
         );
         assert!(!worktree.join("b.txt").exists(), "nothing written");
 
-        wait_for("la fin du tour", || {
+        wait_for("the end of the turn", || {
             for card in waiting() {
                 let allow = Answer {
                     decision: Decision::Allow,
@@ -229,7 +229,7 @@ mod tests {
             }
             state(&host, task_id) == Some(TaskState::Idle)
         });
-        assert!(worktree.join("hello.txt").exists(), "le tour a écrit");
+        assert!(worktree.join("hello.txt").exists(), "the turn wrote");
 
         let rebased = host.rebase_task(task_id, false).unwrap();
         assert!(rebased.conflicts.is_empty());
@@ -247,8 +247,8 @@ mod tests {
         assert_eq!(files, ["hello.txt", "t.txt"]);
 
         // The next turn runs on the rebased folder.
-        host.send(task_id, turn("Encore")).unwrap();
-        wait_for("le tour suivant", || {
+        host.send(task_id, turn("Again")).unwrap();
+        wait_for("the next turn", || {
             for card in waiting() {
                 let allow = Answer {
                     decision: Decision::Allow,
@@ -269,7 +269,7 @@ mod tests {
         let again = host.rebase_task(task_id, false).unwrap_err();
         assert!(again.contains("rien à faire"), "{again}");
         host.close(task_id).unwrap();
-        wait_for("la fermeture", || {
+        wait_for("the close", || {
             state(&host, task_id) == Some(TaskState::Closed)
         });
     }

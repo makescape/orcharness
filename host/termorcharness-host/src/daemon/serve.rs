@@ -43,7 +43,7 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(30);
 const PYTHON_STOP_WAIT: Duration = Duration::from_secs(2);
 /// As long as a write may take, so a slow answer is not taken for a lost one.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(35);
-const UNANSWERED: &str = "arrêt abandonné : la réponse n’a pas pu être envoyée";
+const UNANSWERED: &str = "stop abandoned: the answer could not be sent";
 
 /// A writer whose every write is timed: once one has waited longer than its limit, a
 /// watchdog calls `stalled`. The standard streams have no write timeout of their own.
@@ -234,7 +234,7 @@ impl Daemon {
                     Ok(termorcharness_rpc::session::SessionList::default())
                 } else {
                     serde_json::from_value(request.params)
-                        .map_err(|e| format!("paramètres d’abonnement invalides : {e}"))
+                        .map_err(|e| format!("invalid subscription parameters: {e}"))
                 };
                 params.and_then(|params| {
                     self.host
@@ -266,13 +266,17 @@ impl Daemon {
 
     /// The successful reset reply must reach the desktop before this daemon exits.
     fn factory_reset(&self, out: &Outbox, request: Request, client: &crate::reset::gate::Client) {
-        let outcome = self.reset(request.params, client).and_then(|(report, _reservation)| {
-            if !out.send(&Response::of(request.id, Ok(report))) || !out.flush(FLUSH_TIMEOUT) {
-                return Err("réinitialisation effectuée mais réponse non envoyée : redémarre termorcharness pour reprendre".into());
-            }
-            self.remove_socket();
-            exit_after_cleanups();
-        });
+        let outcome = self
+            .reset(request.params, client)
+            .and_then(|(report, _reservation)| {
+                if !out.send(&Response::of(request.id, Ok(report))) || !out.flush(FLUSH_TIMEOUT) {
+                    return Err(
+                        "reset done but answer not sent: restart termorcharness to go on".into(),
+                    );
+                }
+                self.remove_socket();
+                exit_after_cleanups();
+            });
         out.send(&Response::of(request.id, outcome));
     }
 
@@ -493,10 +497,7 @@ mod tests {
             .reset(json!({"dataDir": data}), &caller)
             .err()
             .unwrap();
-        assert!(
-            error.contains("1 autre(s) client(s) connecté(s)"),
-            "{error}"
-        );
+        assert!(error.contains("1 other client(s) connected"), "{error}");
         assert!(!login.is_cancelled());
         assert!(!ready
             .install_cancelled

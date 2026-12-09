@@ -63,7 +63,7 @@ impl UiApprover {
             .get(card_id)
             .filter(|pending| pending.deadline > Instant::now())
             .map(|pending| pending.payload.clone())
-            .ok_or_else(|| "carte déjà traitée ou inconnue".into())
+            .ok_or_else(|| "card already handled or unknown".into())
     }
 
     pub fn answer(&self, card_id: &str, answer: Answer) -> Result<(), String> {
@@ -71,18 +71,18 @@ impl UiApprover {
         let card = pending
             .get(card_id)
             .filter(|card| card.deadline > Instant::now())
-            .ok_or("carte déjà traitée ou inconnue")?;
+            .ok_or("card already handled or unknown")?;
         if answer.scope == Scope::Project
             && (answer.decision != Decision::Allow || card.payload.project_rule.is_none())
         {
-            return Err("aucune règle de projet ne peut couvrir cette décision".into());
+            return Err("no project rule can cover this decision".into());
         }
         let card = pending
             .remove(card_id)
             .expect("pending card checked under lock");
         card.reply
             .send(answer)
-            .map_err(|_| "carte déjà traitée ou inconnue".into())
+            .map_err(|_| "card already handled or unknown".into())
     }
 
     fn questions(&self) -> MutexGuard<'_, HashMap<String, PendingQuestion>> {
@@ -105,7 +105,7 @@ impl UiApprover {
 
     pub fn answer_question(&self, id: &str, answers: QuestionAnswers) -> Result<(), String> {
         let mut pending = self.questions();
-        let unknown = || format!("question {id} déjà traitée ou inconnue");
+        let unknown = || format!("question {id} already handled or unknown");
         let question = pending
             .get(id)
             .filter(|question| question.deadline > Instant::now())
@@ -116,20 +116,16 @@ impl UiApprover {
                 .questions
                 .iter()
                 .find(|item| item.id == *key)
-                .ok_or_else(|| format!("identifiant de question inconnu : {key}"))?;
+                .ok_or_else(|| format!("unknown question identifier: {key}"))?;
             let max = if item.multi_select { 4 } else { 1 };
             if !(1..=max).contains(&values.len()) {
-                return Err(format!(
-                    "nombre de réponses invalide pour la question {key}"
-                ));
+                return Err(format!("invalid number of answers for question {key}"));
             }
             if values
                 .iter()
                 .any(|value| value.chars().take(2001).count() > 2000)
             {
-                return Err(format!(
-                    "réponse de plus de 2 000 caractères pour la question {key}"
-                ));
+                return Err(format!("answer over 2,000 characters for question {key}"));
             }
         }
         let question = pending

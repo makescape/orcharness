@@ -19,9 +19,7 @@ pub(crate) fn release(data_dir: &std::path::Path, task: &str, id: &str) {
         .join(id);
     if let Err(error) = std::fs::remove_dir_all(&staged) {
         if error.kind() != std::io::ErrorKind::NotFound {
-            eprintln!(
-                "[termorcharness] pièces jointes d’une admission jouée non retirées : {error}"
-            );
+            eprintln!("[termorcharness] attachments of a played admission not removed: {error}");
         }
     }
 }
@@ -67,7 +65,7 @@ impl Queue {
                 event.payload["admissionId"]
                     .as_str()
                     .map(str::to_owned)
-                    .ok_or_else(|| "admission sans identifiant".to_owned())
+                    .ok_or_else(|| "admission without an identifier".to_owned())
             })
             .transpose()
     }
@@ -90,7 +88,7 @@ impl Queue {
             return Ok(None);
         };
         if existing.payload["requestDigest"] != identity.request_digest {
-            return Err("la clé d’idempotence a déjà servi pour une autre demande".into());
+            return Err("the idempotency key was already used for another request".into());
         }
         Ok(Some(existing))
     }
@@ -145,14 +143,14 @@ impl Queue {
             let discarded = root.join("queued-turns").join(&id);
             if let Err(error) = std::fs::remove_dir_all(&discarded) {
                 eprintln!(
-                    "[termorcharness] pièces jointes d’une admission répétée non retirées : {error}"
+                    "[termorcharness] attachments of a repeated admission not removed: {error}"
                 );
             }
         }
         let (event, created) = admitted.map_err(|error| error.to_string())?;
         let admitted = event.payload["admissionId"]
             .as_str()
-            .ok_or("admission sans identifiant")?;
+            .ok_or("admission without an identifier")?;
         Ok((admitted.into(), created))
     }
 
@@ -233,7 +231,7 @@ impl Queue {
             let p = &event.payload;
             let id = p["admissionId"]
                 .as_str()
-                .ok_or("admission sans identifiant")?;
+                .ok_or("admission without an identifier")?;
             if consumed.contains(id) {
                 // Started or failed before a crash, its journal entry committed: what it
                 // staged is never read again.
@@ -269,7 +267,7 @@ impl Queue {
         let mut turn = Turn::mail();
         turn.consigne = p["consigne"]
             .as_str()
-            .ok_or("admission sans consigne")?
+            .ok_or("admission without a prompt")?
             .into();
         (turn.attachments, turn.images) = Turn::recover_attachments(
             &self.dir.join("runtime-context").join(task),
@@ -295,5 +293,5 @@ fn narrow(ceiling: &mut Option<PermissionMode>, mode: PermissionMode) {
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, String> {
-    serde_json::from_value(value.clone()).map_err(|e| format!("demande en attente illisible : {e}"))
+    serde_json::from_value(value.clone()).map_err(|e| format!("pending request unreadable: {e}"))
 }

@@ -153,7 +153,10 @@ impl HarnessHost {
         let data_dir = reset::canonical_original(&data_dir)?;
         let _opening_disk = reset::opening(&data_dir)?;
         if reset::pending(&data_dir)? {
-            return Err("réinitialisation en attente : appelle reset::resume puis reset::finish avant d’ouvrir le harness".into());
+            return Err(
+                "reset pending: call reset::resume then reset::finish before opening the harness"
+                    .into(),
+            );
         }
         reset::ownership::opening(&data_dir)?;
         termorcharness_platform::private_dir(&data_dir).map_err(|e| e.to_string())?;
@@ -232,7 +235,7 @@ impl HarnessHost {
         // The back office reads the journal through it. Without it the app works the same;
         // another launch, or `termorcharness api serve`, may already hold the socket.
         if let Err(error) = Self::start_api(&api_data_dir, &reset) {
-            eprintln!("[termorcharness] API locale non démarrée : {error}");
+            eprintln!("[termorcharness] local API not started: {error}");
         }
         model_catalog::start_managed(&data_dir, &reset)?;
         // Experimental `sandbox.windows_guard`, never executed: the known preconditions of
@@ -245,13 +248,13 @@ impl HarnessHost {
                 use std::io::Write;
                 let _ = writeln!(
                     std::io::stderr(),
-                    "[termorcharness] sandbox.windows_guard : {sentence}"
+                    "[termorcharness] sandbox.windows_guard: {sentence}"
                 );
             };
             match termorcharness_sandbox::windows_preconditions(&data_dir).as_deref() {
                 Some([]) => say(
-                    "préconditions connues d'AppContainer réunies (lanceur trouvé, données hors \
-                     de C:\\Users)",
+                    "known AppContainer preconditions met (launcher found, data outside \
+                     C:\\Users)",
                 ),
                 Some(unmet) => unmet.iter().for_each(|sentence| say(sentence)),
                 None => {}
@@ -277,9 +280,7 @@ impl HarnessHost {
                 }
             });
             if let Err(error) = spawned {
-                say(&format!(
-                    "lancement de test AppContainer non démarré : {error}"
-                ));
+                say(&format!("AppContainer trial launch not started: {error}"));
             }
         }
         let harness = Arc::new(harness);
@@ -342,7 +343,7 @@ impl HarnessHost {
                         if prepared.installed =>
                     {
                         eprintln!(
-                            "[termorcharness] environnement Python du kernel prêt en {} s : {}",
+                            "[termorcharness] kernel Python environment ready in {} s: {}",
                             prepared.duration.as_secs(),
                             prepared.env.dir.display()
                         )
@@ -352,7 +353,7 @@ impl HarnessHost {
                     Err(error) => eprintln!("[termorcharness] {error}"),
                 });
         if let Err(error) = spawned {
-            eprintln!("[termorcharness] environnement Python non préparé : {error}");
+            eprintln!("[termorcharness] Python environment not prepared: {error}");
         }
     }
 }

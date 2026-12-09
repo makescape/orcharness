@@ -19,7 +19,7 @@ pub use termorcharness_rpc::files::{DirEntry, Kind, TaskDir};
 /// The folder asked, relative to the task's folder: `""` is the folder itself,
 /// an absolute path is accepted inside it, and nothing else.
 fn folder_path(asked: &str, roots: &[&str]) -> Result<String, String> {
-    let outside = || format!("{asked} est hors du dossier de la tâche");
+    let outside = || format!("{asked} is outside the task folder");
     let path = relative_path(asked, roots).ok_or_else(outside)?;
     let path = path.trim_end_matches('/');
     if path.is_empty() {
@@ -33,7 +33,7 @@ fn folder_path(asked: &str, roots: &[&str]) -> Result<String, String> {
         return Err(outside());
     }
     if parts.iter().any(|part| is_git_dir(part)) {
-        return Err("le dossier .git ne s’affiche pas".into());
+        return Err("the .git folder is not shown".into());
     }
     Ok(path.to_string())
 }
@@ -145,8 +145,8 @@ fn list_with(
     let (found, more) = list_beneath(root, &path, MAX_ENTRIES + 1).map_err(|e| {
         let shown = if path.is_empty() { "." } else { path.as_str() };
         match e.kind() {
-            ErrorKind::NotFound => format!("{shown} n’existe pas dans le dossier de la tâche"),
-            _ => format!("{shown} : {e}"),
+            ErrorKind::NotFound => format!("{shown} does not exist in the task folder"),
+            _ => format!("{shown}: {e}"),
         }
     })?;
     let ignores = Ignores::load(root, &path, global);

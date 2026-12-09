@@ -21,7 +21,7 @@ pub fn server_name(value: &str) -> Result<String, String> {
     match termorcharness_core::mcp::valid_server_name(value) {
         true => Ok(value.to_owned()),
         false => Err(format!(
-            "nom de serveur invalide « {value} » : lettres, chiffres, - et _, 64 au plus"
+            "invalid server name \"{value}\": letters, digits, - and _, 64 at most"
         )),
     }
 }
@@ -31,7 +31,7 @@ pub fn server_name(value: &str) -> Result<String, String> {
 pub fn server_source(value: Option<String>) -> Result<Option<String>, String> {
     match value.as_deref() {
         None | Some("claude" | "codex" | "opencode" | "user") => Ok(value),
-        Some(_) => Err("source invalide : claude, codex, opencode ou user".into()),
+        Some(_) => Err("invalid source: claude, codex, opencode or user".into()),
     }
 }
 
@@ -39,7 +39,7 @@ pub fn server_source(value: Option<String>) -> Result<Option<String>, String> {
 pub fn server_config(value: Value) -> Result<Value, String> {
     let size = serde_json::to_vec(&value).map_or(usize::MAX, |v| v.len());
     if !value.is_object() || size > MAX_CONFIG {
-        return Err("configuration de serveur invalide : un objet JSON est attendu".into());
+        return Err("invalid server configuration: a JSON object is expected".into());
     }
     Ok(value)
 }
@@ -201,7 +201,7 @@ impl HarnessHost {
 
     pub fn mcp_login_paste(&self, id: u64, url: &str) -> Result<McpLogin, String> {
         if url.len() > MAX_CONFIG || url.contains('\0') {
-            return Err("adresse de retour invalide".into());
+            return Err("invalid return address".into());
         }
         let harness = &self.ready_ref()?.harness;
         harness

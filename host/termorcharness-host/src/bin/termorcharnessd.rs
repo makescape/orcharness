@@ -31,14 +31,14 @@ fn main() {
         match termorcharness_host::daemon::local::factory_reset_command(&args[1..]) {
             Ok(answer) => println!("{answer}"),
             Err(error) => {
-                eprintln!("termorcharnessd : {error}");
+                eprintln!("termorcharnessd: {error}");
                 std::process::exit(1);
             }
         }
         return;
     }
     if let Err(error) = termorcharness_host::daemon::local::run(args) {
-        eprintln!("termorcharnessd : {error}");
+        eprintln!("termorcharnessd: {error}");
         std::process::exit(1);
     }
 }

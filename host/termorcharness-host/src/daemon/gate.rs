@@ -2,9 +2,9 @@
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-pub const STOPPING: &str = "le serveur termorcharness s’arrête : réessaie dans un instant";
-pub const BUSY: &str = "des sessions travaillent sur cette machine";
-const ALREADY: &str = "un arrêt du serveur termorcharness est déjà en cours";
+pub const STOPPING: &str = "the termorcharness server is stopping: try again in a moment";
+pub const BUSY: &str = "sessions are working on this machine";
+const ALREADY: &str = "a stop of the termorcharness server is already running";
 
 #[derive(Default)]
 struct State {

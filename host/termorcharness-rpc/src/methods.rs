@@ -253,7 +253,7 @@ mod tests {
         for method in METHODS {
             let name = method.name;
             assert!(name.starts_with("harness_"), "{name}");
-            assert!(names.insert(name), "{name} deux fois");
+            assert!(names.insert(name), "{name} twice");
             assert!(![
                 SUBSCRIBE,
                 SERVER_VERSION,

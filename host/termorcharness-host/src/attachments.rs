@@ -135,22 +135,22 @@ impl Turn {
         root: &Path,
         refs: &serde_json::Value,
     ) -> Result<(Vec<Attachment>, Vec<ToolImage>), String> {
-        let refs = refs
-            .as_array()
-            .ok_or("références des pièces jointes illisibles")?;
+        let refs = refs.as_array().ok_or("attachment references unreadable")?;
         let mut attachments = Vec::new();
         let mut images = Vec::new();
         // The limits of admission, each part on its own (`decode`, `decode_images`).
         let image_refs = refs.iter().filter(|r| r["image"] == true).count();
         if refs.len() - image_refs > MAX_FILES || image_refs > MAX_IMAGES_PER_TURN {
-            return Err("trop de pièces jointes en attente".into());
+            return Err("too many pending attachments".into());
         }
         let mut total = 0;
         for reference in refs {
             let path = reference["path"]
                 .as_str()
-                .ok_or("pièce jointe sans référence")?;
-            let name = reference["name"].as_str().ok_or("pièce jointe sans nom")?;
+                .ok_or("attachment without a reference")?;
+            let name = reference["name"]
+                .as_str()
+                .ok_or("attachment without a name")?;
             let image = reference["image"] == true;
             let limit = if image {
                 termorcharness_core::image::MAX_USER_IMAGE_BYTES
@@ -158,12 +158,12 @@ impl Turn {
                 MAX_BYTES
             };
             let (bytes, cut) = termorcharness_core::harness::read_beneath(root, path, limit as u64)
-                .map_err(|e| format!("pièce jointe en attente {path} : {e}"))?;
+                .map_err(|e| format!("pending attachment {path}: {e}"))?;
             if !image {
                 total += bytes.len();
             }
             if cut || total > MAX_BYTES {
-                return Err("pièces jointes en attente trop grandes".into());
+                return Err("pending attachments too large".into());
             }
             // Old admissions predate integrity metadata and remain readable.
             // A partially written or malformed new record must never bypass it.
@@ -174,15 +174,15 @@ impl Turn {
                     let valid_hash =
                         hash.as_str() == Some(format!("{:x}", Sha256::digest(&bytes)).as_str());
                     if !valid_size || !valid_hash {
-                        return Err(format!("pièce jointe en attente altérée : {path}"));
+                        return Err(format!("pending attachment altered: {path}"));
                     }
                 }
-                _ => return Err(format!("vérification de pièce jointe incomplète : {path}")),
+                _ => return Err(format!("attachment check incomplete: {path}")),
             }
             if image {
                 images.push(
                     ToolImage::joined(bytes, name)
-                        .map_err(|e| format!("image en attente illisible : {e}"))?,
+                        .map_err(|e| format!("pending image unreadable: {e}"))?,
                 );
                 continue;
             }
@@ -240,7 +240,7 @@ impl Turn {
             return Ok(self.consigne);
         }
         let paths = store(worktree, &self.attachments)
-            .map_err(|e| format!("pièces jointes non écrites : {e}"))?;
+            .map_err(|e| format!("attachments not written: {e}"))?;
         // Read by the model: in English.
         let list = paths
             .iter()
@@ -257,10 +257,10 @@ impl Turn {
 }
 
 /// The images of one message, checked once here ([`ToolImage::from_data_url`]): the
-/// message is refused, in French, on the first one that does not pass.
+/// message is refused, in English, on the first one that does not pass.
 pub fn decode_images(inputs: Vec<ImageInput>) -> Result<Vec<ToolImage>, String> {
     if inputs.len() > MAX_IMAGES_PER_TURN {
-        return Err(format!("{MAX_IMAGES_PER_TURN} images au plus par message"));
+        return Err(format!("{MAX_IMAGES_PER_TURN} images at most per message"));
     }
     inputs
         .into_iter()
@@ -272,26 +272,26 @@ pub fn decode_images(inputs: Vec<ImageInput>) -> Result<Vec<ToolImage>, String> 
                 .map(safe_name)
                 .unwrap_or_else(|| format!("image {}", index + 1));
             ToolImage::from_data_url(&input.content, &label)
-                .map_err(|error| format!("images[{index}] refusée : {error}"))
+                .map_err(|error| format!("images[{index}] refused: {error}"))
         })
         .collect()
 }
 
 pub fn decode(inputs: Vec<AttachmentInput>) -> Result<Vec<Attachment>, String> {
     if inputs.len() > MAX_FILES {
-        return Err(format!("{MAX_FILES} pièces jointes au plus par message"));
+        return Err(format!("{MAX_FILES} attachments at most per message"));
     }
     let mut total = 0;
     let mut attachments = Vec::with_capacity(inputs.len());
     for (index, input) in inputs.into_iter().enumerate() {
         // Named by its place, never by what the client sent.
         let bytes = data_url_bytes(&input.content).ok_or_else(|| {
-            format!("attachments[{index}].content : une URL data: en base64 est attendue")
+            format!("attachments[{index}].content: a base64 data: URL is expected")
         })?;
         total += bytes.len();
         if total > MAX_BYTES {
             return Err(format!(
-                "les pièces jointes dépassent {} Mio",
+                "the attachments are over {} MiB",
                 MAX_BYTES / (1024 * 1024)
             ));
         }
@@ -340,7 +340,7 @@ fn safe_name(name: &str) -> String {
     let clean: String = tail.into_iter().rev().collect();
     let stem = clean.split('.').next().unwrap_or_default();
     if clean.is_empty() {
-        "fichier".into()
+        "file".into()
     } else if RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r)) {
         format!("_{clean}")
     } else {
@@ -377,7 +377,7 @@ fn store(worktree: &Path, attachments: &[Attachment]) -> io::Result<Vec<String>>
         paths.push(saved.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "trop de noms de pièces jointes déjà occupés",
+                "too many attachment names already taken",
             )
         })?);
     }
@@ -428,8 +428,8 @@ pub(crate) mod tests {
         assert_eq!(safe_name("../../secret.txt"), "secret.txt");
         assert_eq!(safe_name("..\\..\\secret.txt"), "secret.txt");
         assert_eq!(safe_name("a:b?.txt"), "a_b_.txt");
-        assert_eq!(safe_name(".."), "fichier");
-        assert_eq!(safe_name(""), "fichier");
+        assert_eq!(safe_name(".."), "file");
+        assert_eq!(safe_name(""), "file");
         assert_eq!(safe_name("CON.txt"), "_CON.txt");
         assert_eq!(safe_name(&format!("{}.png", "x".repeat(300))).len(), 120);
         assert!(safe_name(&format!("{}.png", "x".repeat(300))).ends_with(".png"));
@@ -529,18 +529,18 @@ pub(crate) mod tests {
         fs::write(&path, b"no").unwrap();
         assert!(Turn::recover_attachments(dir.path(), &refs)
             .unwrap_err()
-            .contains("altérée"));
+            .contains("altered"));
         fs::write(&path, b"h").unwrap();
         assert!(Turn::recover_attachments(dir.path(), &refs)
             .unwrap_err()
-            .contains("altérée"));
+            .contains("altered"));
         fs::write(&path, b"hi").unwrap();
 
         let mut incomplete = refs.clone();
         incomplete[0].as_object_mut().unwrap().remove("sha256");
         assert!(Turn::recover_attachments(dir.path(), &incomplete)
             .unwrap_err()
-            .contains("incomplète"));
+            .contains("incomplete"));
         incomplete[0]["sha256"] = serde_json::json!(null);
         assert!(Turn::recover_attachments(dir.path(), &incomplete).is_err());
         let mut legacy = refs;

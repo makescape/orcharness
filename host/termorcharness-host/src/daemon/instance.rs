@@ -74,7 +74,7 @@ pub(crate) mod tests {
         assert!(held.is_some());
         assert!(try_hold(&path).unwrap().is_none());
         drop(held);
-        assert!(claim(&path, || false, RELEASE, "pris").unwrap().is_some());
+        assert!(claim(&path, || false, RELEASE, "taken").unwrap().is_some());
     }
 
     #[test]
@@ -85,10 +85,10 @@ pub(crate) mod tests {
         let second = try_share(&path).unwrap();
         assert!(first.is_some() && second.is_some());
         assert!(try_hold(&path).unwrap().is_none());
-        let refused = claim(&path, || false, Duration::from_millis(60), "ouvert");
-        assert_eq!(refused.err().as_deref(), Some("ouvert"));
+        let refused = claim(&path, || false, Duration::from_millis(60), "open");
+        assert_eq!(refused.err().as_deref(), Some("open"));
         drop((first, second));
-        let daemon = claim(&path, || false, RELEASE, "ouvert").unwrap();
+        let daemon = claim(&path, || false, RELEASE, "open").unwrap();
         assert!(daemon.is_some());
         // And a window that opens once the daemon runs leaves its harness closed.
         assert!(try_share(&path).unwrap().is_none());
@@ -99,7 +99,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("termorcharnessd.lock");
         let held = try_hold(&path).unwrap();
-        let claimed = claim(&path, || true, Duration::ZERO, "ouvert").unwrap();
+        let claimed = claim(&path, || true, Duration::ZERO, "open").unwrap();
         assert!(claimed.is_none());
         drop(held);
     }

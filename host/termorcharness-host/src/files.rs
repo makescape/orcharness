@@ -68,12 +68,12 @@ pub(crate) fn task_folder(journal: &Journal, task_id: &str) -> Result<(String, S
     let created = events
         .iter()
         .find(|e| e.kind == "task.created")
-        .ok_or_else(|| format!("tâche {task_id} absente du journal"))?;
+        .ok_or_else(|| format!("task {task_id} missing from the journal"))?;
     let field = |key: &str| {
         created.payload[key]
             .as_str()
             .map(str::to_string)
-            .ok_or_else(|| format!("task.created sans {key}"))
+            .ok_or_else(|| format!("task.created without {key}"))
     };
     Ok((field("worktree")?, field("repo")?))
 }
@@ -86,13 +86,13 @@ pub(crate) fn is_git_dir(name: &str) -> bool {
 pub fn read_task_file(journal: &Journal, task_id: &str, asked: &str) -> Result<TaskFile, String> {
     let (worktree, repo) = task_folder(journal, task_id)?;
     let path = relative_path(asked, &[&worktree, &repo])
-        .ok_or_else(|| format!("{asked} est hors du dossier de la tâche"))?;
+        .ok_or_else(|| format!("{asked} is outside the task folder"))?;
     if path.split('/').any(is_git_dir) {
-        return Err("le dossier .git ne s’affiche pas".into());
+        return Err("the .git folder is not shown".into());
     }
     let (data, truncated) =
         read_beneath(Path::new(&worktree), &path, MAX_BYTES).map_err(|e| match e.kind() {
-            ErrorKind::NotFound => format!("{path} n’existe pas dans le dossier de la tâche"),
+            ErrorKind::NotFound => format!("{path} does not exist in the task folder"),
             _ => format!("{path} : {e}"),
         })?;
     let binary = data.iter().take(BINARY_PROBE).any(|b| *b == 0);
@@ -180,7 +180,7 @@ mod tests {
         std::fs::write(dir.path().join("image.png"), [0x89, 0, 1, 2]).unwrap();
         std::fs::write(
             dir.path().join("long.txt"),
-            "ligne\n".repeat(MAX_BYTES as usize / 4),
+            "line\n".repeat(MAX_BYTES as usize / 4),
         )
         .unwrap();
         let (_data, journal) = journal_with(dir.path());
@@ -191,7 +191,7 @@ mod tests {
         let long = read_task_file(&journal, "desk-task", "long.txt").unwrap();
         assert!(long.truncated);
         assert!(long.content.len() as u64 <= MAX_BYTES);
-        assert!(long.content.ends_with("ligne"));
+        assert!(long.content.ends_with("line"));
     }
 
     #[cfg(unix)]
