@@ -387,7 +387,7 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
             let code = input.get("code").and_then(Value::as_str).unwrap_or("");
             let lines = code.lines().count();
             format!(
-                "Exécuter {lines} ligne{} de Python dans le kernel",
+                "Run {lines} line{} of Python in the kernel",
                 if lines > 1 { "s" } else { "" }
             )
         }
@@ -403,22 +403,22 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
                     ["agent", "engine"]
                         .into_iter()
                         .find_map(|key| agent.get(key).and_then(Value::as_str))
-                        .unwrap_or("moteur de la tâche")
+                        .unwrap_or("the task's engine")
                 })
                 .collect();
             format!(
-                "Lancer {} sous-agent{} en lecture seule ({})",
+                "Start {} read-only sub-agent{} ({})",
                 agents.len(),
                 if agents.len() > 1 { "s" } else { "" },
                 names.join(", ")
             )
         }
         (RequestKind::HostCall, "fs.write") => format!(
-            "Écrire {} dans le worktree",
+            "Write {} in the worktree",
             input.get("path").and_then(Value::as_str).unwrap_or("?")
         ),
         (RequestKind::HostCall, "command.once") => format!(
-            "Exécuter une fois sur l’hôte dans {} : {}. Motif : {}",
+            "Run once on the host in {}: {}. Reason: {}",
             input["cwd"], input["argv"], input["reason"]
         ),
         (RequestKind::HostCall, "rlm.job_start") => {
@@ -430,15 +430,15 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
                 ""
             };
             if short.is_empty() {
-                "Lancer une commande en arrière-plan".into()
+                "Start a background command".into()
             } else {
-                format!("Lancer en arrière-plan : {short}{more}")
+                format!("Start in the background: {short}{more}")
             }
         }
         // On one line, as every text a server or the kernel wrote (the host refused one
         // that needed escaping: this holds whatever calls it).
         (RequestKind::HostCall, "mcp.call") => format!(
-            "Appeler l'outil MCP {} du serveur {}",
+            "Call MCP tool {} of server {}",
             termorcharness_mcp::redact::printable(
                 input.get("tool").and_then(Value::as_str).unwrap_or("?")
             ),
@@ -447,7 +447,7 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
             )
         ),
         (RequestKind::HostCall, "mcp.read") => format!(
-            "Lire la ressource MCP {} du serveur {}",
+            "Read MCP resource {} of server {}",
             termorcharness_mcp::redact::printable(
                 input.get("uri").and_then(Value::as_str).unwrap_or("?")
             ),
@@ -456,14 +456,14 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
             )
         ),
         (RequestKind::HostCall, "web.fetch") => {
-            format!("Consulter {}", input["url"].as_str().unwrap_or("?"),)
+            format!("Fetch {}", input["url"].as_str().unwrap_or("?"),)
         }
         (RequestKind::HostCall, "web.search") => format!(
-            "Rechercher sur le web « {} »",
+            "Search the web for \"{}\"",
             input["query"].as_str().unwrap_or("?"),
         ),
         (RequestKind::HostCall, "secret.call") => format!(
-            "Appeler {} {} sous l'identité {}",
+            "Call {} {} as {}",
             input
                 .get("http_method")
                 .and_then(Value::as_str)
@@ -471,7 +471,7 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
             input.get("url").and_then(Value::as_str).unwrap_or("?"),
             input.get("identity").and_then(Value::as_str).unwrap_or("?")
         ),
-        _ => format!("{name} demandé"),
+        _ => format!("{name} requested"),
     }
 }
 
@@ -526,14 +526,14 @@ mod tests {
             summary(
                 json!({ "agents": [{ "agent": "codex-review", "title": "T", "prompt": "P" }] })
             ),
-            "Lancer 1 sous-agent en lecture seule (codex-review)"
+            "Start 1 read-only sub-agent (codex-review)"
         );
         assert_eq!(
             summary(json!({ "agents": [
                 { "engine": "claude", "title": "T", "prompt": "P" },
                 { "title": "T", "prompt": "P" },
             ] })),
-            "Lancer 2 sous-agents en lecture seule (claude, moteur de la tâche)"
+            "Start 2 read-only sub-agents (claude, the task's engine)"
         );
     }
 }
