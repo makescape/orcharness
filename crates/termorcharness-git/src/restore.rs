@@ -42,7 +42,7 @@ impl Worktree {
             ],
             &[],
         )
-        .map_err(|_| refused(format!("{name} n'est pas un commit de cette tâche")))
+        .map_err(|_| refused(format!("{name} is not a commit of this task")))
     }
 
     /// Brings the folder back to `target`, a commit of the task's history (the
@@ -69,7 +69,7 @@ impl Worktree {
         let head = self.commit_of(&self.checkpoint_ref).ok();
         if head.as_deref().unwrap_or(&self.base) != backup {
             return Err(refused(format!(
-                "{} n'est plus le dernier checkpoint de la tâche",
+                "{} is no longer the task's last checkpoint",
                 short(&backup)
             )));
         }
@@ -83,7 +83,7 @@ impl Worktree {
             // Exit 1 and nothing said: not an ancestor.
             Err(GitError::Failed { stderr, .. }) if stderr.is_empty() => {
                 return Err(refused(format!(
-                    "{} n'est pas dans l'historique de cette tâche",
+                    "{} is not in this task's history",
                     short(&target)
                 )));
             }
@@ -109,8 +109,7 @@ impl Worktree {
             let now = git(&self.path, ["write-tree"], &env)?;
             if now != backup_tree {
                 return Err(refused(
-                    "le dossier a changé depuis le checkpoint de sauvegarde : rien n'est fait"
-                        .into(),
+                    "the folder changed since the backup checkpoint: nothing is done".into(),
                 ));
             }
             // From the index to the target: what the backup has and the target
@@ -247,7 +246,7 @@ mod tests {
         let error = worktree
             .restore(&first.commit, &backup.commit, "retour", &scratch)
             .unwrap_err();
-        assert!(error.to_string().contains("a changé"), "{error}");
+        assert!(error.to_string().contains("changed"), "{error}");
         assert_eq!(read(&wt.join("a.txt")).as_deref(), Some("trois\n"));
         let backup = worktree.checkpoint("sauvegarde", &scratch).unwrap();
 
@@ -255,7 +254,7 @@ mod tests {
         let error = worktree
             .restore(&first.commit, &first.commit, "retour", &scratch)
             .unwrap_err();
-        assert!(error.to_string().contains("dernier checkpoint"), "{error}");
+        assert!(error.to_string().contains("last checkpoint"), "{error}");
 
         // A commit outside the task's history, and a name that is none.
         let identity: Vec<(&str, &OsStr)> =
@@ -265,7 +264,7 @@ mod tests {
         let error = worktree
             .restore(&foreign, &backup.commit, "retour", &scratch)
             .unwrap_err();
-        assert!(error.to_string().contains("historique"), "{error}");
+        assert!(error.to_string().contains("history"), "{error}");
         assert!(worktree
             .restore("absent", &backup.commit, "retour", &scratch)
             .is_err());

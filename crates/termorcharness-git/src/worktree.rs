@@ -48,7 +48,7 @@ fn linked_git_dir(repo: &Path, path: &Path) -> Result<PathBuf, GitError> {
     Err(GitError::Failed {
         command: "worktree reopen".into(),
         stderr: format!(
-            "{} n'est plus un worktree de {}",
+            "{} is no longer a worktree of {}",
             path.display(),
             repo.display()
         ),
@@ -308,7 +308,7 @@ impl Worktree {
         let path = termorcharness_platform::canonicalize(dir).map_err(GitError::Spawn)?;
         if !path.is_dir() {
             return Err(GitError::Spawn(std::io::Error::other(format!(
-                "{} n'est pas un dossier",
+                "{} is not a folder",
                 path.display()
             ))));
         }
@@ -332,7 +332,7 @@ impl Worktree {
                 "--allow-empty",
                 "--no-verify",
                 "-m",
-                "termorcharness : dossier de la tâche au départ",
+                "termorcharness: task folder at the start",
             ],
             &[],
         )?;

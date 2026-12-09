@@ -16,7 +16,7 @@ pub fn reset_repository(
     if std::fs::symlink_metadata(worktrees).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err(GitError::Failed {
             command: "factory reset".into(),
-            stderr: "racine des worktrees remplacée par un lien : nettoyage ignoré".into(),
+            stderr: "worktree root replaced by a link: cleanup skipped".into(),
         });
     }
     let worktrees =
@@ -25,14 +25,14 @@ pub fn reset_repository(
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return Err(GitError::Failed {
             command: "factory reset".into(),
-            stderr: "dossier Git remplacé : nettoyage ignoré".into(),
+            stderr: "Git folder replaced: cleanup skipped".into(),
         });
     }
     let actual = crate::common_dir(common)?;
     if actual != common || !common.is_absolute() || common.starts_with(&worktrees) {
         return Err(GitError::Failed {
             command: "factory reset".into(),
-            stderr: "dossier Git non confirmé ; nettoyage ignoré".into(),
+            stderr: "Git folder not confirmed; cleanup skipped".into(),
         });
     }
     let registrations = common.join("worktrees");
@@ -40,7 +40,7 @@ pub fn reset_repository(
         Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
             return Err(GitError::Failed {
                 command: "factory reset".into(),
-                stderr: "enregistrements remplacés par un lien : nettoyage ignoré".into(),
+                stderr: "records replaced by a link: cleanup skipped".into(),
             })
         }
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(GitError::Spawn(e)),

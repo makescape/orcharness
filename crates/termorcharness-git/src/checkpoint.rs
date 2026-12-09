@@ -244,7 +244,7 @@ impl Worktree {
             return Err(GitError::Failed {
                 command: "snapshot --strict".into(),
                 stderr: format!(
-                    "impossible de vérifier l’arbre : {} fichier(s) illisible(s)",
+                    "cannot check the tree: {} unreadable file(s)",
                     skipped.len()
                 ),
             });
@@ -268,7 +268,7 @@ impl Worktree {
         {
             return Err(GitError::Failed {
                 command: "snapshot --strict".into(),
-                stderr: "le dossier a changé pendant la capture ou contient un sous-module modifié"
+                stderr: "the folder changed during the capture or holds a modified submodule"
                     .into(),
             });
         }
@@ -322,7 +322,7 @@ mod tests {
         // Privileged test runners can read mode-000 files and cannot exercise this case.
         if std::fs::read(&file).is_err() {
             let error = worktree.snapshot_strict(&index).unwrap_err();
-            assert!(error.to_string().contains("illisible"), "{error}");
+            assert!(error.to_string().contains("unreadable"), "{error}");
         }
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(worktree.snapshot_strict(&index).is_ok());
@@ -374,7 +374,7 @@ mod tests {
             .snapshot_strict(&index)
             .unwrap_err()
             .to_string()
-            .contains("sous-module"));
+            .contains("submodule"));
     }
 
     #[test]

@@ -55,11 +55,11 @@ pub fn check_merge_tree(repo: &Path) -> Result<(), GitError> {
     match parse_version(&text) {
         Some(found) if found >= MERGE_TREE_MIN => Ok(()),
         Some((a, b)) => Err(refused(format!(
-            "git {a}.{b} ne sait pas rejouer les changements sans copie de travail : installe git \
-             {major}.{minor} ou plus récent"
+            "git {a}.{b} cannot replay changes without a working copy: install git \
+             {major}.{minor} or later"
         ))),
         None => Err(refused(format!(
-            "version de git illisible ({}) : git {major}.{minor} ou plus récent est nécessaire",
+            "unreadable git version ({}): git {major}.{minor} or later is needed",
             text.trim()
         ))),
     }
@@ -70,7 +70,7 @@ pub fn check_merge_tree(repo: &Path) -> Result<(), GitError> {
 /// replaced by `false`, which git reads as a conflict on that file.
 fn driver_overrides(repo: &Path) -> Result<Vec<String>, GitError> {
     merge_tree::driver_overrides(git_direct(repo, LIST_DRIVERS, &[]), |name| {
-        refused(format!("pilote de fusion au nom inattendu : {name}"))
+        refused(format!("merge driver with an unexpected name: {name}"))
     })
 }
 
@@ -82,7 +82,7 @@ pub fn merge_trees(repo: &Path, base: &str, ours: &str, theirs: &str) -> Result<
     let by = base_by(&make)?.map_err(|printed| {
         let (major, minor) = MERGE_TREE_MIN;
         refused(format!(
-            "{printed} : git {major}.{minor} ou plus récent est nécessaire pour rejouer les changements"
+            "{printed}: git {major}.{minor} or later is needed to replay the changes"
         ))
     })?;
     let overrides = driver_overrides(repo)?;
@@ -149,9 +149,7 @@ pub fn files_with_markers(
     // `git grep` did not support `--end-of-options` in older supported Git
     // releases. Only a full object ID may occupy the revision argument.
     if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(refused(
-            "le checkpoint doit être un identifiant Git complet".into(),
-        ));
+        return Err(refused("the checkpoint must be a full Git id".into()));
     }
     let mut args: Vec<String> = vec!["grep".into(), "-l".into(), "-F".into()];
     for marker in markers {
@@ -197,7 +195,7 @@ impl Worktree {
         let head = self.commit_of(&self.checkpoint_ref).ok();
         if head.as_deref().unwrap_or(&self.base) != backup {
             return Err(refused(format!(
-                "{} n'est plus le dernier checkpoint de la tâche",
+                "{} is no longer the task's last checkpoint",
                 backup.get(..12).unwrap_or(&backup)
             )));
         }
@@ -215,8 +213,7 @@ impl Worktree {
             let now = git(&self.path, ["write-tree"], &env)?;
             if now != backup_tree {
                 return Err(refused(
-                    "le dossier a changé depuis le checkpoint de sauvegarde : rien n'est fait"
-                        .into(),
+                    "the folder changed since the backup checkpoint: nothing is done".into(),
                 ));
             }
             git(&self.path, ["read-tree", "--reset", "-u", tree], &env)
@@ -295,10 +292,7 @@ mod tests {
         let paths = vec!["f.txt".to_owned()];
         for revision in ["--help", "HEAD", "1234", &"g".repeat(40)] {
             let error = files_with_markers(&repo, revision, &markers, &paths).unwrap_err();
-            assert!(
-                error.to_string().contains("identifiant Git complet"),
-                "{error}"
-            );
+            assert!(error.to_string().contains("full Git id"), "{error}");
         }
     }
 
