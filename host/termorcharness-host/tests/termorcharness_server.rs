@@ -1,8 +1,9 @@
 //! `termorcharness-server` from the outside (DEV-ESC-86): the binary as `ssh` starts it, on a
 //! HOME of its own, reached on its socket as `attach` reaches it, with the scripted ACP
 //! agent of `termorcharness-engine-acp` standing in for OpenCode (`TERMORCHARNESS_OPENCODE`), so no
-//! model runs. On a kernel with Landlock it keeps the machine's sandbox: a canary
-//! outside the task's folder reads as missing, and Plan makes the kernel read-only.
+//! model runs. On a kernel with Landlock it keeps the machine's sandbox: a canary in a
+//! secret store of the home (`.ssh`) reads as missing, while the rest of the home stays
+//! readable (owner decision of 09/12/2026, #179), and Plan makes the kernel read-only.
 //! Without it, or with `TERMORCHARNESS_SANDBOX=host`, it falls back to the account's rights,
 //! says why, and refuses Plan.
 //!
@@ -27,7 +28,7 @@ const FAKE: &str = concat!(
 );
 const WAIT: Duration = Duration::from_secs(60);
 
-/// What the kernel tries: a canary outside its folder, then a write in it. Each line
+/// What the kernel tries: a canary in a secret store of the home, then a write in its folder. Each line
 /// it prints is joined at run time, so the cell's source in the transcript never
 /// matches what the test looks for.
 const CELL: &str = "\
@@ -79,8 +80,15 @@ fn home(dir: &Path, name: &str, engine_sandbox: bool) -> PathBuf {
     std::fs::create_dir_all(&data).unwrap();
     write_file(&data, Flag::PythonEnv, Some(false)).unwrap();
     write_file(&data, Flag::EngineSandbox, Some(engine_sandbox)).unwrap();
-    std::fs::write(home.join("canary.txt"), "secret\n").unwrap();
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(canary(&home), "secret\n").unwrap();
     home
+}
+
+/// The canary: in `.ssh`, a secret store the kernel never reads, whatever it may read of
+/// the rest of the home (#179, #217).
+fn canary(home: &Path) -> PathBuf {
+    home.join(".ssh").join("canary.txt")
 }
 
 /// The scripted agent as OpenCode, running `CELL` once per turn.
@@ -190,7 +198,7 @@ fn termorcharness_server_keeps_landlock_or_says_why_it_runs_without_sandbox() {
 
     // The engine sandbox follows `engine_sandboxed`, as in the Linux app.
     let home = home(dir.path(), "home", true);
-    let agent = agent(dir.path(), &python, &home.join("canary.txt"));
+    let agent = agent(dir.path(), &python, &canary(&home));
     let server = spawn(&home, &agent, None);
     let window = connect(&server);
     let status = window.call("harness_status", Value::Null).unwrap();
@@ -214,8 +222,8 @@ fn termorcharness_server_keeps_landlock_or_says_why_it_runs_without_sandbox() {
         return;
     }
     assert_eq!(status["sandbox"], "landlock", "{status}");
-    // Without user namespaces, Landlock alone: said partial, with its cause. A home
-    // file is then unreadable rather than hidden.
+    // Without user namespaces, Landlock alone: said partial, with its cause. A secret
+    // store is then unreadable rather than hidden.
     let partial = status["sandboxReason"].as_str().map(str::to_owned);
     match &partial {
         Some(reason) => {
@@ -273,7 +281,7 @@ fn termorcharness_server_asked_for_host_runs_with_the_account_rights_and_refuses
     let Some(python) = ready() else { return };
     let dir = tempfile::tempdir().unwrap();
     let home = home(dir.path(), "home", true);
-    let agent = agent(dir.path(), &python, &home.join("canary.txt"));
+    let agent = agent(dir.path(), &python, &canary(&home));
     let server = spawn(&home, &agent, Some("host"));
     let window = connect(&server);
     let status = window.call("harness_status", Value::Null).unwrap();
