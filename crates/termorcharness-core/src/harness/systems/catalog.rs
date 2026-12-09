@@ -423,7 +423,7 @@ mod tests {
         fs::write(&manifest_file, manifest.to_string()).unwrap();
         let harness = open(dir.path(), true);
         let error = harness.import_system(&source).unwrap_err().to_string();
-        assert!(error.contains("flag retiré"), "{error}");
+        assert!(error.contains("retired flag"), "{error}");
         assert!(harness.systems().unwrap().is_empty());
     }
 

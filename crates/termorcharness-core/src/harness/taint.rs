@@ -106,7 +106,7 @@ mod tests {
                 "task.tainted",
                 json!({ "source": { "kind": "redacted", "at": "cell" } }),
             ),
-            event(4, Some(2), "task.tainted", json!({ "source": "illisible" })),
+            event(4, Some(2), "task.tainted", json!({ "source": "unreadable" })),
         ];
         let taint = Taint::journaled(&events);
         assert_eq!(

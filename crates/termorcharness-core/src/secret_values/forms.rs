@@ -21,20 +21,7 @@ pub enum Form {
 }
 
 impl Form {
-    /// For the card, in the window's language.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Raw => "telle quelle",
-            Self::Reversed => "inversée",
-            Self::Hex => "en hexadécimal",
-            Self::Base64 => "en base64",
-            Self::Base64Url => "en base64 URL",
-            Self::UrlEncoded => "encodée pour une URL",
-            Self::Json => "échappée en JSON",
-        }
-    }
-
-    /// For the model, in English.
+    /// For the card and the model.
     pub fn describe(self) -> &'static str {
         match self {
             Self::Raw => "as is",

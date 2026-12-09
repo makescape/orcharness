@@ -266,7 +266,7 @@ pub(super) fn scan(
             let hit = Found {
                 path: entry.path.clone(),
                 file,
-                form: form.label(),
+                form: form.describe(),
             };
             if !found.contains(&hit) {
                 found.push(hit);
