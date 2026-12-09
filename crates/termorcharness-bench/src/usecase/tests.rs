@@ -41,7 +41,7 @@ fn the_cache_rate_is_the_cached_share_of_input_tokens() {
         1.0,
     );
     assert_eq!(claude.cache_rate(), Some(0.95));
-    assert_eq!(percent(claude.cache_rate()), "95 %");
+    assert_eq!(percent(claude.cache_rate()), "95%");
     // Journals written before `inputTokens` existed show no rate.
     let old = metrics(
         &[event(
@@ -254,8 +254,8 @@ fn reuse_counts_only_tokens_already_sent_in_the_same_conversation() {
         1.0,
     );
     assert_eq!((m.resent_tokens, m.reused_tokens), (Some(1800), Some(1750)));
-    assert_eq!(percent_tenth(m.reuse_rate()), "97,2 %");
-    assert_eq!(percent_tenth(Some(0.99996)), "99,9 %");
+    assert_eq!(percent_tenth(m.reuse_rate()), "97.2%");
+    assert_eq!(percent_tenth(Some(0.99996)), "99.9%");
     // Nothing carried, first prompt of 800; the shorter last prompt reads 650
     // where the one before read 800: a rewritten history, one break.
     assert_eq!(
@@ -658,7 +658,7 @@ fn bundled_use_cases_load() {
         let case = load(&dir, name).unwrap();
         // The bundled cases use the current names; former ones are only for older files.
         for engine in &case.engines {
-            assert_eq!(canonical_engine(engine), engine, "{name} : {engine}");
+            assert_eq!(canonical_engine(engine), engine, "{name}: {engine}");
         }
     }
 }
@@ -718,10 +718,10 @@ fn a_failed_control_makes_the_run_invalid_not_a_score() {
     let invalid = report(vec![check(true, false), check(false, true)]);
     assert!(invalid.invalid());
     assert!(!invalid.passed());
-    assert!(bench_markdown(std::slice::from_ref(&invalid)).contains("invalide · 1/2"));
+    assert!(bench_markdown(std::slice::from_ref(&invalid)).contains("invalid · 1/2"));
     let refused = report(vec![check(true, true), check(false, false)]);
     assert!(!refused.invalid());
-    assert!(!bench_markdown(&[refused]).contains("invalide"));
+    assert!(!bench_markdown(&[refused]).contains("invalid"));
 
     let failed = report(vec![check(false, false)]);
     assert_eq!(failed.verdict(), Verdict::Failed);
@@ -733,7 +733,7 @@ fn a_failed_control_makes_the_run_invalid_not_a_score() {
         unmeasured: true,
         ..check(false, false)
     }]);
-    assert_eq!(unread.invalid_reason(), Some("mesure impossible"));
+    assert_eq!(unread.invalid_reason(), Some("cannot measure"));
     let reports = std::slice::from_ref(&unread);
     assert_eq!(cases_verdict(reports), Verdict::Invalid);
     assert_eq!(bench_verdict(reports), Verdict::Invalid);
@@ -741,7 +741,7 @@ fn a_failed_control_makes_the_run_invalid_not_a_score() {
 
     let mut idle = report(Vec::new());
     idle.engine_started = false;
-    assert_eq!(idle.invalid_reason(), Some("moteur non démarré"));
+    assert_eq!(idle.invalid_reason(), Some("engine not started"));
     assert_eq!(bench_verdict(&[]), Verdict::Invalid, "nothing was measured");
     assert_eq!(cases_verdict(&[]), Verdict::Passed);
 }

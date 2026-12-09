@@ -170,7 +170,7 @@ impl Sandbox {
                 let (program, leading) = config
                     .program
                     .split_first()
-                    .ok_or_else(|| EngineError("programme codex vide".into()))?;
+                    .ok_or_else(|| EngineError("empty codex program".into()))?;
                 std::fs::create_dir_all(&config.codex_home)
                     .map_err(|e| EngineError(e.to_string()))?;
                 let mut command = Command::new(program);
@@ -181,7 +181,7 @@ impl Sandbox {
                     .arg("--");
                 if cfg!(windows) {
                     let python = termorcharness_kernel::find_python()
-                        .ok_or_else(|| EngineError("Python introuvable".into()))?;
+                        .ok_or_else(|| EngineError("Python not found".into()))?;
                     // UTF-8: an error message in the system code page would read as no output.
                     command.arg(python).args(["-X", "utf8", "-c", script]);
                 } else {
@@ -197,7 +197,7 @@ impl Sandbox {
             } => {
                 if !cli.exists() {
                     return Err(EngineError(format!(
-                        "srt absent ({}) : lancer `bun install` dans harness/tools/srt",
+                        "srt missing ({}): run `bun install` in harness/tools/srt",
                         cli.display()
                     )));
                 }
@@ -212,7 +212,7 @@ impl Sandbox {
             Sandbox::Cursor { binary, policy } => {
                 if !binary.exists() {
                     return Err(EngineError(format!(
-                        "cursorsandbox absent ({}) : installer Cursor ou définir TERMORCHARNESS_CURSORSANDBOX",
+                        "cursorsandbox missing ({}): install Cursor or set TERMORCHARNESS_CURSORSANDBOX",
                         binary.display()
                     )));
                 }
@@ -318,7 +318,7 @@ impl ShellProbe {
         let mut command = self.sandbox.command(&self.cwd, script)?;
         command.current_dir(&self.cwd);
         run_bounded(command, ATTEMPT_TIMEOUT)
-            .map_err(|e| EngineError(format!("{} : {e}", self.sandbox.label())))
+            .map_err(|e| EngineError(format!("{}: {e}", self.sandbox.label())))
     }
 }
 
