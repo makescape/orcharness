@@ -316,6 +316,8 @@ impl Turn {
             )))],
             "task.rules_changed" => vec![emit.notice(rules(p))],
             "task.native_memory" => native_memory(p).map(|text| emit.notice(text)).into_iter().collect(),
+            // A context hook that gave nothing because it failed (termorcharness #189).
+            "task.hook_context" => hook_failure(p).map(|text| emit.notice(text)).into_iter().collect(),
             // The skills the engine got, and those left out with why.
             "skills.loaded" => vec![emit.notice(skills(p))],
             // A request that sent its prompt again without the cache: tokens billed in full.
@@ -454,6 +456,21 @@ pub(super) fn cache_miss(p: &Value) -> String {
         _ => "début du contexte modifié".to_owned(),
     };
     format!("Cache du prompt manqué : {grouped} jetons renvoyés sans cache ({cause})")
+}
+
+/// Why a context hook gave nothing, `None` when it ran.
+fn hook_failure(p: &Value) -> Option<String> {
+    let error = p["error"].as_str()?;
+    Some(match p["file"].as_str() {
+        Some(file) => capped(&format!(
+            "hooks de contexte ignorés : {file} illisible ({error})"
+        )),
+        None => capped(&format!(
+            "hook de contexte {} n° {} sans effet : {error}",
+            str_of(p, "event"),
+            p["index"].as_u64().unwrap_or(0) + 1
+        )),
+    })
 }
 
 pub(super) fn rules(p: &Value) -> String {

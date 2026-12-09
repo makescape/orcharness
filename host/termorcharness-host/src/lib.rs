@@ -205,6 +205,11 @@ impl HarnessHost {
         config.native_user_skills = termorcharness_core::harness::native_user_skills();
         // The user's declared agents, for `delegate(agent=…)` (DEV-ESC-70).
         config.user_agents = termorcharness_core::harness::user_agents_path();
+        // The commands the user lists for context (termorcharness #189), never in a test.
+        config.user_hooks = match cfg!(test) {
+            true => None,
+            false => termorcharness_core::harness::user_hooks_path(),
+        };
         // Turns each engine may run at once, kept by « Exécution et file » (DEV-ESC-45).
         let limits = places::read(&data_dir);
         if let Some(error) = limits.error() {
