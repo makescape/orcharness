@@ -209,8 +209,12 @@ impl PermissionMode {
     /// What the engine is told of its kernel (DEV-ESC-101), from what really holds it: the
     /// mode and the machine's [`Confinement`]. It promises nothing the kernel does not have.
     pub fn kernel_note(self, confinement: Confinement) -> &'static str {
+        // Only Linux's sandbox lets the kernel read the home (issue #179).
+        let linux = cfg!(target_os = "linux");
         match (self, confinement) {
+            (Self::Plan, Confinement::Sandbox) if linux => "The kernel is isolated and read-only. The sandbox blocks direct network connections from `run_code`, including SSH and remote Docker. The kernel can read the user's home directory (`~`), except secret stores such as `~/.ssh` and credential files, and can write only to `$TMPDIR`, never to the working directory.",
             (Self::Plan, Confinement::Sandbox) => "The kernel is isolated and read-only. The sandbox blocks direct network connections from `run_code`, including SSH and remote Docker, hides the user's home directory, and prevents writes to the working directory.",
+            (Self::Ask | Self::Auto, Confinement::Sandbox) if linux => "The kernel is isolated. The sandbox blocks direct network connections from `run_code`, including SSH and remote Docker. The kernel can read the user's home directory (`~`), except secret stores such as `~/.ssh` and credential files, and can write only to the working directory and `$TMPDIR`.",
             (Self::Ask | Self::Auto, Confinement::Sandbox) => "The kernel is isolated. The sandbox blocks direct network connections from `run_code`, including SSH and remote Docker, and hides the user's home directory.",
             (Self::Full, Confinement::Sandbox) => "The kernel runs outside the sandbox with the user's account. The harness imposes no direct network restriction on `run_code`. Command availability, reachability and authentication depend on this machine and account.",
             (Self::Plan, Confinement::Host) => "The kernel uses the `host` backend and runs with the user's account. The harness imposes no direct network restriction on `run_code` and cannot enforce a read-only working directory. Change no file.",

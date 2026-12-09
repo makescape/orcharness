@@ -269,6 +269,7 @@ impl Kernel {
                 .chain(worktree)
                 .chain(python_prefix(&python))
                 .chain(config.readable_roots.iter().cloned())
+                .chain(config.home.iter().cloned())
                 .chain(config.retained_outputs.iter().cloned())
                 .chain(config.tool_dirs.iter().cloned())
                 .collect(),
@@ -473,8 +474,19 @@ fn set_environment(
                 "PATH",
                 kernel_path(python, &config.tool_dirs, &system_path(python)),
             )
-            .env("HOME", &config.scratch_dir)
+            .env("HOME", config.home.as_ref().unwrap_or(&config.scratch_dir))
             .env("TMPDIR", &config.scratch_dir);
+        // The user's home is read-only to it: what writes under HOME by default writes to
+        // the scratch directory, through each tool's own variable (pip, uv and fontconfig
+        // follow XDG_CACHE_HOME). Git's global settings stay the scratch directory's, as
+        // when it was HOME: the user's would bring signing and credential helpers.
+        if config.home.is_some() {
+            command
+                .env("XDG_CACHE_HOME", config.scratch_dir.join(".cache"))
+                .env("MPLCONFIGDIR", config.scratch_dir.join(".matplotlib"))
+                .env("GIT_CONFIG_GLOBAL", config.scratch_dir.join(".gitconfig"))
+                .env("TERMORCHARNESS_SCRATCH", &config.scratch_dir);
+        }
         // What a Windows process cannot start without.
         #[cfg(windows)]
         for name in WINDOWS_ESSENTIALS {
@@ -548,6 +560,7 @@ mod tests {
             scratch_dir: dir.path().join("home"),
             denied_roots: Vec::new(),
             readable_roots: Vec::new(),
+            home: None,
             write_denied: Vec::new(),
             git_protected: false,
             windows_guard: false,

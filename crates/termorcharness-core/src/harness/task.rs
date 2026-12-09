@@ -1427,6 +1427,22 @@ impl Harness {
         // termorcharness's data, the accounts' logins among them, wherever it lies.
         let mut denied_roots = kernel::default_denied_roots();
         denied_roots.push(self.config.data_dir.clone());
+        // On Linux a sandboxed kernel reads the user's home, as Codex's workspace-write
+        // sandbox does, but for the secret stores in it and the data above (issue #179).
+        // Seatbelt and AppContainer keep hiding it: neither was run with it.
+        let home = cfg!(target_os = "linux")
+            .then(termorcharness_platform::home_dir)
+            .flatten()
+            .and_then(|home| sandbox::resolve_existing(&home).ok())
+            .filter(|home| home.is_dir());
+        if let Some(home) = &home {
+            denied_roots.retain(|root| sandbox::resolve_existing(root).ok().as_ref() != Some(home));
+            denied_roots.extend(
+                crate::taint::SECRET_STORES
+                    .iter()
+                    .map(|store| home.join(store)),
+            );
+        }
         let common_dir = worktree.common_dir()?;
         self.check_grants(task_id, &worktree.path, &common_dir, mode.sandboxed())?;
         let readable_roots = vec![common_dir.clone()];
@@ -1492,6 +1508,7 @@ impl Harness {
             scratch_dir: scratch.join("home"),
             denied_roots,
             readable_roots,
+            home,
             write_denied,
             git_protected: self.config.policy.protects_git(),
             // Off by default: written without a Windows machine, never run there (windows.md).

@@ -73,16 +73,47 @@ const PATH_NAMES: &[&str] = &[
 ];
 /// Key and certificate stores.
 const EXTENSIONS: &[&str] = &["pem", "p12", "pfx", "jks", "keystore"];
-/// Folders that hold secrets whatever their files are called. A toolchain is
-/// refused under them too (`harness::config::toolchain`).
-pub const SECRET_STORES: [&str; 7] = [
+/// Paths of the home that hold secrets whatever their files are called: folders, or
+/// a file of tokens. A toolchain is refused under them (`harness::config::toolchain`),
+/// an image shown from one of the folders taints, and a sandboxed kernel that reads
+/// the home (Linux, issue #179) can read none of them (`harness::task::build_task`).
+pub const SECRET_STORES: [&str; 23] = [
+    // SSH keys, and the hosts they reach.
     ".ssh",
+    // Cloud and cluster credentials.
     ".aws",
-    ".gnupg",
     ".kube",
+    // Private keys and the agent's sockets.
+    ".gnupg",
+    // Registry logins (`config.json`).
     ".docker",
+    // The GitHub CLI's token.
     ".config/gh",
+    // The macOS keychains.
     "Library/Keychains",
+    // The GNOME keyring's files (the Secret Service's store).
+    ".local/share/keyrings",
+    // Logins of the engines a user signs in to outside termorcharness: Claude Code
+    // (`termorcharness-engine-claude`, `accounts.rs`), Codex (`termorcharness-engine-codex`,
+    // `auth.rs`), OpenCode and Grok.
+    ".claude/.credentials.json",
+    ".codex/auth.json",
+    ".local/share/opencode/auth.json",
+    ".grok/auth.json",
+    // Browser profiles: cookies, saved passwords and session tokens of every site.
+    ".mozilla",
+    ".config/google-chrome",
+    ".config/chromium",
+    ".config/BraveSoftware",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Firefox",
+    // Passwords that git, curl and psql send for the user.
+    ".netrc",
+    ".git-credentials",
+    ".pgpass",
+    // An MCP server's token, and a folder of the user's `.env` files of tokens.
+    ".config/opentrack",
+    ".config/secrets",
 ];
 
 /// Sources kept per task: beyond, the task stays tainted by those it has.

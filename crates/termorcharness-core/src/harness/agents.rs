@@ -939,6 +939,7 @@ mod tests {
             scratch_dir: "/scratch/home".into(),
             denied_roots: Vec::new(),
             readable_roots: Vec::new(),
+            home: None,
             write_denied: Vec::new(),
             git_protected: false,
             windows_guard: false,

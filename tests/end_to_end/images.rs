@@ -113,7 +113,7 @@ fn termorcharness_show_hands_the_image_to_the_engine_and_the_journal_keeps_its_h
     let code = cell(
         r#"print(termorcharness.show(png(40, 30), label='plot'))
 import os
-path = os.path.join(os.path.expanduser('~'), 'shot.png')
+path = os.path.join(os.environ['TMPDIR'], 'shot.png')
 open(path, 'wb').write(png(20, 10, (0, 0, 255)))
 termorcharness.show(path)
 class Figure:

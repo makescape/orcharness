@@ -41,6 +41,7 @@ fn a_clean_shutdown_releases_the_appcontainer_profile() {
         scratch_dir: data.path().join("scratch"),
         denied_roots: vec![],
         readable_roots: vec![],
+        home: None,
         write_denied: vec![],
         git_protected: false,
         windows_guard: false,

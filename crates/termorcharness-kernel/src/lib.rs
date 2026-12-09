@@ -68,6 +68,11 @@ pub struct KernelConfig {
     pub denied_roots: Vec<PathBuf>,
     /// Readable even under a denied root (the task repository's git directory).
     pub readable_roots: Vec<PathBuf>,
+    /// The user's home, readable to a sandboxed kernel but for the `denied_roots`
+    /// beneath it (Linux, issue #179), and its `HOME`: what writes under `HOME` by
+    /// default (caches, matplotlib, git's global settings) is pointed at the scratch
+    /// directory instead. `None`: `HOME` is the scratch directory.
+    pub home: Option<PathBuf>,
     /// Paths of the worktree the kernel reads but never writes, existing or
     /// not: the protected paths of the policy, which only a card lets termorcharness
     /// write. Mean nothing outside the sandbox.
