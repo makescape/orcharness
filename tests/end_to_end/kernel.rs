@@ -666,6 +666,63 @@ sorted(r.items())"#,
     harness.close_task(task).unwrap();
 }
 
+/// A hidden file with another name in the home (a hard link of the SSH key) keeps the
+/// home hidden: made before the task, its kernel sentence says so; made after it, before
+/// the kernel starts, the launch hides the home anyway. Either way the key is never read
+/// through its other name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hard_link_to_a_hidden_file_keeps_the_home_hidden() {
+    let Some(home) = termorcharness::sandbox::testing::child_home() else {
+        if python().is_none() {
+            return;
+        }
+        let dir = tempdir();
+        termorcharness::sandbox::testing::run_with_home(
+            "kernel::a_hard_link_to_a_hidden_file_keeps_the_home_hidden",
+            &dir.path().join("home"),
+        );
+        return;
+    };
+    let project = repo(&home.join("lab/project"));
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/id_ed25519"), "secret").unwrap();
+    let harness = Harness::open(
+        HarnessConfig::new(home.join(".local/share/termorcharness")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let code = format!(
+        "import os\ntry:\n    r = open({alias:?}).read()\nexcept OSError as e:\n    r = type(e).__name__\n(r, os.path.expanduser('~') == {home:?})",
+        alias = home.join("lab/session").display().to_string(),
+        home = home.display().to_string(),
+    );
+    let mut after = harness
+        .create_task_with(&project, "after", "HEAD", PermissionMode::Auto, None)
+        .unwrap();
+    assert!(after.kernel_config().home.is_some());
+    std::fs::hard_link(home.join(".ssh/id_ed25519"), home.join("lab/session")).unwrap();
+    let mut before = harness
+        .create_task_with(&project, "before", "HEAD", PermissionMode::Auto, None)
+        .unwrap();
+    assert!(before.kernel_config().home.is_none());
+    let context = before
+        .project_context(termorcharness::harness::RulesFor::Codex)
+        .unwrap();
+    assert!(
+        context.contains("hides the user's home directory"),
+        "{context}"
+    );
+    for task in [&mut after, &mut before] {
+        let outcome = cell(&harness, task, &code);
+        let value = hidden_is_refused(outcome["value"].as_str().unwrap_or_default());
+        assert_eq!(value, "('PermissionError', False)", "{outcome}");
+    }
+    harness.close_task(after).unwrap();
+    harness.close_task(before).unwrap();
+}
+
 /// A folder under the user's profile, where a sandboxed git cannot `stat` the
 /// parents: hence `tempfile::tempdir`, and not this file's `tempdir`.
 #[test]

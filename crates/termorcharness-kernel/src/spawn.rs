@@ -231,6 +231,7 @@ impl Kernel {
 
     /// Starts the process, with its caps (`setup`), and hands down the channel.
     fn launch(config: &KernelConfig, setup: &Setup) -> Result<Launched, KernelError> {
+        let config = &with_home_checked(config);
         let script = install_script(&config.runtime_dir).map_err(KernelError::Spawn)?;
         // Outside the sandbox, the task's own environment over termorcharness's: what the
         // kernel installs never reaches the one every task shares.
@@ -269,7 +270,7 @@ impl Kernel {
                 .chain(worktree)
                 .chain(python_prefix(&python))
                 .chain(config.readable_roots.iter().cloned())
-                .chain(config.home.iter().cloned())
+                .chain(config.home.iter().map(|home| home.path.clone()))
                 .chain(config.retained_outputs.iter().cloned())
                 .chain(config.tool_dirs.iter().cloned())
                 .collect(),
@@ -391,6 +392,24 @@ impl Kernel {
     }
 }
 
+/// `config` as this launch runs it: its home checked now ([`crate::HomeAccess::check`]), the
+/// targets of the links in its hidden paths denied too; or, when the check fails (a
+/// hidden file has another name), the home denied whole for this launch, as before
+/// issue #179, its `HOME` the scratch directory.
+fn with_home_checked(config: &KernelConfig) -> KernelConfig {
+    let mut config = config.clone();
+    if let Some(home) = config.home.take() {
+        match home.check() {
+            Some(targets) => {
+                config.denied_roots.extend(targets);
+                config.home = Some(home);
+            }
+            None => config.denied_roots.push(home.path),
+        }
+    }
+    config
+}
+
 /// Windows names a variable without regard to ASCII case (`Path` is `PATH`), as
 /// `std::env::var` reads it there; Unix exactly.
 const NAMES_IGNORE_CASE: bool = cfg!(windows);
@@ -474,7 +493,13 @@ fn set_environment(
                 "PATH",
                 kernel_path(python, &config.tool_dirs, &system_path(python)),
             )
-            .env("HOME", config.home.as_ref().unwrap_or(&config.scratch_dir))
+            .env(
+                "HOME",
+                config
+                    .home
+                    .as_ref()
+                    .map_or(&config.scratch_dir, |home| &home.path),
+            )
             .env("TMPDIR", &config.scratch_dir);
         // The user's home is read-only to it: what writes under HOME by default writes to
         // the scratch directory, through each tool's own variable (pip, uv and fontconfig

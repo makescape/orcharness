@@ -3,6 +3,7 @@
 //! restart budget.
 
 mod exec;
+mod home;
 mod limits;
 mod python;
 pub mod python_env;
@@ -10,6 +11,7 @@ mod spawn;
 mod state;
 mod supervisor;
 
+pub use home::HomeAccess;
 pub use limits::{default_memory, Breach, Cap, KernelLimits, LimitsReport};
 pub use python::{find_python, locate_python, python_prefix, Located};
 pub use spawn::is_engine_variable;
@@ -71,8 +73,9 @@ pub struct KernelConfig {
     /// The user's home, readable to a sandboxed kernel but for the `denied_roots`
     /// beneath it (Linux, issue #179), and its `HOME`: what writes under `HOME` by
     /// default (caches, matplotlib, git's global settings) is pointed at the scratch
-    /// directory instead. `None`: `HOME` is the scratch directory.
-    pub home: Option<PathBuf>,
+    /// directory instead. Checked at each launch ([`HomeAccess::check`]): when it
+    /// fails, the home is denied for that launch. `None`: `HOME` is the scratch directory.
+    pub home: Option<HomeAccess>,
     /// Paths of the worktree the kernel reads but never writes, existing or
     /// not: the protected paths of the policy, which only a card lets termorcharness
     /// write. Mean nothing outside the sandbox.

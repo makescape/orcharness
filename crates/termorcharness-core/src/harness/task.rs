@@ -181,6 +181,25 @@ pub(super) static PLACEMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Under the data directory: one folder per task kernel whose variables are kept (gap 14).
 const KERNEL_STATE_DIR: &str = "kernel-state";
 
+/// The entries of termorcharness's data that hold logins and secrets (from the reset's
+/// ownership list, `termorcharness-host` `reset/ownership.rs`): a file in them with
+/// another name keeps the home hidden from a Linux kernel (`HomeAccess::check`). The
+/// rest of the data (worktrees, histories, Python environments) is not walked: git and
+/// uv make hard links there of what is not secret, which would keep the home hidden for
+/// nothing; its own aliases stay readable, as any copy of them would.
+const DATA_SECRETS: [&str; 10] = [
+    "claude-home",
+    "claude-accounts",
+    "claude-cli",
+    "codex-home",
+    "codex-accounts",
+    "codex-cli",
+    "acp",
+    "instances",
+    "secrets",
+    KERNEL_STATE_DIR,
+];
+
 /// Who a task runs as, journaled in `task.created`: the engine account, for an engine
 /// with several, and the provider instance (`docs/agents/provider-instances.md`). termorcharness
 /// knows no engine here: the host names both, the instance as an opaque id. `None`
@@ -587,7 +606,8 @@ impl Task {
     /// always some, since `REPORT_NOTE` is in every task's.
     pub fn project_context(&self, engine: rules::RulesFor) -> Option<String> {
         let agents = self.declared_agents.block();
-        let kernel = Confinement::current().map(|c| self.mode.kernel_note(c));
+        let home = self.kernel.config.home.is_some();
+        let kernel = Confinement::current().map(|c| self.mode.kernel_note(c, home));
         let git_read_only = (Confinement::current() == Some(Confinement::Sandbox)
             && self.mode.sandboxed()
             && self.worktree.repo != self.worktree.path)
@@ -622,7 +642,8 @@ impl Task {
     /// read-only kernel whatever the task's mode: the rules and `skills`, those it may load.
     /// `engine` is the sub-agent's.
     pub(super) fn agent_context(&self, skills: &Skills, engine: &str) -> Option<String> {
-        let kernel = Confinement::current().map(|c| PermissionMode::Plan.kernel_note(c));
+        let home = self.kernel.config.home.is_some();
+        let kernel = Confinement::current().map(|c| PermissionMode::Plan.kernel_note(c, home));
         let python = self.python_note.as_deref();
         let rules = self.rules.block(rules::RulesFor::of(engine));
         Self::context(&[kernel, python, rules, skills.block()])
@@ -1302,7 +1323,7 @@ impl Harness {
         let restarted = mode.sandboxed() != task.mode.sandboxed()
             || mode.read_only() != task.mode.read_only()
             || was != will;
-        let mut note = mode.change_note(Confinement::current());
+        let mut note = mode.change_note(Confinement::current(), task.kernel.config.home.is_some());
         if task.host_command_available(mode) {
             note.push(' ');
             note.push_str(super::host_command::INSTRUCTIONS);
@@ -1434,14 +1455,26 @@ impl Harness {
             .then(termorcharness_platform::home_dir)
             .flatten()
             .and_then(|home| sandbox::resolve_existing(&home).ok())
-            .filter(|home| home.is_dir());
-        if let Some(home) = &home {
-            denied_roots.retain(|root| sandbox::resolve_existing(root).ok().as_ref() != Some(home));
-            denied_roots.extend(
-                crate::taint::SECRET_STORES
+            .filter(|home| home.is_dir())
+            .map(|home| kernel::HomeAccess {
+                hidden: crate::taint::SECRET_STORES
                     .iter()
-                    .map(|store| home.join(store)),
-            );
+                    .map(|store| home.join(store))
+                    .chain(
+                        DATA_SECRETS
+                            .iter()
+                            .map(|name| self.config.data_dir.join(name)),
+                    )
+                    .collect(),
+                path: home,
+            })
+            // A hidden file with another name (a hard link) keeps the home hidden, and
+            // the kernel sentence says so; the kernel checks again at each launch.
+            .filter(|home| home.check().is_some());
+        if let Some(home) = &home {
+            denied_roots
+                .retain(|root| sandbox::resolve_existing(root).ok() != Some(home.path.clone()));
+            denied_roots.extend(home.hidden.iter().cloned());
         }
         let common_dir = worktree.common_dir()?;
         self.check_grants(task_id, &worktree.path, &common_dir, mode.sandboxed())?;

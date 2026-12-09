@@ -1346,7 +1346,9 @@ mod tests {
         ] {
             texts.push(mode.engine_note().to_owned());
             for confinement in [None, Some(Confinement::Sandbox), Some(Confinement::Host)] {
-                texts.push(mode.change_note(confinement));
+                for home in [false, true] {
+                    texts.push(mode.change_note(confinement, home));
+                }
             }
         }
         texts.push(
@@ -1510,7 +1512,7 @@ mod tests {
         let instructions = |mode: PermissionMode, confinement| {
             compose_instructions(
                 &Capabilities::default().instructions(),
-                Some(mode.kernel_note(confinement)),
+                Some(mode.kernel_note(confinement, true)),
                 None,
             )
         };
@@ -1543,18 +1545,18 @@ mod tests {
         assert!(!full.contains(direct_network_block));
 
         // A change of mode says the new kernel, over what the engine read at its start.
-        let to_full = PermissionMode::Full.change_note(Some(Confinement::Sandbox));
+        let to_full = PermissionMode::Full.change_note(Some(Confinement::Sandbox), true);
         assert!(to_full.starts_with("Permission mode: Full access."));
         assert!(to_full.contains(no_harness_network_restriction));
         assert!(!to_full.contains(direct_network_block));
         assert!(to_full.ends_with("This replaces what you were told of the kernel before."));
-        let to_auto = PermissionMode::Auto.change_note(Some(Confinement::Sandbox));
+        let to_auto = PermissionMode::Auto.change_note(Some(Confinement::Sandbox), true);
         assert!(to_auto.starts_with("Permission mode: Auto."));
         assert!(to_auto.contains(direct_network_block));
         assert!(!to_auto.contains(no_harness_network_restriction));
         // In the bench's container the instructions say all: no kernel sentence.
         assert_eq!(
-            PermissionMode::Auto.change_note(None),
+            PermissionMode::Auto.change_note(None, true),
             PermissionMode::Auto.engine_note()
         );
     }

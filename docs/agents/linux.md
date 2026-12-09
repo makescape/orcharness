@@ -43,6 +43,18 @@ task opened in one project can read the user's other projects (`find ~/lab -inam
   covers each denied folder inside a shown path with an empty read-only tmpfs, the task's own paths bound back:
   a secret store looks empty (`FileNotFoundError` for its files), a hidden file is refused (`PermissionError`).
   Without namespaces (partial confinement), the names in a hidden folder can be listed, never read.
+- **Other names of a hidden file** (from the review of 09/12/2026): a walk by name cannot see a hard link, so
+  `HomeAccess::check` (`termorcharness-kernel/src/home.rs`) walks the hidden paths, links not followed but their
+  targets walked and denied too, at task creation and again at each kernel launch. A regular file there with more
+  than one name keeps the home hidden for that launch, as before issue #179 (`HOME` the scratch directory); found
+  at task creation, the kernel sentence says the home is hidden (`kernel_note(_, home)`). A hidden path that cannot
+  be walked counts as one. Walked in the data directory: only the folders of logins and secrets (`DATA_SECRETS`,
+  `harness/task.rs`); its worktrees, histories and Python environments, where hard links of ordinary files are
+  common (local clones, uv), are not, so an alias of one of those stays readable. A denied link is also denied
+  where it is named, its folder resolved (`launcher::resolve`): a sign-in that replaces `.codex/auth.json`, a link,
+  by a file during the launch does not make the new file readable. Tests:
+  `a_hard_link_to_a_hidden_file_keeps_the_home_hidden` (`tests/end_to_end/kernel.rs`),
+  `a_hidden_link_replaced_by_a_file_during_the_launch_stays_unreadable` (`tests/linux.rs`).
 - **Writes**: the home is not writable (`PermissionError`). The kernel writes the worktree (not in Plan) and its scratch
   directory, `$TMPDIR`. `HOME` is the real home, so `~` resolves; what writes under `HOME` by default is pointed at the
   scratch directory by its own variable: `XDG_CACHE_HOME` (pip, uv, fontconfig), `MPLCONFIGDIR` (matplotlib) and
