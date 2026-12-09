@@ -182,17 +182,17 @@ fn project_rules(
 ) -> Result<(Vec<crate::mcp_permissions::McpRule>, Vec<String>), String> {
     let source = declared.source.as_str();
     let (data, cut) =
-        read_beneath(root, source, PROJECT_LIMIT).map_err(|e| format!("{source} non lu : {e}"))?;
+        read_beneath(root, source, PROJECT_LIMIT).map_err(|e| format!("{source} not read: {e}"))?;
     if cut {
-        return Err(format!("{source} : plus de {} Kio", PROJECT_LIMIT / 1024));
+        return Err(format!("{source}: more than {} KiB", PROJECT_LIMIT / 1024));
     }
-    let text = String::from_utf8(data).map_err(|_| format!("{source} : pas en UTF-8"))?;
+    let text = String::from_utf8(data).map_err(|_| format!("{source}: not UTF-8"))?;
     let permissions = opencode::project_permissions(&text)
-        .map_err(|e| format!("{source} : {e}"))?
-        .ok_or_else(|| format!("{source} ne déclare plus de permissions"))?;
+        .map_err(|e| format!("{source}: {e}"))?
+        .ok_or_else(|| format!("{source} no longer declares permissions"))?;
     if mcp_server_digest(&permissions) != declared.sha256 {
         return Err(format!(
-            "{source} : permissions changées depuis la confiance de l'utilisateur"
+            "{source}: permissions changed since the user trusted them"
         ));
     }
     Ok(crate::mcp_permissions::parse(Some(&permissions), source))
@@ -226,12 +226,12 @@ impl UserLevel {
     fn readable(&self) -> Result<(), HarnessError> {
         if let Some((_, _, reason)) = self.errors.first() {
             return Err(HarnessError::Mcp(format!(
-                "fichier de permissions illisible, aucun tour ne part sans ses règles (corrige-le ou retire-le) : {reason}"
+                "unreadable permission file, no turn starts without its rules (fix it or remove it): {reason}"
             )));
         }
         match self.rule_errors.first() {
             Some(reason) => Err(HarnessError::Mcp(format!(
-                "règle de permission MCP illisible, aucun tour ne part sans elle (corrige-la ou retire-la) : {reason}"
+                "unreadable MCP permission rule, no turn starts without it (fix it or remove it): {reason}"
             ))),
             None => Ok(()),
         }
@@ -242,21 +242,21 @@ impl UserLevel {
 /// link; or of `mcp` for OpenCode's, its file's `mcp.timeout` folded in.
 fn project_server(root: &Path, source: &str, name: &str) -> Result<Value, String> {
     let (data, cut) =
-        read_beneath(root, source, PROJECT_LIMIT).map_err(|e| format!("{source} non lu : {e}"))?;
+        read_beneath(root, source, PROJECT_LIMIT).map_err(|e| format!("{source} not read: {e}"))?;
     if cut {
-        return Err(format!("{source} : plus de {} Kio", PROJECT_LIMIT / 1024));
+        return Err(format!("{source}: more than {} KiB", PROJECT_LIMIT / 1024));
     }
-    let gone = || format!("{source} ne déclare plus {name}");
+    let gone = || format!("{source} no longer declares {name}");
     if OPENCODE_PROJECT_FILES.contains(&source) {
-        let text = String::from_utf8(data).map_err(|_| format!("{source} : pas en UTF-8"))?;
+        let text = String::from_utf8(data).map_err(|_| format!("{source}: not UTF-8"))?;
         return opencode::project_servers(&text)
-            .map_err(|e| format!("{source} : {e}"))?
+            .map_err(|e| format!("{source}: {e}"))?
             .into_iter()
             .find_map(|(declared, server)| (declared == name).then_some(server))
             .ok_or_else(gone);
     }
     let value: Value = serde_json::from_slice(&data)
-        .map_err(|e| format!("{source} : {}", format::json_error(&e)))?;
+        .map_err(|e| format!("{source}: {}", format::json_error(&e)))?;
     value
         .get("mcpServers")
         .and_then(|servers| servers.get(name))
@@ -300,7 +300,7 @@ pub(crate) fn project_detail(source: &str, server: &Value, summary: String) -> S
     };
     match read.is_empty() {
         true => summary,
-        false => format!("{summary} ; lit {}", read.join(", ")),
+        false => format!("{summary}; reads {}", read.join(", ")),
     }
 }
 
@@ -338,13 +338,13 @@ pub(super) fn parse_system(
     text: &str,
 ) -> Result<std::collections::BTreeMap<String, Entry>, String> {
     let document: serde_json::Map<String, Value> = serde_json::from_str(text)
-        .map_err(|error| format!("mcp.json : {}", format::json_error(&error)))?;
+        .map_err(|error| format!("mcp.json: {}", format::json_error(&error)))?;
     let Some(servers) = document.get("mcpServers") else {
         return Ok(Default::default());
     };
     servers
         .as_object()
-        .ok_or("mcp.json : mcpServers doit être un objet")?
+        .ok_or("mcp.json: mcpServers must be an object")?
         .iter()
         .map(|(name, spec)| {
             let entry = Entry::parse(name, spec)?;
@@ -352,7 +352,7 @@ pub(super) fn parse_system(
             // environment. Credential bindings belong to the user's MCP setup.
             if !entry.variables().is_empty() {
                 return Err(format!(
-                    "mcp.json : configure « {name} » dans les réglages MCP pour utiliser des variables de la machine"
+                    "mcp.json: set up \"{name}\" in the MCP settings to use the machine's variables"
                 ));
             }
             Ok((name.clone(), entry))
@@ -462,7 +462,7 @@ impl Harness {
                             project_entry(root, &d.source, &d.name, &server, files)
                         }),
                         false => Err(format!(
-                            "{} : soumis à ta confiance, mais termorcharness ne charge pas ce format (Codex)",
+                            "{}: up for your trust, but termorcharness does not load this format (Codex)",
                             d.source
                         )),
                     };
@@ -526,7 +526,7 @@ impl Harness {
             format::added(name, config, &self.config.data_dir).map_err(HarnessError::Mcp)?;
         self.change_user_file("added", name, |servers| {
             if servers.contains_key(name) {
-                return Err(format!("un serveur {name} existe déjà"));
+                return Err(format!("a server {name} already exists"));
             }
             servers.insert(name.to_owned(), server);
             Ok(())
@@ -609,11 +609,11 @@ impl Harness {
         let rows = self.user_rows(self.user_level().servers);
         match rows.iter().find(|row| row.name == name) {
             Some(row) => format!(
-                "{name} est déclaré par {} ({}) : termorcharness ne modifie pas ce fichier, change-le là",
+                "{name} is declared by {} ({}): termorcharness does not edit that file, change it there",
                 row.source,
                 row.file.as_deref().unwrap_or_default()
             ),
-            None => format!("pas de serveur {name}"),
+            None => format!("no server {name}"),
         }
     }
 
@@ -643,9 +643,9 @@ impl Harness {
         let named: Vec<&Declared> = rows.iter().filter(|d| d.name == name).collect();
         let declared = match (source, named.as_slice()) {
             (Some(source), _) => named.iter().find(|d| d.source == source).ok_or_else(|| {
-                HarnessError::Mcp(format!("pas de serveur {name} de la source {source}"))
+                HarnessError::Mcp(format!("no server {name} from source {source}"))
             })?,
-            (None, []) => return Err(HarnessError::Mcp(format!("pas de serveur {name}"))),
+            (None, []) => return Err(HarnessError::Mcp(format!("no server {name}"))),
             (None, [first, rest @ ..]) if rest.iter().all(|d| alike(&d.entry, &first.entry)) => {
                 first
             }
@@ -656,9 +656,9 @@ impl Harness {
                     .collect();
                 let sources: Vec<&str> = named.iter().map(|d| d.source.as_str()).collect();
                 return Err(HarnessError::Mcp(format!(
-                    "{name} est déclaré différemment par {} : précise la source ({}) de la déclaration à utiliser",
-                    each.join(" et "),
-                    sources.join(" ou ")
+                    "{name} is declared differently by {}: name the source ({}) of the declaration to use",
+                    each.join(" and "),
+                    sources.join(" or ")
                 )));
             }
         };
@@ -699,7 +699,7 @@ impl Harness {
         let probe = |tools: Vec<McpTool>, status: Status| {
             let error = match &status {
                 Status::Failed { error } | Status::NeedsAuth { error } => Some(shown::text(error)),
-                Status::Disabled => Some("serveur coupé".to_owned()),
+                Status::Disabled => Some("server off".to_owned()),
                 _ => None,
             };
             McpProbe {
@@ -811,7 +811,7 @@ impl Harness {
                 // ([`UserLevel::readable`]).
                 Some(Ok((_, skipped))) if !skipped.is_empty() => {
                     return Err(HarnessError::Mcp(format!(
-                        "règle de permission MCP illisible, aucun tour ne part sans elle (corrige-la ou retire-la) : {}",
+                        "unreadable MCP permission rule, no turn starts without it (fix it or remove it): {}",
                         skipped[0]
                     )))
                 }
@@ -821,8 +821,8 @@ impl Harness {
                         crate::mcp_permissions::parse(kept.rules.as_ref(), &kept.source);
                     rules.extend(found.into_iter().filter(|r| r.effect != Rule::Allow));
                     reasons.push(format!(
-                        "{} : permissions changées ou retirées depuis ta confiance ; leurs refus et \
-                         demandes approuvés restent en vigueur jusqu'à ta nouvelle approbation",
+                        "{}: permissions changed or removed since you trusted them; their refusals and \
+                         approved requests stay in force until you approve again",
                         kept.source
                     ));
                 }
@@ -911,14 +911,14 @@ impl Harness {
         for declared in declared {
             let (name, source) = (declared.name.as_str(), declared.source.as_str());
             let entry = match PROJECT_FILES.contains(&source) {
-                false => Err("format Codex : termorcharness ne le charge pas".to_owned()),
+                false => Err("Codex format: termorcharness does not load it".to_owned()),
                 true => {
                     project_server(root, source, name).and_then(|server| {
                         // The referenced files are read once, for the digest and the server.
                         let (digest, files) = project_digest(root, source, &server);
                         match digest == declared.sha256 {
                             true => project_entry(root, source, name, &server, files),
-                            false => Err("changé depuis la confiance de l'utilisateur".into()),
+                            false => Err("changed since the user trusted it".into()),
                         }
                     })
                 }
@@ -951,7 +951,7 @@ impl Harness {
                         skip(
                             &name,
                             "system",
-                            "un serveur de ce nom est déjà déclaré".into(),
+                            "a server of this name is already declared".into(),
                         );
                         continue;
                     }

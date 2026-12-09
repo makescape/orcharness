@@ -723,8 +723,8 @@ fn a_name_of_the_user_file_is_reserved_even_when_its_entry_does_not_read() {
     assert!(urls(&task).is_empty());
     let text = journal_text(&harness, "mcp-reserved");
     assert!(
-        text.contains("docs : type local ou remote attendu")
-            && text.contains("type inconnu")
+        text.contains("docs: type local or remote expected")
+            && text.contains("unknown type")
             && !text.contains("secret-value-xyz"),
         "{text}"
     );
@@ -1102,7 +1102,7 @@ fn an_action_two_declared_servers_could_bear_takes_no_allow() {
         .as_str()
         .unwrap_or_else(|| panic!("{decided:?}"));
     assert!(
-        reason.contains("« a_b_c » ambiguë") && reason.contains("a_b"),
+        reason.contains("\"a_b_c\" is ambiguous") && reason.contains("a_b"),
         "{reason}"
     );
     // In Auto the mode's default decides, and says why.
@@ -1179,8 +1179,8 @@ fn a_trusted_projects_unreadable_rule_stops_the_turn() {
         }
         .to_string();
         assert!(
-            error.contains("règle de permission MCP illisible")
-                && error.contains("opencode.json : permissions[0]"),
+            error.contains("unreadable MCP permission rule")
+                && error.contains("opencode.json: permissions[0]"),
             "{error}"
         );
         let started = harness
@@ -1281,7 +1281,7 @@ fn the_listing_says_which_tools_share_a_name() {
         .collect();
     let listed = output
         .lines()
-        .find(|l| l.contains("get.issue") && l.contains("partagé"))
+        .find(|l| l.contains("get.issue") && l.contains("shared"))
         .unwrap_or_else(|| panic!("{output}"));
     assert!(listed.contains("gh/get_issue"), "{listed}");
     assert!(output.contains(r#"ok "get.issue""#), "{output}");
@@ -1441,7 +1441,7 @@ fn a_projects_rules_wait_for_trust_and_are_named_on_its_card() {
         asked.payload["summary"]
             .as_str()
             .unwrap()
-            .contains("des règles de permission MCP"),
+            .contains("MCP permission rules"),
         "{}",
         asked.payload
     );
@@ -1538,7 +1538,7 @@ impl Approver for Answers {
         match self.0.lock().unwrap().remove(0) {
             true => Decision::Allow.into(),
             false => Decision::Deny {
-                reason: "pas maintenant".into(),
+                reason: "not now".into(),
             }
             .into(),
         }
@@ -1605,10 +1605,10 @@ fn a_permission_file_that_does_not_read_stops_the_turn() {
     }
     // Not JSON; `permissions` no list; an entry with an unknown effect; one with no action.
     let broken = [
-        ("{ \"permissions\": [", "fichier de permissions illisible"),
+        ("{ \"permissions\": [", "unreadable permission file"),
         (
             r#"{ "permissions": { "action": "ro_writes", "resource": "*", "effect": "deny" } }"#,
-            "permissions n'est pas une liste",
+            "permissions is not a list",
         ),
         (
             r#"{ "permissions": [{ "action": "ro_writes", "resource": "*", "effect": "Deny" }] }"#,
@@ -1642,7 +1642,7 @@ fn a_permission_file_that_does_not_read_stops_the_turn() {
             }
             .to_string();
             assert!(
-                error.contains(said) && error.contains("mcp.json") && error.contains("aucun tour"),
+                error.contains(said) && error.contains("mcp.json") && error.contains("no turn"),
                 "{error}"
             );
             harness.close_task(task).unwrap();
@@ -2082,8 +2082,8 @@ fn the_trust_card_names_what_a_server_reads_and_never_a_credential() {
     let text = journal_text(&harness, "mcp-card");
     for shown in [
         "{file:~/.termorcharness-test-no-such-file} (argument)",
-        "{env:TOKEN} (environnement GH)",
-        "{env:TOKEN} (en-tête Authorization)",
+        "{env:TOKEN} (environment GH)",
+        "{env:TOKEN} (header Authorization)",
         "https://***@project.example/sse",
     ] {
         assert!(text.contains(shown), "{shown} not in {text}");
@@ -2143,7 +2143,7 @@ fn the_listing_shows_the_server_a_name_reaches() {
     let probe = harness.probe_mcp_server("web", None).unwrap();
     assert_eq!(
         (probe.source.as_str(), probe.error.as_deref()),
-        ("user", Some("serveur coupé"))
+        ("user", Some("server off"))
     );
     assert_eq!(
         harness.probe_mcp_server("mid", None).unwrap().file,
@@ -2174,7 +2174,7 @@ fn a_project_file_cannot_forge_lines_of_its_trust_card() {
     }
     let dir = tempfile::tempdir().unwrap();
     let (repo, data) = (repo(dir.path()), dir.path().join("data"));
-    let forged = "{env:ABSENT\nServeur sûr : déjà approuvé\r\u{1b}[2K}";
+    let forged = "{env:ABSENT\nSafe server: already approved\r\u{1b}[2K}";
     put(
         &repo.join("opencode.json"),
         &json!({ "mcp": { "servers": {
@@ -2198,7 +2198,7 @@ fn a_project_file_cannot_forge_lines_of_its_trust_card() {
         assert!(!text.contains(['\n', '\r', '\u{1b}']), "{text:?}");
     }
     // The card's input and the journaled decision both carry the escaped detail.
-    let shown = "{env:ABSENT\\u{a}Serveur sûr : déjà approuvé\\u{d}\\u{1b}[2K} (argument)";
+    let shown = "{env:ABSENT\\u{a}Safe server: already approved\\u{d}\\u{1b}[2K} (argument)";
     assert!(
         all.iter().filter(|t| t.contains(shown)).count() >= 2,
         "{all:?}"
@@ -2234,7 +2234,7 @@ fn the_listing_and_the_journal_show_what_a_file_wrote_on_one_line() {
     }
     let dir = tempfile::tempdir().unwrap();
     let (repo, data) = (repo(dir.path()), dir.path().join("data"));
-    let forged = "a\nServeur sûr\r\u{1b}[2K";
+    let forged = "a\nSafe server\r\u{1b}[2K";
     put(
         &repo.join(".mcp.json"),
         &json!({ "mcpServers": { "web": { "command": "srv", "args": [forged] } } }).to_string(),
@@ -2269,7 +2269,7 @@ fn the_listing_and_the_journal_show_what_a_file_wrote_on_one_line() {
     assert!(
         listed
             .iter()
-            .any(|t| t.contains("a\\u{a}Serveur sûr\\u{d}\\u{1b}[2K")),
+            .any(|t| t.contains("a\\u{a}Safe server\\u{d}\\u{1b}[2K")),
         "{listed:?}"
     );
     assert!(
@@ -3333,14 +3333,14 @@ fn a_prompt_whose_arguments_show_alike_is_refused() {
     assert!(harness.mcp_prompts(&mut task, None).unwrap().is_empty());
     let collisions = journal_text(&harness, "mcp-prompts");
     assert!(
-        collisions.contains("deux arguments du prompt"),
+        collisions.contains("two arguments of the prompt"),
         "{collisions}"
     );
     let error = harness
         .mcp_prompt(&mut task, None, "docs", "p", BTreeMap::new())
         .unwrap_err()
         .to_string();
-    assert!(error.contains("deux arguments du prompt"), "{error}");
+    assert!(error.contains("two arguments of the prompt"), "{error}");
     harness.close_task(task).unwrap();
 }
 
@@ -3363,7 +3363,7 @@ fn two_prompts_of_one_command_are_both_refused() {
     assert_eq!(names, ["other"]);
     let journal = journal_text(&harness, "mcp-prompts");
     assert!(
-        journal.contains("partagée avec un autre prompt"),
+        journal.contains("shared with another prompt"),
         "{journal}"
     );
     harness.close_task(task).unwrap();
@@ -3633,7 +3633,7 @@ fn outside_a_task_the_agents_servers_are_listed_and_a_differing_name_needs_its_s
         .unwrap_err()
         .to_string();
     assert!(
-        refused.contains("précise la source (claude ou codex)")
+        refused.contains("name the source (claude or codex)")
             && refused.contains(&claude.display().to_string())
             && refused.contains(&codex.display().to_string()),
         "{refused}"
@@ -3642,21 +3642,21 @@ fn outside_a_task_the_agents_servers_are_listed_and_a_differing_name_needs_its_s
         .mcp_login("both", None, None)
         .unwrap_err()
         .to_string();
-    assert!(refused.contains("précise la source"), "{refused}");
+    assert!(refused.contains("name the source"), "{refused}");
     assert!(!harness.mcp_logout("both", None, Some("codex")).unwrap());
     let absent = harness
         .probe_mcp_server("notion", Some("codex"))
         .unwrap_err()
         .to_string();
     assert!(
-        absent.contains("pas de serveur notion de la source codex"),
+        absent.contains("no server notion from source codex"),
         "{absent}"
     );
     let in_task = harness
         .mcp_logout("notion", Some("desk-1"), Some("claude"))
         .unwrap_err()
         .to_string();
-    assert!(in_task.contains("hors tâche"), "{in_task}");
+    assert!(in_task.contains("outside a task"), "{in_task}");
 
     for refused in [
         harness.enable_mcp_server("notion", false).unwrap_err(),
@@ -3664,7 +3664,7 @@ fn outside_a_task_the_agents_servers_are_listed_and_a_differing_name_needs_its_s
     ] {
         let refused = refused.to_string();
         assert!(
-            refused.contains("déclaré par claude") && refused.contains("ne modifie pas ce fichier"),
+            refused.contains("declared by claude") && refused.contains("does not edit that file"),
             "{refused}"
         );
     }
@@ -3711,7 +3711,7 @@ fn a_name_two_agents_declare_alike_needs_no_source() {
         harness.mcp_login("account", None, None).unwrap_err(),
     ] {
         let refused = refused.to_string();
-        assert!(refused.contains("précise la source"), "{refused}");
+        assert!(refused.contains("name the source"), "{refused}");
     }
     let login = harness.mcp_login("account", None, Some("codex")).unwrap();
     assert_eq!(login.state, termorcharness_mcp::LoginState::Waiting);

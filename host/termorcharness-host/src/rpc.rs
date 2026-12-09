@@ -1951,7 +1951,7 @@ mod tests {
         .unwrap();
         let none = json!({ "taskId": "desk-none" });
         let refused = dispatch(&host, "harness_mcp_statuses", none).unwrap_err();
-        assert!(refused.contains("pas de serveur MCP"), "{refused}");
+        assert!(refused.contains("has no MCP server"), "{refused}");
         let one = json!({ "taskId": "desk-none", "name": "docs" });
         assert!(dispatch(&host, "harness_mcp_connect", one.clone()).is_err());
         assert!(dispatch(&host, "harness_mcp_disconnect", one).is_err());
@@ -2576,7 +2576,7 @@ mod tests {
         assert_eq!(server["source"], "user");
         assert!(!listed.to_string().contains("literal-token"));
         let probe = dispatch(&host, "harness_mcp_probe", json!({ "name": "api" })).unwrap();
-        assert_eq!(probe["error"], "serveur coupé");
+        assert_eq!(probe["error"], "server off");
         dispatch(&host, "harness_mcp_remove", json!({ "name": "api" })).unwrap();
         let listed = dispatch(&host, "harness_mcp_servers", json!({}));
         assert_eq!(listed.unwrap()["servers"], json!([]));

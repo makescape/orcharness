@@ -72,8 +72,8 @@ pub fn ambiguous<'a>(
 /// What the journal reads of an action [`ambiguous`] finds.
 pub fn ambiguity_note(server: &str, tool: &str, other: &str) -> String {
     format!(
-        "action « {} » ambiguë : le serveur déclaré {other} peut avoir un outil du même nom ; \
-         une règle allow ne s'y applique pas, deny et ask si",
+        "action \"{}\" is ambiguous: the declared server {other} may have a tool of the same name; \
+         an allow rule does not apply to it, deny and ask do",
         tool_name(server, tool)
     )
 }
@@ -101,8 +101,8 @@ pub fn collisions(pairs: &[(String, String)]) -> BTreeMap<(String, String), (Str
 /// What the model, the catalog and the journal read of a pair [`collisions`] finds.
 pub fn collision_note(server: &str, tool: &str, other: &(String, String)) -> String {
     format!(
-        "nom OpenCode « {} » partagé avec l'outil {}/{} : pas d'outil natif pour {server}/{tool}, \
-         appelé par tools seulement ; une règle de permission sur ce nom vise les deux",
+        "OpenCode name \"{}\" shared with the tool {}/{}: no native tool for {server}/{tool}, \
+         called through tools only; a permission rule on this name targets both",
         tool_name(server, tool),
         other.0,
         other.1
@@ -119,7 +119,7 @@ pub fn parse(value: Option<&Value>, source: &str) -> (Vec<McpRule>, Vec<String>)
         Some(_) => {
             return (
                 Vec::new(),
-                vec![format!("{source} : permissions n'est pas une liste")],
+                vec![format!("{source}: permissions is not a list")],
             )
         }
     };
@@ -141,7 +141,7 @@ pub fn parse(value: Option<&Value>, source: &str) -> (Vec<McpRule>, Vec<String>)
                 source: source.to_owned(),
             }),
             _ => skipped.push(format!(
-                "{source} : permissions[{index}] attend action, resource (chaînes) et effect (allow, deny ou ask)"
+                "{source}: permissions[{index}] expects action, resource (strings) and effect (allow, deny or ask)"
             )),
         }
     }

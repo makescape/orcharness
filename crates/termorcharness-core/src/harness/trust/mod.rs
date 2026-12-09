@@ -271,7 +271,7 @@ impl Harness {
         seen.sort();
         if found.is_empty() || found.digests() != seen {
             return Err(HarnessError::Trust(
-                "les déclarations du projet ont changé depuis leur lecture : relis-les avant de décider".into(),
+                "the project's declarations changed since they were read: read them again before deciding".into(),
             ));
         }
         self.keep_trust(&project, &found)?;
@@ -289,7 +289,7 @@ impl Harness {
     pub fn distrust_project(&self, project: &Path) -> Result<bool, HarnessError> {
         if !project.is_absolute() {
             return Err(HarnessError::Trust(format!(
-                "{} : chemin de projet relatif",
+                "{}: relative project path",
                 project.display()
             )));
         }
@@ -382,7 +382,7 @@ fn settle_declined(task: &mut Task) -> Result<Settled, HarnessError> {
     if task.system.is_some() {
         task.mcp.take();
         return Err(HarnessError::System(
-            "La confiance du système a été refusée pour cette session".into(),
+            "Trust in the system was refused for this session".into(),
         ));
     }
     Ok(Settled::Declined)
@@ -405,24 +405,24 @@ fn trust_card(
         n => format!("{n} {many}"),
     };
     let what: Vec<String> = [
-        (servers > 0).then(|| plural(servers, "serveur MCP", "serveurs MCP")),
+        (servers > 0).then(|| plural(servers, "MCP server", "MCP servers")),
         (skills > 0).then(|| plural(skills, "skill", "skills")),
         (agents > 0).then(|| plural(agents, "agent", "agents")),
         (systems > 0).then(|| {
             plural(
                 systems,
-                "système d’orchestration",
-                "systèmes d’orchestration",
+                "orchestration system",
+                "orchestration systems",
             )
         }),
         // They can let MCP tools run without a card in Ask and Plan: said apart.
-        (permissions > 0).then(|| "des règles de permission MCP".to_owned()),
+        (permissions > 0).then(|| "MCP permission rules".to_owned()),
     ]
     .into_iter()
     .flatten()
     .collect();
     let what = match what.split_last() {
-        Some((last, rest)) if !rest.is_empty() => format!("{} et {last}", rest.join(", ")),
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
         _ => what.join(""),
     };
     // Which ones the user has not trusted as they are.
@@ -439,7 +439,7 @@ fn trust_card(
         turn: task.turn + 1,
         kind: RequestKind::Trust,
         name: "project".into(),
-        summary: format!("Charger ce que déclare ce projet : {what}"),
+        summary: format!("Load what this project declares: {what}"),
         // As written: `settle_trust` masks then escapes it ([`shown::value`]), once.
         input: json!({
             "project": project, "declarations": found.items, "skipped": found.skipped,

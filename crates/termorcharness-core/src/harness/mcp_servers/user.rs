@@ -24,23 +24,23 @@ pub fn read(data_dir: &Path) -> Result<Map<String, Value>, String> {
     let file = path(data_dir);
     let data = match std::fs::metadata(&file) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Map::new()),
-        Err(e) => return Err(format!("{} : {e}", file.display())),
+        Err(e) => return Err(format!("{}: {e}", file.display())),
         Ok(meta) if meta.len() > LIMIT => {
-            return Err(format!("{} : plus de {} Kio", file.display(), LIMIT / 1024))
+            return Err(format!("{}: more than {} KiB", file.display(), LIMIT / 1024))
         }
-        Ok(_) => std::fs::read(&file).map_err(|e| format!("{} : {e}", file.display()))?,
+        Ok(_) => std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?,
     };
-    let shown = |e: &dyn std::fmt::Display| format!("{} : {e}", file.display());
+    let shown = |e: &dyn std::fmt::Display| format!("{}: {e}", file.display());
     match serde_json::from_slice::<Value>(&data) {
         // The shape before 08/12/2026: never read, and so never written over.
         Ok(Value::Object(map)) if map.contains_key("mcpServers") => Err(shown(
-            &"mcpServers n'est plus lu : déplace ces serveurs sous mcp.servers, au format OpenCode",
+            &"mcpServers is no longer read: move these servers under mcp.servers, in the OpenCode format",
         )),
         Ok(Value::Object(map)) => {
             opencode::document(&Value::Object(map.clone()), false).map_err(|e| shown(&e))?;
             Ok(map)
         }
-        Ok(_) => Err(shown(&"un objet JSON est attendu")),
+        Ok(_) => Err(shown(&"a JSON object is expected")),
         Err(e) => Err(shown(&super::format::json_error(&e))),
     }
 }
@@ -61,14 +61,14 @@ pub fn update(
         .or_insert_with(|| Value::Object(Map::new()));
     let servers = mcp
         .as_object_mut()
-        .ok_or("mcp n'est pas un objet")?
+        .ok_or("mcp is not an object")?
         .entry("servers")
         .or_insert_with(|| Value::Object(Map::new()));
     let Value::Object(servers) = servers else {
-        return Err("mcp.servers n'est pas un objet".into());
+        return Err("mcp.servers is not an object".into());
     };
     change(servers)?;
-    write(data_dir, &Value::Object(file)).map_err(|e| format!("{} : {e}", path(data_dir).display()))
+    write(data_dir, &Value::Object(file)).map_err(|e| format!("{}: {e}", path(data_dir).display()))
 }
 
 fn write(data_dir: &Path, value: &Value) -> std::io::Result<()> {
@@ -140,18 +140,18 @@ pub fn native_mcp_files() -> Vec<NativeMcp> {
 /// any text of a value.
 pub fn native_servers(native: &NativeMcp) -> Result<Vec<super::codex::Named>, String> {
     let file = &native.file;
-    let shown = |e: &dyn std::fmt::Display| format!("{} : {e}", file.display());
+    let shown = |e: &dyn std::fmt::Display| format!("{}: {e}", file.display());
     let data = match std::fs::metadata(file) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(shown(&e)),
         Ok(meta) if meta.len() > NATIVE_LIMIT => {
-            return Err(shown(&format!("plus de {} Mio", NATIVE_LIMIT >> 20)))
+            return Err(shown(&format!("more than {} MiB", NATIVE_LIMIT >> 20)))
         }
         Ok(_) => std::fs::read(file).map_err(|e| shown(&e))?,
     };
     match native.engine {
         RulesFor::Codex => {
-            let text = String::from_utf8(data).map_err(|_| shown(&"pas en UTF-8"))?;
+            let text = String::from_utf8(data).map_err(|_| shown(&"not UTF-8"))?;
             super::codex::entries(&text).map_err(|e| shown(&e))
         }
         _ => match serde_json::from_slice::<Value>(&data) {
@@ -161,9 +161,9 @@ pub fn native_servers(native: &NativeMcp) -> Result<Vec<super::codex::Named>, St
                     .map(|(name, server)| (name.clone(), Entry::parse(name, server)))
                     .collect(),
                 None => Vec::new(),
-                Some(_) => return Err(shown(&"mcpServers n'est pas un objet")),
+                Some(_) => return Err(shown(&"mcpServers is not an object")),
             }),
-            Ok(_) => Err(shown(&"un objet JSON est attendu")),
+            Ok(_) => Err(shown(&"a JSON object is expected")),
             Err(e) => Err(shown(&super::format::json_error(&e))),
         },
     }

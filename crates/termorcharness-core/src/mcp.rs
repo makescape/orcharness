@@ -29,10 +29,10 @@ pub fn stdio_server_command(spec: &ServerSpec, folder: Option<&Path>) -> Result<
         .command
         .as_deref()
         .filter(|argv| !argv.is_empty())
-        .ok_or_else(|| format!("serveur MCP {} : pas de commande stdio", spec.name))?;
+        .ok_or_else(|| format!("MCP server {}: no stdio command", spec.name))?;
     let found = termorcharness_sandbox::find_program(argv[0].as_ref()).ok_or_else(|| {
         format!(
-            "serveur MCP {} : commande introuvable « {} »",
+            "MCP server {}: command not found \"{}\"",
             spec.name, argv[0]
         )
     })?;
@@ -92,6 +92,6 @@ mod tests {
     fn an_unknown_program_starts_nothing() {
         let spec = ServerSpec::parse(r#"x=stdio:["termorcharness-no-such-server-x"]"#).unwrap();
         let error = stdio_server_command(&spec, None).unwrap_err();
-        assert!(error.contains("introuvable"), "{error}");
+        assert!(error.contains("not found"), "{error}");
     }
 }

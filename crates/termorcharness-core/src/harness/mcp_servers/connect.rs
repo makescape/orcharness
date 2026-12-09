@@ -52,7 +52,7 @@ impl McpRuntime {
             .get(task)
             .and_then(WeakControls::upgrade)
             .ok_or_else(|| {
-                HarnessError::Mcp(format!("la tâche {task} n'a pas de serveur MCP ouvert"))
+                HarnessError::Mcp(format!("task {task} has no open MCP server"))
             })
     }
 }
@@ -151,7 +151,7 @@ impl Harness {
     ) -> Result<Status, HarnessError> {
         let stopped = super::prompts::request_stop(task, since);
         let hub = task.mcp.as_mut().ok_or_else(|| {
-            HarnessError::Mcp(format!("la tâche {} n'a pas de serveur MCP", task.id))
+            HarnessError::Mcp(format!("task {} has no MCP server", task.id))
         })?;
         // Its error is its status: told below, journaled with the events.
         let _ = hub.tools(Some(server), &stopped);
@@ -159,7 +159,7 @@ impl Harness {
             self.record(&task.id, None, kind, payload)?;
         }
         let status = hub.controls().status(server).ok_or_else(|| {
-            HarnessError::Mcp(format!("pas de serveur {server} dans cette tâche"))
+            HarnessError::Mcp(format!("no server {server} in this task"))
         })?;
         Ok(projected(status))
     }
@@ -219,25 +219,25 @@ impl Harness {
         let spec =
             match (task, source) {
                 (Some(_), Some(_)) => return Err(HarnessError::Mcp(
-                    "la source ne se choisit que hors tâche : une tâche n'a qu'un serveur par nom"
+                    "the source can only be chosen outside a task: a task has one server per name"
                         .into(),
                 )),
                 (Some(task), None) => self.mcp.controls(task)?.server(name).ok_or_else(|| {
-                    HarnessError::Mcp(format!("pas de serveur {name} dans cette tâche"))
+                    HarnessError::Mcp(format!("no server {name} in this task"))
                 })?,
                 (None, source) => self.user_server(name, source, logout)?,
             };
         match spec.url {
             Some(_) => Ok(spec),
             None => Err(HarnessError::Mcp(format!(
-                "{name} : un serveur stdio n'a pas de connexion OAuth"
+                "{name}: a stdio server has no OAuth sign-in"
             ))),
         }
     }
 
     fn credentials(&self) -> Result<&Arc<dyn termorcharness_mcp::CredentialStore>, HarnessError> {
         self.config.mcp_credentials.as_ref().ok_or_else(|| {
-            HarnessError::Mcp("aucun coffre d'identifiants : connexion OAuth impossible ici".into())
+            HarnessError::Mcp("no credential vault: OAuth sign-in is not possible here".into())
         })
     }
 
@@ -289,7 +289,7 @@ impl Harness {
         let logins = self.mcp.logins.lock().unwrap_or_else(|e| e.into_inner());
         let started = logins
             .get(&id)
-            .ok_or_else(|| HarnessError::Mcp(format!("pas de connexion {id}")))?;
+            .ok_or_else(|| HarnessError::Mcp(format!("no login {id}")))?;
         act(started)
     }
 
