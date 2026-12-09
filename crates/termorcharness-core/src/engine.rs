@@ -1107,10 +1107,19 @@ fn kept_note(kept: &Value) -> String {
 /// Text the model reads after a `run_code` call.
 pub fn render_result(result: &ToolResult) -> (bool, String) {
     match result {
-        ToolResult::Denied { reason, .. } => (
-            false,
-            format!("REFUSED by the harness: {reason}. Nothing was run."),
-        ),
+        ToolResult::Denied { reason, .. } => {
+            // A reason that already ends its sentence (a guard's stderr often does) gets
+            // no second period (#224).
+            let reason = reason.trim_end();
+            let stop = match reason.ends_with(['.', '!', '?', '…']) {
+                true => "",
+                false => ".",
+            };
+            (
+                false,
+                format!("REFUSED by the harness: {reason}{stop} Nothing was run."),
+            )
+        }
         ToolResult::Completed { output, images, .. } => {
             let field = |key: &str| output.get(key).and_then(Value::as_str).unwrap_or_default();
             let status = field("status");
@@ -1600,6 +1609,27 @@ mod tests {
         });
         assert!(!ok);
         assert!(text.contains("REFUSED") && text.contains("not now"));
+        // A reason that ends its sentence keeps one period (#224: a guard's stderr read
+        // "the value.. Nothing was run.").
+        let said = |reason: &str| {
+            render_result(&ToolResult::Denied {
+                id: "d".into(),
+                reason: reason.into(),
+            })
+            .1
+        };
+        assert_eq!(
+            said("let the operator handle the value."),
+            "REFUSED by the harness: let the operator handle the value. Nothing was run."
+        );
+        assert_eq!(
+            said("not now"),
+            "REFUSED by the harness: not now. Nothing was run."
+        );
+        assert_eq!(
+            said("wait..."),
+            "REFUSED by the harness: wait... Nothing was run."
+        );
         let long = "é".repeat(MODEL_OUTPUT_LIMIT);
         let cut_text = cut(&long, MODEL_OUTPUT_LIMIT);
         assert!(cut_text.len() < long.len() && cut_text.contains("bytes omitted"));
