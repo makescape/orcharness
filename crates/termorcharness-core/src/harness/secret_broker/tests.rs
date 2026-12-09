@@ -72,11 +72,11 @@ struct BrokenStore;
 
 impl SecretStore for BrokenStore {
     fn get(&self, reference: &str) -> Result<Option<SecretValue>, String> {
-        Err(format!("trousseau : secret {reference} illisible"))
+        Err(format!("keychain: secret {reference} unreadable"))
     }
 
     fn contains(&self, reference: &str) -> Result<bool, String> {
-        Err(format!("trousseau : secret {reference} illisible"))
+        Err(format!("keychain: secret {reference} unreadable"))
     }
 }
 

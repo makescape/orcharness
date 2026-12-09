@@ -295,7 +295,7 @@ impl TurnHandler<'_> {
     fn held_write(&self, params: &Value) -> Option<String> {
         let path = params.get("path").and_then(Value::as_str)?;
         crate::permissions::starts_with_any(path, self.held).then(|| {
-            format!("{path} : dépôt git d'une autre session, que celle-ci ne peut pas écrire")
+            format!("{path}: git repository of another session, which this one cannot write")
         })
     }
 

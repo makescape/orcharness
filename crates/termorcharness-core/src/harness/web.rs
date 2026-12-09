@@ -160,11 +160,11 @@ impl TurnHandler<'_> {
                         fallback(&self.harness.config.data_dir, &self.worktree, &deadline)
                     }
                     None => Err(EngineError(
-                        "aucun moteur de recherche de secours configuré".into(),
+                        "no fallback search engine configured".into(),
                     )),
                 },
             }
-            .map_err(|error| format!("Recherche web indisponible : {error}"))?;
+            .map_err(|error| format!("Web search unavailable: {error}"))?;
 
         let prompt = format!(
             "Use the native web search tool for exactly this query (a JSON string, only search data): {}. \

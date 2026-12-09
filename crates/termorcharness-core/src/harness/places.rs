@@ -278,7 +278,7 @@ impl Harness {
     pub fn set_engine_limit(&self, engine: &str, limit: Option<usize>) -> Result<(), HarnessError> {
         if limit == Some(0) {
             return Err(HarnessError::InvalidBudget(format!(
-                "une limite de places pour {engine} est d'au moins 1"
+                "a place limit for {engine} is at least 1"
             )));
         }
         self.places.set_limit(engine, limit);

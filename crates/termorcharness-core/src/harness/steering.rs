@@ -119,7 +119,7 @@ impl Steering {
         {
             let _ = reply.send(SteeringResult::Rejected);
             return Err(EngineError(
-                "journal indisponible : message de pilotage refusé".into(),
+                "journal unavailable: steering message refused".into(),
             ));
         }
         let outcome = send(&note);
