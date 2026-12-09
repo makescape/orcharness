@@ -2,9 +2,9 @@
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() != 3 {
-        return Err("usage: validate-engine <moteur> <programme> <dossier-de-données>".into());
+        return Err("usage: validate-engine <engine> <program> <data-folder>".into());
     }
-    let id = args[0].to_str().ok_or("identifiant de moteur illisible")?;
+    let id = args[0].to_str().ok_or("engine identifier unreadable")?;
     let engine = termorcharness_host::engines::EngineChoice::parse(id)?;
     termorcharness_host::compat::validation::runner::run(
         engine,

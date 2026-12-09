@@ -22,9 +22,9 @@ https://developers.openai.com/api/docs/guides/images-vision, "Image input requir
 high-density screen passes. The bytes are not a cell's 2 MiB either, which a PNG screenshot often exceeds: 3,750,000,
 5 MB in base64, the per-image limit of Amazon Bedrock and Google-managed Vertex, the lowest a provider sets (the Claude
 API takes 10 MB; same page). A 3 MB PNG passes; one of 3,760,000 bytes is refused ("3760000 bytes, over the limit
-of 3750000 bytes"). A message that fails is refused whole, in French, before anything is admitted, its error naming the element and never
-repeating what the client sent (« images[0] refusée : 4000x10 px, over 3000 px on its longest side »; a
-malformed element: « images[1].content : une chaîne est attendue »). Every RPC parameter error follows the same rule
+of 3750000 bytes"). A message that fails is refused whole, in English, before anything is admitted, its error naming the element and never
+repeating what the client sent ("images[0] refused: 4000x10 px, over 3000 px on its longest side"; a
+malformed element: "images[1].content: a string is expected"). Every RPC parameter error follows the same rule
 (`invalid_params` in `rpc.rs`): the kind of error and what was expected, never the value. A message may hold only images: its text is then
 empty. Unlike `attachments`, they are never written to the task folder. A keyed admission (`message-queue.md`) stages
 their bytes beside its files (`queued-turns/<id>/image-<n>`, reference marked `image: true` with its size and sha256)

@@ -313,7 +313,7 @@ mod tests {
         let mut task = harness.create_task_in_folder(&project, "desk-1").unwrap();
         harness.set_mode(&mut task, PermissionMode::Plan).unwrap();
         let inputs = [
-            json!({"code": "1 + 1", "title": "Calculer la somme"}),
+            json!({"code": "1 + 1", "title": "Compute the sum"}),
             json!({"code": "2 + 2"}),
         ];
         let mut engine = ScriptedEngine::new(
@@ -415,7 +415,7 @@ mod tests {
             task_id: "desk-1".into(),
             turn: Some(1),
             kind: "turn.started".into(),
-            payload: json!({ "consigne": "Bonjour", "engine": "termorcharness" }),
+            payload: json!({ "consigne": "Hello", "engine": "termorcharness" }),
         });
         hub.publish(&Event {
             seq: 2,

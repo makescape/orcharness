@@ -30,12 +30,10 @@ impl HarnessHost {
 
 fn supported() -> Result<(), String> {
     if cfg!(windows) {
-        return Err("la réinitialisation de ce PC n’est pas disponible sous Windows".into());
+        return Err("the reset of this PC is not available on Windows".into());
     }
     if termorcharness_sandbox::HOST_BUILD {
-        return Err(
-            "réinitialisation refusée sur un hôte distant : utilise l’application de ce PC".into(),
-        );
+        return Err("reset refused on a remote host: use the app of this PC".into());
     }
     Ok(())
 }
@@ -50,7 +48,7 @@ fn lock(data: &Path, wait: Duration) -> Result<std::fs::File, String> {
             .file_type()
             .is_symlink()
     {
-        return Err("verrou de réinitialisation remplacé par un lien : refus".into());
+        return Err("reset lock replaced by a link: refused".into());
     }
     let file = termorcharness_platform::private_file(
         std::fs::OpenOptions::new()
@@ -69,7 +67,7 @@ fn lock(data: &Path, wait: Duration) -> Result<std::fs::File, String> {
                 // until exec. Startup/acknowledgement can wait; a new reset cannot.
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(error) => return Err(format!("une réinitialisation est déjà en cours : {error}")),
+            Err(error) => return Err(format!("a reset is already running: {error}")),
         }
     }
     Ok(file)
@@ -97,12 +95,12 @@ pub(crate) fn opening(data: &Path) -> Result<Option<std::fs::File>, String> {
     let file = match opened {
         Ok(file) => file,
         Err(error) => {
-            eprintln!("[termorcharness] verrou de réinitialisation non créé, réinitialisation indisponible : {error}");
+            eprintln!("[termorcharness] reset lock not created, reset unavailable: {error}");
             return Ok(None);
         }
     };
     file.try_lock_shared()
-        .map_err(|_| "réinitialisation en cours : ouverture du harness refusée".to_owned())?;
+        .map_err(|_| "reset running: opening the harness refused".to_owned())?;
     Ok(Some(file))
 }
 
@@ -111,14 +109,12 @@ pub(crate) fn opening(data: &Path) -> Result<Option<std::fs::File>, String> {
 fn other_host_locks(data: &Path) -> Result<Vec<(String, std::fs::DirEntry)>, String> {
     let prefix = format!(
         "{}.reset-host-",
-        data.file_name()
-            .ok_or("dossier invalide")?
-            .to_string_lossy()
+        data.file_name().ok_or("invalid folder")?.to_string_lossy()
     );
     let own = std::process::id().to_string();
     let mut locks = Vec::new();
-    for entry in
-        std::fs::read_dir(data.parent().ok_or("dossier sans parent")?).map_err(|e| e.to_string())?
+    for entry in std::fs::read_dir(data.parent().ok_or("folder without a parent")?)
+        .map_err(|e| e.to_string())?
     {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
@@ -141,7 +137,7 @@ fn refuse_other_processes(data: &Path) -> Result<(), String> {
     let mut others = Vec::new();
     for (pid, entry) in other_host_locks(data)? {
         if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
-            return Err("verrou d’hôte invalide : réinitialisation refusée".into());
+            return Err("invalid host lock: reset refused".into());
         }
         let file = std::fs::OpenOptions::new()
             .write(true)
@@ -153,7 +149,7 @@ fn refuse_other_processes(data: &Path) -> Result<(), String> {
     }
     if !others.is_empty() {
         others.sort();
-        return Err(format!("réinitialisation refusée : {} autre(s) processus termorcharness utilisent ce dossier ({}) ; ferme-les puis réessaie", others.len(), others.join(", ")));
+        return Err(format!("reset refused: {} other termorcharness process(es) use this folder ({}); close them, then try again", others.len(), others.join(", ")));
     }
     Ok(())
 }
@@ -293,13 +289,11 @@ impl HarnessHost {
         let ready = self.ready_ref()?;
         let asked = fs::original(Path::new(&request.data_dir))?;
         if asked != ready.reset_data_dir {
-            return Err(
-                "réinitialisation refusée : ce dossier n’est pas celui ouvert par cet hôte".into(),
-            );
+            return Err("reset refused: this folder is not the one this host opened".into());
         }
         fs::protect(&asked)?;
         if !ready.reset.attached() {
-            return Err("réinitialisation indisponible : le dossier qui contient les données de termorcharness n’est pas modifiable".into());
+            return Err("reset unavailable: the folder that holds the termorcharness data cannot be changed".into());
         }
         if fs::exists(&asked)? {
             ownership::verify(&asked)?;
@@ -318,8 +312,7 @@ impl HarnessHost {
             let drained = drain(Instant::now() + timeout)?;
             if !self.sessions()?.is_empty() {
                 return Err(
-                    "reprise refusée : des sessions sont encore ouvertes ; redémarre termorcharness"
-                        .into(),
+                    "resume refused: sessions are still open; restart termorcharness".into(),
                 );
             }
             // The previous attempt may have closed some journals before failing
@@ -370,7 +363,7 @@ impl HarnessHost {
             let sessions = self.sessions()?;
             for (id, session) in sessions.iter() {
                 ready.reset.deny(id);
-                session.stop_turn("réinitialisation de ce PC");
+                session.stop_turn("reset of this PC");
                 session.interrupt();
                 session.close();
             }
@@ -416,7 +409,7 @@ impl HarnessHost {
             }
             if Instant::now() >= deadline {
                 pending.sort();
-                return Err(format!("réinitialisation abandonnée après 30 s : sessions non arrêtées : {} ; aucune donnée déplacée ; réessaie", pending.join(", ")));
+                return Err(format!("reset abandoned after 30 s: sessions not stopped: {}; no data moved; try again", pending.join(", ")));
             }
             drop(sessions);
             std::thread::sleep(Duration::from_millis(10));
@@ -472,7 +465,7 @@ fn inventory(
                     accounts.insert(name);
                 }
                 _ => leftovers.push(format!(
-                    "Claude Code · dossier non reconnu {} : déconnexion ignorée",
+                    "Claude Code · unrecognized folder {}: sign-out skipped",
                     entry.path().display()
                 )),
             }
@@ -510,7 +503,7 @@ fn inventory(
                 }
             } else {
                 leftovers.push(format!(
-                    "Git · tâche {} : dépôt d’origine non confirmé, nettoyage ignoré",
+                    "Git · task {}: origin repository not confirmed, cleanup skipped",
                     event.task_id
                 ));
             }
@@ -520,8 +513,7 @@ fn inventory(
     if fs::exists(&worktrees)? {
         if fs::plain_dir(&worktrees).is_err() {
             leftovers.push(
-                "Git · racine worktrees non confirmée : vérifier les enregistrements externes"
-                    .into(),
+                "Git · worktrees root not confirmed: check the external registrations".into(),
             );
         } else {
             for entry in std::fs::read_dir(&worktrees).map_err(|e| e.to_string())? {
@@ -531,7 +523,7 @@ fn inventory(
                     && !known_tasks.contains(&name)
                 {
                     leftovers.push(format!(
-                        "Git · worktree {name} : dépôt inconnu, vérifier l’enregistrement externe"
+                        "Git · worktree {name}: unknown repository, check the external registration"
                     ));
                 }
             }
@@ -630,10 +622,7 @@ fn resume_with(data_dir: &Path, effects: &impl Effects) -> Result<ResetReport, S
         });
     };
     if !manifest.done("quarantine") && !fs::exists(&data)? && !fs::exists(&manifest.quarantine)? {
-        return Err(
-            "reprise impossible : données et quarantaine introuvables ; aucun dossier supprimé"
-                .into(),
-        );
+        return Err("resume impossible: data and quarantine not found; no folder deleted".into());
     }
     let machine = gate::machine(&data);
     let mut reservation = machine.reserve()?;
@@ -646,9 +635,7 @@ fn resume_with(data_dir: &Path, effects: &impl Effects) -> Result<ResetReport, S
             .unwrap_or_else(|p| p.into_inner())
             .is_empty()
     {
-        return Err(
-            "reprise refusée : un hôte est encore ouvert ; utilise harness_factory_reset".into(),
-        );
+        return Err("resume refused: a host is still open; use harness_factory_reset".into());
     }
     let deadline = Instant::now() + STOP_TIMEOUT;
     machine.stop();
@@ -683,7 +670,7 @@ pub fn finish(data_dir: &Path) -> Result<(), String> {
     let _lock = lock(&data, Duration::from_secs(5))?;
     if let Some(manifest) = manifest::read(&data)? {
         if !manifest.done("purge") {
-            return Err("réinitialisation inachevée : appelle resume avant finish".into());
+            return Err("reset unfinished: call resume before finish".into());
         }
         std::fs::remove_file(fs::sibling(&data, ".reset.json")).map_err(|e| e.to_string())?;
         fs::sync_parent(&data)?;

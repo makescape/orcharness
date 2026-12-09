@@ -16,7 +16,7 @@ The native driver and its only agent exist only in a build with the feature `agy
 package forwards it to `termorcharness-host`, which forwards it to `termorcharness-engine-acp`. Without it, the
 shipped binary has no native ACP module (`native/`), no registry entry, descriptor, contract, maintenance or update
 row, provider instance, place or activity row for agy. Every call that names `agy` gets the unknown engine refusal
-(`moteur agy non branché au harness`), and no `agy` program is ever run, not even for its version. There is no
+(`engine agy is not plugged into the harness`), and no `agy` program is ever run, not even for its version. There is no
 runtime flag: `flags.json` has nothing to turn on.
 
 A task that ran on agy (an `engine.agy.*` event, or an engine change from or to it) is not reopened by a build
@@ -150,7 +150,7 @@ but do not stop it.
   On Linux this includes `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR` when set, so agy can reach the user's keyring.
   Host program discovery applies the same allowlist with a private home and XDG folders.
 - Milestone 1 login: the user signs in once by running `agy` in their own terminal; an agent that answers that it is
-  not signed in fails the turn with that hint in French. An in-app login script (`agy acp --login`, 0700, no secret)
+  not signed in fails the turn with that hint. An in-app login script (`agy acp --login`, 0700, no secret)
   comes later.
 - The agent's own settings (`~/.gemini/antigravity-cli/settings.json` for agy) are its user's and are not rewritten:
   its own rules and hooks also apply.

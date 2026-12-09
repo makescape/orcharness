@@ -42,7 +42,7 @@ pub struct Client {
     input: Mutex<Box<dyn Write + Send>>,
     next: AtomicU64,
     pending: Mutex<HashMap<u64, Answer>>,
-    /// Who answers, for the errors: « la machine distante », « le daemon termorcharnessd ».
+    /// Who answers, for the errors: "the remote machine", "the termorcharnessd daemon".
     peer: &'static str,
 }
 
@@ -86,11 +86,11 @@ impl Client {
         };
         if let Err(error) = written {
             lock(&self.pending).remove(&id);
-            return Err(format!("connexion perdue : {error}"));
+            return Err(format!("connection lost: {error}"));
         }
         let result = answer.recv_timeout(limit);
         lock(&self.pending).remove(&id);
-        result.map_err(|_| format!("{} n’a pas répondu", self.peer))?
+        result.map_err(|_| format!("{} did not answer", self.peer))?
     }
 
     /// Reads answers and events until the connection ends; then every call still
@@ -124,7 +124,7 @@ impl Client {
             }
         }
         for (_, sender) in lock(&self.pending).drain() {
-            let _ = sender.send(Err("connexion perdue".into()));
+            let _ = sender.send(Err("connection lost".into()));
         }
     }
 }
@@ -152,14 +152,14 @@ mod tests {
         };
         assert_eq!(answer(r#"{"id":1,"result":3}"#), Ok("3".into()));
         assert_eq!(answer(r#"{"id":1}"#), Ok("null".into()));
-        assert_eq!(answer(r#"{"id":1,"error":"non"}"#), Err("non".into()));
+        assert_eq!(answer(r#"{"id":1,"error":"no"}"#), Err("no".into()));
     }
 
     /// The text of a result reaches `call_raw` as the daemon wrote it, and `call`
     /// reads the same value, however many reads the line takes.
     #[test]
     fn a_long_answer_passes_through_unchanged() {
-        let client = Arc::new(Client::new(std::io::sink(), "le daemon termorcharnessd"));
+        let client = Arc::new(Client::new(std::io::sink(), "the termorcharnessd daemon"));
         let (raw, value) = (Arc::clone(&client), Arc::clone(&client));
         let raw =
             std::thread::spawn(move || raw.call_raw("a", Value::Null, Duration::from_secs(30)));
@@ -187,7 +187,7 @@ mod tests {
     /// an event with a stray `id` is neither dropped nor taken for an answer.
     #[test]
     fn odd_events_pass_through_as_before() {
-        let client = Client::new(std::io::sink(), "le daemon termorcharnessd");
+        let client = Client::new(std::io::sink(), "the termorcharnessd daemon");
         let mut events = Vec::new();
         client.read(
             &b"{\"event\":null}\n{\"id\":\"x\",\"event\":2}\n{\"id\":7,\"event\":3}\n"[..],
@@ -199,7 +199,7 @@ mod tests {
     /// Answers that come back in the other order, between events, each reach their own call.
     #[test]
     fn answers_out_of_order_reach_their_own_call() {
-        let client = Arc::new(Client::new(std::io::sink(), "le daemon termorcharnessd"));
+        let client = Arc::new(Client::new(std::io::sink(), "the termorcharnessd daemon"));
         // Started one after the other, so the id of each call is known.
         let mut calls = Vec::new();
         for method in ["a", "b"] {
@@ -230,7 +230,7 @@ mod tests {
 
     #[test]
     fn a_line_that_is_not_utf8_ends_the_connection() {
-        let client = Arc::new(Client::new(std::io::sink(), "le daemon termorcharnessd"));
+        let client = Arc::new(Client::new(std::io::sink(), "the termorcharnessd daemon"));
         let caller = Arc::clone(&client);
         let call = std::thread::spawn(move || {
             caller.call("harness_status", Value::Null, Duration::from_secs(30))
@@ -241,12 +241,12 @@ mod tests {
         let mut events = Vec::new();
         client.read(&b"\xff\n{\"event\":1}\n"[..], |e| events.push(e));
         assert!(events.is_empty());
-        assert_eq!(call.join().unwrap(), Err("connexion perdue".into()));
+        assert_eq!(call.join().unwrap(), Err("connection lost".into()));
     }
 
     #[test]
     fn a_closed_connection_fails_the_calls_waiting_and_events_pass_through() {
-        let client = Arc::new(Client::new(std::io::sink(), "le daemon termorcharnessd"));
+        let client = Arc::new(Client::new(std::io::sink(), "the termorcharnessd daemon"));
         let caller = Arc::clone(&client);
         let call = std::thread::spawn(move || {
             caller.call("harness_status", Value::Null, Duration::from_secs(30))
@@ -260,16 +260,16 @@ mod tests {
             events.push(e)
         });
         assert_eq!(events, vec![json!({ "type": "status" })]);
-        assert_eq!(call.join().unwrap(), Err("connexion perdue".into()));
+        assert_eq!(call.join().unwrap(), Err("connection lost".into()));
     }
 
     #[test]
     fn an_unanswered_call_names_its_peer() {
-        let client = Client::new(std::io::sink(), "le daemon termorcharnessd");
+        let client = Client::new(std::io::sink(), "the termorcharnessd daemon");
         let answer = client.call("x", Value::Null, Duration::from_millis(10));
         assert_eq!(
             answer,
-            Err("le daemon termorcharnessd n’a pas répondu".into())
+            Err("the termorcharnessd daemon did not answer".into())
         );
     }
 }

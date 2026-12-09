@@ -534,18 +534,18 @@ add up):
 | Command | What it raises | Claude Code | Codex | ACP agent | The tool call in progress | Next message |
 | --- | --- | --- | --- | --- | --- | --- |
 | Interrupt (`harness_interrupt`) | interruption, cards refused, questions dismissed, `agents_stop`, SIGINT to the cell, workers stopped | nothing: the turn goes on | nothing | nothing | the cell's result, `status: interrupted` (the error the kernel gives, no further note); a sub-agent's cell is killed | waits for the turn's end, then runs on the same engine |
-| Stop (`harness_stop`, since 29/11/2026) | the stop of the admitted turn (`arrêté par l’utilisateur`), then everything Interrupt raises, through `harness_interrupt`'s own code; on a native session (`agy`), the interruption only | interrupted, session kept once confirmed (else stopped as a cap) | `turn/interrupt`, thread kept (with `runtime.context` on, the context is rebuilt in a new thread, as after any failed turn) | `session/cancel`, then stopped as a cap | never its result: Claude Code gets "Operation aborted", the others no answer; the turn ends after its checkpoint | the session stays open: runs as a normal turn, on Codex in the kept thread (or the rebuilt context), on Claude Code in the kept session, on an ACP agent (and a Claude Code whose interrupt was not confirmed) on an engine the host starts again from a summary |
+| Stop (`harness_stop`, since 29/11/2026) | the stop of the admitted turn (`stopped by the user`), then everything Interrupt raises, through `harness_interrupt`'s own code; on a native session (`agy`), the interruption only | interrupted, session kept once confirmed (else stopped as a cap) | `turn/interrupt`, thread kept (with `runtime.context` on, the context is rebuilt in a new thread, as after any failed turn) | `session/cancel`, then stopped as a cap | never its result: Claude Code gets "Operation aborted", the others no answer; the turn ends after its checkpoint | the session stays open: runs as a normal turn, on Codex in the kept thread (or the rebuilt context), on Claude Code in the kept session, on an ACP agent (and a Claude Code whose interrupt was not confirmed) on an engine the host starts again from a summary |
 | Stop the turn (`Session::stop_turn`: a revoked system or trust, a stopped plan, a worker whose coordinator stopped, a reset) | the stop, with an interruption and a close by every caller except a stopped plan | interrupted, session kept once confirmed (else stopped as a cap) | `turn/interrupt`, thread kept | `session/cancel`, then stopped as a cap | no answer: the turn ends after its checkpoint | the session is closed; the task reopened starts its engine again from a summary |
 | Close (`harness_close`) | interruption, cards refused, questions dismissed; `Close` queued behind the turn | as an interruption | | | | reopened (`harness_resume`), a new engine in its own session (Claude Code, an ACP agent that loads sessions), else from a summary |
-| Delete (`harness_delete`) | the close, workers stopped, then the interruption and a look at the session's state every 100 ms, up to 20 s (`STOP_TIMEOUT`) counted after the close and the workers' stop | as a close | | | | none: the task is removed once its session's state is terminal; past 20 s without it the delete refuses with "la session finit son tour : réessaie dans un instant". Unchanged by this work: see the known defects |
+| Delete (`harness_delete`) | the close, workers stopped, then the interruption and a look at the session's state every 100 ms, up to 20 s (`STOP_TIMEOUT`) counted after the close and the workers' stop | as a close | | | | none: the task is removed once its session's state is terminal; past 20 s without it the delete refuses with "the session is finishing its turn: try again in a moment". Unchanged by this work: see the known defects |
 | Revoke a system (`harness_system_revoke`) | the stop, the interruption, cards refused, the close of every bound session | as a stop | as a stop | as a stop | as a stop | the task cannot run under the revoked system |
-| A message sent during a turn | refused by the host (`harness_send`: `la tâche travaille déjà`) until the turn has ended, its post-Stop cleanup above included, except a replay of a key already admitted, which gets its earlier success without a new turn; the console keeps it in its own queue (`message-queue.md`) and sends it once the turn ends, unless an interrupt or a Stop paused that queue (`stopped`); never injected into it | | | | | runs after the turn, as its own turn |
+| A message sent during a turn | refused by the host (`harness_send`: `the task is already working`) until the turn has ended, its post-Stop cleanup above included, except a replay of a key already admitted, which gets its earlier success without a new turn; the console keeps it in its own queue (`message-queue.md`) and sends it once the turn ends, unless an interrupt or a Stop paused that queue (`stopped`); never injected into it | | | | | runs after the turn, as its own turn |
 
 **The user's Stop (`harness_stop`).** `{ "taskId": string }`, answered `true` when a turn was admitted (and is now
 asked to stop) or the interruption reached something (a cell, an OpenCode turn), `false` otherwise, as
 `harness_interrupt` answers; an unknown task is the same error as for `harness_interrupt`. Declared in `METHODS` as a
 call that starts no work, so it passes a reserved shutdown. The turn then ends by the stopped path above, unchanged: `turn.failed` with `reason: interrupted` and the error
-`turn stopped before its end: arrêté par l’utilisateur`, which tells a user's Stop from another stop when the turn loop
+`turn stopped before its end: stopped by the user`, which tells a user's Stop from another stop when the turn loop
 or the engine's wait saw it; no event changes shape. Where the interruption ends the turn first, the error is that
 path's own, as with `harness_interrupt`: a turn in line for its engine's place records the queue's interruption,
 without the stopped path's checkpoint. The transcript shows that error as the turn's notice (tested with Codex); for an ACP agent, and a Claude Code whose
@@ -641,7 +641,7 @@ failure, not as interrupted, and the stop goes with its admission: what follows 
 `harness_interrupt` there.
 What was queued behind it:
 - a message the host already holds (`Command::Turn`: a recovered turn of the durable queue, a mail wake) runs after
-  it, as its own turn; a user's message sent meanwhile was refused (`la tâche travaille déjà`) and stays in the
+  it, as its own turn; a user's message sent meanwhile was refused (`the task is already working`) and stays in the
   console's queue, which the Stop's interrupt paused (`stopped`, `message-queue.md`) until the user resumes it;
 - the goal loop pauses on a turn failed as `interrupted` (`turn interrupted`), as after any stopped turn;
 - background commands, of this turn or an earlier one, keep running: they read the stop for good only; with job wakes
@@ -667,7 +667,7 @@ result provided" (`agent-loop.ts`, `transform-messages.ts`). Unharnessed stops t
 - Codex reuses its thread after `turn/interrupt` even when `turn/completed` never came within its 3 s drain. It also
   reuses it after a `turn/start` whose answer timed out. Closing or retiring its server kills only its direct child:
   behind the npm launcher, the native server can outlive it.
-- "Plan Stop" (`stop_turn("le plan a été arrêté")`) leaves a permanent stop on a session it does not close: the next
+- "Plan Stop" (`stop_turn("the plan was stopped")`) leaves a permanent stop on a session it does not close: the next
   message fails at once, and resume refuses the session still open. Unchanged by `harness_stop`, which does not use that
   stop (`a_stop_for_good_outlives_the_admitted_turn`).
 - `harness_stop`, besides the limits of its interruption above (read in the code, not tested unless named):

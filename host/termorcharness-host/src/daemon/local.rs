@@ -51,16 +51,16 @@ pub const SOCKET: &str = "termorcharnessd.sock";
 pub const LOCK: &str = "termorcharnessd.lock";
 pub const LOG: &str = "termorcharnessd.log";
 /// Who answers, in the errors the window shows.
-pub const PEER: &str = "le daemon termorcharnessd";
+pub const PEER: &str = "the termorcharnessd daemon";
 
 /// Long enough for a first start that opens the journal and the back office.
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 /// The wait for a replaced daemon to give its socket back.
 #[cfg(unix)]
 const EXIT_TIMEOUT: Duration = Duration::from_secs(40);
-const HELD: &str = "le harness de Ce PC est déjà ouvert, dans une fenêtre de termorcharness sans le mode daemon ou par un termorcharnessd qui démarre : ferme-la, puis réessaie";
-pub const IN_PROCESS_REFUSED: &str = "le daemon termorcharnessd porte déjà le harness de Ce PC : active « Daemon termorcharnessd » dans Réglages → Développement, ou arrête-le d’abord";
-pub const UNSUPPORTED: &str = "le daemon termorcharnessd ne tourne pas encore sous Windows : il y demanderait un tube nommé restreint à l’utilisateur. Le harness reste dans la fenêtre";
+const HELD: &str = "the harness of This PC is already open, in a termorcharness window without daemon mode or by a termorcharnessd that is starting: close it, then try again";
+pub const IN_PROCESS_REFUSED: &str = "the termorcharnessd daemon already holds the harness of This PC: turn on \"termorcharnessd daemon\" in Settings → Development, or stop it first";
+pub const UNSUPPORTED: &str = "the termorcharnessd daemon does not run on Windows yet: it would need a named pipe restricted to the user there. The harness stays in the window";
 
 pub fn socket(data: &Path) -> PathBuf {
     data.join(SOCKET)
@@ -120,11 +120,11 @@ fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> 
         match arg.to_str() {
             Some(STDIO_ARG) => stdio = true,
             Some("--data") => {
-                let dir = args.next().ok_or("--data attend un dossier")?;
+                let dir = args.next().ok_or("--data expects a folder")?;
                 let dir = PathBuf::from(dir);
                 if !dir.is_absolute() {
                     return Err(format!(
-                        "--data attend un chemin absolu : {}",
+                        "--data expects an absolute path: {}",
                         dir.display()
                     ));
                 }
@@ -132,7 +132,7 @@ fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> 
             }
             _ => {
                 return Err(format!(
-                    "argument inconnu : {arg:?} (--stdio, --data <dossier>)"
+                    "unknown argument: {arg:?} (--stdio, --data <folder>)"
                 ))
             }
         }
@@ -143,7 +143,7 @@ fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> 
     })
 }
 
-/// `termorcharnessd --factory-reset <resume|finish> [--completed] --data <dossier>`: the offline
+/// `termorcharnessd --factory-reset <resume|finish> [--completed] --data <folder>`: the offline
 /// half of a factory reset, for a window whose harness is an installed package and no
 /// longer in its own process. Answers JSON on stdout: `resume` the report (and, when no
 /// phase ran yet and `--completed` is absent, the reset itself), `finish` `null`.
@@ -154,27 +154,27 @@ pub fn factory_reset_command(args: &[OsString]) -> Result<Value, String> {
     let step = args
         .next()
         .and_then(|a| a.to_str())
-        .ok_or("--factory-reset attend resume ou finish")?
+        .ok_or("--factory-reset expects resume or finish")?
         .to_owned();
     let (mut completed, mut data) = (false, None);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--completed") => completed = true,
             Some("--data") => {
-                let dir = PathBuf::from(args.next().ok_or("--data attend un dossier")?);
+                let dir = PathBuf::from(args.next().ok_or("--data expects a folder")?);
                 if !dir.is_absolute() {
                     return Err(format!(
-                        "--data attend un chemin absolu : {}",
+                        "--data expects an absolute path: {}",
                         dir.display()
                     ));
                 }
                 data = Some(dir);
             }
-            _ => return Err(format!("argument inconnu : {arg:?}")),
+            _ => return Err(format!("unknown argument: {arg:?}")),
         }
     }
     // Never a default here: a reset names the data it erases.
-    let data = data.ok_or("--factory-reset attend --data <dossier>")?;
+    let data = data.ok_or("--factory-reset expects --data <folder>")?;
     match step.as_str() {
         "resume" => {
             let report = crate::reset::resume(&data)?;
@@ -191,7 +191,7 @@ pub fn factory_reset_command(args: &[OsString]) -> Result<Value, String> {
         }
         "finish" => crate::reset::finish(&data).map(|()| Value::Null),
         other => Err(format!(
-            "--factory-reset attend resume ou finish, pas {other}"
+            "--factory-reset expects resume or finish, not {other}"
         )),
     }
 }
@@ -206,13 +206,13 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
         return Ok(());
     }
     if termorcharness_sandbox::HOST_BUILD {
-        return Err("termorcharnessd est construit avec le backend host de termorcharness-sandbox : il exige le sandbox de la machine".into());
+        return Err("termorcharnessd is built with the host backend of termorcharness-sandbox: it needs the machine's sandbox".into());
     }
     if std::env::var_os(termorcharness_sandbox::SANDBOX_ENV)
         .is_some_and(|v| v == termorcharness_sandbox::HOST)
     {
         return Err(format!(
-            "termorcharnessd ne tourne pas hors sandbox : retire {}={}",
+            "termorcharnessd does not run outside the sandbox: remove {}={}",
             termorcharness_sandbox::SANDBOX_ENV,
             termorcharness_sandbox::HOST
         ));
@@ -227,7 +227,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
 
 /// The sandbox as the log line says it: the backend, and why it is partial.
 fn sandbox_label() -> String {
-    let backend = termorcharness_sandbox::backend().unwrap_or("aucun");
+    let backend = termorcharness_sandbox::backend().unwrap_or("none");
     match termorcharness_sandbox::partial_reason() {
         Some(reason) => format!("{backend}, {reason}"),
         None => backend.to_owned(),
@@ -244,7 +244,7 @@ fn serve_stdio(data: &Path) -> Result<(), String> {
         return Err(HELD.into());
     };
     eprintln!(
-        "termorcharnessd {} : stdio (sandbox : {})",
+        "termorcharnessd {}: stdio (sandbox: {})",
         build_id(),
         sandbox_label()
     );
@@ -262,14 +262,14 @@ fn serve(data: &Path) -> Result<(), String> {
     let answers = || UnixStream::connect(&path).is_ok();
     let Some(_instance) = instance::claim(&lock(data), answers, START_TIMEOUT, HELD)? else {
         eprintln!(
-            "termorcharnessd : un daemon répond déjà sur {}",
+            "termorcharnessd: a daemon already answers on {}",
             path.display()
         );
         return Ok(());
     };
     let listener = super::bind(&path).map_err(|e| e.to_string())?;
     eprintln!(
-        "termorcharnessd {} : {} (sandbox : {})",
+        "termorcharnessd {}: {} (sandbox: {})",
         build_id(),
         path.display(),
         sandbox_label()
@@ -301,7 +301,7 @@ fn watch_pid() {
         let gone = unsafe { libc::kill(pid, 0) } != 0
             && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         if gone {
-            eprintln!("termorcharnessd : processus {pid} terminé, arrêt");
+            eprintln!("termorcharnessd: process {pid} ended, stopping");
             super::serve::exit_after_cleanups();
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -311,7 +311,7 @@ fn watch_pid() {
 #[cfg(not(unix))]
 fn serve(_data: &Path) -> Result<(), String> {
     Err(format!(
-        "{UNSUPPORTED}. Sans fenêtre : termorcharnessd {STDIO_ARG}"
+        "{UNSUPPORTED}. Without a window: termorcharnessd {STDIO_ARG}"
     ))
 }
 
@@ -324,7 +324,7 @@ pub fn run_if_asked() {
     let code = match run(args) {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("termorcharnessd : {error}");
+            eprintln!("termorcharnessd: {error}");
             1
         }
     };
@@ -355,7 +355,7 @@ pub fn start(exe: &Path, data: &Path) -> Result<(), String> {
         .stderr(errors)
         .process_group(0)
         .spawn()
-        .map_err(|e| format!("termorcharnessd ne démarre pas : {e}"))?;
+        .map_err(|e| format!("termorcharnessd does not start: {e}"))?;
     // Reaped when it ends, so a daemon stopped while the window lives leaves no zombie.
     std::thread::spawn(move || child.wait());
     Ok(())
@@ -377,7 +377,7 @@ pub fn reach(exe: &Path, data: &Path) -> Result<std::os::unix::net::UnixStream, 
             Err(error) if Instant::now() >= deadline => {
                 let log = data.join(LOG);
                 return Err(format!(
-                    "termorcharnessd injoignable : {error} (voir {})",
+                    "termorcharnessd unreachable: {error} (see {})",
                     log.display()
                 ));
             }
@@ -493,7 +493,7 @@ fn request_replacement(
 pub fn take_back(data: &Path) -> Result<File, String> {
     use std::os::unix::net::UnixStream;
     let stream = UnixStream::connect(socket(data))
-        .map_err(|_| format!("{IN_PROCESS_REFUSED} (termorcharnessd ne répond pas)"))?;
+        .map_err(|_| format!("{IN_PROCESS_REFUSED} (termorcharnessd does not answer)"))?;
     let daemon = Connection::open(stream, |_| {}, || {})?;
     let stopped = daemon.call("server_shutdown", Value::Null);
     daemon.close();
@@ -550,13 +550,13 @@ mod tests {
         let data = root.path().join("data");
         let data = data.to_str().unwrap();
         for (given, refusal) in [
-            (vec![], "attend resume ou finish"),
-            (vec!["resume"], "attend --data"),
-            (vec!["resume", "--data", "relative"], "chemin absolu"),
-            (vec!["purge", "--data", data], "pas purge"),
+            (vec![], "expects resume or finish"),
+            (vec!["resume"], "expects --data"),
+            (vec!["resume", "--data", "relative"], "absolute path"),
+            (vec!["purge", "--data", data], "not purge"),
             (
                 vec!["finish", "--data", data, "--force"],
-                "argument inconnu",
+                "unknown argument",
             ),
         ] {
             let error = factory_reset_command(&args(&given)).unwrap_err();
@@ -624,7 +624,7 @@ mod tests {
         assert!(window.is_some());
         assert!(instance::try_hold(&lock(&data)).unwrap().is_none());
         drop(window);
-        let daemon = instance::claim(&lock(&data), || false, instance::tests::RELEASE, "pris");
+        let daemon = instance::claim(&lock(&data), || false, instance::tests::RELEASE, "taken");
         let daemon = daemon.unwrap();
         assert!(daemon.is_some());
         assert!(hold_in_process(&data).unwrap().is_none());

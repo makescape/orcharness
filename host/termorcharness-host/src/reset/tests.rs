@@ -13,7 +13,7 @@ impl Fake {
         assert!(original.is_absolute());
         self.calls.lock().unwrap().push(name);
         if self.fail {
-            Err("indisponible (test)".into())
+            Err("unavailable (test)".into())
         } else {
             Ok(())
         }
@@ -159,12 +159,12 @@ fn populated_reset_joins_sessions_and_jobs_keeps_manifest_until_finish() {
         .contains("closed"));
     assert!(crate::rpc::dispatch(&host, "harness_start", json!({}))
         .unwrap_err()
-        .contains("réinitialisation"));
+        .contains("reset"));
     assert!(HarnessHost::open(data.clone())
         .ready_ref()
         .err()
         .unwrap()
-        .contains("réinitialisation"));
+        .contains("reset"));
     finish(&data).unwrap();
     assert!(!pending(&data).unwrap());
     finish(&data).unwrap();
@@ -240,7 +240,7 @@ fn failed_rename_preserves_all_data_and_resumes_without_repeating_completed_effe
     std::fs::write(manifest.quarantine.join("occupied"), "keep").unwrap();
     let fake = Fake::default();
     let error = host.reset_with(request(&data), &fake).unwrap_err();
-    assert!(error.contains("aucun contenu supprimé"), "{error}");
+    assert!(error.contains("no content deleted"), "{error}");
     assert_eq!(
         std::fs::read_to_string(data.join("claude-home/state")).unwrap(),
         "disposable"
@@ -359,7 +359,7 @@ fn concurrent_reset_and_every_rpc_mutation_are_refused_by_the_machine_gate() {
         assert!(
             crate::rpc::dispatch(&second, method.name, json!({}))
                 .unwrap_err()
-                .contains("réinitialisation"),
+                .contains("reset"),
             "{}",
             method.name
         );
@@ -367,7 +367,7 @@ fn concurrent_reset_and_every_rpc_mutation_are_refused_by_the_machine_gate() {
     assert!(second
         .reset_with(request(&data), &Fake::default())
         .unwrap_err()
-        .contains("déjà en cours"));
+        .contains("already running"));
     let turn = crate::attachments::Turn {
         runtime: None,
         review: None,
@@ -378,10 +378,7 @@ fn concurrent_reset_and_every_rpc_mutation_are_refused_by_the_machine_gate() {
         model: None,
         permission_mode: None,
     };
-    assert!(second
-        .send("new", turn)
-        .unwrap_err()
-        .contains("réinitialisation"));
+    assert!(second.send("new", turn).unwrap_err().contains("reset"));
     let turn = || crate::attachments::Turn {
         runtime: None,
         review: None,
@@ -406,11 +403,11 @@ fn concurrent_reset_and_every_rpc_mutation_are_refused_by_the_machine_gate() {
             false
         )
         .unwrap_err()
-        .contains("réinitialisation"));
+        .contains("reset"));
     assert!(second
         .resume("new".into(), engine, None, None, turn(), false)
         .unwrap_err()
-        .contains("réinitialisation"));
+        .contains("reset"));
     assert!(!data.join("worktrees/new").exists());
     drop(reservation);
     assert!(first.ready_ref().unwrap().reset.enter().is_ok());
@@ -421,10 +418,7 @@ fn draining_timeout_reopens_admission_and_names_unfinished_background_jobs() {
     let machine = Arc::new(gate::Machine::default());
     let work = machine.enter().unwrap();
     let reserved = machine.reserve().unwrap();
-    assert!(machine
-        .drain(Instant::now())
-        .unwrap_err()
-        .contains("appels"));
+    assert!(machine.drain(Instant::now()).unwrap_err().contains("calls"));
     drop(reserved);
     assert!(machine.enter().is_ok());
     drop(work);
@@ -456,7 +450,7 @@ fn external_failures_are_named_and_finish_refuses_an_incomplete_manifest() {
         .unwrap()
         .write()
         .unwrap();
-    assert!(finish(&data).unwrap_err().contains("inachevée"));
+    assert!(finish(&data).unwrap_err().contains("unfinished"));
     let fake = Fake {
         fail: true,
         ..Fake::default()
@@ -466,11 +460,11 @@ fn external_failures_are_named_and_finish_refuses_an_incomplete_manifest() {
     assert!(report
         .leftovers
         .iter()
-        .any(|s| s.contains("Claude Code · compte work")));
+        .any(|s| s.contains("Claude Code · account work")));
     assert!(report
         .leftovers
         .iter()
-        .any(|s| s.contains("trousseau · secret-identity-registry")));
+        .any(|s| s.contains("keychain · secret-identity-registry")));
 }
 
 #[test]
@@ -484,13 +478,13 @@ fn another_data_directory_and_tampered_quarantine_are_refused() {
     assert!(host
         .reset_with(request(&other), &Fake::default())
         .unwrap_err()
-        .contains("pas celui ouvert"));
+        .contains("not the one this host opened"));
     let mut manifest = inventory(&data, host.ready_ref().unwrap().harness.journal()).unwrap();
     manifest.quarantine = other;
     manifest.write().unwrap();
     assert!(resume_with(&data, &Fake::default())
         .unwrap_err()
-        .contains("invalide"));
+        .contains("invalid"));
     assert!(data.join("claude-home/state").exists());
 }
 
@@ -629,7 +623,7 @@ fn a_second_real_reset_is_refused_while_the_first_is_logging_out() {
         assert!(first
             .reset_with(request(&data), &Fake::default())
             .unwrap_err()
-            .contains("déjà en cours"));
+            .contains("already running"));
         assert!(data.exists());
         release.send(()).unwrap();
         reset.join().unwrap().unwrap();
@@ -701,7 +695,7 @@ fn another_live_process_is_refused_before_a_manifest_or_cleanup_is_created() {
         .reset_with(request(&data), &Fake::default())
         .unwrap_err();
     assert!(
-        error.contains("2 autre(s) processus termorcharness"),
+        error.contains("2 other termorcharness process(es)"),
         "{error}"
     );
     assert!(!pending(&data).unwrap());
@@ -712,7 +706,7 @@ fn another_live_process_is_refused_before_a_manifest_or_cleanup_is_created() {
         .unwrap();
     assert!(resume(&data)
         .unwrap_err()
-        .contains("processus termorcharness"));
+        .contains("termorcharness process(es)"));
 }
 
 #[test]
@@ -758,9 +752,7 @@ fn missing_original_and_quarantine_do_not_recreate_data_or_run_external_cleanup(
     journal.close().unwrap();
     std::fs::remove_dir_all(&data).unwrap();
     let fake = Fake::default();
-    assert!(resume_with(&data, &fake)
-        .unwrap_err()
-        .contains("introuvables"));
+    assert!(resume_with(&data, &fake).unwrap_err().contains("not found"));
     assert!(fake.calls().is_empty());
     assert!(!data.exists());
     assert!(pending(&data).unwrap());
@@ -775,7 +767,7 @@ fn project_root_is_refused_without_claiming_or_modifying_it() {
     let host = HarnessHost::open(data.clone());
     let error =
         crate::rpc::dispatch(&host, "harness_factory_reset", json!({"dataDir":data})).unwrap_err();
-    assert!(error.contains("dépôt git"), "{error}");
+    assert!(error.contains("git repository"), "{error}");
     assert_eq!(
         std::fs::read_to_string(data.join("Cargo.toml")).unwrap(),
         "project contents"
@@ -876,13 +868,13 @@ fn rpc_refuses_other_clients_and_exempts_only_the_initiating_connection() {
         &initiating,
     )
     .unwrap_err();
-    assert!(error.contains("1 autre(s) client(s)"), "{error}");
+    assert!(error.contains("1 other client(s)"), "{error}");
     assert!(!pending(&fs::original(&data).unwrap()).unwrap());
     // A direct host call cannot pretend to be the connected initiating client.
     assert!(host
         .factory_reset(request(&data))
         .unwrap_err()
-        .contains("2 autre(s) client(s)"));
+        .contains("2 other client(s)"));
     drop(in_flight);
     let report = crate::rpc::dispatch_client(
         &host,
@@ -905,7 +897,7 @@ fn rpc_refuses_another_embedded_host_until_it_is_dropped() {
     let other = HarnessHost::open(data.clone());
     let error =
         crate::rpc::dispatch(&host, "harness_factory_reset", json!({"dataDir":data})).unwrap_err();
-    assert!(error.contains("1 autre(s) client(s)"), "{error}");
+    assert!(error.contains("1 other client(s)"), "{error}");
     assert!(!pending(&fs::original(&data).unwrap()).unwrap());
     drop(other);
     host.reset_with(request(&data), &Fake::default()).unwrap();
@@ -923,9 +915,7 @@ fn rpc_resumes_a_manifest_on_its_live_owner_while_offline_recovery_refuses() {
         if boundary == 1 {
             manifest.mark("gate").unwrap();
         }
-        assert!(resume(&data)
-            .unwrap_err()
-            .contains("hôte est encore ouvert"));
+        assert!(resume(&data).unwrap_err().contains("host is still open"));
         let client = ready.reset.client().unwrap();
         let report = crate::rpc::dispatch_client(
             &host,
@@ -1001,7 +991,7 @@ fn direct_operation_reset(login: bool, times_out: bool) {
         cancellable_child(data, || {
             cancelled.load(std::sync::atomic::Ordering::Acquire)
         });
-        Err("installation annulée (test)".into())
+        Err("installation cancelled (test)".into())
     });
     let fake = Fake::default();
     std::thread::scope(|scope| {
@@ -1016,7 +1006,7 @@ fn direct_operation_reset(login: bool, times_out: bool) {
                 assert!(host
                     .install_engine(installer, |_, _| {})
                     .unwrap_err()
-                    .contains("annulée"));
+                    .contains("cancelled"));
             }
         });
         wait_until(|| {
@@ -1054,7 +1044,7 @@ fn direct_operation_reset(login: bool, times_out: bool) {
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap()
                 .unwrap_err();
-            assert!(error.contains("appels n’ont pas fini"), "{error}");
+            assert!(error.contains("calls did not finish"), "{error}");
             assert!(data.join("journal.sqlite3").exists());
             assert!(host.ready_ref().unwrap().reset.enter().is_ok());
         } else {
@@ -1065,11 +1055,11 @@ fn direct_operation_reset(login: bool, times_out: bool) {
             assert!(host
                 .login("claude", &Default::default(), None, |_| {})
                 .unwrap_err()
-                .contains("réinitialisation"));
+                .contains("reset"));
             assert!(host
                 .install_engine(installer, |_, _| {})
                 .unwrap_err()
-                .contains("réinitialisation"));
+                .contains("reset"));
         }
         std::fs::write(data.join("runtime/reset-release"), "terminate now").unwrap();
         operation.join().unwrap();
@@ -1160,7 +1150,7 @@ fn filesystem_root_home_and_invalid_marker_are_never_owned_reset_targets() {
     ownership::opening(&data).unwrap();
     std::fs::write(data.join(ownership::MARKER), "invalid").unwrap();
     assert!(ownership::opening(&data).is_ok());
-    assert!(ownership::verify(&data).unwrap_err().contains("marqueur"));
+    assert!(ownership::verify(&data).unwrap_err().contains("marker"));
     assert!(fs::purge(&data).is_err());
     assert!(data.exists());
 }
@@ -1246,7 +1236,7 @@ fn reconnecting_rpc_resumes_a_failed_quarantine_with_closed_admission() {
         &first_client
     )
     .unwrap_err()
-    .contains("aucun contenu supprimé"));
+    .contains("no content deleted"));
     drop(first_client);
     assert!(ready.reset.enter().is_err());
     std::fs::remove_dir(&manifest.quarantine).unwrap();
@@ -1278,7 +1268,7 @@ fn a_read_only_parent_still_opens_and_only_refuses_a_reset() {
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
     opened.unwrap();
     let error = refused.unwrap_err();
-    assert!(error.contains("n’est pas modifiable"), "{error}");
+    assert!(error.contains("cannot be changed"), "{error}");
     assert!(data.exists());
 }
 

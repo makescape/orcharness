@@ -130,7 +130,7 @@ pub(crate) fn scripted_with(turn: &str, log: &Path, settings: &[&str]) -> super:
     let args: &'static [&'static str] = Box::leak(args.into_boxed_slice());
     let agent: &'static AcpAgent = Box::leak(Box::new(AcpAgent {
         id: "scripted",
-        name: "Agent scripté",
+        name: "Scripted agent",
         logo: "scripted",
         program: |_| {
             termorcharness_kernel::find_python()
@@ -159,7 +159,7 @@ mod tests {
     /// The scripted agent of `termorcharness-engine-acp`, told its turn by its arguments.
     static SCRIPTED: AcpAgent = AcpAgent {
         id: "scripted",
-        name: "Agent scripté",
+        name: "Scripted agent",
         logo: "scripted",
         program: |_| {
             termorcharness_kernel::find_python()
@@ -194,7 +194,7 @@ mod tests {
         }
         let Some(python) = termorcharness_kernel::find_python() else {
             termorcharness_sandbox::testing::skip(
-                "l’agent scripté est un script Python 3, introuvable ici",
+                "the scripted agent is a Python 3 script, not found here",
             );
             return;
         };
@@ -284,7 +284,7 @@ mod tests {
             Ok(super::super::Isolation::Kernel)
         );
         let summary = harness
-            .run_turn(&mut task, "Calcule", engine.as_mut())
+            .run_turn(&mut task, "Compute", engine.as_mut())
             .unwrap();
         assert_eq!((summary.executed, summary.denied), (1, 0));
         assert!(task.worktree.path.join("hello.txt").exists());
@@ -313,8 +313,8 @@ mod tests {
         let entry = entry(&SCRIPTED);
         assert_eq!(
             serde_json::to_value(&entry).unwrap(),
-            json!({ "id": "scripted", "name": "Agent scripté", "logo": "scripted",
-                    "provider": "scripted", "providerName": "Agent scripté", "accounts": false,
+            json!({ "id": "scripted", "name": "Scripted agent", "logo": "scripted",
+                    "provider": "scripted", "providerName": "Scripted agent", "accounts": false,
                     "modeNames": {}, "trial": true, "isolation": "kernel", "apiEndpoints": [] })
         );
         assert_eq!(entry.usage.kind(), "engine.scripted.usage");
@@ -329,7 +329,7 @@ mod tests {
         }
         if termorcharness_kernel::find_python().is_none() {
             termorcharness_sandbox::testing::skip(
-                "l’agent scripté est un script Python 3, introuvable ici",
+                "the scripted agent is a Python 3 script, not found here",
             );
             return;
         }
@@ -385,7 +385,7 @@ mod tests {
         .unwrap();
         assert_eq!(engine.name(), "termorcharness-scripted");
         let summary = harness
-            .run_turn(&mut task, "Calcule", engine.as_mut())
+            .run_turn(&mut task, "Compute", engine.as_mut())
             .unwrap();
         assert_eq!((summary.executed, summary.denied), (1, 0));
         assert!(task.worktree.path.join("hello.txt").exists());

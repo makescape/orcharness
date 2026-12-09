@@ -83,8 +83,7 @@ pub struct Direct {
 /// 128 random bits in hex: OpenRouter accepts up to 256 characters.
 fn session_id() -> Result<String, String> {
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes)
-        .map_err(|e| format!("identifiant de session indisponible : {e}"))?;
+    getrandom::fill(&mut bytes).map_err(|e| format!("session identifier unavailable: {e}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -98,7 +97,7 @@ impl Direct {
         notes: Option<&str>,
     ) -> Result<Self, String> {
         if models.is_empty() {
-            return Err(format!("catalogue {} vide", service.name()));
+            return Err(format!("{} catalog empty", service.name()));
         }
         let mut tools = vec![
             json!({"type":"function","function":{"name":"run_code","description":TOOL_DESCRIPTION,"parameters":tool_input_schema()}}),
@@ -141,7 +140,7 @@ impl Direct {
         if !self.images.is_empty() {
             if !model.images {
                 return Err(EngineError(format!(
-                    "ce modèle {} ne prend pas en charge les images ; choisis un modèle compatible",
+                    "this {} model does not support images; choose a compatible model",
                     self.service.name()
                 )));
             }
@@ -220,7 +219,7 @@ impl Direct {
             };
             if self.awaiting.as_deref() != Some(id) {
                 return Err(EngineError(format!(
-                    "résultat d’outil {} inattendu",
+                    "unexpected {} tool result",
                     self.service.name()
                 )));
             }
@@ -232,7 +231,7 @@ impl Direct {
             self.awaiting = None;
         } else if self.awaiting.is_some() {
             return Err(EngineError(format!(
-                "résultat d’outil {} manquant",
+                "missing {} tool result",
                 self.service.name()
             )));
         }
@@ -300,7 +299,7 @@ impl Direct {
                         self.empty_replies += 1;
                         if self.empty_replies >= 3 {
                             return Err(EngineError(
-                                "trois réponses vides consécutives du fournisseur".into(),
+                                "three empty answers in a row from the provider".into(),
                             ));
                         }
                         return Ok(EngineStep::Event {
@@ -344,7 +343,7 @@ impl Direct {
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(EngineError(format!(
-                        "connexion {} interrompue sans fin de réponse",
+                        "{} connection interrupted without an end of answer",
                         self.service.name()
                     )))
                 }
@@ -370,11 +369,11 @@ impl Engine for Direct {
     }
     fn set_model(&mut self, choice: &ModelChoice) -> Result<(), EngineError> {
         if self.active {
-            return Err(EngineError("modèle non modifiable pendant un tour".into()));
+            return Err(EngineError("the model cannot change during a turn".into()));
         }
         if choice.effort.is_some() || choice.fast.is_some() {
             return Err(EngineError(
-                "effort et mode rapide non exposés par ce fournisseur".into(),
+                "effort and fast mode not offered by this provider".into(),
             ));
         }
         self.selected = match choice.model.as_deref().filter(|id| *id != "default") {
@@ -387,7 +386,7 @@ impl Engine for Direct {
                 })
                 .ok_or_else(|| {
                     EngineError(format!(
-                        "modèle absent du catalogue {} avec outils",
+                        "model missing from the {} catalog with tools",
                         self.service.name()
                     ))
                 })?,
@@ -402,8 +401,7 @@ impl Engine for Direct {
     fn start_turn(&mut self, prompt: &str) -> Result<(), EngineError> {
         if self.failed.is_some() || self.active {
             return Err(EngineError(
-                "session API interrompue : rouvre la session pour reprendre depuis son journal"
-                    .into(),
+                "API session interrupted: reopen the session to resume from its journal".into(),
             ));
         }
         self.usage = TokenUsage::default();
@@ -420,8 +418,8 @@ impl Engine for Direct {
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
         let result = self.advance(last);
         if result.is_err() {
-            self.abandon_turn("erreur API");
-            self.failed = Some(EngineExit::stopped("conversation API interrompue", false));
+            self.abandon_turn("API error");
+            self.failed = Some(EngineExit::stopped("API conversation interrupted", false));
         }
         result
     }
@@ -551,7 +549,7 @@ mod tests {
                     Ok(EngineStep::Usage(_) | EngineStep::Event { .. }) => {}
                     Err(error) => {
                         assert_eq!(attempt, 3);
-                        assert!(error.to_string().contains("trois réponses vides"));
+                        assert!(error.to_string().contains("three empty answers"));
                         break;
                     }
                     _ => panic!("empty result completed the turn"),

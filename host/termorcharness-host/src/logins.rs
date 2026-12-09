@@ -29,7 +29,7 @@ fn is_claude_sign_in(url: &str) -> bool {
 /// this browser, whatever that machine answers.
 pub fn open_sign_in(url: &str) -> Result<(), String> {
     if !is_claude_sign_in(url) {
-        return Err("lien de connexion refusé".into());
+        return Err("sign-in link refused".into());
     }
     termorcharness_platform::open_https(url).map_err(|e| e.to_string())
 }
@@ -53,7 +53,7 @@ pub fn email(value: Option<&str>) -> Result<Option<String>, String> {
     if valid {
         Ok(Some(value.to_owned()))
     } else {
-        Err(format!("adresse e-mail invalide : {value}"))
+        Err(format!("invalid email address: {value}"))
     }
 }
 
@@ -61,7 +61,7 @@ fn provider(name: &str) -> Result<&'static str, String> {
     match name {
         "chatgpt" => Ok("chatgpt"),
         "claude" => Ok("claude"),
-        other => Err(format!("fournisseur inconnu : {other}")),
+        other => Err(format!("unknown provider: {other}")),
     }
 }
 
@@ -77,7 +77,7 @@ fn provider(name: &str) -> Result<&'static str, String> {
 /// this key, so that one change of that connection holds the whole group.
 fn login_key(provider: &str, account: &AccountId) -> Result<String, String> {
     let engine = EngineChoice::of_provider(provider)
-        .ok_or_else(|| format!("fournisseur inconnu : {provider}"))?;
+        .ok_or_else(|| format!("unknown provider: {provider}"))?;
     Ok(format!("{}:{}", engine.id(), instance_of(engine, account)))
 }
 
@@ -85,7 +85,7 @@ fn login_key(provider: &str, account: &AccountId) -> Result<String, String> {
 /// nor removes it, whatever the engine.
 fn refuse_borrowed(account: &AccountId) -> Result<(), String> {
     if account.is_cli() {
-        return Err("le compte du CLI appartient à son programme : termorcharness ne le connecte, ne le déconnecte ni ne le retire".into());
+        return Err("the CLI account belongs to its program: termorcharness never signs it in, signs it out or removes it".into());
     }
     Ok(())
 }
@@ -283,7 +283,7 @@ impl HarnessHost {
             .get(&key)
         {
             Some(AccountOp::SignIn(login)) => Ok(Arc::clone(login)),
-            _ => Err("aucune connexion en cours".to_owned()),
+            _ => Err("no sign-in in progress".to_owned()),
         }
     }
 
@@ -312,7 +312,7 @@ impl HarnessHost {
     ) -> Result<(), String> {
         let code = code.trim();
         if code.is_empty() || code.len() > MAX_LOGIN_CODE || code.chars().any(char::is_control) {
-            return Err("code de connexion invalide".into());
+            return Err("invalid sign-in code".into());
         }
         self.login_in_progress(provider, account)?
             .send_code(code.to_owned())
@@ -439,7 +439,7 @@ impl HarnessHost {
             .count();
         if users > 0 {
             return Err(format!(
-                "{users} session(s) travaille(nt) avec ce compte : ferme-les ou passe-les sur un autre compte avant de le retirer"
+                "{users} session(s) working with this account: close them or move them to another account before removing it"
             ));
         }
         Ok(sessions)
@@ -475,7 +475,10 @@ impl HarnessHost {
                 }
             }
             if Instant::now() >= deadline {
-                return Err("la connexion en cours de ce compte ne s’est pas arrêtée : réessaie dans un instant".into());
+                return Err(
+                    "the sign-in in progress on this account did not stop: try again in a moment"
+                        .into(),
+                );
             }
             std::thread::sleep(SIGN_IN_POLL);
         }
@@ -507,12 +510,12 @@ impl AccountOp {
     /// Why `next` is refused while this one runs.
     fn refuses(&self, next: &AccountOp) -> &'static str {
         match (self, next) {
-            (AccountOp::SignIn(_), AccountOp::SignIn(_)) => "connexion déjà en cours",
+            (AccountOp::SignIn(_), AccountOp::SignIn(_)) => "sign-in already in progress",
             (AccountOp::SignIn(_), _) => {
-                "une connexion à ce compte est en cours : annule-la d’abord"
+                "a sign-in to this account is in progress: cancel it first"
             }
-            (AccountOp::SignOut, _) => "une déconnexion de ce compte est en cours",
-            (AccountOp::Removal, _) => "ce compte est en cours de retrait",
+            (AccountOp::SignOut, _) => "a sign-out of this account is in progress",
+            (AccountOp::Removal, _) => "this account is being removed",
         }
     }
 }
@@ -550,7 +553,7 @@ mod tests {
         let host = HarnessHost::open(dir.path().to_path_buf());
         let opencode = EngineChoice::parse("opencode").unwrap();
         let refused = host.create_engine_account(opencode, "Travail").unwrap_err();
-        assert_eq!(refused, "OpenCode n’a qu’un compte");
+        assert_eq!(refused, "OpenCode has only one account");
         assert!(host.engine_accounts(opencode).is_err());
     }
 
@@ -625,16 +628,16 @@ mod tests {
         let cli = AccountId::cli();
         for engine in [claude(), codex()] {
             let refused = host.remove_engine_account(engine, &cli).unwrap_err();
-            assert!(refused.contains("compte du CLI"), "{refused}");
+            assert!(refused.contains("CLI account"), "{refused}");
             if termorcharness_sandbox::require().is_err() {
                 continue;
             }
             let refused = host.logout(engine.provider(), &cli).unwrap_err();
-            assert!(refused.contains("compte du CLI"), "{refused}");
+            assert!(refused.contains("CLI account"), "{refused}");
             let refused = host
                 .login(engine.provider(), &cli, None, |_| {})
                 .unwrap_err();
-            assert!(refused.contains("compte du CLI"), "{refused}");
+            assert!(refused.contains("CLI account"), "{refused}");
             assert_eq!(host.provider_busy(engine.provider()), Ok(false));
         }
     }
@@ -725,8 +728,8 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let late = late.expect("la suppression n’a pas eu lieu");
-        assert!(late.is_err(), "connexion acceptée pendant la suppression");
+        let late = late.expect("the removal did not happen");
+        assert!(late.is_err(), "sign-in accepted during the removal");
         // Over: the account is free again.
         assert!(host.reserve_sign_in("claude", &id, &sign_in()).is_ok());
     }
@@ -745,7 +748,7 @@ mod tests {
         assert_eq!(host.provider_busy("chatgpt"), Ok(true));
         assert_eq!(host.provider_busy("claude"), Ok(false));
         let refused = host.remove_runtime(codex).unwrap_err();
-        assert!(refused.contains("connexion"), "{refused}");
+        assert!(refused.contains("sign-in"), "{refused}");
         drop(held);
         assert_eq!(host.remove_runtime(codex), Ok(false));
     }
@@ -764,11 +767,11 @@ mod tests {
                 Ok(())
             })
             .unwrap_err();
-        assert!(!signed_out, "déconnexion lancée pendant la connexion");
-        assert!(error.contains("connexion"), "{error}");
+        assert!(!signed_out, "sign-out started during the sign-in");
+        assert!(error.contains("sign-in"), "{error}");
         assert!(
             !login.is_cancelled(),
-            "une déconnexion n’annule pas la connexion"
+            "a sign-out does not cancel the sign-in"
         );
         // The sign-in of another account is not held up.
         let other = AccountId::parse("perso-2").unwrap();
@@ -807,7 +810,7 @@ mod tests {
             assert_eq!(
                 removed_after_sign_in,
                 Some(true),
-                "dossier retiré pendant la connexion"
+                "folder removed during the sign-in"
             );
         });
         assert!(login.is_cancelled());
@@ -827,8 +830,8 @@ mod tests {
                 Ok(())
             })
             .unwrap_err();
-        assert!(!removed, "compte retiré pendant la connexion");
-        assert!(error.contains("ne s’est pas arrêtée"), "{error}");
+        assert!(!removed, "account removed during the sign-in");
+        assert!(error.contains("did not stop"), "{error}");
         assert!(login.is_cancelled());
     }
 
@@ -847,11 +850,11 @@ mod tests {
         .unwrap();
         assert!(
             late_sign_in.unwrap().is_err(),
-            "connexion acceptée pendant la déconnexion"
+            "sign-in accepted during the sign-out"
         );
         assert!(
             late_removal.unwrap().is_err(),
-            "suppression acceptée pendant la déconnexion"
+            "removal accepted during the sign-out"
         );
     }
 }

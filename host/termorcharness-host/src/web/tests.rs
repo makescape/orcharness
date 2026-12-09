@@ -10,7 +10,7 @@ fn server(
         Ok(listener) => listener,
         Err(error) if error.kind() == ErrorKind::PermissionDenied => {
             termorcharness_sandbox::testing::skip(format!(
-                "le runner interdit le socket local : {error}"
+                "the runner forbids the local socket: {error}"
             ));
             return None;
         }

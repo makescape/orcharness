@@ -13,7 +13,7 @@ use termorcharness_core::permissions::PermissionMode;
 use termorcharness_store::journal::Event;
 
 fn repository(dir: &Path) -> PathBuf {
-    let repo = dir.join("projet");
+    let repo = dir.join("project");
     std::fs::create_dir_all(&repo).unwrap();
     std::fs::write(repo.join("a.txt"), "a\n").unwrap();
     for args in [
@@ -102,7 +102,7 @@ fn keyed_send_runs_once_and_journals_its_admission_without_mail() {
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !done() {
-        assert!(Instant::now() < deadline, "attendu en vain : {what}");
+        assert!(Instant::now() < deadline, "waited in vain: {what}");
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -125,7 +125,7 @@ impl Bench {
         termorcharness_sandbox::testing::backend_or_skip()?;
         if termorcharness_kernel::find_python().is_none() {
             termorcharness_sandbox::testing::skip(
-                "l’agent scripté est un script Python 3, introuvable ici",
+                "the scripted agent is a Python 3 script, not found here",
             );
             return None;
         }
@@ -145,7 +145,7 @@ impl Bench {
                 None,
                 Placement::Worktree,
                 PermissionMode::Ask,
-                turn("Bonjour"),
+                turn("Hello"),
                 false,
             )
             .unwrap();
@@ -163,7 +163,9 @@ impl Bench {
 
     /// The turn ended; its error, if any.
     fn idle(&self) -> Option<String> {
-        wait_for("la fin du tour", || self.view().state == TaskState::Idle);
+        wait_for("the end of the turn", || {
+            self.view().state == TaskState::Idle
+        });
         self.view().error
     }
 
@@ -189,7 +191,7 @@ impl Bench {
         self.events()
             .into_iter()
             .find(|e| e.kind == kind)
-            .unwrap_or_else(|| panic!("{kind} absent : {:?}", self.kinds()))
+            .unwrap_or_else(|| panic!("{kind} missing: {:?}", self.kinds()))
     }
 
     /// Kills the agent and waits until nothing of it runs but its exit status.
@@ -201,7 +203,7 @@ impl Bench {
             .status()
             .unwrap()
             .success());
-        wait_for("la fin de l’agent", || {
+        wait_for("the end of the agent", || {
             let state = Command::new("ps")
                 .args(["-o", "stat=", "-p", pid])
                 .output()
@@ -213,7 +215,7 @@ impl Bench {
 
     fn close(&self) {
         self.host.close(self.task).unwrap();
-        wait_for("la session fermée", || {
+        wait_for("the closed session", || {
             self.view().state == TaskState::Closed
         });
     }
@@ -227,7 +229,7 @@ fn an_engine_killed_between_two_turns_is_started_again_from_a_recap() {
     assert_eq!(bench.view().error, None);
     bench.kill_agent();
 
-    assert_eq!(bench.send("Encore"), None);
+    assert_eq!(bench.send("Once more"), None);
     let kinds = bench.kinds();
     let at = |kind: &str| kinds.iter().rposition(|k| k == kind).unwrap();
     assert!(at("task.engine_exited") < at("task.engine_restarted"));
@@ -250,7 +252,7 @@ fn an_engine_killed_between_two_turns_is_started_again_from_a_recap() {
     assert_eq!(restarted["resume"], "recap");
     let recap = restarted["recap"].as_str().unwrap();
     assert!(recap.contains("Your engine process stopped"), "{recap}");
-    assert!(recap.contains("Turn 1 request:\nBonjour"), "{recap}");
+    assert!(recap.contains("Turn 1 request:\nHello"), "{recap}");
     // The new agent read that recap ahead of the message.
     let log = std::fs::read_to_string(bench.log()).unwrap();
     assert_eq!(log.matches("\"received\": \"initialize\"").count(), 2);
@@ -259,7 +261,7 @@ fn an_engine_killed_between_two_turns_is_started_again_from_a_recap() {
         .filter(|l| l.contains("\"received\": \"session/prompt\""))
         .collect();
     assert_eq!(prompts.len(), 2);
-    assert!(prompts[1].contains("Your engine process stopped") && prompts[1].contains("Encore"));
+    assert!(prompts[1].contains("Your engine process stopped") && prompts[1].contains("Once more"));
     // The thread says it.
     let transcript = serde_json::to_string(&bench.host.transcript(bench.task).unwrap()).unwrap();
     assert!(transcript.contains("task.engine_restarted"), "{transcript}");
@@ -277,7 +279,7 @@ fn a_session_states_its_isolation_in_its_view_and_at_every_engine_start() {
     let view = serde_json::to_value(bench.view()).unwrap();
     assert_eq!(view["isolation"], "kernel");
     bench.kill_agent();
-    assert_eq!(bench.send("Encore"), None);
+    assert_eq!(bench.send("Once more"), None);
     let facts: Vec<Event> = bench
         .events()
         .into_iter()
@@ -302,14 +304,13 @@ fn an_engine_that_dies_at_every_start_is_given_up_after_three_restarts() {
     bench.kill_agent();
 
     for n in 1..=3 {
-        let error = bench.send(&format!("Essai {n}")).unwrap();
-        assert!(error.contains("n’a pas pu être relancé"), "{error}");
-        assert!(error.contains("au plus 3 fois en 5 min"), "{error}");
+        let error = bench.send(&format!("Attempt {n}")).unwrap();
+        assert!(error.contains("could not be restarted"), "{error}");
+        assert!(error.contains("at most 3 times in 5 min"), "{error}");
     }
-    let error = bench.send("Essai 4").unwrap();
+    let error = bench.send("Attempt 4").unwrap();
     assert!(
-        error.contains("a déjà été relancé 3 fois en 5 min")
-            && error.contains("sélecteur de modèle"),
+        error.contains("was already restarted 3 times in 5 min") && error.contains("model picker"),
         "{error}"
     );
     assert_eq!(bench.count("task.engine_exited"), 1);
@@ -336,8 +337,8 @@ fn an_engine_that_dies_during_a_turn_fails_it_with_the_cause_then_the_next_turn_
         return;
     };
     let error = bench.view().error.unwrap();
-    assert!(error.contains("s’est arrêté pendant le tour"), "{error}");
-    assert!(error.contains("code 3") && error.contains("Le prochain message le relance"));
+    assert!(error.contains("stopped during the turn"), "{error}");
+    assert!(error.contains("code 3") && error.contains("The next message starts it again"));
     assert!(!error.contains("sk-ant-api03"), "{error}");
     let exited = bench.event("task.engine_exited");
     assert_eq!(exited.turn, Some(1));
@@ -350,7 +351,7 @@ fn an_engine_that_dies_during_a_turn_fails_it_with_the_cause_then_the_next_turn_
     assert_eq!(bench.count("turn.failed"), 1);
 
     // The failed turn is not played again: the next message runs on a new agent.
-    assert_eq!(bench.send("Reprends"), None);
+    assert_eq!(bench.send("Resume now"), None);
     assert_eq!(bench.count("turn.started"), 2);
     assert_eq!(bench.count("task.engine_restarted"), 1);
     let finished = bench
@@ -451,7 +452,7 @@ fn a_resumed_session_goes_on_with_the_model_journaled_for_its_engine() {
     let Some(bench) = Bench::start_with("desk-model", "text", &["FAKE_MODELS=1"]) else {
         return;
     };
-    let mut chosen = turn("Sur m2");
+    let mut chosen = turn("On m2");
     chosen.model = Some(termorcharness_core::engine::ModelChoice {
         model: Some("m2".into()),
         effort: Some("high".into()),
@@ -468,7 +469,7 @@ fn a_resumed_session_goes_on_with_the_model_journaled_for_its_engine() {
             engines::scripted_with("text", &bench.log(), &["FAKE_MODELS=1"]),
             None,
             None,
-            turn("Encore"),
+            turn("Once more"),
             false,
         )
         .unwrap();
@@ -491,7 +492,7 @@ fn a_journaled_model_refused_when_the_turn_starts_fails_it_then_the_defaults_run
     let Some(bench) = Bench::start_with("desk-model-gone", "text", &["FAKE_MODELS=1"]) else {
         return;
     };
-    let mut chosen = turn("Sur m2");
+    let mut chosen = turn("On m2");
     chosen.model = Some(termorcharness_core::engine::ModelChoice {
         model: Some("m2".into()),
         effort: Some("high".into()),
@@ -512,13 +513,13 @@ fn a_journaled_model_refused_when_the_turn_starts_fails_it_then_the_defaults_run
             ),
             None,
             None,
-            turn("Encore"),
+            turn("Once more"),
             false,
         )
         .unwrap();
     let error = bench.idle().expect("the turn on the refused model fails");
     assert!(
-        error.contains("a refusé le modèle") && error.contains("Choisis-en un autre"),
+        error.contains("refused the chosen model") && error.contains("Choose another one"),
         "{error}"
     );
     let notice = bench.event("engine.scripted.model_not_restored").payload;
@@ -528,7 +529,7 @@ fn a_journaled_model_refused_when_the_turn_starts_fails_it_then_the_defaults_run
         notice["kept"],
         serde_json::json!({"model": null, "effort": null, "fast": null})
     );
-    assert_eq!(bench.send("Ensuite"), None);
+    assert_eq!(bench.send("Afterwards"), None);
     let log = std::fs::read_to_string(bench.log()).unwrap();
     let lines = |what: &[&str]| {
         log.lines()
@@ -536,8 +537,8 @@ fn a_journaled_model_refused_when_the_turn_starts_fails_it_then_the_defaults_run
             .count()
     };
     // Sent once each: the refused turn's message never, the next one on the defaults.
-    assert_eq!(lines(&["session/prompt", "Encore"]), 0, "{log}");
-    assert_eq!(lines(&["session/prompt", "Ensuite"]), 1, "{log}");
+    assert_eq!(lines(&["session/prompt", "Once more"]), 0, "{log}");
+    assert_eq!(lines(&["session/prompt", "Afterwards"]), 1, "{log}");
     assert_eq!(
         lines(&["session/set_config_option", "\"value\": \"m2\""]),
         1,
@@ -545,7 +546,7 @@ fn a_journaled_model_refused_when_the_turn_starts_fails_it_then_the_defaults_run
     );
     let events = bench.events();
     let count = |kind: &str| events.iter().filter(|e| e.kind == kind).count();
-    // Bonjour, Sur m2, Encore (failed), Ensuite.
+    // Hello, On m2, Once more (failed), Afterwards.
     assert_eq!((count("turn.started"), count("turn.failed")), (4, 1));
     bench.close();
 }
@@ -565,7 +566,7 @@ fn a_recovered_message_runs_on_the_journaled_model_before_the_resume_names_anoth
             fast: None,
         })
     };
-    let mut chosen = turn("Sur m2");
+    let mut chosen = turn("On m2");
     chosen.model = m("m2");
     bench.host.send(bench.task, chosen).unwrap();
     assert_eq!(bench.idle(), None);
@@ -581,13 +582,13 @@ fn a_recovered_message_runs_on_the_journaled_model_before_the_resume_names_anoth
             bench.task,
             None,
             "turn.queued_by_user",
-            serde_json::json!({"admissionId": "perdu", "consigne": "Perdu", "attachments": [],
+            serde_json::json!({"admissionId": "lost", "consigne": "Lost turn", "attachments": [],
                 "runtime": null, "review": null, "requestReview": false,
                 "permissionMode": null, "model": null}),
         )
         .unwrap();
     std::fs::remove_file(bench.log()).unwrap();
-    let mut resume = turn("Encore");
+    let mut resume = turn("Once more");
     resume.model = m("m1");
     bench
         .host
@@ -600,13 +601,13 @@ fn a_recovered_message_runs_on_the_journaled_model_before_the_resume_names_anoth
             false,
         )
         .unwrap();
-    wait_for("les deux tours", || bench.count("turn.finished") == 4);
+    wait_for("both turns", || bench.count("turn.finished") == 4);
     assert_eq!(bench.idle(), None);
     let log = std::fs::read_to_string(bench.log()).unwrap();
     let at = |what: &[&str]| {
         log.lines()
             .position(|line| what.iter().all(|w| line.contains(w)))
-            .unwrap_or_else(|| panic!("{what:?} absent : {log}"))
+            .unwrap_or_else(|| panic!("{what:?} missing: {log}"))
     };
     let set = |model: &str| format!("\"value\": \"{model}\"");
     let (set_m2, set_m1) = (
@@ -614,8 +615,8 @@ fn a_recovered_message_runs_on_the_journaled_model_before_the_resume_names_anoth
         at(&["session/set_config_option", &set("m1")]),
     );
     let (lost, resumed) = (
-        at(&["session/prompt", "Perdu"]),
-        at(&["session/prompt", "Encore"]),
+        at(&["session/prompt", "Lost turn"]),
+        at(&["session/prompt", "Once more"]),
     );
     assert!(set_m2 < lost && lost < set_m1 && set_m1 < resumed, "{log}");
     bench.close();
@@ -642,7 +643,7 @@ impl termorcharness_core::engine::Engine for Picky {
             .is_some_and(|model| !self.catalog.contains(&model))
         {
             return Err(termorcharness_core::engine::EngineError(
-                "modèle absent du catalogue".into(),
+                "model missing from the catalog".into(),
             ));
         }
         self.set = Some(choice.clone());
@@ -757,9 +758,7 @@ fn claude_refusing_the_journaled_effort_after_its_model_keeps_neither() {
         return;
     }
     let Some(python) = termorcharness_kernel::find_python() else {
-        termorcharness_sandbox::testing::skip(
-            "le faux CLI est un script Python 3, introuvable ici",
-        );
+        termorcharness_sandbox::testing::skip("the fake CLI is a Python 3 script, not found here");
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -863,7 +862,7 @@ fn a_turn_with_images_whose_model_is_refused_releases_them_and_resets_the_choice
             Ok(())
         }
         fn start_turn(&mut self, _: &str) -> Result<(), EngineError> {
-            Err(EngineError("modèle m2 refusé".into()))
+            Err(EngineError("model m2 refused".into()))
         }
         fn model_refused(&self) -> bool {
             true
@@ -925,13 +924,13 @@ fn a_turn_with_images_whose_model_is_refused_releases_them_and_resets_the_choice
             &mut task,
             Turn {
                 images: vec![image],
-                ..turn("Regarde")
+                ..turn("See this")
             },
             None,
             false,
         )
         .unwrap_err();
-    assert!(error.contains("a refusé le modèle"), "{error}");
+    assert!(error.contains("refused the chosen model"), "{error}");
     assert_eq!(*images.lock().unwrap(), [1, 0]);
     assert_eq!(set.lock().unwrap().last(), Some(&ModelChoice::default()));
     assert_eq!(live.models.session, None);

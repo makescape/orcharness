@@ -23,12 +23,12 @@ fn plan_control_lock(data: &Path, task_id: &str) -> Result<std::fs::File, String
     use sha2::{Digest, Sha256};
     let dir = data.join("plan-control-locks");
     if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err("dossier des commandes de plan remplacé par un lien".into());
+        return Err("plan command folder replaced by a link".into());
     }
     termorcharness_platform::private_dir(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{:x}.lock", Sha256::digest(task_id.as_bytes())));
     if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err("verrou de commande de plan remplacé par un lien".into());
+        return Err("plan command lock replaced by a link".into());
     }
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
@@ -55,7 +55,7 @@ fn plan_control_lock(data: &Path, task_id: &str) -> Result<std::fs::File, String
             & 0x400
             != 0
         {
-            return Err("verrou de commande de plan remplacé par un lien".into());
+            return Err("plan command lock replaced by a link".into());
         }
     }
     // A process forked meanwhile (an engine, git) holds a copy of a just released lock's
@@ -68,7 +68,7 @@ fn plan_control_lock(data: &Path, task_id: &str) -> Result<std::fs::File, String
             Err(_) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(5))
             }
-            Err(e) => return Err(format!("une commande de plan est déjà en cours : {e}")),
+            Err(e) => return Err(format!("a plan command is already running: {e}")),
         }
     }
 }
@@ -78,7 +78,7 @@ fn plan_control_lock(data: &Path, task_id: &str) -> Result<std::fs::File, String
 const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Why a turn the user stopped (`harness_stop`) ended, in its `turn.failed` error.
-pub const USER_STOP: &str = "arrêté par l’utilisateur";
+pub const USER_STOP: &str = "stopped by the user";
 
 /// Why a task is held: until it is over, nothing starts, resumes or sends on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,33 +108,33 @@ pub(crate) enum Hold {
 impl Hold {
     pub(crate) fn refusal(self, task_id: &str) -> String {
         match self {
-            Self::Deletion => format!("la tâche {task_id} est en cours de suppression"),
+            Self::Deletion => format!("task {task_id} is being deleted"),
             Self::Restore => {
-                format!("la tâche {task_id} revient à un checkpoint : réessaie dans un instant")
+                format!("task {task_id} is going back to a checkpoint: try again in a moment")
             }
-            Self::Metadata => format!("la tâche {task_id} met ses informations à jour"),
-            Self::Compact => format!("la tâche {task_id} compacte son contexte"),
-            Self::UserShell => format!("une commande est en cours dans la tâche {task_id}"),
+            Self::Metadata => format!("task {task_id} is updating its details"),
+            Self::Compact => format!("task {task_id} is compacting its context"),
+            Self::UserShell => format!("a command is running in task {task_id}"),
             Self::Fork => {
-                format!("la tâche {task_id} est en train d’être forkée : réessaie dans un instant")
+                format!("task {task_id} is being forked: try again in a moment")
             }
             Self::Rebase => format!(
-                "la tâche {task_id} est rejouée sur le commit actuel du projet : réessaie dans un instant"
+                "task {task_id} is being replayed on the project's current commit: try again in a moment"
             ),
             Self::Apply => format!(
-                "la tâche {task_id} est en cours d’application au projet : réessaie dans un instant"
+                "task {task_id} is being applied to the project: try again in a moment"
             ),
             Self::Publish => format!(
-                "la tâche {task_id} est en cours de publication : réessaie dans un instant"
+                "task {task_id} is being published: try again in a moment"
             ),
             Self::EngineSwitch => {
-                format!("la tâche {task_id} change de moteur : réessaie dans un instant")
+                format!("task {task_id} is switching engines: try again in a moment")
             }
             Self::McpPrompt => {
-                format!("la tâche {task_id} lit un prompt MCP : réessaie dans un instant")
+                format!("task {task_id} is reading an MCP prompt: try again in a moment")
             }
             Self::McpConnect => {
-                format!("la tâche {task_id} connecte un serveur MCP : réessaie dans un instant")
+                format!("task {task_id} is connecting an MCP server: try again in a moment")
             }
         }
     }
@@ -168,7 +168,7 @@ impl HarnessHost {
             .plans_of(task_id)
             .map_err(|error| error.to_string())?;
         if plans.is_empty() {
-            return Err("aucun plan pour cette tâche".into());
+            return Err("no plan for this task".into());
         }
         let events = ready
             .harness
@@ -190,7 +190,7 @@ impl HarnessHost {
                             node: node.node.id,
                             state: "retired".into(),
                             reason: termorcharness_core::harness::RETIRED_PLAN.into(),
-                            action: "Déclarer un nouveau plan pour les étapes restantes".into(),
+                            action: "Declare a new plan for the remaining steps".into(),
                         });
                     }
                 }
@@ -200,8 +200,8 @@ impl HarnessHost {
                 let (state, reason, action) = match node.state {
                     termorcharness_core::harness::NodeState::Uncertain => (
                         "uncertain",
-                        "L'issue de la tentative n'est pas confirmée".to_owned(),
-                        "Réconcilier la tentative et son travailleur avant de poursuivre",
+                        "The outcome of the attempt is not confirmed".to_owned(),
+                        "Reconcile the attempt and its worker before going on",
                     ),
                     termorcharness_core::harness::NodeState::Pending => {
                         let hold = events.iter().rev().find(|event| {
@@ -216,7 +216,7 @@ impl HarnessHost {
                         (
                             "held",
                             reason.to_owned(),
-                            "Résoudre le blocage indiqué puis reprendre le plan",
+                            "Resolve the reported hold, then resume the plan",
                         )
                     }
                     termorcharness_core::harness::NodeState::Failed { error }
@@ -227,7 +227,7 @@ impl HarnessHost {
                         }).is_some_and(|event| event.payload["state"] == "failed" && event.payload["conflict"].is_object()) => (
                             "conflict",
                             error,
-                            "Résoudre les chemins en conflit dans les worktrees conservés puis déclarer un nouveau plan",
+                            "Resolve the conflicting paths in the kept worktrees, then declare a new plan",
                         ),
                     _ => continue,
                 };
@@ -254,7 +254,7 @@ impl HarnessHost {
         &self,
         _task_id: &str,
     ) -> Result<termorcharness_rpc::session::PlanControlState, String> {
-        Err("orchestration indisponible sur cette machine".into())
+        Err("orchestration unavailable on this machine".into())
     }
 
     #[cfg(feature = "orchestration")]
@@ -276,14 +276,14 @@ impl HarnessHost {
             let active = self.sessions()?.contains_key(task_id);
             if active {
                 let stopped = self
-                    .with_session(task_id, |session| session.stop_turn("le plan a été arrêté"))
+                    .with_session(task_id, |session| session.stop_turn("the plan was stopped"))
                     .and_then(|()| self.interrupt(task_id).map(drop));
                 if let Err(error) = stopped {
-                    self.stop_workers(task_id, "arrêt du plan")?;
+                    self.stop_workers(task_id, "plan stopped")?;
                     return Err(error);
                 }
             } else {
-                self.stop_workers(task_id, "arrêt du plan")?;
+                self.stop_workers(task_id, "plan stopped")?;
             }
         }
         self.plan_state(task_id)
@@ -295,7 +295,7 @@ impl HarnessHost {
         _task_id: &str,
         _action: termorcharness_rpc::session::PlanAction,
     ) -> Result<termorcharness_rpc::session::PlanControlState, String> {
-        Err("orchestration indisponible sur cette machine".into())
+        Err("orchestration unavailable on this machine".into())
     }
 
     /// A goal for an open session; its thread starts the first turn when idle.
@@ -516,7 +516,7 @@ impl HarnessHost {
             let mut sessions = self.sessions()?;
             let prepared = ready.prepared.get(&task_id);
             if prepared.is_none() && sessions.contains_key(&task_id) {
-                return Err(format!("la tâche {task_id} existe déjà"));
+                return Err(format!("task {task_id} already exists"));
             }
             let (mut spec, print) =
                 self.new_task(&wanted, permission_mode, turn.runtime.as_ref())?;
@@ -556,7 +556,7 @@ impl HarnessHost {
             drop(sessions);
             self.reaper()?.release(&task_id)?;
         }
-        Err(format!("la tâche {task_id} existe déjà"))
+        Err(format!("task {task_id} already exists"))
     }
 
     /// The checks a new task passes before anything of it exists, and what it starts
@@ -587,12 +587,12 @@ impl HarnessHost {
                 .as_ref()
                 .is_none_or(|system| system.binding().digest != digest)
         }) {
-            return Err("Le système a changé depuis sa sélection. Actualise le catalogue et choisis-le à nouveau.".into());
+            return Err("The system changed since it was selected. Refresh the catalog and choose it again.".into());
         }
         if system.is_some()
             && (engine.is_native() || termorcharness_sandbox::host_reason().is_some())
         {
-            return Err("Ce moteur ou cette machine ne peut pas appliquer les restrictions du système d’orchestration".into());
+            return Err("This engine or this machine cannot enforce the restrictions of the orchestration system".into());
         }
         let print = crate::prepare::Print::new(
             new.repo,
@@ -693,10 +693,10 @@ impl HarnessHost {
                 }
                 (Some(_), _) => {
                     return Err(format!(
-                        "la tâche {task_id} est déjà préparée autrement : supprime-la, ou prépare un autre identifiant"
+                        "task {task_id} is already prepared differently: delete it, or prepare another identifier"
                     ));
                 }
-                (None, Some(_)) => return Err(format!("la tâche {task_id} existe déjà")),
+                (None, Some(_)) => return Err(format!("task {task_id} already exists")),
                 (None, None) => {}
             }
             // An id the journal knows is a session of the user's: never taken for a
@@ -707,7 +707,7 @@ impl HarnessHost {
                 .task_events(&task_id)
                 .map_err(|e| e.to_string())?;
             if !known.is_empty() {
-                return Err(format!("la tâche {task_id} existe déjà"));
+                return Err(format!("task {task_id} already exists"));
             }
             ready
                 .prepared
@@ -748,7 +748,7 @@ impl HarnessHost {
     fn refuse_prepared(&self, task_id: &str) -> Result<(), String> {
         if self.ready_ref()?.prepared.hides(task_id) {
             return Err(format!(
-                "la tâche {task_id} est préparée, pas démarrée : son premier message passe par harness_start"
+                "task {task_id} is prepared, not started: its first message goes through harness_start"
             ));
         }
         Ok(())
@@ -813,9 +813,9 @@ impl HarnessHost {
             match state {
                 TaskState::Closed => {}
                 TaskState::Failed => {
-                    return Err("la tâche n'a pas démarré : ouvre une nouvelle session".into())
+                    return Err("the task did not start: open a new session".into())
                 }
-                _ => return Err(format!("la tâche {task_id} est encore ouverte")),
+                _ => return Err(format!("task {task_id} is still open")),
             }
         }
         // The instance the window names, else the one of the journal on this engine, else
@@ -878,7 +878,7 @@ impl HarnessHost {
             if session
                 .is_some_and(|s| matches!(s.view().state, TaskState::Running | TaskState::Starting))
             {
-                return Err("l’agent travaille encore : attends la fin du tour".into());
+                return Err("the agent is still working: wait for the end of the turn".into());
             }
             Ok(())
         })?;
@@ -912,7 +912,7 @@ impl HarnessHost {
             if session
                 .is_some_and(|s| matches!(s.view().state, TaskState::Running | TaskState::Starting))
             {
-                return Err("l’agent travaille encore : attends la fin du tour".into());
+                return Err("the agent is still working: wait for the end of the turn".into());
             }
             Ok(())
         })?;
@@ -944,7 +944,7 @@ impl HarnessHost {
         let _work = ready.reset.enter()?;
         let mut answer = None;
         let _held = self.hold(task_id, Hold::Compact, |session| {
-            let session = session.ok_or("la compaction exige une session ouverte et inactive")?;
+            let session = session.ok_or("compaction needs an open, idle session")?;
             self.refuse_during_update(session.view().engine)?;
             answer = Some(session.compact()?);
             Ok(())
@@ -952,7 +952,7 @@ impl HarnessHost {
         answer
             .expect("a reserved compaction has an answer")
             .recv()
-            .map_err(|_| "la tâche s’est fermée pendant la compaction".to_string())?
+            .map_err(|_| "the task closed during compaction".to_string())?
     }
 
     /// The prompts of the MCP servers of the open task `task_id` (issue #146), read by its
@@ -966,15 +966,14 @@ impl HarnessHost {
         let _work = ready.reset.enter()?;
         let mut answer = None;
         let _held = self.hold(task_id, Hold::McpPrompt, |session| {
-            let session =
-                session.ok_or("les prompts MCP exigent une session ouverte et inactive")?;
+            let session = session.ok_or("MCP prompts need an open, idle session")?;
             answer = Some(session.mcp_prompts()?);
             Ok(())
         })?;
         let listed = answer
             .expect("a reserved prompt listing has an answer")
             .recv()
-            .map_err(|_| "la tâche s’est fermée pendant la lecture des prompts".to_string())??;
+            .map_err(|_| "the task closed while the prompts were read".to_string())??;
         Ok(listed
             .into_iter()
             .map(|prompt| McpPrompt {
@@ -1005,15 +1004,14 @@ impl HarnessHost {
         let _work = ready.reset.enter()?;
         let mut answer = None;
         let _held = self.hold(task_id, Hold::McpPrompt, |session| {
-            let session =
-                session.ok_or("les prompts MCP exigent une session ouverte et inactive")?;
+            let session = session.ok_or("MCP prompts need an open, idle session")?;
             answer = Some(session.mcp_prompt(ask)?);
             Ok(())
         })?;
         answer
             .expect("a reserved prompt has an answer")
             .recv()
-            .map_err(|_| "la tâche s’est fermée pendant la lecture du prompt".to_string())?
+            .map_err(|_| "the task closed while the prompt was read".to_string())?
     }
 
     /// Connects the MCP server `name` of the open task `task_id` now, on its thread
@@ -1040,7 +1038,7 @@ impl HarnessHost {
         };
         answer
             .recv()
-            .map_err(|_| "la tâche s’est fermée pendant la connexion du serveur MCP".to_string())?
+            .map_err(|_| "the task closed while the MCP server was connecting".to_string())?
             .map(Some)
     }
 
@@ -1048,7 +1046,7 @@ impl HarnessHost {
         let sessions = self.sessions()?;
         let session = sessions
             .get(task_id)
-            .ok_or_else(|| format!("tâche {task_id} inconnue dans cette fenêtre de l'app"))?;
+            .ok_or_else(|| format!("task {task_id} unknown in this app window"))?;
         Ok(act(session))
     }
 
@@ -1059,7 +1057,7 @@ impl HarnessHost {
         self.refuse_prepared(task_id)?;
         let session = sessions
             .get(task_id)
-            .ok_or_else(|| format!("tâche {task_id} inconnue dans cette fenêtre de l'app"))?;
+            .ok_or_else(|| format!("task {task_id} unknown in this app window"))?;
         self.refuse_during_update(session.view().engine)?;
         session.send(turn)
     }
@@ -1084,7 +1082,7 @@ impl HarnessHost {
         self.refuse_prepared(task_id)?;
         let session = sessions
             .get(task_id)
-            .ok_or_else(|| format!("tâche {task_id} inconnue dans cette fenêtre de l'app"))?;
+            .ok_or_else(|| format!("task {task_id} unknown in this app window"))?;
         self.refuse_during_update(session.view().engine)?;
         session.send_keyed(turn, identity)
     }
@@ -1159,15 +1157,15 @@ impl HarnessHost {
                 .any(|q| q.task_id == task_id);
         if waiting {
             return Err(
-                "une demande attend ta réponse dans cette session : réponds-y avant de changer de \
-                 moteur"
+                "a request is waiting for your answer in this session: answer it before switching \
+                 engines"
                     .into(),
             );
         }
         let mut answer = None;
         let held = self.hold(task_id, Hold::EngineSwitch, |session| {
-            let session = session
-                .ok_or_else(|| format!("tâche {task_id} inconnue dans cette fenêtre de l'app"))?;
+            let session =
+                session.ok_or_else(|| format!("task {task_id} unknown in this app window"))?;
             answer = Some(session.switch_engine(EngineSwitch {
                 engine,
                 bound,
@@ -1178,14 +1176,12 @@ impl HarnessHost {
         let switched = answer
             .expect("a switch held has an answer")
             .recv()
-            .unwrap_or_else(
-                |_| Err("la tâche s’est fermée pendant le changement de moteur".into()),
-            );
+            .unwrap_or_else(|_| Err("the task closed during the engine switch".into()));
         let admitted = {
             let sessions = self.sessions()?;
             match sessions.get(task_id) {
                 Some(session) => session.after_switch(switched, turn, identity),
-                None => switched.and(Err("la tâche est terminée".into())),
+                None => switched.and(Err("the task is over".into())),
             }
         };
         drop(held);
@@ -1206,12 +1202,12 @@ impl HarnessHost {
         let (status, reason) = if isolation != crate::engines::Isolation::Kernel {
             (
                 InterruptAgentStatus::Unsupported,
-                Some("ce moteur ne confie pas ses sous-agents au harnais"),
+                Some("this engine does not hand its subagents to the harness"),
             )
         } else if termorcharness_sandbox::host_reason().is_some() {
             (
                 InterruptAgentStatus::Unsupported,
-                Some("la délégation isolée est indisponible sur cette machine"),
+                Some("isolated delegation is unavailable on this machine"),
             )
         } else if let Some(control) = control.filter(|_| expected_turn != 0) {
             if ready
@@ -1223,13 +1219,13 @@ impl HarnessHost {
             } else {
                 (
                     InterruptAgentStatus::NotRunning,
-                    Some("ce sous-agent ne travaille plus dans ce tour"),
+                    Some("this subagent is no longer working in this turn"),
                 )
             }
         } else {
             (
                 InterruptAgentStatus::NotRunning,
-                Some("aucun sous-agent actif dans ce tour"),
+                Some("no active subagent in this turn"),
             )
         };
         Ok(InterruptAgentResult {
@@ -1246,7 +1242,7 @@ impl HarnessHost {
         let _work = self.ready_ref()?.reset.enter()?;
         let mut answer = None;
         let _held = self.hold(task_id, Hold::UserShell, |session| {
-            let session = session.ok_or("la commande exige une session ouverte et inactive")?;
+            let session = session.ok_or("the command needs an open, idle session")?;
             self.refuse_during_update(session.view().engine)?;
             answer = Some(session.user_shell(command)?);
             Ok(())
@@ -1254,7 +1250,7 @@ impl HarnessHost {
         answer
             .expect("a reserved shell command has an answer")
             .recv()
-            .map_err(|_| "la tâche s’est fermée pendant la commande".to_string())?
+            .map_err(|_| "the task closed during the command".to_string())?
     }
 
     pub fn steer(
@@ -1283,7 +1279,7 @@ impl HarnessHost {
             .approver
             .deny_task(task_id, "the user interrupted the task");
         let interrupted = interrupted?;
-        self.stop_workers(task_id, "interrompu")?;
+        self.stop_workers(task_id, "interrupted")?;
         Ok(interrupted)
     }
 
@@ -1331,7 +1327,7 @@ impl HarnessHost {
         // A task of an earlier launch has no session here: it is already stopped.
         let _ = self.with_session(task_id, Session::close);
         // Its workers stop, and stay: deleting them is the user's choice, one by one.
-        self.stop_workers(task_id, "supprimé")?;
+        self.stop_workers(task_id, "deleted")?;
         let deadline = Instant::now() + STOP_TIMEOUT;
         loop {
             ready.approver.deny_task(task_id, "the task was deleted");
@@ -1345,7 +1341,7 @@ impl HarnessHost {
                 break;
             }
             if Instant::now() >= deadline {
-                return Err("la session finit son tour : réessaie dans un instant".into());
+                return Err("the session is finishing its turn: try again in a moment".into());
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -1403,11 +1399,11 @@ fn release_later(
 ) {
     let spawned = machine.spawn("prepared-release", move |_| {
         if let Err(error) = reaper.release(&task_id) {
-            eprintln!("[termorcharness] tâche préparée {task_id} non retirée : {error}");
+            eprintln!("[termorcharness] prepared task {task_id} not removed: {error}");
         }
     });
     if let Err(error) = spawned {
-        eprintln!("[termorcharness] tâche préparée non retirée : {error}");
+        eprintln!("[termorcharness] prepared task not removed: {error}");
     }
 }
 
@@ -1484,8 +1480,8 @@ fn refuse_native_opencode(
         .any(|e| e.kind == "engine.opencode.isolation" && e.payload["isolation"] == "native");
     if native {
         return Err(format!(
-            "la tâche {task_id} a tourné sur l’ancien pilote natif d’OpenCode, retiré : elle ne \
-             se rouvre pas. Ouvre une nouvelle session (OpenCode passe désormais par le kernel)."
+            "task {task_id} ran on the former native OpenCode driver, now removed: it does not \
+             reopen. Open a new session (OpenCode now goes through the kernel)."
         ));
     }
     Ok(())
@@ -1502,14 +1498,14 @@ fn created_repo(
         .map_err(|e| e.to_string())?
         .into_iter()
         .find(|e| e.kind == "task.created")
-        .ok_or_else(|| format!("la tâche {task_id} est absente du journal"))?;
+        .ok_or_else(|| format!("task {task_id} is missing from the journal"))?;
     if !created.payload["worker"]["project"].is_null() {
-        return Err("un worker lancé dans un autre projet ne se rouvre plus".into());
+        return Err("a worker launched in another project no longer reopens".into());
     }
     created.payload["repo"]
         .as_str()
         .map(PathBuf::from)
-        .ok_or_else(|| format!("la tâche {task_id} est absente du journal"))
+        .ok_or_else(|| format!("task {task_id} is missing from the journal"))
 }
 
 #[cfg(test)]
@@ -1764,17 +1760,17 @@ mod tests {
         for engine_id in ["opencode", "codex"] {
             let refused = resume("desk-native-1", engine_id).unwrap_err();
             assert!(
-                refused.contains("ancien pilote natif d’OpenCode")
-                    && refused.contains("nouvelle session"),
+                refused.contains("former native OpenCode driver")
+                    && refused.contains("new session"),
                 "{refused}"
             );
         }
         let kinds = journal.task_events("desk-native-1").unwrap();
-        assert_eq!(kinds.len(), 2, "rien de journalisé : {kinds:?}");
+        assert_eq!(kinds.len(), 2, "nothing journaled: {kinds:?}");
         assert_eq!(
             refuse_native_opencode(journal, "desk-acp-1"),
             Ok(()),
-            "une tâche d’OpenCode par ACP se rouvre"
+            "an OpenCode task over ACP reopens"
         );
     }
 
@@ -1829,7 +1825,7 @@ mod tests {
                 );
             }
             let events = journal.task_events(task).unwrap();
-            assert_eq!(events.len(), 2, "rien de journalisé : {events:?}");
+            assert_eq!(events.len(), 2, "nothing journaled: {events:?}");
         }
         let harness = &host.ready_ref().unwrap().harness;
         assert!(harness.refuse_standby("desk-codex-1").is_ok());

@@ -34,15 +34,15 @@ pub(crate) fn require(flags: &Flags, flag: Flag, what: &str) -> Result<(), Strin
     }
     let name = flag.name();
     Err(format!(
-        "{what} : fonction expérimentale coupée sur cette machine. Active le flag {name} \
-         (Réglages → Développement, ou termorcharness flags set {name} on), puis relance termorcharness"
+        "{what}: experimental feature turned off on this machine. Turn on the flag {name} \
+         (Settings → Development, or termorcharness flags set {name} on), then restart termorcharness"
     ))
 }
 
 /// A settings file written whole or not at all, private to the user: a reader never
 /// sees half of it.
 pub(crate) fn write_whole(file: &Path, body: &[u8]) -> Result<(), String> {
-    let failed = |e: std::io::Error| format!("{} non enregistré : {e}", file.display());
+    let failed = |e: std::io::Error| format!("{} not saved: {e}", file.display());
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(failed)?;
     }
@@ -82,7 +82,7 @@ pub(crate) fn replace(file: &Path, body: &[u8], readable: bool) -> Result<(), St
         let aside = file.with_file_name(name);
         std::fs::rename(file, &aside).map_err(|e| {
             format!(
-                "{} est illisible et n’a pas pu être mis de côté ({e}) : rien n’est remplacé",
+                "{} is unreadable and could not be moved aside ({e}): nothing is replaced",
                 file.display()
             )
         })?;
@@ -135,8 +135,8 @@ impl HarnessHost {
         let flag = Flag::parse(&set.name).map_err(|e| e.to_string())?;
         if !SETTABLE.contains(&flag) {
             return Err(format!(
-                "le flag {} ne se règle pas depuis la fenêtre : il se choisit sur la machine \
-                 (flags.json, {FLAGS_ENV} ou --flag)",
+                "the flag {} is not set from the window: it is chosen on the machine \
+                 (flags.json, {FLAGS_ENV} or --flag)",
                 flag.name()
             ));
         }
@@ -178,7 +178,7 @@ pub(crate) fn rpc(host: &HarnessHost, method: &str, params: Value) -> Result<Val
             let call: termorcharness_rpc::modules::RebaseCall = args(params)?;
             json(host.rebase_task(&crate::api::task_id(&call.task_id)?, call.with_conflicts)?)
         }
-        other => Err(format!("méthode inconnue : {other}")),
+        other => Err(format!("unknown method: {other}")),
     }
 }
 
@@ -287,7 +287,7 @@ mod tests {
             json!({ "name": "nope", "value": VALUE }),
         )
         .unwrap_err();
-        assert!(undeclared.contains("non déclarée") && !undeclared.contains(VALUE));
+        assert!(undeclared.contains("not declared") && !undeclared.contains(VALUE));
         // A header the broker refuses is never written.
         let refused = call(
             &host,
@@ -406,10 +406,10 @@ mod tests {
     fn a_module_whose_flag_is_off_says_which_flag_to_turn_on() {
         let dir = tempfile::tempdir().unwrap();
         let off = Flags::load(dir.path(), None, &[]).unwrap();
-        let refused = require(&off, Flag::ChangesRebase, "reprise").unwrap_err();
+        let refused = require(&off, Flag::ChangesRebase, "rebase").unwrap_err();
         assert!(refused.contains("flag changes.rebase"), "{refused}");
         let on = Flags::load(dir.path(), Some("changes.rebase=on"), &[]).unwrap();
-        assert!(require(&on, Flag::ChangesRebase, "reprise").is_ok());
+        assert!(require(&on, Flag::ChangesRebase, "rebase").is_ok());
     }
 
     #[test]
@@ -454,10 +454,7 @@ mod tests {
                 on: Some(false),
             })
             .unwrap_err();
-        assert!(
-            refused.contains("ne se règle pas depuis la fenêtre"),
-            "{refused}"
-        );
+        assert!(refused.contains("is not set from the window"), "{refused}");
         assert!(of(&host.flags().unwrap(), "engine.sandbox").next);
     }
 

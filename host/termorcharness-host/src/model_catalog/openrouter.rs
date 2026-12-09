@@ -17,7 +17,7 @@ impl Model {
         ModelInfo {
             id: format!("openrouter/{}", self.id),
             name: self.name.clone(),
-            description: format!("Via OpenRouter · contexte {} k", self.context / 1000),
+            description: format!("Via OpenRouter · context {} k", self.context / 1000),
             // Reasoning controls are not exposed by this driver.
             efforts: Vec::new(),
             default_effort: None,
@@ -37,7 +37,7 @@ impl Model {
 pub fn models(document: &Value) -> Result<Vec<Model>, String> {
     let entries = document["data"]
         .as_array()
-        .ok_or("catalogue OpenRouter sans modèles")?;
+        .ok_or("OpenRouter catalog without models")?;
     let mut models: Vec<Model> = Vec::new();
     for entry in entries {
         let Some(id) = entry["id"]
@@ -76,7 +76,7 @@ pub fn models(document: &Value) -> Result<Vec<Model>, String> {
         });
     }
     if models.is_empty() {
-        return Err("OpenRouter n’offre aucun modèle de texte avec outils utilisable".into());
+        return Err("OpenRouter offers no usable text model with tools".into());
     }
     Ok(models)
 }

@@ -34,19 +34,17 @@ const USAGE_MAX_DAYS: i64 = 100;
 /// A period of quarter hours, not empty, of [`USAGE_MAX_DAYS`] at most.
 fn usage_range(since_ms: i64, until_ms: i64) -> Result<(), String> {
     if until_ms <= since_ms {
-        return Err("période d'usage vide : untilMs doit suivre sinceMs".into());
+        return Err("empty usage period: untilMs must come after sinceMs".into());
     }
     let slot = usage_summary::SLOT_MS;
     if since_ms.rem_euclid(slot) != 0 || until_ms.rem_euclid(slot) != 0 {
-        return Err(
-            "période d'usage invalide : ses bornes tombent sur un quart d'heure UTC".into(),
-        );
+        return Err("invalid usage period: its bounds must fall on a UTC quarter hour".into());
     }
     // Checked: bounds far apart overflow and would wrap into a short period.
     let length = until_ms.checked_sub(since_ms);
     if length.is_none_or(|length| length > USAGE_MAX_DAYS * 86_400_000) {
         return Err(format!(
-            "période d'usage trop longue : {USAGE_MAX_DAYS} jours au plus"
+            "usage period too long: {USAGE_MAX_DAYS} days at most"
         ));
     }
     Ok(())
@@ -532,10 +530,10 @@ impl HarnessHost {
         limit: u32,
     ) -> Result<Vec<termorcharness_store::journal::Event>, String> {
         if kinds.is_empty() || kinds.len() > MAX_KINDS {
-            return Err(format!("de 1 à {MAX_KINDS} types d'événement"));
+            return Err(format!("1 to {MAX_KINDS} event types"));
         }
         if let Some(kind) = kinds.iter().find(|k| k.is_empty() || k.len() > 64) {
-            return Err(format!("type d'événement invalide : {kind:?}"));
+            return Err(format!("invalid event type: {kind:?}"));
         }
         let journal = self.ready_ref()?.harness.journal();
         let mut events = journal.task_events(task_id).map_err(|e| e.to_string())?;
@@ -584,7 +582,7 @@ impl AgentSource for Listing {
         _: &str,
         _: Option<&str>,
     ) -> Result<Box<dyn Engine>, String> {
-        Err("un catalogue ne lance aucun sous-agent".into())
+        Err("a catalog launches no subagent".into())
     }
 
     /// Empty without an engine: the catalog then says none for an agent on it.

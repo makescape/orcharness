@@ -240,8 +240,7 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
 - Claude declares `ANTHROPIC_API_KEY`, Codex `OPENAI_API_KEY`, as `api-key` method.
   - Such an instance has one and only one key, by reference, and its own folder.
   - A key written in `providers.json`, or carried by a subscription instance, is refused.
-  - A missing key makes the instance unavailable ("clé absente du coffre de la machine" (key missing from the
-    machine vault)), with no fallback to an inherited variable. Availability never reads the value.
+  - A missing key makes the instance unavailable ("key missing from the machine's vault"), with no fallback to an inherited variable. Availability never reads the value.
 - `resolve_env` reads the vault at launch. `mask_for_task` passes values to `Harness::add_known_secrets` in
   `termorcharness-core`:
   - they are masked in all forms, like values from a `.env`;
@@ -315,7 +314,7 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
   `providers::instance_of`).
 - `harness_start`, `harness_resume` and `harness_models` receive `instance` as soon as the machine knows instances,
   otherwise `account` as before. Request shapes are all in `identityArgs` (`platform/harness.ts`).
-- When a machine responds "méthode inconnue" (unknown method), the accounts screen remains: a subscription is added
+- When a machine responds "unknown method", the accounts screen remains: a subscription is added
   through the old call, an API key is refused.
 - Selection memory:
   - the last selected instance is kept per machine and engine in `escape-provider-instance-v1`;
@@ -409,8 +408,8 @@ catalog is Claude Code's, mapped to its aliases. Codex receives provider `openro
 `wire_api = "responses"`), and the key only in the environment, never in the file or through a shell. Its catalog comes
 from `GET /api/v1/models` read by the host (text `openai/*` models with tools; low/medium/high efforts assumed for
 reasoning models); a failure is an error, never an invented list. An OpenRouter instance card says
-"OpenRouter · facturé à l’usage" (OpenRouter · usage-based billing), without quota windows, with a `note` line from
-`GET /api/v1/key`, and "clé OpenRouter refusée" (OpenRouter key rejected) on a 401. Engine Seatbelt profile already
+"OpenRouter · billed per use", without quota windows, with a `note` line from
+`GET /api/v1/key`, and "OpenRouter key refused" on a 401. Engine Seatbelt profile already
 reaches any host on 443. Not verified without a real key: OpenRouter billing and aliases, Claude Code's catalog through
 the gateway, and Codex with an `env_key` provider and `openai/…` names.
 

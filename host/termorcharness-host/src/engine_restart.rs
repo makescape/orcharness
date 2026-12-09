@@ -42,7 +42,7 @@ fn resume_natively(
     let events = match harness.journal().task_events(&task.id) {
         Ok(events) => events,
         Err(error) => {
-            eprintln!("[termorcharness] reprise native non lue : {error}");
+            eprintln!("[termorcharness] native resume not read: {error}");
             return false;
         }
     };
@@ -64,20 +64,20 @@ fn resume_natively(
     // termorcharness compacts (`runtime.context`) once, as it starts.
     if task.runtime_options().context && engine.supports_runtime() {
         if let Err(error) = engine.enable_runtime(&task.id) {
-            eprintln!("[termorcharness] reprise native refusée : {error}");
+            eprintln!("[termorcharness] native resume refused: {error}");
             return false;
         }
     }
     if let Err(error) = engine.restore_session(&native.id) {
-        eprintln!("[termorcharness] reprise native refusée : {error}");
+        eprintln!("[termorcharness] native resume refused: {error}");
         return false;
     }
     if let Err(error) = harness.record_engine_session(&task.id, engine) {
-        eprintln!("[termorcharness] session non journalisée : {error}");
+        eprintln!("[termorcharness] session not journaled: {error}");
     }
     let fact = serde_json::json!({ "sessionId": native.id, "sessionUsd": native.cost });
     if let Err(error) = harness.record_engine_fact(&task.id, engine_id, "resume", fact) {
-        eprintln!("[termorcharness] reprise native non journalisée : {error}");
+        eprintln!("[termorcharness] native resume not journaled: {error}");
     }
     true
 }
@@ -111,7 +111,7 @@ impl Launch {
         providers::mask(harness, task, &self.bound, &resolved)?;
         if task.system_binding().is_some() && self.engine.is_native() {
             return Err(
-                "Ce moteur natif ne peut pas appliquer les restrictions du système d’orchestration"
+                "This native engine cannot enforce the restrictions of the orchestration system"
                     .into(),
             );
         }
@@ -131,7 +131,7 @@ impl Launch {
                 program.journal(),
             );
             if let Err(error) = journaled {
-                eprintln!("[termorcharness] programme du moteur non journalisé : {error}");
+                eprintln!("[termorcharness] engine program not journaled: {error}");
             }
         }
         // `runtime.context` restores the history itself, which never holds what removed
@@ -217,7 +217,7 @@ pub(crate) fn journaled_model(
     }
     let field = |name: &str| {
         serde_json::from_value(event.payload[name].clone())
-            .map_err(|e| format!("modèle journalisé illisible : {e}"))
+            .map_err(|e| format!("journaled model unreadable: {e}"))
     };
     Ok(Some(ModelChoice {
         model: field("model")?,
@@ -361,7 +361,7 @@ impl LiveEngine {
         if reopened {
             // Its close may not have ended (the app quit first): what it barred goes now.
             if let Err(error) = harness.forget_barred_sessions(&task.id) {
-                eprintln!("[termorcharness] transcriptions non supprimées : {error}");
+                eprintln!("[termorcharness] transcripts not deleted: {error}");
             }
         }
         // A session loaded again needs an engine that has started nothing yet.
@@ -399,12 +399,12 @@ impl LiveEngine {
         if let Some(engine) = self.engine.as_mut() {
             if let Err(error) = engine.warm() {
                 eprintln!(
-                    "[termorcharness] {} non démarré d’avance : {error}",
+                    "[termorcharness] {} not started in advance: {error}",
                     self.launch.engine.name()
                 );
             }
             if let Err(error) = harness.record_engine_session(&task.id, engine.as_ref()) {
-                eprintln!("[termorcharness] session non journalisée : {error}");
+                eprintln!("[termorcharness] session not journaled: {error}");
             }
         }
     }
@@ -488,14 +488,14 @@ impl LiveEngine {
         if warm {
             next.warm().map_err(|e| e.to_string())?;
             if let Err(error) = harness.record_engine_session(&task.id, next.as_ref()) {
-                eprintln!("[termorcharness] session non journalisée : {error}");
+                eprintln!("[termorcharness] session not journaled: {error}");
             }
         }
         if let Some(choice) = model {
             next.set_model(choice).map_err(|error| {
                 format!(
-                    "{} refuse le modèle ou l’effort choisi ({error}) : choisis-en un de ce \
-                     moteur, ou n’en nomme aucun pour ses réglages par défaut",
+                    "{} refuses the chosen model or effort ({error}): choose one of this \
+                     engine, or name none for its default settings",
                     engine.name()
                 )
             })?;
@@ -551,8 +551,8 @@ impl LiveEngine {
             .connect(harness, task, Some(recap), false)
             .map_err(|error| {
                 format!(
-                    "{} n’a pas pu repartir après la restauration du dossier ({error}). Le \
-                     prochain message réessaie.",
+                    "{} could not start again after the folder restore ({error}). The \
+                     next message tries again.",
                     self.launch.engine.name()
                 )
             })?;
@@ -571,7 +571,7 @@ impl LiveEngine {
         named: Option<ModelChoice>,
     ) -> Result<(), String> {
         let Some(engine) = self.engine.as_deref_mut() else {
-            return Err("aucun moteur ne tourne".into());
+            return Err("no engine is running".into());
         };
         self.models.choose(harness, task, engine, named)
     }
@@ -612,9 +612,9 @@ impl LiveEngine {
         self.models
             .refused(harness, task, engine, &refused, &error)?;
         Err(format!(
-            "{} a refusé le modèle ou l’effort choisi ({error}). Choisis-en un autre dans le \
-             sélecteur de modèle ; sans choix, le prochain message part sur ses réglages par \
-             défaut.",
+            "{} refused the chosen model or effort ({error}). Choose another one in the \
+             model picker; without a choice, the next message goes with its default \
+             settings.",
             self.launch.engine.name()
         ))
     }
@@ -645,13 +645,13 @@ impl LiveEngine {
             };
         }
         let resume = if loads {
-            "dans sa conversation, ou avec un résumé des tours précédents s’il ne peut pas la \
-             reprendre"
+            "in its conversation, or with a summary of the previous turns if it cannot \
+             resume it"
         } else {
-            "avec un résumé des tours précédents"
+            "with a summary of the previous turns"
         };
         format!(
-            "{} s’est arrêté pendant le tour ({summary}). Le prochain message le relance, \
+            "{} stopped during the turn ({summary}). The next message starts it again, \
              {resume}.",
             self.launch.engine.name()
         )
@@ -661,7 +661,7 @@ impl LiveEngine {
     fn ended(&mut self, harness: &Harness, task: &Task, turn: Option<u32>, exit: EngineExit) {
         let engine = self.launch.engine.id();
         if let Err(error) = harness.record_engine_exit(&task.id, turn, engine, &exit) {
-            eprintln!("[termorcharness] fin du moteur non journalisée : {error}");
+            eprintln!("[termorcharness] engine end not journaled: {error}");
         }
         self.engine = None;
         self.ended = Some(exit);
@@ -676,12 +676,12 @@ impl LiveEngine {
             Ok(restart) => restart,
             Err(recent) => {
                 if let Err(error) = harness.record_engine_restart_refusal(&task.id, id, recent) {
-                    eprintln!("[termorcharness] relance refusée non journalisée : {error}");
+                    eprintln!("[termorcharness] refused restart not journaled: {error}");
                 }
                 return Err(format!(
-                    "{name} a déjà été relancé {recent} fois en {minutes} min : termorcharness ne le \
-                     relance plus pour l’instant. Réessaie dans quelques minutes, ou choisis un \
-                     autre moteur ou compte dans le sélecteur de modèle (reprise avec résumé)."
+                    "{name} was already restarted {recent} times in {minutes} min: termorcharness does not \
+                     restart it for now. Try again in a few minutes, or choose another \
+                     engine or account in the model picker (resume with a summary)."
                 ));
             }
         };
@@ -703,7 +703,7 @@ impl LiveEngine {
             Ok((engine, native)) => {
                 let recap = (!native).then_some(recap.as_str());
                 if let Err(error) = harness.record_engine_restart(&task.id, id, &restart, recap) {
-                    eprintln!("[termorcharness] relance du moteur non journalisée : {error}");
+                    eprintln!("[termorcharness] engine restart not journaled: {error}");
                 }
                 self.engine = Some(engine);
                 self.ended = None;
@@ -713,12 +713,12 @@ impl LiveEngine {
                 if let Err(journal) =
                     harness.record_engine_restart_failure(&task.id, id, &restart, &error)
                 {
-                    eprintln!("[termorcharness] relance manquée non journalisée : {journal}");
+                    eprintln!("[termorcharness] failed restart not journaled: {journal}");
                 }
                 self.ended = Some(EngineExit::stopped(&error, false));
                 Err(format!(
-                    "{name} n’a pas pu être relancé ({error}). Le prochain message réessaie, \
-                     au plus {MAX_RESTARTS} fois en {minutes} min."
+                    "{name} could not be restarted ({error}). The next message tries again, \
+                     at most {MAX_RESTARTS} times in {minutes} min."
                 ))
             }
         }
@@ -737,7 +737,7 @@ impl Launch {
         while self.updates.updating(id) {
             if Instant::now() >= deadline {
                 return Err(format!(
-                    "la mise à jour de {} dure encore : réessaie une fois finie",
+                    "the update of {} is still running: try again once it is done",
                     self.engine.name()
                 ));
             }

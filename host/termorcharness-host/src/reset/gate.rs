@@ -6,9 +6,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use termorcharness_kernel::python_env::PreparationStop;
 
-pub(crate) const CLOSED: &str =
-    "réinitialisation en cours : attends sa fin puis redémarre termorcharness";
-pub(crate) const UPDATING: &str = "mise à jour en cours : admission momentanément suspendue";
+pub(crate) const CLOSED: &str = "reset running: wait for its end, then restart termorcharness";
+pub(crate) const UPDATING: &str = "update running: admission paused for a moment";
 /// How long an update waits for the host's own short work before it is refused.
 const UPDATE_DRAIN: Duration = Duration::from_secs(5);
 /// The background job of an engine's update, followed by the engine's id.
@@ -90,7 +89,7 @@ impl Machine {
                 .count()
                 .saturating_sub(1);
         if others > 0 {
-            return Err(format!("réinitialisation refusée : {others} autre(s) client(s) connecté(s) ; ferme les autres fenêtres et processus puis réessaie"));
+            return Err(format!("reset refused: {others} other client(s) connected; close the other windows and processes, then try again"));
         }
         Ok(())
     }
@@ -101,10 +100,7 @@ impl Machine {
     ) -> Result<Reservation, String> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.closed || state.updating {
-            return Err(
-                "une réinitialisation est déjà en cours : attends puis redémarre termorcharness"
-                    .into(),
-            );
+            return Err("a reset is already running: wait, then restart termorcharness".into());
         }
         self.refuse_clients(&state, caller)?;
         state.closed = true;
@@ -146,9 +142,7 @@ impl Machine {
             let file = match file {
                 Ok(file) => file,
                 Err(error) => {
-                    eprintln!(
-                        "[termorcharness] verrou d’hôte non créé, réinitialisation indisponible : {error}"
-                    );
+                    eprintln!("[termorcharness] host lock not created, reset unavailable: {error}");
                     return Ok(());
                 }
             };
@@ -213,10 +207,7 @@ impl Machine {
     pub(crate) fn reserve(self: &Arc<Self>) -> Result<Reservation, String> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.closed || state.updating {
-            return Err(
-                "une réinitialisation est déjà en cours : attends puis redémarre termorcharness"
-                    .into(),
-            );
+            return Err("a reset is already running: wait, then restart termorcharness".into());
         }
         state.closed = true;
         state.reset_active = true;
@@ -264,9 +255,9 @@ impl Machine {
             .unwrap_or_else(|p| p.into_inner());
         if state.closed || state.updating || state.calls > 0 {
             return Err(if for_update {
-                "des opérations sont encore en cours : réessaie la mise à jour"
+                "operations are still running: try the update again"
             } else {
-                "des opérations sont encore en cours : réessaie l’arrêt du serveur"
+                "operations are still running: try the server stop again"
             }
             .into());
         }
@@ -276,14 +267,16 @@ impl Machine {
                 .iter()
                 .any(|job| job.python_stop.is_some() && !job.thread.is_finished())
         {
-            return Err("l’environnement Python se prépare : la mise à jour attend sa fin".into());
+            return Err(
+                "the Python environment is being prepared: the update waits for its end".into(),
+            );
         }
         if state
             .jobs
             .iter()
             .any(|job| job.name.starts_with(ENGINE_UPDATE_JOB) && !job.thread.is_finished())
         {
-            return Err("un moteur se met à jour : réessaie une fois sa mise à jour finie".into());
+            return Err("an engine is updating: try again once its update is done".into());
         }
         state.updating = true;
         Ok(UpdateReservation(Arc::clone(self)))
@@ -313,7 +306,7 @@ impl Machine {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         self.refuse_clients(&state, caller)?;
         if !state.closed || state.reset_active || state.calls > 0 || !state.jobs.is_empty() {
-            return Err("reprise de réinitialisation refusée : redémarre termorcharness".into());
+            return Err("reset resume refused: restart termorcharness".into());
         }
         state.reset_active = true;
         Ok(Reservation {
@@ -334,7 +327,7 @@ impl Machine {
             .unwrap_or_else(|p| p.into_inner());
         if state.calls > 0 {
             return Err(format!(
-                "réinitialisation abandonnée : {} appels n’ont pas fini ; réessaie",
+                "reset abandoned: {} calls did not finish; try again",
                 state.calls
             ));
         }
@@ -363,7 +356,7 @@ impl Machine {
                 Some(stop) => stop.run(|| run(machine)),
                 None => run(machine),
             })
-            .map_err(|e| format!("{name} non démarré : {e}"))?;
+            .map_err(|e| format!("{name} not started: {e}"))?;
         state.jobs.push(Job {
             name: name.into(),
             thread,
@@ -390,9 +383,7 @@ impl Machine {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                return Err(
-                    "arrêt du serveur abandonné : préparation Python encore en cours".into(),
-                );
+                return Err("server stop abandoned: Python preparation still running".into());
             }
             drop(state);
             std::thread::sleep(Duration::from_millis(10));
@@ -430,14 +421,14 @@ impl Machine {
                 }
             }
             if !panicked.is_empty() {
-                return Err(format!("tâches de fond en échec : {}", panicked.join(", ")));
+                return Err(format!("background jobs failed: {}", panicked.join(", ")));
             }
             if state.jobs.is_empty() {
                 return Ok(());
             }
             if Instant::now() >= deadline {
                 return Err(format!(
-                    "réinitialisation abandonnée : tâches non arrêtées : {} ; réessaie",
+                    "reset abandoned: jobs not stopped: {}; try again",
                     state
                         .jobs
                         .iter()
@@ -660,7 +651,7 @@ mod update_tests {
             })
             .unwrap();
         running.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(machine.reserve_update().err().unwrap().contains("moteur"));
+        assert!(machine.reserve_update().err().unwrap().contains("engine"));
         release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {

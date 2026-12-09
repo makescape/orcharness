@@ -59,7 +59,7 @@ impl Postman {
                     }
                 }
                 Err(error) => {
-                    eprintln!("[termorcharness] messagerie de {task} : {error}");
+                    eprintln!("[termorcharness] mailbox of {task}: {error}");
                     return;
                 }
             }
@@ -121,7 +121,7 @@ impl Postman {
                     if error == crate::reset::gate::UPDATING {
                         postman.notify(&queued);
                     } else {
-                        eprintln!("[termorcharness] réveil de {queued} : {error}");
+                        eprintln!("[termorcharness] wake-up of {queued}: {error}");
                     }
                 }
             }

@@ -30,7 +30,7 @@ fn label(value: &str) -> Result<String, String> {
     if value.is_empty() || value.chars().count() > MAX_LABEL || value.chars().any(char::is_control)
     {
         return Err(format!(
-            "nom d’instance invalide : de 1 à {MAX_LABEL} caractères, sur une ligne"
+            "invalid instance name: 1 to {MAX_LABEL} characters, on one line"
         ));
     }
     Ok(value.to_owned())
@@ -41,13 +41,13 @@ fn label(value: &str) -> Result<String, String> {
 fn api_key(value: Option<&str>) -> Result<SecretValue, String> {
     let value = value.map(str::trim).unwrap_or_default();
     if value.is_empty() {
-        return Err("clé d’API absente".into());
+        return Err("API key missing".into());
     }
     if value.len() > MAX_KEY {
-        return Err(format!("clé d’API de plus de {MAX_KEY} octets"));
+        return Err(format!("API key over {MAX_KEY} bytes"));
     }
     if value.chars().any(char::is_control) {
-        return Err("la clé d’API contient un caractère de contrôle (retour à la ligne ?)".into());
+        return Err("the API key holds a control character (a line break?)".into());
     }
     Ok(SecretValue::new(value.to_owned()))
 }
@@ -113,7 +113,7 @@ fn fresh_id(
             return Ok(id);
         }
     }
-    Err("aucun identifiant libre pour cette instance".into())
+    Err("no free identifier for this instance".into())
 }
 
 /// The driver an instance belongs to, from its entry or its implicit id.
@@ -124,8 +124,8 @@ fn driver_of(data_dir: &Path, book: &Book, id: &InstanceId) -> Result<EngineChoi
     EngineChoice::all()
         .find(|engine| implicit(*engine).iter().any(|(i, _)| i == id))
         .ok_or_else(|| match book.removed.contains(id.as_str()) {
-            true => format!("l’instance {id} a été retirée"),
-            false => format!("instance {id} inconnue sur cette machine"),
+            true => format!("instance {id} was removed"),
+            false => format!("instance {id} unknown on this machine"),
         })
 }
 
@@ -149,14 +149,14 @@ impl HarnessHost {
         let name = label(&add.label)?;
         if !engine.instances().auth.contains(&add.auth) {
             return Err(format!(
-                "{} ne prend pas cette méthode de connexion en charge",
+                "{} does not support this connection method",
                 engine.name()
             ));
         }
         match add.auth {
             AuthMethod::Subscription => {
                 if add.api_key.is_some() || add.endpoint.is_some() {
-                    return Err("une clé d’API ne va pas avec un abonnement".into());
+                    return Err("an API key does not go with a subscription".into());
                 }
                 let account = self.create_engine_account(engine, &name)?;
                 self.provider_instances()?
@@ -167,7 +167,7 @@ impl HarnessHost {
                     })
                     .ok_or_else(|| {
                         format!(
-                            "compte {} créé, mais son instance est introuvable",
+                            "account {} created, but its instance cannot be found",
                             account.id
                         )
                     })
@@ -184,7 +184,7 @@ impl HarnessHost {
                 )
             }
             AuthMethod::AgentProviders => Err(format!(
-                "les fournisseurs de {} se connectent dans son terminal",
+                "the providers of {} sign in from its terminal",
                 engine.name()
             )),
         }
@@ -294,9 +294,9 @@ impl HarnessHost {
             let taken_out = vault.remove(&reference);
             erase_home();
             return Err(match taken_out {
-                Ok(_) => format!("instance non enregistrée : {error}"),
+                Ok(_) => format!("instance not saved: {error}"),
                 Err(left) => format!(
-                    "instance non enregistrée : {error} ; sa clé reste dans le coffre ({reference}) : {left}"
+                    "instance not saved: {error}; its key stays in the vault ({reference}): {left}"
                 ),
             });
         }
@@ -321,7 +321,7 @@ impl HarnessHost {
         };
         let implicit = implicit(engine).iter().any(|(i, _)| *i == id);
         if key.is_some() && entry.auth != AuthMethod::ApiKey {
-            return Err(format!("l’instance {id} n’a pas de clé d’API"));
+            return Err(format!("instance {id} has no API key"));
         }
         // An account's name lives in its folder; the book follows it at the next read.
         if let (Some(name), Some(account), false) = (&name, &entry.legacy_account, implicit) {
@@ -336,7 +336,7 @@ impl HarnessHost {
                 .environment
                 .iter()
                 .find_map(|var| var.secret.clone())
-                .ok_or_else(|| format!("l’instance {id} ne nomme pas de clé"))?;
+                .ok_or_else(|| format!("instance {id} names no key"))?;
             Vault::for_machine(&data_dir).put(&reference, key)?;
         }
         let mut changed = false;
@@ -373,11 +373,11 @@ impl HarnessHost {
         if implicit(engine).iter().any(|(i, _)| *i == id) {
             return Err(match entry.home {
                 Home::Borrowed => {
-                    "le compte du CLI appartient à son programme : termorcharness ne le retire pas"
+                    "the CLI account belongs to its program: termorcharness does not remove it"
                         .into()
                 }
                 Home::Managed(_) => format!(
-                    "l’instance par défaut de {} ne se retire pas : désactive-la",
+                    "the default instance of {} cannot be removed: disable it",
                     engine.name()
                 ),
             });
@@ -400,7 +400,7 @@ impl HarnessHost {
             .count();
         if users > 0 {
             return Err(format!(
-                "{users} session(s) travaille(nt) avec cette instance : ferme-les ou passe-les sur une autre avant de la retirer"
+                "{users} session(s) working with this instance: close them or move them to another one before removing it"
             ));
         }
         let (_held, mut book) = self.book()?;
@@ -411,7 +411,9 @@ impl HarnessHost {
             .filter_map(|var| var.secret.as_ref())
         {
             vault.remove(reference).map_err(|error| {
-                format!("instance {id} non retirée : sa clé reste dans le coffre ({reference}) : {error}")
+                format!(
+                    "instance {id} not removed: its key stays in the vault ({reference}): {error}"
+                )
             })?;
         }
         // A declarative instance is written by hand: its `home` may name any folder of
@@ -426,7 +428,7 @@ impl HarnessHost {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
                     return Err(format!(
-                        "instance {id} non retirée : sa clé est retirée du coffre, mais son dossier {} reste ({e})",
+                        "instance {id} not removed: its key is removed from the vault, but its folder {} stays ({e})",
                         home.display()
                     ))
                 }
@@ -544,7 +546,7 @@ mod tests {
                 api_key: None,
             })
             .unwrap();
-        let account = view.legacy_account.clone().expect("un compte");
+        let account = view.legacy_account.clone().expect("an account");
         assert_eq!(view.id.as_str(), format!("claude-{account}"));
         let folder = dir.path().join("claude-accounts").join(&account);
         assert!(folder.is_dir());
@@ -566,7 +568,7 @@ mod tests {
             })
             .unwrap_err();
         assert!(
-            refused.contains("pas de clé") && !refused.contains(KEY),
+            refused.contains("has no API key") && !refused.contains(KEY),
             "{refused}"
         );
         // A subscription takes no key.
@@ -592,7 +594,7 @@ mod tests {
     fn a_failure_leaves_no_key_without_its_entry_nor_an_entry_without_its_key() {
         let (dir, host) = host();
         let data = dir.path();
-        std::fs::write(data.join(crate::providers::vault::DIR), "pas un dossier").unwrap();
+        std::fs::write(data.join(crate::providers::vault::DIR), "not a folder").unwrap();
         let error = add_key(&host, "Clé", KEY).unwrap_err();
         assert!(!error.contains(KEY), "{error}");
         assert!(!data.join(HOMES).join("claude-cle").exists());
@@ -607,7 +609,7 @@ mod tests {
         .unwrap();
         let error = add_key(&host, "Clé", KEY).unwrap_err();
         assert!(
-            error.contains("non enregistrée") && !error.contains(KEY),
+            error.contains("not saved") && !error.contains(KEY),
             "{error}"
         );
         assert!(!Vault::for_machine(data)

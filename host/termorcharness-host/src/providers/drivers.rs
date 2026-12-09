@@ -29,17 +29,15 @@ struct Settings {
 fn load(data_dir: &Path) -> Result<Settings, String> {
     let path = data_dir.join(FILE);
     match std::fs::metadata(&path) {
-        Ok(meta) if meta.len() > MAX_BYTES => {
-            return Err(format!("{} trop volumineux", path.display()))
-        }
+        Ok(meta) if meta.len() > MAX_BYTES => return Err(format!("{} too large", path.display())),
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Settings::default()),
-        Err(e) => return Err(format!("{} illisible : {e}", path.display())),
+        Err(e) => return Err(format!("{} unreadable: {e}", path.display())),
     }
-    let bytes = std::fs::read(&path).map_err(|e| format!("{} illisible : {e}", path.display()))?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("{} unreadable: {e}", path.display()))?;
     serde_json::from_slice(&bytes).map_err(|e| {
         format!(
-            "{} illisible (ligne {}, colonne {})",
+            "{} unreadable (line {}, column {})",
             path.display(),
             e.line(),
             e.column()
@@ -55,12 +53,12 @@ pub(crate) fn refusal(data_dir: &Path, driver: EngineChoice) -> Option<String> {
     }
     match load(data_dir) {
         Ok(settings) if settings.disabled.contains(driver.id()) => Some(format!(
-            "fournisseur {} désactivé sur cette machine",
+            "provider {} disabled on this machine",
             driver.name()
         )),
         Ok(_) => None,
         Err(reason) => Some(format!(
-            "fournisseur {} tenu pour désactivé : {reason}",
+            "provider {} taken as disabled: {reason}",
             driver.name()
         )),
     }
@@ -71,12 +69,9 @@ pub(crate) fn refusal(data_dir: &Path, driver: EngineChoice) -> Option<String> {
 pub(crate) fn describe(data_dir: &Path, engines: &mut Value) -> Result<(), String> {
     let settings = load(data_dir);
     if let Err(reason) = &settings {
-        eprintln!("[termorcharness] {reason} : fournisseurs API tenus pour désactivés");
+        eprintln!("[termorcharness] {reason}: API providers taken as disabled");
     }
-    for entry in engines
-        .as_array_mut()
-        .ok_or("registre des moteurs illisible")?
-    {
+    for entry in engines.as_array_mut().ok_or("engine registry unreadable")? {
         if entry["api"] != true {
             continue;
         }
@@ -95,13 +90,11 @@ pub(crate) fn describe(data_dir: &Path, engines: &mut Value) -> Result<(), Strin
 pub(crate) fn set(data_dir: &Path, driver: EngineChoice, enabled: bool) -> Result<(), String> {
     if !driver.is_api() {
         return Err(format!(
-            "{} se désactive par ses connexions, pas comme fournisseur",
+            "{} is disabled through its connections, not as a provider",
             driver.name()
         ));
     }
-    let _write = WRITE
-        .lock()
-        .map_err(|_| "réglage des fournisseurs verrouillé")?;
+    let _write = WRITE.lock().map_err(|_| "provider settings locked")?;
     // An unreadable file is reported, never replaced: it may hold other drivers.
     let mut settings = load(data_dir)?;
     let changed = if enabled {
@@ -147,7 +140,7 @@ mod tests {
         assert_eq!(refusal(dir.path(), openrouter()), None);
         set(dir.path(), openrouter(), false).unwrap();
         let refused = refusal(dir.path(), openrouter()).unwrap();
-        assert!(refused.contains("OpenRouter désactivé"), "{refused}");
+        assert!(refused.contains("OpenRouter disabled"), "{refused}");
         // Twice the same choice changes nothing.
         set(dir.path(), openrouter(), false).unwrap();
         set(dir.path(), openrouter(), true).unwrap();
@@ -159,7 +152,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let codex = EngineChoice::parse("codex").unwrap();
         let refused = set(dir.path(), codex, false).unwrap_err();
-        assert!(refused.contains("ses connexions"), "{refused}");
+        assert!(refused.contains("its connections"), "{refused}");
         assert!(!dir.path().join(FILE).exists());
         assert_eq!(refusal(dir.path(), codex), None);
     }
@@ -167,14 +160,11 @@ mod tests {
     #[test]
     fn an_unreadable_file_holds_api_drivers_off_and_is_never_overwritten() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(FILE), b"{ pas du json").unwrap();
+        std::fs::write(dir.path().join(FILE), b"{ not json").unwrap();
         let refused = refusal(dir.path(), openrouter()).unwrap();
-        assert!(refused.contains("tenu pour désactivé"), "{refused}");
+        assert!(refused.contains("taken as disabled"), "{refused}");
         assert!(set(dir.path(), openrouter(), true).is_err());
-        assert_eq!(
-            std::fs::read(dir.path().join(FILE)).unwrap(),
-            b"{ pas du json"
-        );
+        assert_eq!(std::fs::read(dir.path().join(FILE)).unwrap(), b"{ not json");
         let mut engines = serde_json::to_value(crate::engines::descriptors()).unwrap();
         describe(dir.path(), &mut engines).unwrap();
         let api = engines

@@ -4,7 +4,7 @@ use termorcharness_core::{Harness, Task};
 
 pub(super) fn configure(harness: &Harness, task: &Task, turn: &mut Turn) -> Result<(), String> {
     if (turn.review.is_some() || turn.request_review) && !task.runtime_options().verify {
-        return Err("activer la vérification expérimentale pour programmer une revue".into());
+        return Err("turn on the experimental verification to schedule a review".into());
     }
     if let Some(config) = turn.review.take() {
         harness

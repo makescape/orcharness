@@ -24,7 +24,7 @@ mod server {
     use termorcharness_host::HarnessHost;
 
     const START_TIMEOUT: Duration = Duration::from_secs(10);
-    const HELD: &str = "un autre serveur termorcharness démarre sans répondre";
+    const HELD: &str = "another termorcharness server is starting without answering";
 
     fn root() -> PathBuf {
         let home = std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into());
@@ -59,15 +59,15 @@ mod server {
         let partial = termorcharness_sandbox::partial_reason();
         match host.or(partial.map(|r| (termorcharness_sandbox::LANDLOCK, r))) {
             Some((backend, reason)) => eprintln!(
-                "termorcharness-server {} : {} (sandbox : {backend}, {reason})",
+                "termorcharness-server {}: {} (sandbox: {backend}, {reason})",
                 version(),
                 path.display(),
             ),
             None => eprintln!(
-                "termorcharness-server {} : {} (sandbox : {})",
+                "termorcharness-server {}: {} (sandbox: {})",
                 version(),
                 path.display(),
-                sandbox.unwrap_or("aucun")
+                sandbox.unwrap_or("none")
             ),
         }
         let host = HarnessHost::open(root().join("data"));
@@ -106,7 +106,7 @@ mod server {
                 stream = UnixStream::connect(&path);
             }
         }
-        let stream = stream.map_err(|e| format!("serveur termorcharness injoignable : {e}"))?;
+        let stream = stream.map_err(|e| format!("termorcharness server unreachable: {e}"))?;
         let mut from_server = stream.try_clone().map_err(|e| e.to_string())?;
         std::thread::spawn(move || {
             let _ = std::io::copy(&mut from_server, &mut std::io::stdout());
@@ -134,11 +134,11 @@ mod server {
                     Ok(())
                 }
                 other => Err(format!(
-                    "commande inconnue : {other:?} (attach, daemon, version)"
+                    "unknown command: {other:?} (attach, daemon, version)"
                 )),
             });
         if let Err(error) = outcome {
-            eprintln!("termorcharness-server : {error}");
+            eprintln!("termorcharness-server: {error}");
             std::process::exit(1);
         }
     }
@@ -153,6 +153,6 @@ fn main() {
 /// Still built by `cargo clippy --features server` on Windows; the release targets Linux.
 #[cfg(not(unix))]
 fn main() {
-    eprintln!("termorcharness-server : ce serveur ne tourne que sous Linux");
+    eprintln!("termorcharness-server: this server only runs on Linux");
     std::process::exit(1);
 }

@@ -186,7 +186,7 @@ export type TranscriptChanged = { type: "transcriptChanged", taskId: string, seq
  * `harness_prepare`: a session about to start, set up before its first message. The
  * fields of `harness_start` that make the task, without a message; `harness_start` on the
  * same `taskId` then finds the task and its engine ready. A host announces it by
- * `prepareProtocol` in `harness_status`; an older one answers « méthode inconnue ».
+ * `prepareProtocol` in `harness_status`; an older one answers "unknown method".
  */
 export type Prepare = { taskId: string, repo: string, engine: string, account?: string,
 /**

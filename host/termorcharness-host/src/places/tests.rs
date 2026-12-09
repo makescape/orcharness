@@ -67,7 +67,7 @@ fn limits_survive_a_restart_and_a_bad_file_applies_none_and_says_so() {
     std::fs::write(data.join(LIMITS_FILE), r#"{"limits":{"codex":99}}"#).unwrap();
     let host = HarnessHost::open(data.clone());
     let view = host.engine_places().unwrap();
-    assert!(view.error.as_deref().unwrap().contains("illisible"));
+    assert!(view.error.as_deref().unwrap().contains("unreadable"));
     assert!(view.engines.iter().all(|e| e.limit.is_none()));
     // Deciding anew replaces it, and keeps the old one aside.
     let view = host
@@ -94,7 +94,7 @@ mod line {
     use termorcharness_core::permissions::{Answer, Decision, PermissionMode, Scope};
 
     fn repository(dir: &Path) -> PathBuf {
-        let repo = dir.join("projet");
+        let repo = dir.join("project");
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::write(repo.join("a.txt"), "a\n").unwrap();
         for args in [
@@ -125,7 +125,7 @@ mod line {
     fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(60);
         while !done() {
-            assert!(Instant::now() < deadline, "attendu en vain : {what}");
+            assert!(Instant::now() < deadline, "waited in vain: {what}");
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -168,7 +168,7 @@ mod line {
         }
         if termorcharness_kernel::find_python().is_none() {
             termorcharness_sandbox::testing::skip(
-                "l’agent scripté est un script Python 3, introuvable ici",
+                "the scripted agent is a Python 3 script, not found here",
             );
             return;
         }
@@ -188,7 +188,7 @@ mod line {
                 None,
                 Placement::Worktree,
                 PermissionMode::Ask,
-                turn("Travaille"),
+                turn("Work"),
                 false,
             )
             .unwrap();
@@ -216,11 +216,11 @@ mod line {
                 .collect::<Vec<_>>()
         };
         // A card waiting for the human: its turn still holds the place.
-        wait_for("une carte de a", || !cards("desk-place-a").is_empty());
+        wait_for("a card of a", || !cards("desk-place-a").is_empty());
         assert_eq!(scripted(&host).running, ["desk-place-a"]);
 
         start("desk-place-b", "text");
-        wait_for("b en file", || {
+        wait_for("b queued", || {
             kinds(&host, "desk-place-b").contains(&"turn.queued".to_owned())
         });
         let places = scripted(&host);
@@ -251,14 +251,14 @@ mod line {
             };
             host.answer(&card.id, allow).unwrap();
         }
-        wait_for("la fin du tour de b", || {
+        wait_for("the end of b's turn", || {
             state(&host, "desk-place-b") == Some(TaskState::Idle)
         });
         let order = kinds(&host, "desk-place-b");
         let at = |kind: &str| order.iter().position(|k| k == kind).unwrap();
         assert!(at("turn.queued") < at("turn.placed"));
         assert!(at("turn.placed") < at("turn.finished"));
-        wait_for("a au repos", || {
+        wait_for("a idle", || {
             state(&host, "desk-place-a") == Some(TaskState::Idle)
         });
         assert!(scripted(&host).running.is_empty() && scripted(&host).queued.is_empty());
@@ -266,9 +266,9 @@ mod line {
         // Changed from the window, without a restart: two places, a third starts at once.
         host.apply_engine_limit("scripted", Some(2)).unwrap();
         start("desk-place-c", "tool");
-        wait_for("une carte de c", || !cards("desk-place-c").is_empty());
+        wait_for("a card of c", || !cards("desk-place-c").is_empty());
         start("desk-place-d", "text");
-        wait_for("la fin du tour de d", || {
+        wait_for("the end of d's turn", || {
             state(&host, "desk-place-d") == Some(TaskState::Idle)
         });
         assert!(!kinds(&host, "desk-place-d").contains(&"turn.queued".to_owned()));
@@ -276,7 +276,7 @@ mod line {
         for card in cards("desk-place-c") {
             let deny = Answer {
                 decision: Decision::Deny {
-                    reason: "fin du test".into(),
+                    reason: "end of the test".into(),
                 },
                 scope: Scope::Once,
             };
@@ -290,7 +290,7 @@ mod line {
         ] {
             host.close(task).unwrap();
         }
-        wait_for("les sessions fermées", || {
+        wait_for("the closed sessions", || {
             [
                 "desk-place-a",
                 "desk-place-b",

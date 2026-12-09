@@ -109,7 +109,7 @@ impl Daemon {
         loop {
             let events = self.events();
             if let Some(failed) = events.iter().find(|e| e["kind"] == "turn.failed") {
-                panic!("tour en échec : {failed}");
+                panic!("turn failed: {failed}");
             }
             if events
                 .iter()
@@ -119,7 +119,7 @@ impl Daemon {
             {
                 return;
             }
-            assert!(Instant::now() < deadline, "tour {count} jamais fini");
+            assert!(Instant::now() < deadline, "turn {count} never finished");
             std::thread::sleep(Duration::from_millis(200));
         }
     }
@@ -129,14 +129,14 @@ impl Daemon {
         self.input.0.lock().unwrap().take();
         let deadline = Instant::now() + WAIT;
         while self.child.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "termorcharnessd ne s’arrête pas");
+            assert!(Instant::now() < deadline, "termorcharnessd does not stop");
             std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
 
 fn repository(dir: &Path) -> PathBuf {
-    let repo = dir.join("projet");
+    let repo = dir.join("project");
     std::fs::create_dir_all(&repo).unwrap();
     for args in [
         &["init", "-q", "-b", "main"][..],
@@ -187,7 +187,7 @@ fn start_close_and_resume(data: &Path, repo: &Path, opencode: &Path, flow: Flow)
     if flow.prepared {
         first.call("harness_prepare", placed.clone());
     }
-    let mut start = turn("Écris hello.txt");
+    let mut start = turn("Write hello.txt");
     for (key, value) in placed.as_object().unwrap() {
         start[key] = value.clone();
     }
@@ -208,7 +208,7 @@ fn start_close_and_resume(data: &Path, repo: &Path, opencode: &Path, flow: Flow)
             json!({ "taskId": TASK, "checkpoint": start }),
         );
     }
-    second.call("harness_resume", turn("MARQUEUR-SUITE"));
+    second.call("harness_resume", turn("MARKER-NEXT"));
     second.finished(2);
     second
 }
@@ -233,7 +233,7 @@ fn inits(daemon: &Daemon) -> Vec<(String, bool)> {
 fn scripted(dir: &Path, extra: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
     backend_or_skip()?;
     let Some(python) = termorcharness_kernel::find_python() else {
-        skip("l’agent scripté est un script Python 3, introuvable ici");
+        skip("the scripted agent is a Python 3 script, not found here");
         return None;
     };
     let data = dir.join("data");
@@ -300,7 +300,7 @@ fn a_closed_task_resumes_in_its_scripted_agent_session_through_the_daemon() {
     // No recap with the message: the history is the agent's own.
     let prompts = received("session/prompt");
     let second = prompts[1]["prompt"].to_string();
-    assert!(second.contains("MARQUEUR-SUITE"), "{second}");
+    assert!(second.contains("MARKER-NEXT"), "{second}");
     assert!(second.contains("This conversation was resumed"), "{second}");
     assert!(!second.contains("Turn 1 request"), "{second}");
     // The journaled 0.50 is where the loaded session counts from: 1.00 charges 0.50.
@@ -331,7 +331,7 @@ fn a_task_restored_to_a_checkpoint_resumes_from_its_recap() {
     assert!(daemon.kinds("engine.opencode.resume").is_empty());
     let second = received(&log, "session/prompt")[1]["prompt"].to_string();
     assert!(
-        second.contains("restored the task folder") && second.contains("Écris hello.txt"),
+        second.contains("restored the task folder") && second.contains("Write hello.txt"),
         "{second}"
     );
     assert!(
@@ -351,7 +351,7 @@ fn a_hot_restore_ends_the_agent_session() {
     };
     let repo = repository(dir.path());
     let first = Daemon::start(&data, &program);
-    let mut start = turn("Écris hello.txt");
+    let mut start = turn("Write hello.txt");
     for (key, value) in [
         ("repo", json!(repo)),
         ("engine", json!("opencode")),
@@ -374,7 +374,7 @@ fn a_hot_restore_ends_the_agent_session() {
     );
     first.call(
         "harness_send",
-        json!({ "taskId": TASK, "consigne": "Après la restauration", "attachments": [],
+        json!({ "taskId": TASK, "consigne": "After the restore", "attachments": [],
                 "model": null, "effort": null, "fast": null }),
     );
     first.finished(2);
@@ -387,7 +387,7 @@ fn a_hot_restore_ends_the_agent_session() {
     first.call("harness_close", json!({ "taskId": TASK }));
     first.end();
     let reopened = Daemon::start(&data, &program);
-    reopened.call("harness_resume", turn("MARQUEUR-SUITE"));
+    reopened.call("harness_resume", turn("MARKER-NEXT"));
     reopened.finished(3);
     assert!(received(&log, "session/load").is_empty());
     assert_eq!(received(&log, "session/new").len(), 3);
@@ -403,7 +403,7 @@ fn ended(daemon: &Daemon, count: usize) {
         .count()
         < count
     {
-        assert!(Instant::now() < deadline, "tour {count} jamais fini");
+        assert!(Instant::now() < deadline, "turn {count} never finished");
         std::thread::sleep(Duration::from_millis(200));
     }
 }
@@ -423,7 +423,7 @@ fn a_prepared_session_whose_first_turn_fails_is_loaded_back() {
     let placed = json!({ "taskId": TASK, "repo": repo, "engine": "opencode",
                          "placement": "worktree", "permissionMode": "full" });
     first.call("harness_prepare", placed.clone());
-    let mut start = turn("Écris hello.txt");
+    let mut start = turn("Write hello.txt");
     for (key, value) in placed.as_object().unwrap() {
         start[key] = value.clone();
     }
@@ -440,7 +440,7 @@ fn a_prepared_session_whose_first_turn_fails_is_loaded_back() {
     );
     first.call(
         "harness_send",
-        json!({ "taskId": TASK, "consigne": "Encore", "attachments": [],
+        json!({ "taskId": TASK, "consigne": "Once more", "attachments": [],
                 "model": "m1", "effort": null, "fast": null }),
     );
     ended(&first, 2);
@@ -450,7 +450,7 @@ fn a_prepared_session_whose_first_turn_fails_is_loaded_back() {
     first.call("harness_close", json!({ "taskId": TASK }));
     first.end();
     let second = Daemon::start(&data, &program);
-    second.call("harness_resume", turn("MARQUEUR-SUITE"));
+    second.call("harness_resume", turn("MARKER-NEXT"));
     ended(&second, 3);
     let loaded = received(&log, "session/load");
     assert_eq!(loaded.len(), 1, "{loaded:?}");
@@ -542,7 +542,7 @@ fn serve(mut stream: TcpStream, requests: &Mutex<Vec<Value>>) {
     let usage = json!({ "choices": [], "usage": { "prompt_tokens": 120, "completion_tokens": 8, "total_tokens": 128 } });
     let chunks = if last.is_some_and(|m| m["role"] == "tool") {
         vec![
-            json!({ "choices": [{ "delta": { "role": "assistant", "content": "Fini" }, "finish_reason": null }] }),
+            json!({ "choices": [{ "delta": { "role": "assistant", "content": "Done" }, "finish_reason": null }] }),
             json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
             usage,
         ]
@@ -558,7 +558,7 @@ fn serve(mut stream: TcpStream, requests: &Mutex<Vec<Value>>) {
         ]
     } else {
         vec![
-            json!({ "choices": [{ "delta": { "role": "assistant", "content": "Titre" }, "finish_reason": null }] }),
+            json!({ "choices": [{ "delta": { "role": "assistant", "content": "Title" }, "finish_reason": null }] }),
             json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
             usage,
         ]
@@ -583,7 +583,7 @@ fn a_closed_task_resumes_in_its_opencode_session_through_the_daemon() {
     let validated = termorcharness_engine_acp::opencode::OPENCODE_VERSION;
     let Some(program) = std::env::var_os("TERMORCHARNESS_OPENCODE").map(PathBuf::from) else {
         skip(format_args!(
-            "OpenCode {validated} non donné : TERMORCHARNESS_OPENCODE"
+            "OpenCode {validated} not given: TERMORCHARNESS_OPENCODE"
         ));
         return;
     };
@@ -598,7 +598,7 @@ fn a_closed_task_resumes_in_its_opencode_session_through_the_daemon() {
         != validated
     {
         skip(format_args!(
-            "OpenCode {version:?} trouvé ({program:?}), contrat demandé pour {validated}"
+            "OpenCode {version:?} found ({program:?}), contract asked for {validated}"
         ));
         return;
     }
@@ -657,7 +657,7 @@ fn a_closed_task_resumes_in_its_opencode_session_through_the_daemon() {
     // The resumed request still offers them: the loaded session kept its MCP server.
     let resumed: Vec<&Value> = requests
         .iter()
-        .filter(|r| r.to_string().contains("MARQUEUR-SUITE"))
+        .filter(|r| r.to_string().contains("MARKER-NEXT"))
         .collect();
     assert!(!resumed.is_empty(), "the resumed turn reaches the model");
     let offered = |request: &Value| {
@@ -672,6 +672,6 @@ fn a_closed_task_resumes_in_its_opencode_session_through_the_daemon() {
     };
     assert_eq!(offered(resumed[0]), ["kernel_delegate", "kernel_run_code"]);
     let last = resumed.last().unwrap().to_string();
-    assert!(last.contains("Écris hello.txt"), "{last}");
+    assert!(last.contains("Write hello.txt"), "{last}");
     assert!(!last.contains("Turn 1 request"), "{last}");
 }

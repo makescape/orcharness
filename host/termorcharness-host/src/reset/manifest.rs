@@ -70,14 +70,14 @@ impl Manifest {
                 .zip(PHASES)
                 .all(|(done, expected)| done == expected)
         {
-            return Err("manifeste de réinitialisation invalide : aucun dossier supprimé".into());
+            return Err("invalid reset manifest: no folder deleted".into());
         }
         for (repository, tasks) in &self.repository_tasks {
             if !repository.is_absolute()
                 || repository.starts_with(data)
                 || !self.repositories.contains(repository)
             {
-                return Err("dépôt Git invalide dans le manifeste".into());
+                return Err("invalid Git repository in the manifest".into());
             }
             for task in tasks {
                 termorcharness_git::validate_task_id(task).map_err(|e| e.to_string())?;
@@ -88,28 +88,28 @@ impl Manifest {
             if self.keychain_accounts.get(reference)
                 != Some(&crate::providers::vault::reset_account(data, reference))
             {
-                return Err("portée de trousseau invalide dans le manifeste".into());
+                return Err("invalid keychain scope in the manifest".into());
             }
         }
         if self.keychain_accounts.len() != self.keychain_references.len() {
-            return Err("inventaire du trousseau invalide".into());
+            return Err("invalid keychain inventory".into());
         }
         for account in &self.claude_accounts {
             let id = termorcharness_engine_claude::accounts::AccountId::parse(account)
                 .map_err(|e| e.to_string())?;
             if id.is_cli() || account == "codex-cli" {
-                return Err("compte emprunté dans le manifeste : refus".into());
+                return Err("borrowed account in the manifest: refused".into());
             }
             if self.claude_homes.get(account)
                 != Some(&termorcharness_engine_claude::accounts::account_dir(
                     data, &id,
                 ))
             {
-                return Err("dossier Claude invalide dans le manifeste".into());
+                return Err("invalid Claude folder in the manifest".into());
             }
         }
         if self.claude_homes.len() != self.claude_accounts.len() {
-            return Err("inventaire Claude invalide".into());
+            return Err("invalid Claude inventory".into());
         }
         Ok(())
     }
@@ -117,14 +117,14 @@ impl Manifest {
     /// Private, synced temporary file and atomic replacement beside the data directory.
     pub fn write(&self) -> Result<(), String> {
         let path = fs::sibling(&self.original, ".reset.json");
-        let parent = path.parent().ok_or("manifeste sans parent")?;
+        let parent = path.parent().ok_or("manifest without a parent")?;
         let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
         temp.write_all(&bytes)
             .and_then(|()| temp.as_file().sync_all())
             .map_err(|e| e.to_string())?;
         temp.persist(&path)
-            .map_err(|e| format!("manifeste non enregistré : {e}"))?;
+            .map_err(|e| format!("manifest not saved: {e}"))?;
         fs::sync_parent(&path)
     }
 }
@@ -136,11 +136,11 @@ pub(super) fn read(data: &Path) -> Result<Option<Manifest>, String> {
     }
     let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
     if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 16 * 1024 * 1024 {
-        return Err("manifeste de réinitialisation refusé (type ou taille)".into());
+        return Err("reset manifest refused (type or size)".into());
     }
     let manifest: Manifest =
         serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("manifeste illisible : {e}"))?;
+            .map_err(|e| format!("manifest unreadable: {e}"))?;
     manifest.validate(data)?;
     Ok(Some(manifest))
 }

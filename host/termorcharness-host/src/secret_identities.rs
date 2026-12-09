@@ -62,12 +62,12 @@ pub fn store(
     declared(data_dir, name)?;
     if value.expose().chars().count() < MIN_FORM_CHARS {
         return Err(format!(
-            "valeur de {name} trop courte ({MIN_FORM_CHARS} caractères au moins) : elle ne pourrait pas être masquée"
+            "value of {name} too short ({MIN_FORM_CHARS} characters at least): it could not be masked"
         ));
     }
     if value.expose().trim() != value.expose() {
         return Err(format!(
-            "valeur de {name} : espaces au début ou à la fin, refusée plutôt que retouchée"
+            "value of {name}: spaces at the start or the end, refused rather than altered"
         ));
     }
     vault.put(&secret_identity_reference(name), value)
@@ -81,9 +81,9 @@ pub fn declared(data_dir: &Path, name: &str) -> Result<(), String> {
     }
     let names = identities.names();
     Err(match names.is_empty() {
-        true => format!("identité {name} non déclarée : le fichier n’en déclare aucune"),
+        true => format!("identity {name} not declared: the file declares none"),
         false => format!(
-            "identité {name} non déclarée dans secret-identities.json (déclarées : {})",
+            "identity {name} not declared in secret-identities.json (declared: {})",
             names.join(", ")
         ),
     })
@@ -147,7 +147,7 @@ impl crate::HarnessHost {
         crate::modules::require(
             &ready.flags,
             termorcharness_core::flags::Flag::SecretsBroker,
-            "courtier de secrets",
+            "secrets broker",
         )?;
         Ok((ready.data_dir.clone(), Vault::for_machine(&ready.data_dir)))
     }
@@ -187,7 +187,7 @@ impl crate::HarnessHost {
         }
         if !left.is_empty() {
             return Err(format!(
-                "identités enregistrées, mais la valeur de {} reste dans le coffre : retire-la à la main",
+                "identities saved, but the value of {} stays in the vault: remove it by hand",
                 left.join(", ")
             ));
         }
@@ -237,9 +237,9 @@ mod tests {
         let undeclared = store(dir.path(), &vault, "other", &value).unwrap_err();
         assert!(undeclared.contains("gh, corp"), "{undeclared}");
         for (short, why) in [
-            ("short", "trop courte"),
-            (" padded-value ", "espaces"),
-            ("two\nlines-value", "contrôle"),
+            ("tiny", "too short"),
+            (" padded-value ", "spaces"),
+            ("two\nlines-value", "control character"),
         ] {
             let refused =
                 store(dir.path(), &vault, "gh", &SecretValue::new(short.into())).unwrap_err();

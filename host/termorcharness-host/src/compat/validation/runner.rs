@@ -7,21 +7,16 @@ pub fn run(engine: EngineChoice, program: &Path, data: &Path) -> Result<(), Stri
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
-    let contract = engine.contract().ok_or_else(|| {
-        format!(
-            "{} ne déclare pas de contrat de validation locale",
-            engine.name()
-        )
-    })?;
-    let program_env = engine
-        .program_env()
-        .ok_or("programme du moteur non déclaré")?;
+    let contract = engine
+        .contract()
+        .ok_or_else(|| format!("{} declares no local validation contract", engine.name()))?;
+    let program_env = engine.program_env().ok_or("engine program not declared")?;
     let program = std::fs::canonicalize(program).map_err(|e| e.to_string())?;
     let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
     let before = std::fs::metadata(&program).map_err(|e| e.to_string())?;
     let read_version =
         || crate::programs::version::read_engine(engine.id(), &program, scratch.path(), false);
-    let found = read_version()?.ok_or("version du moteur illisible")?;
+    let found = read_version()?.ok_or("engine version unreadable")?;
     let result = super::result_for(engine.id(), found.clone())?;
     let mut child = Command::new("cargo")
         .args(["test", "--locked", "--manifest-path"])
@@ -51,25 +46,23 @@ pub fn run(engine: EngineChoice, program: &Path, data: &Path) -> Result<(), Stri
                 libc::kill(-(child.id() as i32), libc::SIGKILL);
             }
             let _ = child.wait();
-            return Err(
-                "contrat interrompu après 5 minutes ; aucune validation enregistrée".into(),
-            );
+            return Err("contract interrupted after 5 minutes; no validation saved".into());
         }
         std::thread::sleep(Duration::from_millis(100));
     };
     if !status.success() {
-        return Err("contrat du moteur en échec ; aucune validation enregistrée".into());
+        return Err("engine contract failed; no validation saved".into());
     }
     let after = std::fs::metadata(&program).map_err(|e| e.to_string())?;
     if before.len() != after.len()
         || before.modified().ok() != after.modified().ok()
         || read_version()?.as_deref() != Some(&found)
     {
-        return Err("le programme a changé pendant les tests ; recommencer la validation".into());
+        return Err("the program changed during the tests; run the validation again".into());
     }
     super::save(data, result)?;
     println!(
-        "{} {found} validé pour {} ; résultat enregistré dans {}",
+        "{} {found} validated for {}; result saved in {}",
         engine.name(),
         super::platform(),
         data.join(super::FILE).display()
@@ -79,7 +72,7 @@ pub fn run(engine: EngineChoice, program: &Path, data: &Path) -> Result<(), Stri
 
 #[cfg(not(unix))]
 pub fn run(_engine: EngineChoice, _program: &Path, _data: &Path) -> Result<(), String> {
-    Err("les suites de contrat des moteurs doivent encore être portées sur cette plateforme".into())
+    Err("the engine contract suites still have to be ported to this platform".into())
 }
 
 #[cfg(all(test, unix))]
@@ -111,7 +104,7 @@ mod tests {
         let engine = EngineChoice::parse("opencode").unwrap();
         assert_eq!(
             run(engine, &program, data.path()).unwrap_err(),
-            "version stable du moteur attendue"
+            "stable engine version expected"
         );
     }
 }

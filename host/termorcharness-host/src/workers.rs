@@ -138,7 +138,7 @@ impl WorkerSource for HostWorkers {
             TaskState::Starting | TaskState::Running => WorkerState::Working,
             TaskState::Idle => WorkerState::Idle,
             TaskState::Failed => {
-                WorkerState::Failed(view.error.unwrap_or_else(|| "raison inconnue".into()))
+                WorkerState::Failed(view.error.unwrap_or_else(|| "unknown reason".into()))
             }
             // Closed before its engine started: why it did not.
             TaskState::Closed => match view.error {
@@ -154,7 +154,7 @@ impl WorkerSource for HostWorkers {
         if let Some(session) = self.sessions().get(task_id) {
             // Before its cell is interrupted: the turn ends there, the engine is not
             // given the interrupted cell to run again.
-            session.stop_turn("la session qui a lancé ce travailleur a été arrêtée");
+            session.stop_turn("the session that started this worker was stopped");
             session.interrupt();
             session.close();
         }

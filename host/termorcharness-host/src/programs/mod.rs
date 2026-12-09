@@ -128,14 +128,14 @@ impl Choice {
                 version: Some(version),
                 ..
             }) => format!(
-                " ({} {version} trouvé, non vérifié avec termorcharness)",
+                " ({} {version} found, not checked with termorcharness)",
                 self.name
             ),
             _ => String::new(),
         };
         Err(format!(
-            "{} n’est pas installé sur cette machine dans une version qu’termorcharness fait tourner{found} : \
-             installer la version {} depuis termorcharness (Forfait et usage)",
+            "{} is not installed on this machine in a version termorcharness runs{found}: \
+             install version {} from termorcharness (Plan and usage)",
             self.name, self.validated
         ))
     }
@@ -315,9 +315,9 @@ fn word(status: Status) -> Word {
 /// An engine that runs whatever its version says so beside the manifest's word.
 fn advise(mut compatibility: Compatibility, any_version: bool) -> Compatibility {
     if any_version && compatibility.status != Status::Supported {
-        compatibility.message = compatibility.message.map(|message| {
-            format!("{message} termorcharness le fait tourner quand même, sans garantie.")
-        });
+        compatibility.message = compatibility
+            .message
+            .map(|message| format!("{message} termorcharness runs it anyway, without guarantee."));
     }
     compatibility
 }
@@ -383,7 +383,7 @@ mod tests {
             .compatibility
             .message
             .unwrap()
-            .contains("sans garantie"));
+            .contains("without guarantee"));
         crate::compat::validation::save(
             dir.path(),
             crate::compat::validation::result("0.167.0".into()).unwrap(),
@@ -465,7 +465,7 @@ mod tests {
         assert_eq!(none.source, Source::Missing);
         let error = none.require().unwrap_err();
         assert!(
-            error.contains("0.160.0") && error.contains("installer la version 0.164.0"),
+            error.contains("0.160.0") && error.contains("install version 0.164.0"),
             "{error}"
         );
         // Nothing on the machine either.
@@ -512,7 +512,7 @@ mod tests {
             .message
             .as_deref()
             .unwrap()
-            .contains("quand même"));
+            .contains("anyway"));
         assert!(choice.require().is_ok());
         let missing = choose_with(weigh("claude", Vec::new(), None), &manifest(), read);
         assert_eq!(missing.source, Source::Missing);
@@ -548,7 +548,7 @@ mod tests {
             .compatibility
             .message
             .unwrap()
-            .contains("sans garantie"));
+            .contains("without guarantee"));
     }
 
     #[test]

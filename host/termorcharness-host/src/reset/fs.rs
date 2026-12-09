@@ -9,7 +9,7 @@ pub(super) fn sibling(data: &Path, suffix: &str) -> PathBuf {
 
 /// Resolve the parent even after quarantine has moved the original directory away.
 pub(super) fn original(data: &Path) -> Result<PathBuf, String> {
-    let name = data.file_name().ok_or("dossier de données invalide")?;
+    let name = data.file_name().ok_or("invalid data folder")?;
     let parent = data
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -19,10 +19,10 @@ pub(super) fn original(data: &Path) -> Result<PathBuf, String> {
 }
 
 pub(super) fn plain_dir(path: &Path) -> Result<(), String> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{} : {e}", path.display()))?;
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return Err(format!(
-            "{} n’est pas un dossier géré sans lien",
+            "{} is not a managed folder without a link",
             path.display()
         ));
     }
@@ -31,13 +31,13 @@ pub(super) fn plain_dir(path: &Path) -> Result<(), String> {
 
 pub(super) fn protect(data: &Path) -> Result<(), String> {
     if data.parent().is_none() {
-        return Err("réinitialisation refusée : racine du système de fichiers".into());
+        return Err("reset refused: file system root".into());
     }
     let mut protected = Vec::new();
     if let Some(home) = termorcharness_platform::home_dir() {
         let resolved = termorcharness_platform::canonicalize(&home).unwrap_or(home.clone());
         if data == resolved {
-            return Err("réinitialisation refusée : dossier personnel".into());
+            return Err("reset refused: home folder".into());
         }
         for name in [".claude", ".codex", ".config/termorcharness"] {
             protected.push(home.join(name));
@@ -58,7 +58,7 @@ pub(super) fn protect(data: &Path) -> Result<(), String> {
 pub(super) fn protect_path(data: &Path, protected: &Path) -> Result<(), String> {
     if data.starts_with(protected) || protected.starts_with(data) {
         return Err(format!(
-            "réinitialisation refusée : {} recouvre un dossier personnel protégé",
+            "reset refused: {} overlaps a protected home folder",
             data.display()
         ));
     }
@@ -69,7 +69,7 @@ pub(super) fn exists(path: &Path) -> Result<bool, String> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("{} : {e}", path.display())),
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
@@ -81,15 +81,12 @@ pub(super) fn quarantine(data: &Path, destination: &Path) -> Result<(), String> 
     }
     if !source || target {
         return Err(
-            "quarantaine ambiguë : aucun contenu supprimé ; vérifie les chemins du manifeste"
-                .into(),
+            "ambiguous quarantine: no content deleted; check the paths of the manifest".into(),
         );
     }
     super::ownership::verify(data)?;
     std::fs::rename(data, destination).map_err(|e| {
-        format!(
-            "renommage impossible : {e} ; aucune donnée du dossier n’a été supprimée ; réessaie"
-        )
+        format!("rename impossible: {e}; no data of the folder was deleted; try again")
     })?;
     sync_parent(data)
 }
@@ -98,7 +95,7 @@ pub(super) fn sync_parent(path: &Path) -> Result<(), String> {
     #[cfg(not(unix))]
     let _ = path;
     #[cfg(unix)]
-    std::fs::File::open(path.parent().ok_or("chemin sans parent")?)
+    std::fs::File::open(path.parent().ok_or("path without a parent")?)
         .and_then(|f| f.sync_all())
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -112,13 +109,13 @@ pub(super) fn purge(root: &Path) -> Result<(), String> {
     if !exists(&root.join(super::ownership::MARKER))? {
         plain_dir(root)?;
         return std::fs::remove_dir(root)
-            .map_err(|e| format!("quarantaine sans marqueur non vide : {e}"))
+            .map_err(|e| format!("quarantine without a marker not empty: {e}"))
             .and_then(|()| sync_parent(root));
     }
     super::ownership::verify(root)?;
     remove(root).map_err(|e| {
         format!(
-            "quarantaine {} non purgée : {e} ; relance la reprise",
+            "quarantine {} not purged: {e}; run the resume again",
             root.display()
         )
     })?;

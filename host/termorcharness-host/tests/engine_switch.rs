@@ -129,7 +129,7 @@ impl Daemon {
             .count()
             < count
         {
-            assert!(Instant::now() < deadline, "tour {count} jamais fini");
+            assert!(Instant::now() < deadline, "turn {count} never finished");
             std::thread::sleep(Duration::from_millis(200));
         }
         loop {
@@ -137,13 +137,13 @@ impl Daemon {
             match state.as_deref() {
                 Some("idle") => return,
                 None | Some("failed" | "closed") => {
-                    panic!("tâche jamais revenue au repos : état {state:?}")
+                    panic!("task never back to idle: state {state:?}")
                 }
                 _ => {}
             }
             assert!(
                 Instant::now() < deadline,
-                "tâche jamais revenue au repos : état {state:?}"
+                "task never back to idle: state {state:?}"
             );
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -153,7 +153,7 @@ impl Daemon {
     fn finished(&self, count: usize) {
         self.ended(count);
         let failed = self.kinds("turn.failed");
-        assert!(failed.is_empty(), "tour en échec : {failed:?}");
+        assert!(failed.is_empty(), "turn failed: {failed:?}");
     }
 
     /// The task as the daemon shows it to a window (`subscribe`), `Null` when absent.
@@ -169,7 +169,7 @@ impl Daemon {
     fn reaches(&self, state: &str) {
         let deadline = Instant::now() + WAIT;
         while self.task()["state"] != state {
-            assert!(Instant::now() < deadline, "jamais à l’état {state}");
+            assert!(Instant::now() < deadline, "never in state {state}");
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -180,7 +180,7 @@ impl Daemon {
         self.input.0.lock().unwrap().take();
         let deadline = Instant::now() + WAIT;
         while self.child.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "termorcharnessd ne s’arrête pas");
+            assert!(Instant::now() < deadline, "termorcharnessd does not stop");
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -204,7 +204,7 @@ impl Setup {
     fn new() -> Option<Self> {
         backend_or_skip()?;
         let Some(python) = termorcharness_kernel::find_python() else {
-            skip("les faux moteurs sont des scripts Python 3, introuvables ici");
+            skip("the fake engines are Python 3 scripts, not found here");
             return None;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -237,7 +237,7 @@ impl Setup {
             format!(
                 "#!/bin/sh\n\
                  if [ \"$1\" != --version ] && [ -f '{root}/codex_broken' ]; then\n\
-                 echo 'codex en panne' >&2; exit 3\n\
+                 echo 'codex broken' >&2; exit 3\n\
                  fi\n\
                  exec '{python}' '{FAKE_CODEX}' FAKE_VERSION={version} FAKE_TURN=tool \
                  'FAKE_LOG={root}/codex.log' 'FAKE_PID={root}/codex.pid' \"$@\"\n",
@@ -325,7 +325,7 @@ fn executable(path: &Path, script: String) {
 }
 
 fn repository(dir: &Path) -> PathBuf {
-    let repo = dir.join("projet");
+    let repo = dir.join("project");
     std::fs::create_dir_all(&repo).unwrap();
     for args in [
         &["init", "-q", "-b", "main"][..],
@@ -377,7 +377,7 @@ fn on(engine: &str, consigne: &str) -> Value {
 /// The first turn, on `engine`, in a new daemon.
 fn first_turn(setup: &Setup, engine: &str) -> Daemon {
     let daemon = Daemon::start(setup);
-    let mut start = on(engine, "Écris hello.txt");
+    let mut start = on(engine, "Write hello.txt");
     for (key, value) in [
         ("repo", json!(setup.repo)),
         ("placement", json!("worktree")),
@@ -415,7 +415,7 @@ fn a_session_switches_engine_in_place_and_keeps_it_across_a_daemon_restart() {
 
     // To Claude Code: the answer comes once the new engine started and the message is in.
     assert_eq!(
-        daemon.call("harness_send", on("claude", "MARQUEUR-CLAUDE")),
+        daemon.call("harness_send", on("claude", "MARKER-CLAUDE")),
         Value::Null
     );
     daemon.finished(2);
@@ -435,7 +435,7 @@ fn a_session_switches_engine_in_place_and_keeps_it_across_a_daemon_restart() {
     assert_eq!(change["afterTurn"], 1);
     let recap = change["recap"].as_str().unwrap();
     assert!(
-        recap.contains("from Codex to you (Claude Code)") && recap.contains("Écris hello.txt"),
+        recap.contains("from Codex to you (Claude Code)") && recap.contains("Write hello.txt"),
         "{recap}"
     );
     assert!(recap.len() <= RECAP_MAX, "{}", recap.len());
@@ -444,25 +444,25 @@ fn a_session_switches_engine_in_place_and_keeps_it_across_a_daemon_restart() {
     assert_eq!(launches.len(), 1, "{launches:?}");
     let system = flag(&launches[0], "--append-system-prompt").unwrap();
     assert!(
-        system.contains(SWITCHED) && system.contains("Écris hello.txt"),
+        system.contains(SWITCHED) && system.contains("Write hello.txt"),
         "{system}"
     );
-    assert_eq!(setup.claude_prompts().last().unwrap(), "MARQUEUR-CLAUDE");
+    assert_eq!(setup.claude_prompts().last().unwrap(), "MARKER-CLAUDE");
 
     // Without `engine`: the same engine, no change, no new Codex thread.
-    daemon.call("harness_send", message("Troisième tour"));
+    daemon.call("harness_send", message("Third turn"));
     daemon.finished(3);
     assert_eq!(daemon.kinds("task.engine_changed").len(), 1);
     assert_eq!(setup.codex_threads().len(), 1);
     assert_eq!(setup.claude_launches().len(), 1);
-    assert_eq!(setup.claude_prompts().last().unwrap(), "Troisième tour");
+    assert_eq!(setup.claude_prompts().last().unwrap(), "Third turn");
     // Naming the session's own engine is an ordinary send too.
-    daemon.call("harness_send", on("claude", "Quatrième tour"));
+    daemon.call("harness_send", on("claude", "Fourth turn"));
     daemon.finished(4);
     assert_eq!(daemon.kinds("task.engine_changed").len(), 1);
 
     // Back to Codex, keyed: a replay of the same key runs nothing more.
-    let mut keyed = on("codex", "MARQUEUR-CODEX");
+    let mut keyed = on("codex", "MARKER-CODEX");
     keyed["idempotencyKey"] = json!("switch-back-1");
     daemon.call("harness_send", keyed.clone());
     daemon.finished(5);
@@ -474,7 +474,7 @@ fn a_session_switches_engine_in_place_and_keeps_it_across_a_daemon_restart() {
     assert_eq!(threads.len(), 2, "{threads:?}");
     assert!(
         threads[1].contains("from Claude Code to you (Codex)")
-            && threads[1].contains("MARQUEUR-CLAUDE"),
+            && threads[1].contains("MARKER-CLAUDE"),
         "{}",
         threads[1]
     );
@@ -490,7 +490,7 @@ fn a_session_switches_engine_in_place_and_keeps_it_across_a_daemon_restart() {
         .cloned()
         .unwrap_or_else(|| panic!("{listed}"));
     assert_eq!(row["engine"], "codex", "{row}");
-    let mut resume = message("Après le redémarrage");
+    let mut resume = message("After the restart");
     resume["permissionMode"] = json!("full");
     second.call("harness_resume", resume);
     second.finished(6);
@@ -511,18 +511,21 @@ fn a_switch_is_refused_during_a_turn_and_for_an_unknown_engine() {
     let daemon = first_turn(&setup, "claude");
     let deadline = Instant::now() + WAIT;
     while daemon.kinds("turn.started").is_empty() {
-        assert!(Instant::now() < deadline, "tour jamais commencé");
+        assert!(Instant::now() < deadline, "turn never started");
         std::thread::sleep(Duration::from_millis(100));
     }
     daemon.reaches("running");
     let busy = daemon
-        .try_call("harness_send", on("codex", "Trop tôt"))
+        .try_call("harness_send", on("codex", "Too early"))
         .unwrap_err();
-    assert!(busy.contains("travaille"), "{busy}");
+    assert!(busy.contains("working"), "{busy}");
     let unknown = daemon
-        .try_call("harness_send", on("inconnu", "Nulle part"))
+        .try_call("harness_send", on("unknown", "Nowhere"))
         .unwrap_err();
-    assert!(unknown.contains("moteur inconnu non branché"), "{unknown}");
+    assert!(
+        unknown.contains("engine unknown is not plugged"),
+        "{unknown}"
+    );
     assert!(daemon.kinds("task.engine_changed").is_empty());
     assert_eq!(daemon.kinds("turn.started").len(), 1);
     assert_eq!(daemon.task()["engine"], "claude");
@@ -540,13 +543,13 @@ fn a_switch_whose_engine_cannot_start_keeps_the_session_on_its_engine() {
     let daemon = first_turn(&setup, "claude");
     daemon.finished(1);
     setup.switch("codex_broken", true);
-    let mut keyed = on("codex", "Perdu ?");
+    let mut keyed = on("codex", "Lost?");
     keyed["idempotencyKey"] = json!("switch-broken-1");
     let failed = daemon.try_call("harness_send", keyed.clone()).unwrap_err();
     assert!(
-        failed.contains("Codex n’a pas pu démarrer")
-            && failed.contains("la session reste sur Claude Code")
-            && failed.contains("Ton message n’est pas parti"),
+        failed.contains("Codex could not start")
+            && failed.contains("the session stays on Claude Code")
+            && failed.contains("Your message was not sent"),
         "{failed}"
     );
     let task = daemon.task();
@@ -558,11 +561,11 @@ fn a_switch_whose_engine_cannot_start_keeps_the_session_on_its_engine() {
     assert_eq!(changes[1]["to"], "claude");
     assert_eq!(changes[1]["reverted"], true);
 
-    daemon.call("harness_send", message("Toujours Claude"));
+    daemon.call("harness_send", message("Still Claude"));
     daemon.finished(2);
     assert_eq!(daemon.kinds("turn.started").len(), 2);
     assert_eq!(setup.claude_launches().len(), 1, "the same Claude Code");
-    assert_eq!(setup.claude_prompts().last().unwrap(), "Toujours Claude");
+    assert_eq!(setup.claude_prompts().last().unwrap(), "Still Claude");
 
     // Repaired, the very request the failure refused (its key was never admitted) goes
     // through, once.
@@ -587,20 +590,20 @@ fn a_model_the_new_engine_refuses_refuses_the_switch() {
     let daemon = first_turn(&setup, "codex");
     daemon.finished(1);
     setup.switch("refuse_effort", true);
-    let mut high = on("claude", "Effort refusé");
+    let mut high = on("claude", "Effort refused");
     high["effort"] = json!("high");
     let refused = daemon.try_call("harness_send", high).unwrap_err();
     assert!(
-        refused.contains("Claude Code refuse le modèle ou l’effort choisi")
-            && refused.contains("la session reste sur Codex"),
+        refused.contains("Claude Code refuses the chosen model or effort")
+            && refused.contains("the session stays on Codex"),
         "{refused}"
     );
     assert_eq!(daemon.task()["engine"], "codex");
     assert_eq!(daemon.kinds("turn.started").len(), 1);
     assert!(daemon.kinds("task.model_selected").is_empty());
 
-    daemon.call("harness_send", on("claude", "Sans effort"));
+    daemon.call("harness_send", on("claude", "Without effort"));
     daemon.finished(2);
     assert_eq!(daemon.task()["engine"], "claude");
-    assert_eq!(setup.claude_prompts().last().unwrap(), "Sans effort");
+    assert_eq!(setup.claude_prompts().last().unwrap(), "Without effort");
 }

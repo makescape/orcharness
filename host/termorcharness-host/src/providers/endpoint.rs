@@ -55,20 +55,20 @@ pub(super) fn of(
         return match instance.endpoint {
             None => Ok(None),
             Some(_) => Err(
-                "instance déclarative : pas de point d’accès de termorcharness (endpoint), son adresse est baseUrl"
+                "declarative instance: no termorcharness endpoint (endpoint), its address is baseUrl"
                     .into(),
             ),
         };
     }
     if instance.base_url.is_some() {
         return Err(
-            "adresse d’API refusée : termorcharness n’envoie qu’aux adresses qu’il connaît".into(),
+            "API address refused: termorcharness only sends to the addresses it knows".into(),
         );
     }
     if instance.auth != AuthMethod::ApiKey {
         return match instance.endpoint {
             None => Ok(None),
-            Some(_) => Err("seule une instance « clé d’API » a un point d’accès".into()),
+            Some(_) => Err("only an \"API key\" instance has an endpoint".into()),
         };
     }
     let endpoints = engine.instances().endpoints;
@@ -76,7 +76,7 @@ pub(super) fn of(
         None => endpoints.first(),
         Some(wanted) => endpoints.iter().find(|api| api.endpoint == wanted),
     }
-    .ok_or_else(|| format!("{} n’atteint pas ce point d’accès", engine.name()))?;
+    .ok_or_else(|| format!("{} does not reach this endpoint", engine.name()))?;
     let keys: Vec<&str> = instance
         .environment
         .iter()
@@ -85,7 +85,7 @@ pub(super) fn of(
         .collect();
     if keys != [api.variable] {
         return Err(format!(
-            "la clé d’une instance {} se garde sous {}",
+            "the key of a {} instance is kept under {}",
             api.name, api.variable
         ));
     }
@@ -102,7 +102,7 @@ pub(super) fn find(
         None => endpoints.first(),
         Some(wanted) => endpoints.iter().find(|api| api.endpoint == wanted),
     }
-    .ok_or_else(|| format!("{} n’atteint pas ce point d’accès", engine.name()))
+    .ok_or_else(|| format!("{} does not reach this endpoint", engine.name()))
 }
 
 #[cfg(test)]
@@ -163,7 +163,7 @@ mod tests {
         // An address of the file's own: refused, whatever it says.
         let mut elsewhere = instance(Some(Endpoint::Openrouter), "OPENROUTER_API_KEY");
         elsewhere.base_url = Some(serde_json::json!("https://openrouter.ai.attacker.example"));
-        assert!(of(claude, &elsewhere).unwrap_err().contains("adresse"));
+        assert!(of(claude, &elsewhere).unwrap_err().contains("address"));
         // An endpoint termorcharness does not know does not even read.
         let unknown = serde_json::json!({
             "driver": "claude", "home": { "managed": "instances/x" }, "auth": "api-key",

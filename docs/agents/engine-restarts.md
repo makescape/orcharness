@@ -21,11 +21,9 @@ reports it.
 **When.** The host (`engine_restart.rs` in `termorcharness-host`, `LiveEngine`) checks `exited` before each turn, after trust and
 MCP servers, before the model, and after a failed turn. Death between turns: `task.engine_exited` (no turn), then restart.
 Death during a turn: the turn fails (`turn.failed`, raw engine error), then `task.engine_exited` with that turn number; the
-session error becomes "Codex s’est arrêté pendant le tour (code 3 · fin de flux · …). Le prochain message le relance, avec
-un résumé des tours précédents." (Codex stopped during the turn (code 3 · end of stream · …). The next message restarts it,
-with a summary of previous turns.) For an engine that keeps its sessions (below) it ends "Le prochain message le relance,
-dans sa conversation, ou avec un résumé des tours précédents s’il ne peut pas la reprendre." (The next message restarts
-it, in its conversation, or with a summary of previous turns if it cannot take it back.) The failed turn is never
+session error becomes "Codex stopped during the turn (code 3 · fin de flux · …). The next message starts it again,
+with a summary of the previous turns." For an engine that keeps its sessions (below) it ends "The next message starts it again,
+in its conversation, or with a summary of the previous turns if it cannot resume it." The failed turn is never
 replayed: the next user message restarts it. If stopped by termorcharness (cap, refusal), the turn's error remains its own.
 
 **Resume.** Since 01/12/2026 (parity gap 2) a restarted engine goes on in its own conversation when it keeps its
@@ -49,12 +47,9 @@ given to the engine (`recap`). The console's notice text ("reprise avec résumé
 
 **No loop.** `RestartBudget` (`engine_exit.rs`): at most 3 restarts in 5 minutes, like 3 kernel crashes in 5 minutes; a
 restart after a cap does not count (DEV-ESC-87). One attempt per message. A restart that fails (`task.engine_restart_failed`,
-with error) counts as a crash: "Codex n’a pas pu être relancé (…). Le prochain message réessaie, au plus 3 fois en 5 min."
-(Codex could not be restarted (…). The next message retries, at most 3 times in 5 min.) Beyond that,
-`task.engine_restart_refused` and "Codex a déjà été relancé 3 fois en 5 min : termorcharness ne le relance plus pour l’instant.
-Réessaie dans quelques minutes, ou choisis un autre moteur ou compte dans le sélecteur de modèle (reprise avec résumé)."
-(Codex has already been restarted 3 times in 5 min: termorcharness will not restart it for now. Try again in a few minutes, or
-choose another engine or account in the model picker (resume with summary).) A refused restart does not count: when the
+with error) counts as a crash: "Codex could not be restarted (…). The next message tries again, at most 3 times in 5 min." Beyond that,
+`task.engine_restart_refused` and "Codex was already restarted 3 times in 5 min: termorcharness does not restart it for now.
+Try again in a few minutes, or choose another engine or account in the model picker (resume with a summary)." A refused restart does not count: when the
 oldest one exits the window, the limit opens again. The session remains open and readable (`Idle` state, transcript,
 journal); changing engine or account closes and reopens the task, with a new budget, or switches the open session
 through `harness_send` with `engine`, which also starts a new budget ([engine-switch.md](engine-switch.md)).
@@ -314,7 +309,7 @@ the model under test refused alone and the turn fails as before. Tests:
 The host also sets the lifetime of Claude Code's prompt-cache writes (since 01/12/2026) from
 `TERMORCHARNESS_CLAUDE_CACHE_TTL` (`5m` or `1h`, read at each connection, `engines.rs`), as the CLI does from
 `--claude-cache-ttl`. Unset, Claude Code keeps its own choice (one hour on a subscription), as before; another value
-refuses the connection in French. It reaches Claude Code as `CLAUDE_CODE_PROMPT_CACHE_TTL` (test
+refuses the connection. It reaches Claude Code as `CLAUDE_CODE_PROMPT_CACHE_TTL` (test
 `the_claude_cache_ttl_of_the_machine_reaches_claude_code`). One hour pays each write 2 times the input price instead of
 1.25, and keeps the cache across a pause of up to an hour. No cache warming is done: nothing measured asks for it.
 

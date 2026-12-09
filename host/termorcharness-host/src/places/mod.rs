@@ -68,7 +68,7 @@ fn engine_id(id: &str) -> bool {
 fn check(limit: Option<usize>) -> Result<(), String> {
     match limit {
         Some(n) if !(MIN_LIMIT..=MAX_LIMIT).contains(&n) => Err(format!(
-            "une limite de places va de {MIN_LIMIT} à {MAX_LIMIT}, ou sans limite : pas {n}"
+            "a place limit goes from {MIN_LIMIT} to {MAX_LIMIT}, or no limit: not {n}"
         )),
         _ => Ok(()),
     }
@@ -89,13 +89,10 @@ pub(crate) fn read(data_dir: &Path) -> Limits {
     };
     for (engine, limit) in &parsed.limits {
         if !engine_id(engine) {
-            return unreadable(
-                &file,
-                &format!("{engine} n'est pas un identifiant de moteur"),
-            );
+            return unreadable(&file, &format!("{engine} is not an engine identifier"));
         }
         if let Err(reason) = check(Some(*limit)) {
-            return unreadable(&file, &format!("{engine} : {reason}"));
+            return unreadable(&file, &format!("{engine}: {reason}"));
         }
     }
     Limits {
@@ -108,7 +105,7 @@ fn unreadable(file: &Path, reason: &str) -> Limits {
     Limits {
         applied: BTreeMap::new(),
         error: Some(format!(
-            "{} illisible ({reason}) : aucune limite n'est appliquée",
+            "{} unreadable ({reason}): no limit is applied",
             file.display()
         )),
     }
@@ -213,7 +210,7 @@ impl HarnessHost {
                 let _ = std::fs::rename(&file, &aside);
             }
             write(&ready.data_dir, &next)
-                .map_err(|e| format!("limites non enregistrées dans {} : {e}", file.display()))?;
+                .map_err(|e| format!("limits not saved in {}: {e}", file.display()))?;
             ready
                 .harness
                 .set_engine_limit(engine, limit)
@@ -239,7 +236,7 @@ pub(crate) fn rpc(host: &HarnessHost, method: &str, params: Value) -> Result<Val
             let call: Call = serde_json::from_value(params).map_err(|e| e.to_string())?;
             host.set_engine_limit(EngineChoice::parse(&call.engine)?, call.limit)?
         }
-        other => return Err(format!("méthode inconnue : {other}")),
+        other => return Err(format!("unknown method: {other}")),
     };
     serde_json::to_value(view).map_err(|e| e.to_string())
 }

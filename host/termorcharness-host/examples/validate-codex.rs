@@ -2,7 +2,7 @@
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() != 2 {
-        return Err("usage: validate-codex <programme-codex> <dossier-de-données>".into());
+        return Err("usage: validate-codex <codex-program> <data-folder>".into());
     }
     termorcharness_host::compat::validation::runner::run(
         termorcharness_host::engines::EngineChoice::parse("codex")?,

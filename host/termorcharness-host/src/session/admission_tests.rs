@@ -206,7 +206,7 @@ fn keyed_send_is_admitted_once() {
     };
     assert!(send(turn(), &conflicting)
         .unwrap_err()
-        .contains("idempotence"));
+        .contains("idempotency"));
     assert_eq!(f.consume(Duration::from_secs(1)).unwrap(), "hello");
     assert!(f.consume(Duration::from_millis(50)).is_none());
     let queued: Vec<_> = f
@@ -240,7 +240,7 @@ fn a_new_keyed_send_during_a_turn_is_refused_without_admission() {
     send("first", &first).unwrap();
     assert_eq!(
         send("second", &identity()).unwrap_err(),
-        "la tâche travaille déjà"
+        "the task is already working"
     );
     send("first", &first).unwrap();
     let queued = f
@@ -286,7 +286,7 @@ fn keyed_rpc_send_retries_return_the_original_result_and_reject_conflicts() {
     conflict["consigne"] = json!("different");
     assert!(crate::rpc::dispatch(&host, "harness_send", conflict)
         .unwrap_err()
-        .contains("idempotence"));
+        .contains("idempotency"));
     let Command::Turn(turn, TurnSource::User, Some(admission)) =
         f.inbox.recv_timeout(Duration::from_secs(1)).unwrap()
     else {
@@ -450,7 +450,7 @@ fn keyed_rpc_admission_storage_failure_preserves_staged_attachments() {
         .unwrap()
         .unwrap_err();
     worker.join().unwrap();
-    assert!(!error.contains("idempotence"), "{error}");
+    assert!(!error.contains("idempotenc"), "{error}");
     connection.execute_batch("ROLLBACK").unwrap();
     let staged = data.join("runtime-context/c/queued-turns");
     let entries: Vec<_> = staged
@@ -490,7 +490,7 @@ fn a_cross_project_worker_resume_is_refused_before_anything_is_journaled() {
         "fast":null, "permissionMode":null, "idempotencyKey":"resume-far"
     });
     let error = crate::rpc::dispatch(&host, "harness_resume", request).unwrap_err();
-    assert!(error.contains("autre projet"), "{error}");
+    assert!(error.contains("another project"), "{error}");
     let kinds: Vec<_> = journal
         .task_events("desk-far")
         .unwrap()
@@ -556,7 +556,7 @@ fn keyed_rpc_resume_returns_the_saved_response_after_a_lost_ack_and_restart() {
     conflict["consigne"] = json!("different");
     assert!(crate::rpc::dispatch(&host, "harness_resume", conflict)
         .unwrap_err()
-        .contains("idempotence"));
+        .contains("idempotency"));
 }
 
 impl Drop for Fixture {
@@ -591,7 +591,10 @@ fn finished_commands_wake_an_idle_session() {
     // An unkeyed human turn is refused while the task runs.
     f.shared.end_turn(None);
     f.human("First").unwrap();
-    assert_eq!(f.human("Second").unwrap_err(), "la tâche travaille déjà");
+    assert_eq!(
+        f.human("Second").unwrap_err(),
+        "the task is already working"
+    );
     // Turned off by the session: a finished command no longer starts a turn.
     let _ = f.consume(Duration::from_millis(200));
     f.shared.end_turn(None);
@@ -604,7 +607,10 @@ fn finished_commands_wake_an_idle_session() {
 fn an_unkeyed_human_turn_is_refused_while_the_task_runs() {
     let f = Fixture::new();
     f.human("First").unwrap();
-    assert_eq!(f.human("Second").unwrap_err(), "la tâche travaille déjà");
+    assert_eq!(
+        f.human("Second").unwrap_err(),
+        "the task is already working"
+    );
 }
 
 #[test]
@@ -677,7 +683,7 @@ fn a_keyed_request_with_images_survives_a_crash_and_the_journal_keeps_no_base64(
     let url = crate::attachments::tests::png_url(64, 48);
     let data = url.split_once(',').unwrap().1.to_owned();
     let mut turn = Turn::mail();
-    turn.consigne = "Regarde".into();
+    turn.consigne = "Look".into();
     turn.images = crate::attachments::decode_images(vec![crate::attachments::ImageInput {
         name: Some("capture.png".into()),
         content: url,
@@ -748,7 +754,7 @@ fn a_keyed_request_with_images_survives_a_crash_and_the_journal_keeps_no_base64(
 fn recovery_deletes_the_staged_bytes_of_an_admission_it_declares_failed() {
     let f = Fixture::new();
     let mut turn = Turn::mail();
-    turn.consigne = "Regarde".into();
+    turn.consigne = "Look".into();
     turn.images = crate::attachments::decode_images(vec![crate::attachments::ImageInput {
         name: Some("capture.png".into()),
         content: crate::attachments::tests::png_url(64, 48),
@@ -1107,7 +1113,7 @@ fn recovery_rejects_corrupted_staged_attachment_without_running_it() {
     assert!(events.iter().any(|event| {
         event.kind == "turn.admission_failed"
             && event.payload["admissionId"] == id
-            && event.payload.to_string().contains("altérée")
+            && event.payload.to_string().contains("altered")
     }));
     assert!(!events.iter().any(|event| event.kind == "turn.started"));
     assert!(queue.recover("c").unwrap().is_empty());

@@ -52,9 +52,7 @@ impl HarnessHost {
             .harness
             .mark_revoked_system_tasks(id)
             .map_err(|error| {
-                format!(
-                    "Système révoqué et arrêt des sessions demandé. Journal incomplet : {error}"
-                )
+                format!("System revoked and sessions asked to stop. Journal incomplete: {error}")
             })?;
         Ok(view(entry))
     }
@@ -105,7 +103,7 @@ mod tests {
         }
         ready.harness.journal().close().unwrap();
         let error = host.revoke_system("mission").unwrap_err();
-        assert!(error.contains("Journal incomplet"), "{error}");
+        assert!(error.contains("Journal incomplete"), "{error}");
         assert!(host.inspect_system("mission").unwrap().revoked);
 
         let deadline = Instant::now() + Duration::from_secs(2);

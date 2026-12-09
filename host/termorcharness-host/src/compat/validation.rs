@@ -19,14 +19,11 @@ pub fn result(version: String) -> Result<Validation, String> {
 
 pub fn result_for(engine: &str, version: String) -> Result<Validation, String> {
     let driver = crate::engines::EngineChoice::parse(engine)?;
-    let contract = driver.contract().ok_or_else(|| {
-        format!(
-            "{} ne déclare pas de contrat de validation locale",
-            driver.name()
-        )
-    })?;
+    let contract = driver
+        .contract()
+        .ok_or_else(|| format!("{} declares no local validation contract", driver.name()))?;
     if super::semver::Version::parse_stable(&version).is_none() {
-        return Err("version stable du moteur attendue".into());
+        return Err("stable engine version expected".into());
     }
     Ok(Validation {
         engine: engine.into(),
@@ -49,7 +46,7 @@ pub fn save(data_dir: &Path, validation: Validation) -> Result<(), String> {
         .open(data_dir.join("compat-validations.lock"))
         .map_err(|e| e.to_string())?;
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err("une validation est en cours d’enregistrement : réessaie".into());
+            return Err("a validation is being saved: try again".into());
         }
         ValidationLock(lock)
     };
@@ -62,7 +59,7 @@ pub fn save(data_dir: &Path, validation: Validation) -> Result<(), String> {
     all.push(validation);
     let bytes = serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_BYTES {
-        return Err("trop de validations locales".into());
+        return Err("too many local validations".into());
     }
     let mut file = tempfile::NamedTempFile::new_in(data_dir).map_err(|e| e.to_string())?;
     termorcharness_platform::restrict_file(file.path()).map_err(|e| e.to_string())?;

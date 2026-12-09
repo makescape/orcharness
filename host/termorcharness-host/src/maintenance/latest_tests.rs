@@ -88,7 +88,7 @@ fn each_source_is_read_from_its_place() {
         (
             "/claude/latest",
             200,
-            "<html>pas une version</html>",
+            "<html>not a version</html>",
             Duration::ZERO,
         ),
         ("/opencode-ai/latest", 500, "{}", Duration::ZERO),
@@ -142,7 +142,7 @@ fn only_a_plain_version_is_accepted() {
     assert_eq!(semver("codex-cli 0.164.0"), Some((0, 164, 0)));
     assert_eq!(semver("2.1.319 (Claude Code)"), Some((2, 1, 319)));
     assert_eq!(semver("v1.19.5-beta"), Some((1, 19, 5)));
-    assert_eq!(semver("aucune"), None);
+    assert_eq!(semver("none"), None);
 }
 
 #[test]
@@ -174,7 +174,7 @@ fn brew_info_gives_the_formula_or_the_cask() {
         brew_latest(r#"{"casks":[{"version":"latest"}]}"#, true),
         None
     );
-    assert_eq!(brew_latest("pas du json", false), None);
+    assert_eq!(brew_latest("not json", false), None);
 }
 
 #[test]

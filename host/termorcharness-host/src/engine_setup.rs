@@ -28,7 +28,7 @@ impl HarnessHost {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
         if ready.installing.swap(true, Ordering::SeqCst) {
-            return Err("installation déjà en cours".into());
+            return Err("installation already running".into());
         }
         ready.install_cancelled.store(false, Ordering::SeqCst);
         let result = engine.install(&ready.data_dir, &ready.install_cancelled, &on_progress);
@@ -50,7 +50,7 @@ impl HarnessHost {
         };
         if let Err(busy) = self.refuse_removal_while_used(engine) {
             eprintln!(
-                "[termorcharness] anciennes copies de {} gardées : {busy}",
+                "[termorcharness] older copies of {} kept: {busy}",
                 engine.name()
             );
             return;
@@ -81,15 +81,15 @@ impl HarnessHost {
         let agent = engine.agent_setup()?;
         let script = AcpConfig::new(agent, &ready.data_dir)
             .login_script()
-            .map_err(|e| format!("script de connexion non écrit : {e}"))?;
+            .map_err(|e| format!("sign-in script not written: {e}"))?;
         let (terminal, error) = match open(&script.path) {
             Ok(terminal) => (terminal, None),
-            Err(e) => (None, Some(format!("terminal non ouvert : {e}"))),
+            Err(e) => (None, Some(format!("terminal not opened: {e}"))),
         };
         let path = script
             .path
             .to_str()
-            .ok_or("chemin du script de connexion non UTF-8")?
+            .ok_or("sign-in script path not UTF-8")?
             .to_owned();
         Ok(TerminalLogin {
             terminal,
@@ -145,13 +145,13 @@ mod tests {
         for engine in ["codex", "claude"] {
             let engine = EngineChoice::parse(engine).unwrap();
             let refused = host
-                .engine_login_terminal_with(engine, |_| panic!("aucun terminal"))
+                .engine_login_terminal_with(engine, |_| panic!("no terminal"))
                 .unwrap_err();
-            assert!(refused.contains("ne se règle pas"), "{refused}");
+            assert!(refused.contains("is not set up this way"), "{refused}");
             assert!(host.engine_sign_out(engine, "a", "b").is_err());
         }
         let claude = EngineChoice::parse("claude").unwrap();
         let refused = host.install_engine(claude, |_, _| {}).unwrap_err();
-        assert!(refused.contains("ne s’installe pas"), "{refused}");
+        assert!(refused.contains("is not installed from"), "{refused}");
     }
 }

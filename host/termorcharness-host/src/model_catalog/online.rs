@@ -28,7 +28,7 @@ fn refresh_with(
             match save(data_dir, source, &state.cached) {
                 Ok(()) => state.needs_save = false,
                 Err(error) => eprintln!(
-                    "[termorcharness] catalogue {} non enregistré : {error}",
+                    "[termorcharness] catalog {} not saved: {error}",
                     source.file()
                 ),
             }
@@ -45,7 +45,7 @@ fn refresh_with(
     // Persist the claim before requesting: relaunching offline cannot retry endlessly.
     if let Err(error) = save(data_dir, source, &cached) {
         eprintln!(
-            "[termorcharness] date de vérification {} non enregistrée : {error}",
+            "[termorcharness] check date of {} not saved: {error}",
             source.file()
         );
     }
@@ -64,17 +64,14 @@ fn refresh_with(
         }
         Ok(Fetched::Unchanged) => cached.error = None,
         Err(error) => {
-            eprintln!(
-                "[termorcharness] catalogue {} conservé : {error}",
-                source.file()
-            );
+            eprintln!("[termorcharness] catalog {} kept: {error}", source.file());
             cached.error = Some(error);
         }
     }
     let saved = save(data_dir, source, &cached);
     if let Err(error) = &saved {
         eprintln!(
-            "[termorcharness] catalogue {} non enregistré : {error}",
+            "[termorcharness] catalog {} not saved: {error}",
             source.file()
         );
     }
@@ -103,7 +100,7 @@ fn fetch(source: Source, etag: Option<&str>) -> Result<Fetched, String> {
         return if etag.is_some() {
             Ok(Fetched::Unchanged)
         } else {
-            Err("HTTP 304 sans ETag envoyé".into())
+            Err("HTTP 304 without a sent ETag".into())
         };
     }
     let response = response
@@ -120,11 +117,11 @@ fn fetch(source: Source, etag: Option<&str>) -> Result<Fetched, String> {
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_BYTES {
-        return Err("catalogue de plus de 32 Mio".into());
+        return Err("catalog over 32 MiB".into());
     }
     serde_json::from_slice(&bytes)
         .map(|document| Fetched::Document(document, etag))
-        .map_err(|e| format!("JSON illisible : {e}"))
+        .map_err(|e| format!("unreadable JSON: {e}"))
 }
 
 fn save(data_dir: &Path, source: Source, cached: &Cached) -> std::io::Result<()> {

@@ -44,8 +44,7 @@ pub const PROTOCOL: &str = "openai-chat";
 /// What `models` says to read the list from `GET <baseUrl>/models` with the key.
 pub const DISCOVER: &str = "discover";
 
-const OFF: &str =
-    "instance déclarative : le drapeau providers.declarative est coupé sur cette machine";
+const OFF: &str = "declarative instance: the flag providers.declarative is off on this machine";
 const MAX_URL: usize = 2048;
 const MAX_MODELS: usize = 256;
 const MAX_MODEL_ID: usize = 256;
@@ -66,7 +65,7 @@ pub(crate) fn flag_on(data_dir: &Path) -> Result<(), String> {
         Ok(flags) if flags.on(Flag::ProvidersDeclarative) => Ok(()),
         Ok(_) => Err(OFF.into()),
         Err(e) => Err(format!(
-            "instance déclarative : drapeaux illisibles ({e}), providers.declarative tenu pour coupé"
+            "declarative instance: flags unreadable ({e}), providers.declarative taken as off"
         )),
     }
 }
@@ -80,7 +79,7 @@ pub(crate) fn describe(data_dir: &Path, engines: &mut Value) -> Result<(), Strin
     let entry = serde_json::to_value(&*engines::DECLARATIVE).map_err(|e| e.to_string())?;
     engines
         .as_array_mut()
-        .ok_or("registre des moteurs illisible")?
+        .ok_or("engine registry unreadable")?
         .push(entry);
     Ok(())
 }
@@ -129,7 +128,7 @@ pub(crate) struct Declared {
 pub(super) fn check(instance: &Instance) -> Result<Declared, String> {
     if instance.endpoint.is_some() {
         return Err(
-            "instance déclarative : pas de point d’accès de termorcharness (endpoint), son adresse est baseUrl"
+            "declarative instance: no termorcharness endpoint (endpoint), its address is baseUrl"
                 .into(),
         );
     }
@@ -138,10 +137,14 @@ pub(super) fn check(instance: &Instance) -> Result<Declared, String> {
         Some(PROTOCOL) => {}
         Some(other) => {
             return Err(format!(
-                "instance déclarative : protocole {other:?} inconnu (seul {PROTOCOL:?} est pris en charge)"
+                "declarative instance: unknown protocol {other:?} (only {PROTOCOL:?} is supported)"
             ))
         }
-        None => return Err(format!("instance déclarative : protocole absent ({PROTOCOL:?})")),
+        None => {
+            return Err(format!(
+                "declarative instance: protocol missing ({PROTOCOL:?})"
+            ))
+        }
     }
     let models = models_of(instance.models.as_ref())?;
     let name = instance
@@ -149,7 +152,7 @@ pub(super) fn check(instance: &Instance) -> Result<Declared, String> {
         .as_deref()
         .map(str::trim)
         .filter(|label| !label.is_empty())
-        .unwrap_or("le point d’accès compatible OpenAI")
+        .unwrap_or("the OpenAI-compatible endpoint")
         .to_owned();
     Ok(Declared {
         name,
@@ -163,32 +166,32 @@ pub(super) fn check(instance: &Instance) -> Result<Declared, String> {
 /// or fragment. Anything else is refused, never rewritten into something that works.
 fn base_url(value: Option<&Value>) -> Result<String, String> {
     let text = match value {
-        None => return Err("instance déclarative : adresse absente (baseUrl)".into()),
+        None => return Err("declarative instance: address missing (baseUrl)".into()),
         Some(Value::String(text)) => text.as_str(),
-        Some(_) => return Err("instance déclarative : baseUrl n’est pas une adresse".into()),
+        Some(_) => return Err("declarative instance: baseUrl is not an address".into()),
     };
     if text.len() > MAX_URL || text.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("instance déclarative : baseUrl invalide".into());
+        return Err("declarative instance: invalid baseUrl".into());
     }
     let url = reqwest::Url::parse(text)
-        .map_err(|e| format!("instance déclarative : baseUrl illisible ({e})"))?;
+        .map_err(|e| format!("declarative instance: baseUrl unreadable ({e})"))?;
     if url.scheme() != "https" {
         return Err(format!(
-            "instance déclarative : baseUrl en {}:// refusée, termorcharness n’envoie une clé qu’en https://",
+            "declarative instance: baseUrl in {}:// refused, termorcharness only sends a key over https://",
             url.scheme()
         ));
     }
     if url.host_str().is_none_or(str::is_empty) {
-        return Err("instance déclarative : baseUrl sans hôte".into());
+        return Err("declarative instance: baseUrl without a host".into());
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(
-            "instance déclarative : baseUrl ne porte pas d’identifiants, la clé va dans le coffre"
+            "declarative instance: baseUrl carries no credentials, the key goes in the vault"
                 .into(),
         );
     }
     if url.query().is_some() || url.fragment().is_some() {
-        return Err("instance déclarative : baseUrl sans paramètres ni fragment".into());
+        return Err("declarative instance: baseUrl without query or fragment".into());
     }
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
@@ -196,44 +199,36 @@ fn base_url(value: Option<&Value>) -> Result<String, String> {
 fn model_id(value: Option<&Value>) -> Result<String, String> {
     let id = value
         .and_then(Value::as_str)
-        .ok_or("modèle sans identifiant (id)")?;
+        .ok_or("model without an identifier (id)")?;
     if id.is_empty()
         || id.len() > MAX_MODEL_ID
         || id.chars().any(|c| c.is_whitespace() || c.is_control())
     {
-        return Err(format!("identifiant de modèle invalide : {id:?}"));
+        return Err(format!("invalid model identifier: {id:?}"));
     }
     Ok(id.to_owned())
 }
 
 fn models_of(value: Option<&Value>) -> Result<Models, String> {
-    let fail = |reason: String| format!("instance déclarative : {reason}");
+    let fail = |reason: String| format!("declarative instance: {reason}");
     let list = match value {
-        None => {
-            return Err(fail(format!(
-                "modèles absents (une liste, ou {DISCOVER:?})"
-            )))
-        }
+        None => return Err(fail(format!("models missing (a list, or {DISCOVER:?})"))),
         Some(Value::String(word)) if word == DISCOVER => return Ok(Models::Discover),
         Some(Value::Array(list)) => list,
-        Some(_) => {
-            return Err(fail(format!(
-                "models est une liste de modèles, ou {DISCOVER:?}"
-            )))
-        }
+        Some(_) => return Err(fail(format!("models is a list of models, or {DISCOVER:?}"))),
     };
     if list.is_empty() || list.len() > MAX_MODELS {
-        return Err(fail(format!("de 1 à {MAX_MODELS} modèles déclarés")));
+        return Err(fail(format!("1 to {MAX_MODELS} declared models")));
     }
     let mut models: Vec<DeclaredModel> = Vec::new();
     for entry in list {
         let fields = entry
             .as_object()
-            .ok_or_else(|| fail("un modèle est un objet".into()))?;
+            .ok_or_else(|| fail("a model is an object".into()))?;
         if let Some(unknown) = fields.keys().find(|key| {
             !["id", "name", "contextTokens", "maxOutputTokens", "images"].contains(&key.as_str())
         }) {
-            return Err(fail(format!("champ de modèle inconnu : {unknown:?}")));
+            return Err(fail(format!("unknown model field: {unknown:?}")));
         }
         let id = model_id(fields.get("id")).map_err(fail)?;
         let positive = |key: &str| -> Result<Option<u64>, String> {
@@ -243,7 +238,7 @@ fn models_of(value: Option<&Value>) -> Result<Models, String> {
                     .as_u64()
                     .filter(|n| *n > 0)
                     .map(Some)
-                    .ok_or_else(|| fail(format!("{key} de {id} : un entier positif"))),
+                    .ok_or_else(|| fail(format!("{key} of {id}: a positive integer"))),
             }
         };
         let name = match fields.get("name") {
@@ -255,12 +250,12 @@ fn models_of(value: Option<&Value>) -> Result<Models, String> {
             {
                 Some(name.trim().to_owned())
             }
-            Some(_) => return Err(fail(format!("nom du modèle {id} invalide"))),
+            Some(_) => return Err(fail(format!("invalid name of model {id}"))),
         };
         let images = match fields.get("images") {
             None => false,
             Some(Value::Bool(images)) => *images,
-            Some(_) => return Err(fail(format!("images de {id} : true ou false"))),
+            Some(_) => return Err(fail(format!("images of {id}: true or false"))),
         };
         let model = DeclaredModel {
             name,
@@ -270,7 +265,7 @@ fn models_of(value: Option<&Value>) -> Result<Models, String> {
             id,
         };
         if models.iter().any(|known| known.id == model.id) {
-            return Err(fail(format!("modèle {} déclaré deux fois", model.id)));
+            return Err(fail(format!("model {} declared twice", model.id)));
         }
         models.push(model);
     }
@@ -302,32 +297,32 @@ fn discover(
         .connect_timeout(DISCOVERY_TIMEOUT)
         .timeout(DISCOVERY_TIMEOUT)
         .build()
-        .map_err(|_| "client HTTPS indisponible".to_owned())?;
+        .map_err(|_| "HTTPS client unavailable".to_owned())?;
     let response = client
         .get(url)
         .bearer_auth(key.expose())
         .send()
-        .map_err(|_| format!("{name} injoignable ou délai de réponse dépassé"))?;
+        .map_err(|_| format!("{name} unreachable or answer timed out"))?;
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(format!("clé refusée par {name} (HTTP {})", status.as_u16()));
+        return Err(format!("key refused by {name} (HTTP {})", status.as_u16()));
     }
     if !status.is_success() {
-        return Err(format!("{name} a répondu HTTP {}", status.as_u16()));
+        return Err(format!("{name} answered HTTP {}", status.as_u16()));
     }
     let mut bytes = Vec::new();
     response
         .take(MAX_DISCOVERY_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| format!("liste de modèles de {name} interrompue"))?;
+        .map_err(|_| format!("model list of {name} interrupted"))?;
     if bytes.len() as u64 > MAX_DISCOVERY_BYTES {
-        return Err(format!("liste de modèles de {name} trop longue"));
+        return Err(format!("model list of {name} too long"));
     }
-    let answer: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| format!("liste de modèles de {name} illisible"))?;
+    let answer: Value =
+        serde_json::from_slice(&bytes).map_err(|_| format!("model list of {name} unreadable"))?;
     let data = answer["data"]
         .as_array()
-        .ok_or_else(|| format!("liste de modèles de {name} sans data"))?;
+        .ok_or_else(|| format!("model list of {name} without data"))?;
     let mut models: Vec<DeclaredModel> = Vec::new();
     for entry in data {
         // An entry without a usable id is left out, never guessed.
@@ -349,14 +344,14 @@ fn discover(
         }
     }
     if models.is_empty() {
-        return Err(format!("{name} ne liste aucun modèle"));
+        return Err(format!("{name} lists no model"));
     }
     Ok(models)
 }
 
 fn info(declared: &Declared, model: &DeclaredModel) -> ModelInfo {
     let description = match model.context {
-        Some(tokens) => format!("Via {} · contexte {} k", declared.name, tokens / 1000),
+        Some(tokens) => format!("Via {} · context {} k", declared.name, tokens / 1000),
         None => format!("Via {}", declared.name),
     };
     ModelInfo {
@@ -404,18 +399,18 @@ fn bound(identity: &EngineIdentity, data_dir: &Path) -> Result<(Declared, Secret
     super::launch::require_ready(data_dir, engine, &id, &entry)?;
     let home = entry.home.managed_dir(data_dir)?;
     if identity.home.is_none() || identity.home != home {
-        return Err(format!("instance {id} : son dossier ne correspond pas"));
+        return Err(format!("instance {id}: its folder does not match"));
     }
     if identity.endpoint.is_some() || identity.secret_env.names() != [KEY_VAR] {
         return Err(format!(
-            "instance {id} : une connexion avec sa propre clé ({KEY_VAR}) est demandée"
+            "instance {id}: a connection with its own key ({KEY_VAR}) is required"
         ));
     }
     let key = identity
         .secret_env
         .values()
         .next()
-        .ok_or_else(|| format!("instance {id} : clé absente"))?
+        .ok_or_else(|| format!("instance {id}: key missing"))?
         .clone();
     Ok((check(&entry)?, key))
 }
@@ -435,7 +430,7 @@ pub(crate) fn models(identity: &EngineIdentity, data_dir: &Path) -> Result<Vec<M
 pub(crate) fn connect(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
     if !at.flags.on(Flag::ProvidersDeclarative) {
         return Err(format!(
-            "{OFF} pour ce harness (activé depuis son ouverture ? relance termorcharness)"
+            "{OFF} for this harness (turned on since it opened? restart termorcharness)"
         ));
     }
     let (declared, key) = bound(at.identity, at.data_dir)?;

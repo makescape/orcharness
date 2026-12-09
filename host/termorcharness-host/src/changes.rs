@@ -25,18 +25,18 @@ fn apply_recovery(repo: &Path, event: &termorcharness_store::journal::Event) -> 
     let (state, reason, action) = match observed {
         Some((_, true)) => (
             "after",
-            "Les fichiers correspondent au résultat attendu de l’application interrompue.",
-            "Demander à nouveau l’application pour enregistrer son reçu.",
+            "The files match the expected result of the interrupted apply.",
+            "Ask for the apply again to record its receipt.",
         ),
         Some((true, false)) => (
             "before",
-            "Les fichiers correspondent à l’état précédant l’application interrompue.",
-            "Demander à nouveau l’application pour réconcilier et poursuivre.",
+            "The files match the state before the interrupted apply.",
+            "Ask for the apply again to reconcile and go on.",
         ),
         _ => (
             "uncertain",
-            "Le résultat de l’application interrompue ne peut pas être déterminé.",
-            "Vérifier les fichiers du projet et résoudre les divergences avant de réessayer.",
+            "The result of the interrupted apply cannot be determined.",
+            "Check the project files and resolve the differences before trying again.",
         ),
     };
     ApplyRecovery {
@@ -162,7 +162,7 @@ pub fn task_changes(journal: &Journal, task_id: &str) -> Result<Changes, String>
         created.payload[key]
             .as_str()
             .map(str::to_owned)
-            .ok_or_else(|| format!("task.created sans {key}"))
+            .ok_or_else(|| format!("task.created without {key}"))
     };
     let (repo, reference) = (field("repo")?, field("checkpointRef")?);
     field("base")?;
@@ -175,7 +175,7 @@ pub fn task_changes(journal: &Journal, task_id: &str) -> Result<Changes, String>
         Err(reason) => Some(ApplyRecovery {
             state: "uncertain".into(),
             reason: reason.into(),
-            action: "Vérifier le journal avant toute nouvelle application.".into(),
+            action: "Check the journal before any new apply.".into(),
             checkpoint: events
                 .iter()
                 .rev()
@@ -361,7 +361,7 @@ Binary files /dev/null and b/logo.png differ
         assert_eq!(starting.state, ChangesState::Starting);
         assert!(starting.files.is_empty() && starting.checkpoint.is_none());
 
-        let gone = dir.path().join("supprime");
+        let gone = dir.path().join("deleted");
         journal
             .append(
                 "desk-gone",
@@ -539,7 +539,7 @@ Binary files /dev/null and b/logo.png differ
             ChangesState::Starting
         );
 
-        let gone = serde_json::json!({ "repo": repo.join("parti"), "base": base, "checkpointRef": "refs/termorcharness/checkpoints/desk-g" });
+        let gone = serde_json::json!({ "repo": repo.join("gone"), "base": base, "checkpointRef": "refs/termorcharness/checkpoints/desk-g" });
         journal
             .append("desk-g", None, "task.created", gone)
             .unwrap();

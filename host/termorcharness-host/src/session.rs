@@ -509,11 +509,11 @@ impl Session {
                         "session.start_failed",
                         serde_json::json!({}),
                     ) {
-                        eprintln!("[termorcharness] échec de démarrage non journalisé : {error}");
+                        eprintln!("[termorcharness] start failure not journaled: {error}");
                     }
                 }
             })
-            .map_err(|e| format!("tâche non démarrée : {e}"))?;
+            .map_err(|e| format!("task not started: {e}"))?;
         Ok(Self {
             commands,
             shared,
@@ -535,9 +535,9 @@ impl Session {
         system_id: Option<String>,
         prepared: Option<Prepared>,
     ) -> Result<Self, String> {
-        let prepared = prepared.ok_or("session sans premier message")?;
+        let prepared = prepared.ok_or("session without a first message")?;
         if spec.origin != Origin::New {
-            return Err("seule une nouvelle tâche se prépare d’avance".into());
+            return Err("only a new task is prepared in advance".into());
         }
         shared
             .admission
@@ -563,7 +563,7 @@ impl Session {
                         "session.start_failed",
                         serde_json::json!({}),
                     ) {
-                        eprintln!("[termorcharness] échec de démarrage non journalisé : {error}");
+                        eprintln!("[termorcharness] start failure not journaled: {error}");
                     }
                 }
                 // Over without ever being used: nothing of it is kept.
@@ -571,7 +571,7 @@ impl Session {
                     unused();
                 }
             })
-            .map_err(|e| format!("tâche non démarrée : {e}"))?;
+            .map_err(|e| format!("task not started: {e}"))?;
         Ok(Self {
             commands,
             shared,
@@ -680,19 +680,19 @@ impl Session {
     ) -> Result<bool, String> {
         let mut view = self.shared.view();
         if let Some(identity) = identity {
-            let queue = self.queue.as_ref().ok_or("file durable indisponible")?;
+            let queue = self.queue.as_ref().ok_or("durable queue unavailable")?;
             if queue.lookup(&view.task_id, identity)?.is_some() {
                 return Ok(false);
             }
         }
         if admission.closing || matches!(view.state, TaskState::Failed | TaskState::Closed) {
-            return Err("la tâche est terminée".into());
+            return Err("the task is over".into());
         }
         if admission.between_turns {
             return if mail {
                 Ok(false)
             } else {
-                Err("une opération est en cours entre les tours".into())
+                Err("an operation is running between turns".into())
             };
         }
         if mail {
@@ -700,11 +700,11 @@ impl Session {
                 return Ok(false);
             }
         } else if view.state != TaskState::Idle {
-            return Err("la tâche travaille déjà".into());
+            return Err("the task is already working".into());
         }
         let id = match identity.filter(|_| !mail) {
             Some(identity) => {
-                let queue = self.queue.as_ref().ok_or("file durable indisponible")?;
+                let queue = self.queue.as_ref().ok_or("durable queue unavailable")?;
                 let (id, created) = queue.accept_keyed(&view.task_id, &turn, identity, None)?;
                 if !created {
                     return Ok(false);
@@ -728,7 +728,7 @@ impl Session {
         };
         self.commands
             .send(Command::Turn(turn, source, id))
-            .map_err(|_| "la tâche est terminée".to_string())?;
+            .map_err(|_| "the task is over".to_string())?;
         admission.queued += 1;
         admission.mail_queued |= mail;
         view.state = TaskState::Running;
@@ -840,7 +840,7 @@ impl Session {
         let (answer, answered) = mpsc::channel();
         self.commands
             .send(Command::Restore(checkpoint.to_owned(), answer))
-            .map_err(|_| "la tâche est terminée".to_string())?;
+            .map_err(|_| "the task is over".to_string())?;
         Ok(answered)
     }
 
@@ -899,7 +899,7 @@ impl Session {
     ) -> Result<Receiver<Result<termorcharness_core::harness::UserShellResult, String>>, String>
     {
         if self.shared.view().isolation != engines::Isolation::Kernel {
-            return Err("cette session ne donne pas accès au kernel de la tâche".into());
+            return Err("this session gives no access to the task's kernel".into());
         }
         self.between_turns(|answer| Command::UserShell(command, answer))
     }
@@ -914,21 +914,21 @@ impl Session {
     ) -> Result<Receiver<Result<(), String>>, String> {
         let mut admission = self.admission();
         if admission.closing || admission.prepared {
-            return Err("la session n’est pas ouverte".into());
+            return Err("the session is not open".into());
         }
         let state = self.shared.view().state;
         if matches!(state, TaskState::Failed | TaskState::Closed) {
-            return Err("la tâche est terminée".into());
+            return Err("the task is over".into());
         }
         if state != TaskState::Idle || admission.between_turns {
             return Err(
-                "l’agent travaille encore : attends la fin du tour pour changer de moteur".into(),
+                "the agent is still working: wait for the end of the turn to switch engines".into(),
             );
         }
         let (answer, answered) = mpsc::channel();
         self.commands
             .send(Command::SwitchEngine(Box::new(switch), answer))
-            .map_err(|_| "la tâche est terminée".to_string())?;
+            .map_err(|_| "the task is over".to_string())?;
         admission.between_turns = true;
         Ok(answered)
     }
@@ -955,15 +955,15 @@ impl Session {
     ) -> Result<Receiver<Result<T, String>>, String> {
         let mut admission = self.admission();
         if admission.closing || admission.prepared {
-            return Err("la session n’est pas ouverte".into());
+            return Err("the session is not open".into());
         }
         if self.shared.view().state != TaskState::Idle || admission.between_turns {
-            return Err("l’agent travaille encore : attends la fin du tour".into());
+            return Err("the agent is still working: wait for the end of the turn".into());
         }
         let (answer, answered) = mpsc::channel();
         self.commands
             .send(command(answer))
-            .map_err(|_| "la tâche est terminée".to_string())?;
+            .map_err(|_| "the task is over".to_string())?;
         admission.between_turns = true;
         Ok(answered)
     }
@@ -974,7 +974,7 @@ impl Session {
         let (answer, answered) = mpsc::channel();
         self.commands
             .send(Command::Rebase(with_conflicts, answer))
-            .map_err(|_| "la tâche est terminée".to_string())?;
+            .map_err(|_| "the task is over".to_string())?;
         Ok(answered)
     }
 
@@ -998,7 +998,7 @@ impl Session {
         if let Some(thread) = self.thread.take() {
             thread
                 .join()
-                .map_err(|_| format!("session {} : arrêt en échec", self.view().task_id))?;
+                .map_err(|_| format!("session {}: stop failed", self.view().task_id))?;
         }
         Ok(true)
     }
@@ -1031,11 +1031,11 @@ fn guarded(shared: &Shared, work: impl FnOnce()) {
         .downcast_ref::<&str>()
         .map(|s| (*s).to_owned())
         .or_else(|| panic.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "cause inconnue".into());
-    eprintln!("[termorcharness] tâche arrêtée par une erreur interne : {reason}");
+        .unwrap_or_else(|| "unknown cause".into());
+    eprintln!("[termorcharness] task stopped by an internal error: {reason}");
     shared.set(
         TaskState::Failed,
-        Some(format!("erreur interne de la tâche : {reason}")),
+        Some(format!("internal error of the task: {reason}")),
     );
 }
 
@@ -1105,7 +1105,7 @@ fn run(
                 worker_notes = Some(worker.notes);
                 Ok((worker.task, None))
             }
-            None => return shared.set(TaskState::Failed, Some("travailleur sans tâche".into())),
+            None => return shared.set(TaskState::Failed, Some("worker without a task".into())),
         },
     };
     let (mut task, recap) = match opened {
@@ -1242,7 +1242,7 @@ fn run(
         if let Some(choice) = &warm.model {
             if let Err(error) = engine.prepare_model(choice) {
                 eprintln!(
-                    "[termorcharness] modèle de {} non appliqué d’avance : {error}",
+                    "[termorcharness] model of {} not applied in advance: {error}",
                     task.id
                 );
             }
@@ -1255,7 +1255,7 @@ fn run(
                 .journal()
                 .append(&task.id, None, "session.prepared", serde_json::json!({}))
         {
-            eprintln!("[termorcharness] préparation non journalisée : {error}");
+            eprintln!("[termorcharness] preparation not journaled: {error}");
         }
         shared.prepared_ready();
         warm.unused_after
@@ -1269,7 +1269,7 @@ fn run(
     if spec.origin == Origin::Reopen {
         // Never spends by itself when a session is opened again: the user resumes it.
         if let Err(error) = harness.goal_reopened(&task.id) {
-            eprintln!("[termorcharness] objectif de {} : {error}", task.id);
+            eprintln!("[termorcharness] goal of {}: {error}", task.id);
         }
     }
     loop {
@@ -1363,7 +1363,7 @@ fn run(
                         .edit_turn(&mut task, redo)
                         .map_err(|e| e.to_string())
                 } else {
-                    Err("le moteur n’a pas confirmé l’arrêt de ses outils".into())
+                    Err("the engine did not confirm that its tools stopped".into())
                 };
                 if edited.is_ok() {
                     engine.end_conversation();
@@ -1386,7 +1386,7 @@ fn run(
                         .user_shell(&mut task, &command)
                         .map_err(|error| error.to_string())
                 } else {
-                    Err("le moteur n’a pas confirmé l’arrêt de ses outils".into())
+                    Err("the engine did not confirm that its tools stopped".into())
                 };
                 shared
                     .admission
@@ -1457,7 +1457,7 @@ fn run(
                         false => Ok(()),
                     });
                 if let Err(error) = restarted {
-                    eprintln!("[termorcharness] serveurs MCP de {} : {error}", task.id);
+                    eprintln!("[termorcharness] MCP servers of {}: {error}", task.id);
                 }
                 continue;
             }
@@ -1526,7 +1526,7 @@ fn run(
         if let (Ok(false), Some(id)) = (&run, admission_id.as_deref()) {
             // Settled without a turn: never replayed from the durable queue.
             if let Err(error) =
-                harness.fail_queued_turn(&task.id, id, "commande /goal appliquée sans tour")
+                harness.fail_queued_turn(&task.id, id, "/goal command applied without a turn")
             {
                 admission_error = Some(error.to_string());
                 break;
@@ -1569,7 +1569,7 @@ fn run(
         // otherwise ask for the same turn again, failing at the same place.
         if let Some(error) = &error {
             if let Err(journal) = harness.goal_turn_unstarted(&mut task, error) {
-                eprintln!("[termorcharness] objectif de {} : {journal}", task.id);
+                eprintln!("[termorcharness] goal of {}: {journal}", task.id);
             }
         }
         shared.end_turn(error);
@@ -1619,8 +1619,7 @@ fn switch_engine(
     }
     if engine.has_workers() {
         return Err(
-            "cette session a des travailleurs : ferme-la, puis reprends-la sur l’autre moteur"
-                .into(),
+            "this session has workers: close it, then resume it on the other engine".into(),
         );
     }
     if [from, to]
@@ -1628,8 +1627,8 @@ fn switch_engine(
         .any(|e| e.isolation() == engines::Isolation::Native)
     {
         return Err(format!(
-            "le changement de moteur en cours de session ne prend pas en charge un agent natif \
-             ({} → {}) : ferme la session, puis reprends-la sur l’autre moteur",
+            "switching engines during a session does not support a native agent \
+             ({} → {}): close the session, then resume it on the other engine",
             from.name(),
             to.name()
         ));
@@ -1684,7 +1683,7 @@ fn switch_engine(
                         to,
                     ))),
                     Err(error) => eprintln!(
-                        "[termorcharness] sous-agents de {} non rebranchés : {error}",
+                        "[termorcharness] subagents of {} not reconnected: {error}",
                         task.id
                     ),
                 }
@@ -1700,7 +1699,7 @@ fn switch_engine(
     };
     if let Err(back) = attach(task, from.id()) {
         eprintln!(
-            "[termorcharness] {} : configuration de {} non rétablie : {back}",
+            "[termorcharness] {}: configuration of {} not restored: {back}",
             task.id,
             from.name()
         );
@@ -1714,17 +1713,17 @@ fn switch_engine(
         Some(serde_json::json!({ "inSession": true, "reverted": true, "error": error })),
     );
     let kept = match reverted {
-        Ok(_) => format!("la session reste sur {}", from.name()),
+        Ok(_) => format!("the session stays on {}", from.name()),
         Err(journal) => format!(
-            "la session reste sur {}, mais le journal n’a pas pu le noter ({journal}) : il \
-             nomme encore {}",
+            "the session stays on {}, but the journal could not record it ({journal}): it \
+             still names {}",
             from.name(),
             to.name()
         ),
     };
     Err(format!(
-        "{} n’a pas pu démarrer ({error}) : {kept}. Ton message n’est pas parti ; renvoie-le, \
-         ou choisis un autre moteur.",
+        "{} could not start ({error}): {kept}. Your message was not sent; send it again, \
+         or choose another engine.",
         to.name()
     ))
 }
@@ -1821,7 +1820,7 @@ fn goal_step(
             *wait = Some(delay.map(|delay| std::time::Instant::now() + delay));
         }
         Ok(termorcharness_core::harness::GoalStep::Idle) => *wait = None,
-        Err(error) => eprintln!("[termorcharness] objectif de {} : {error}", task.id),
+        Err(error) => eprintln!("[termorcharness] goal of {}: {error}", task.id),
     }
 }
 
@@ -1843,10 +1842,10 @@ mod tests {
         session.shared.view().isolation = engines::Isolation::Native;
         // What the turn loop and the engine read of a stop: the probe.
         let raised = || control.stop_probe().check().is_err();
-        assert!(!session.stop_admitted_turn("arrêté"));
+        assert!(!session.stop_admitted_turn("stopped"));
         assert!(!raised());
         session.shared.view().isolation = engines::Isolation::Kernel;
-        assert!(session.stop_admitted_turn("arrêté"));
+        assert!(session.stop_admitted_turn("stopped"));
         assert!(raised());
         // The stop of this turn alone is not the stop for good that blocks admissions.
         assert!(!control.blocks_admission());
@@ -1921,7 +1920,7 @@ mod tests {
         .unwrap();
         let mut task = harness.create_task(&repo, "desk-img", "HEAD").unwrap();
         // Stopped before it began: the turn fails before its engine is given the message.
-        task.turn_control().stop("arrêté");
+        task.turn_control().stop("stopped");
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mut engine = Recording(Arc::clone(&calls));
         let image =
@@ -1933,7 +1932,7 @@ mod tests {
             &mut engine,
             Turn {
                 images: vec![image],
-                consigne: "Regarde".into(),
+                consigne: "Look".into(),
                 ..Turn::mail()
             },
             None,
@@ -2056,8 +2055,8 @@ mod tests {
                 coordinator_id: None,
                 coordinator_repo: None,
             };
-            session.stop_turn("la session qui a lancé ce travailleur a été arrêtée");
-            let _ = harness.run_turn(&mut task, "Écris", &mut write("written.txt"));
+            session.stop_turn("the session that started this worker was stopped");
+            let _ = harness.run_turn(&mut task, "Write", &mut write("written.txt"));
             let written = task.worktree.path.join("written.txt").exists();
             assert_eq!(written, !early, "{id}");
             harness.close_task(task).unwrap();
@@ -2120,13 +2119,13 @@ mod prepared_tests {
     fn the_first_message_claims_a_prepared_session_once() {
         let (session, inbox) = session(TaskState::Idle);
         assert!(session.unclaimed());
-        let view = session.first_turn(turn("premier")).unwrap();
+        let view = session.first_turn(turn("first")).unwrap();
         assert_eq!(view.state, TaskState::Running);
         assert!(!session.unclaimed());
         // Queued like the first turn of a new task: no mail, no durable admission.
         match inbox.try_recv() {
             Ok(Command::Turn(queued, TurnSource::User, None)) => {
-                assert_eq!(queued.consigne, "premier")
+                assert_eq!(queued.consigne, "first")
             }
             _ => panic!("the first turn is queued for the thread"),
         }
@@ -2139,7 +2138,7 @@ mod prepared_tests {
     #[test]
     fn a_first_message_that_comes_during_the_set_up_waits_for_it() {
         let (session, inbox) = session(TaskState::Starting);
-        let view = session.first_turn(turn("tôt")).unwrap();
+        let view = session.first_turn(turn("early")).unwrap();
         assert_eq!(view.state, TaskState::Starting, "as a task started cold");
         assert!(matches!(inbox.try_recv(), Ok(Command::Turn(..))));
         // The thread, set up, finds the turn queued: it does not say the task waits.

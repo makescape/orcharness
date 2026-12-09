@@ -134,7 +134,7 @@ impl Book {
         mode: PermissionMode,
         model: Option<ModelChoice>,
     ) -> Result<(), String> {
-        let said = |e: std::io::Error| format!("session non préparée : {e}");
+        let said = |e: std::io::Error| format!("session not prepared: {e}");
         std::fs::create_dir_all(&self.dir).map_err(said)?;
         std::fs::write(self.dir.join(task_id), b"").map_err(said)?;
         self.entries().insert(
@@ -155,7 +155,7 @@ impl Book {
         match std::fs::remove_file(self.dir.join(task_id)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 // `sweep` never removes a task that had a turn, whatever its marker says.
-                eprintln!("[termorcharness] marqueur de préparation de {task_id} non retiré : {e}");
+                eprintln!("[termorcharness] preparation marker of {task_id} not removed: {e}");
             }
             _ => {}
         }
@@ -211,7 +211,7 @@ pub(crate) fn sweep(harness: &Harness, data_dir: &Path, book: &Book) {
             Ok(()) => book.forget(&task_id),
             // Kept marked, and so tried again at the next opening.
             Err(error) => {
-                eprintln!("[termorcharness] tâche préparée {task_id} non retirée : {error}")
+                eprintln!("[termorcharness] prepared task {task_id} not removed: {error}")
             }
         }
     }
@@ -319,7 +319,7 @@ impl Reaper {
                 break;
             }
             if Instant::now() >= deadline {
-                return Err("la session préparée démarre encore : réessaie dans un instant".into());
+                return Err("the prepared session is still starting: try again in a moment".into());
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -494,7 +494,7 @@ mod tests {
             }
             // A marker that failed to go when the first message came.
             let journal = ready.harness.journal();
-            let said = json!({ "consigne": "bonjour" });
+            let said = json!({ "consigne": "hello" });
             journal
                 .append("desk-used", Some(1), "turn.started", said)
                 .unwrap();
@@ -561,7 +561,7 @@ mod tests {
                 .add(task, print("codex"), PermissionMode::Ask, None)
                 .unwrap();
         }
-        let said = json!({ "consigne": "bonjour" });
+        let said = json!({ "consigne": "hello" });
         let journal = ready.harness.journal();
         journal
             .append("desk-claimed", Some(1), "turn.started", said)
@@ -609,13 +609,13 @@ mod tests {
             change(&mut params);
             crate::rpc::dispatch(&host, "harness_prepare", params).unwrap_err()
         };
-        assert!(call(|p| p["taskId"] = json!("x")).contains("identifiant de tâche invalide"));
-        assert!(call(|p| p["permissionMode"] = json!("root")).contains("paramètres invalides"));
-        assert!(call(|p| p["placement"] = json!("ailleurs")).contains("paramètres invalides"));
-        assert!(call(|p| p["runtime"] = json!({ "nope": true })).contains("paramètres invalides"));
-        assert!(call(|p| p["model"] = json!("--flag")).contains("invalide"));
-        let unknown = call(|p| p["engine"] = json!("aucun"));
-        assert!(!unknown.contains("méthode inconnue"), "{unknown}");
+        assert!(call(|p| p["taskId"] = json!("x")).contains("invalid task id"));
+        assert!(call(|p| p["permissionMode"] = json!("root")).contains("invalid parameters"));
+        assert!(call(|p| p["placement"] = json!("elsewhere")).contains("invalid parameters"));
+        assert!(call(|p| p["runtime"] = json!({ "nope": true })).contains("invalid parameters"));
+        assert!(call(|p| p["model"] = json!("--flag")).contains("invalid"));
+        let unknown = call(|p| p["engine"] = json!("none"));
+        assert!(!unknown.contains("unknown method"), "{unknown}");
         assert_eq!(events(&host, "desk-prepare-1"), 0);
         assert!(!host.ready_ref().unwrap().prepared.any());
 

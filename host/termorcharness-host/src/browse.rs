@@ -18,9 +18,9 @@ fn expand(partial: &str, home: Option<&Path>) -> Result<String, String> {
         _ => partial
             .strip_prefix('~')
             .filter(|rest| rest.starts_with('/'))
-            .ok_or("Saisis un chemin absolu, ou qui commence par ~.")?,
+            .ok_or("Type an absolute path, or one that starts with ~.")?,
     };
-    let home = home.ok_or("Le dossier du compte est inconnu : saisis un chemin absolu.")?;
+    let home = home.ok_or("The account's home folder is unknown: type an absolute path.")?;
     Ok(format!(
         "{}{tail}",
         home.display().to_string().trim_end_matches('/')
@@ -31,7 +31,7 @@ fn expand(partial: &str, home: Option<&Path>) -> Result<String, String> {
 pub fn browse(partial: &str, home: Option<&Path>) -> Result<Browse, String> {
     let partial = partial.trim();
     if partial.len() > MAX_PARTIAL {
-        return Err("Ce chemin est trop long.".into());
+        return Err("This path is too long.".into());
     }
     let expanded = expand(partial, home)?;
     let cut = expanded.rfind('/').map_or(0, |at| at + 1);
@@ -48,7 +48,7 @@ pub fn browse(partial: &str, home: Option<&Path>) -> Result<Browse, String> {
                 entries: vec![],
             })
         }
-        Err(error) => return Err(format!("{parent} ne se lit pas : {error}")),
+        Err(error) => return Err(format!("{parent} cannot be read: {error}")),
     };
 
     let wanted = prefix.to_lowercase();
@@ -93,11 +93,7 @@ mod tests {
         ] {
             fs::create_dir_all(root.path().join(dir)).unwrap();
         }
-        fs::write(
-            root.path().join("Code/termorcharness.txt"),
-            "pas un dossier",
-        )
-        .unwrap();
+        fs::write(root.path().join("Code/termorcharness.txt"), "not a folder").unwrap();
         root
     }
 
@@ -154,11 +150,11 @@ mod tests {
     #[test]
     fn a_missing_folder_is_empty_and_a_relative_path_is_refused() {
         let root = tree();
-        let listing = browse("~/nulle-part/", Some(root.path())).unwrap();
+        let listing = browse("~/nowhere/", Some(root.path())).unwrap();
         assert!(listing.entries.is_empty());
-        assert!(posix(Path::new(&listing.parent)).ends_with("nulle-part"));
+        assert!(posix(Path::new(&listing.parent)).ends_with("nowhere"));
         assert!(browse("code/termorcharness", Some(root.path())).is_err());
-        assert!(browse("~autre/code", Some(root.path())).is_err());
+        assert!(browse("~other/code", Some(root.path())).is_err());
         assert!(browse("~/", None).is_err());
         assert!(browse(&"/a".repeat(300), None).is_err());
     }

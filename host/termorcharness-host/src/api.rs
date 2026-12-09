@@ -44,7 +44,7 @@ pub struct StatusView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goal_protocol: Option<u32>,
     /// `harness_prepare`: a session set up before its first message. Absent from an
-    /// older host, which answers that call « méthode inconnue ».
+    /// older host, which answers that call "unknown method".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prepare_protocol: Option<u32>,
     /// `harness_send` with `engine`: the open session switches engine between two turns
@@ -94,14 +94,14 @@ pub fn task_id(value: &str) -> Result<String, String> {
     if valid {
         Ok(value.to_string())
     } else {
-        Err(format!("identifiant de tâche invalide : {value:?}"))
+        Err(format!("invalid task id: {value:?}"))
     }
 }
 
 /// A path found in the text of a model: only its form is checked here.
 pub fn file_path(value: &str) -> Result<String, String> {
     if value.is_empty() || value.len() > 4096 || value.contains('\0') {
-        return Err("chemin de fichier invalide".into());
+        return Err("invalid file path".into());
     }
     Ok(value.to_string())
 }
@@ -110,7 +110,7 @@ pub fn file_path(value: &str) -> Result<String, String> {
 /// checked here, `explorer` keeps it inside that folder.
 pub fn dir_path(value: &str) -> Result<String, String> {
     if value.len() > 4096 || value.contains('\0') {
-        return Err("chemin de dossier invalide".into());
+        return Err("invalid folder path".into());
     }
     Ok(value.to_string())
 }
@@ -122,7 +122,7 @@ pub fn checkpoint(value: &str) -> Result<String, String> {
     if valid {
         Ok(value.to_string())
     } else {
-        Err(format!("checkpoint invalide : {value:?}"))
+        Err(format!("invalid checkpoint: {value:?}"))
     }
 }
 
@@ -130,10 +130,10 @@ pub use termorcharness_rpc::session::ForkView;
 
 fn consigne(value: String) -> Result<String, String> {
     if value.trim().is_empty() {
-        return Err("la consigne est vide".into());
+        return Err("the prompt is empty".into());
     }
     if value.len() > MAX_CONSIGNE {
-        return Err(format!("la consigne dépasse {} Kio", MAX_CONSIGNE / 1024));
+        return Err(format!("the prompt is over {} KiB", MAX_CONSIGNE / 1024));
     }
     Ok(value)
 }
@@ -188,7 +188,7 @@ pub(crate) fn model_choice(
         match valid {
             true => Ok(()),
             false => Err(format!(
-                "{field} : nom invalide (lettres, chiffres et ._:-[]/ seulement, 80 caractères au plus)"
+                "{field}: invalid name (letters, digits and ._:-[]/ only, 80 characters at most)"
             )),
         }
     };
@@ -208,12 +208,12 @@ pub(crate) fn model_choice(
 pub fn folder(value: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(value);
     if !path.is_absolute() {
-        return Err(format!("le dossier doit être un chemin absolu : {value}"));
+        return Err(format!("the folder must be an absolute path: {value}"));
     }
-    let path = termorcharness_platform::canonicalize(&path)
-        .map_err(|e| format!("dossier {value} : {e}"))?;
+    let path =
+        termorcharness_platform::canonicalize(&path).map_err(|e| format!("folder {value}: {e}"))?;
     if !path.is_dir() {
-        return Err(format!("{} n'est pas un dossier", path.display()));
+        return Err(format!("{} is not a folder", path.display()));
     }
     Ok(path)
 }
@@ -222,7 +222,7 @@ pub fn folder(value: &str) -> Result<PathBuf, String> {
 pub fn project_path(value: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(value);
     if value.len() > 4096 || value.contains('\0') || !path.is_absolute() {
-        return Err(format!("chemin de projet invalide : {value:?}"));
+        return Err(format!("invalid project path: {value:?}"));
     }
     Ok(path)
 }
@@ -231,7 +231,7 @@ pub fn project_path(value: &str) -> Result<PathBuf, String> {
 pub fn digests(values: Vec<String>) -> Result<Vec<String>, String> {
     let valid = |d: &String| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit());
     if values.is_empty() || values.len() > 1024 || !values.iter().all(valid) {
-        return Err("empreintes de déclarations invalides".into());
+        return Err("invalid declaration digests".into());
     }
     Ok(values)
 }
@@ -239,10 +239,10 @@ pub fn digests(values: Vec<String>) -> Result<Vec<String>, String> {
 pub fn answer(decision: &str, scope: &str, note: Option<&str>) -> Result<Answer, String> {
     let decision = match (decision, note) {
         ("allow", None) => Decision::Allow,
-        ("allow", Some(_)) => return Err("une note accompagne uniquement un refus".into()),
+        ("allow", Some(_)) => return Err("a note only goes with a refusal".into()),
         ("deny", Some(note)) => {
             if note.trim().is_empty() || note.chars().take(2001).count() > 2000 {
-                return Err("la note doit contenir de 1 à 2 000 caractères".into());
+                return Err("the note must hold 1 to 2,000 characters".into());
             }
             Decision::Deny {
                 reason: format!("The user refused this request and wrote:\n{note}"),
@@ -251,9 +251,9 @@ pub fn answer(decision: &str, scope: &str, note: Option<&str>) -> Result<Answer,
         ("deny", None) => Decision::Deny {
             reason: "the user refused this request".into(),
         },
-        _ => return Err("décision inconnue".into()),
+        _ => return Err("unknown decision".into()),
     };
-    let scope = Scope::parse(scope).ok_or("portée inconnue")?;
+    let scope = Scope::parse(scope).ok_or("unknown scope")?;
     Ok(Answer { decision, scope })
 }
 
@@ -343,12 +343,12 @@ mod tests {
     fn empty_or_huge_consignes_are_refused() {
         assert!(consigne("  \n".into()).is_err());
         assert!(consigne("x".repeat(MAX_CONSIGNE + 1)).is_err());
-        assert_eq!(consigne("Bonjour".into()).unwrap(), "Bonjour");
+        assert_eq!(consigne("Hello".into()).unwrap(), "Hello");
     }
 
     #[test]
     fn a_denial_note_is_bounded_and_attributed_to_the_user() {
-        let note = "Préférer une lecture seule";
+        let note = "Prefer a read-only access";
         let result = answer("deny", "once", Some(note)).unwrap();
         assert_eq!(
             result.decision,

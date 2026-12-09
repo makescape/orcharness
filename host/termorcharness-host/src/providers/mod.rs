@@ -243,7 +243,7 @@ fn views(data_dir: &Path, book: &Book) -> Vec<InstanceView> {
         let reason = match &instance {
             Err(e) => e.clone(),
             Ok(i) => format!(
-                "moteur « {} » inconnu de cette version de termorcharness",
+                "engine \"{}\" unknown to this version of termorcharness",
                 i.driver
             ),
         };
@@ -338,13 +338,13 @@ fn availability(
     let spec = engine.instances();
     if !spec.auth.contains(&instance.auth) {
         return Availability::Unavailable(format!(
-            "{} ne prend pas cette méthode de connexion en charge",
+            "{} does not support this connection method",
             engine.name()
         ));
     }
     if instance.home == Home::Borrowed && !spec.borrowed_login {
         return Availability::Unavailable(format!(
-            "{} n’emprunte pas le login de son CLI",
+            "{} does not borrow the login of its CLI",
             engine.name()
         ));
     }
@@ -360,10 +360,7 @@ fn availability(
         // The default home is made by its first sign-in; any other by its creation. A
         // declarative instance is written by hand and keeps nothing in its home.
         Ok(Some(dir)) if !default && !declarative && !dir.is_dir() => {
-            return Availability::Unavailable(format!(
-                "dossier de l’instance absent : {}",
-                dir.display()
-            ))
+            return Availability::Unavailable(format!("instance folder missing: {}", dir.display()))
         }
         Ok(_) => {}
     }

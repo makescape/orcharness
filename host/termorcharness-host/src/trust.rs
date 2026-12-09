@@ -23,7 +23,7 @@ impl HarnessHost {
     /// Forget the decision and stop sessions that were using the project's authority.
     pub fn distrust_project(&self, project: &Path) -> Result<bool, String> {
         if !project.is_absolute() {
-            return Err("chemin de projet relatif".into());
+            return Err("relative project path".into());
         }
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
@@ -32,7 +32,7 @@ impl HarnessHost {
         // The trust file may already be gone if journaling failed. Stop in that
         // case too: an error must not leave work running with uncertain authority.
         if !matches!(removed, Ok(false)) {
-            let reason = "La confiance du projet a été révoquée.";
+            let reason = "The project's trust was revoked.";
             let mut linked: std::collections::HashSet<_> = sessions
                 .iter()
                 .filter(|(_, session)| {

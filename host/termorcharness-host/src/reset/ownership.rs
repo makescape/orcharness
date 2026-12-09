@@ -88,7 +88,7 @@ fn inspect(data: &Path) -> Result<Vec<std::ffi::OsString>, String> {
     unknown.sort();
     if !unknown.is_empty() {
         return Err(format!(
-            "réinitialisation refusée : entrées non gérées par termorcharness : {}",
+            "reset refused: entries not managed by termorcharness: {}",
             unknown.join(", ")
         ));
     }
@@ -118,7 +118,7 @@ pub(crate) fn opening(data: &Path) -> Result<(), String> {
         // Never a reason to refuse the opening: without its marker the directory only
         // cannot be reset. Another opening that claimed it first is as good.
         if let Err(error) = claim(data) {
-            eprintln!("[termorcharness] marqueur de propriété non enregistré, réinitialisation indisponible : {error}");
+            eprintln!("[termorcharness] ownership marker not saved, reset unavailable: {error}");
         }
     }
     Ok(())
@@ -141,13 +141,13 @@ fn claim(data: &Path) -> Result<(), String> {
 /// entry must be one termorcharness writes (unrelated files may have appeared since opening).
 pub(super) fn verify(data: &Path) -> Result<(), String> {
     if fs::exists(&data.join(".git"))? {
-        return Err("réinitialisation refusée : ce dossier de données est un dépôt git".into());
+        return Err("reset refused: this data folder is a git repository".into());
     }
     inspect(data)?;
     let path = data.join(MARKER);
     let meta = std::fs::symlink_metadata(&path).map_err(|e| {
         format!(
-            "propriété termorcharness non confirmée ({}): {e}",
+            "termorcharness ownership not confirmed ({}): {e}",
             path.display()
         )
     })?;
@@ -156,9 +156,7 @@ pub(super) fn verify(data: &Path) -> Result<(), String> {
         || meta.len() != CONTENT.len() as u64
         || std::fs::read(path).map_err(|e| e.to_string())? != CONTENT
     {
-        return Err(
-            "marqueur de propriété termorcharness invalide : aucun dossier supprimé".into(),
-        );
+        return Err("invalid termorcharness ownership marker: no folder deleted".into());
     }
     Ok(())
 }

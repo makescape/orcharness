@@ -41,7 +41,7 @@ engine. A client checks the field before naming an engine, and otherwise falls b
 
 **`harness_resume`.** It already took `engine`; the field is now optional. Absent, the task reopens on the engine its
 journal names last (`Harness::task_engine`: the last `task.engine_changed`, else the last engine that signed an event);
-a task no engine ran yet is refused ("aucun moteur n’a encore tourné pour cette tâche : nomme `engine`"). Named
+a task no engine ran yet is refused ("no engine has run for this task yet: name `engine`"). Named
 otherwise than the journal's engine, it is the existing switch by reopening (new kernel, reopen recap). A task still
 open is refused by `harness_resume` as before: an open session switches through `harness_send`.
 
@@ -51,16 +51,16 @@ Each refusal admits nothing: the client keeps its message.
 
 | Case | Where | Message |
 | --- | --- | --- |
-| Unknown engine | `engine_named`, before anything | `moteur … non branché au harness (…)` |
-| Instance unknown, removed, disabled, of another engine, signed out | `bind_instance` | the instance's own reason (`instance … indisponible : …`, `l’instance … a été retirée`, …) |
+| Unknown engine | `engine_named`, before anything | `engine … is not plugged into the harness (…)` |
+| Instance unknown, removed, disabled, of another engine, signed out | `bind_instance` | the instance's own reason (`instance … unavailable: …`, `instance … was removed`, …) |
 | Program of that engine being updated | `refuse_during_update` | the update's refusal |
-| Session not open here, prepared and unclaimed, closed | `send_on` | as for a send (`tâche … inconnue dans cette fenêtre de l'app`, …) |
-| A turn runs, or another operation between turns | `Session::switch_engine` | `l’agent travaille encore : attends la fin du tour pour changer de moteur` |
-| A card or a question waits for the user | `send_on` | `une demande attend ta réponse dans cette session : réponds-y avant de changer de moteur` |
+| Session not open here, prepared and unclaimed, closed | `send_on` | as for a send (`task … unknown in this app window`, …) |
+| A turn runs, or another operation between turns | `Session::switch_engine` | `the agent is still working: wait for the end of the turn to switch engines` |
+| A card or a question waits for the user | `send_on` | `a request is waiting for your answer in this session: answer it before switching engines` |
 | Task held (deletion, restore, apply, …) | `hold` | that hold's refusal; a switch holds the task too (`Hold::EngineSwitch`) |
-| Session with workers on (dev mode `workers`) | session thread | `cette session a des travailleurs : ferme-la, puis reprends-la sur l’autre moteur` |
-| A native agent on either side (`Isolation::Native`) | session thread | `le changement de moteur en cours de session ne prend pas en charge un agent natif …` |
-| New engine does not start, or refuses the model | session thread | `<Nouveau> n’a pas pu démarrer (…) : la session reste sur <Ancien>. Ton message n’est pas parti ; renvoie-le, ou choisis un autre moteur.` |
+| Session with workers on (dev mode `workers`) | session thread | `this session has workers: close it, then resume it on the other engine` |
+| A native agent on either side (`Isolation::Native`) | session thread | `switching engines during a session does not support a native agent …` |
+| New engine does not start, or refuses the model | session thread | `<New> could not start (…): the session stays on <Old>. Your message was not sent; send it again, or choose another engine.` |
 
 ### What happens
 

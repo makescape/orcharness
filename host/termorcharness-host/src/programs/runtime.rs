@@ -17,15 +17,15 @@ fn engine_folder(data_dir: &Path, engine: &str) -> Result<Option<PathBuf>, Strin
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
     if !valid {
-        return Err(format!("moteur invalide : {engine}"));
+        return Err(format!("invalid engine: {engine}"));
     }
     for path in [data_dir.join("runtime"), root(data_dir, engine)] {
         match std::fs::symlink_metadata(&path) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("{} illisible : {e}", path.display())),
+            Err(e) => return Err(format!("{} unreadable: {e}", path.display())),
             Ok(meta) if !meta.file_type().is_dir() => {
                 return Err(format!(
-                    "{} n’est pas un dossier de termorcharness : rien n’est effacé",
+                    "{} is not a termorcharness folder: nothing is erased",
                     path.display()
                 ))
             }
@@ -42,7 +42,7 @@ pub fn remove(data_dir: &Path, engine: &str) -> Result<bool, String> {
     };
     std::fs::remove_dir_all(&folder)
         .map(|()| true)
-        .map_err(|e| format!("{} non effacé : {e}", folder.display()))
+        .map_err(|e| format!("{} not erased: {e}", folder.display()))
 }
 
 /// Once `keep` (a program of a copy) is installed: every other entry of the engine's
@@ -61,7 +61,7 @@ pub fn prune(data_dir: &Path, engine: &str, keep: &Path) -> Vec<String> {
         Some(Component::Normal(name)) => name.to_owned(),
         _ => {
             return vec![format!(
-                "{} n’est pas une copie de {}",
+                "{} is not a copy of {}",
                 keep.display(),
                 folder.display()
             )]
@@ -69,7 +69,7 @@ pub fn prune(data_dir: &Path, engine: &str, keep: &Path) -> Vec<String> {
     };
     let entries = match std::fs::read_dir(&folder) {
         Ok(entries) => entries,
-        Err(e) => return vec![format!("{} illisible : {e}", folder.display())],
+        Err(e) => return vec![format!("{} unreadable: {e}", folder.display())],
     };
     let mut failed = Vec::new();
     for entry in entries.flatten() {
@@ -84,7 +84,7 @@ pub fn prune(data_dir: &Path, engine: &str, keep: &Path) -> Vec<String> {
             Err(e) => Err(e),
         };
         if let Err(e) = removed {
-            failed.push(format!("{} non effacé : {e}", path.display()));
+            failed.push(format!("{} not erased: {e}", path.display()));
         }
     }
     failed

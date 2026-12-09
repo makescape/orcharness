@@ -63,8 +63,8 @@ mod tests {
             json!({ "id": 1, "result": true })
         );
         assert_eq!(
-            serde_json::to_value(Response::of(2, Err("non".into()))).unwrap(),
-            json!({ "id": 2, "error": "non" })
+            serde_json::to_value(Response::of(2, Err("no".into()))).unwrap(),
+            json!({ "id": 2, "error": "no" })
         );
     }
 

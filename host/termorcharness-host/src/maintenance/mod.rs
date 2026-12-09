@@ -137,30 +137,30 @@ fn owner_of(engine: EngineChoice, program: Option<&Path>, data_dir: &Path) -> Ow
 fn refusal(engine: EngineChoice, owner: &Owner) -> String {
     let name = name_of(engine);
     match owner {
-        Owner::Missing => format!("{name} n’est pas installé sur cette machine"),
+        Owner::Missing => format!("{name} is not installed on this machine"),
         Owner::Termorcharness { .. } => {
-            format!("la copie de {name} installée par termorcharness suit la version de termorcharness : elle ne se met pas à jour ici")
+            format!("the copy of {name} installed by termorcharness follows the version of termorcharness: it is not updated here")
         }
         Owner::Manual {
             via: Some(ManualVia::Mise),
             ..
-        } => format!("{name} est géré par mise : mets-le à jour avec mise"),
+        } => format!("{name} is managed by mise: update it with mise"),
         Owner::Manual {
             via: Some(ManualVia::Winget),
             ..
-        } => format!("{name} a été installé par WinGet : mets-le à jour avec WinGet"),
+        } => format!("{name} was installed by WinGet: update it with WinGet"),
         Owner::Manual {
             via: Some(ManualVia::Chocolatey),
             ..
         } => format!(
-            "{name} a été installé par Chocolatey : lance choco upgrade claude-code dans un terminal administrateur"
+            "{name} was installed by Chocolatey: run choco upgrade claude-code in an administrator terminal"
         ),
         Owner::Manual { path, via: None } => format!(
-            "rien ne dit qui a installé {path} : mets {name} à jour avec l’outil qui l’a installé"
+            "nothing says who installed {path}: update {name} with the tool that installed it"
         ),
         other => match manual_command(other, Os::current(), None) {
-            Some(command) => format!("termorcharness ne lance pas cette mise à jour : lance {command} dans un terminal"),
-            None => format!("{name} ne se met pas à jour depuis termorcharness"),
+            Some(command) => format!("termorcharness does not run this update: run {command} in a terminal"),
+            None => format!("{name} is not updated from termorcharness"),
         },
     }
 }
@@ -260,7 +260,7 @@ impl HarnessHost {
                     job.run(timeout);
                 },
             )
-            .map_err(|e| format!("mise à jour non lancée : {e}"))
+            .map_err(|e| format!("update not started: {e}"))
     }
 
     /// The machine's program of `engine`, as the program choice saw it.
@@ -272,7 +272,7 @@ impl HarnessHost {
             .transpose()?
             .flatten()
             .map(|program| program.path)
-            .ok_or_else(|| format!("{} n’est pas installé sur cette machine", name_of(engine)))
+            .ok_or_else(|| format!("{} is not installed on this machine", name_of(engine)))
     }
 
     /// Updates `program` of `engine` and waits for it; `confirmed` as in
@@ -315,7 +315,7 @@ impl HarnessHost {
                 .count();
             if working > 0 {
                 return Err(format!(
-                    "{working} session(s) de {} travaille(nt) sur cette machine : attends la fin de leur tour",
+                    "{working} session(s) of {} working on this machine: wait for the end of their turn",
                     name_of(engine)
                 ));
             }
@@ -339,7 +339,7 @@ impl HarnessHost {
         // Weighed again now, as the view did: the user saw what termorcharness runs afterwards.
         if target.confirm && !confirmed {
             return Err(target.note.unwrap_or_else(|| {
-                "cette mise à jour change le programme qu’termorcharness fait tourner : confirme-la".into()
+                "this update changes the program termorcharness runs: confirm it".into()
             }));
         }
         // A pinned version runs the same tool; never the latest in its place, unsaid.
@@ -412,7 +412,7 @@ fn target_of(
         })
         .map(|compatibility| {
             format!(
-                "la dernière version publiée ne marche pas avec cette version de termorcharness : {}",
+                "the latest published version does not work with this version of termorcharness: {}",
                 compatibility.message.unwrap_or_default()
             )
         });
@@ -455,10 +455,7 @@ pub(crate) fn refuse_during(updates: &Updates, engine: &str) -> Result<(), Strin
         .map(|engine| engine.runtime().id())
         .unwrap_or(engine);
     match updates.updating(runtime) {
-        true => Err(
-            "le programme de ce moteur est en cours de mise à jour : réessaie dans un instant"
-                .into(),
-        ),
+        true => Err("the program of this engine is being updated: try again in a moment".into()),
         false => Ok(()),
     }
 }
@@ -480,7 +477,7 @@ pub(crate) fn rpc(host: &HarnessHost, method: &str, params: Value) -> Result<Val
             serde_json::to_value(host.start_engine_update(engine, call.confirmed)?)
                 .map_err(|e| e.to_string())
         }
-        other => Err(format!("méthode inconnue : {other}")),
+        other => Err(format!("unknown method: {other}")),
     }
 }
 
