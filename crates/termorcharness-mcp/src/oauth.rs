@@ -318,7 +318,7 @@ pub(crate) fn loopback(host: &str) -> bool {
 /// `text` as a URL of the flow: `https://`, or `http://` on a loopback host. The reason
 /// never quotes the URL.
 fn secure(text: &str, what: &str) -> Result<url::Url, Fail> {
-    let url = url::Url::parse(text).map_err(|_| Fail::Failed(format!("{what} : URL invalide")))?;
+    let url = url::Url::parse(text).map_err(|_| Fail::Failed(format!("{what}: invalid URL")))?;
     let host = url.host_str().unwrap_or_default();
     let fine = match url.scheme() {
         "https" => true,
@@ -327,7 +327,7 @@ fn secure(text: &str, what: &str) -> Result<url::Url, Fail> {
     };
     if !fine || !url.username().is_empty() || url.password().is_some() {
         return Err(Fail::Failed(format!(
-            "{what} : https:// exigé (http:// seulement en boucle locale)"
+            "{what}: https:// required (http:// only on loopback)"
         )));
     }
     Ok(url)
@@ -376,7 +376,7 @@ fn fetch(
 }
 
 /// Why an OAuth request failed without an HTTP status to show.
-const UNREADABLE: &str = "serveur OAuth injoignable ou réponse HTTP illisible";
+const UNREADABLE: &str = "OAuth server unreachable or HTTP answer unreadable";
 
 fn get_json(url: &url::Url, tls: &Tls, wait: Wait) -> Result<(u16, Option<Value>), Fail> {
     let headers = vec![("Accept".to_owned(), "application/json".to_owned())];
@@ -458,7 +458,7 @@ fn same_issuer(a: &str, b: &str) -> bool {
 /// RFC 8414 then OpenID Connect discovery for `issuer`, its `issuer` checked against it
 /// (RFC 8414 §3.3; a trailing slash forgiven, as OpenCode does).
 fn authorization_metadata(issuer: &str, tls: &Tls, wait: Wait) -> Result<Metadata, Fail> {
-    let base = secure(issuer, "serveur d'autorisation")?;
+    let base = secure(issuer, "authorization server")?;
     let path = base.path().trim_end_matches('/').to_owned();
     let origin = base.origin().ascii_serialization();
     let candidates = match path.is_empty() {
@@ -473,31 +473,31 @@ fn authorization_metadata(issuer: &str, tls: &Tls, wait: Wait) -> Result<Metadat
         ],
     };
     for candidate in candidates {
-        let url = secure(&candidate, "métadonnées OAuth")?;
+        let url = secure(&candidate, "OAuth metadata")?;
         let (status, body) = get_json(&url, tls, wait)?;
         if !(200..300).contains(&status) {
             if status < 500 || status == 502 {
                 continue;
             }
             return Err(Fail::Failed(format!(
-                "métadonnées du serveur d'autorisation : HTTP {status}"
+                "authorization server metadata: HTTP {status}"
             )));
         }
         let metadata: Metadata = body
             .and_then(|body| serde_json::from_value(body).ok())
             .ok_or_else(|| {
-                Fail::Failed("métadonnées du serveur d'autorisation illisibles".into())
+                Fail::Failed("authorization server metadata unreadable".into())
             })?;
         if !same_issuer(&metadata.issuer, issuer) {
             return Err(Fail::IssuerChanged(
-                "métadonnées refusées : leur issuer n'est pas le serveur d'autorisation annoncé"
+                "metadata refused: their issuer is not the announced authorization server"
                     .into(),
             ));
         }
         return Ok(metadata);
     }
     Err(Fail::Failed(
-        "métadonnées du serveur d'autorisation introuvables (RFC 8414, OpenID Connect)".into(),
+        "authorization server metadata not found (RFC 8414, OpenID Connect)".into(),
     ))
 }
 
@@ -520,7 +520,7 @@ fn protected_resource(
         ],
     };
     for candidate in candidates {
-        let url = secure(&candidate, "métadonnées de la ressource")?;
+        let url = secure(&candidate, "resource metadata")?;
         let (status, body) = get_json(&url, tls, wait)?;
         if (200..300).contains(&status) {
             return Ok(body.and_then(|body| serde_json::from_value(body).ok()));
@@ -549,18 +549,18 @@ fn discover(
     tls: &Tls,
     wait: Wait,
 ) -> Result<Discovered, Fail> {
-    let server = secure(server_url, "serveur MCP (découverte OAuth)")?;
+    let server = secure(server_url, "MCP server (OAuth discovery)")?;
     if let Some(configured) = configured {
         let url = secure(configured, "auth_server_metadata_url")?;
         let (status, body) = get_json(&url, tls, wait)?;
         if !(200..300).contains(&status) {
             return Err(Fail::Failed(format!(
-                "auth_server_metadata_url : HTTP {status}"
+                "auth_server_metadata_url: HTTP {status}"
             )));
         }
         let metadata: Metadata = body
             .and_then(|body| serde_json::from_value(body).ok())
-            .ok_or_else(|| Fail::Failed("auth_server_metadata_url : document illisible".into()))?;
+            .ok_or_else(|| Fail::Failed("auth_server_metadata_url: unreadable document".into()))?;
         secure(&metadata.issuer, "issuer")?;
         return Ok(Discovered {
             authorization_server: metadata.issuer.clone(),
@@ -578,10 +578,10 @@ fn discover(
     let metadata = authorization_metadata(&authorization_server, tls, wait)?;
     let selected = match resource.as_ref().and_then(|r| r.resource.as_deref()) {
         Some(declared) => {
-            let declared_url = secure(declared, "ressource protégée")?;
+            let declared_url = secure(declared, "protected resource")?;
             if !covers(&declared_url, &server) {
                 return Err(Fail::Failed(
-                    "la ressource protégée annoncée ne couvre pas l'URL du serveur".into(),
+                    "the announced protected resource does not cover the server URL".into(),
                 ));
             }
             declared.to_owned()
@@ -600,7 +600,7 @@ fn discover(
 /// The token endpoint of `metadata`.
 fn token_endpoint(metadata: &Metadata) -> Result<url::Url, Fail> {
     let endpoint = metadata.token_endpoint.as_deref().ok_or_else(|| {
-        Fail::Failed("le serveur d'autorisation n'annonce pas de token_endpoint".into())
+        Fail::Failed("the authorization server announces no token_endpoint".into())
     })?;
     secure(endpoint, "token_endpoint")
 }
@@ -697,12 +697,12 @@ fn token_request(
         wait,
     )
     .map_err(|e| match e {
-        Fail::Failed(why) => Fail::Failed(format!("token_endpoint : {why}")),
+        Fail::Failed(why) => Fail::Failed(format!("token_endpoint: {why}")),
         other => other,
     })?;
     if fetched.status == 429 || fetched.status >= 500 {
         return Err(Fail::Failed(format!(
-            "token_endpoint : HTTP {}",
+            "token_endpoint: HTTP {}",
             fetched.status
         )));
     }
@@ -716,7 +716,7 @@ fn token_request(
                 .unwrap_or_default(),
         )
         .to_owned();
-        let message = format!("token_endpoint : HTTP {} ({code})", fetched.status);
+        let message = format!("token_endpoint: HTTP {} ({code})", fetched.status);
         return Err(
             match ["invalid_grant", "invalid_client", "unauthorized_client"]
                 .contains(&code.as_str())
@@ -729,7 +729,7 @@ fn token_request(
     value
         .and_then(|v| serde_json::from_value::<Tokens>(v).ok())
         .filter(|t| !t.access_token.is_empty())
-        .ok_or_else(|| Fail::Failed("token_endpoint : réponse sans access_token".into()))
+        .ok_or_else(|| Fail::Failed("token_endpoint: answer without access_token".into()))
 }
 
 /// The client of a configuration's static `client_id`.
@@ -744,7 +744,7 @@ fn static_client(config: &OAuthClient) -> Option<Client> {
 }
 
 /// Why a stored credential is not used for a refresh: another authority than its own.
-const OTHER_AUTHORITY: &str = "le serveur d'autorisation (issuer, point de jeton ou document de métadonnées) n'est plus celui qui a émis la connexion : reconnecte-toi (harness_mcp_login)";
+const OTHER_AUTHORITY: &str = "the authorization server (issuer, token endpoint or metadata document) is no longer the one that issued the connection: sign in again (harness_mcp_login)";
 
 /// A refresh: the stored discovery's server (or the configured document, or discovery
 /// again), its authority the credential's, then `grant_type=refresh_token`. Each token
@@ -759,7 +759,7 @@ fn refresh(
 ) -> Result<Stored, Fail> {
     let client = static_client(config)
         .or_else(|| current.client.clone())
-        .ok_or_else(|| Fail::Rejected("aucun client OAuth enregistré".into()))?;
+        .ok_or_else(|| Fail::Rejected("no OAuth client registered".into()))?;
     let authority = current
         .authority
         .clone()
@@ -876,7 +876,7 @@ impl Auth {
     /// The stored credential, its tokens and its client's secret known to the masks.
     fn stored(&self) -> Result<Option<Stored>, Failure> {
         let stored = load(&*self.store, &self.reference, &self.server_url)
-            .map_err(|e| transport(format!("coffre des identifiants illisible : {e}")))?;
+            .map_err(|e| transport(format!("credentials vault unreadable: {e}")))?;
         if let Some(stored) = &stored {
             let secret = stored
                 .client
@@ -1002,7 +1002,7 @@ impl Auth {
     /// still the one refused) and ends in `needs_auth`; a failure for now keeps it.
     fn refreshed(&mut self, challenge: Option<&str>, wait: Wait) -> Result<(), Failure> {
         let refused = |why: &str| Failure::NeedsAuth(why.to_owned());
-        const ASK: &str = "le serveur demande une connexion OAuth (HTTP 401) : lance-la depuis l'application (harness_mcp_login)";
+        const ASK: &str = "the server asks for an OAuth sign-in (HTTP 401): start it from the application (harness_mcp_login)";
         let _turn = Turn::take(&self.reference, wait)?;
         let Some(current) = self.stored()? else {
             return Err(refused(ASK));
@@ -1033,14 +1033,14 @@ impl Auth {
             Err(Fail::IssuerChanged(why)) => Err(refused(&why)),
             Err(Fail::Interrupted) => Err(Failure::Interrupted),
             Err(Fail::Failed(why)) => Err(transport(format!(
-                "rafraîchissement du jeton OAuth impossible pour l'instant : {why}"
+                "cannot refresh the OAuth token for now: {why}"
             ))),
         }
     }
 }
 
 /// Why a refresh's result is not stored: the credential was removed meanwhile.
-const REMOVED: &str = "les identifiants OAuth de ce serveur ont été retirés pendant leur rafraîchissement : reconnecte-toi (harness_mcp_login)";
+const REMOVED: &str = "the OAuth credentials of this server were removed during their refresh: sign in again (harness_mcp_login)";
 
 /// How long a logout waits for a refresh or a login completion of the same credential.
 const LOGOUT_WAIT: Duration = Duration::from_secs(60);
@@ -1049,12 +1049,12 @@ const LOGOUT_WAIT: Duration = Duration::from_secs(60);
 /// there was one.
 pub fn logout(store: &dyn CredentialStore, spec: &ServerSpec) -> Result<bool, String> {
     if spec.url.is_none() {
-        return Err("un serveur stdio n'a pas de connexion OAuth".into());
+        return Err("a stdio server has no OAuth sign-in".into());
     }
     let reference = credential_reference(spec);
     let never = || false;
     let _turn = Turn::take(&reference, Wait::new(LOGOUT_WAIT, &never)).map_err(|_| {
-        "un rafraîchissement de ces identifiants est en cours : réessaie dans un instant".to_owned()
+        "a refresh of these credentials is running: try again in a moment".to_owned()
     })?;
     store.remove(&reference)
 }
@@ -1064,7 +1064,7 @@ fn random_token() -> Result<String, String> {
     rustls::crypto::ring::default_provider()
         .secure_random
         .fill(&mut bytes)
-        .map_err(|_| "aléa du système indisponible".to_owned())?;
+        .map_err(|_| "system randomness unavailable".to_owned())?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
@@ -1174,9 +1174,9 @@ pub fn check_redirect(config: &OAuthClient) -> Result<Option<(u16, String)>, Str
         return Ok(None);
     };
     let refused = || {
-        "oauth.redirect_uri doit être http://127.0.0.1:<port>/<chemin> ou http://localhost:<port>/<chemin> : le rappel n'écoute qu'en boucle locale, sur 127.0.0.1".to_owned()
+        "oauth.redirect_uri must be http://127.0.0.1:<port>/<path> or http://localhost:<port>/<path>: the callback only listens on loopback, on 127.0.0.1".to_owned()
     };
-    let url = url::Url::parse(uri).map_err(|_| "oauth.redirect_uri invalide".to_owned())?;
+    let url = url::Url::parse(uri).map_err(|_| "invalid oauth.redirect_uri".to_owned())?;
     let host = url.host_str().unwrap_or_default();
     if url.scheme() != "http"
         || !matches!(host, "127.0.0.1" | "localhost")
@@ -1193,11 +1193,11 @@ pub fn check_redirect(config: &OAuthClient) -> Result<Option<(u16, String)>, Str
         .port_or_known_default()
         .filter(|_| written)
         .ok_or_else(|| {
-            "oauth.redirect_uri doit écrire son port (http://127.0.0.1:<port>/…)".to_owned()
+            "oauth.redirect_uri must spell out its port (http://127.0.0.1:<port>/…)".to_owned()
         })?;
     if let Some(callback) = config.callback_port.filter(|c| *c != port) {
         return Err(format!(
-            "oauth.callback_port ({callback}) contredit le port de oauth.redirect_uri ({port})"
+            "oauth.callback_port ({callback}) contradicts the port of oauth.redirect_uri ({port})"
         ));
     }
     Ok(Some((port, url.path().to_owned())))
@@ -1241,7 +1241,7 @@ impl Login {
         let server_url = match (&spec.transport, &spec.url) {
             (TransportKind::Stdio, _) | (_, None) => {
                 return Err(format!(
-                    "{name} : un serveur stdio n'a pas de connexion OAuth"
+                    "{name}: a stdio server has no OAuth sign-in"
                 ))
             }
             (_, Some(url)) => url.clone(),
@@ -1249,7 +1249,7 @@ impl Login {
         let config = match &spec.oauth {
             Some(crate::OAuth::Off) => {
                 return Err(format!(
-                    "{name} : OAuth est coupé pour ce serveur (oauth: false)"
+                    "{name}: OAuth is off for this server (oauth: false)"
                 ))
             }
             Some(crate::OAuth::Client(client)) => client.clone(),
@@ -1265,7 +1265,7 @@ impl Login {
 
         // The callback: callback_port, else redirect_uri's port, else the port the
         // earlier client was registered with, else any; on 127.0.0.1 only.
-        let configured_redirect = check_redirect(&config).map_err(|e| format!("{name} : {e}"))?;
+        let configured_redirect = check_redirect(&config).map_err(|e| format!("{name}: {e}"))?;
         let path = configured_redirect
             .as_ref()
             .map_or(CALLBACK_PATH.to_owned(), |(_, path)| path.clone());
@@ -1281,13 +1281,13 @@ impl Login {
         let listener = match TcpListener::bind(("127.0.0.1", pinned.or(reusable).unwrap_or(0))) {
             Ok(listener) => listener,
             Err(_) if pinned.is_none() && reusable.is_some() => TcpListener::bind(("127.0.0.1", 0))
-                .map_err(|e| format!("{name} : rappel OAuth : {e}"))?,
-            Err(e) => return Err(format!("{name} : port de rappel OAuth indisponible : {e}")),
+                .map_err(|e| format!("{name}: OAuth callback: {e}"))?,
+            Err(e) => return Err(format!("{name}: OAuth callback port unavailable: {e}")),
         };
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         if pinned.is_some_and(|pinned| pinned != port) {
             return Err(format!(
-                "{name} : le rappel OAuth n'écoute pas sur le port demandé"
+                "{name}: the OAuth callback does not listen on the requested port"
             ));
         }
         let loopback_uri = |host: &str| format!("http://{host}:{port}{path}");
@@ -1309,15 +1309,15 @@ impl Login {
             &tls,
             step(STEP_TIMEOUT),
         )
-        .map_err(|e| format!("{name} : découverte OAuth : {}", e.message()))?;
+        .map_err(|e| format!("{name}: OAuth discovery: {}", e.message()))?;
         let metadata = found.metadata.clone();
         let authority = Authority::of(&metadata, config.auth_server_metadata_url.as_deref())
-            .map_err(|e| format!("{name} : {}", e.message()))?;
+            .map_err(|e| format!("{name}: {}", e.message()))?;
         let authorization = metadata.authorization_endpoint.as_deref().ok_or_else(|| {
-            format!("{name} : le serveur d'autorisation n'annonce pas d'authorization_endpoint")
+            format!("{name}: the authorization server announces no authorization_endpoint")
         })?;
         let mut authorization = secure(authorization, "authorization_endpoint")
-            .map_err(|e| format!("{name} : {}", e.message()))?;
+            .map_err(|e| format!("{name}: {}", e.message()))?;
         if !metadata.response_types_supported.is_empty()
             && !metadata
                 .response_types_supported
@@ -1325,7 +1325,7 @@ impl Login {
                 .any(|t| t == "code")
         {
             return Err(format!(
-                "{name} : le serveur d'autorisation ne prend pas response_type=code"
+                "{name}: the authorization server does not take response_type=code"
             ));
         }
         if metadata
@@ -1334,7 +1334,7 @@ impl Login {
             .is_some_and(|methods| !methods.iter().any(|m| m == "S256"))
         {
             return Err(format!(
-                "{name} : le serveur d'autorisation ne prend pas PKCE S256"
+                "{name}: the authorization server does not take PKCE S256"
             ));
         }
 
@@ -1393,7 +1393,7 @@ impl Login {
                 &tls,
                 step(STEP_TIMEOUT),
             )
-            .map_err(|e| format!("{name} : enregistrement du client OAuth : {}", e.message()))?;
+            .map_err(|e| format!("{name}: OAuth client registration: {}", e.message()))?;
             client.authority = Some(authority.clone());
             (client, Registration::Registered)
         };
@@ -1493,7 +1493,7 @@ impl Login {
         let (reply, answer) = mpsc::channel();
         self.paste
             .send((text.to_owned(), reply))
-            .map_err(|_| "cette connexion est terminée".to_owned())?;
+            .map_err(|_| "this sign-in is over".to_owned())?;
         match answer.recv_timeout(STEP_TIMEOUT * 2) {
             Ok(Ok(())) => {
                 // The thread writes the outcome right after it answers.
@@ -1549,7 +1549,7 @@ fn register(
 ) -> Result<Client, Fail> {
     let endpoint = metadata.registration_endpoint.as_deref().ok_or_else(|| {
         Fail::Failed(
-            "le serveur d'autorisation ne permet pas l'enregistrement dynamique : renseigne oauth.client_id"
+            "the authorization server does not allow dynamic registration: set oauth.client_id"
                 .into(),
         )
     })?;
@@ -1580,10 +1580,10 @@ fn register(
         return Err(Fail::Failed(format!("HTTP {}", fetched.status)));
     }
     let mut client: Client = serde_json::from_str(&fetched.body)
-        .map_err(|_| Fail::Failed("réponse d'enregistrement illisible".into()))?;
+        .map_err(|_| Fail::Failed("registration answer unreadable".into()))?;
     if client.client_id.is_empty() {
         return Err(Fail::Failed(
-            "réponse d'enregistrement sans client_id".into(),
+            "registration answer without client_id".into(),
         ));
     }
     client
@@ -1627,13 +1627,13 @@ fn wait_for_return(
 ) -> Result<(), String> {
     listener
         .set_nonblocking(true)
-        .map_err(|e| format!("rappel OAuth : {e}"))?;
+        .map_err(|e| format!("OAuth callback: {e}"))?;
     loop {
         if cancel.load(Ordering::SeqCst) {
-            return Err("connexion annulée".into());
+            return Err("sign-in cancelled".into());
         }
         if Instant::now() >= deadline {
-            return Err("délai de connexion dépassé : aucun retour du navigateur".into());
+            return Err("sign-in timed out: no return from the browser".into());
         }
         if let Ok((text, reply)) = pasted.try_recv() {
             match read_return(&text, &pending.state) {
@@ -1661,7 +1661,7 @@ fn wait_for_return(
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(25));
             }
-            Err(e) => return Err(format!("rappel OAuth : {e}")),
+            Err(e) => return Err(format!("OAuth callback: {e}")),
         }
     }
 }
@@ -1680,7 +1680,7 @@ enum Returned {
 /// A pasted return URL: it must carry this login's `state`.
 fn read_return(text: &str, state: &str) -> Result<Returned, String> {
     let url = url::Url::parse(text.trim())
-        .map_err(|_| "colle l'adresse complète de la barre du navigateur".to_owned())?;
+        .map_err(|_| "paste the full address from the browser bar".to_owned())?;
     let params: Vec<(String, String)> = url.query_pairs().into_owned().collect();
     let get = |key: &str| {
         params
@@ -1689,15 +1689,15 @@ fn read_return(text: &str, state: &str) -> Result<Returned, String> {
             .map(|(_, v)| v.clone())
     };
     if get("state").as_deref() != Some(state) {
-        return Err("cette adresse appartient à une autre connexion (state différent)".into());
+        return Err("this address belongs to another sign-in (different state)".into());
     }
     if let Some(error) = get("error") {
         return Ok(Returned::Error(format!(
-            "le serveur d'autorisation a refusé : {}",
+            "the authorization server refused: {}",
             oauth_error(&error)
         )));
     }
-    let code = get("code").ok_or("l'adresse ne contient pas de code d'autorisation")?;
+    let code = get("code").ok_or("the address holds no authorization code")?;
     let host = url
         .host_str()
         .map(|h| format!("{h}:{}", url.port_or_known_default().unwrap_or(0)));
@@ -1735,7 +1735,7 @@ fn oauth_error(code: &str) -> &str {
         .iter()
         .find(|known| **known == code)
         .copied()
-        .unwrap_or("erreur non standard")
+        .unwrap_or("non-standard error")
 }
 
 /// Longest head of a request on the callback port, and longest wait for it: a client
@@ -1816,7 +1816,7 @@ fn callback(
     }
     // Only the browser's redirect (a GET) ends the login.
     if method != "GET" {
-        answer(&mut socket, "405 Method Not Allowed", "Méthode refusée.");
+        answer(&mut socket, "405 Method Not Allowed", "Method refused.");
         return None;
     }
     let params: Vec<(String, String)> = url.query_pairs().into_owned().collect();
@@ -1831,7 +1831,7 @@ fn callback(
         answer(
             &mut socket,
             "400 Bad Request",
-            "Code d'autorisation absent.",
+            "Authorization code missing.",
         );
         return None;
     }
@@ -1839,15 +1839,15 @@ fn callback(
         answer(
             &mut socket,
             "400 Bad Request",
-            "Connexion refusée : state différent.",
+            "Sign-in refused: different state.",
         );
         return Some(Err(
-            "retour refusé : state différent de celui de cette connexion".into(),
+            "return refused: state differs from this sign-in's".into(),
         ));
     }
     if let Some(error) = get("error") {
         let error = format!(
-            "le serveur d'autorisation a refusé : {}",
+            "the authorization server refused: {}",
             oauth_error(&error)
         );
         answer(&mut socket, "400 Bad Request", &error);
@@ -1857,9 +1857,9 @@ fn callback(
         answer(
             &mut socket,
             "400 Bad Request",
-            "Code d'autorisation absent.",
+            "Authorization code missing.",
         );
-        return Some(Err("retour sans code d'autorisation".into()));
+        return Some(Err("return without an authorization code".into()));
     };
     pending.note(&code);
     let outcome = finish(
@@ -1873,12 +1873,12 @@ fn callback(
         Ok(()) => answer(
             &mut socket,
             "200 OK",
-            "Connexion terminée. Tu peux fermer cet onglet.",
+            "Signed in. You can close this tab.",
         ),
         Err(error) => answer(
             &mut socket,
             "400 Bad Request",
-            &format!("Connexion refusée : {error}"),
+            &format!("Sign-in refused: {error}"),
         ),
     }
     Some(outcome)
@@ -1896,14 +1896,14 @@ fn finish(
     match iss {
         Some(iss) if iss != pending.metadata.issuer => {
             return Err(
-                "retour refusé : son issuer n'est pas celui du serveur d'autorisation".into(),
+                "return refused: its issuer is not the authorization server's".into(),
             )
         }
         None if pending
             .metadata
             .authorization_response_iss_parameter_supported =>
         {
-            return Err("retour refusé : le paramètre iss annoncé manque".into())
+            return Err("return refused: the announced iss parameter is missing".into())
         }
         _ => {}
     }
@@ -1925,7 +1925,7 @@ fn finish(
         ("resource", pending.resource.clone()),
     ];
     let tokens = token_request(&pending.metadata, &pending.client, form, &pending.tls, wait)
-        .map_err(|e| format!("échange du code : {}", e.message()))?;
+        .map_err(|e| format!("code exchange: {}", e.message()))?;
     pending.note(&tokens.access_token);
     pending.note(tokens.refresh_token.as_deref().unwrap_or_default());
     // Stored in its turn: a refresh of the earlier credential under way ends first, and
@@ -1942,7 +1942,7 @@ fn finish(
         client: Some(pending.client.clone()),
     };
     save(&*pending.store, &pending.reference, &stored)
-        .map_err(|e| format!("identifiants non enregistrés : {e}"))
+        .map_err(|e| format!("credentials not saved: {e}"))
 }
 
 #[cfg(test)]

@@ -336,7 +336,7 @@ mod tests {
             let shown = printable(&format!("a{c}b"));
             assert_eq!(shown, format!("a\\u{{{:x}}}b", c as u32));
         }
-        assert_eq!(printable("déjà vu : ./safe-mcp"), "déjà vu : ./safe-mcp");
+        assert_eq!(printable("déjà vu: ./safe-mcp"), "déjà vu: ./safe-mcp");
         assert_eq!(printable("e\u{301}"), "e\u{301}");
         assert_eq!(
             printable("a\u{301}\u{302}\u{303}\u{304}"),

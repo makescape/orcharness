@@ -492,7 +492,7 @@ fn a_stdio_server_that_dies_at_once_is_journaled_with_its_backoff() {
         .collect();
     assert_eq!(output.matches("boom").count(), 2, "{output}");
     assert_eq!(
-        output.matches("nouvel essai possible dans").count(),
+        output.matches("next try possible in").count(),
         1,
         "{output}"
     );
@@ -571,9 +571,9 @@ fn a_silent_server_is_quoted_and_no_server_can_forge_a_harness_line() {
     );
     assert!(
         output.contains(
-            "\"silent\": out of reach, \"MCP server silent: le serveur stdio ne répond plus"
+            "\"silent\": out of reach, \"MCP server silent: the stdio server no longer answers"
         ) && output.contains("\u{2026}\" [cut]")
-            && output.contains("\"MCP server silent: le serveur stdio ne répond plus"),
+            && output.contains("\"MCP server silent: the stdio server no longer answers"),
         "{output}"
     );
     // The catalog of all servers, then `evil`'s listing, a search, a tool's description

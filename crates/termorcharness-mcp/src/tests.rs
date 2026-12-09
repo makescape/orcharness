@@ -328,7 +328,7 @@ fn the_command_of_a_stdio_server_is_a_json_array() {
     );
     // `stdio+net:` went with the sandbox (08/12/2026): refused as any unknown transport.
     let net = ServerSpec::parse(r#"web=stdio+net:["uvx","mcp-server-fetch"]"#).unwrap_err();
-    assert_eq!(net, "--mcp web : transport inconnu « stdio+net »");
+    assert_eq!(net, "--mcp web: unknown transport \"stdio+net\"");
     for bad in [
         "fs=stdio:npx server",
         "fs=stdio:[]",
@@ -500,9 +500,9 @@ fn a_server_is_not_asked_for_what_it_did_not_announce() {
         json!({ "plain": [] })
     );
     let refused = hub.read_resource("plain", "x://y", &|| false).unwrap_err();
-    assert!(refused.contains("capacité « resources »"), "{refused}");
+    assert!(refused.contains("\"resources\" capability"), "{refused}");
     let refused = hub.prompt("plain", "p", json!({}), &|| false).unwrap_err();
-    assert!(refused.contains("capacité « prompts »"), "{refused}");
+    assert!(refused.contains("\"prompts\" capability"), "{refused}");
     assert!(hub.instructions().is_empty());
     let called = hub.call("plain", "echo", json!({}), &|| false).unwrap();
     assert_eq!(called["content"][0]["text"], "echoed");
@@ -537,10 +537,10 @@ done
     .with_launcher(launcher);
     let begun = Instant::now();
     let tools = hub.tools(Some("pages"), &|| false).unwrap_err();
-    assert!(tools.contains("tools/list : liste trop longue"), "{tools}");
+    assert!(tools.contains("tools/list: list too long"), "{tools}");
     let resources = hub.resources("pages", &|| false).unwrap_err();
     assert!(
-        resources.contains("resources/list : liste trop longue"),
+        resources.contains("resources/list: list too long"),
         "{resources}"
     );
     assert!(
@@ -577,15 +577,15 @@ done
     .with_launcher(launcher);
     let begun = Instant::now();
     let tools = hub.tools(Some("pages"), &|| false).unwrap_err();
-    assert!(tools.contains("tools/list : liste trop longue"), "{tools}");
+    assert!(tools.contains("tools/list: list too long"), "{tools}");
     let resources = hub.resources("pages", &|| false).unwrap_err();
     assert!(
-        resources.contains("resources/list : liste trop longue"),
+        resources.contains("resources/list: list too long"),
         "{resources}"
     );
     let prompts = hub.prompts(Some("pages"), &|| false).unwrap_err();
     assert!(
-        prompts.contains("prompts/list : liste trop longue"),
+        prompts.contains("prompts/list: list too long"),
         "{prompts}"
     );
     assert!(
@@ -639,7 +639,7 @@ fn a_crashed_stdio_server_reconnects_on_a_call_after_its_backoff() {
     assert!(
         crashed.contains("exit status: 3")
             && crashed.contains("crashing on purpose")
-            && crashed.contains("nouvel essai au prochain appel"),
+            && crashed.contains("next try at the next call"),
         "{crashed}"
     );
     let events = hub.take_events();
@@ -647,7 +647,7 @@ fn a_crashed_stdio_server_reconnects_on_a_call_after_its_backoff() {
     assert_eq!(events[0].payload["retryInMs"], 300);
     assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
     let early = hub.call("fake", "echo", json!({}), &|| false).unwrap_err();
-    assert!(early.contains("nouvel essai possible dans"), "{early}");
+    assert!(early.contains("next try possible in"), "{early}");
     assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
     std::thread::sleep(Duration::from_millis(350));
     let called = hub.call("fake", "echo", json!({}), &|| false).unwrap();
@@ -670,7 +670,7 @@ fn a_stdio_server_that_stops_answering_fails_the_call_and_restarts() {
     let error = hub.call("fake", "hang", json!({}), &|| false).unwrap_err();
     assert_eq!(
         error,
-        "MCP server fake: le serveur stdio ne répond plus : pas de réponse en 1 s ; nouvel essai au prochain appel, dans 1 s au plus tôt"
+        "MCP server fake: the stdio server no longer answers: no answer in 1 s; next try at the next call, in 1 s at the earliest"
     );
 }
 
@@ -738,7 +738,7 @@ fn a_server_s_own_bound_replaces_the_hub_s() {
     let mut hub = Hub::new(vec![own], each(Duration::from_secs(60))).with_launcher(launcher);
     let started = Instant::now();
     let error = hub.call("own", "hang", json!({}), &|| false).unwrap_err();
-    assert!(error.contains("pas de réponse en 1 s"), "{error}");
+    assert!(error.contains("no answer in 1 s"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(10));
 }
 
@@ -767,7 +767,7 @@ fn a_dropped_server_waits_on_the_doubling_ladder_without_limit() {
     hub.call("fake", "echo", json!({}), &|| false).unwrap();
     hub.take_events();
     let dropped = hub.call("fake", "hang", json!({}), &|| false).unwrap_err();
-    assert!(dropped.contains("ne répond plus"), "{dropped}");
+    assert!(dropped.contains("no longer answers"), "{dropped}");
     let mut waits = Vec::new();
     for _ in 0..5 {
         let events = hub.take_events();
@@ -799,7 +799,7 @@ fn a_json_rpc_error_from_a_stdio_server_is_quoted_as_it_is() {
     let error = hub
         .call("fake", "refuse", json!({}), &|| false)
         .unwrap_err();
-    assert_eq!(error, "MCP server fake: tools/call : refused by the server");
+    assert_eq!(error, "MCP server fake: tools/call: refused by the server");
     hub.call("fake", "echo", json!({}), &|| false).unwrap();
     assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
@@ -916,7 +916,7 @@ fn a_server_that_never_reads_a_large_request_is_cut_by_stop_and_by_deadline() {
     };
     let error = hub.call("deaf", "t", arguments, &never).unwrap_err();
     let returned = Instant::now();
-    assert!(error.contains("pas de réponse en 0 s"), "{error}");
+    assert!(error.contains("no answer in 0 s"), "{error}");
     let waited = returned - first_wait.lock().unwrap().expect("the write was waited on");
     assert!(
         waited < execution + Duration::from_millis(400),
@@ -951,7 +951,7 @@ fn a_notification_flood_defeats_neither_stop_nor_deadline() {
     hub.tools(None, &|| false).unwrap();
     let begun = Instant::now();
     let error = hub.call("flood", "hang", json!({}), &|| false).unwrap_err();
-    assert!(error.contains("pas de réponse en 0 s"), "{error}");
+    assert!(error.contains("no answer in 0 s"), "{error}");
     assert!(begun.elapsed() < STOPPED_WITHIN, "{:?}", begun.elapsed());
 }
 
@@ -1042,7 +1042,7 @@ fn steady_output_does_not_extend_the_deadline_of_a_call() {
     hub.tools(None, &|| false).unwrap();
     let begun = Instant::now();
     let error = hub.call("db", "query", json!({}), &|| false).unwrap_err();
-    assert!(error.contains("pas de réponse en 0 s"), "{error}");
+    assert!(error.contains("no answer in 0 s"), "{error}");
     assert!(begun.elapsed() < STOPPED_WITHIN, "{:?}", begun.elapsed());
 }
 
@@ -1221,7 +1221,7 @@ fn a_server_that_never_answered_waits_on_the_cold_ladder_then_is_given_up() {
     // `initialize` (OpenCode, `client.ts`).
     assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 14);
     let again = hub.call("dying", "t", json!({}), &|| false).unwrap_err();
-    assert!(again.contains("plus de nouvel essai"), "{again}");
+    assert!(again.contains("no more tries"), "{again}");
     let listing = hub.tools(None, &|| false).unwrap();
     assert!(listing["dying"]["error"]
         .as_str()
@@ -1269,7 +1269,7 @@ fn a_stdio_server_without_launcher_or_whose_launch_fails_never_runs() {
     for _ in 0..3 {
         let error = hub.call("fs", "t", json!({}), &|| false).unwrap_err();
         assert!(
-            error.contains("not found") && error.contains("plus de nouvel essai"),
+            error.contains("not found") && error.contains("no more tries"),
             "{error}"
         );
         std::thread::sleep(Duration::from_millis(50));
@@ -1502,7 +1502,7 @@ fn a_declared_host_is_a_host_with_an_optional_port() {
     ] {
         let reason = header(value).unwrap_err();
         assert!(
-            reason.starts_with("db : l'en-tête Host attend un hôte"),
+            reason.starts_with("db: the Host header expects a host"),
             "{value}: {reason}"
         );
     }
@@ -1510,11 +1510,11 @@ fn a_declared_host_is_a_host_with_an_optional_port() {
         ("Host".into(), "a".into()),
         ("host".into(), "b".into()),
     ]);
-    assert_eq!(twice.unwrap_err(), "db : un seul en-tête Host");
+    assert_eq!(twice.unwrap_err(), "db: only one Host header");
     let reserved = spec_http(1).with_headers(vec![("Content-Length".into(), "1".into())]);
     assert_eq!(
         reserved.unwrap_err(),
-        "db : en-tête refusé « Content-Length »"
+        "db: header refused \"Content-Length\""
     );
 }
 

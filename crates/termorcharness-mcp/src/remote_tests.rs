@@ -284,7 +284,7 @@ fn legacy_pins_initialize_and_2026_07_28_requires_the_revision() {
     let mut hub = quick_hub(vec![modern]);
     let error = hub.tools(Some("n"), &|| false).unwrap_err();
     assert!(
-        error.contains("2026-07-28") && error.contains("plus de nouvel essai"),
+        error.contains("2026-07-28") && error.contains("no more tries"),
         "{error}"
     );
     assert_eq!(rpcs(&log), ["server/discover"]);
@@ -302,7 +302,7 @@ fn a_server_answering_an_unknown_protocol_version_is_refused() {
     let mut hub = quick_hub(vec![spec("v", port)]);
     let error = hub.tools(Some("v"), &|| false).unwrap_err();
     assert!(
-        error.contains("1999-01-01") && error.contains("ne parle pas"),
+        error.contains("1999-01-01") && error.contains("does not speak"),
         "{error}"
     );
 }
@@ -364,7 +364,7 @@ fn each_status_follows_the_connection() {
     assert!(listing["locked"]["error"].as_str().unwrap().contains("401"));
     controls.disconnect("up").unwrap();
     let off = hub.call("up", "t", json!({}), &|| false).unwrap_err();
-    assert!(off.contains("coupé"), "{off}");
+    assert!(off.contains("turned off"), "{off}");
     assert_eq!(all(&controls)[0], "disabled");
     controls.connect("up").unwrap();
     hub.call("up", "t", json!({}), &|| false).unwrap();
@@ -380,7 +380,7 @@ fn a_server_that_answers_404_is_gone() {
     let mut hub = quick_hub(vec![spec("gone", port)]);
     let first = hub.tools(Some("gone"), &|| false).unwrap_err();
     assert!(
-        first.contains("404") && first.contains("plus de nouvel essai"),
+        first.contains("404") && first.contains("no more tries"),
         "{first}"
     );
     let asked = log.lock().unwrap().len();
@@ -1110,7 +1110,7 @@ fn a_refresh_goes_to_the_credential_s_authority_only() {
         stored_with(&store, &server, "access-stale-0123456789", 3_600_000, over);
         let mut hub = quick_hub(vec![server]).with_credentials(store.clone());
         let error = hub.tools(Some("docs"), &|| false).unwrap_err();
-        assert!(error.contains("n'est plus celui"), "{error}");
+        assert!(error.contains("is no longer the one"), "{error}");
         assert!(matches!(
             hub.controls().status("docs"),
             Some(Status::NeedsAuth { .. })
@@ -1306,7 +1306,7 @@ fn a_slow_callback_head_respects_cancel_and_deadline() {
     let begun = Instant::now();
     let (login, _) = Login::start(&server, store, Tls::default(), options).unwrap();
     slow(&login);
-    assert!(matches!(wait_done(&login), LoginState::Failed { error } if error.contains("délai")));
+    assert!(matches!(wait_done(&login), LoginState::Failed { error } if error.contains("timed out")));
     assert!(
         begun.elapsed() < Duration::from_secs(3),
         "{:?}",
@@ -1351,7 +1351,7 @@ fn a_redirect_uri_must_be_the_loopback_callback() {
         LoginOptions::default(),
     )
     .unwrap_err();
-    assert!(refused.contains("boucle locale"), "{refused}");
+    assert!(refused.contains("loopback"), "{refused}");
 }
 
 /// Only the browser's GET ends a login: a POST carrying the right parameters is refused
@@ -1582,7 +1582,7 @@ fn an_early_refresh_toward_another_authority_sends_no_token() {
     stored_with(&store, &server, "access-live-0123456789", 5_000, over);
     let mut hub = quick_hub(vec![server]).with_credentials(store.clone());
     let error = hub.tools(Some("docs"), &|| false).unwrap_err();
-    assert!(error.contains("n'est plus celui"), "{error}");
+    assert!(error.contains("is no longer the one"), "{error}");
     assert!(matches!(
         hub.controls().status("docs"),
         Some(Status::NeedsAuth { .. })
@@ -1629,7 +1629,7 @@ fn a_token_endpoint_echo_never_shows_the_login_s_secrets() {
             .unwrap()
             .form()["code_verifier"]
             .clone();
-        assert!(state.contains("erreur non standard"), "{state}");
+        assert!(state.contains("non-standard error"), "{state}");
         for shown in [&page, &state] {
             for secret in ["secretClient123456", "code-1", verifier.as_str()] {
                 assert!(!shown.contains(secret), "{echoed}: {shown}");
@@ -1667,7 +1667,7 @@ fn a_malformed_token_answer_never_shows_a_short_code() {
             "{shown}"
         );
     }
-    assert!(state.contains("illisible"), "{state}");
+    assert!(state.contains("unreadable"), "{state}");
 }
 
 // ---------- fourth review round (issue #136) ----------
@@ -1736,7 +1736,7 @@ fn a_malformed_discovery_or_registration_answer_is_never_quoted() {
         LoginOptions::default(),
     )
     .unwrap_err();
-    assert!(error.contains("enregistrement"), "{error}");
+    assert!(error.contains("registration"), "{error}");
     assert!(
         !error.contains("nope") && !error.contains("registered-secret"),
         "{error}"

@@ -2279,7 +2279,7 @@ mod tests {
     /// as for a disconnected server, `harness_mcp_statuses` says `disabled`, one
     /// `mcp.status` journals it, and `harness_mcp_connect` turns it back on.
     fn assert_off_then_back_on(host: &HarnessHost, task: &str) {
-        let off = "coupé pour cette tâche";
+        let off = "turned off for this task";
         assert!(
             journaled(host, task, "host.result", off),
             "appel non refusé"
@@ -2397,7 +2397,7 @@ mod tests {
             &host,
             task,
             "host.result",
-            "coupé pour cette tâche"
+            "turned off for this task"
         ));
         let statuses = dispatch(&host, "harness_mcp_statuses", json!({ "taskId": task }));
         let disabled = json!([{ "name": "docs", "status": { "status": "disabled" } }]);
