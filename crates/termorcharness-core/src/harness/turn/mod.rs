@@ -284,6 +284,14 @@ impl Harness {
         if let Some(results) = &user_shell {
             prompt = format!("{results}\n\n{prompt}");
         }
+        // What the user's hooks add to a message they send, before it (termorcharness #189).
+        let hooks = match operator_turn {
+            true => self.run_hooks(task, turn, consigne),
+            false => super::hooks::HookRun::default(),
+        };
+        if let Some(context) = &hooks.context {
+            prompt = format!("{context}\n\n{prompt}");
+        }
         let (jobs, job_note) = if engine.uses_native_tools() {
             (Vec::new(), String::new())
         } else {
@@ -332,6 +340,7 @@ impl Harness {
             json!({"commit":before.commit, "base":task.worktree.base}),
         )?;
         self.record(&task.id, Some(turn), "turn.started", started)?;
+        self.record_hooks(task, turn, hooks.events)?;
         task.goal_turn = None;
         // A turn waits for a place of its engine; it holds it to its end.
         let mut accepted = false;

@@ -172,6 +172,9 @@ pub struct HarnessConfig {
     /// The user's agents folder (`user_agents_path`), besides the project's trusted agents
     /// and those shipped with termorcharness; `None` for the CLI and the bench, which cannot delegate.
     pub user_agents: Option<PathBuf>,
+    /// The user's context hooks (`user_hooks_path`, termorcharness #189); `None` runs none, as
+    /// for the CLI and the bench.
+    pub user_hooks: Option<PathBuf>,
     /// The budget of each new task (DEV-ESC-32), journaled in its `budget.set`; empty
     /// for none. A worker takes its coordinator's instead.
     pub budget: super::Budget,
@@ -318,6 +321,7 @@ impl HarnessConfig {
             opencode_mcp: Vec::new(),
             native_user_skills: Vec::new(),
             user_agents: None,
+            user_hooks: None,
             budget: super::Budget::default(),
             max_agents: BTreeMap::new(),
             python_env: termorcharness_kernel::python_env::Recipe::standard(),

@@ -17,3 +17,5 @@ Measured on 27/11/2026 (Codescape report `2026-11-26-harness-contre-natif.md`, s
 
 Besides its rule files, native Claude Code loads the index of notes it writes for itself (`MEMORY.md` under
 `~/.claude/projects/<key>/memory/`). termorcharness never reads that index; see [memory.md](memory.md).
+Nor does it run Claude Code's hooks: context from the user's own commands comes only from those listed in
+`hooks.json`, see [context-hooks.md](context-hooks.md).
