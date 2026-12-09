@@ -436,7 +436,7 @@ mod tests {
             panic!("Claude reads termorcharness's file here, which does not read");
         };
         assert!(
-            error.contains("règles de l'utilisateur illisibles"),
+            error.contains("unreadable user rules"),
             "{error}"
         );
     }

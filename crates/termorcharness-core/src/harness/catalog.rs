@@ -146,7 +146,7 @@ mod tests {
     #[test]
     fn a_folder_lists_what_its_task_would_get_the_project_s_once_trusted() {
         let dir = tempfile::tempdir().unwrap();
-        let (project, user) = (dir.path().join("projet"), dir.path().join("user"));
+        let (project, user) = (dir.path().join("project"), dir.path().join("user"));
         write(
             &project,
             ".claude/skills/review/SKILL.md",
@@ -242,7 +242,7 @@ mod tests {
     fn the_user_s_skills_are_those_of_the_session_s_engine() {
         use crate::harness::NativeUserSkills;
         let dir = tempfile::tempdir().unwrap();
-        let (project, home) = (dir.path().join("projet"), dir.path().join("home"));
+        let (project, home) = (dir.path().join("project"), dir.path().join("home"));
         std::fs::create_dir_all(&project).unwrap();
         write(&home, ".claude/skills/pdf/SKILL.md", &front("pdf", ""));
         write(

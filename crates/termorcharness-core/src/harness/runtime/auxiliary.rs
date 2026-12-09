@@ -78,7 +78,7 @@ impl Harness {
         review: Option<&super::ReviewConfig>,
     ) -> Result<String, HarnessError> {
         let refused =
-            "les sessions auxiliaires exigent un kernel réellement isolé en lecture seule";
+            "auxiliary sessions require a truly isolated read-only kernel";
         // The bench container (`tbench` build) confines this kernel alone, without
         // namespaces; checked before any engine starts. `host` never does.
         let container =
@@ -90,7 +90,7 @@ impl Harness {
         }
         if container {
             if let Err(reason) = termorcharness_sandbox::container_read_only() {
-                return Err(EngineError(format!("{refused} : {reason}")).into());
+                return Err(EngineError(format!("{refused}: {reason}")).into());
             }
         }
         self.budget_left(task)?;
@@ -125,7 +125,7 @@ impl Harness {
         };
         if engine.uses_native_tools() {
             return Err(EngineError(
-                "le relecteur doit utiliser les outils du kernel, pas des outils natifs".into(),
+                "the reviewer must use the kernel's tools, not native tools".into(),
             )
             .into());
         }
@@ -173,7 +173,7 @@ impl Harness {
         let mut started = false;
         let outcome = (|| {
             if task.agents_stop.load(Ordering::SeqCst) {
-                return Err(EngineError("vérification interrompue".into()).into());
+                return Err(EngineError("verification interrupted".into()).into());
             }
             let _place = if different_engine {
                 Some(self.take_place(task, task.turn, engine.id())?)
@@ -187,7 +187,7 @@ impl Harness {
             loop {
                 if task.agents_stop.load(Ordering::SeqCst) {
                     return Err(HarnessError::Engine(EngineError(
-                        "vérification interrompue".into(),
+                        "verification interrupted".into(),
                     )));
                 }
                 let step = match engine.next(last.take()).map_err(HarnessError::from) {
@@ -206,7 +206,7 @@ impl Harness {
                         self.turn_measured(task, task.turn, engine.name())?;
                         self.budget_left(task)?;
                         if task.agents_stop.load(Ordering::SeqCst) {
-                            return Err(EngineError("vérification interrompue".into()).into());
+                            return Err(EngineError("verification interrupted".into()).into());
                         }
                         let prompt = match (role, output_cut) {
                             ("summary", true) => CONTINUE_SUMMARY_AFTER_CUT,
@@ -240,7 +240,7 @@ impl Harness {
                     }
                     EngineStep::Say { text } => {
                         if text.len() > OUTPUT_LIMIT {
-                            return Err(EngineError("rapport auxiliaire trop long".into()).into());
+                            return Err(EngineError("auxiliary report too long".into()).into());
                         }
                         said = Some(text);
                     }
@@ -252,7 +252,7 @@ impl Harness {
                             return Err(stop);
                         }
                         if role == "summary" && output_tokens > 8000 {
-                            return Err(EngineError("résumé au-delà de 8000 jetons".into()).into());
+                            return Err(EngineError("summary over 8000 tokens".into()).into());
                         }
                     }
                     EngineStep::Question { id, .. }
@@ -278,7 +278,7 @@ impl Harness {
                     | EngineStep::NativePermission { .. }
                     | EngineStep::NativeTool { .. } => {
                         return Err(
-                            EngineError("outil natif interdit en vérification".into()).into()
+                            EngineError("native tool forbidden during verification".into()).into()
                         )
                     }
                     EngineStep::UseTool { id, name, input } => {
@@ -289,7 +289,7 @@ impl Harness {
                             denied += 1;
                             if denied > MAX_DENIED_AFTER_LIMIT {
                                 return Err(EngineError(
-                                    "limite de cellules de vérification atteinte".into(),
+                                    "verification cell limit reached".into(),
                                 )
                                 .into());
                             }
@@ -309,7 +309,7 @@ impl Harness {
                         let code = input["code"]
                             .as_str()
                             .filter(|_| name == "run_code")
-                            .ok_or_else(|| EngineError("outil auxiliaire inconnu".into()))?;
+                            .ok_or_else(|| EngineError("unknown auxiliary tool".into()))?;
                         for path in crate::taint::named_secret_files(code) {
                             self.taint(
                                 &task.id,
@@ -350,7 +350,7 @@ impl Harness {
                     }
                 }
             }
-            said.ok_or_else(|| EngineError("aucun rapport auxiliaire".into()).into())
+            said.ok_or_else(|| EngineError("no auxiliary report".into()).into())
         })();
         kernel.shutdown();
         let receipt = match &outcome {

@@ -83,7 +83,7 @@ impl ReviewConfig {
             || self.max_cells > 32
         {
             return Err(EngineError(
-                "configuration de revue invalide (2 corrections et 32 cellules au plus)".into(),
+                "invalid review configuration (2 fixes and 32 cells at most)".into(),
             ));
         }
         if let Some(checks) = &self.checks {
@@ -103,7 +103,7 @@ pub(super) fn configured(
     let config: ReviewConfig = event
         .map(|e| serde_json::from_value(e.payload.clone()))
         .transpose()
-        .map_err(|e| EngineError(format!("configuration de revue illisible : {e}")))?
+        .map_err(|e| EngineError(format!("unreadable review configuration: {e}")))?
         .unwrap_or_default();
     config.validate()?;
     let criteria = events
@@ -114,7 +114,7 @@ pub(super) fn configured(
         criteria.filter(|c| event.is_none_or(|e| c.seq > e.seq) || config.checks.is_none())
     {
         serde_json::from_value(criteria.payload["checks"].clone())
-            .map_err(|e| EngineError(format!("critères illisibles : {e}")))?
+            .map_err(|e| EngineError(format!("unreadable criteria: {e}")))?
     } else {
         config.checks.clone().unwrap_or_default()
     };
@@ -157,7 +157,7 @@ impl Harness {
     pub fn request_review(&self, task: &Task) -> Result<(), HarnessError> {
         if !task.runtime.verify {
             return Err(
-                EngineError("activer runtime.verify avant de demander une revue".into()).into(),
+                EngineError("turn on runtime.verify before asking for a review".into()).into(),
             );
         }
         self.record(
@@ -196,14 +196,14 @@ pub(super) fn connect(
     let source = task
         .agents
         .as_deref()
-        .ok_or_else(|| EngineError("aucune source de moteurs pour le relecteur demandé".into()))?;
+        .ok_or_else(|| EngineError("no engine source for the requested reviewer".into()))?;
     // The reviewer's catalog: what its instructions list is what its kernel loads.
     let (engine_id, choice, notes, context, profile, skills) = match &config.reviewer {
         Reviewer::Agent { name } => {
             let agent = task
                 .declared_agents
                 .find(name)
-                .ok_or_else(|| EngineError(format!("relecteur déclaré introuvable : {name}")))?;
+                .ok_or_else(|| EngineError(format!("declared reviewer not found: {name}")))?;
             let skills = skills_of(&agent.runs_on.engine)?;
             let skills = match &agent.skills {
                 Some(names) => skills.subset(names),
@@ -247,7 +247,7 @@ pub(super) fn connect(
     // error, never another file in its place.
     task.rules
         .check(crate::harness::RulesFor::of(&engine_id))
-        .map_err(|error| EngineError(format!("relecteur : {error}")))?;
+        .map_err(|error| EngineError(format!("reviewer: {error}")))?;
     let mut engine = source
         .connect(&engine_id, &task.worktree.path, &notes, context.as_deref())
         .map_err(EngineError)?;

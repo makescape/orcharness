@@ -37,8 +37,8 @@ impl Known {
     /// For the user, in a commit message.
     fn label(&self) -> String {
         match self.turn {
-            Some(0) => "départ de la tâche".to_owned(),
-            Some(n) => format!("checkpoint du tour {n}"),
+            Some(0) => "task start".to_owned(),
+            Some(n) => format!("turn {n} checkpoint"),
             None => format!("checkpoint {}", short(&self.commit)),
         }
     }
@@ -100,14 +100,14 @@ fn resolve(events: &[Event], name: &str) -> Result<Known, HarnessError> {
             .map(|n| n.to_string())
             .collect();
         if list.is_empty() {
-            "aucun tour n'en a encore".to_owned()
+            "no turn has one yet".to_owned()
         } else {
-            format!("tours qui en ont : {}", list.join(", "))
+            format!("turns that have one: {}", list.join(", "))
         }
     };
     let name = name.trim();
     if all.is_empty() {
-        return Err(unknown("cette tâche est absente du journal".into()));
+        return Err(unknown("this task is missing from the journal".into()));
     }
     if name == "base" {
         return Ok(all[0].clone());
@@ -120,7 +120,7 @@ fn resolve(events: &[Event], name: &str) -> Result<Known, HarnessError> {
             .cloned()
             .ok_or_else(|| {
                 unknown(format!(
-                    "le tour {turn} n'a pas de checkpoint ({})",
+                    "turn {turn} has no checkpoint ({})",
                     turns()
                 ))
             });
@@ -135,7 +135,7 @@ fn resolve(events: &[Event], name: &str) -> Result<Known, HarnessError> {
             .collect::<std::collections::BTreeSet<_>>();
         if distinct.len() > 1 {
             return Err(unknown(format!(
-                "{name} désigne plusieurs checkpoints : donne plus de caractères"
+                "{name} matches several checkpoints: give more characters"
             )));
         }
         // The first that names it: a fork from it keeps the least of the journal.
@@ -144,8 +144,8 @@ fn resolve(events: &[Event], name: &str) -> Result<Known, HarnessError> {
         }
     }
     Err(unknown(format!(
-        "checkpoint inconnu : {name}. Un checkpoint se nomme par son tour ({}), `base` pour le \
-         départ de la tâche, ou l'empreinte d'un checkpoint de son journal (7 caractères au moins)",
+        "unknown checkpoint: {name}. A checkpoint is named by its turn ({}), `base` for the \
+         task's start, or the hash of a checkpoint of its journal (7 characters at least)",
         turns()
     )))
 }
@@ -214,15 +214,15 @@ mod tests {
         let events = journal();
         let message = |name: &str| resolve(&events, name).unwrap_err().to_string();
         assert!(
-            message("2").contains("tours qui en ont : 1, 3"),
+            message("2").contains("turns that have one: 1, 3"),
             "{}",
             message("2")
         );
-        assert!(message("7").contains("le tour 7"));
-        assert!(message("a1a").contains("checkpoint inconnu"), "too short");
-        assert!(message("a1a1a1f").contains("checkpoint inconnu"));
-        assert!(message("HEAD~1").contains("checkpoint inconnu"));
-        assert!(message("a1a").contains("tours qui en ont : 1, 3"));
+        assert!(message("7").contains("turn 7"));
+        assert!(message("a1a").contains("unknown checkpoint"), "too short");
+        assert!(message("a1a1a1f").contains("unknown checkpoint"));
+        assert!(message("HEAD~1").contains("unknown checkpoint"));
+        assert!(message("a1a").contains("turns that have one: 1, 3"));
         let mut twice = events.clone();
         twice.push(event(
             11,
@@ -233,7 +233,7 @@ mod tests {
         assert!(resolve(&twice, "a1a2c3c")
             .unwrap_err()
             .to_string()
-            .contains("plusieurs"));
+            .contains("several"));
         assert!(resolve(&[], "1").is_err());
     }
 

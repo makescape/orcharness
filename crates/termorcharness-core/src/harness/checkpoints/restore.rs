@@ -79,16 +79,16 @@ impl Harness {
         let (known, edit) = select(&events)?;
         if edit.is_some() {
             task.worktree.commit_of(&known.commit).map_err(|_| {
-                HarnessError::UnknownCheckpoint("le checkpoint du tour a disparu".into())
+                HarnessError::UnknownCheckpoint("the turn's checkpoint is gone".into())
             })?;
         }
         self.stop_rlm_jobs(task)?;
         let label = known.label();
         let backup = task.worktree.checkpoint(
-            &format!("termorcharness {} · avant le retour au {label}", task.id),
+            &format!("termorcharness {} · before going back to the {label}", task.id),
             &task.scratch,
         )?;
-        let message = format!("termorcharness {} · retour au {label}", task.id);
+        let message = format!("termorcharness {} · back to the {label}", task.id);
         // A checkpoint made before or after a rebase counts from the base it was made on.
         let before = task.worktree.base.clone();
         let base = Bases::read(&events)
@@ -111,7 +111,7 @@ impl Harness {
                     json!({ "target": known.commit, "backup": backup.commit, "error": reason }),
                 );
                 return Err(HarnessError::Restore(format!(
-                    "{reason} (le checkpoint {} garde le dossier d'avant)",
+                    "{reason} (checkpoint {} keeps the folder from before)",
                     short(&backup.commit)
                 )));
             }
@@ -236,11 +236,11 @@ struct TurnEditState {
 fn select_turn(events: &[Event], redo: bool) -> Result<(super::Known, TurnEdit), HarnessError> {
     let edits = TurnEdits::read(events);
     let no_checkpoint =
-        || HarnessError::UnknownCheckpoint("le checkpoint du tour a disparu".into());
+        || HarnessError::UnknownCheckpoint("the turn's checkpoint is gone".into());
     let (turn, known) = if redo {
         let (turn, backup) = edits
             .redo()
-            .ok_or_else(|| HarnessError::Restore("aucun tour à rétablir".into()))?;
+            .ok_or_else(|| HarnessError::Restore("no turn to redo".into()))?;
         (turn, resolve(events, backup).map_err(|_| no_checkpoint())?)
     } else {
         let turn = events
@@ -249,7 +249,7 @@ fn select_turn(events: &[Event], redo: bool) -> Result<(super::Known, TurnEdit),
             .filter(|event| event.kind == "turn.finished")
             .filter_map(|event| event.turn)
             .find(|&turn| !edits.is_reverted(turn))
-            .ok_or_else(|| HarnessError::Restore("aucun tour terminé à annuler".into()))?;
+            .ok_or_else(|| HarnessError::Restore("no finished turn to undo".into()))?;
         let started = events
             .iter()
             .find(|event| event.kind == "turn.started" && event.turn == Some(turn))
@@ -280,7 +280,7 @@ fn select_turn(events: &[Event], redo: bool) -> Result<(super::Known, TurnEdit),
                 .as_str()
                 .or_else(|| event.payload["consigne"].as_str())
         })
-        .ok_or_else(|| HarnessError::Restore("le message du tour est absent du journal".into()))?;
+        .ok_or_else(|| HarnessError::Restore("the turn's message is missing from the journal".into()))?;
     Ok((
         known,
         TurnEdit {

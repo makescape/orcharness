@@ -161,7 +161,7 @@ pub struct Rules {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("règles de l'utilisateur illisibles ({path}) : {source}")]
+#[error("unreadable user rules ({path}): {source}")]
 pub struct RulesError {
     path: String,
     source: std::io::Error,

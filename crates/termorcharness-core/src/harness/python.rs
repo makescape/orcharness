@@ -242,7 +242,7 @@ impl Harness {
             json!({ "outcome": "altered", "env": dir, "reason": reason }),
         );
         if let Err(error) = journaled {
-            eprintln!("[termorcharness] python.env non journalisé : {error}");
+            eprintln!("[termorcharness] python.env not journaled: {error}");
         }
         let journal = Arc::clone(&self.journal);
         let (data, base, recipe) = (
@@ -253,7 +253,7 @@ impl Harness {
         let rebuild = move || {
             let prepared = python_env::prepare(&data, &base, &recipe);
             if let Err(error) = journal_prepared(&journal, &base, &prepared) {
-                eprintln!("[termorcharness] python.env non journalisé : {error}");
+                eprintln!("[termorcharness] python.env not journaled: {error}");
             }
         };
         let scheduler = REBUILD_SCHEDULERS
@@ -272,7 +272,7 @@ impl Harness {
         };
         if let Err(error) = spawned {
             self.python_env_rebuild.store(false, Ordering::SeqCst);
-            eprintln!("[termorcharness] environnement Python non reconstruit : {error}");
+            eprintln!("[termorcharness] Python environment not rebuilt: {error}");
         }
     }
 
@@ -284,7 +284,7 @@ impl Harness {
     pub fn prepare_python_env(&self) -> Result<PythonEnvOutcome, HarnessError> {
         if !self.config.flags.on(Flag::PythonEnv) {
             return Ok(PythonEnvOutcome::Skipped(
-                "flag kernel.python_env coupé".into(),
+                "flag kernel.python_env off".into(),
             ));
         }
         // An altered environment is replaced right here, not on another thread.
@@ -298,7 +298,7 @@ impl Harness {
                 .ok_or(KernelError::NoPython)?,
             other => {
                 return Ok(PythonEnvOutcome::Skipped(format!(
-                    "le kernel prend {} ({})",
+                    "the kernel takes {} ({})",
                     chosen.path.display(),
                     json!(other).as_str().unwrap_or("?")
                 )))

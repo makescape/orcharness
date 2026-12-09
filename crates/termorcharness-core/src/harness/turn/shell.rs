@@ -53,10 +53,10 @@ impl Harness {
         let denial = match decision {
             Decision::Deny { reason } => Some(reason),
             Decision::Allow if task.mode() != mode => {
-                Some("Le mode a changé pendant l’approbation.".into())
+                Some("The mode changed during the approval.".into())
             }
             Decision::Allow if task.turn_control.blocks_admission() => {
-                Some("La commande a été interrompue.".into())
+                Some("The command was interrupted.".into())
             }
             Decision::Allow => None,
         };

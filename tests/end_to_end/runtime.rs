@@ -466,7 +466,7 @@ fn a_reviewer_that_keeps_calling_past_its_limit_is_stopped() {
     assert!(
         error
             .to_string()
-            .contains("limite de cellules de vérification"),
+            .contains("verification cell limit"),
         "{error}"
     );
     let events = h.journal().task_events(&t.id).unwrap();
@@ -1136,7 +1136,7 @@ fn in_the_bench_container_a_reviewer_that_cannot_be_confined_is_refused() {
         .to_string();
     println!("{error}");
     assert!(
-        error.contains("exigent un kernel réellement isolé en lecture seule"),
+        error.contains("require a truly isolated read-only kernel"),
         "{error}"
     );
     assert!(error.contains("refusé"), "{error}");
