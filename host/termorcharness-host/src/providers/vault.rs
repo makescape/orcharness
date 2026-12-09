@@ -69,7 +69,7 @@ pub fn check_reference(reference: &str) -> Result<(), String> {
     if valid {
         Ok(())
     } else {
-        Err(format!("référence de secret invalide : {reference:?}"))
+        Err(format!("invalid secret reference: {reference:?}"))
     }
 }
 
@@ -78,14 +78,14 @@ pub fn check_reference(reference: &str) -> Result<(), String> {
 fn check_value(reference: &str, value: &SecretValue) -> Result<(), String> {
     let text = value.expose();
     if text.is_empty() {
-        return Err(format!("secret {reference} : valeur vide"));
+        return Err(format!("secret {reference}: empty value"));
     }
     if text.len() > MAX_VALUE {
-        return Err(format!("secret {reference} : valeur de plus de 8 Kio"));
+        return Err(format!("secret {reference}: value over 8 KiB"));
     }
     if text.chars().any(char::is_control) {
         return Err(format!(
-            "secret {reference} : la valeur contient un caractère de contrôle (retour à la ligne ?)"
+            "secret {reference}: the value holds a control character (a line break?)"
         ));
     }
     Ok(())
@@ -202,7 +202,7 @@ mod file {
     }
 
     pub fn put(dir: &Path, reference: &str, value: &SecretValue) -> Result<(), String> {
-        let failed = |e: std::io::Error| format!("secret {reference} non enregistré : {e}");
+        let failed = |e: std::io::Error| format!("secret {reference} not saved: {e}");
         termorcharness_platform::private_dir(dir).map_err(failed)?;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -230,22 +230,21 @@ mod file {
 
     pub fn get(dir: &Path, reference: &str) -> Result<Option<SecretValue>, String> {
         let path = path(dir, reference);
-        let unreadable = |why: String| format!("secret {reference} illisible : {why}");
+        let unreadable = |why: String| format!("secret {reference} unreadable: {why}");
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(unreadable(e.to_string())),
         };
         if !meta.file_type().is_file() {
-            return Err(unreadable("pas un fichier ordinaire".into()));
+            return Err(unreadable("not a regular file".into()));
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             if meta.permissions().mode() & 0o077 != 0 {
                 return Err(unreadable(
-                    "lisible par d’autres que toi : remets-le en 0600 ou enregistre-le de nouveau"
-                        .into(),
+                    "readable by others than you: set it back to 0600 or save it again".into(),
                 ));
             }
         }
@@ -258,7 +257,7 @@ mod file {
             Err(e) => {
                 let mut bytes = e.into_bytes();
                 bytes.fill(0);
-                Err(unreadable("pas du texte UTF-8".into()))
+                Err(unreadable("not UTF-8 text".into()))
             }
         }
     }
@@ -267,7 +266,7 @@ mod file {
         match std::fs::symlink_metadata(path(dir, reference)) {
             Ok(meta) => Ok(meta.file_type().is_file()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(format!("secret {reference} illisible : {e}")),
+            Err(e) => Err(format!("secret {reference} unreadable: {e}")),
         }
     }
 
@@ -275,7 +274,7 @@ mod file {
         match std::fs::remove_file(path(dir, reference)) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(format!("secret {reference} non retiré : {e}")),
+            Err(e) => Err(format!("secret {reference} not removed: {e}")),
         }
     }
 }
@@ -293,14 +292,14 @@ mod keychain {
     fn failed(reference: &str, what: &str, e: security_framework::base::Error) -> String {
         let message = e.message().unwrap_or_default();
         format!(
-            "trousseau : secret {reference} {what} ({message}, code {})",
+            "keychain: secret {reference} {what} ({message}, code {})",
             e.code()
         )
     }
 
     pub fn put(account: &str, reference: &str, value: &SecretValue) -> Result<(), String> {
         passwords::set_generic_password(SERVICE, account, value.expose().as_bytes())
-            .map_err(|e| failed(reference, "non enregistré", e))
+            .map_err(|e| failed(reference, "not saved", e))
     }
 
     pub fn get(account: &str, reference: &str) -> Result<Option<SecretValue>, String> {
@@ -311,12 +310,12 @@ mod keychain {
                     let mut bytes = e.into_bytes();
                     bytes.fill(0);
                     Err(format!(
-                        "trousseau : secret {reference} illisible (pas du texte UTF-8)"
+                        "keychain: secret {reference} unreadable (not UTF-8 text)"
                     ))
                 }
             },
             Err(e) if e.code() == NOT_FOUND => Ok(None),
-            Err(e) => Err(failed(reference, "illisible", e)),
+            Err(e) => Err(failed(reference, "unreadable", e)),
         }
     }
 
@@ -330,7 +329,7 @@ mod keychain {
         match found {
             Ok(items) => Ok(!items.is_empty()),
             Err(e) if e.code() == NOT_FOUND => Ok(false),
-            Err(e) => Err(failed(reference, "illisible", e)),
+            Err(e) => Err(failed(reference, "unreadable", e)),
         }
     }
 
@@ -338,7 +337,7 @@ mod keychain {
         match passwords::delete_generic_password(SERVICE, account) {
             Ok(()) => Ok(true),
             Err(e) if e.code() == NOT_FOUND => Ok(false),
-            Err(e) => Err(failed(reference, "non retiré", e)),
+            Err(e) => Err(failed(reference, "not removed", e)),
         }
     }
 }
@@ -348,7 +347,7 @@ mod keychain {
 mod keychain {
     use super::*;
 
-    const ABSENT: &str = "pas de trousseau pris en charge sur cette machine";
+    const ABSENT: &str = "no supported keychain on this machine";
 
     pub fn put(_: &str, _: &str, _: &SecretValue) -> Result<(), String> {
         Err(ABSENT.into())
@@ -435,7 +434,7 @@ mod tests {
         std::fs::write(&elsewhere, FAKE).unwrap();
         std::os::unix::fs::symlink(&elsewhere, dir.join("provider-env-x-k")).unwrap();
         let error = vault.get("provider-env-x-k").unwrap_err();
-        assert!(error.contains("pas un fichier ordinaire"), "{error}");
+        assert!(error.contains("not a regular file"), "{error}");
         assert!(!vault.contains("provider-env-x-k").unwrap());
     }
 
@@ -465,7 +464,7 @@ mod tests {
             let error = vault
                 .put("provider-env-x-k", &SecretValue::new(bad.into()))
                 .unwrap_err();
-            assert!(error.starts_with("secret provider-env-x-k :"), "{error:?}");
+            assert!(error.starts_with("secret provider-env-x-k:"), "{error:?}");
         }
         let error = vault
             .put(
@@ -473,7 +472,7 @@ mod tests {
                 &SecretValue::new("x".repeat(MAX_VALUE + 1)),
             )
             .unwrap_err();
-        assert!(error.contains("8 Kio"));
+        assert!(error.contains("8 KiB"));
     }
 
     #[test]
@@ -494,7 +493,7 @@ mod tests {
         }
         let error = vault.get("provider-env-x-k").unwrap_err();
         assert!(
-            error.contains("provider-env-x-k") && error.contains("vide"),
+            error.contains("provider-env-x-k") && error.contains("empty"),
             "{error}"
         );
     }

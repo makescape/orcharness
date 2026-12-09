@@ -23,7 +23,7 @@ fn every_driver_has_its_default_instance_and_its_borrowed_login() {
     let views = host.provider_instances().unwrap();
     let listed = ids(&views);
     for id in ["codex-cli", "codex", "claude-cli", "claude"] {
-        assert!(listed.contains(&id), "{id} absent de {listed:?}");
+        assert!(listed.contains(&id), "{id} missing from {listed:?}");
     }
     // The borrowed login first, then the default one, per driver.
     let at = |id| listed.iter().position(|l| *l == id).unwrap();
@@ -54,7 +54,7 @@ fn an_old_claude_account_becomes_an_instance_in_its_own_folder() {
     let view = views
         .iter()
         .find(|v| v.id.as_str() == id)
-        .expect("compte non importé");
+        .expect("account not imported");
     assert_eq!(view.label.as_deref(), Some("Travail"));
     assert_eq!(view.legacy_account.as_deref(), Some(account.id.as_str()));
     assert_eq!(view.availability, Availability::Ready);
@@ -125,13 +125,13 @@ fn an_entry_of_an_unknown_driver_is_listed_unavailable_and_kept() {
 #[test]
 fn an_unreadable_book_is_an_error_and_never_written_over() {
     let (dir, host) = host();
-    std::fs::write(store::path(dir.path()), "{ pas du json").unwrap();
+    std::fs::write(store::path(dir.path()), "{ not json").unwrap();
     claude_accounts::create(dir.path(), "Travail").unwrap();
     let error = host.provider_instances().unwrap_err();
-    assert!(error.contains("illisible"), "{error}");
+    assert!(error.contains("unreadable"), "{error}");
     assert_eq!(
         std::fs::read_to_string(store::path(dir.path())).unwrap(),
-        "{ pas du json"
+        "{ not json"
     );
 }
 
@@ -142,7 +142,7 @@ fn a_book_of_a_newer_version_is_read_but_not_written_over() {
     std::fs::write(store::path(dir.path()), text).unwrap();
     claude_accounts::create(dir.path(), "Travail").unwrap();
     let error = host.provider_instances().unwrap_err();
-    assert!(error.contains("plus récente"), "{error}");
+    assert!(error.contains("newer"), "{error}");
     assert_eq!(
         std::fs::read_to_string(store::path(dir.path())).unwrap(),
         text
@@ -168,7 +168,7 @@ fn a_home_outside_the_data_directory_or_a_wrong_method_is_unavailable() {
             .availability
             .clone()
     };
-    assert!(matches!(state("claude-loin"), Availability::Unavailable(r) if r.contains("sort")));
+    assert!(matches!(state("claude-loin"), Availability::Unavailable(r) if r.contains("leaves")));
     assert!(matches!(state("claude-cle"), Availability::Unavailable(_)));
     assert!(
         matches!(state("claude-var"), Availability::Unavailable(r) if r.contains("NODE_OPTIONS"))
@@ -227,7 +227,7 @@ fn an_old_codex_account_becomes_an_instance_beside_a_homonymous_claude_one() {
     let view = views
         .iter()
         .find(|v| v.id == on_codex)
-        .expect("compte non importé");
+        .expect("account not imported");
     assert_eq!(
         (view.driver.as_str(), view.label.as_deref()),
         ("codex", Some("Travail"))
@@ -270,7 +270,7 @@ fn an_api_key_instance_is_ready_only_once_its_key_is_in_the_vault() {
     api_key_book(dir.path(), API_INSTANCE);
     let views = host.provider_instances().unwrap();
     assert!(
-        matches!(state(&views, "claude-api"), Availability::Unavailable(r) if r.contains("clé absente du coffre de la machine")),
+        matches!(state(&views, "claude-api"), Availability::Unavailable(r) if r.contains("key missing from the machine's vault")),
         "{:?}",
         state(&views, "claude-api")
     );
@@ -278,7 +278,10 @@ fn an_api_key_instance_is_ready_only_once_its_key_is_in_the_vault() {
     let id = InstanceId::parse("claude-api").unwrap();
     let instance = book.get(&id).unwrap().unwrap();
     let error = resolve_env(dir.path(), &instance).unwrap_err();
-    assert!(error.contains("clé absente du coffre"), "{error}");
+    assert!(
+        error.contains("key missing from the machine's vault"),
+        "{error}"
+    );
 
     let vault = Vault::for_machine(dir.path());
     assert_eq!(
@@ -340,14 +343,14 @@ fn a_key_goes_by_reference_to_an_api_key_instance_only() {
     let views = host.provider_instances().unwrap();
     let reason = |id: &str| match state(&views, id) {
         Availability::Unavailable(reason) => reason,
-        other => panic!("{id} : {other:?}"),
+        other => panic!("{id}: {other:?}"),
     };
     assert!(reason("claude-lit").contains("providers.json"));
-    assert!(reason("claude-sub").contains("« clé d’API »"));
-    assert!(reason("claude-none").contains("une clé et une seule"));
-    assert!(reason("claude-lent").contains("login du CLI"));
+    assert!(reason("claude-sub").contains("\"API key\""));
+    assert!(reason("claude-none").contains("one key and only one"));
+    assert!(reason("claude-lent").contains("CLI's login"));
     assert!(reason("claude-oai").contains("OPENAI_API_KEY"));
-    assert!(reason("claude-out").contains("référence de secret invalide"));
+    assert!(reason("claude-out").contains("invalid secret reference"));
     for id in ["claude-lit", "claude-sub"] {
         assert!(!reason(id).contains("fake-"), "{}", reason(id));
     }

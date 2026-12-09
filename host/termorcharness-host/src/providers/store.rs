@@ -48,7 +48,7 @@ impl Book {
 }
 
 pub fn decode(value: &Value) -> Result<Instance, String> {
-    serde_json::from_value(value.clone()).map_err(|e| format!("instance illisible : {e}"))
+    serde_json::from_value(value.clone()).map_err(|e| format!("instance unreadable: {e}"))
 }
 
 pub fn path(data_dir: &Path) -> PathBuf {
@@ -67,11 +67,11 @@ pub fn load(data_dir: &Path) -> Result<Book, String> {
                 ..Book::default()
             })
         }
-        Err(e) => return Err(format!("{} illisible : {e}", path.display())),
+        Err(e) => return Err(format!("{} unreadable: {e}", path.display())),
     };
     serde_json::from_str(&text).map_err(|e| {
         format!(
-            "{} illisible ({e}) : termorcharness ne le réécrit pas, corrige-le ou retire-le",
+            "{} unreadable ({e}): termorcharness does not rewrite it, fix it or remove it",
             path.display()
         )
     })
@@ -82,7 +82,7 @@ pub fn load(data_dir: &Path) -> Result<Book, String> {
 pub fn save(data_dir: &Path, book: &Book) -> Result<(), String> {
     if book.version > VERSION {
         return Err(format!(
-            "{} vient d’une version plus récente de termorcharness (version {}) : il n’est pas réécrit",
+            "{} comes from a newer version of termorcharness (version {}): it is not rewritten",
             FILE, book.version
         ));
     }
@@ -107,7 +107,7 @@ pub fn save(data_dir: &Path, book: &Book) -> Result<(), String> {
     })();
     if let Err(e) = written {
         let _ = std::fs::remove_file(&temp);
-        return Err(format!("{} non enregistré : {e}", target.display()));
+        return Err(format!("{} not saved: {e}", target.display()));
     }
     Ok(())
 }

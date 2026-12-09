@@ -36,13 +36,13 @@ pub(super) fn check(
         let name = var.name.as_str();
         if !spec.env.contains(&name) {
             return Err(format!(
-                "variable {name} refusée pour {} : seules celles que son moteur déclare passent",
+                "variable {name} refused for {}: only those its engine declares go through",
                 engine.name()
             ));
         }
         if var.value.is_some() == var.secret.is_some() {
             return Err(format!(
-                "variable {name} : une valeur ou un secret, l’un des deux"
+                "variable {name}: a value or a secret, one of the two"
             ));
         }
         if !SECRET_VARS.contains(&name) {
@@ -50,12 +50,12 @@ pub(super) fn check(
         }
         if var.value.is_some() {
             return Err(format!(
-                "variable {name} : une clé ne s’écrit pas dans providers.json, seulement dans le coffre de la machine"
+                "variable {name}: a key is not written in providers.json, only in the machine's vault"
             ));
         }
         if instance.auth != AuthMethod::ApiKey {
             return Err(format!(
-                "variable {name} : une clé d’API ne sert qu’à une instance « clé d’API »"
+                "variable {name}: an API key only serves an \"API key\" instance"
             ));
         }
         keys += 1;
@@ -63,12 +63,12 @@ pub(super) fn check(
     if instance.auth == AuthMethod::ApiKey {
         if keys != 1 {
             return Err(format!(
-                "une instance « clé d’API » de {} a une clé et une seule",
+                "an \"API key\" instance of {} has one key and only one",
                 engine.name()
             ));
         }
         if instance.home == Home::Borrowed {
-            return Err("une instance « clé d’API » n’emprunte pas le login du CLI".into());
+            return Err("an \"API key\" instance does not borrow the CLI's login".into());
         }
     }
     for var in &instance.environment {
@@ -78,7 +78,7 @@ pub(super) fn check(
         check_reference(reference)?;
         if !vault.contains(reference)? {
             return Err(format!(
-                "{} : clé absente du coffre de la machine",
+                "{}: key missing from the machine's vault",
                 var.name
             ));
         }
@@ -96,7 +96,7 @@ pub fn resolve_env(
 ) -> Result<Vec<(String, SecretValue)>, String> {
     let engine = EngineChoice::parse_on(&instance.driver, data_dir)?;
     if !instance.enabled {
-        return Err("instance désactivée".into());
+        return Err("instance disabled".into());
     }
     let vault = Vault::for_machine(data_dir);
     check(engine, instance, &vault)?;
@@ -106,10 +106,10 @@ pub fn resolve_env(
             (Some(value), None) => SecretValue::new(value.clone()),
             (None, Some(reference)) => vault
                 .get(reference)?
-                .ok_or_else(|| format!("{} : clé absente du coffre de la machine", var.name))?,
+                .ok_or_else(|| format!("{}: key missing from the machine's vault", var.name))?,
             _ => {
                 return Err(format!(
-                    "variable {} : une valeur ou un secret, l’un des deux",
+                    "variable {}: a value or a secret, one of the two",
                     var.name
                 ))
             }

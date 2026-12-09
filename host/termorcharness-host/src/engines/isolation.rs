@@ -93,8 +93,8 @@ impl EngineChoice {
             Ok(declared)
         } else {
             Err(format!(
-                "moteur {} refusé : ses outils ne sont pas là où le registre l’annonce \
-                 ({declared:?} annoncé, {actual:?} constaté)",
+                "engine {} refused: its tools are not where the registry says \
+                 ({declared:?} declared, {actual:?} found)",
                 self.name()
             ))
         }

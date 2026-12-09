@@ -45,7 +45,7 @@ impl Bound {
         data_dir: &Path,
     ) -> Result<(EngineIdentity, Vec<(String, SecretValue)>), String> {
         if !self.entry.enabled {
-            return Err(format!("instance {} désactivée", self.id));
+            return Err(format!("instance {} disabled", self.id));
         }
         // Switched off since the session was bound: refused at its engine's next start.
         if let Some(refused) = EngineChoice::parse_on(&self.entry.driver, data_dir)
@@ -117,14 +117,14 @@ pub(super) fn entry_of(
         None => match implicit(engine).into_iter().find(|(i, _)| i == id) {
             Some((_, entry)) => entry,
             None if book.removed.contains(id.as_str()) => {
-                return Err(format!("l’instance {id} a été retirée"))
+                return Err(format!("instance {id} was removed"))
             }
-            None => return Err(format!("instance {id} inconnue sur cette machine")),
+            None => return Err(format!("instance {id} unknown on this machine")),
         },
     };
     if entry.driver != engine.id() {
         return Err(format!(
-            "l’instance {id} n’est pas une instance de {}",
+            "instance {id} is not an instance of {}",
             engine.name()
         ));
     }
@@ -145,8 +145,8 @@ pub(super) fn require_ready(
     let default = *id == InstanceId::default_of(engine.id());
     match availability(data_dir, engine, default, entry) {
         Availability::Ready => Ok(()),
-        Availability::Disabled => Err(format!("instance {id} désactivée")),
-        Availability::Unavailable(reason) => Err(format!("instance {id} indisponible : {reason}")),
+        Availability::Disabled => Err(format!("instance {id} disabled")),
+        Availability::Unavailable(reason) => Err(format!("instance {id} unavailable: {reason}")),
     }
 }
 
@@ -162,7 +162,7 @@ pub(super) fn bind_entry(
         let home = entry
             .home
             .managed_dir(data_dir)?
-            .ok_or("une instance « clé d’API » a son propre dossier")?;
+            .ok_or("an \"API key\" instance has its own folder")?;
         let account = AccountId::parse(id.as_str()).map_err(|e| e.to_string())?;
         (account, Some(home))
     } else if entry.home == Home::Borrowed {
@@ -173,7 +173,7 @@ pub(super) fn bind_entry(
         (AccountId::default(), None)
     } else {
         return Err(format!(
-            "instance {id} : cette méthode de connexion ne lance pas encore de session"
+            "instance {id}: this connection method does not start a session yet"
         ));
     };
     if home.is_none() {
@@ -268,7 +268,7 @@ impl HarnessHost {
                 let ready = self.ready_ref().ok()?;
                 EngineChoice::of_provider_on(provider, &ready.data_dir)
             })
-            .ok_or_else(|| format!("fournisseur inconnu : {provider}"))?;
+            .ok_or_else(|| format!("unknown provider: {provider}"))?;
         let data_dir = self.ready_ref()?.data_dir.clone();
         let entry = {
             let (_held, book) = self.book()?;
@@ -290,13 +290,13 @@ impl HarnessHost {
                 let read = super::resolve_env(&data_dir, &entry).and_then(|resolved| {
                     let (_, key) = resolved
                         .first()
-                        .ok_or("clé absente du coffre de la machine")?;
+                        .ok_or("key missing from the machine's vault")?;
                     super::openrouter::key_note(key)
                 });
                 match read {
                     Ok(note) => view.note = Some(note),
                     Err(reason) => {
-                        view.connected = !reason.contains("refusée");
+                        view.connected = !reason.contains("refused");
                         view.error = Some(reason);
                     }
                 }
@@ -448,7 +448,7 @@ mod tests {
         let refused = host
             .bind_instance(openrouter, Some(&id), &AccountId::default())
             .unwrap_err();
-        assert!(refused.contains("OpenRouter désactivé"), "{refused}");
+        assert!(refused.contains("OpenRouter disabled"), "{refused}");
         host.driver_enable("openrouter", true).unwrap();
         let bound = host
             .bind_instance(openrouter, Some(&id), &AccountId::default())
@@ -456,7 +456,7 @@ mod tests {
         // Switched off while a session runs on it: its engine's next start is refused.
         host.driver_enable("openrouter", false).unwrap();
         let refused = bound.identity(dir.path()).unwrap_err();
-        assert!(refused.contains("OpenRouter désactivé"), "{refused}");
+        assert!(refused.contains("OpenRouter disabled"), "{refused}");
     }
 
     /// An instance that is not ready is refused with its reason, never replaced.
@@ -473,7 +473,7 @@ mod tests {
         let refused = host
             .bind_instance(claude(), Some(&id), &AccountId::default())
             .unwrap_err();
-        assert!(refused.contains("désactivée"), "{refused}");
+        assert!(refused.contains("disabled"), "{refused}");
         host.update_provider_instance(InstanceUpdate {
             instance: id.to_string(),
             label: None,
@@ -487,17 +487,18 @@ mod tests {
             .bind_instance(claude(), Some(&id), &AccountId::default())
             .unwrap_err();
         assert!(
-            refused.contains("indisponible") && refused.contains("clé absente du coffre"),
+            refused.contains("unavailable")
+                && refused.contains("key missing from the machine's vault"),
             "{refused}"
         );
         let gone = InstanceId::parse("claude-absente").unwrap();
         let refused = host
             .bind_instance(claude(), Some(&gone), &AccountId::default())
             .unwrap_err();
-        assert!(refused.contains("inconnue"), "{refused}");
+        assert!(refused.contains("unknown"), "{refused}");
         // A session start says it before anything is made.
         if termorcharness_sandbox::require().is_ok() {
-            let repo = dir.path().join("projet");
+            let repo = dir.path().join("project");
             std::fs::create_dir_all(&repo).unwrap();
             let refused = host
                 .start(
@@ -521,7 +522,10 @@ mod tests {
                     false,
                 )
                 .unwrap_err();
-            assert!(refused.contains("clé absente du coffre"), "{refused}");
+            assert!(
+                refused.contains("key missing from the machine's vault"),
+                "{refused}"
+            );
             assert!(host.sessions().unwrap().is_empty());
         }
     }
@@ -591,7 +595,7 @@ mod tests {
         let direct = host
             .add_provider_instance(InstanceAdd {
                 driver: "codex".into(),
-                label: "Directe".into(),
+                label: "Direct".into(),
                 auth: AuthMethod::ApiKey,
                 endpoint: None,
                 api_key: Some(key.into()),
@@ -619,6 +623,6 @@ mod tests {
         let refused = host
             .bind_instance(claude(), Some(&id), &AccountId::default())
             .unwrap_err();
-        assert!(refused.contains("adresse"), "{refused}");
+        assert!(refused.contains("address"), "{refused}");
     }
 }

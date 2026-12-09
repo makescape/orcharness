@@ -97,37 +97,37 @@ fn malformed_entries_are_refused_with_their_reason() {
         (
             "no address",
             Box::new(|e| drop(e.as_object_mut().unwrap().remove("baseUrl"))),
-            "adresse absente",
+            "address missing",
         ),
         (
             "address not a string",
             Box::new(|e| e["baseUrl"] = json!(42)),
-            "n’est pas une adresse",
+            "is not an address",
         ),
         (
             "http",
             Box::new(|e| e["baseUrl"] = json!("http://llm.example/v1")),
-            "http:// refusée",
+            "http:// refused",
         ),
         (
             "loopback http",
             Box::new(|e| e["baseUrl"] = json!("http://127.0.0.1:8080/v1")),
-            "http:// refusée",
+            "http:// refused",
         ),
         (
             "another scheme",
             Box::new(|e| e["baseUrl"] = json!("ftp://llm.example/v1")),
-            "ftp:// refusée",
+            "ftp:// refused",
         ),
         (
             "credentials",
             Box::new(|e| e["baseUrl"] = json!("https://user:pw@llm.example/v1")),
-            "identifiants",
+            "credentials",
         ),
         (
             "query",
             Box::new(|e| e["baseUrl"] = json!("https://llm.example/v1?key=x")),
-            "sans paramètres",
+            "without query",
         ),
         (
             "unreadable",
@@ -137,62 +137,62 @@ fn malformed_entries_are_refused_with_their_reason() {
         (
             "spaces",
             Box::new(|e| e["baseUrl"] = json!("https://llm.example/v 1")),
-            "baseUrl invalide",
+            "invalid baseUrl",
         ),
         (
             "no protocol",
             Box::new(|e| drop(e.as_object_mut().unwrap().remove("protocol"))),
-            "protocole absent",
+            "protocol missing",
         ),
         (
             "unknown protocol",
             Box::new(|e| e["protocol"] = json!("anthropic-messages")),
-            "inconnu",
+            "unknown protocol",
         ),
         (
             "no models",
             Box::new(|e| drop(e.as_object_mut().unwrap().remove("models"))),
-            "modèles absents",
+            "models missing",
         ),
         (
             "empty models",
             Box::new(|e| e["models"] = json!([])),
-            "de 1 à",
+            "1 to",
         ),
         (
             "models of another shape",
             Box::new(|e| e["models"] = json!({ "discover": true })),
-            "liste de modèles",
+            "list of models",
         ),
         (
             "unknown model field",
             Box::new(|e| e["models"][0]["context"] = json!(1)),
-            "champ de modèle inconnu",
+            "unknown model field",
         ),
         (
             "model without id",
             Box::new(|e| e["models"] = json!([{ "name": "x" }])),
-            "sans identifiant",
+            "without an identifier",
         ),
         (
             "model id with spaces",
             Box::new(|e| e["models"][1]["id"] = json!("a b")),
-            "identifiant de modèle invalide",
+            "invalid model identifier",
         ),
         (
             "duplicate model",
             Box::new(|e| e["models"][1]["id"] = json!("mock-large")),
-            "deux fois",
+            "twice",
         ),
         (
             "zero context",
             Box::new(|e| e["models"][0]["contextTokens"] = json!(0)),
-            "entier positif",
+            "positive integer",
         ),
         (
             "images not a bool",
             Box::new(|e| e["models"][0]["images"] = json!("yes")),
-            "true ou false",
+            "true or false",
         ),
     ];
     for (case, change, reason) in cases {
@@ -223,12 +223,12 @@ fn with_the_flag_off_a_declarative_instance_is_what_it_was_before_the_driver() {
     assert_eq!(view.driver, DRIVER);
     assert_eq!(
         unavailable(&view),
-        "moteur « openai-compatible » inconnu de cette version de termorcharness"
+        "engine \"openai-compatible\" unknown to this version of termorcharness"
     );
     // The driver's name is refused as an unknown engine's, nothing is written.
     let unknown = EngineChoice::parse(DRIVER).unwrap_err();
     assert!(
-        unknown.starts_with("moteur openai-compatible non branché"),
+        unknown.starts_with("engine openai-compatible is not plugged"),
         "{unknown}"
     );
     assert_eq!(host.engine_named(DRIVER).unwrap_err(), unknown);
@@ -279,14 +279,14 @@ fn a_missing_or_literal_key_and_a_broken_entry_stay_listed_unavailable() {
         ],
     );
     // Before its key is in the vault.
-    assert!(unavailable(&listed(&host, ID)).contains("clé absente du coffre"));
+    assert!(unavailable(&listed(&host, ID)).contains("key missing from the machine's vault"));
     let literal = unavailable(&listed(&host, "openai-compatible-literal"));
     assert!(
-        literal.contains("coffre") && !literal.contains("literal-in"),
+        literal.contains("vault") && !literal.contains("literal-in"),
         "{literal}"
     );
     assert!(unavailable(&listed(&host, "openai-compatible-http")).contains("http://"));
-    assert!(unavailable(&listed(&host, "openai-compatible-garbled")).contains("illisible"));
+    assert!(unavailable(&listed(&host, "openai-compatible-garbled")).contains("unreadable"));
     // Its key, through the existing call: ready, and nothing of it in the view.
     store_key(&host);
     let view = listed(&host, ID);
@@ -300,7 +300,7 @@ fn a_missing_or_literal_key_and_a_broken_entry_stay_listed_unavailable() {
     let refused = host
         .add_provider_instance(crate::providers::InstanceAdd {
             driver: DRIVER.into(),
-            label: "Autre".into(),
+            label: "Other".into(),
             auth: crate::providers::AuthMethod::ApiKey,
             endpoint: None,
             api_key: Some(KEY.into()),
@@ -367,7 +367,7 @@ fn a_declarative_session_offers_its_own_driver_to_its_agents() {
     // Its flag off since: the name is refused as an unknown engine's.
     std::fs::remove_file(dir.path().join("flags.json")).unwrap();
     let refused = agents.models(DRIVER).unwrap_err();
-    assert!(refused.contains("non branché"), "{refused}");
+    assert!(refused.contains("not plugged"), "{refused}");
 }
 
 #[test]
@@ -389,7 +389,7 @@ fn a_ready_instance_binds_its_own_key_and_lists_only_its_declared_models() {
     let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(ids, ["mock-large", "mock-small"]);
     assert_eq!(models[0].name, "Mock Large");
-    assert_eq!(models[0].description, "Via Mock · contexte 131 k");
+    assert_eq!(models[0].description, "Via Mock · context 131 k");
     assert_eq!(models[1].description, "Via Mock");
     assert_eq!(models[0].modes.len(), 4);
     // The registry the window reads now names it.
@@ -474,7 +474,7 @@ fn openrouter_instances_and_driver_are_unchanged() {
     book["instances"][view.id.as_str()]["baseUrl"] = json!("https://elsewhere.example/v1");
     book["instances"][view.id.as_str()]["protocol"] = json!(PROTOCOL);
     std::fs::write(&path, book.to_string()).unwrap();
-    assert!(unavailable(&listed(&host, view.id.as_str())).contains("adresse"));
+    assert!(unavailable(&listed(&host, view.id.as_str())).contains("address"));
     let router = EngineChoice::parse("openrouter").unwrap();
     assert!(router.is_api());
     assert_eq!(
@@ -599,7 +599,7 @@ fn contract_a_turn_with_a_tool_call_against_the_mock() {
             "200 OK",
             "text/event-stream",
             sse(&[
-                json!({"choices":[{"delta":{"content":"fini"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3}}),
+                json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3}}),
             ]),
         ),
     ]);
@@ -651,7 +651,7 @@ fn contract_a_turn_with_a_tool_call_against_the_mock() {
             _ => {}
         }
     }
-    assert_eq!(said, "fini");
+    assert_eq!(said, "done");
     assert!(
         kinds.iter().all(|kind| kind == "openai-compatible.usage"),
         "{kinds:?}"
@@ -701,7 +701,7 @@ fn contract_permanent_endpoint_failures_end_the_turn_with_their_status_and_no_re
         engine.start_turn("x").unwrap();
         let error = step(engine.as_mut(), None).unwrap_err();
         assert!(
-            error.contains(&format!("Mock a répondu HTTP {code}")),
+            error.contains(&format!("Mock answered HTTP {code}")),
             "{error}"
         );
         assert!(!error.contains(KEY), "{error}");
@@ -719,15 +719,15 @@ fn contract_a_malformed_stream_chunk_fails_the_turn() {
     for (body, reason) in [
         (
             "data: {not json\n\n".to_owned(),
-            "événement Mock JSON illisible",
+            "Mock JSON event unreadable",
         ),
         (
             "data: {\"nothing\":1}\n\ndata: [DONE]\n\n".to_owned(),
-            "flux Mock sans choices",
+            "Mock stream without choices",
         ),
         (
             "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n".to_owned(),
-            "flux Mock incomplet",
+            "Mock stream incomplete",
         ),
     ] {
         let (url, _seen) = mock(vec![("200 OK", "text/event-stream", body)]);
@@ -754,7 +754,7 @@ fn contract_a_model_out_of_the_declared_list_is_refused() {
         })
         .unwrap_err();
     assert!(
-        refused.0.contains("modèle absent du catalogue Mock"),
+        refused.0.contains("model missing from the Mock catalog"),
         "{}",
         refused.0
     );
@@ -785,12 +785,20 @@ fn contract_model_discovery_reads_the_list_or_says_why_not() {
     let head = seen.recv_timeout(Duration::from_secs(5)).unwrap().head;
     assert!(head.starts_with("GET /v1/models "), "{head}");
     for (status, body, reason) in [
-        ("401 Unauthorized", "{}".to_owned(), "clé refusée par Mock"),
+        ("401 Unauthorized", "{}".to_owned(), "key refused by Mock"),
         ("429 Too Many Requests", "{}".to_owned(), "HTTP 429"),
         ("500 Internal Server Error", KEY.to_owned(), "HTTP 500"),
-        ("200 OK", "not json".to_owned(), "illisible"),
-        ("200 OK", json!({ "data": [] }).to_string(), "aucun modèle"),
-        ("200 OK", json!({ "models": [] }).to_string(), "sans data"),
+        ("200 OK", "not json".to_owned(), "unreadable"),
+        (
+            "200 OK",
+            json!({ "data": [] }).to_string(),
+            "lists no model",
+        ),
+        (
+            "200 OK",
+            json!({ "models": [] }).to_string(),
+            "without data",
+        ),
     ] {
         let (url, _seen) = mock(vec![(status, "application/json", body)]);
         let error = discover(&format!("{url}/models"), false, "Mock", &key).unwrap_err();

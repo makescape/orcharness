@@ -26,7 +26,7 @@ impl InstanceId {
         if valid {
             Ok(Self(value.to_owned()))
         } else {
-            Err(format!("identifiant d’instance invalide : {value:?}"))
+            Err(format!("invalid instance identifier: {value:?}"))
         }
     }
 
@@ -94,7 +94,7 @@ impl Home {
                 .all(|component| matches!(component, Component::Normal(_)));
         if !below {
             return Err(format!(
-                "dossier d’instance invalide : {relative:?} sort des données de termorcharness"
+                "invalid instance folder: {relative:?} leaves the termorcharness data"
             ));
         }
         Ok(Some(data_dir.join(path)))
@@ -165,7 +165,7 @@ pub use termorcharness_rpc::providers::Availability;
 pub struct InstanceView {
     pub id: InstanceId,
     pub driver: String,
-    /// `None`: the window names it (its driver's provider, « Compte du CLI »).
+    /// `None`: the window names it (its driver's provider, "CLI account").
     pub label: Option<String>,
     pub auth: AuthMethod,
     pub borrowed: bool,

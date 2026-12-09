@@ -174,7 +174,7 @@ for line in sys.stdin:
     fn a_linux_sign_in_asks_for_a_device_code_and_keeps_it_for_the_window() {
         let Some(python) = termorcharness_kernel::find_python() else {
             termorcharness_sandbox::testing::skip(
-                "le faux app-server est un script Python 3, introuvable ici",
+                "the fake app-server is a Python 3 script, not found here",
             );
             return;
         };

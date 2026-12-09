@@ -87,7 +87,7 @@ impl Request {
                         }
                     }),
                     Err(_) => {
-                        let _ = sender.send(Wire::Error("exécuteur API indisponible".into()));
+                        let _ = sender.send(Wire::Error("API executor unavailable".into()));
                     }
                 }
             })
@@ -166,12 +166,12 @@ async fn error_category(mut response: reqwest::Response) -> Option<&'static str>
         .filter_map(|field| error[field].as_str())
         .find_map(|code| match code {
             "insufficient_quota" | "billing_hard_limit_reached" | "billing_error" => {
-                Some("quota épuisé")
+                Some("quota used up")
             }
-            "content_policy_violation" | "content_filter" => Some("demande refusée"),
-            "invalid_api_key" | "authentication_error" => Some("authentification refusée"),
-            "rate_limit_exceeded" | "rate_limit_error" => Some("limitation temporaire"),
-            "overloaded_error" | "server_overloaded" => Some("service surchargé"),
+            "content_policy_violation" | "content_filter" => Some("request refused"),
+            "invalid_api_key" | "authentication_error" => Some("authentication refused"),
+            "rate_limit_exceeded" | "rate_limit_error" => Some("temporary rate limit"),
+            "overloaded_error" | "server_overloaded" => Some("service overloaded"),
             _ => None,
         })
 }
@@ -191,9 +191,9 @@ async fn stream(
         .timeout(Duration::from_secs(180))
         .user_agent("termorcharness-desktop")
         .build()
-        .map_err(|_| "client HTTPS indisponible")?;
+        .map_err(|_| "HTTPS client unavailable")?;
     let name = &target.name;
-    let encoded = serde_json::to_vec(&body).map_err(|_| "requête JSON invalide")?;
+    let encoded = serde_json::to_vec(&body).map_err(|_| "invalid JSON request")?;
     let mut attempt = 0u32;
     // Retry only before a successful response starts. A stream already accepted
     // by the provider may have delivered usage or an action to the harness.
@@ -216,21 +216,21 @@ async fn stream(
                     .and_then(|v| v.parse::<u64>().ok());
                 let category = error_category(reply).await;
                 let detail = format!(
-                    "{name} a répondu HTTP {} ({})",
+                    "{name} answered HTTP {} ({})",
                     status.as_u16(),
                     category
                         .or_else(|| status.canonical_reason())
-                        .unwrap_or("erreur fournisseur")
+                        .unwrap_or("provider error")
                 );
                 let transient = matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504 | 529)
                     && !matches!(
                         category,
-                        Some("quota épuisé" | "demande refusée" | "authentification refusée")
+                        Some("quota used up" | "request refused" | "authentication refused")
                     );
                 (detail, wait, transient)
             }
             Err(error) => (
-                format!("{name} injoignable ou délai de réponse dépassé"),
+                format!("{name} unreachable or answer timed out"),
                 None,
                 error.is_connect(),
             ),
@@ -240,7 +240,7 @@ async fn stream(
             let retry = wait
                 .map(|seconds| format!(", Retry-After {seconds} s"))
                 .unwrap_or_default();
-            return Err(format!("{detail}, tentative {}{retry}", attempt + 1));
+            return Err(format!("{detail}, attempt {}{retry}", attempt + 1));
         }
         attempt += 1;
         if !send(
@@ -262,7 +262,7 @@ async fn stream(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| format!("flux {name} interrompu"))?
+        .map_err(|_| format!("{name} stream interrupted"))?
     {
         for wire in decoder.feed(&chunk)? {
             let done = matches!(wire, Wire::Done);
@@ -271,7 +271,7 @@ async fn stream(
             }
         }
     }
-    Err(format!("flux {name} incomplet : fin de réponse absente"))
+    Err(format!("{name} stream incomplete: end of answer missing"))
 }
 
 struct Decoder {
@@ -294,7 +294,7 @@ impl Decoder {
     fn feed(&mut self, chunk: &[u8]) -> Result<Vec<Wire>, String> {
         self.bytes = self.bytes.saturating_add(chunk.len());
         if self.bytes > MAX_BYTES {
-            return Err(format!("réponse {} de plus de 8 Mio", self.name));
+            return Err(format!("{} answer over 8 MiB", self.name));
         }
         self.pending.extend_from_slice(chunk);
         let mut result = Vec::new();
@@ -311,7 +311,7 @@ impl Decoder {
                     break;
                 }
                 let value = serde_json::from_slice(&data)
-                    .map_err(|_| format!("événement {} JSON illisible", self.name))?;
+                    .map_err(|_| format!("{} JSON event unreadable", self.name))?;
                 result.push(Wire::Chunk(value));
             } else if let Some(mut data) = line.strip_prefix(b"data:") {
                 if data.first() == Some(&b' ') {
@@ -345,7 +345,7 @@ mod tests {
                 .feed(b"data: bad\n\n")
                 .err()
                 .unwrap(),
-            "événement OpenRouter JSON illisible"
+            "OpenRouter JSON event unreadable"
         );
         let mut decoder = Decoder::new("OpenRouter");
         decoder.bytes = MAX_BYTES;
@@ -421,7 +421,7 @@ mod tests {
         ));
         let second = start();
         assert!(
-            matches!(second.receiver.recv_timeout(Duration::from_secs(3)), Ok(Wire::Error(s)) if s.contains("quota épuisé") && !s.contains("hidden fixture"))
+            matches!(second.receiver.recv_timeout(Duration::from_secs(3)), Ok(Wire::Error(s)) if s.contains("quota used up") && !s.contains("hidden fixture"))
         );
         server.join().unwrap();
     }

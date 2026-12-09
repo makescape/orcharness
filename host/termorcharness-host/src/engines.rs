@@ -570,24 +570,21 @@ pub(crate) fn mark_loopback_refusal(
     let Some((missing, lifted_by_flag)) = refusal else {
         return Ok(());
     };
-    for entry in engines
-        .as_array_mut()
-        .ok_or("registre des moteurs illisible")?
-    {
+    for entry in engines.as_array_mut().ok_or("engine registry unreadable")? {
         let needs_loopback = termorcharness_engine_acp::AGENTS
             .iter()
             .any(|agent| agent.loopback && entry["id"] == agent.id);
         if needs_loopback {
-            let name = entry["name"].as_str().unwrap_or("cet agent").to_owned();
+            let name = entry["name"].as_str().unwrap_or("this agent").to_owned();
             entry["enabled"] = serde_json::Value::Bool(false);
             let mut reason = format!(
-                "{name} indisponible sur cette machine : son serveur local demande une boucle \
-                 locale confinée, refusée ici ({missing})"
+                "{name} unavailable on this machine: its local server needs a confined loopback, \
+                 refused here ({missing})"
             );
             if lifted_by_flag {
                 reason.push_str(
-                    ". Pour l’utiliser ici, coupe le flag engine.sandbox (Réglages → Sandbox \
-                     dit comment) : le kernel reste isolé",
+                    ". To use it here, turn off the flag engine.sandbox (Settings → Sandbox \
+                     says how): the kernel stays isolated",
                 );
             }
             entry["unavailable"] = serde_json::Value::String(reason);
@@ -608,8 +605,8 @@ impl EngineChoice {
             .map(Self)
             .ok_or_else(|| {
                 format!(
-                    "moteur {name} non branché au harness ({})",
-                    ENGINE_IDS.join(" ou ")
+                    "engine {name} is not plugged into the harness ({})",
+                    ENGINE_IDS.join(" or ")
                 )
             })
     }
@@ -747,7 +744,7 @@ impl EngineChoice {
         match self.0.driver {
             Driver::Acp(agent) if agent.setup.is_some() => Ok(agent),
             _ => Err(format!(
-                "{} ne se règle pas ainsi depuis termorcharness",
+                "{} is not set up this way from termorcharness",
                 self.0.name
             )),
         }
@@ -766,7 +763,7 @@ impl EngineChoice {
             .install(data_dir, cancelled, on_progress)
             .unwrap_or_else(|| {
                 Err(format!(
-                    "{} ne s’installe pas depuis termorcharness",
+                    "{} is not installed from termorcharness",
                     self.0.name
                 ))
             })
@@ -792,7 +789,7 @@ impl EngineChoice {
         self.0
             .accounts
             .as_ref()
-            .ok_or_else(|| format!("{} n’a qu’un compte", self.0.name))
+            .ok_or_else(|| format!("{} has only one account", self.0.name))
     }
 }
 
@@ -998,7 +995,7 @@ fn claude_config(at: &Connection<'_>) -> Result<ClaudeConfig, String> {
     config.prompt_cache_ttl = match std::env::var(CLAUDE_CACHE_TTL_ENV) {
         Ok(value) if !value.is_empty() => Some(
             termorcharness_engine_claude::CacheTtl::parse(&value)
-                .map_err(|error| format!("{CLAUDE_CACHE_TTL_ENV} : {error}"))?,
+                .map_err(|error| format!("{CLAUDE_CACHE_TTL_ENV}: {error}"))?,
         ),
         _ => None,
     };
@@ -1059,7 +1056,7 @@ pub(crate) fn web_search_fallback(
     match claude_program.require() {
         Ok((path, _)) => {
             let accounts = claude_accounts::list(data_dir).unwrap_or_else(|error| {
-                reasons.push(format!("comptes Claude : {error}"));
+                reasons.push(format!("Claude accounts: {error}"));
                 Vec::new()
             });
             let ids = std::iter::once(AccountId::cli()).chain(
@@ -1067,7 +1064,7 @@ pub(crate) fn web_search_fallback(
                     .into_iter()
                     .filter_map(|account| AccountId::parse(&account.id).ok()),
             );
-            let mut reason = "aucun compte connecté".to_owned();
+            let mut reason = "no account signed in".to_owned();
             for id in ids {
                 deadline.remaining().map_err(EngineError)?;
                 let mut config = ClaudeConfig::for_account(data_dir, &id);
@@ -1077,19 +1074,19 @@ pub(crate) fn web_search_fallback(
                     Err(error) => reason = error.to_string(),
                 }
             }
-            reasons.push(format!("Claude : {reason}"));
+            reasons.push(format!("Claude: {reason}"));
         }
-        Err(reason) => reasons.push(format!("Claude : {reason}")),
+        Err(reason) => reasons.push(format!("Claude: {reason}")),
     }
 
     let codex_program = codex.program(data_dir).expect("Codex program spec");
     match codex_config(data_dir, Some(&codex_program)) {
         Ok(config) => {
             let accounts = codex_accounts::list(data_dir).unwrap_or_else(|error| {
-                reasons.push(format!("comptes Codex : {error}"));
+                reasons.push(format!("Codex accounts: {error}"));
                 Vec::new()
             });
-            let mut reason = "aucun compte connecté".to_owned();
+            let mut reason = "no account signed in".to_owned();
             for account in codex_accounts::cli_account().into_iter().chain(accounts) {
                 deadline.remaining().map_err(EngineError)?;
                 let config = config.clone().on_account(data_dir, &account.id);
@@ -1099,9 +1096,9 @@ pub(crate) fn web_search_fallback(
                     Err(error) => reason = error.to_string(),
                 }
             }
-            reasons.push(format!("Codex : {reason}"));
+            reasons.push(format!("Codex: {reason}"));
         }
-        Err(reason) => reasons.push(format!("Codex : {reason}")),
+        Err(reason) => reasons.push(format!("Codex: {reason}")),
     }
     Err(EngineError(reasons.join(" | ")))
 }
@@ -1149,11 +1146,11 @@ impl Agents {
         }
         let bound = crate::providers::bind_default(&self.data_dir, choice)?;
         if !bound.entry.enabled {
-            return Err(format!("instance {} désactivée", bound.id));
+            return Err(format!("instance {} disabled", bound.id));
         }
         if bound.home.is_some() || !bound.entry.environment.is_empty() {
             return Err(format!(
-                "instance {} : un sous-agent ne s’exécute que sur un compte, sans clé d’API",
+                "instance {}: a subagent only runs on an account, without an API key",
                 bound.id
             ));
         }
@@ -1201,7 +1198,7 @@ impl AgentSource for Agents {
         // `delegate` refuses it first, saying why; never started all the same.
         if !self.engine.agent_engines().contains(&choice.id()) {
             return Err(format!(
-                "moteur {} refusé : ses outils agissent hors du noyau isolé de cette session",
+                "engine {} refused: its tools act outside the isolated kernel of this session",
                 choice.name()
             ));
         }
@@ -1346,27 +1343,23 @@ mod tests {
         };
         // Windows: nothing lifts it, whatever the flag.
         for sandbox in [true, false] {
-            let windows = marked(loopback_refusal(
-                true,
-                sandbox,
-                refused("Windows : refusée"),
-            ));
+            let windows = marked(loopback_refusal(true, sandbox, refused("Windows: refused")));
             assert_eq!(windows["enabled"], false);
             let reason = windows["unavailable"].as_str().unwrap();
-            assert!(reason.starts_with("OpenCode indisponible") && reason.contains("Windows"));
+            assert!(reason.starts_with("OpenCode unavailable") && reason.contains("Windows"));
             assert!(!reason.contains("engine.sandbox"), "{reason}");
         }
         // Linux, the probe forced to fail: off under the sandbox, saying what lifts it.
         let linux = marked(loopback_refusal(
             false,
             true,
-            refused("espace réseau refusé"),
+            refused("network namespace refused"),
         ));
         assert_eq!(linux["enabled"], false);
         let reason = linux["unavailable"].as_str().unwrap();
         assert!(
-            reason.contains("espace réseau refusé")
-                && reason.contains("coupe le flag engine.sandbox"),
+            reason.contains("network namespace refused")
+                && reason.contains("turn off the flag engine.sandbox"),
             "{reason}"
         );
         // Without the sandbox it starts unconfined: not probed, left as it was.
@@ -1383,12 +1376,12 @@ mod tests {
         assert_eq!(EngineChoice::parse("claude").unwrap().id(), "claude");
         let refused = EngineChoice::parse("api").unwrap_err();
         let known = match cfg!(feature = "agy") {
-            true => "codex ou claude ou openrouter ou opencode ou agy",
-            false => "codex ou claude ou openrouter ou opencode",
+            true => "codex or claude or openrouter or opencode or agy",
+            false => "codex or claude or openrouter or opencode",
         };
         assert_eq!(
             refused,
-            format!("moteur api non branché au harness ({known})")
+            format!("engine api is not plugged into the harness ({known})")
         );
         assert!(EngineChoice::parse("").is_err());
     }
@@ -1450,7 +1443,7 @@ mod tests {
         let opencode = EngineChoice::parse("opencode").unwrap();
         assert_eq!(
             opencode.accounts().err().unwrap(),
-            "OpenCode n’a qu’un compte"
+            "OpenCode has only one account"
         );
         assert_eq!((codex.provider(), claude.provider()), ("chatgpt", "claude"));
     }
@@ -1475,7 +1468,7 @@ mod tests {
             claude,
         );
         let refused = agents.identity_for(codex).unwrap_err();
-        assert!(refused.contains("désactivée"), "{refused}");
+        assert!(refused.contains("disabled"), "{refused}");
         // On its own engine, the task's account goes with it.
         assert_eq!(agents.identity_for(claude).unwrap().account, work);
     }
@@ -1631,7 +1624,10 @@ mod tests {
             assert!(engine.withheld_engines().is_empty(), "{id}");
         }
         let refused = EngineChoice::parse("agy").unwrap_err();
-        assert!(refused.starts_with("moteur agy non branché"), "{refused}");
+        assert!(
+            refused.starts_with("engine agy is not plugged"),
+            "{refused}"
+        );
         assert!(EngineChoice::of_provider("agy").is_none());
     }
 
@@ -1670,7 +1666,7 @@ mod tests {
             .connect("agy", Path::new("/nowhere"), "", None)
             .err()
             .unwrap();
-        assert!(refused.contains("hors du noyau isolé"), "{refused}");
+        assert!(refused.contains("outside the isolated kernel"), "{refused}");
     }
 
     /// OpenCode is a kernel engine of the registry, driven over ACP: offered without dev

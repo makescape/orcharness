@@ -68,7 +68,7 @@ impl Source {
         if valid {
             Ok(())
         } else {
-            Err(format!("catalogue {} invalide ou vide", self.file()))
+            Err(format!("catalog {} invalid or empty", self.file()))
         }
     }
 }
@@ -110,11 +110,11 @@ fn load(data_dir: &Path, source: Source) -> State {
             .read_to_end(&mut bytes)
             .map_err(|e| e.to_string())?;
         if bytes.len() as u64 > MAX_BYTES {
-            return Err("cache de plus de 32 Mio".into());
+            return Err("cache over 32 MiB".into());
         }
         let cached: Cached = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         if cached.source != source.url() {
-            return Err("source du cache incorrecte".into());
+            return Err("wrong cache source".into());
         }
         source.validate(&cached.document)?;
         Ok(cached)
@@ -122,7 +122,7 @@ fn load(data_dir: &Path, source: Source) -> State {
     if let Err(error) = &read {
         if path(data_dir, source).exists() {
             eprintln!(
-                "[termorcharness] catalogue {} illisible, copie embarquée utilisée : {error}",
+                "[termorcharness] catalog {} unreadable, embedded copy used: {error}",
                 source.file()
             );
         }
@@ -189,7 +189,7 @@ pub fn start(data_dir: &Path) {
                 std::thread::park_timeout(std::time::Duration::from_secs(3600));
             });
         if let Err(error) = spawned {
-            eprintln!("[termorcharness] catalogues non actualisés : {error}");
+            eprintln!("[termorcharness] catalogs not refreshed: {error}");
         }
     }
 }

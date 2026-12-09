@@ -14,7 +14,7 @@ use termorcharness_core::permissions::PermissionMode;
 
 pub const KEY_URL: &str = "https://openrouter.ai/api/v1/key";
 /// The plan an OpenRouter instance shows instead of a subscription.
-pub const PLAN: &str = "OpenRouter · facturé à l’usage";
+pub const PLAN: &str = "OpenRouter · billed per use";
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// The catalog is a few hundred kilobytes.
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -35,25 +35,23 @@ fn get(url: &str, key: &SecretValue) -> Result<Value, String> {
         .bearer_auth(key.expose())
         .send()
         // Its message names the address, never the headers.
-        .map_err(|e| format!("OpenRouter injoignable : {}", e.without_url()))?;
+        .map_err(|e| format!("OpenRouter unreachable: {}", e.without_url()))?;
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err("clé OpenRouter refusée".into());
+        return Err("OpenRouter key refused".into());
     }
     if !status.is_success() {
-        return Err(format!("OpenRouter a répondu {status}"));
+        return Err(format!("OpenRouter answered {status}"));
     }
     let mut bytes = Vec::new();
     response
         .take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("réponse d’OpenRouter illisible : {e}"))?;
+        .map_err(|e| format!("OpenRouter answer unreadable: {e}"))?;
     if bytes.len() as u64 > MAX_BYTES {
-        return Err(format!(
-            "réponse d’OpenRouter de plus de {MAX_BYTES} octets"
-        ));
+        return Err(format!("OpenRouter answer over {MAX_BYTES} bytes"));
     }
-    serde_json::from_slice(&bytes).map_err(|e| format!("réponse d’OpenRouter illisible : {e}"))
+    serde_json::from_slice(&bytes).map_err(|e| format!("OpenRouter answer unreadable: {e}"))
 }
 
 /// The OpenAI models OpenRouter offers that Codex can drive: text in and out, with
@@ -73,22 +71,22 @@ pub fn key_note(key: &SecretValue) -> Result<String, String> {
 }
 
 fn dollars(value: f64) -> String {
-    format!("{value:.2} $").replace('.', ",")
+    format!("${value:.2}")
 }
 
 pub(super) fn note(answer: &Value) -> Result<String, String> {
     let data = answer
         .get("data")
         .filter(|data| data.is_object())
-        .ok_or("réponse d’OpenRouter sans données de clé")?;
+        .ok_or("OpenRouter answer without key data")?;
     let used = data["usage"].as_f64().unwrap_or(0.0);
-    let mut note = format!("Utilisé : {}", dollars(used));
+    let mut note = format!("Used: {}", dollars(used));
     match data["limit_remaining"].as_f64() {
-        Some(left) => note.push_str(&format!(" · reste {}", dollars(left))),
-        None => note.push_str(" · sans limite"),
+        Some(left) => note.push_str(&format!(" · {} left", dollars(left))),
+        None => note.push_str(" · no limit"),
     }
     if data["is_free_tier"].as_bool() == Some(true) {
-        note.push_str(" · offre gratuite");
+        note.push_str(" · free tier");
     }
     Ok(note)
 }
@@ -96,7 +94,7 @@ pub(super) fn note(answer: &Value) -> Result<String, String> {
 pub(super) fn codex_catalog(answer: &Value) -> Result<Vec<ModelInfo>, String> {
     let models = answer["data"]
         .as_array()
-        .ok_or("catalogue d’OpenRouter sans liste de modèles")?;
+        .ok_or("OpenRouter catalog without a model list")?;
     let listed: Vec<ModelInfo> = models
         .iter()
         .filter_map(|model| {
@@ -117,7 +115,7 @@ pub(super) fn codex_catalog(answer: &Value) -> Result<Vec<ModelInfo>, String> {
             let reasons = has("reasoning") || has("reasoning_effort");
             let context = model["context_length"]
                 .as_u64()
-                .map(|tokens| format!("Via OpenRouter · contexte {} k", tokens / 1000))
+                .map(|tokens| format!("Via OpenRouter · context {} k", tokens / 1000))
                 .unwrap_or_else(|| "Via OpenRouter".into());
             Some(ModelInfo {
                 id: id.to_owned(),
@@ -140,7 +138,7 @@ pub(super) fn codex_catalog(answer: &Value) -> Result<Vec<ModelInfo>, String> {
         })
         .collect();
     if listed.is_empty() {
-        return Err("OpenRouter n’offre aucun modèle OpenAI avec outils pour Codex".into());
+        return Err("OpenRouter offers no OpenAI model with tools for Codex".into());
     }
     Ok(listed)
 }
@@ -216,7 +214,7 @@ mod tests {
         let ids: Vec<&str> = listed.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["openai/gpt-sol", "openai/gpt-mini"]);
         assert_eq!(listed[0].name, "OpenAI: GPT Sol");
-        assert_eq!(listed[0].description, "Via OpenRouter · contexte 400 k");
+        assert_eq!(listed[0].description, "Via OpenRouter · context 400 k");
         assert_eq!(listed[0].efforts, ["low", "medium", "high"]);
         assert!(listed[1].efforts.is_empty() && listed[1].fast.is_none());
         // Nothing usable, or no list: an error, never an invented list.
@@ -227,12 +225,9 @@ mod tests {
     #[test]
     fn the_key_note_says_what_was_spent_and_what_is_left() {
         let limited = json!({ "data": { "usage": 3.2, "limit": 10.0, "limit_remaining": 6.8, "is_free_tier": false } });
-        assert_eq!(note(&limited).unwrap(), "Utilisé : 3,20 $ · reste 6,80 $");
+        assert_eq!(note(&limited).unwrap(), "Used: $3.20 · $6.80 left");
         let open = json!({ "data": { "usage": 0.0, "limit": null, "limit_remaining": null, "is_free_tier": true } });
-        assert_eq!(
-            note(&open).unwrap(),
-            "Utilisé : 0,00 $ · sans limite · offre gratuite"
-        );
+        assert_eq!(note(&open).unwrap(), "Used: $0.00 · no limit · free tier");
         assert!(note(&json!({})).is_err());
     }
 

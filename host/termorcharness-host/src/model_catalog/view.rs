@@ -19,7 +19,7 @@ impl HarnessHost {
                 == Some(provider)
         }) {
             return Err(format!(
-                "{} ne déclare pas de connexion API {provider}",
+                "{} declares no {provider} API connection",
                 engine.id()
             ));
         }
@@ -57,10 +57,10 @@ fn preview(
         };
         document["data"]
             .as_array()
-            .ok_or("catalogue OpenRouter sans modèles")?
+            .ok_or("OpenRouter catalog without models")?
             .iter()
             .map(|model| {
-                let id = model["id"].as_str().ok_or("modèle sans identifiant")?;
+                let id = model["id"].as_str().ok_or("model without an identifier")?;
                 Ok(CatalogModel {
                     id: id.into(),
                     name: model["name"].as_str().unwrap_or(id).into(),
@@ -72,7 +72,7 @@ fn preview(
     } else {
         document[provider]["models"]
             .as_object()
-            .ok_or_else(|| format!("aucun catalogue local pour {provider}"))?
+            .ok_or_else(|| format!("no local catalog for {provider}"))?
             .iter()
             .map(|(id, model)| CatalogModel {
                 id: id.clone(),
@@ -123,7 +123,7 @@ mod tests {
             serde_json::json!({"engine": "codex", "provider": "missing"}),
         )
         .unwrap_err();
-        assert!(refused.contains("ne déclare pas"));
+        assert!(refused.contains("declares no"));
     }
 
     #[test]

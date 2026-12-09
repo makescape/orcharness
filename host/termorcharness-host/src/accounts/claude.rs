@@ -51,7 +51,7 @@ pub fn login_claude(
     if done.logged_in {
         Ok(LoginEnd::Connected)
     } else {
-        Err("claude auth login terminé sans compte connecté".into())
+        Err("claude auth login ended without a signed-in account".into())
     }
 }
 
@@ -121,7 +121,7 @@ pub fn claude(data_dir: &Path, journal: &Journal, account: &AccountId) -> Accoun
         probe
             .rate_limits
             .map(|limits| claude_usage_windows(&limits))
-            .ok_or_else(|| "Claude Code ne donne pas les quotas de ce compte".to_owned())
+            .ok_or_else(|| "Claude Code does not give the quotas of this account".to_owned())
     });
     let (windows, observed_at_ms, error) = match live {
         Ok(windows) if !windows.is_empty() => (windows, Some(now_ms()), None),
@@ -162,7 +162,7 @@ mod tests {
 
     /// Reads the real quota: `cargo test -p termorcharness-host live_usage -- --ignored`.
     #[test]
-    #[ignore = "lit les quotas du compte Claude connecté"]
+    #[ignore = "reads the quotas of the signed-in Claude account"]
     fn live_usage_of_the_connected_account() {
         let config = ClaudeConfig::for_account(&crate::default_data_dir(), &AccountId::default());
         let probe = claude_probe(config).unwrap();

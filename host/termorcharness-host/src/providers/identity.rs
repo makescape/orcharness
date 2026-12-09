@@ -85,7 +85,7 @@ pub(crate) fn known(data_dir: &Path) -> BTreeMap<String, Identity> {
 /// effort: a failure only says it, a listing then flags nothing for it.
 pub(crate) fn remember(data_dir: &Path, id: &InstanceId, identity: Option<Identity>) {
     if let Err(error) = write(data_dir, id, identity) {
-        eprintln!("[termorcharness] identité de l’instance {id} non enregistrée : {error}");
+        eprintln!("[termorcharness] identity of instance {id} not saved: {error}");
     }
 }
 
@@ -216,8 +216,8 @@ pub(crate) fn flag_accounts(
 fn name_of(view: &InstanceView) -> String {
     match &view.label {
         Some(label) => label.clone(),
-        None if view.borrowed => "Compte du CLI".into(),
-        None if view.default => "Principal".into(),
+        None if view.borrowed => "CLI account".into(),
+        None if view.default => "Main".into(),
         None => view.id.to_string(),
     }
 }
@@ -290,10 +290,10 @@ impl HarnessHost {
                 let name = name_of(view);
                 return Err(match signed_out {
                     Ok(()) => format!(
-                        "Ce compte est déjà connecté ici comme « {name} » : un même compte n’est jamais listé deux fois"
+                        "This account is already signed in here as \"{name}\": the same account is never listed twice"
                     ),
                     Err(error) => format!(
-                        "Ce compte est déjà connecté ici comme « {name} » : un même compte n’est jamais listé deux fois, mais la déconnexion de celui-ci a échoué ({error})"
+                        "This account is already signed in here as \"{name}\": the same account is never listed twice, but signing this one out failed ({error})"
                     ),
                 });
             }
@@ -496,7 +496,7 @@ mod tests {
                 .map(|v| v.duplicate_of.map(|d| d.to_string()))
                 .collect::<Vec<_>>()
         };
-        let unavailable = || Availability::Unavailable("hors du sandbox".into());
+        let unavailable = || Availability::Unavailable("outside the sandbox".into());
         // Out of reach: the default instance is the account's one usable listing, and
         // the rule goes on between termorcharness's own instances.
         assert_eq!(
@@ -530,7 +530,7 @@ mod tests {
             .map(|a| a.duplicate_of)
             .collect::<Vec<_>>()
         };
-        assert_eq!(listed(Some("hors du sandbox")), [None, None]);
+        assert_eq!(listed(Some("outside the sandbox")), [None, None]);
         assert_eq!(listed(None), [None, Some(id("claude-cli"))]);
     }
 
@@ -564,7 +564,7 @@ mod tests {
             })
             .unwrap_err();
         assert!(
-            error.contains("« Compte du CLI »") && error.contains("jamais listé deux fois"),
+            error.contains("\"CLI account\"") && error.contains("never listed twice"),
             "{error}"
         );
         // The new one only, never the borrowed login.
@@ -577,14 +577,14 @@ mod tests {
 
         // Another organization: another subscription, kept signed in.
         let other = |_: &AccountId| Some(who("kev@example.com", Some("Acme")));
-        host.settle_sign_in(claude(), &account, other, || panic!("rien à déconnecter"))
+        host.settle_sign_in(claude(), &account, other, || panic!("nothing to sign out"))
             .unwrap();
         // Unknown: nothing to compare.
         host.settle_sign_in(
             claude(),
             &account,
             |_| None,
-            || panic!("rien à déconnecter"),
+            || panic!("nothing to sign out"),
         )
         .unwrap();
     }

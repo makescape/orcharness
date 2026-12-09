@@ -37,7 +37,7 @@ impl Response {
     pub fn chunk(&mut self, chunk: Value) -> Result<Vec<EngineStep>, EngineError> {
         if chunk.get("error").is_some() {
             return Err(EngineError(format!(
-                "{} a interrompu la génération (erreur du fournisseur)",
+                "{} interrupted the generation (provider error)",
                 self.name
             )));
         }
@@ -46,7 +46,7 @@ impl Response {
         }
         let choices = chunk["choices"]
             .as_array()
-            .ok_or_else(|| EngineError(format!("flux {} sans choices", self.name)))?;
+            .ok_or_else(|| EngineError(format!("{} stream without choices", self.name)))?;
         let Some(choice) = choices.first() else {
             return Ok(Vec::new());
         };
@@ -64,7 +64,7 @@ impl Response {
             for call in calls {
                 let index = call["index"]
                     .as_u64()
-                    .ok_or_else(|| EngineError(format!("outil {} sans index", self.name)))?;
+                    .ok_or_else(|| EngineError(format!("{} tool without an index", self.name)))?;
                 let entry = self.calls.entry(index).or_default();
                 if let Some(id) = call["id"].as_str() {
                     entry.id.push_str(id);
@@ -90,12 +90,12 @@ impl Response {
                 let entry = self.details.entry(index).or_insert_with(|| json!({}));
                 let fields = detail
                     .as_object()
-                    .ok_or_else(|| EngineError(format!("raisonnement {} illisible", self.name)))?;
+                    .ok_or_else(|| EngineError(format!("{} reasoning unreadable", self.name)))?;
                 for (key, value) in fields {
                     if ["text", "data", "summary"].contains(&key.as_str()) {
-                        let text = value.as_str().ok_or_else(|| {
-                            EngineError("fragment de raisonnement illisible".into())
-                        })?;
+                        let text = value
+                            .as_str()
+                            .ok_or_else(|| EngineError("reasoning fragment unreadable".into()))?;
                         let previous = entry[key].as_str().unwrap_or("");
                         entry[key] = json!(format!("{previous}{text}"));
                     } else {
@@ -150,19 +150,19 @@ impl Response {
         let finish = self
             .finish
             .as_deref()
-            .ok_or_else(|| EngineError(format!("réponse {} sans motif de fin", self.name)))?;
+            .ok_or_else(|| EngineError(format!("{} answer without a finish reason", self.name)))?;
         if self.refused {
-            return Err(EngineError(format!("{} a refusé la demande", self.name)));
+            return Err(EngineError(format!("{} refused the request", self.name)));
         }
         if !["stop", "tool_calls"].contains(&finish) {
             return Err(EngineError(format!(
-                "{} a arrêté la réponse : {finish}",
+                "{} stopped the answer: {finish}",
                 self.name
             )));
         }
         if (finish == "tool_calls") != !self.calls.is_empty() {
             return Err(EngineError(
-                "fin de réponse incompatible avec les appels d’outils".into(),
+                "end of answer inconsistent with the tool calls".into(),
             ));
         }
         let name = self.name;
@@ -175,16 +175,13 @@ impl Response {
                 || !capabilities.offers(&call.name)
             {
                 return Err(EngineError(format!(
-                    "appel d’outil {name} inconnu ou identifiant dupliqué"
+                    "{name} tool call unknown or identifier duplicated"
                 )));
             }
-            let input: Value = serde_json::from_str(&call.arguments).map_err(|_| {
-                EngineError(format!("arguments d’outil {name} incomplets ou invalides"))
-            })?;
+            let input: Value = serde_json::from_str(&call.arguments)
+                .map_err(|_| EngineError(format!("{name} tool arguments incomplete or invalid")))?;
             if !input.is_object() {
-                return Err(EngineError(format!(
-                    "arguments d’outil {name} non structurés"
-                )));
+                return Err(EngineError(format!("{name} tool arguments not structured")));
             }
             let mut wire = json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}});
             if let Some(signature) = call.thought_signature {

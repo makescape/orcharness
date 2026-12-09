@@ -108,8 +108,8 @@ mod tests {
     fn the_operator_note_reaches_it_without_the_kernel_mode_notes() {
         let ask = PermissionMode::Ask.engine_note();
         assert_eq!(
-            native_notes(Some(&format!("{ask}\nRécap : tâche rouverte."))),
-            Some("Récap : tâche rouverte.".into())
+            native_notes(Some(&format!("{ask}\nRecap: task reopened."))),
+            Some("Recap: task reopened.".into())
         );
         assert_eq!(native_notes(Some(ask)), None);
         assert_eq!(native_notes(None), None);

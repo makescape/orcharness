@@ -47,15 +47,13 @@ fn key(identity: &EngineIdentity) -> Result<&SecretValue, String> {
         || identity.endpoint != Some(crate::providers::Endpoint::Openrouter)
         || identity.secret_env.names() != ["OPENROUTER_API_KEY"]
     {
-        return Err(
-            "OpenRouter demande une connexion avec sa propre clé d’API dans Fournisseurs".into(),
-        );
+        return Err("OpenRouter needs a connection with its own API key in Providers".into());
     }
     identity
         .secret_env
         .values()
         .next()
-        .ok_or_else(|| "clé OpenRouter absente".into())
+        .ok_or_else(|| "OpenRouter key missing".into())
 }
 
 fn catalog(identity: &EngineIdentity, data_dir: &Path) -> Result<Vec<openrouter::Model>, String> {
@@ -88,10 +86,10 @@ pub(super) fn compatible_entry() -> Entry {
     use crate::providers::declarative;
     Entry {
         id: declarative::DRIVER,
-        name: "Compatible OpenAI",
+        name: "OpenAI-compatible",
         logo: declarative::DRIVER,
         provider: declarative::DRIVER,
-        provider_name: "Point d’accès compatible OpenAI",
+        provider_name: "OpenAI-compatible endpoint",
         accounts: None,
         instances: InstanceSpec {
             home: "openai-compatible-home",

@@ -132,7 +132,7 @@ pub fn signed_in_as(
 }
 
 /// The plan of an instance billed to the API, as its account view says it.
-pub const API_KEY_PLAN: &str = "Facturé à l’API, pas de quotas d’abonnement";
+pub const API_KEY_PLAN: &str = "Billed to the API, no subscription quotas";
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
