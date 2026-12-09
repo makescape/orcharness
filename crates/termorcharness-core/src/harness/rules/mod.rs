@@ -215,7 +215,7 @@ mod tests {
         assert!(rules
             .check(RulesFor::Claude)
             .unwrap_err()
-            .contains("illisibles"));
+            .contains("unreadable user rules"));
         assert!(user_files(None, &natives, RulesFor::Other).is_ok());
         // termorcharness's file broken: no stop for an engine with its own file.
         std::fs::remove_dir(&claude).unwrap();

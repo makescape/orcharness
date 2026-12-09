@@ -1052,7 +1052,7 @@ fn a_reasoning_cut_at_the_output_limit_continues(bridge: bool, run_cell: bool) {
         assert_eq!(
             continued[0].payload,
             serde_json::json!({
-                "error": "moteur : réflexion coupée par la limite de sortie",
+                "error": "engine: réflexion coupée par la limite de sortie",
                 "attempt": 1,
                 "max": 1,
                 "cause": "output_cut",
@@ -1107,7 +1107,7 @@ fn assert_reasoning_cut_limit(mode: &str, native_resumptions: u8) {
     let error = harness
         .run_turn(&mut task, "Additionne", &mut engine)
         .unwrap_err();
-    let expected = "moteur : réflexion coupée par la limite de sortie";
+    let expected = "engine: réflexion coupée par la limite de sortie";
     assert_eq!(error.to_string(), expected);
     let events = harness.journal().events(id, 0, 1000).unwrap();
     let recovery: Vec<_> = events
@@ -2468,7 +2468,10 @@ fn the_tool_call_limit_interrupts_claude_code_and_the_next_message_keeps_its_ses
     let error = harness
         .run_turn(&mut task, "Boucle", &mut engine)
         .unwrap_err();
-    assert!(error.to_string().contains("limite de 6 appels"), "{error}");
+    assert!(
+        error.to_string().contains("limit of 6 tool calls"),
+        "{error}"
+    );
 
     // What Claude Code read back: six results, each with the harness's note in a text block
     // of its own (the elapsed time, the calls left on the last five); what the cell printed
@@ -2508,7 +2511,10 @@ fn the_tool_call_limit_interrupts_claude_code_and_the_next_message_keeps_its_ses
     let again = harness
         .run_turn(&mut task, "Continue", &mut engine)
         .unwrap_err();
-    assert!(again.to_string().contains("limite de 6 appels"), "{again}");
+    assert!(
+        again.to_string().contains("limit of 6 tool calls"),
+        "{again}"
+    );
     assert_eq!(engine.session_id().map(str::to_owned), session);
     assert_eq!(sessions(&fake), 1);
     assert_eq!(aborted_answers(&fake), 2);

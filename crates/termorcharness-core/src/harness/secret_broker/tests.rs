@@ -72,11 +72,11 @@ struct BrokenStore;
 
 impl SecretStore for BrokenStore {
     fn get(&self, reference: &str) -> Result<Option<SecretValue>, String> {
-        Err(format!("trousseau : secret {reference} illisible"))
+        Err(format!("keychain: secret {reference} unreadable"))
     }
 
     fn contains(&self, reference: &str) -> Result<bool, String> {
-        Err(format!("trousseau : secret {reference} illisible"))
+        Err(format!("keychain: secret {reference} unreadable"))
     }
 }
 
@@ -1016,11 +1016,7 @@ fn a_cell_calls_a_service_with_a_card_and_never_sees_the_value() {
             "{mode:?}: one card per call sent, the refused call asked nobody"
         );
         assert!(!cards[0].groupable, "{mode:?}");
-        assert!(
-            cards[0].summary.contains(" as api"),
-            "{}",
-            cards[0].summary
-        );
+        assert!(cards[0].summary.contains(" as api"), "{}", cards[0].summary);
 
         let mut journal = String::new();
         let mut output = String::new();
@@ -1306,10 +1302,10 @@ fn a_broker_value_a_cell_wrote_into_the_change_is_never_published() {
         .unwrap_err()
         .to_string();
     assert!(
-        refused.contains("valeur secrète connue") && refused.contains("notes.txt"),
+        refused.contains("known secret value") && refused.contains("notes.txt"),
         "{refused}"
     );
-    assert!(refused.contains("Aucune option"), "{refused}");
+    assert!(refused.contains("No option"), "{refused}");
     assert_no_secret(&refused);
     let events = harness.journal().task_events("broker-publish").unwrap();
     let last = events.last().unwrap();

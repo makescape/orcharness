@@ -184,12 +184,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (harness, window) = open(dir.path());
         let mut deltas = LiveDeltas::new(&harness, "t1");
-        deltas.push(DeltaKind::Text, "un mot");
+        deltas.push(DeltaKind::Text, "a word");
         deltas.push(DeltaKind::Text, "");
         deltas.push(DeltaKind::Reasoning, "");
-        assert_eq!(*window.0.lock().unwrap(), ["un ", "", ""]);
+        assert_eq!(*window.0.lock().unwrap(), ["a ", "", ""]);
         deltas.flush();
-        assert_eq!(*window.0.lock().unwrap(), ["un ", "", "", "mot"]);
+        assert_eq!(*window.0.lock().unwrap(), ["a ", "", "", "word"]);
     }
 
     /// The `Drop` path: a function that leaves by `?` while a value waits shows it masked
@@ -205,7 +205,7 @@ mod tests {
         // token, so the masked value is still pending when the function leaves.
         let drive = || -> Result<(), HarnessError> {
             let mut deltas = LiveDeltas::new(&harness, "t1");
-            for c in format!("la clé=ab{VALUE}").chars() {
+            for c in format!("the key=ab{VALUE}").chars() {
                 deltas.push(DeltaKind::Text, &c.to_string());
             }
             let before = window.0.lock().unwrap().concat();
@@ -219,7 +219,7 @@ mod tests {
         assert!(drive().is_err());
         window.0.lock().unwrap().push("turn.failed".into());
         let seen = window.0.lock().unwrap().clone();
-        assert_eq!(seen.concat(), format!("la clé=ab{REDACTED}turn.failed"));
+        assert_eq!(seen.concat(), format!("the key=ab{REDACTED}turn.failed"));
         assert!(!seen.concat().contains(&VALUE[..4]));
     }
 }

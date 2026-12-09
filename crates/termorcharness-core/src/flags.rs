@@ -102,18 +102,20 @@ pub const FLAGS: &[FlagSpec] = &[
         // error, never a silent return to it.
         default: true,
         stage: Stage::Beta,
-        block: "Boucle de tâche",
-        summary: "En mode termorcharness, Claude passe par le SDK public (pont termorcharness-claude-sdk) avec le \
-                  binaire officiel et son propre login. Actif par défaut ; désactivé, termorcharness pilote \
-                  `claude -p` directement.",
+        block: "Task loop",
+        summary: "In termorcharness mode, Claude goes through the public SDK (the termorcharness-claude-sdk bridge) with the \
+                  official binary and its own login. On by default; off, termorcharness drives \
+                  `claude -p` directly.",
     },
     FlagSpec {
         flag: Flag::ClaudeAutoClassifier,
         name: "claude.auto_classifier",
         default: false,
         stage: Stage::Experimental,
-        block: "Moteurs et comptes",
-        summary: "Par défaut, en mode Auto avec le pont SDK et un kernel isolé, le harness et le +                  sandbox contrôlent seuls les appels à run_code. Active ce flag pour rétablir la +                  vérification par Claude Code. Sans isolation du kernel, Claude Code vérifie +                  toujours ces appels.",
+        block: "Engines and accounts",
+        summary: "By default, in Auto mode with the SDK bridge and an isolated kernel, the harness and the \
+                  sandbox alone check run_code calls. Turn this flag on to bring back the check by \
+                  Claude Code. Without kernel isolation, Claude Code always checks these calls.",
     },
     // Off by default so that a run is answered by the model under test and a refusal stays
     // visible. On, Claude Code retries a refused answer on another model and keeps it for the
@@ -128,10 +130,10 @@ pub const FLAGS: &[FlagSpec] = &[
         name: "claude.refusal_fallback",
         default: false,
         stage: Stage::Experimental,
-        block: "Moteurs et comptes",
-        summary: "Quand le modèle refuse de répondre, quelle que soit la catégorie du refus, Claude Code \
-                  reprend sur un autre modèle et le garde pour la session ; chaque bascule est \
-                  journalisée (claude.refusal). Inactif, un refus termine le tour.",
+        block: "Engines and accounts",
+        summary: "When the model refuses to answer, whatever the refusal category, Claude Code \
+                  retries on another model and keeps it for the session; each switch is \
+                  journaled (claude.refusal). Off, a refusal ends the turn.",
     },
     FlagSpec {
         flag: Flag::WebAccess,
@@ -139,26 +141,28 @@ pub const FLAGS: &[FlagSpec] = &[
         default: true,
         stage: Stage::Beta,
         block: "Kernel",
-        summary: "Accès au web public actif par défaut avec termorcharness.fetch et termorcharness.web_search. +                  En modes Demander et Auto, une carte est requise pour les appels sans +                  autorisation applicable et pour chaque appel d’une tâche contaminée. Le mode +                  Plan refuse ces appels.",
+        summary: "Public web access, on by default, through termorcharness.fetch and termorcharness.web_search. \
+                  In Ask and Auto modes, a card is required for calls without an applicable \
+                  authorization and for every call of a tainted task. Plan mode refuses these calls.",
     },
     FlagSpec { flag: Flag::RuntimeEditableContext, name: "runtime.editable_context", default: false, stage: Stage::Experimental,
-        block: "Runtime", summary: "Permet de raccourcir les sorties d’outils du contexte reconstruit au tour suivant sur un moteur compatible." },
+        block: "Runtime", summary: "Lets a compatible engine shorten tool outputs in the context rebuilt for the next turn." },
     FlagSpec { flag: Flag::RuntimeTrace, name: "runtime.trace", default: false, stage: Stage::Experimental,
-        block: "Runtime", summary: "Journalise les changements des requêtes API directes et les résultats d’outil passés aux adaptateurs moteur." },
+        block: "Runtime", summary: "Journals the changes of direct API requests and the tool results passed to the engine adapters." },
     FlagSpec { flag: Flag::RuntimeMeter, name: "runtime.meter", default: false, stage: Stage::Experimental,
-        block: "Runtime", summary: "Joint aux résultats du noyau le dernier contexte mesuré, les jetons cumulés, le coût estimé et la durée du tour." },
+        block: "Runtime", summary: "Attaches to kernel results the last measured context, the cumulative tokens, the estimated cost and the turn's duration." },
     FlagSpec { flag: Flag::RuntimeContext, name: "runtime.context", default: false, stage: Stage::Experimental,
-        block: "Boucle de tâche", summary: "Contexte durable, reprise et compaction pilotés par le harness." },
+        block: "Task loop", summary: "Durable context, resume and compaction driven by the harness." },
     FlagSpec { flag: Flag::SessionAutoTitle, name: "session.auto_title", default: false, stage: Stage::Experimental,
-        block: "Boucle de tâche", summary: "Propose un titre après le premier tour terminé, sans remplacer un titre déjà choisi." },
+        block: "Task loop", summary: "Suggests a title after the first finished turn, without replacing a title already chosen." },
     FlagSpec { flag: Flag::RuntimeVerify, name: "runtime.verify", default: false, stage: Stage::Experimental,
-        block: "Boucle de tâche", summary: "Vérification indépendante et au plus deux corrections par tour." },
+        block: "Task loop", summary: "Independent verification and at most two fixes per turn." },
     // Designed on 21/11/2026 from Unharnessed's goal mode (`docs/agents/goal-loop.md`). Off: a
     // score measured with it on says so.
     FlagSpec { flag: Flag::RuntimeGoal, name: "runtime.goal", default: false, stage: Stage::Experimental,
-        block: "Boucle de tâche", summary: "Un objectif persiste d’un tour à l’autre : le harness relance le modèle jusqu’à ce qu’il le déclare atteint et que les vérifications déclarées passent, ou qu’un garde-fou l’arrête." },
+        block: "Task loop", summary: "A goal persists from one turn to the next: the harness restarts the model until it declares the goal reached and the declared checks pass, or a safeguard stops it." },
     FlagSpec { flag: Flag::KernelExplicitMessages, name: "kernel.explicit_messages", default: false, stage: Stage::Experimental,
-        block: "Noyau", summary: "Les messages du modèle dans le chat passent par termorcharness.say en mode Termorcharness." },
+        block: "Kernel", summary: "The model's messages in the chat go through termorcharness.say in termorcharness mode." },
     FlagSpec {
         flag: Flag::KernelJobs,
         name: "kernel.jobs",
@@ -168,22 +172,22 @@ pub const FLAGS: &[FlagSpec] = &[
         // nothing a cell could not; off only by choice.
         default: true,
         stage: Stage::Beta,
-        block: "Noyau",
-        summary: "termorcharness.run(commande) lance une commande en arrière-plan avec les droits du kernel \
-                  de la tâche et rend la main aussitôt ; le modèle est prévenu à la fin, et une \
-                  session inactive se réveille pour la suite.",
+        block: "Kernel",
+        summary: "termorcharness.run(command) starts a command in the background with the rights of the task's \
+                  kernel and returns at once; the model is told when it ends, and an idle \
+                  session wakes up to go on.",
     },
     FlagSpec {
         flag: Flag::KernelKeepOutputs,
         name: "kernel.keep_outputs",
         default: false,
         stage: Stage::Experimental,
-        block: "Noyau",
-        summary: "Quand la sortie d’une cellule est coupée, le harness conserve stdout et stderr \
-                  dans le dossier privé de la tâche après vérification des secrets. Le résultat indique le chemin disponible.",
+        block: "Kernel",
+        summary: "When a cell's output is cut, the harness keeps stdout and stderr \
+                  in the task's private folder after the secret check. The result gives the available path.",
     },
     FlagSpec { flag: Flag::KernelGenericPrompt, name: "kernel.generic_prompt", default: false, stage: Stage::Experimental,
-        block: "Noyau", summary: "Utilise le prompt générique du noyau pour les comparaisons expérimentales." },
+        block: "Kernel", summary: "Uses the kernel's generic prompt for experimental comparisons." },
     FlagSpec {
         flag: Flag::EngineSandbox,
         name: "engine.sandbox",
@@ -192,12 +196,12 @@ pub const FLAGS: &[FlagSpec] = &[
         // only by choice (`flags.json`, `TERMORCHARNESS_FLAGS`, `--flag`), journaled with its source.
         default: true,
         stage: Stage::Beta,
-        block: "Autres processus enfants · termorcharness-sandbox",
-        summary: "En mode termorcharness, Codex (app-server) et Claude Code tournent sous le profil moteur du \
-                  sandbox de la plateforme (Seatbelt, AppContainer, Landlock) ; docs/agents/permission-modes.md \
-                  renvoie aux règles exactes de chaque plateforme. Actif par défaut ; sans effet \
-                  sous le backend host (machine SSH sans sandbox) ni dans un conteneur de banc. Hors \
-                  sandbox : les agents ACP natifs, avec les droits de l'utilisateur.",
+        block: "Other child processes · termorcharness-sandbox",
+        summary: "In termorcharness mode, Codex (app-server) and Claude Code run under the engine profile of the \
+                  platform sandbox (Seatbelt, AppContainer, Landlock); docs/agents/permission-modes.md \
+                  points to the exact rules of each platform. On by default; no effect under \
+                  the host backend (SSH machine without a sandbox) nor in a bench container. Outside the \
+                  sandbox: native ACP agents, with the user's rights.",
     },
     // Written on 29/11/2026 from macOS, without a Windows machine: compiled for the Windows
     // target, never executed. Off until the procedure of docs/agents/windows.md has run on a
@@ -207,20 +211,20 @@ pub const FLAGS: &[FlagSpec] = &[
         name: "sandbox.windows_guard",
         default: false,
         stage: Stage::Experimental,
-        block: "Autres processus enfants · termorcharness-sandbox",
-        summary: "Windows seulement. Le kernel d'une tâche ne peut plus modifier le .git du \
-                  worktree : le fichier .git d'un worktree lié, ou config, config.worktree, \
-                  commondir et hooks d'un dossier .git, par des refus d'ACL posés au lancement sur \
-                  ce qui existe alors. Le type de chaque entrée est vérifié par son nom, sans suivre \
-                  de lien, juste avant que l'ACL soit écrite par nom, comme pour les autres chemins \
-                  protégés. L'hôte écrit aussi dans son journal, à l'ouverture, les préconditions \
-                  connues d'AppContainer que la machine ne remplit pas (lanceur absent, données \
-                  sous C:\\Users), en lecture seule et sans rien refuser. Écrit sans machine \
-                  Windows et jamais exécuté : à n'activer que pour le vérifier (procédure dans \
-                  docs/agents/windows.md). Les refus posés restent sur les fichiers quand le flag \
-                  est coupé. Défauts connus, à laisser éteint : listés dans docs/agents/windows.md \
-                  (DACL sauvegardée et restaurée par nom, entrée de refus déjà présente sans \
-                  héritage acceptée, verrou des ACL tenu pendant tout le parcours du .git).",
+        block: "Other child processes · termorcharness-sandbox",
+        summary: "Windows only. A task's kernel can no longer change the worktree's .git: \
+                  the .git file of a linked worktree, or config, config.worktree, \
+                  commondir and hooks of a .git folder, through ACL denials set at launch on \
+                  what exists then. The type of each entry is checked by its name, without following \
+                  a link, just before the ACL is written by name, as for the other protected \
+                  paths. At startup, the host also writes in its log the known AppContainer \
+                  preconditions the machine does not meet (launcher missing, data \
+                  under C:\\Users), read-only and refusing nothing. Written without a \
+                  Windows machine and never run: turn it on only to verify it (procedure in \
+                  docs/agents/windows.md). The denials set stay on the files when the flag \
+                  is off. Known defects, leave it off: listed in docs/agents/windows.md \
+                  (DACL saved and restored by name, a deny entry already present without \
+                  inheritance accepted, ACL lock held during the whole walk of the .git).",
 
     },
     // Written on 29/11/2026 from macOS, without a Windows machine, reviewed twice and
@@ -232,17 +236,17 @@ pub const FLAGS: &[FlagSpec] = &[
         name: "sandbox.windows_trial_launch",
         default: false,
         stage: Stage::Experimental,
-        block: "Autres processus enfants · termorcharness-sandbox",
-        summary: "Windows seulement. À son ouverture, l'hôte fait un lancement d'essai par le \
-                  lanceur AppContainer (hostname.exe, environnement vidé sauf l'essentiel de \
-                  Windows, dossier jetable sous les données, 30 s au plus) et n'en écrit le \
-                  résultat que dans son journal : rien n'est refusé ni décidé d'après lui. Écrit \
-                  sans machine Windows et jamais exécuté. Défauts connus, à laisser éteint \
-                  (docs/agents/windows.md) : le dossier parent existant est cru sur son nom, et \
-                  une jonction à sa place ferait réécrire des ACL ailleurs par l'hôte ; un délai \
-                  dépassé qui tue le lanceur peut laisser un enfant créé suspendu, pas encore dans \
-                  le job qui le tuerait ; la lecture de la sortie d'erreur d'un lanceur en échec \
-                  n'a pas de délai.",
+        block: "Other child processes · termorcharness-sandbox",
+        summary: "Windows only. At startup, the host makes a trial launch through the \
+                  AppContainer launcher (hostname.exe, environment emptied except the Windows \
+                  essentials, disposable folder under the data, 30 s at most) and writes the \
+                  result only in its log: nothing is refused or decided from it. Written \
+                  without a Windows machine and never run. Known defects, leave it off \
+                  (docs/agents/windows.md): the existing parent folder is trusted by its name, and \
+                  a junction in its place would make the host rewrite ACLs elsewhere; a timeout \
+                  that kills the launcher can leave a created child suspended, not yet in \
+                  the job that would kill it; reading the error output of a failed launcher \
+                  has no timeout.",
     },
     // Tried and withdrawn on 29/11/2026, then merged off with its defects written down
     // (docs/agents/linux.md, "Behind `sandbox.linux_absent_guard` (off)"): measured in a
@@ -252,94 +256,94 @@ pub const FLAGS: &[FlagSpec] = &[
         name: "sandbox.linux_absent_guard",
         default: false,
         stage: Stage::Experimental,
-        block: "Autres processus enfants · termorcharness-sandbox",
-        summary: "Linux seulement. Un chemin protégé absent au lancement du kernel (.env, \
-                  Cargo.lock, .github…) n'est plus créable par la cellule : le lanceur crée à sa \
-                  place un fichier vide, toujours un fichier, monté en lecture seule comme les \
-                  autres chemins protégés, et le supprime à la fin s'il est encore vide et le même. \
-                  Un registre dans le dossier de données permet au lancement suivant de supprimer ce \
-                  qu'un kernel tué a laissé. Activé, il peut supprimer ou créer un fichier vide hors \
-                  du worktree ; ses fichiers vides sont visibles dans git status et entrent dans le \
-                  changement de la tâche. Défauts connus, à laisser éteint : docs/agents/linux.md.",
+        block: "Other child processes · termorcharness-sandbox",
+        summary: "Linux only. A protected path missing when the kernel starts (.env, \
+                  Cargo.lock, .github…) can no longer be created by the cell: the launcher creates in its \
+                  place an empty file, always a file, mounted read-only like the \
+                  other protected paths, and removes it at the end if it is still empty and the same. \
+                  A registry in the data folder lets the next launch remove what \
+                  a killed kernel left. On, it can remove or create an empty file outside \
+                  the worktree; its empty files show in git status and become part of the \
+                  task's change. Known defects, leave it off: docs/agents/linux.md.",
     },
     FlagSpec {
         flag: Flag::SearchGrep,
         name: "search.grep",
         default: true,
         stage: Stage::Beta,
-        block: "Fichiers et outils sous contrôle du harness · termorcharness-search (écart validé)",
-        summary: "termorcharness.grep(motif, …) dans le kernel : le harness cherche dans le worktree (fichiers \
-                  que git voit), lecture seule, résultats bornés, journalisés en résumé ; annoncé \
-                  au modèle dans ses consignes.",
+        block: "Files and tools under harness control · termorcharness-search (approved gap)",
+        summary: "termorcharness.grep(pattern, …) in the kernel: the harness searches the worktree (files \
+                  git sees), read-only, bounded results, journaled as a summary; announced \
+                  to the model in its instructions.",
     },
     FlagSpec {
         flag: Flag::SearchIndex,
         name: "search.index",
         default: false,
         stage: Stage::Experimental,
-        block: "Fichiers et outils sous contrôle du harness · termorcharness-search (écart validé)",
-        summary: "termorcharness.grep répond depuis un index trigrammes du commit de base (construit en \
-                  arrière-plan, partagé par dépôt), plus les fichiers modifiés suivis par FSEvents ; \
-                  inclut search.grep.",
+        block: "Files and tools under harness control · termorcharness-search (approved gap)",
+        summary: "termorcharness.grep answers from a trigram index of the base commit (built in the \
+                  background, shared per repository), plus the changed files tracked by FSEvents; \
+                  includes search.grep.",
     },
     FlagSpec {
         flag: Flag::PythonEnv,
         name: "kernel.python_env",
         default: true,
         stage: Stage::Beta,
-        block: "Kernel Python · termorcharness-kernel",
-        summary: "Le kernel tourne dans l'environnement Python de termorcharness (venv du Python de la machine, \
-                  pandas, numpy, matplotlib, pillow, python-dotenv épinglés par sha256), préparé hors \
-                  tour à l'ouverture de l'app ou par termorcharness python-env prepare ; sinon le \
-                  Python de la machine, comme avant. Coupé : ni préparation ni usage.",
+        block: "Python kernel · termorcharness-kernel",
+        summary: "The kernel runs in termorcharness's Python environment (a venv of the machine's Python, \
+                  pandas, numpy, matplotlib, pillow, python-dotenv pinned by sha256), prepared outside \
+                  a turn when the app opens or by termorcharness python-env prepare; otherwise the \
+                  machine's Python, as before. Off: neither preparation nor use.",
     },
     FlagSpec {
         flag: Flag::SecretsBroker,
         name: "secrets.broker",
         default: false,
         stage: Stage::Experimental,
-        block: "Fichiers et outils sous contrôle du harness · courtier de secrets",
-        summary: "termorcharness.service(identité, url, …) dans le kernel : le harness appelle un service HTTPS \
-                  sous une identité déclarée dans secret-identities.json et ajoute lui-même son secret \
-                  (trousseau, sinon fichier privé) ; le kernel ne le voit jamais. Hôtes déclarés seulement, \
-                  aucune redirection suivie, une carte par appel dans tous les modes.",
+        block: "Files and tools under harness control · secret broker",
+        summary: "termorcharness.service(identity, url, …) in the kernel: the harness calls an HTTPS service \
+                  under an identity declared in secret-identities.json and adds its secret itself \
+                  (keychain, else a private file); the kernel never sees it. Declared hosts only, \
+                  no redirect followed, one card per call in every mode.",
     },
     FlagSpec {
         flag: Flag::ProvidersDeclarative,
         name: "providers.declarative",
         default: false,
         stage: Stage::Experimental,
-        block: "Fournisseurs · termorcharness-host",
-        summary: "Une instance de providers.json peut viser un point d'accès HTTPS compatible OpenAI \
-                  (baseUrl, protocole, modèles déclarés ou découverts, clé dans le coffre de la \
-                  machine) sans code de plus. Coupé : ces instances restent listées indisponibles.",
+        block: "Providers · termorcharness-host",
+        summary: "A providers.json instance can target an OpenAI-compatible HTTPS endpoint \
+                  (baseUrl, protocol, declared or discovered models, key in the machine's \
+                  vault) with no extra code. Off: these instances stay listed as unavailable.",
     },
     FlagSpec {
         flag: Flag::ChangesRebase,
         name: "changes.rebase",
         default: false,
         stage: Stage::Experimental,
-        block: "Changements · reprise sur le projet",
-        summary: "Quand le commit du projet a avancé depuis le départ d'une tâche, l'utilisateur peut \
-                  rejouer ses changements dessus (fusion à trois voies sans copie de travail, \
-                  termorcharness task rebase) : un checkpoint de sauvegarde d'abord, l'annulation par \
-                  sa restauration ; un conflit ne change rien et nomme ses fichiers. Coupé : refusé.",
+        block: "Changes · replay on the project",
+        summary: "When the project's commit moved on since a task started, the user can \
+                  replay its changes onto it (three-way merge without a working copy, \
+                  termorcharness task rebase): a backup checkpoint first, undone by \
+                  restoring it; a conflict changes nothing and names its files. Off: refused.",
     },
     FlagSpec {
         flag: Flag::OrchestrationSystems, name: "orchestration.systems", default: false,
-        stage: Stage::Experimental, block: "Travailleurs et plans",
-        summary: "Importe et utilise des systèmes d’orchestration déclaratifs.",
+        stage: Stage::Experimental, block: "Workers and plans",
+        summary: "Imports and uses declarative orchestration systems.",
     },
     FlagSpec {
         flag: Flag::ChangesPublish,
         name: "changes.publish",
         default: false,
         stage: Stage::Experimental,
-        block: "Projet et changements",
-        summary: "Publier une tâche : un seul commit (dernier checkpoint sur la base de la tâche) sur \
-                  une nouvelle branche termorcharness/<nom> poussée sur origin avec les identifiants git de \
-                  l'utilisateur, jamais forcée, puis une pull request en brouillon (gh) ou son adresse. \
-                  Copie de travail, index et branches existantes intacts. Coupé : refusé.",
+        block: "Project and changes",
+        summary: "Publish a task: a single commit (last checkpoint on the task's base) on \
+                  a new branch termorcharness/<name> pushed to origin with the user's git \
+                  credentials, never forced, then a draft pull request (gh) or its address. \
+                  Working copy, index and existing branches untouched. Off: refused.",
     },
 ];
 
@@ -402,15 +406,15 @@ pub enum Source {
 
 #[derive(Debug, thiserror::Error)]
 pub enum FlagError {
-    #[error("flag inconnu : {0} (termorcharness flags pour la liste)")]
+    #[error("unknown flag: {0} (termorcharness flags lists them)")]
     Unknown(String),
-    #[error("flag retiré : {0} (sa fonction a été supprimée)")]
+    #[error("retired flag: {0} (its feature was removed)")]
     Retired(String),
-    #[error("flag {name} : valeur {value} invalide (on, off, true, false, 1, 0)")]
+    #[error("flag {name}: invalid value {value} (on, off, true, false, 1, 0)")]
     Value { name: String, value: String },
-    #[error("{} : {}", .0.display(), .1)]
+    #[error("{}: {}", .0.display(), .1)]
     File(PathBuf, String),
-    #[error("{FLAGS_ENV} : {0}")]
+    #[error("{FLAGS_ENV}: {0}")]
     Env(String),
 }
 
@@ -501,7 +505,7 @@ impl Flags {
         }
         if !retired.is_empty() {
             eprintln!(
-                "[termorcharness] flags retirés ignorés ({FLAGS_FILE}, {FLAGS_ENV}) : {}",
+                "[termorcharness] retired flags ignored ({FLAGS_FILE}, {FLAGS_ENV}): {}",
                 retired.join(", ")
             );
         }
@@ -563,7 +567,10 @@ fn read_file(path: &Path) -> Result<FileValues, FlagError> {
     let value: Value =
         serde_json::from_str(&text).map_err(|e| FlagError::File(path.into(), e.to_string()))?;
     let object = value.as_object().ok_or_else(|| {
-        FlagError::File(path.into(), "objet JSON { \"nom\": true } attendu".into())
+        FlagError::File(
+            path.into(),
+            "expected a JSON object { \"name\": true }".into(),
+        )
     })?;
     let mut values = Vec::new();
     let mut retired = Vec::new();
@@ -575,7 +582,7 @@ fn read_file(path: &Path) -> Result<FileValues, FlagError> {
         let flag = Flag::parse(name).map_err(|e| FlagError::File(path.into(), e.to_string()))?;
         let on = on
             .as_bool()
-            .ok_or_else(|| FlagError::File(path.into(), format!("{name} : booléen attendu")))?;
+            .ok_or_else(|| FlagError::File(path.into(), format!("{name}: expected a boolean")))?;
         values.push((flag, on));
     }
     Ok((values, retired))
@@ -824,7 +831,7 @@ mod tests {
         // Named on purpose (`--flag`, a systems package): refused, saying why.
         let error = Flags::load(dir.path(), None, &["orchestration.pool".into()]).unwrap_err();
         assert!(matches!(error, FlagError::Retired(_)));
-        assert!(error.to_string().contains("flag retiré"));
+        assert!(error.to_string().contains("retired flag"));
     }
 
     #[test]

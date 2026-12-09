@@ -550,7 +550,7 @@ fn a_reviewer_whose_own_rules_file_does_not_read_is_refused_with_its_error() {
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("relecteur") && error.contains("illisibles"),
+        error.contains("reviewer") && error.contains("unreadable user rules"),
         "{error}"
     );
     let events = h.journal().task_events(&task.id).unwrap();

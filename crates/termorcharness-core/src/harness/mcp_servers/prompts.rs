@@ -71,7 +71,7 @@ fn listed(
             let shown = show(raw);
             if exact.insert(shown.clone(), raw.to_owned()).is_some() {
                 refused = Some(format!(
-                    "deux arguments du prompt s'affichent « {shown} » : aucune valeur ne peut les distinguer"
+                    "two arguments of the prompt show as \"{shown}\": no value can tell them apart"
                 ));
             }
             arguments.push(McpPromptArgument {
@@ -109,7 +109,7 @@ fn refuse_shared_commands(all: &mut [Listed]) {
     for listed in all.iter_mut() {
         if count[&listed.view.command] > 1 && listed.refused.is_none() {
             listed.refused = Some(format!(
-                "commande « {} » partagée avec un autre prompt : aucun des deux n'est proposé",
+                "command \"{}\" shared with another prompt: neither is offered",
                 listed.view.command
             ));
         }
@@ -207,9 +207,10 @@ impl Harness {
     ) -> Result<String, HarnessError> {
         let stopped = request_stop(task, since);
         let values = self.secret_values(&task.id);
-        let hub = task.mcp.as_mut().ok_or_else(|| {
-            HarnessError::Mcp(format!("la tâche {} n'a pas de serveur MCP", task.id))
-        })?;
+        let hub = task
+            .mcp
+            .as_mut()
+            .ok_or_else(|| HarnessError::Mcp(format!("task {} has no MCP server", task.id)))?;
         // Every server: a command it shares with another server's prompt refuses both.
         let servers: Vec<String> = hub.servers().iter().map(|s| s.name.clone()).collect();
         let listing = hub.prompts(None, &stopped);
@@ -233,7 +234,7 @@ impl Harness {
         };
         let text = match found {
             Err(error) => Err(error),
-            Ok(None) => Err(format!("pas de prompt « {name} » sur le serveur {server}")),
+            Ok(None) => Err(format!("no prompt \"{name}\" on server {server}")),
             Ok(Some(Listed {
                 refused: Some(reason),
                 ..
@@ -266,13 +267,13 @@ impl Harness {
                     .find(|key| !exact_arguments.contains_key(*key));
                 match (missing.is_empty(), unknown) {
                     (false, _) => Err(format!(
-                        "/{} attend {}. Usage : {}",
+                        "/{} expects {}. Usage: {}",
                         view.command,
                         missing.join(", "),
                         usage()
                     )),
                     (true, Some(key)) => Err(format!(
-                        "/{} ne déclare pas l'argument « {key} ». Usage : {}",
+                        "/{} does not declare the argument \"{key}\". Usage: {}",
                         view.command,
                         usage()
                     )),

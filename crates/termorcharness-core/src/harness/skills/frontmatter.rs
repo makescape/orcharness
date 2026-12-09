@@ -30,12 +30,12 @@ pub(in crate::harness) fn parse(text: &str, folder: &str) -> Result<Frontmatter,
             .map(|(_, v)| v.trim().to_owned())
             .filter(|v| !v.is_empty())
     };
-    let name = field("name").ok_or("name manque dans l'en-tête")?;
-    let description = field("description").ok_or("description manque dans l'en-tête")?;
+    let name = field("name").ok_or("name is missing from the header")?;
+    let description = field("description").ok_or("description is missing from the header")?;
     check_name(&name, folder)?;
     if description.chars().count() > DESCRIPTION_LIMIT {
         return Err(format!(
-            "description de plus de {DESCRIPTION_LIMIT} caractères"
+            "description longer than {DESCRIPTION_LIMIT} characters"
         ));
     }
     let disable_model_invocation = field("disable-model-invocation").as_deref() == Some("true");
@@ -54,7 +54,7 @@ pub(in crate::harness) fn split(text: &str) -> Result<(Vec<(String, String)>, St
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.lines();
     if lines.next().map(str::trim_end) != Some("---") {
-        return Err("pas d'en-tête YAML : la première ligne doit être ---".into());
+        return Err("no YAML header: the first line must be ---".into());
     }
     let mut header = Vec::new();
     let mut closed = false;
@@ -66,7 +66,7 @@ pub(in crate::harness) fn split(text: &str) -> Result<(Vec<(String, String)>, St
         header.push(line);
     }
     if !closed {
-        return Err("en-tête YAML non fermé : il manque la ligne ---".into());
+        return Err("YAML header not closed: the --- line is missing".into());
     }
     let body = lines.collect::<Vec<_>>().join("\n");
     Ok((fields(&header)?, body))
@@ -78,7 +78,7 @@ fn check_name(name: &str, folder: &str) -> Result<(), String> {
     check_name_format(name)?;
     if name != folder {
         return Err(format!(
-            "nom « {name} » différent de son dossier « {folder} »"
+            "name \"{name}\" differs from its folder \"{folder}\""
         ));
     }
     Ok(())
@@ -96,7 +96,7 @@ pub(in crate::harness) fn check_name_format(name: &str) -> Result<(), String> {
         || name.contains("--")
     {
         return Err(format!(
-            "nom « {name} » invalide : 1 à {NAME_LIMIT} caractères parmi a-z, 0-9 et -, sans - au début, à la fin ni doublé"
+            "invalid name \"{name}\": 1 to {NAME_LIMIT} characters among a-z, 0-9 and -, with no - at the start, at the end or doubled"
         ));
     }
     Ok(())
@@ -114,20 +114,20 @@ fn fields(header: &[&str]) -> Result<Vec<(String, String)>, String> {
             continue;
         }
         if line.starts_with([' ', '\t']) {
-            return Err(format!("ligne {} de l'en-tête mal indentée", index + 1));
+            return Err(format!("header line {} badly indented", index + 1));
         }
         let Some((key, value)) = line.split_once(':') else {
             return Err(format!(
-                "ligne {} de l'en-tête illisible : clé: valeur attendu",
+                "header line {} unreadable: key: value expected",
                 index + 1
             ));
         };
         let key = key.trim().to_owned();
         if key.is_empty() || key.contains(char::is_whitespace) {
-            return Err(format!("ligne {} de l'en-tête : clé invalide", index + 1));
+            return Err(format!("header line {}: invalid key", index + 1));
         }
         if fields.iter().any(|(k, _)| *k == key) {
-            return Err(format!("clé {key} en double dans l'en-tête"));
+            return Err(format!("key {key} appears twice in the header"));
         }
         // The lines beneath the key, indented or blank, belong to it.
         let start = index;
@@ -137,7 +137,7 @@ fn fields(header: &[&str]) -> Result<Vec<(String, String)>, String> {
             index += 1;
         }
         let value = scalar(value.trim(), &header[start..index])
-            .map_err(|reason| format!("{key} : {reason}"))?;
+            .map_err(|reason| format!("{key}: {reason}"))?;
         fields.push((key, value));
     }
     Ok(fields)
@@ -191,14 +191,14 @@ fn quoted(text: &str, quote: char) -> Result<String, String> {
                 }
                 let after = chars.as_str().trim_start();
                 if !after.is_empty() && !after.starts_with('#') {
-                    return Err(format!("texte après la valeur entre {quote}"));
+                    return Err(format!("text after the value between {quote}"));
                 }
                 return Ok(value);
             }
             c => value.push(c),
         }
     }
-    Err(format!("{quote} non fermé"))
+    Err(format!("{quote} not closed"))
 }
 
 /// Lines joined by a space, blank ones left out.
@@ -261,17 +261,17 @@ mod tests {
     #[test]
     fn what_breaks_the_specification_says_why() {
         let err = |text: &str| parse(text, "review").unwrap_err();
-        assert!(err("# No header\n").contains("première ligne"));
-        assert!(err("---\nname: review\n").contains("non fermé"));
-        assert!(err("---\ndescription: d\n---\n").contains("name manque"));
-        assert!(err("---\nname: review\n---\n").contains("description manque"));
-        assert!(err("---\nname: review\ndescription:\n---\n").contains("description manque"));
-        assert!(err("---\nname: Review\ndescription: d\n---\n").contains("invalide"));
-        assert!(err("---\nname: re--view\ndescription: d\n---\n").contains("invalide"));
-        assert!(err("---\nname: other\ndescription: d\n---\n").contains("différent de son dossier"));
-        assert!(err("---\nname: review\nname: review\ndescription: d\n---\n").contains("double"));
-        assert!(err("---\nname review\ndescription: d\n---\n").contains("illisible"));
-        assert!(err("---\nname: review\ndescription: \"open\n---\n").contains("non fermé"));
+        assert!(err("# No header\n").contains("first line"));
+        assert!(err("---\nname: review\n").contains("not closed"));
+        assert!(err("---\ndescription: d\n---\n").contains("name is missing"));
+        assert!(err("---\nname: review\n---\n").contains("description is missing"));
+        assert!(err("---\nname: review\ndescription:\n---\n").contains("description is missing"));
+        assert!(err("---\nname: Review\ndescription: d\n---\n").contains("invalid"));
+        assert!(err("---\nname: re--view\ndescription: d\n---\n").contains("invalid"));
+        assert!(err("---\nname: other\ndescription: d\n---\n").contains("differs from its folder"));
+        assert!(err("---\nname: review\nname: review\ndescription: d\n---\n").contains("twice"));
+        assert!(err("---\nname review\ndescription: d\n---\n").contains("unreadable"));
+        assert!(err("---\nname: review\ndescription: \"open\n---\n").contains("not closed"));
         let long = format!(
             "---\nname: review\ndescription: {}\n---\n",
             "x".repeat(1025)

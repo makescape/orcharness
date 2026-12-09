@@ -78,7 +78,7 @@ impl WebSearchSandbox {
         termorcharness_sandbox::require().map_err(|error| EngineError(error.to_string()))?;
         if termorcharness_sandbox::unwrapped() {
             return Err(EngineError(
-                "la recherche web exige un profil moteur isolé".into(),
+                "web search requires an isolated engine profile".into(),
             ));
         }
         let dir = tempfile::tempdir().map_err(|error| EngineError(error.to_string()))?;
@@ -553,7 +553,7 @@ impl ToolResult {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("moteur : {0}")]
+#[error("engine: {0}")]
 pub struct EngineError(pub String);
 
 /// Model and effort of the next turns, as the user picked them. `None` leaves
@@ -750,7 +750,7 @@ pub trait Engine: Send {
     /// Auxiliary work is executed by the harness in a read-only kernel.
     fn auxiliary(&self, _instructions: &str) -> Result<Box<dyn Engine>, EngineError> {
         Err(EngineError(
-            "ce moteur ne prend pas en charge les sessions auxiliaires".into(),
+            "this engine does not support auxiliary sessions".into(),
         ))
     }
     /// A fresh session for a single search, using this engine's account, its profile
@@ -787,7 +787,7 @@ pub trait Engine: Send {
         None
     }
     fn restore_session(&mut self, _session: &str) -> Result<(), EngineError> {
-        Err(EngineError("reprise native indisponible".into()))
+        Err(EngineError("native resume unavailable".into()))
     }
     /// The engine keeps its conversations and takes one back by its id
     /// ([`Self::restore_session`]) whatever the runtime options: a reopened task, or an
@@ -816,9 +816,7 @@ pub trait Engine: Send {
     /// loads next, in place of the ones it was connected with: kept only once it is loaded.
     fn set_loaded_notes(&mut self, _notes: Option<String>) {}
     fn reset_context(&mut self) -> Result<(), EngineError> {
-        Err(EngineError(
-            "reconstruction du contexte indisponible".into(),
-        ))
+        Err(EngineError("context rebuild unavailable".into()))
     }
     fn name(&self) -> &str;
     /// Its id in the registry of engines (`codex`, `claude`, an ACP agent's), which
@@ -887,7 +885,7 @@ pub trait Engine: Send {
             Ok(())
         } else {
             Err(EngineError(
-                "ce moteur ne prend pas d’image jointe à un message".into(),
+                "this engine does not take an image attached to a message".into(),
             ))
         }
     }
@@ -1065,7 +1063,7 @@ fn cut(text: &str, limit: usize) -> String {
         .find(|i| text.is_char_boundary(*i))
         .unwrap_or(text.len());
     format!(
-        "{}\n… [{} octets omis] …\n{}",
+        "{}\n… [{} bytes omitted] …\n{}",
         &text[..head],
         tail - head,
         &text[tail..]
@@ -1256,7 +1254,7 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         let flags = crate::flags::Flags::load(&data, None, &[]).unwrap();
         let Some(sandbox) = engine_sandbox(&data, &flags, None).unwrap() else {
-            termorcharness_sandbox::testing::skip("aucun profil moteur sur cette machine");
+            termorcharness_sandbox::testing::skip("no engine profile on this machine");
             return;
         };
         let profile = sandbox.profile(&data.join("codex"), &[data.join("codex-home")]);
@@ -1266,7 +1264,7 @@ mod tests {
             error.to_string().contains("données de termorcharness"),
             "{error}"
         );
-        let folder = dir.path().join("projet");
+        let folder = dir.path().join("project");
         std::fs::create_dir_all(&folder).unwrap();
         assert!(engine_sandbox(&data, &flags, Some(&folder)).is_ok());
     }
@@ -1598,13 +1596,13 @@ mod tests {
         );
         let (ok, text) = render_result(&ToolResult::Denied {
             id: "c".into(),
-            reason: "pas maintenant".into(),
+            reason: "not now".into(),
         });
         assert!(!ok);
-        assert!(text.contains("REFUSED") && text.contains("pas maintenant"));
+        assert!(text.contains("REFUSED") && text.contains("not now"));
         let long = "é".repeat(MODEL_OUTPUT_LIMIT);
         let cut_text = cut(&long, MODEL_OUTPUT_LIMIT);
-        assert!(cut_text.len() < long.len() && cut_text.contains("octets omis"));
+        assert!(cut_text.len() < long.len() && cut_text.contains("bytes omitted"));
     }
 
     #[test]
@@ -1631,7 +1629,7 @@ mod tests {
         );
         // A one-text engine: the note after the cut, the only real header.
         let (_, joined) = render_result_with_note(&result);
-        assert!(joined.contains("octets omis"));
+        assert!(joined.contains("bytes omitted"));
         assert!(
             joined.ends_with(&format!("\n--- turn limit ---\n{note}")),
             "{joined}"
@@ -1669,7 +1667,7 @@ mod tests {
             "{text}"
         );
         // Nothing was cut: the model already read everything.
-        assert!(!render(kept, "court").contains("full output"));
+        assert!(!render(kept, "short").contains("full output"));
         let removed = render(
             json!({ "status": "kept", "path": "/s/o/2.txt", "bytes": 9000, "removed": 2 }),
             &long,

@@ -28,10 +28,10 @@ impl Budget {
     /// A limit must be above zero: a budget of nothing would refuse every turn.
     pub fn check(&self) -> Result<(), String> {
         if self.tokens == Some(0) {
-            return Err("budget en jetons : un entier positif".into());
+            return Err("token budget: a positive integer".into());
         }
         if self.usd.is_some_and(|usd| !usd.is_finite() || usd <= 0.0) {
-            return Err("budget en dollars : un montant positif".into());
+            return Err("dollar budget: a positive amount".into());
         }
         Ok(())
     }
@@ -62,11 +62,11 @@ impl Crossing {
     pub fn describe(&self) -> String {
         match self.limit {
             Limit::Tokens => format!(
-                "{} jetons utilisés pour un budget de {}",
+                "{} tokens used for a budget of {}",
                 self.used as u64, self.budget as u64
             ),
             Limit::Usd => format!(
-                "{:.2} $ (coût API équivalent) pour un budget de {:.2} $",
+                "${:.2} (equivalent API cost) for a budget of ${:.2}",
                 self.used, self.budget
             ),
         }
@@ -448,7 +448,7 @@ mod tests {
         assert!(warnings.is_empty());
         let exceeded = exceeded.unwrap();
         assert_eq!((exceeded.used, exceeded.budget), (1000.0, 1000.0));
-        assert!(exceeded.describe().contains("1000 jetons"));
+        assert!(exceeded.describe().contains("1000 tokens"));
     }
 
     #[test]

@@ -415,7 +415,7 @@ fn assert_review_reasoning_cuts(cuts: usize) {
         .filter(|e| e.kind == "runtime.auxiliary_continued")
         .collect();
     assert_eq!(continued.len(), 1);
-    let error = "moteur : réflexion coupée par la limite de sortie";
+    let error = "engine: réflexion coupée par la limite de sortie";
     assert_eq!(
         continued[0].payload,
         serde_json::json!({"role":"review","error":error,"attempt":1,"max":1,"cause":"output_cut"}),
@@ -464,9 +464,7 @@ fn a_reviewer_that_keeps_calling_past_its_limit_is_stopped() {
     e.review_cells = vec!["print(0)".to_string(); 6];
     let error = h.run_turn(&mut t, "Review work", &mut e).unwrap_err();
     assert!(
-        error
-            .to_string()
-            .contains("limite de cellules de vérification"),
+        error.to_string().contains("verification cell limit"),
         "{error}"
     );
     let events = h.journal().task_events(&t.id).unwrap();
@@ -1136,7 +1134,7 @@ fn in_the_bench_container_a_reviewer_that_cannot_be_confined_is_refused() {
         .to_string();
     println!("{error}");
     assert!(
-        error.contains("exigent un kernel réellement isolé en lecture seule"),
+        error.contains("require a truly isolated read-only kernel"),
         "{error}"
     );
     assert!(error.contains("refusé"), "{error}");

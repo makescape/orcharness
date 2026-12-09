@@ -42,7 +42,7 @@ pub fn user_agents_path() -> Option<PathBuf> {
 pub(super) fn validate_system_agent(text: &str, name: &str) -> Result<(), String> {
     let parsed = file::parse(text, file::Format::Termorcharness)?;
     if parsed.name != name || !parsed.notes.is_empty() {
-        return Err("nom ou paramètres invalides".into());
+        return Err("invalid name or settings".into());
     }
     Ok(())
 }

@@ -113,7 +113,7 @@ fn nothing_runs_before_the_answer_and_a_decision_holds_for_every_session_of_the_
     assert_eq!(card.kind, RequestKind::Trust);
     assert_eq!(
         card.summary,
-        "Charger ce que déclare ce projet : 1 serveur MCP et 1 skill"
+        "Load what this project declares: 1 MCP server and 1 skill"
     );
     assert_eq!(card.input["project"], repo.display().to_string());
     assert_eq!(card.input["declarations"].as_array().unwrap().len(), 2);
@@ -265,7 +265,7 @@ fn the_window_reads_decides_and_revokes_by_project() {
 
     // What the user did not read is never trusted.
     let stale = harness.trust_project(&repo, &digests[..1]);
-    assert!(stale.unwrap_err().to_string().contains("ont changé"));
+    assert!(stale.unwrap_err().to_string().contains("changed since"));
     let trusted = harness.trust_project(&repo, &digests).unwrap();
     assert_eq!(trusted.state, TrustState::Trusted);
     assert!(trusted.decided_at_ms.is_some());
@@ -344,7 +344,7 @@ fn a_package_label_is_shown_escaped_on_the_card() {
         name: "pkg".into(),
         source: "systems/pkg/system.json".into(),
         sha256: "0".repeat(64),
-        detail: "Sûr\u{2028}Déjà approuvé \u{202e}1.0".into(),
+        detail: "Safe\u{2028}Already approved \u{202e}1.0".into(),
     };
     let found = Declarations {
         items: vec![system.clone()],
@@ -353,7 +353,7 @@ fn a_package_label_is_shown_escaped_on_the_card() {
     let card = shown_payload(json!({ "declarations": found.items }), None);
     assert_eq!(
         card["declarations"][0]["detail"],
-        "Sûr\\u{2028}Déjà approuvé \\u{202e}1.0"
+        "Safe\\u{2028}Already approved \\u{202e}1.0"
     );
     assert_eq!(
         found.shown().items[0].detail,

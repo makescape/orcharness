@@ -37,12 +37,12 @@ pub(super) fn coordinator_file_lock(
 ) -> Result<std::fs::File, String> {
     let directory = data.join("plan-locks");
     if std::fs::symlink_metadata(&directory).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err("dossier des verrous de plans remplacé par un lien".into());
+        return Err("plan lock folder replaced by a link".into());
     }
     termorcharness_platform::private_dir(&directory).map_err(|error| error.to_string())?;
     let path = directory.join(format!("{:x}.lock", Sha256::digest(id.as_bytes())));
     if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err("verrou de plan remplacé par un lien".into());
+        return Err("plan lock replaced by a link".into());
     }
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
@@ -69,7 +69,7 @@ pub(super) fn coordinator_file_lock(
             & 0x400
             != 0
         {
-            return Err("verrou de plan remplacé par un lien".into());
+            return Err("plan lock replaced by a link".into());
         }
     }
     // Another host, or a child between fork and exec, can briefly retain the
@@ -84,7 +84,7 @@ pub(super) fn coordinator_file_lock(
             }
             Err(error) => {
                 return Err(format!(
-                    "admission de plan déjà en cours ou verrou indisponible : {error}"
+                    "plan admission already running or lock unavailable: {error}"
                 ))
             }
         }
@@ -94,7 +94,7 @@ pub(super) fn coordinator_file_lock(
 
 /// Why a plan of a removed feature (automatic, combining or revised) stays where it is.
 pub const RETIRED_PLAN: &str =
-    "ce plan utilise une fonction d’orchestration retirée : il n’avance plus, déclare un nouveau plan pour les étapes restantes";
+    "this plan uses a retired orchestration function: it no longer advances, declare a new plan for the remaining steps";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -166,7 +166,7 @@ impl Harness {
         let events = self.events_of(task_id)?;
         let plans = replayed(&events);
         if plans.is_empty() {
-            return Err(HarnessError::Plan("aucun plan pour cette tâche".into()));
+            return Err(HarnessError::Plan("no plan for this task".into()));
         }
         // Resuming would announce a plan that moves on while only retired ones are left.
         if !paused && only_retired_open(&plans) {

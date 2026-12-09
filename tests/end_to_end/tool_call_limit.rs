@@ -106,9 +106,9 @@ fn the_last_calls_are_warned_and_the_call_past_the_limit_stops_the_turn_after_it
     );
     let said = error.to_string();
     assert!(
-        said.contains("7 appels d'outil")
-            && said.contains("dans le checkpoint du tour")
-            && said.contains("Envoie un message"),
+        said.contains("7 tool calls")
+            && said.contains("in the turn's checkpoint")
+            && said.contains("Send a message"),
         "{said}"
     );
 
@@ -218,7 +218,7 @@ fn a_background_command_still_running_at_the_limit_is_said() {
     assert!(
         error
             .to_string()
-            .contains("une commande de fond tournait encore"),
+            .contains("a background command was still running"),
         "{error}"
     );
     let events = harness.journal().task_events("limit-job").unwrap();
@@ -231,7 +231,7 @@ fn a_background_command_still_running_at_the_limit_is_said() {
     assert!(failed["error"]
         .as_str()
         .unwrap()
-        .contains("commande de fond"));
+        .contains("background command"));
 }
 
 /// Asks native permissions in a row; `confirmed`: whether it says its own tools stopped.
@@ -284,12 +284,12 @@ fn a_native_turn_at_the_limit_says_whether_its_checkpoint_was_made() {
             LimitCheckpoint::Created {
                 jobs_running: false,
             },
-            "dans le checkpoint du tour",
+            "in the turn's checkpoint",
         ),
         (
             false,
             LimitCheckpoint::Unconfirmed,
-            "Aucun checkpoint : l'arrêt des outils du moteur n'est pas confirmé",
+            "No checkpoint: the stop of the engine's tools is not confirmed",
         ),
     ] {
         let dir = tempdir();

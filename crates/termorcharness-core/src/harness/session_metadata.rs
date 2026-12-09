@@ -58,7 +58,7 @@ impl Harness {
         let title = title.trim();
         if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS {
             return Err(HarnessError::SessionMetadata(format!(
-                "le titre doit contenir de 1 à {MAX_TITLE_CHARS} caractères"
+                "the title must hold 1 to {MAX_TITLE_CHARS} characters"
             )));
         }
         let _metadata = self
@@ -132,11 +132,11 @@ mod tests {
         fn auxiliary(&self, _: &str) -> Result<Box<dyn Engine>, EngineError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if let Some(task) = self.manual_during_auxiliary {
-                self.harness.set_task_title(task, "Titre manuel").unwrap();
+                self.harness.set_task_title(task, "Manual title").unwrap();
             }
             Ok(Box::new(ScriptedEngine::new(vec![
                 EngineStep::Say {
-                    text: "  Titre proposé  \nPlus de texte".into(),
+                    text: "  Suggested title  \nMore text".into(),
                 },
                 EngineStep::Done,
             ])))
@@ -167,11 +167,11 @@ mod tests {
         );
         let calls = Arc::new(AtomicUsize::new(0));
         for (task_id, manual, title) in [
-            ("desk-auto-title", None, "Titre proposé"),
+            ("desk-auto-title", None, "Suggested title"),
             (
                 "desk-manual-title",
                 Some("desk-manual-title"),
-                "Titre manuel",
+                "Manual title",
             ),
         ] {
             let folder = project.join(task_id);
@@ -183,9 +183,9 @@ mod tests {
                 calls: calls.clone(),
             };
             harness
-                .run_turn(&mut task, "Demande originale", &mut engine)
+                .run_turn(&mut task, "Original request", &mut engine)
                 .unwrap();
-            harness.run_turn(&mut task, "Suite", &mut engine).unwrap();
+            harness.run_turn(&mut task, "Next", &mut engine).unwrap();
             let events = harness.journal().task_events(task_id).unwrap();
             let titles: Vec<_> = events
                 .iter()

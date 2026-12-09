@@ -435,10 +435,7 @@ mod tests {
         let Err(error) = super::create_task(&claude, &harness, &repo, "cli-claude") else {
             panic!("Claude reads termorcharness's file here, which does not read");
         };
-        assert!(
-            error.contains("règles de l'utilisateur illisibles"),
-            "{error}"
-        );
+        assert!(error.contains("unreadable user rules"), "{error}");
     }
 
     fn repo(dir: &std::path::Path) -> std::path::PathBuf {

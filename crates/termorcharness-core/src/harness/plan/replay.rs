@@ -230,7 +230,7 @@ pub fn worker_node_state(events: &[Event], state: &WorkerState) -> NodeState {
         "turn.failed" => Some(End::Failed(
             e.payload["error"]
                 .as_str()
-                .unwrap_or("raison inconnue")
+                .unwrap_or("unknown reason")
                 .to_owned(),
         )),
         "turn.interrupted" => Some(End::Interrupted),
@@ -330,7 +330,7 @@ impl PlanView {
                 NodeState::Working => format!("working (worker {worker})"),
                 NodeState::Uncertain => "launch outcome unknown: reconcile the original attempt before starting a replacement".to_owned(),
                 NodeState::WaitingForUser { request } => format!(
-                    "worker {worker} waits for the user's approval of « {request} »: only the user can answer it, \
+                    "worker {worker} waits for the user's approval of \"{request}\": only the user can answer it, \
 in its session; tell them"
                 ),
                 NodeState::Done => format!("done (worker {worker}): read it with `result`"),
@@ -424,7 +424,7 @@ mod tests {
         assert_eq!(plans[0].ready(), [0, 1], "a and b start at once");
         assert!(plans[0]
             .lines()
-            .contains("c · Tâche c: not started, waits for a (pending), b (pending)"));
+            .contains("c · Task c: not started, waits for a (pending), b (pending)"));
 
         // Started, then a done: c still waits for b.
         let mut events = vec![declared(), spawned(2, "a", "co-a"), spawned(3, "b", "co-b")];
@@ -519,7 +519,7 @@ mod tests {
         assert!(!plan.finished());
         assert!(plan
             .lines()
-            .contains("a · Tâche a: could not start: no engine"));
+            .contains("a · Task a: could not start: no engine"));
     }
 
     #[test]

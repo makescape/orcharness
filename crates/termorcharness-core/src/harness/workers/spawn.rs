@@ -181,7 +181,7 @@ the user resumes them.",
             None => task
                 .worktree
                 .freeze_now(
-                    &format!("termorcharness {} · base d'un travailleur", task.id),
+                    &format!("termorcharness {} · base of a worker", task.id),
                     &task.scratch,
                 )
                 .map_err(|e| Refusal::Model(format!("spawn_task: {e}")))?,

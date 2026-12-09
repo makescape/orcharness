@@ -963,7 +963,7 @@ impl Harness {
         if !dir.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                format!("dossier introuvable : {}", dir.display()),
+                format!("folder not found: {}", dir.display()),
             )
             .into());
         }
@@ -1223,13 +1223,13 @@ impl Harness {
             .is_some_and(|worker| !worker["project"].is_null())
         {
             return Err(HarnessError::System(
-                "les workers dans un autre projet ne sont plus pris en charge".into(),
+                "workers in another project are no longer supported".into(),
             ));
         }
         let mode = system.as_ref().map_or(mode, |system| system.mode(mode));
         if system.is_some() && sandbox::host_reason().is_some() {
             return Err(HarnessError::System(
-                "Ce système nécessite une machine disposant d’un isolement".into(),
+                "This system needs a machine with isolation".into(),
             ));
         }
         if let (Some(system), Some(worker)) = (&system, &mut worker) {
@@ -1407,7 +1407,7 @@ impl Harness {
                 && !(is_git && case_git(&root))
             {
                 return Err(refused(sandbox::SandboxError::InvalidPath(format!(
-                    "{} est dans les données de termorcharness ({}), hors des dossiers de cette session : jamais le dossier d’une tâche",
+                    "{} is in termorcharness's data ({}), outside this session's folders: never a task's folder",
                     root.display(),
                     data.display()
                 ))));
@@ -1765,7 +1765,7 @@ mod tests {
         assert_eq!(written(&session), Some(Written::Folder));
 
         // A folder of the user, worked in place: itself and what it holds.
-        let folder = elsewhere.path().join("projet");
+        let folder = elsewhere.path().join("project");
         assert_eq!(written(&folder), None);
         let history = folder_history(data.path(), &resolved(&folder)).unwrap();
         std::fs::create_dir_all(&history).unwrap();

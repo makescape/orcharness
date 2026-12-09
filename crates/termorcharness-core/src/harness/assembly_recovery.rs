@@ -45,7 +45,7 @@ fn pending(events: &[Event]) -> Result<Option<&Event>, HarnessError> {
 }
 
 fn held() -> HarnessError {
-    HarnessError::Apply("assemblage interrompu d’un plan automatique, fonction retirée, ou journal incohérent : cette tâche ne peut plus être modifiée".into())
+    HarnessError::Apply("interrupted assembly of an automatic plan, retired function, or inconsistent journal: this task can no longer be changed".into())
 }
 
 #[cfg(test)]
