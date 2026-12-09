@@ -548,6 +548,38 @@ job.id
     h.close_task(t).unwrap();
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_timed_out_job_gets_sigterm_before_its_group_is_killed() {
+    let Some(_) = python() else { return };
+    let directory = tempdir();
+    let h = harness_with_flags(directory.path(), &["kernel.jobs"], Arc::default());
+    let root = repo(directory.path());
+    let mut t = h.create_task(&root, "term", "HEAD").unwrap();
+    // A command that cleans up on SIGTERM, as git removes its index.lock.
+    let started = cell(
+        &h,
+        &mut t,
+        r#"
+work = 'trap "echo cleaned > \"$TERMORCHARNESS_JOB_SCRATCH/cleaned\"; exit 0" TERM; while :; do sleep 0.1; done'
+job = termorcharness.start_job(['/bin/sh', '-c', work], timeout=1)
+job.id
+"#,
+    );
+    assert_eq!(started["value"], "'1-1'");
+    let result = cell(&h, &mut t, "job.wait(10)");
+    assert!(
+        result["value"].as_str().unwrap().contains("timed_out"),
+        "{result}"
+    );
+    let scratch = directory.path().join("data/scratch/term/jobs/1-1");
+    assert!(
+        scratch.join("cleaned").is_file(),
+        "the command was killed without SIGTERM"
+    );
+    h.close_task(t).unwrap();
+}
+
 // Background commands (`termorcharness.run`) have no Windows backend yet (docs/agents/kernel-jobs.md).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
