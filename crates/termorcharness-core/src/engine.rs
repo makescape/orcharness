@@ -1544,7 +1544,8 @@ mod tests {
         for mode in [PermissionMode::Ask, PermissionMode::Auto] {
             let sandboxed = instructions(mode, Confinement::Sandbox);
             assert!(sandboxed.contains(direct_network_block));
-            assert!(sandboxed.contains("including SSH and remote Docker"));
+            assert!(sandboxed
+                .contains("including SSH and Docker, remote or through the local daemon's socket"));
             let host = instructions(mode, Confinement::Host);
             assert!(host.contains("uses the `host` backend"));
             assert!(host.contains(no_harness_network_restriction));

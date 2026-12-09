@@ -27,7 +27,7 @@ Interactive engine questions can be asked in any permission mode, including Full
 [question RPC](termorcharnessd-daemon.md#interactive-questions) without affecting authorization.
 **Ask** (`ask`, the default for the harness and CLI): policy as is, sandboxed kernel.
 In interactive Linux sessions with a confined kernel, Ask and Auto support
-`termorcharness.host_command(argv, reason)` for a foreground command that needs the host, including SSH.
+`termorcharness.host_command(argv, reason)` for a foreground command that needs the host, including SSH and Docker.
 Pass an absolute executable and individual arguments. The card identifies the work directory, arguments and
 reason. Each invocation requires its own human decision, even if an earlier cell or command was approved.
 The command runs with the host account's rights in the task directory. It can read or change anything that
@@ -118,7 +118,7 @@ operator permission-mode note describes the current kernel:
 
 | Mode | Sandbox | `host` |
 | --- | --- | --- |
-| Ask, Auto | The sandbox blocks direct network connections from `run_code`, including SSH and remote Docker. On Linux the kernel reads the user's home directory, except the secret stores, and writes only to the working directory and `$TMPDIR`; on macOS and Windows the sandbox hides the home directory. | The kernel uses the account's rights and the harness imposes no direct network restriction. |
+| Ask, Auto | The sandbox blocks direct network connections from `run_code`, including SSH and Docker, remote or through the local daemon's socket. On Linux the kernel reads the user's home directory, except the secret stores, and writes only to the working directory and `$TMPDIR`; on macOS and Windows the sandbox hides the home directory. | The kernel uses the account's rights and the harness imposes no direct network restriction. |
 | Plan | The same connection and home rules apply. The sandbox also prevents writes to the working directory: the kernel writes only to `$TMPDIR`. | The server refuses Plan under `host` because it cannot enforce a read-only working directory. |
 | Full access | The kernel runs outside the sandbox with the account's rights and the harness imposes no direct network restriction. | Same as Ask under `host`. |
 
