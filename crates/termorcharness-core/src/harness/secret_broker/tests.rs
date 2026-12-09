@@ -1343,6 +1343,7 @@ fn engine_view(flags: &crate::flags::Flags) -> Value {
     const MCP_HISTORICAL_HELPERS: &str =
         " termorcharness.mcp_tools(), termorcharness.mcp(server, tool, **arguments)";
     use crate::engine::Capabilities;
+    use crate::harness::plan::golden::historical;
     let mut out = Vec::new();
     for bits in 0..16u8 {
         let caps = Capabilities {
@@ -1357,16 +1358,13 @@ fn engine_view(flags: &crate::flags::Flags) -> Value {
         let tools: Vec<Value> = caps
             .tools()
             .into_iter()
-            .map(|t| json!({"name": t.name, "description": t.description, "inputSchema": t.input_schema}))
+            .map(|t| json!({"name": t.name, "description": historical(&t.description), "inputSchema": serde_json::from_str::<Value>(&historical(&t.input_schema.to_string())).unwrap()}))
             .collect();
         out.push(json!({
             "grep": caps.grep, "mcp": caps.mcp, "agents": caps.agents, "workers": caps.workers,
             // Matrix guidance is an intentional addition independent of the
             // secrets flag; compare the remaining historical contract.
-            "instructions": caps.instructions()
-                .replace(&format!(" {}", crate::engine_tools::ORCHESTRATION_MATRIX), "")
-                .replace("When a question is independently answerable, give it to the sub-agent promptly.", "Delegate at once, without reading the code first: a sub-agent finds its way by itself.")
-                .replace("Use them when the user asks for workers or when a change has distinct writing scopes:", "Use them when the user asks for workers or for a change split into parts:")
+            "instructions": historical(&caps.instructions())
                 .replace(crate::engine::MCP_INSTRUCTIONS, MCP_HISTORICAL),
             "toolDescription": caps.tool_description().replace(MCP_HELPERS, MCP_HISTORICAL_HELPERS),
             "tools": tools,

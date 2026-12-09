@@ -105,7 +105,7 @@ impl WebSearchSandbox {
 
 // Keep the default prompt byte-for-byte identical in both kernel environments.
 macro_rules! python_digits_rule {
-    () => { " Python refuses to convert an integer of more than 4300 digits between text and `int` (`int(text)`, `str(n)`, f-strings): every module of code you write that must take numbers of any size calls `sys.set_int_max_str_digits(0)` when it is imported, and you test each function that reads, compares or prints numbers from text with a 5000-digit number." };
+    () => { " When code you write must read, compare or print integers of any size from text (prices, versions, counts), its module calls `sys.set_int_max_str_digits(0)` when it is imported and you test each of those functions with a 5000-digit number: by default Python raises `ValueError` converting an integer of more than 4300 digits between text and `int` (`int(text)`, `str(n)`, f-strings)." };
 }
 
 /// Harness instructions of termorcharness mode, shared by every provider. They describe
@@ -204,10 +204,10 @@ const AGENTS_INSTRUCTIONS: &str = "The `delegate` tool runs sub-agents in parall
 is a separate model of the engine you name ({engines}), with its own read-only kernel on this worktree: it \
 can read, search and run commands, never change a file, and it does not see this conversation, so its `prompt` must \
 say everything it needs. Name either an `engine` or, instead, a declared `agent` (listed under \"Agents\" when there are \
-any), which brings its own model and instructions. Use it when the user asks for sub-agents, for an audit, or for another \
-model's review (\"codex review\" is the agent `codex-review`), and for independent read-only work worth doing in parallel. \
+any), which brings its own model and instructions. Use it when the user asks for sub-agents or for another \
+model's review (\"codex review\" is the agent `codex-review`), and for independent read-only work that gains from a fresh context or a parallel run. \
 When a question is independently answerable, give it to the sub-agent promptly. The user waits while you write \
-the call, so keep each `prompt` under 60 words: the scope and the question, not a method or a report format. When the \
+the call, so keep each `prompt` short: the scope, the question and what it needs from this conversation, not a method or a report format. When the \
 user names a model for the sub-agents, pass it as `model`. Check what a sub-agent reports before relying on it. \
 Sub-agents cannot delegate.";
 
@@ -405,7 +405,7 @@ pub fn delegate_input_schema(engines: &[&str]) -> Value {
                     "agent": { "type": "string", "description": "A declared agent, by its name: it brings its model and instructions. Give this or `engine`." },
                     "engine": { "type": "string", "enum": engines, "description": "Which model runs it, when no declared agent fits. Give this or `agent`." },
                     "title": { "type": "string", "description": "A few words shown to the user." },
-                    "prompt": { "type": "string", "description": "The whole task, in under 60 words: its scope and its question." },
+                    "prompt": { "type": "string", "description": "The whole task, kept short: its scope, its question and what it needs from this conversation." },
                     "model": { "type": "string", "description": "Model of that engine, when the user names one: `haiku`, `sonnet`, `opus` for claude. Omit for the engine's default, or the agent's." },
                 },
                 "required": ["title", "prompt"],
