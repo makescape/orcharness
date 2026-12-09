@@ -598,7 +598,7 @@ impl Harness {
         }
         let goal = self.goal(&task.id)?.unwrap_or(goal);
         if let Some(limit) = goal.spent(now_ms()) {
-            let reason = format!("limite atteinte : {limit}");
+            let reason = format!("limit reached: {limit}");
             self.goal_status(
                 &task.id,
                 None,

@@ -861,20 +861,20 @@ mod tests {
                 1,
                 Some(1),
                 "turn.started",
-                json!({ "consigne": "Écris hello.txt" }),
+                json!({ "consigne": "Write hello.txt" }),
             ),
             event(
                 2,
                 Some(1),
                 "engine.message",
-                json!({ "text": "hello.txt écrit" }),
+                json!({ "text": "hello.txt written" }),
             ),
             event(3, Some(1), "turn.finished", json!({})),
         ];
         let text = switched_recap(&events, "Claude Code", "Codex");
         assert!(text.contains("from Claude Code to you (Codex)"), "{text}");
-        assert!(text.contains("Turn 1 request:\nÉcris hello.txt"), "{text}");
-        assert!(text.contains("hello.txt écrit"), "{text}");
+        assert!(text.contains("Turn 1 request:\nWrite hello.txt"), "{text}");
+        assert!(text.contains("hello.txt written"), "{text}");
         assert!(text.contains("kernel was not restarted"), "{text}");
 
         let long = "y".repeat(PART_MAX_CHARS * 3);

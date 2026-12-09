@@ -218,20 +218,20 @@ fn a_task_of_an_engine_on_standby_is_neither_restored_nor_rebased() {
     for refused in refusals {
         let refused = refused.to_string();
         assert!(
-            refused.contains("Antigravity (agy), en veille")
-                && refused.contains("nouvelle session"),
+            refused.contains("Antigravity (agy), on standby")
+                && refused.contains("new session"),
             "{refused}"
         );
     }
     assert_eq!(
         harness.journal().task_events("standby-1").unwrap().len(),
         before,
-        "rien de journalisé"
+        "nothing journaled"
     );
     assert_eq!(
         harness.journal().task_events("standby-2").unwrap().len(),
         in_place,
-        "rien de journalisé pour la tâche sur place"
+        "nothing journaled for the in-place task"
     );
 }
 
@@ -263,12 +263,12 @@ fn interrupted_application_blocks_rebase_and_restore_until_reconciled() {
         .rebase_checkpoint(&mut task, false)
         .unwrap_err()
         .to_string()
-        .contains("application interrompue"));
+        .contains("apply interrupted"));
     assert!(harness
         .restore_checkpoint(&mut task, "base")
         .unwrap_err()
         .to_string()
-        .contains("application interrompue"));
+        .contains("apply interrupted"));
     assert_eq!(read(&worktree.join("a.txt")), before);
     assert_eq!(
         git(&repo, &["rev-parse", &task.worktree.checkpoint_ref]),
@@ -279,12 +279,12 @@ fn interrupted_application_blocks_rebase_and_restore_until_reconciled() {
         .rebase_task("pending-1", false)
         .unwrap_err()
         .to_string()
-        .contains("application interrompue"));
+        .contains("apply interrupted"));
     assert!(harness
         .restore_task("pending-1", "base")
         .unwrap_err()
         .to_string()
-        .contains("application interrompue"));
+        .contains("apply interrupted"));
     assert!(kinds(&harness, "pending-1", "task.rebased").is_empty());
     assert!(kinds(&harness, "pending-1", "checkpoint.restored").is_empty());
 }
@@ -334,20 +334,20 @@ fn a_folder_worked_in_place_or_a_session_without_project_is_refused_with_its_rea
     std::fs::write(folder.join("n.txt"), "n\n").unwrap();
     let mut task = harness.create_task_in_folder(&folder, "folder-1").unwrap();
     let error = harness.rebase_checkpoint(&mut task, false).unwrap_err();
-    assert!(error.to_string().contains("sur place"), "{error}");
+    assert!(error.to_string().contains("in place"), "{error}");
     harness.close_task(task).unwrap();
     let refused = kinds(&harness, "folder-1", "task.rebase_refused");
     assert_eq!(refused.len(), 1);
-    assert!(refused[0]["reason"].as_str().unwrap().contains("sur place"));
+    assert!(refused[0]["reason"].as_str().unwrap().contains("in place"));
 
     let data = dir.path().join("data");
     let own = crate::harness::placement::session_folder(&data, "alone-1").unwrap();
     let mut task = harness.create_task_in_folder(&own, "alone-1").unwrap();
     let error = harness.rebase_checkpoint(&mut task, false).unwrap_err();
-    assert!(error.to_string().contains("sans projet"), "{error}");
+    assert!(error.to_string().contains("without a project"), "{error}");
     harness.close_task(task).unwrap();
     let error = harness.rebase_task("absent-1", false).unwrap_err();
-    assert!(error.to_string().contains("absente"), "{error}");
+    assert!(error.to_string().contains("missing"), "{error}");
 }
 
 #[test]
@@ -361,7 +361,7 @@ fn a_task_already_on_the_project_s_commit_has_nothing_to_do() {
     let mut task = started(&harness, &repo, "same-1");
     let state = project_state(&repo);
     let error = harness.rebase_checkpoint(&mut task, false).unwrap_err();
-    assert!(error.to_string().contains("rien à faire"), "{error}");
+    assert!(error.to_string().contains("nothing to do"), "{error}");
     assert_eq!(kinds(&harness, "same-1", "task.rebase_refused").len(), 1);
     assert!(kinds(&harness, "same-1", "task.rebased").is_empty());
     assert_eq!(project_state(&repo), state);
@@ -575,7 +575,7 @@ fn conflicts_laid_out_block_apply_until_a_turn_resolves_them() {
 
     let refused = harness.apply_changes("marked-1").unwrap_err();
     assert!(
-        refused.to_string().contains("conflits non résolus"),
+        refused.to_string().contains("unresolved conflicts"),
         "{refused}"
     );
     // A turn that leaves the markers: still refused.
@@ -846,7 +846,7 @@ fn publish_refuses_an_unresolved_rebase_as_apply_does() {
         Err(HarnessError::Publish(reason)) => reason,
         other => panic!("expected a refusal, got {other:?}"),
     };
-    assert!(refused.contains("conflits non résolus"), "{refused}");
+    assert!(refused.contains("unresolved conflicts"), "{refused}");
     assert!(refused.contains("a.txt"), "{refused}");
     assert!(applied.contains(&refused), "{applied} / {refused}");
     let journaled = kinds(&harness, "pub-marked-1", "task.publish_refused");

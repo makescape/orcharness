@@ -216,7 +216,7 @@ fn an_automatic_plan_coordinator_never_publishes() {
         .unwrap();
     let refused = reason(f.publish(&PublishRequest::default()));
     assert!(
-        refused.contains("plans automatiques ont été retirés"),
+        refused.contains("automatic plans were retired"),
         "{refused}"
     );
     f.harness.record(TASK, None, "plan.node", json!({
@@ -234,7 +234,7 @@ fn an_automatic_plan_coordinator_never_publishes() {
         .unwrap();
     let refused = reason(f.publish(&PublishRequest::default()));
     assert!(
-        refused.contains("plans automatiques ont été retirés"),
+        refused.contains("automatic plans were retired"),
         "{refused}"
     );
     assert!(git_fails(
@@ -266,7 +266,7 @@ fn an_automatic_plan_worker_never_publishes() {
         .publish_changes_with("worker", &PublishRequest::default(), &f.tools());
     let refused = reason(result);
     assert!(
-        refused.contains("plans automatiques ont été retirés"),
+        refused.contains("automatic plans were retired"),
         "{refused}"
     );
     assert!(git_fails(
@@ -290,7 +290,7 @@ fn a_checkpoint_containing_attachments_is_refused_before_publication() {
     );
 
     let said = reason(f.publish(&PublishRequest::default()));
-    assert!(said.contains("pièces jointes"), "{said}");
+    assert!(said.contains("attachments"), "{said}");
     assert!(git_fails(
         &f.repo,
         &["rev-parse", "--verify", "refs/heads/termorcharness/desk-42"]
@@ -312,7 +312,7 @@ fn a_checkpoint_containing_a_unicode_attachment_alias_is_refused_before_publicat
         &["update-ref", &f.worktree.checkpoint_ref, &commit],
     );
     let said = reason(f.publish(&PublishRequest::default()));
-    assert!(said.contains("pièces jointes"), "{said}");
+    assert!(said.contains("attachments"), "{said}");
     assert!(git_fails(
         &f.repo,
         &["rev-parse", "--verify", "refs/heads/termorcharness/desk-42"]
@@ -372,7 +372,7 @@ fn a_folder_worked_in_place_or_a_session_without_project_is_refused() {
         Err(HarnessError::Publish(reason)) => reason,
         other => panic!("{other:?}"),
     };
-    assert!(said.contains("sur place"), "{said}");
+    assert!(said.contains("in place"), "{said}");
     let journaled = f.harness.journal().task_events(task).unwrap();
     assert_eq!(journaled.last().unwrap().kind, "task.publish_refused");
 }
@@ -382,14 +382,14 @@ fn an_empty_change_is_refused() {
     let f = Fixture::new(true);
     // No checkpoint yet.
     let said = reason(f.publish(&PublishRequest::default()));
-    assert!(said.contains("aucun changement"), "{said}");
+    assert!(said.contains("no change"), "{said}");
     // A checkpoint whose tree is the base's: a file written then removed.
     f.change("tmp.txt", "x\n");
     std::fs::remove_file(f.worktree.path.join("tmp.txt")).unwrap();
     let scratch = f.dir.path().join("scratch");
-    f.worktree.checkpoint("tour 2", &scratch).unwrap();
+    f.worktree.checkpoint("turn 2", &scratch).unwrap();
     let said = reason(f.publish(&PublishRequest::default()));
-    assert!(said.contains("identique au départ"), "{said}");
+    assert!(said.contains("the same as the task's start"), "{said}");
     assert_eq!(f.refused().len(), 2);
     assert!(git_fails(
         &f.bare,
@@ -466,7 +466,7 @@ fn a_push_the_remote_refuses_leaves_no_local_branch() {
     let said = reason(f.publish(&PublishRequest::default()));
     assert!(said.contains("git push refusé"), "{said}");
     assert!(said.contains("pack exceeds maximum allowed size"), "{said}");
-    assert!(said.contains("a été retirée"), "{said}");
+    assert!(said.contains("was removed"), "{said}");
     assert!(git_fails(
         &f.repo,
         &["rev-parse", "--verify", "refs/heads/termorcharness/desk-42"]
@@ -503,7 +503,7 @@ fn one_commit_on_the_base_with_the_checkpoint_tree_and_the_project_untouched() {
     let before = f.user_state();
     let request = PublishRequest {
         branch: Some("fix-data".into()),
-        message: Some("Corrige les données\n\nDétail.".into()),
+        message: Some("Fix the data\n\nDetail.".into()),
         title: None,
         allow_tainted: false,
     };
@@ -542,7 +542,7 @@ fn one_commit_on_the_base_with_the_checkpoint_tree_and_the_project_untouched() {
             &f.repo,
             &["log", "-1", "--format=%an <%ae>|%cn|%B", &published.commit]
         ),
-        "Kevin Test <kevin@example.com>|Kevin Test|Corrige les données\n\nDétail."
+        "Kevin Test <kevin@example.com>|Kevin Test|Fix the data\n\nDetail."
     );
     let mut files = published.files.clone();
     files.sort();
@@ -594,13 +594,13 @@ fn a_tainted_task_is_refused_unless_the_human_lifts_it_and_the_journal_keeps_tha
         )
         .unwrap();
     let request = PublishRequest {
-        title: Some("Ajoute la page de connexion".into()),
+        title: Some("Add the login page".into()),
         ..Default::default()
     };
     let before = f.user_state();
     let said = reason(f.publish(&request));
     assert!(
-        said.contains("contaminée") && said.contains("--allow-tainted"),
+        said.contains("tainted") && said.contains("--allow-tainted"),
         "{said}"
     );
     // Refused before any commit, branch or push.
@@ -622,7 +622,7 @@ fn a_tainted_task_is_refused_unless_the_human_lifts_it_and_the_journal_keeps_tha
     assert!(published.tainted && published.allowed_tainted);
     assert_eq!(
         git(&f.repo, &["log", "-1", "--format=%B", &published.commit]),
-        "Ajoute la page de connexion"
+        "Add the login page"
     );
     let (kind, payload) = f.events().pop().unwrap();
     assert_eq!(kind, "task.changes_published");
@@ -650,7 +650,7 @@ fn an_untainted_publication_journals_no_override() {
 fn the_default_message_comes_from_the_title() {
     assert_eq!(
         message_for("t", &PublishRequest::default()).unwrap(),
-        "Changements de la tâche termorcharness t"
+        "Changes of termorcharness task t"
     );
     let long = PublishRequest {
         title: Some("x".repeat(100)),
@@ -763,7 +763,7 @@ fn gh_not_signed_in_gives_the_address_and_creates_nothing() {
     assert!(published
         .pull_request_error
         .unwrap()
-        .contains("pas connecté"));
+        .contains("not signed in"));
     let calls = std::fs::read_to_string(log).unwrap();
     assert!(!calls.contains("create"), "{calls}");
 }
@@ -780,7 +780,7 @@ fn a_signed_in_gh_opens_a_draft_for_the_branch() {
         timeout: Duration::from_secs(30),
     };
     let request = PublishRequest {
-        message: Some("--title piège\n\ncorps".into()),
+        message: Some("--title trap\n\nbody".into()),
         ..Default::default()
     };
     let published = f
@@ -805,8 +805,8 @@ fn a_signed_in_gh_opens_a_draft_for_the_branch() {
             "--head=termorcharness/desk-42"
         ]
     );
-    assert_eq!(create[5], "--title=--title piège");
-    assert!(create.iter().any(|a| a.starts_with("--body=corps")));
+    assert_eq!(create[5], "--title=--title trap");
+    assert!(create.iter().any(|a| a.starts_with("--body=body")));
     let (_, payload) = f.events().pop().unwrap();
     assert_eq!(payload["pullRequest"]["kind"], "draft");
     assert_eq!(
@@ -877,7 +877,7 @@ fn a_secret_file_the_change_adds_is_refused_even_with_the_override() {
         said.contains(".env") && said.contains("deploy/.npmrc"),
         "{said}"
     );
-    assert!(said.contains("Aucune option"), "{said}");
+    assert!(said.contains("No option"), "{said}");
     assert!(!said.contains(VALUE));
     nothing_left(&f, &before);
     let (kind, payload) = f.events().pop().unwrap();
@@ -932,7 +932,7 @@ fn a_known_secret_value_in_the_published_content_is_refused_in_any_form() {
         ..Default::default()
     }));
     assert!(said.contains("notes.md") && said.contains(".env"), "{said}");
-    assert!(said.contains("Aucune option"), "{said}");
+    assert!(said.contains("No option"), "{said}");
     nothing_left(&f, &before);
     let (_, payload) = f.events().pop().unwrap();
     assert_eq!(payload["secretValues"][0]["path"], "notes.md");
@@ -1015,7 +1015,7 @@ fn a_value_new_to_the_file_or_in_a_new_form_is_still_refused() {
         ..Default::default()
     }));
     assert!(said.contains("config/sample.txt"), "{said}");
-    assert!(said.contains("Aucune option"), "{said}");
+    assert!(said.contains("No option"), "{said}");
     nothing_left(&f, &before);
 
     // One file held it already, another gets it: only the second is named, and
@@ -1045,7 +1045,7 @@ fn a_value_held_at_a_base_origin_does_not_have_is_still_refused() {
     let before = f.user_state();
     let said = reason(f.publish(&PublishRequest::default()));
     assert!(said.contains("config/sample.txt"), "{said}");
-    assert!(said.contains("n’est pas connu sur origin"), "{said}");
+    assert!(said.contains("is not known on origin"), "{said}");
     nothing_left(&f, &before);
     let (kind, payload) = f.events().pop().unwrap();
     assert_eq!(kind, "task.publish_refused");

@@ -1567,7 +1567,7 @@ mod tests {
         }
         let refused = dispatch(&host, "harness_resume", params).unwrap_err();
         assert!(
-            refused.contains("Antigravity (agy), en veille"),
+            refused.contains("Antigravity (agy), on standby"),
             "{refused}"
         );
     }

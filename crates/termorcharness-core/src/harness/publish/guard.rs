@@ -333,7 +333,7 @@ pub(super) fn named(paths: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     if paths.len() > NAMED {
-        text.push_str(&format!(" et {} autres", paths.len() - NAMED));
+        text.push_str(&format!(" and {} others", paths.len() - NAMED));
     }
     text
 }

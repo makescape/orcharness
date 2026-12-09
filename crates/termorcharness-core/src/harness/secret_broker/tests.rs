@@ -1306,10 +1306,10 @@ fn a_broker_value_a_cell_wrote_into_the_change_is_never_published() {
         .unwrap_err()
         .to_string();
     assert!(
-        refused.contains("valeur secrète connue") && refused.contains("notes.txt"),
+        refused.contains("known secret value") && refused.contains("notes.txt"),
         "{refused}"
     );
-    assert!(refused.contains("Aucune option"), "{refused}");
+    assert!(refused.contains("No option"), "{refused}");
     assert_no_secret(&refused);
     let events = harness.journal().task_events("broker-publish").unwrap();
     let last = events.last().unwrap();

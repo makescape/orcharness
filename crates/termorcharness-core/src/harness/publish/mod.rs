@@ -137,10 +137,10 @@ fn message_for(task_id: &str, request: &PublishRequest) -> Result<String, String
     if let Some(message) = &request.message {
         let message = message.trim();
         if message.is_empty() {
-            return Err("message de commit vide".into());
+            return Err("empty commit message".into());
         }
         if message.contains('\0') {
-            return Err("message de commit illisible (octet nul)".into());
+            return Err("unreadable commit message (null byte)".into());
         }
         return Ok(message.to_owned());
     }
@@ -155,7 +155,7 @@ fn message_for(task_id: &str, request: &PublishRequest) -> Result<String, String
             format!("{}…", cut.trim_end())
         }
         Some(title) => title.to_owned(),
-        None => format!("Changements de la tâche termorcharness {task_id}"),
+        None => format!("Changes of termorcharness task {task_id}"),
     })
 }
 
@@ -165,7 +165,7 @@ fn title_and_body(message: &str, task_id: &str) -> (String, String) {
     let title = lines.next().unwrap_or_default().trim().to_owned();
     let rest = lines.collect::<Vec<_>>().join("\n").trim().to_owned();
     let note = format!(
-        "Publié depuis la tâche termorcharness {task_id}, en brouillon : relis avant de fusionner."
+        "Published from termorcharness task {task_id}, as a draft: review before merging."
     );
     let body = if rest.is_empty() {
         note
@@ -195,7 +195,7 @@ impl Harness {
     ) -> Result<Published, HarnessError> {
         if !self.config.flags.on(Flag::ChangesPublish) {
             return Err(HarnessError::Publish(format!(
-                "la publication est expérimentale et coupée sur cette machine : active le flag {} \
+                "publishing is experimental and off on this machine: turn on the flag {} \
                  (termorcharness flags set {} on)",
                 Flag::ChangesPublish.name(),
                 Flag::ChangesPublish.name()
@@ -206,7 +206,7 @@ impl Harness {
         let created = events
             .iter()
             .find(|e| e.kind == "task.created")
-            .ok_or_else(|| HarnessError::Publish("tâche absente du journal".into()))?;
+            .ok_or_else(|| HarnessError::Publish("task missing from the journal".into()))?;
         // Before anything is journaled: nothing is written into a running turn.
         if let Some(turn) = unfinished_turn(&events) {
             return Err(HarnessError::TurnRunning(turn));
@@ -235,8 +235,8 @@ impl Harness {
         let p = &created.payload;
         if p["inPlace"].as_bool() == Some(true) {
             return Err(refuse(
-                "cette session travaille sur place (dossier sans worktree ou session sans projet) : \
-                 seule une tâche dans un worktree d’un dépôt git se publie"
+                "this session works in place (folder without a worktree or session without a project): \
+                 only a task in a worktree of a git repository can be published"
                     .into(),
                 &branch,
             ));
@@ -246,7 +246,7 @@ impl Harness {
                 .as_str()
                 .filter(|v| !v.is_empty())
                 .map(str::to_owned)
-                .ok_or_else(|| format!("task.created sans {key}"))
+                .ok_or_else(|| format!("task.created without {key}"))
         };
         let (repo, reference) = match (field("repo"), field("base"), field("checkpointRef")) {
             (Ok(repo), Ok(_), Ok(reference)) => (PathBuf::from(repo), reference),
@@ -272,7 +272,7 @@ impl Harness {
         let message = message_for(task_id, request).map_err(|e| refuse(e, &branch))?;
         let checkpoint = latest_checkpoint(&repo, &reference).map_err(|e| refuse(e, &branch))?;
         let Some(checkpoint) = checkpoint else {
-            return Err(refuse("aucun changement à publier".into(), &branch));
+            return Err(refuse("no change to publish".into(), &branch));
         };
         self.validate_automatic_candidate(&events, p)
             .map_err(|reason| refuse(reason, &branch))?;
@@ -281,7 +281,7 @@ impl Harness {
         let tree = match same_tree {
             Ok((true, _)) => {
                 return Err(refuse(
-                    "aucun changement à publier : le dernier checkpoint est identique au départ de la tâche"
+                    "no change to publish: the last checkpoint is the same as the task's start"
                         .into(),
                     &branch,
                 ))
@@ -296,7 +296,7 @@ impl Harness {
             .any(|path| termorcharness_git::is_attachment_path(path))
         {
             return Err(refuse(
-                "publication refusée : le changement contient des pièces jointes réservées au harness".into(),
+                "publish refused: the change holds attachments reserved for the harness".into(),
                 &branch,
             ));
         }
@@ -306,9 +306,9 @@ impl Harness {
         let secret_paths = guard::secret_paths(&entries, &self.config.policy);
         if !secret_paths.is_empty() {
             let reason = format!(
-                "publication refusée : le changement ajoute ou modifie des fichiers secrets ({}) ; \
-                 retire-les du checkpoint (un tour qui les supprime, ou une restauration), puis \
-                 réessaie. Aucune option ne passe outre.",
+                "publish refused: the change adds or changes secret files ({}); \
+                 remove them from the checkpoint (a turn that deletes them, or a restore), then \
+                 try again. No option overrides this.",
                 guard::named(&secret_paths)
             );
             let count = secret_paths.len();
@@ -361,9 +361,9 @@ impl Harness {
             }
             let first = &found[0];
             let mut reason = format!(
-                "publication refusée : une valeur secrète connue figure dans le contenu publié ({}) ; \
-                 par exemple une valeur de {} ({}) dans {}. Retire-la de ces fichiers (un tour \
-                 qui la supprime, ou une restauration), puis réessaie. Aucune option ne passe outre.",
+                "publish refused: a known secret value is in the published content ({}); \
+                 for example a value of {} ({}) in {}. Remove it from these files (a turn \
+                 that deletes it, or a restore), then try again. No option overrides this.",
                 guard::named(&paths),
                 first.file,
                 first.form,
@@ -374,9 +374,9 @@ impl Harness {
             let mut extra = json!({ "secretValues": listed, "secretValuePathCount": count, "secretScan": secret_scan });
             if !unpublished_base.is_empty() {
                 reason.push_str(&format!(
-                    " Pour {} la valeur figurait déjà dans le fichier au départ de la tâche, mais \
-                     ce départ n’est pas connu sur origin : une fois ce commit poussé (ou origin \
-                     relu par git fetch), ces fichiers ne bloquent plus.",
+                    " For {} the value was already in the file at the task's start, but \
+                     that start is not known on origin: once this commit is pushed (or origin \
+                     read again by git fetch), these files no longer block.",
                     guard::named(&unpublished_base)
                 ));
                 let listed: Vec<&String> = unpublished_base.iter().take(guard::JOURNALED).collect();
@@ -387,9 +387,9 @@ impl Harness {
         }
         if tainted && !request.allow_tainted {
             return Err(refuse_with(
-                "publication refusée : la tâche est contaminée (elle a peut-être vu un secret). \
-                 Relis le diff ; si rien de secret n’y figure, publie avec --allow-tainted \
-                 (termorcharness task publish) ou allow_tainted (hôte) : le journal le gardera."
+                "publish refused: the task is tainted (it may have seen a secret). \
+                 Review the diff; if nothing secret is in it, publish with --allow-tainted \
+                 (termorcharness task publish) or allow_tainted (host): the journal will keep it."
                     .into(),
                 &branch,
                 json!({ "secretScan": secret_scan }),
@@ -451,10 +451,10 @@ impl Harness {
         create_branch(repo, full, &commit).map_err(|e| e.to_string())?;
         if let Err(error) = push_branch(repo, full, tools.timeout) {
             let cleanup = match remove_branch(repo, full, &commit) {
-                Ok(()) => format!("la branche locale {short} a été retirée : tu peux réessayer"),
-                Err(e) => format!("la branche locale {short} n’a pas pu être retirée ({e}) : supprime-la avant de réessayer"),
+                Ok(()) => format!("the local branch {short} was removed: you can try again"),
+                Err(e) => format!("the local branch {short} could not be removed ({e}): delete it before trying again"),
             };
-            return Err(format!("{error} ; {cleanup}"));
+            return Err(format!("{error}; {cleanup}"));
         }
         Ok(commit)
     }
