@@ -7,10 +7,13 @@ use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use termorcharness_kernel::{Breach, ExecHandler, KernelConfig, KernelSupervisor, Outcome};
+use termorcharness_kernel::{
+    Breach, ExecHandler, Interrupter, KernelConfig, KernelSupervisor, Outcome,
+};
 use termorcharness_protocol::Stream;
 
 const MAX_JOBS: usize = 8;
@@ -20,6 +23,9 @@ const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 const SHOWN_COMMAND_CHARS: usize = 2000;
 const RETAINED_JOBS: usize = 32;
 const OUTPUT_LIMIT: usize = 1024 * 1024;
+/// A stopped command gets SIGTERM and `JOB_STOP_GRACE` (3 s, in the kernel's `_stop_job`)
+/// to clean up; past one more second its group is killed.
+const JOB_INTERRUPT_GRACE: Duration = Duration::from_secs(4);
 
 #[derive(Default)]
 struct Captured {
@@ -201,7 +207,7 @@ impl Jobs {
         config.scratch_dir = scratch.join("jobs").join(&id);
         config.helpers.clear();
         config.startup_timeout = Duration::from_secs(timeout.min(5));
-        config.interrupt_grace = Duration::from_millis(250);
+        config.interrupt_grace = JOB_INTERRUPT_GRACE;
         // The runner is part of the kernel image. Only the validated argv is data.
         let encoded =
             serde_json::to_string(&serde_json::to_string(&argv).map_err(|e| e.to_string())?)
@@ -227,6 +233,9 @@ impl Jobs {
             cancel: Arc::clone(&cancel),
             control: control.clone(),
             deadline,
+            interrupter: None,
+            stop_asked: OnceLock::new(),
+            stop_sent: AtomicBool::new(false),
         };
         let (signal, ended) = mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -524,6 +533,11 @@ struct Capture {
     cancel: Arc<AtomicBool>,
     control: super::super::TurnControl,
     deadline: Instant,
+    /// A stop interrupts the cell, whose runner sends the command SIGTERM (`_stop_job`).
+    interrupter: Option<Interrupter>,
+    /// When a cancel or a turn stop was first seen, and whether its interrupt went out.
+    stop_asked: OnceLock<Instant>,
+    stop_sent: AtomicBool,
 }
 
 impl Captured {
@@ -577,8 +591,23 @@ impl ExecHandler for Capture {
         Some(Duration::from_millis(25))
     }
 
+    /// A stop interrupts the command first; its kernel is killed only after the grace
+    /// the command had to clean up. Past its deadline, the kernel's own wall-time limit
+    /// interrupts it the same way (`exec_timeout`, then `interrupt_grace`).
     fn cancelled(&self) -> bool {
-        self.is_interrupted() || Instant::now() >= self.deadline
+        if !self.is_interrupted() {
+            return false;
+        }
+        let asked = *self.stop_asked.get_or_init(Instant::now);
+        if !self.stop_sent.load(Ordering::Acquire)
+            && self
+                .interrupter
+                .as_ref()
+                .is_some_and(Interrupter::interrupt)
+        {
+            self.stop_sent.store(true, Ordering::Release);
+        }
+        asked.elapsed() >= JOB_INTERRUPT_GRACE
     }
 }
 
@@ -590,9 +619,10 @@ impl Capture {
 
 fn run(config: KernelConfig, code: String, mut handler: Capture, started: Instant) -> Completion {
     let mut kernel = KernelSupervisor::new(config);
+    handler.interrupter = Some(kernel.interrupter());
     let outcome = kernel.ensure_started().and_then(|_| {
         kernel.config.exec_timeout = handler.deadline.saturating_duration_since(Instant::now());
-        if handler.cancelled() {
+        if handler.is_interrupted() || Instant::now() >= handler.deadline {
             return Ok(None);
         }
         kernel.exec(&code, &mut handler).map(Some)

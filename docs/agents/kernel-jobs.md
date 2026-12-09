@@ -30,7 +30,8 @@ covers startup and output drainage. Backends: Seatbelt, Landlock and the bench c
 cleanup is the kernel's own). Windows waits for AppContainer validation and the SSH host fallback for its own.
 
 **Ending.** Close, a mode change (profile change), Git restore, rebase and task revocation cancel running
-commands. Reopen reconciles unfinished entries to interrupted without replaying them. On macOS, cleanup
+commands. A cancelled or timed-out command first gets SIGTERM, sent to its kernel's process group, and up to 3 s to clean
+up (git's `index.lock`, a half-written file); then the group is killed, 4 s after the stop at the latest. Reopen reconciles unfinished entries to interrupted without replaying them. On macOS, cleanup
 covers the process group; a program that deliberately calls `setsid` can termorcharness it while remaining sandboxed. Linux
 Landlock uses the normal PID-namespace launcher, which also bounds detached descendants.
 

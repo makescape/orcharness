@@ -1558,11 +1558,37 @@ def _run_job(encoded, host):
     # stop sending here before the host ever saw the last lines.
     # Await each receipt: a fast writer cannot queue unbounded frames in the host.
     with proc.stdout:
-        while chunk := proc.stdout.read1(8192):
-            host.call("job.output", text=decode.decode(chunk))
-        if rest := decode.decode(b"", final=True):
-            host.call("job.output", text=rest)
-    return proc.wait()
+        try:
+            while chunk := proc.stdout.read1(8192):
+                host.call("job.output", text=decode.decode(chunk))
+            if rest := decode.decode(b"", final=True):
+                host.call("job.output", text=rest)
+            return proc.wait()
+        except KeyboardInterrupt:
+            # Cancelled or timed out. Its pipe stays open: a command that prints while it
+            # cleans up must not die of SIGPIPE.
+            _stop_job(proc)
+            raise
+
+
+# Between the SIGTERM a stopped command gets and the harness's SIGKILL of its group.
+# `JOB_INTERRUPT_GRACE` in rlm/jobs.rs waits one second longer.
+JOB_STOP_GRACE = 3
+
+
+def _stop_job(proc):
+    """Lets a stopped command clean up (git's index.lock, a half-written file): SIGTERM to the
+    kernel's process group, which holds the command and what it started, then a bounded wait
+    for the command. What is left is killed with the group when the cell ends."""
+    if not hasattr(os, "killpg"):
+        return
+    # The kernel leads that group: it outlives the signal to report the cell.
+    signal.signal(signal.SIGTERM, lambda signum, frame: None)
+    try:
+        os.killpg(os.getpgrp(), signal.SIGTERM)
+        proc.wait(timeout=JOB_STOP_GRACE)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 class Goal:
