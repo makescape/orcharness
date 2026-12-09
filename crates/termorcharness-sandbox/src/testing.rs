@@ -31,6 +31,35 @@ pub fn skip(reason: impl Display) {
     let _ = std::io::stderr().lock().write_all(line.as_bytes());
 }
 
+/// Set in the child of [`run_with_home`]: the fake home it runs with.
+const CHILD_HOME: &str = "TERMORCHARNESS_TEST_CHILD_HOME";
+
+/// In the child of [`run_with_home`], the fake home that is its `HOME`; `None` in a
+/// test process of its own.
+pub fn child_home() -> Option<std::path::PathBuf> {
+    std::env::var_os(CHILD_HOME).map(Into::into)
+}
+
+/// Runs the test `test` (its full name, `module::name`) alone in a child of this test
+/// binary whose `HOME` is `home`, made empty here, and fails unless it passed: for a
+/// test of what is granted from the user's home (only the user's home is readable,
+/// `check_profile`), never run with the user's own. The caller returns right after.
+pub fn run_with_home(test: &str, home: &std::path::Path) {
+    std::fs::create_dir_all(home).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(CHILD_HOME, home)
+        .env("HOME", home)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // The child's skips, as its own.
+    let _ = std::io::stderr().lock().write_all(stderr.as_bytes());
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+}
+
 /// The sandbox backend of this machine, or `None` once the calling test is
 /// skipped for want of one. A test that needs a sandbox is mandatory as soon
 /// as [`crate::backend`] gives one, on any platform.

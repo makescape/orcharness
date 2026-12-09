@@ -1115,6 +1115,169 @@ fn a_child_cannot_signal_the_harness() {
     assert!(!status.success());
 }
 
+/// A fake home under the temporary folder (a hidden root), with a project, the task's
+/// worktree beside it, and a secret store, a secret file and a store nested in a
+/// readable folder.
+struct FakeHome {
+    home: PathBuf,
+    worktree: PathBuf,
+}
+
+impl FakeHome {
+    /// Filled in the child's `HOME` (`testing::run_with_home`): only the user's home may
+    /// be read around the denied paths it holds.
+    fn new(home: PathBuf) -> Self {
+        let worktree = home.join("lab/task");
+        for folder in [
+            "lab/task",
+            "lab/other",
+            ".ssh",
+            ".config/gh",
+            ".config/tool",
+        ] {
+            std::fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        for (file, text) in [
+            ("lab/other/README.md", "other project"),
+            (".ssh/id_ed25519", "key"),
+            (".config/gh/hosts.yml", "token"),
+            (".config/tool/settings", "plain"),
+            (".netrc", "password"),
+        ] {
+            std::fs::write(home.join(file), text).unwrap();
+        }
+        FakeHome { home, worktree }
+    }
+
+    /// The kernel's profile with this home readable and its secrets denied.
+    fn profile(&self) -> SandboxProfile {
+        let mut profile = profile(&[&self.worktree], Services::None);
+        profile.readable = vec![self.home.clone()];
+        // As a task's kernel: the home is no denied root, its secret stores are.
+        profile.denied.retain(|root| root != &self.home);
+        profile
+            .denied
+            .extend([".ssh", ".config/gh", ".netrc"].map(|s| self.home.join(s)));
+        profile
+    }
+}
+
+#[test]
+fn a_readable_home_is_read_not_written_and_its_secret_stores_stay_unreadable() {
+    if !landlock_or_skip() || python().is_none() {
+        return;
+    }
+    let Some(home) = termorcharness_sandbox::testing::child_home() else {
+        let dir = tempfile::tempdir().unwrap();
+        let root = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        termorcharness_sandbox::testing::run_with_home(
+            "a_readable_home_is_read_not_written_and_its_secret_stores_stay_unreadable",
+            &root.join("home"),
+        );
+        return;
+    };
+    let fake = FakeHome::new(home);
+    let home = fake.home.display().to_string();
+    let code = format!(
+        "{TRY}h = {home:?}\n\
+         r = dict(\n\
+         home=sorted(os.listdir(h)),\n\
+         other=open(h + '/lab/other/README.md').read(),\n\
+         tool=open(h + '/.config/tool/settings').read(),\n\
+         write_other=attempt(lambda: open(h + '/lab/other/new.txt', 'w')),\n\
+         write_home=attempt(lambda: open(h + '/new.txt', 'w')),\n\
+         write_task=attempt(lambda: open('made.txt', 'w').write('ok')),\n\
+         ssh_list=os.listdir(h + '/.ssh'),\n\
+         ssh=attempt(lambda: open(h + '/.ssh/id_ed25519').read()),\n\
+         gh=attempt(lambda: open(h + '/.config/gh/hosts.yml').read()),\n\
+         netrc=attempt(lambda: open(h + '/.netrc').read()),\n\
+         )\n\
+         print(sorted(r.items()))",
+    );
+    let answer = run_python(&code, &fake.profile(), &fake.worktree);
+    // With namespaces a denied folder is an empty tmpfs: no name in it; the denied file
+    // is refused by Landlock.
+    assert_eq!(
+        answer,
+        "[('gh', 'ENOENT'), ('home', ['.config', '.netrc', '.ssh', 'lab']), \
+         ('netrc', 'EACCES'), ('other', 'other project'), ('ssh', 'ENOENT'), \
+         ('ssh_list', []), ('tool', 'plain'), ('write_home', 'EACCES'), \
+         ('write_other', 'EACCES'), ('write_task', 'ok')]"
+    );
+    assert!(!fake.home.join("lab/other/new.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(fake.worktree.join("made.txt")).unwrap(),
+        "ok"
+    );
+}
+
+/// A denied link is denied where it is named too: when a sign-in replaces it with a
+/// regular file during the launch, the new file stays unreadable, while the rest of its
+/// folder is read.
+#[test]
+fn a_hidden_link_replaced_by_a_file_during_the_launch_stays_unreadable() {
+    if !landlock_or_skip() || python().is_none() {
+        return;
+    }
+    let Some(home) = termorcharness_sandbox::testing::child_home() else {
+        let dir = tempfile::tempdir().unwrap();
+        let root = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        termorcharness_sandbox::testing::run_with_home(
+            "a_hidden_link_replaced_by_a_file_during_the_launch_stays_unreadable",
+            &root.join("home"),
+        );
+        return;
+    };
+    let fake = FakeHome::new(home);
+    let codex = fake.home.join(".codex");
+    std::fs::create_dir_all(&codex).unwrap();
+    std::fs::create_dir_all(fake.home.join("tokens")).unwrap();
+    std::fs::write(fake.home.join("tokens/codex.json"), "old token").unwrap();
+    std::fs::write(codex.join("config.toml"), "plain").unwrap();
+    std::os::unix::fs::symlink("../tokens/codex.json", codex.join("auth.json")).unwrap();
+    let mut profile = fake.profile();
+    profile.denied.push(codex.join("auth.json"));
+    let code = format!(
+        "{TRY}import time\nc = {codex:?}\n\
+         config = open(c + '/config.toml').read()\n\
+         print('ready', flush=True)\n\
+         deadline = time.time() + 20\n\
+         while not os.path.exists('go') and time.time() < deadline:\n    time.sleep(0.05)\n\
+         print(config, attempt(lambda: open(c + '/auth.json').read()))",
+        codex = codex.display().to_string(),
+    );
+    let mut child = sandboxed(
+        &python().unwrap(),
+        &["-I", "-c", &code],
+        &profile,
+        &fake.worktree,
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut ready = String::new();
+    std::io::BufRead::read_line(&mut stdout, &mut ready).unwrap();
+    assert_eq!(ready.trim(), "ready");
+    // A sign-in that writes the file in place of the link, once the launch is made.
+    std::fs::remove_file(codex.join("auth.json")).unwrap();
+    std::fs::write(codex.join("auth.json"), "new token").unwrap();
+    std::fs::write(fake.worktree.join("go"), "").unwrap();
+    let mut answer = String::new();
+    std::io::Read::read_to_string(&mut stdout, &mut answer).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        matches!(answer.trim(), "plain EACCES" | "plain ENOENT"),
+        "{answer}"
+    );
+}
+
 /// A path given twice, or inside another one, under a hidden root (`/tmp`):
 /// bound back once, and the program still finds it.
 #[test]

@@ -80,17 +80,28 @@ pub(crate) fn loopback_up() -> Result<(), String> {
 }
 
 /// Covers each denied root with an empty read-only tmpfs, then binds back the
-/// paths of `shown` beneath it, at the same place. A denied root inside a shown
-/// path stays as it is: hiding it would hide the path too, and Landlock still
-/// refuses its content.
+/// paths of `shown` beneath it, at the same place. A denied folder inside a shown
+/// path (a secret store of a readable home) is covered the same way once that path
+/// is back, after the roots: Landlock refuses its content anyway (`rules::readable_around`),
+/// the tmpfs hides its names too.
 pub(crate) fn hide(denied: &[PathBuf], shown: &[PathBuf]) -> Result<(), String> {
     let cwd = std::env::current_dir().ok();
-    let mut roots: Vec<&PathBuf> = denied.iter().filter(|root| root.is_dir()).collect();
-    roots.sort_by_key(|root| root.as_os_str().len());
+    let inside_shown = |root: &PathBuf| shown.iter().any(|path| root.starts_with(path));
+    // A denied link is hidden where it leads, never mounted over by its name.
+    let mut roots: Vec<&PathBuf> = denied
+        .iter()
+        .filter(|root| root.is_dir() && !root.is_symlink())
+        .collect();
+    // The roots first, by length, then the folders inside a shown path, by length.
+    roots.sort_by_key(|root| (inside_shown(root), root.as_os_str().len()));
     let mut covered: Vec<&PathBuf> = Vec::new();
     for root in roots {
-        if covered.iter().any(|outer| root.starts_with(outer))
-            || shown.iter().any(|path| root.starts_with(path))
+        // Inside a shown path, only a covered folder that is itself inside one hides it
+        // already: a covered root holds the shown path, bound back whole.
+        if covered
+            .iter()
+            .any(|outer| root.starts_with(outer) && inside_shown(outer) == inside_shown(root))
+            || shown.iter().any(|path| path == root)
         {
             continue;
         }
@@ -98,10 +109,10 @@ pub(crate) fn hide(denied: &[PathBuf], shown: &[PathBuf]) -> Result<(), String> 
             .iter()
             .filter(|path| path.starts_with(root))
             .filter(|path| {
-                // A path inside another shown path comes back with it.
-                !shown
-                    .iter()
-                    .any(|other| other != *path && path.starts_with(other))
+                // A path inside another shown path beneath this root comes back with it.
+                !shown.iter().any(|other| {
+                    other != *path && path.starts_with(other) && other.starts_with(root)
+                })
             })
             .collect();
         // A path given twice (readable and writable) is bound once.

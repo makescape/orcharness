@@ -1548,7 +1548,9 @@ def _job(self, job_id):
 
 
 def _run_job(encoded, host):
-    env = dict(os.environ, TERMORCHARNESS_JOB_SCRATCH=os.environ["HOME"])
+    # HOME is the job's scratch directory, unless the sandbox shows the user's home.
+    scratch = os.environ.get("TERMORCHARNESS_SCRATCH", os.environ["HOME"])
+    env = dict(os.environ, TERMORCHARNESS_JOB_SCRATCH=scratch)
     proc = subprocess.Popen(json.loads(encoded), env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     decode = codecs.getincrementaldecoder("utf-8")(errors="replace")

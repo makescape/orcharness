@@ -142,7 +142,8 @@ fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() 
     // After their read-only kernel (DEV-ESC-101) and what its Python is (DEV-ESC-83), as
     // the task's engine reads them.
     let python = harness.kernel_python().unwrap().note().unwrap();
-    let kernel = PermissionMode::Plan.kernel_note(Confinement::Sandbox);
+    let kernel =
+        PermissionMode::Plan.kernel_note(Confinement::Sandbox, task.kernel_config().home.is_some());
     let context = format!("{kernel}\n\n{python}\n\n{block}");
     assert_eq!(
         heard,

@@ -67,6 +67,7 @@ fn fixture(python: PathBuf) -> Fixture {
         scratch_dir: base.join("scratch"),
         denied_roots: vec![],
         readable_roots: vec![],
+        home: None,
         write_denied: vec![],
         git_protected: false,
         windows_guard: false,

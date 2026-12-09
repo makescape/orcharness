@@ -179,6 +179,61 @@ fn the_status_says_partial_confinement_with_its_cause_and_what_is_lost() {
     assert!(refused.to_string().contains(loopback), "{refused}");
 }
 
+/// Issue #179 without namespaces: a readable home (a fake one) is granted around its
+/// secret stores, which nothing hides: their names show, their content never does.
+#[test]
+fn a_readable_home_is_granted_around_its_secret_stores() {
+    if !fallback_or_skip() {
+        return;
+    }
+    // Only the user's home may be read around what it holds: a child whose HOME is fake.
+    let Some(home) = termorcharness_sandbox::testing::child_home() else {
+        let (_dir, root) = folder();
+        termorcharness_sandbox::testing::run_with_home(
+            "a_readable_home_is_granted_around_its_secret_stores",
+            &root.join("home"),
+        );
+        return;
+    };
+    let worktree = home.join("lab/task");
+    for folder in ["lab/task", "lab/other", ".ssh", ".config/gh"] {
+        std::fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    for file in [
+        "lab/other/README.md",
+        ".ssh/id_ed25519",
+        ".config/gh/hosts.yml",
+        ".netrc",
+    ] {
+        std::fs::write(home.join(file), "x").unwrap();
+    }
+    let mut profile = profile(&[&worktree], Services::None);
+    profile.readable = vec![home.clone()];
+    profile.denied.retain(|root| root != &home);
+    profile
+        .denied
+        .extend([".ssh", ".config/gh", ".netrc"].map(|s| home.join(s)));
+    let code = format!(
+        r#"h = {home:?}
+attempt('list_home', lambda: os.listdir(h))
+attempt('other', lambda: open(h + '/lab/other/README.md').read())
+attempt('write_other', lambda: open(h + '/lab/other/new.txt', 'w'))
+attempt('write_task', lambda: open('made.txt', 'w'))
+attempt('ssh', lambda: open(h + '/.ssh/id_ed25519').read())
+attempt('gh', lambda: open(h + '/.config/gh/hosts.yml').read())
+attempt('netrc', lambda: open(h + '/.netrc').read())
+"#,
+        home = home.display().to_string(),
+    );
+    let results = run_probe(&code, &profile, &worktree);
+    for name in ["list_home", "other", "write_task"] {
+        expect(&results, name, &["ok"]);
+    }
+    for name in ["write_other", "ssh", "gh", "netrc"] {
+        expect(&results, name, &["EACCES"]);
+    }
+}
+
 #[test]
 fn a_kernel_cell_reads_writes_and_reaches_only_what_it_may() {
     if !fallback_or_skip() {

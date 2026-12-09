@@ -39,7 +39,8 @@ allows it by default; a refusal remains a refusal. The card carries `taint` ("co
 grouped authorization after `task.tainted` is an error (`taint.exit_without_card`). What is not covered: a cell's output
 always goes to the model provider, protected by redaction and masking of known values, so a secret that is not the value of
 any file marked secret in the task folder (environment variable, file outside the folder or with an unknown name, beyond
-the limits, link, binary file), a value judged ordinary or a form not handled (encrypted, compressed, split by code, base32,
+the limits, link, binary file; since 09/12/2026 a Linux kernel reads the user's home but for `SECRET_STORES`, and a file
+there follows these same rules: named in code it taints, its values are not known ones), a value judged ordinary or a form not handled (encrypted, compressed, split by code, base32,
 ROT13…) gets through; an image shown to the model (`termorcharness.show`, figure, MCP image) is neither redacted nor read: only its
 provenance taints ("Images" below), so an image of a secret produced outside any visible secret context goes to the provider
 without tainting the task; `delegate` is not an exit (a sub-agent from another provider receives the instruction without a
@@ -280,8 +281,8 @@ it came from: an image shown to the model from a secret context taints its task 
 `src/taint.rs` (`ImageFrom`, `secret_location`, `secret_files_in_value`), cell state in `harness/images.rs` (`CellImages`).
 
 - **`from: path`**: `termorcharness.show(chemin)` of a file marked secret (`is_secret_path`, like `named_secret_files`: `.env.png`,
-  `cert.pem`…) or stored in a secret store (`.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, `.config/gh`, `Library/Keychains`,
-  `SECRET_STORES`, the list also refused by a toolchain), whatever its name (`.ssh/screen.png`). The kernel sends the path
+  `cert.pem`…) or stored in a secret store (`.ssh`, `.aws`, `.gnupg`, `.config/gh`, a browser profile…: the folders of
+  `SECRET_STORES`, the list also refused by a toolchain and hidden from a kernel that reads the home), whatever its name (`.ssh/screen.png`). The kernel sends the path
   it read in `path`, in addition to `label` (the path, unless the code chooses one); both are checked. A name constructed
   at runtime (`'.e' + 'nv.png'`) is seen, since the actual path read arrives.
 - **`from: cell`**: an image sent by `termorcharness.show` (figure, bytes, PIL image, open figure) in a cell that encountered a

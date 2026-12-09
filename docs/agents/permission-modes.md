@@ -118,15 +118,20 @@ operator permission-mode note describes the current kernel:
 
 | Mode | Sandbox | `host` |
 | --- | --- | --- |
-| Ask, Auto | The sandbox blocks direct network connections from `run_code`, including SSH and remote Docker, and hides the user's home directory. | The kernel uses the account's rights and the harness imposes no direct network restriction. |
-| Plan | The same connection and home restrictions apply. The sandbox also prevents writes to the working directory. | The server refuses Plan under `host` because it cannot enforce a read-only working directory. |
+| Ask, Auto | The sandbox blocks direct network connections from `run_code`, including SSH and remote Docker. On Linux the kernel reads the user's home directory, except the secret stores, and writes only to the working directory and `$TMPDIR`; on macOS and Windows the sandbox hides the home directory. | The kernel uses the account's rights and the harness imposes no direct network restriction. |
+| Plan | The same connection and home rules apply. The sandbox also prevents writes to the working directory: the kernel writes only to `$TMPDIR`. | The server refuses Plan under `host` because it cannot enforce a read-only working directory. |
 | Full access | The kernel runs outside the sandbox with the account's rights and the harness imposes no direct network restriction. | Same as Ask under `host`. |
 
 When direct connections are unrestricted by the harness, command availability, destination reachability and
 authentication still depend on the machine and account. When available, the [public web helpers](web-access.md)
 make requests through the harness under its permission policy. Plan refuses both calls.
 
-A sub-agent (`delegate`, read-only kernel in all modes) reads the Plan sentence (`Task::agent_context`). Mode notes no
+A sub-agent (`delegate`, read-only kernel in all modes) reads the Plan sentence (`Task::agent_context`).
+The home directory on Linux (issue #179, owner decision of 09/12/2026, as Codex's `workspace-write` sandbox): a
+sandboxed kernel of a task, in Ask, Auto and Plan and its sub-agents alike, reads the user's home read-only, so that a
+task opened in one project can read the user's other projects. The hidden paths are `taint::SECRET_STORES` and
+termorcharness's data directory; `HOME` is the real home. Details in [Linux](linux.md#the-users-home). macOS (Seatbelt)
+and Windows (AppContainer) keep hiding the home: neither was run with it, and their sentence still says so. Mode notes no
 longer mention the kernel (Plan: "`run_code` runs without asking, and writing a file with `termorcharness.write_file` is
 refused…"; Ask: "`run_code` needs a human's approval."; Auto: "The harness runs routine `run_code` calls, clean web
 searches and fetches when available and permitted, and writes to `Cargo.lock` and `bun.lock` without asking. Any other

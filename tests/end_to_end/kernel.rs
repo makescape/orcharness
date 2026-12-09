@@ -67,6 +67,7 @@ pub(crate) fn sandbox(python: PathBuf, timeout: Duration) -> Sandbox {
         scratch_dir: base.join("scratch"),
         denied_roots: vec![home.clone()],
         readable_roots: vec![],
+        home: None,
         write_denied: vec![],
         git_protected: false,
         windows_guard: false,
@@ -520,6 +521,7 @@ fn a_declared_toolchain_runs_in_the_kernel_and_nothing_else_opens() {
     }
 }
 
+/// On Linux the user's own home is read (issue #179); the folder of every home is not.
 #[test]
 fn the_task_kernel_cannot_read_other_temp_files_or_homes_but_git_still_works() {
     if python().is_none() {
@@ -536,10 +538,12 @@ fn the_task_kernel_cannot_read_other_temp_files_or_homes_but_git_still_works() {
         Arc::new(Collect::default()),
     );
     let mut task = harness.create_task(&repo, "frontieres", "HEAD").unwrap();
+    let home = termorcharness_platform::home_dir().unwrap();
     let code = format!(
-        "import os, subprocess\nout = {{}}\nfor name, path in [('tmpdir', {foreign:?}), ('home', {home:?}), ('stat', {foreign:?} + '/clipboard.png')]:\n    try:\n        os.stat(path) if name == 'stat' else os.listdir(path)\n        out[name] = 'lu'\n    except OSError as e:\n        out[name] = type(e).__name__\nout['git'] = subprocess.run(['git', 'ls-files'], capture_output=True, text=True).stdout.split()\nsorted(out.items())",
+        "import os, subprocess\nout = {{}}\nfor name, path in [('tmpdir', {foreign:?}), ('home', {home:?}), ('homes', {homes:?}), ('stat', {foreign:?} + '/clipboard.png')]:\n    try:\n        os.stat(path) if name == 'stat' else os.listdir(path)\n        out[name] = 'lu'\n    except OSError as e:\n        out[name] = type(e).__name__\nout['git'] = subprocess.run(['git', 'ls-files'], capture_output=True, text=True).stdout.split()\nsorted(out.items())",
         foreign = foreign.path().to_string_lossy(),
-        home = termorcharness_platform::home_dir().unwrap().to_string_lossy(),
+        home = home.to_string_lossy(),
+        homes = home.parent().unwrap().to_string_lossy(),
     );
     harness
         .run_turn(
@@ -551,12 +555,172 @@ fn the_task_kernel_cannot_read_other_temp_files_or_homes_but_git_still_works() {
     let events = harness.journal().events("frontieres", 0, 1000).unwrap();
     let result = events.iter().find(|e| e.kind == "kernel.result").unwrap();
     let value = result.payload["outcome"]["value"].as_str().unwrap_or("");
+    let home = match cfg!(target_os = "linux") {
+        true => "lu",
+        false => "PermissionError",
+    };
     assert_eq!(
         hidden_is_refused(value),
-        "[('git', ['data.csv']), ('home', 'PermissionError'), ('stat', 'PermissionError'), ('tmpdir', 'PermissionError')]",
+        format!("[('git', ['data.csv']), ('home', '{home}'), ('homes', 'PermissionError'), ('stat', 'PermissionError'), ('tmpdir', 'PermissionError')]"),
         "{:?}",
         result.payload
     );
+}
+
+/// Issue #179, Linux: an Auto kernel lists and reads a project beside its own under the
+/// user's home (`~` is that home) and reads its git log, writes none of it, and reads
+/// nothing of each kind of hidden path: the harness data, a secret store, an engine's
+/// login, the keyring, a browser profile, a password file, an MCP token. Run in a child
+/// whose `HOME` is a fake home, never the user's.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_auto_kernel_reads_the_home_but_neither_writes_it_nor_reads_its_secrets() {
+    let Some(home) = termorcharness::sandbox::testing::child_home() else {
+        if python().is_none() {
+            return;
+        }
+        let dir = tempdir();
+        termorcharness::sandbox::testing::run_with_home(
+            "kernel::an_auto_kernel_reads_the_home_but_neither_writes_it_nor_reads_its_secrets",
+            &dir.path().join("home"),
+        );
+        return;
+    };
+    let other = repo(&home.join("lab/other"));
+    let project = repo(&home.join("lab/project"));
+    let hidden = [
+        ".ssh/id_ed25519",
+        ".codex/auth.json",
+        ".local/share/keyrings/login.keyring",
+        ".mozilla/firefox/profiles.ini",
+        ".netrc",
+        ".config/opentrack/mcp-token",
+    ];
+    for file in hidden {
+        let path = home.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "secret").unwrap();
+    }
+    // termorcharness's data under the home, where it lies by default.
+    let data = home.join(".local/share/termorcharness");
+    let harness = Harness::open(
+        HarnessConfig::new(&data),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    std::fs::write(data.join("canary"), "secret").unwrap();
+    let mut task = harness
+        .create_task_with(&project, "home", "HEAD", PermissionMode::Auto, None)
+        .unwrap();
+    let code = format!(
+        r#"import errno, os, subprocess
+h = os.path.expanduser('~')
+def attempt(f):
+    try:
+        return f()
+    except OSError as e:
+        return errno.errorcode.get(e.errno, str(e))
+r = dict(
+    home=h,
+    lab=sorted(os.listdir(h + '/lab')),
+    read=open({other:?} + '/data.csv').read().splitlines()[0],
+    log=subprocess.run(['git', '-C', {other:?}, 'log', '--format=%s'], capture_output=True, text=True).stdout.strip(),
+    write_other=attempt(lambda: open({other:?} + '/new.txt', 'w')),
+    write_home=attempt(lambda: open(h + '/new.txt', 'w')),
+    write_task=attempt(lambda: open('made.txt', 'w').write('ok')),
+    data=attempt(lambda: open({data:?} + '/canary').read()),
+)
+for file in {hidden:?}:
+    r[file] = attempt(lambda: open(h + '/' + file).read())
+sorted(r.items())"#,
+        other = other.display().to_string(),
+        data = data.display().to_string(),
+    );
+    let outcome = cell(&harness, &mut task, &code);
+    let value = outcome["value"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{outcome}"));
+    // A hidden folder is an empty tmpfs (`ENOENT`), a hidden file refused (`EACCES`).
+    let value = value
+        .replace("'ENOENT'", "'refused'")
+        .replace("'EACCES'", "'refused'");
+    for name in std::iter::once("data").chain(hidden) {
+        assert!(
+            value.contains(&format!("('{name}', 'refused')")),
+            "{name}: {value}"
+        );
+    }
+    for part in [
+        format!("('home', '{}')", home.display()),
+        "('lab', ['other', 'project'])".into(),
+        "('log', 'init')".into(),
+        "('read', 'ville,ventes')".into(),
+        "('write_home', 'refused')".into(),
+        "('write_other', 'refused')".into(),
+        "('write_task', 2)".into(),
+    ] {
+        assert!(value.contains(&part), "{part}: {value}");
+    }
+    assert!(!other.join("new.txt").exists());
+    harness.close_task(task).unwrap();
+}
+
+/// A hidden file with another name in the home (a hard link of the SSH key) keeps the
+/// home hidden: made before the task, its kernel sentence says so; made after it, before
+/// the kernel starts, the launch hides the home anyway. Either way the key is never read
+/// through its other name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hard_link_to_a_hidden_file_keeps_the_home_hidden() {
+    let Some(home) = termorcharness::sandbox::testing::child_home() else {
+        if python().is_none() {
+            return;
+        }
+        let dir = tempdir();
+        termorcharness::sandbox::testing::run_with_home(
+            "kernel::a_hard_link_to_a_hidden_file_keeps_the_home_hidden",
+            &dir.path().join("home"),
+        );
+        return;
+    };
+    let project = repo(&home.join("lab/project"));
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/id_ed25519"), "secret").unwrap();
+    let harness = Harness::open(
+        HarnessConfig::new(home.join(".local/share/termorcharness")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let code = format!(
+        "import os\ntry:\n    r = open({alias:?}).read()\nexcept OSError as e:\n    r = type(e).__name__\n(r, os.path.expanduser('~') == {home:?})",
+        alias = home.join("lab/session").display().to_string(),
+        home = home.display().to_string(),
+    );
+    let mut after = harness
+        .create_task_with(&project, "after", "HEAD", PermissionMode::Auto, None)
+        .unwrap();
+    assert!(after.kernel_config().home.is_some());
+    std::fs::hard_link(home.join(".ssh/id_ed25519"), home.join("lab/session")).unwrap();
+    let mut before = harness
+        .create_task_with(&project, "before", "HEAD", PermissionMode::Auto, None)
+        .unwrap();
+    assert!(before.kernel_config().home.is_none());
+    let context = before
+        .project_context(termorcharness::harness::RulesFor::Codex)
+        .unwrap();
+    assert!(
+        context.contains("hides the user's home directory"),
+        "{context}"
+    );
+    for task in [&mut after, &mut before] {
+        let outcome = cell(&harness, task, &code);
+        let value = hidden_is_refused(outcome["value"].as_str().unwrap_or_default());
+        assert_eq!(value, "('PermissionError', False)", "{outcome}");
+    }
+    harness.close_task(after).unwrap();
+    harness.close_task(before).unwrap();
 }
 
 /// A folder under the user's profile, where a sandboxed git cannot `stat` the

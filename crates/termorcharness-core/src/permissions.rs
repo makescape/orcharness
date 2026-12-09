@@ -207,10 +207,15 @@ impl PermissionMode {
     }
 
     /// What the engine is told of its kernel (DEV-ESC-101), from what really holds it: the
-    /// mode and the machine's [`Confinement`]. It promises nothing the kernel does not have.
-    pub fn kernel_note(self, confinement: Confinement) -> &'static str {
+    /// mode, the machine's [`Confinement`], and whether the task's kernel reads the home
+    /// (`home`: Linux only, issue #179, and not when a hidden file has another name). It
+    /// promises nothing the kernel does not have.
+    pub fn kernel_note(self, confinement: Confinement, home: bool) -> &'static str {
+        let linux = cfg!(target_os = "linux") && home;
         match (self, confinement) {
+            (Self::Plan, Confinement::Sandbox) if linux => "The kernel is isolated and read-only. The sandbox blocks direct network connections from `run_code`, including SSH and remote Docker. The kernel can read the user's home directory (`~`), except secret stores such as `~/.ssh` and credential files, and can write only to `$TMPDIR`, never to the working directory.",
             (Self::Plan, Confinement::Sandbox) => "The kernel is isolated and read-only. The sandbox blocks direct network connections from `run_code`, including SSH and remote Docker, hides the user's home directory, and prevents writes to the working directory.",
+            (Self::Ask | Self::Auto, Confinement::Sandbox) if linux => "The kernel is isolated. The sandbox blocks direct network connections from `run_code`, including SSH and remote Docker. The kernel can read the user's home directory (`~`), except secret stores such as `~/.ssh` and credential files, and can write only to the working directory and `$TMPDIR`.",
             (Self::Ask | Self::Auto, Confinement::Sandbox) => "The kernel is isolated. The sandbox blocks direct network connections from `run_code`, including SSH and remote Docker, and hides the user's home directory.",
             (Self::Full, Confinement::Sandbox) => "The kernel runs outside the sandbox with the user's account. The harness imposes no direct network restriction on `run_code`. Command availability, reachability and authentication depend on this machine and account.",
             (Self::Plan, Confinement::Host) => "The kernel uses the `host` backend and runs with the user's account. The harness imposes no direct network restriction on `run_code` and cannot enforce a read-only working directory. Change no file.",
@@ -221,12 +226,12 @@ impl PermissionMode {
     /// What the engine is told when the mode changes between two turns: the mode, then its
     /// kernel, which replaces what it read of the kernel before. `None`: a container made
     /// for the run, whose instructions say all of the kernel.
-    pub fn change_note(self, confinement: Option<Confinement>) -> String {
+    pub fn change_note(self, confinement: Option<Confinement>, home: bool) -> String {
         match confinement {
             Some(confinement) => format!(
                 "{} {} This replaces what you were told of the kernel before.",
                 self.engine_note(),
-                self.kernel_note(confinement)
+                self.kernel_note(confinement, home)
             ),
             None => self.engine_note().to_owned(),
         }
