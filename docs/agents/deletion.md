@@ -10,7 +10,9 @@ are calculated from the data folder; from the journal, only the last segment of 
 touched, only `sessions/<tâche>` (for a session without a project) goes with it. A project is only the folder of its sessions:
 deleting it deletes those sessions and removes it from recent folders. `HarnessHost::delete` reserves the task (`start` and
 `resume` are refused until it finishes), stops it first (at most 20 s), and removes the journal last so a failure can be
-retried. Usage read from the journal loses those turns.
+retried. Usage read from the journal loses those turns. The deleted events leave no text in the journal's files:
+`secure_delete` zeroes the pages they free, the search index is rewritten without them (`optimize`) and the write-ahead log
+is checkpointed and emptied; a reader of another connection can keep old pages in that log until the next checkpoint.
 
 Run `termorcharness task delete <task>` to permanently remove a CLI task. Use the same `--data`
 directory as `termorcharness run` if it was overridden. The command reports what was removed and

@@ -11,6 +11,13 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SCHEMA_VERSION: i64 = 1;
+/// After a deletion, in its transaction: the search index is rewritten without the deleted
+/// rows, whose old segments `secure_delete` then zeroes (a plain delete only marks them).
+const ERASE_INDEX: &str = "INSERT INTO events_fts(events_fts) VALUES('optimize');";
+/// After its commit: the write-ahead log, which still holds the pages as they were, is
+/// copied back and emptied. A reader of another connection can hold it back until the next
+/// deletion or checkpoint.
+const ERASE_LOG: &str = "PRAGMA wal_checkpoint(TRUNCATE);";
 
 #[derive(Debug, thiserror::Error)]
 pub enum JournalError {
@@ -153,6 +160,8 @@ impl Journal {
         }
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
+        // A deleted task's text is zeroed in the pages it leaves, not just unlinked.
+        connection.pragma_update(None, "secure_delete", true)?;
         if version == 0 {
             let tx = connection.transaction()?;
             tx.execute_batch(
@@ -393,7 +402,9 @@ impl Journal {
             params![task_id],
         )?;
         tx.execute("DELETE FROM events WHERE task_id = ?1", params![task_id])?;
+        tx.execute_batch(ERASE_INDEX)?;
         tx.commit()?;
+        connection.execute_batch(ERASE_LOG)?;
         Ok(())
     }
 
@@ -451,7 +462,9 @@ impl Journal {
             params![task_id],
         )?;
         tx.execute("DELETE FROM events WHERE task_id = ?1", params![task_id])?;
+        tx.execute_batch(ERASE_INDEX)?;
         tx.commit()?;
+        connection.execute_batch(ERASE_LOG)?;
         Ok(retained)
     }
 
@@ -1011,6 +1024,61 @@ mod tests {
         journal.delete_task("kept").unwrap();
         let next = journal.append("kept", None, "x", json!({})).unwrap();
         assert_eq!(next.seq, 3, "a deleted seq is never given again");
+    }
+
+    /// Deleting a task leaves none of its text in the files: not in freed pages, not in the
+    /// write-ahead log, not in the search index.
+    #[test]
+    fn a_deleted_task_leaves_no_text_in_the_journal_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sqlite3");
+        let journal = Journal::open(&path).unwrap();
+        let filler = "lorem ipsum ".repeat(400);
+        for task in ["gone", "retained"] {
+            for turn in 0..20 {
+                journal
+                    .append(
+                        task,
+                        Some(turn),
+                        "turn.started",
+                        json!({ "consigne": format!("quokka{task}marker {filler}") }),
+                    )
+                    .unwrap();
+            }
+        }
+        journal
+            .append(
+                "kept",
+                None,
+                "turn.started",
+                json!({ "consigne": "wombatkept" }),
+            )
+            .unwrap();
+        // Part of it in the database file itself, the rest in the log.
+        journal
+            .connection()
+            .unwrap()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        journal
+            .append("gone", None, "x", json!({ "text": "quokkagonemarker" }))
+            .unwrap();
+        journal.delete_task("gone").unwrap();
+        journal.delete_task_retaining("retained", |_| None).unwrap();
+        let mut bytes = Vec::new();
+        for suffix in ["", "-wal"] {
+            let mut file = path.as_os_str().to_owned();
+            file.push(suffix);
+            bytes.extend(std::fs::read(&file).unwrap_or_default());
+        }
+        let holds = |word: &str| bytes.windows(word.len()).any(|w| w == word.as_bytes());
+        assert!(!holds("quokkagonemarker"), "deleted text left in the files");
+        assert!(
+            !holds("quokkaretainedmarker"),
+            "deleted text left in the files"
+        );
+        assert!(holds("wombatkept"));
+        assert_eq!(journal.search("wombatkept", 10).unwrap().len(), 1);
     }
 
     /// An event at `ts_ms`, as `append` writes it at another time.
