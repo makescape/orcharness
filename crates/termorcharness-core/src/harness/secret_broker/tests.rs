@@ -1017,7 +1017,7 @@ fn a_cell_calls_a_service_with_a_card_and_never_sees_the_value() {
         );
         assert!(!cards[0].groupable, "{mode:?}");
         assert!(
-            cards[0].summary.contains("sous l'identité api"),
+            cards[0].summary.contains(" as api"),
             "{}",
             cards[0].summary
         );

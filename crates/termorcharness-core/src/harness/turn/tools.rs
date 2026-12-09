@@ -48,13 +48,18 @@ impl Harness {
             self.set_mode(task, task.mode())?;
         }
         let authorized_mode = task.mode();
-        let decision = self.authorize(
-            &task.id,
-            turn,
-            authorized_mode,
-            task.taint.sources(),
-            request,
-        )?;
+        // The user's `PreToolUse` guards first, as in Claude Code: their refusal stands.
+        let cwd = task.worktree.path.join(&task.rules.dir);
+        let decision = match self.guard_tool(&task.id, turn, &cwd, &request, Some(&id))? {
+            Some(refusal) => refusal,
+            None => self.authorize(
+                &task.id,
+                turn,
+                authorized_mode,
+                task.taint.sources(),
+                request,
+            )?,
+        };
         #[cfg(feature = "orchestration")]
         let has_workers = task.workers.is_some();
         #[cfg(not(feature = "orchestration"))]
