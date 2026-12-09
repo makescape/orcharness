@@ -10,14 +10,14 @@ const expected=campaign.protocol.repeat*campaign.protocol.cases.length*arms.leng
 if (campaign.results.length!==expected || campaign.results.some(r=>r.exit!==0 || r.problem || !r.record || r.record.runs.some(r=>r.invalid || r.turnErrors.length))) {
   throw new Error(`Incomplete/invalid campaign: ${campaign.results.length}/${expected}; no comparative score`)
 }
-const summary=(values:(number|null)[],digits=1)=>values.some(v=>v===null)?'non mesuré':`${(values.reduce<number>((s,v)=>s+v!,0)/values.length).toFixed(digits)} (${Math.min(...values as number[]).toFixed(digits)}–${Math.max(...values as number[]).toFixed(digits)})`
-console.log(`Campagne complète : ${expected} passages. Moyennes et min–max sur trois répétitions, par cas. Coût API équivalent, pas facture d'abonnement.\n`)
+const summary=(values:(number|null)[],digits=1)=>values.some(v=>v===null)?'not measured':`${(values.reduce<number>((s,v)=>s+v!,0)/values.length).toFixed(digits)} (${Math.min(...values as number[]).toFixed(digits)} to ${Math.max(...values as number[]).toFixed(digits)})`
+console.log(`Complete campaign: ${expected} runs. Means and min to max over three repeats, per case. Equivalent API cost, not a subscription bill.\n`)
 for (const name of campaign.protocol.cases) {
-  console.log(`Cas : ${name}\n\n| Configuration | Oracle | Jetons | Secondes | USD équivalent | Reviews / corrections | Sessions de relecture | Travailleurs | Compactions / reprises / reconstructions | Vérifié |\n| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | --- | --- |`)
+  console.log(`Case: ${name}\n\n| Configuration | Oracle | Tokens | Seconds | Equivalent USD | Reviews / corrections | Review sessions | Workers | Compactions / resumes / reconstructions | Verified |\n| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | --- | --- |`)
   for (const arm of arms) {
     const runs=campaign.results.filter(r=>r.case===name&&r.arm===arm.id).flatMap(r=>r.record!.runs)
     const count=(key:'reviews'|'corrections'|'compactions'|'resumes'|'reconstructions')=>runs.reduce((sum,r)=>sum+(r.runtime?.[key]??0),0)
-    console.log(`| ${arm.id} | ${runs.filter(r=>r.passed).length}/${runs.length} | ${summary(runs.map(r=>r.tokens),0)} | ${summary(runs.map(r=>r.seconds))} | ${summary(runs.map(r=>r.costUsd),3)} | ${count('reviews')} / ${count('corrections')} | ${runs.some(r=>r.runtime?.reviewSessions===undefined)?'non mesuré':runs.reduce((s,r)=>s+r.runtime!.reviewSessions!,0)} | ${runs.reduce((s,r)=>s+(r.workers??0),0)} | ${count('compactions')} / ${count('resumes')} / ${count('reconstructions')} | ${runs.every(r=>r.runtime?.completion==null) ? 'sans revue' : `${runs.filter(r=>r.runtime?.completion==='verified').length}/${runs.length}`} |`)
+    console.log(`| ${arm.id} | ${runs.filter(r=>r.passed).length}/${runs.length} | ${summary(runs.map(r=>r.tokens),0)} | ${summary(runs.map(r=>r.seconds))} | ${summary(runs.map(r=>r.costUsd),3)} | ${count('reviews')} / ${count('corrections')} | ${runs.some(r=>r.runtime?.reviewSessions===undefined)?'not measured':runs.reduce((s,r)=>s+r.runtime!.reviewSessions!,0)} | ${runs.reduce((s,r)=>s+(r.workers??0),0)} | ${count('compactions')} / ${count('resumes')} / ${count('reconstructions')} | ${runs.every(r=>r.runtime?.completion==null) ? 'no review' : `${runs.filter(r=>r.runtime?.completion==='verified').length}/${runs.length}`} |`)
   }
   console.log('')
 }

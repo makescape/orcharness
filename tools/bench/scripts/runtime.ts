@@ -49,23 +49,23 @@ const reference = JSON.parse(readFileSync(join(root, 'tools/bench/runtime', prot
 const fmt = (n: number, digits = 0) => n.toFixed(digits)
 let tokens = 0, seconds = 0, usd = 0
 const unmeasured: string[] = []
-console.info(`${jobs.length} passages : ${protocol.cases.length} cas × ${protocol.repeat} répétitions × ${arms.length} configurations (${arms.map((a) => a.id).join(', ')}).`)
+console.info(`${jobs.length} runs: ${protocol.cases.length} cases × ${protocol.repeat} repeats × ${arms.length} configurations (${arms.map((a) => a.id).join(', ')}).`)
 for (const arm of arms) {
   const mine = reference.runs.filter((r) => r.arm === arm.id)
   const runs = protocol.repeat * protocol.cases.length
   if (!mine.length || mine.some((r) => r.tokens === null || r.seconds === null || r.costUsd === null)) {
     unmeasured.push(arm.id)
-    console.info(`  ${arm.id} : ${runs} passages, aucune mesure de référence (jamais joué)`)
+    console.info(`  ${arm.id}: ${runs} runs, no reference measure (never played)`)
     continue
   }
   const mean = (pick: (r: RefRun) => number) => mine.reduce((s, r) => s + pick(r), 0) / mine.length
   const [t, s, u] = [mean((r) => r.tokens!), mean((r) => r.seconds!), mean((r) => r.costUsd!)]
   tokens += t * runs; seconds += s * runs; usd += u * runs
-  console.info(`  ${arm.id} : ${runs} × ${fmt(t)} jetons, ${fmt(s, 1)} s, ${fmt(u, 4)} USD (moyenne de ${mine.length} passages de référence)`)
+  console.info(`  ${arm.id}: ${runs} × ${fmt(t)} tokens, ${fmt(s, 1)} s, ${fmt(u, 4)} USD (mean of ${mine.length} reference runs)`)
 }
-console.info(`Total mesurable : ${(tokens / 1e6).toFixed(2)} M jetons, ${Math.ceil(seconds / 60)} min, ${usd.toFixed(2)} USD API équivalents (pas facture d’abonnement)${unmeasured.length ? `, sans ${unmeasured.join(', ')}` : ''}. Source : tools/bench/runtime/${protocol.reference.source}, effort ${reference.protocol.effort} : ordre de grandeur pour l'effort ${protocol.claudeEffort}, pas une mesure.`)
-console.info(`Données privées : ${data}`)
-console.info(`Exemple de commande : ${JSON.stringify(jobs[0]?.command)}`)
+console.info(`Measurable total: ${(tokens / 1e6).toFixed(2)} M tokens, ${Math.ceil(seconds / 60)} min, ${usd.toFixed(2)} USD of equivalent API (not a subscription bill)${unmeasured.length ? `, without ${unmeasured.join(', ')}` : ''}. Source: tools/bench/runtime/${protocol.reference.source}, effort ${reference.protocol.effort}: an order of magnitude for effort ${protocol.claudeEffort}, not a measure.`)
+console.info(`Private data: ${data}`)
+console.info(`Example command: ${JSON.stringify(jobs[0]?.command)}`)
 const engines = [...new Set(arms.map((a) => a.engine.split('@')[0]!))]
 if (!run) {
   if (existsSync(binary)) {
@@ -74,11 +74,11 @@ if (!run) {
       const found = programs(binary, probe)
       for (const engine of engines) {
         const p = engine === 'claude' ? found.claude : found.codex
-        console.info(`Programme ${engine} que lancerait termorcharness : ${p.path ?? 'introuvable'} ${p.version ?? 'version illisible'}`)
+        console.info(`${engine} program termorcharness would start: ${p.path ?? 'not found'} ${p.version ?? 'unreadable version'}`)
       }
-      if (engines.includes('claude')) console.info(`SDK Claude : ${existsSync(sdk) ? sdk : 'absent (bun --cwd claude-sdk run build)'}`)
+      if (engines.includes('claude')) console.info(`Claude SDK: ${existsSync(sdk) ? sdk : 'missing (bun --cwd claude-sdk run build)'}`)
     } finally { rmSync(probe, { recursive: true, force: true }) }
-  } else console.info(`termorcharness absent (${binary}) : cargo build --bin termorcharness`)
+  } else console.info(`termorcharness missing (${binary}): cargo build --bin termorcharness`)
   process.exit(0)
 }
 // Never mixes into an earlier campaign, even an interrupted one.
@@ -141,4 +141,4 @@ for (const [index, job] of jobs.entries()) {
   await writeFile(join(data, 'campaign.json'), JSON.stringify(metadata, null, 2), { mode: 0o600 })
   if (exit !== 0 || problem) throw new Error(`Campaign invalid: ${job.arm.id}/${job.name} exited ${exit}${problem ? ` (${problem})` : ''}. See ${job.dir}`)
 }
-console.info(`Terminé : ${join(data, 'campaign.json')}`)
+console.info(`Done: ${join(data, 'campaign.json')}`)

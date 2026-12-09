@@ -251,9 +251,9 @@ export function readLedger(text: string) {
     const e = json(line)
     if (!e || typeof e.id !== 'string' || (e.kind !== 'reserve' && e.kind !== 'settle') || typeof e.usd !== 'number' || !Number.isFinite(e.usd)) {
       const last = lines.slice(index + 1).every((l) => !l.trim())
-      throw new Error(`ledger.jsonl, ligne ${index + 1} illisible : la campagne ne reprend pas sur un registre douteux. ${last
-        ? 'C’est la dernière ligne, coupée par un arrêt pendant son écriture : soit une réservation dont le passage n’a jamais démarré, soit un règlement dont la réservation reste ouverte et sera comptée à son pire cas. La retirer à la main est sans risque, puis relancer --resume.'
-        : 'Ce n’est pas la dernière ligne : le registre a été modifié ou abîmé. Ne pas reprendre cette campagne.'}`)
+      throw new Error(`ledger.jsonl, line ${index + 1} unreadable: the campaign does not resume on a doubtful ledger. ${last
+        ? 'It is the last line, cut by a stop while it was written: either a reservation whose run never started, or a settlement whose reservation stays open and will be counted at its worst case. Removing it by hand is safe, then run --resume again.'
+        : 'It is not the last line: the ledger was modified or damaged. Do not resume this campaign.'}`)
     }
     entries.push(e)
   }
@@ -318,7 +318,7 @@ export const stopProblem = (protocol: PilotProtocol, name: string, run: PilotRun
   protocol.stopCases.includes(name) && run && run.stoppedTurns === 0 ? 'planned stop never fired' : null
 
 /** Why a turn the user stopped failed, as the app and the bench journal it (`USER_STOP`). */
-export const USER_STOP = 'arrêté par l’utilisateur'
+export const USER_STOP = 'stopped by the user'
 
 /** Whether a run's journal audit holds once its planned stops are set aside: `journal check` reports each stopped
  * turn as a failed turn, an error, and nothing else may be one. */
@@ -396,23 +396,23 @@ export function piProfileProblem(pi: string[], agentDir: string, piModel: string
   const [provider, model] = piModel.split('/') as [string, string]
   const listed = probe([...pi, '--agent-dir', agentDir, '--list-models', model], { env, cwd })
   if (listed.code === null) return `${listed.err} (pi --list-models)`
-  if (listed.code !== 0) return `les limites de ${piModel} dans le profil Pi ${agentDir} sont illisibles (pi --list-models a échoué)`
+  if (listed.code !== 0) return `the limits of ${piModel} in the Pi profile ${agentDir} are unreadable (pi --list-models failed)`
   const rows = listed.out.split('\n').map((l) => l.trim().split(/\s+/))
   const row = rows.find((r) => r[0] === provider && r[1] === model)
   const context = row ? piCount(row[2] ?? '') : null
   const output = row ? piCount(row[3] ?? '') : null
-  if (context === null || output === null) return `les limites de ${piModel} dans le profil Pi ${agentDir} sont illisibles (pi --list-models)`
+  if (context === null || output === null) return `the limits of ${piModel} in the Pi profile ${agentDir} are unreadable (pi --list-models)`
   const pinned = protocol.maxRequest.pi
   if (context > pinned.contextTokens || output > pinned.outputTokens) {
-    return `le profil Pi ${agentDir} donne à ${piModel} ${context} jetons de contexte et ${output} de sortie, plus que les ${pinned.contextTokens} et ${pinned.outputTokens} réservés (protocol.json maxRequest.pi)`
+    return `the Pi profile ${agentDir} gives ${piModel} ${context} context tokens and ${output} output tokens, more than the ${pinned.contextTokens} and ${pinned.outputTokens} reserved (protocol.json maxRequest.pi)`
   }
   const settings = join(agentDir, 'settings.json')
   const retry = existsSync(settings) ? json(readFileSync(settings, 'utf8'))?.retry : undefined
   const retries = retry?.maxRetries ?? 3
   const allowed = protocol.piRetries.maxRetries
-  if (typeof retries !== 'number' || retries > allowed) return `le profil Pi ${agentDir} relance ${retries} fois une requête, plus que les ${allowed} réservées (protocol.json piRetries)`
+  if (typeof retries !== 'number' || retries > allowed) return `the Pi profile ${agentDir} retries a request ${retries} times, more than the ${allowed} reserved (protocol.json piRetries)`
   const transport = retry?.provider?.maxRetries ?? 0
-  if (typeof transport !== 'number' || transport > protocol.piRetries.providerMaxRetries) return `le profil Pi ${agentDir} fait relancer ${transport} fois une requête par son transport (retry.provider.maxRetries), plus que les ${protocol.piRetries.providerMaxRetries} admises (protocol.json piRetries)`
+  if (typeof transport !== 'number' || transport > protocol.piRetries.providerMaxRetries) return `the Pi profile ${agentDir} has its transport retry a request ${transport} times (retry.provider.maxRetries), more than the ${protocol.piRetries.providerMaxRetries} allowed (protocol.json piRetries)`
   return null
 }
 
@@ -605,9 +605,9 @@ export function summarize(results: PilotResult[], protocol: PilotProtocol): Summ
   return out
 }
 
-const fr = (n: number, digits = 0) => n.toLocaleString('fr-FR', { minimumFractionDigits: digits, maximumFractionDigits: digits })
-const spread = (s: Stat | null, digits = 0, unit = '') => s ? `${fr(s.mean, digits)}${unit} ± ${fr(s.sd, digits)} (${fr(s.min, digits)} à ${fr(s.max, digits)})` : 'n/d'
-const kilo = (s: Stat | null) => s ? `${fr(s.mean / 1000, 1)} k ± ${fr(s.sd / 1000, 1)}` : 'n/d'
+const num = (n: number, digits = 0) => n.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })
+const spread = (s: Stat | null, digits = 0, unit = '') => s ? `${num(s.mean, digits)}${unit} ± ${num(s.sd, digits)} (${num(s.min, digits)} to ${num(s.max, digits)})` : 'n/a'
+const kilo = (s: Stat | null) => s ? `${num(s.mean / 1000, 1)} k ± ${num(s.sd / 1000, 1)}` : 'n/a'
 
 /** The campaign's spend in the report's header: what the ledger counts against the cap, split into what was measured
  * and the upper bounds charged for the attempts whose cost is unknown. */
@@ -615,10 +615,10 @@ export function spendLine(countedUsd: number, results: PilotResult[], capUsd: nu
   // Measured: the whole cost of the runs that have one, and the priced floor of the incomplete ones.
   const measured = results.reduce((s, r) => s + (r.costUsd ?? r.costFloorUsd ?? r.run?.costFloorUsd ?? 0), 0)
   const unknown = results.filter((r) => r.costUsd === null).length
-  return `- Compté contre le plafond : ${fr(countedUsd, 2)} USD sur ${capUsd} USD (passages admis jusqu’à ${ceilingUsd} USD : les ${capUsd - ceilingUsd} USD restants couvrent les requêtes qu’aucune réserve ne voit), dont ${fr(measured, 2)} USD mesurés et ${fr(countedUsd - measured, 2)} USD de bornes hautes pour ${unknown} tentative${unknown > 1 ? 's' : ''} de coût inconnu.${stop ? ` Arrêt : ${stop}.` : ''}`
+  return `- Counted against the cap: ${num(countedUsd, 2)} USD of ${capUsd} USD (runs admitted up to ${ceilingUsd} USD: the ${capUsd - ceilingUsd} USD left cover the requests no reservation sees), of which ${num(measured, 2)} USD measured and ${num(countedUsd - measured, 2)} USD of upper bounds for ${unknown} attempt${unknown > 1 ? 's' : ''} of unknown cost.${stop ? ` Stop: ${stop}.` : ''}`
 }
 
-/** The short French report of a campaign. */
+/** The short report of a campaign. */
 export function reportMarkdown(campaign: {
   dryRun: boolean; protocol: PilotProtocol; started: string; finished: string | null; spentUsd: number; stop: string | null
   stoppedProviders: Record<string, string>; results: PilotResult[]; readiness: Record<string, string>; notes: string[]
@@ -628,35 +628,35 @@ export function reportMarkdown(campaign: {
   const all = finals(campaign.results)
   const planned = protocol.cases.length * protocol.arms.length * protocol.repeat
   const lines = [
-    `# Bench pilote : Claude Code, Codex et Pi${campaign.dryRun ? ' (essai à blanc, faux moteurs)' : ''}`,
+    `# Pilot bench: Claude Code, Codex and Pi${campaign.dryRun ? ' (dry run, fake engines)' : ''}`,
     '',
     campaign.dryRun
-      ? '**Essai à blanc** : chaque bras a tourné contre un faux fournisseur, sans aucun appel payant. Les chiffres ci-dessous prouvent que la chaîne fonctionne ; ils ne disent rien des harnais.'
-      : 'Coût en équivalent API, calculé depuis les jetons et la table de prix de termorcharness (`prices.rs`) : ce n’est pas une facture, les abonnements consomment un quota.',
+      ? '**Dry run**: each arm ran against a fake provider, without any paid call. The figures below prove the chain works; they say nothing about the harnesses.'
+      : 'Cost as API equivalent, computed from the tokens and the termorcharness price table (`prices.rs`): it is not a bill, subscriptions use a quota.',
     '',
-    `- Protocole v${protocol.version} : ${protocol.cases.length} tâches × ${protocol.arms.length} bras × ${protocol.repeat} relances = ${planned} passages prévus, ${all.length} joués.`,
-    `- Modèles : Claude ${protocol.claude.model} (effort ${protocol.claude.effort}), OpenAI ${protocol.openai.model} (effort ${protocol.openai.effort}).`,
+    `- Protocol v${protocol.version}: ${protocol.cases.length} tasks × ${protocol.arms.length} arms × ${protocol.repeat} repeats = ${planned} runs planned, ${all.length} played.`,
+    `- Models: Claude ${protocol.claude.model} (effort ${protocol.claude.effort}), OpenAI ${protocol.openai.model} (effort ${protocol.openai.effort}).`,
     spendLine(campaign.spentUsd, campaign.results, protocol.maxCampaignUsd, protocol.admitCeilingUsd, campaign.stop),
-    `- Début ${campaign.started}${campaign.finished ? `, fin ${campaign.finished}` : ', campagne interrompue'}.`,
-    ...Object.entries(campaign.stoppedProviders).map(([p, why]) => `- Fournisseur ${p} arrêté : ${why}.`),
+    `- Start ${campaign.started}${campaign.finished ? `, end ${campaign.finished}` : ', campaign interrupted'}.`,
+    ...Object.entries(campaign.stoppedProviders).map(([p, why]) => `- Provider ${p} stopped: ${why}.`),
     '',
-    '## Bras',
+    '## Arms',
     '',
-    '| Bras | Préparation |',
+    '| Arm | Preparation |',
     '| --- | --- |',
-    ...protocol.arms.map((a) => `| \`${a.id}\` | ${campaign.readiness[a.id] ?? 'n/d'} |`),
+    ...protocol.arms.map((a) => `| \`${a.id}\` | ${campaign.readiness[a.id] ?? 'n/a'} |`),
     '',
-    '## Résultats par tâche et par bras',
+    '## Results per task and per arm',
     '',
-    'Réussite et coût portent sur les mêmes passages : tous les passages joués, un passage invalide ou en erreur comptant comme non réussi, et chaque tentative payée (rejouée ou non) dans le coût. Durée, outils et jetons : moyenne ± écart type (min à max) sur les passages mesurés.',
+    'Success and cost cover the same runs: every run played, an invalid or failed run counting as not passed, and each paid attempt (played again or not) in the cost. Duration, tools and tokens: mean ± standard deviation (min to max) over the measured runs.',
     '',
-    '| Tâche | Bras | Réussite | Coût par passage (USD) | Coût par réussite (USD) | Durée (s) | Appels d’outils | Jetons | Stop déclenché |',
+    '| Task | Arm | Success | Cost per run (USD) | Cost per success (USD) | Duration (s) | Tool calls | Tokens | Stop fired |',
     '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
-    ...summary.map((s) => `| \`${s.case}\` | \`${s.arm}\` | ${s.passed}/${s.jobs}${s.invalid ? ` (${s.invalid} invalide${s.invalid > 1 ? 's' : ''})` : ''} | ${s.unknownCost ? `au plus ${spread(s.costPerJob, 3)} (borne haute : ${s.unknownCost} tentative${s.unknownCost > 1 ? 's' : ''} de coût inconnu)` : spread(s.costPerJob, 3)} | ${s.costPerSuccess === null ? 'aucune réussite' : `${s.unknownCost ? 'au plus ' : ''}${fr(s.costPerSuccess, 3)}`} | ${spread(s.seconds, 1)} | ${spread(s.actions, 1)} | ${kilo(s.tokens)} | ${protocol.stopCases.includes(s.case) ? `${s.stopsFired}/${s.jobs}${s.lateStops ? `, dont ${s.lateStops} après la fin de l’outil` : ''}${s.stopLagMs === null ? '' : `, délai max ${s.stopLagMs} ms${protocol.arms.find((a) => a.id === s.arm)?.kind === 'pi' ? ' après lecture de l’événement' : ''}`}` : 'sans objet'} |`),
+    ...summary.map((s) => `| \`${s.case}\` | \`${s.arm}\` | ${s.passed}/${s.jobs}${s.invalid ? ` (${s.invalid} invalid)` : ''} | ${s.unknownCost ? `at most ${spread(s.costPerJob, 3)} (upper bound: ${s.unknownCost} attempt${s.unknownCost > 1 ? 's' : ''} of unknown cost)` : spread(s.costPerJob, 3)} | ${s.costPerSuccess === null ? 'no success' : `${s.unknownCost ? 'at most ' : ''}${num(s.costPerSuccess, 3)}`} | ${spread(s.seconds, 1)} | ${spread(s.actions, 1)} | ${kilo(s.tokens)} | ${protocol.stopCases.includes(s.case) ? `${s.stopsFired}/${s.jobs}${s.lateStops ? `, ${s.lateStops} of them after the tool ended` : ''}${s.stopLagMs === null ? '' : `, longest delay ${s.stopLagMs} ms${protocol.arms.find((a) => a.id === s.arm)?.kind === 'pi' ? ' after reading the event' : ''}`}` : 'not applicable'} |`),
     '',
-    '## Jetons par type (moyenne par passage)',
+    '## Tokens by kind (mean per run)',
     '',
-    '| Tâche | Bras | Entrée hors cache | Lus en cache | Écrits en cache | Sortie |',
+    '| Task | Arm | Input outside the cache | Read from cache | Written to cache | Output |',
     '| --- | --- | ---: | ---: | ---: | ---: |',
     ...summary.map((s) => `| \`${s.case}\` | \`${s.arm}\` | ${kilo(s.uncachedInput)} | ${kilo(s.cacheRead)} | ${kilo(s.cacheWrite)} | ${kilo(s.output)} |`),
     '',
@@ -664,8 +664,8 @@ export function reportMarkdown(campaign: {
   // Every attempt, the ones played again included: what they cost stays in their arm's cost.
   const odd = campaign.results.filter((r) => r.outcome === 'invalid' || r.outcome === 'error' || r.reason)
   if (odd.length) {
-    lines.push('## Tentatives invalides, en erreur ou de coût inconnu', '')
-    for (const r of odd) lines.push(`- \`${r.case}\` · \`${r.arm}\` · relance ${r.repeat} · essai ${r.attempt} : ${r.outcome}${r.reason ? `, ${r.reason}` : ''} · compté ${fr(r.chargedUsd, 3)} USD${all.includes(r) ? '' : ' · rejoué'}`)
+    lines.push('## Invalid, failed or unknown-cost attempts', '')
+    for (const r of odd) lines.push(`- \`${r.case}\` · \`${r.arm}\` · repeat ${r.repeat} · attempt ${r.attempt}: ${r.outcome}${r.reason ? `, ${r.reason}` : ''} · counted ${num(r.chargedUsd, 3)} USD${all.includes(r) ? '' : ' · played again'}`)
     lines.push('')
   }
   if (campaign.notes.length) {
@@ -677,7 +677,7 @@ export function reportMarkdown(campaign: {
 /** `text` with every known secret value replaced, before it is written anywhere. */
 export function mask(text: string, secrets: Iterable<string>): string {
   let out = text
-  for (const secret of secrets) if (secret.length >= 8) out = out.split(secret).join('[masqué]')
+  for (const secret of secrets) if (secret.length >= 8) out = out.split(secret).join('[masked]')
   return out
 }
 
@@ -714,12 +714,12 @@ export function readSessions(dir: string): { records: SessionRecord[]; incomplet
   try { fd = openSync(sessionsFile(dir), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK) } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
     if (code === 'ENOENT') return { records: [], incomplete: false }
-    if (code === 'ELOOP') throw new Error(`${sessionsFile(dir)} est un lien, pas le relevé de ses sessions : rien n’est arrêté ni effacé. Vérifier ce dossier à la main.`)
+    if (code === 'ELOOP') throw new Error(`${sessionsFile(dir)} is a link, not the record of its sessions: nothing is stopped or deleted. Check this folder by hand.`)
     throw error
   }
   let text: string
   try {
-    if (!fstatSync(fd).isFile()) throw new Error(`${sessionsFile(dir)} n’est pas un fichier ordinaire : rien n’est arrêté ni effacé. Vérifier ce dossier à la main.`)
+    if (!fstatSync(fd).isFile()) throw new Error(`${sessionsFile(dir)} is not a regular file: nothing is stopped or deleted. Check this folder by hand.`)
     text = readFileSync(fd, 'utf8')
   } finally { closeSync(fd) }
   const lines = text.split('\n').filter((l) => l.trim()).map((l) => json(l) as SessionRecord | null)
@@ -757,13 +757,13 @@ export function claudeProblem(code: number | null, out: string, err: string): st
 }
 
 /** `termorcharness status` (its exit `code`, `out`, `err`) as the pilot requires it for the Codex arms: exit 0, a
- * ChatGPT account signed in through the Codex CLI's login (`via le CLI Codex`; through its own home in a dry run,
+ * ChatGPT account signed in through the Codex CLI's login (`through the Codex CLI`; through its own home in a dry run,
  * `cli` false) and a quota that reads, whose highest share it returns; otherwise why not. */
 export function codexAccount(code: number | null, out: string, err: string, cli: boolean): { percent: number } | { problem: string } {
   if (code === null) return { problem: err }
   if (code !== 0) return { problem: `termorcharness status failed: ${err.trim().slice(-200)}` }
   const line = out.split('\n').find((l) => /^ChatGPT\s*:/.test(l))
-  if (!line?.includes(' · offre ') || line.includes('via le CLI Codex') !== cli) return { problem: `not signed in to ChatGPT${cli ? ' through the Codex CLI' : ''}: ${line?.trim() ?? 'no ChatGPT line'}` }
+  if (!line?.includes(' · plan ') || line.includes('through the Codex CLI') !== cli) return { problem: `not signed in to ChatGPT${cli ? ' through the Codex CLI' : ''}: ${line?.trim() ?? 'no ChatGPT line'}` }
   return codexQuota(out)
 }
 
@@ -1072,7 +1072,7 @@ export function stopChild(child: { pid: number; kill: (signal?: NodeJS.Signals) 
   }
   if (empty >= 2) return { confirmed: true, left: [] }
   const left = [...(running() ? [child.pid] : []), ...members(child.pid)]
-  console.error(`L’arrêt de la session ${child.pid} n’est pas confirmé après ${ms} ms de SIGKILL (deux relevés vides de suite attendus) : ${left.length ? `processus encore vus : ${left.join(', ')}` : 'aucun processus au dernier relevé, sans deux relevés vides de suite'}. Vérifier avec ps -s ${child.pid}, arrêter à la main (kill -9).`)
+  console.error(`The stop of session ${child.pid} is not confirmed after ${ms} ms of SIGKILL (two empty readings in a row expected): ${left.length ? `processes still seen: ${left.join(', ')}` : 'no process at the last reading, without two empty readings in a row'}. Check with ps -s ${child.pid}, stop by hand (kill -9).`)
   return { confirmed: false, left }
 }
 

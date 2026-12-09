@@ -44,32 +44,32 @@ const sum = (runs: Run[], field: 'costUsd' | 'tokens' | 'seconds') => runs.reduc
 
 export function report(c: Campaign) {
   validate(c)
-  const out = [`# Claude Code natif contre kernel + Agent SDK`, '',
-    `${c.pilot ? 'Pilote exploratoire' : 'Campagne confirmatoire'} : ${c.results.length} passages, ${c.protocol.model}, effort ${c.protocol.effort}.`,
-    'Coût API équivalent rapporté, appels auxiliaires inclus ; ce montant ne mesure pas le débit de quota ni la facture d’un abonnement.', '',
-    '| Cas | Configuration | Réussites | Jetons moyens | Durée médiane (s) | Coût moyen USD (min–max) |',
+  const out = [`# Native Claude Code against kernel + Agent SDK`, '',
+    `${c.pilot ? 'Exploratory pilot' : 'Confirmatory campaign'}: ${c.results.length} runs, ${c.protocol.model}, effort ${c.protocol.effort}.`,
+    'Equivalent API cost reported, auxiliary calls included; this amount measures neither the quota drawn nor a subscription bill.', '',
+    '| Case | Configuration | Passes | Mean tokens | Median duration (s) | Mean cost USD (min to max) |',
     '| --- | --- | ---: | ---: | ---: | ---: |']
   const runsFor = (arm: string, name?: string) => c.results.filter(r => r.arm === arm && (!name || r.case === name)).map(r => r.record!.runs[0]!)
   for (const name of c.protocol.caseNames) for (const arm of c.protocol.arms) {
     const runs = runsFor(arm.id, name), costs = runs.map(r => r.costUsd)
-    out.push(`| ${name} | ${arm.id} | ${runs.filter(r => r.passed).length}/${runs.length} | ${(sum(runs, 'tokens') / runs.length).toFixed(0)} | ${median(runs.map(r => r.seconds)).toFixed(1)} | ${(sum(runs, 'costUsd') / runs.length).toFixed(4)} (${Math.min(...costs).toFixed(4)}–${Math.max(...costs).toFixed(4)}) |`)
+    out.push(`| ${name} | ${arm.id} | ${runs.filter(r => r.passed).length}/${runs.length} | ${(sum(runs, 'tokens') / runs.length).toFixed(0)} | ${median(runs.map(r => r.seconds)).toFixed(1)} | ${(sum(runs, 'costUsd') / runs.length).toFixed(4)} (${Math.min(...costs).toFixed(4)} to ${Math.max(...costs).toFixed(4)}) |`)
   }
-  out.push('', '| Configuration | Réussites | Coût total USD | Coût par réussite USD, échecs inclus | Écart coût vs natif | Écart durée totale |', '| --- | ---: | ---: | ---: | ---: | ---: |')
+  out.push('', '| Configuration | Passes | Total cost USD | Cost per pass USD, failures included | Cost gap vs native | Total duration gap |', '| --- | ---: | ---: | ---: | ---: | ---: |')
   const native = runsFor('native'), nativeCost = sum(native, 'costUsd'), nativeTime = sum(native, 'seconds')
   for (const arm of c.protocol.arms) {
     const runs = runsFor(arm.id), success = runs.filter(r => r.passed).length, cost = sum(runs, 'costUsd')
-    out.push(`| ${arm.id} | ${success}/${runs.length} | ${cost.toFixed(4)} | ${success ? (cost / success).toFixed(4) : 'aucune réussite'} | ${nativeCost ? ((cost / nativeCost - 1) * 100).toFixed(1) + ' %' : 'non mesurable'} | ${nativeTime ? ((sum(runs, 'seconds') / nativeTime - 1) * 100).toFixed(1) + ' %' : 'non mesurable'} |`)
+    out.push(`| ${arm.id} | ${success}/${runs.length} | ${cost.toFixed(4)} | ${success ? (cost / success).toFixed(4) : 'no pass'} | ${nativeCost ? ((cost / nativeCost - 1) * 100).toFixed(1) + '%' : 'not measurable'} | ${nativeTime ? ((sum(runs, 'seconds') / nativeTime - 1) * 100).toFixed(1) + '%' : 'not measurable'} |`)
   }
-  out.push('', '## Décision selon le critère fixé avant campagne', '')
+  out.push('', '## Decision by the criterion set before the campaign', '')
   for (const arm of c.protocol.arms.filter(a => a.id !== 'native')) {
     const runs = runsFor(arm.id)
     const regression = c.protocol.caseNames.some(name => runsFor(arm.id, name).filter(r => r.passed).length < runsFor('native', name).filter(r => r.passed).length)
     const meets = !c.pilot && runs.every(r => r.passed) && !regression && nativeCost > 0 && sum(runs, 'costUsd') <= nativeCost * 0.8
-    out.push(`- ${arm.id} : objectif « tous les cas réussis, aucune régression par cas, au moins 20 % moins cher » **${meets ? 'atteint sur ce corpus' : 'non démontré'}**.`)
+    out.push(`- ${arm.id}: goal "every case passed, no regression per case, at least 20% cheaper" **${meets ? 'reached on this corpus' : 'not shown'}**.`)
   }
   const sdkArms = c.protocol.arms.filter(a => a.id !== 'native').length
-  const kept = sdkArms === 1 ? 'La configuration SDK reste publiée' : `Les ${sdkArms} configurations SDK restent publiées`
-  out.push('', `Une réussite égale à moindre coût ne démontre pas une meilleure qualité de code. Trois répétitions et des tâches internes courtes ne prouvent pas une supériorité générale. ${kept} ; aucun échec ni coût de revue n’est écarté.`, '')
+  const kept = sdkArms === 1 ? 'The SDK configuration stays published' : `The ${sdkArms} SDK configurations stay published`
+  out.push('', `An equal success at a lower cost does not show better code quality. Three repeats and short internal tasks do not prove a general superiority. ${kept}; no failure nor review cost is set aside.`, '')
   return out.join('\n')
 }
 
