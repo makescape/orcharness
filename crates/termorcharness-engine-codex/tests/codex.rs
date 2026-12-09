@@ -25,7 +25,7 @@ impl Fake {
     fn new(env: &[(&str, &str)]) -> Option<Self> {
         let Some(python) = termorcharness_kernel::find_python() else {
             termorcharness_sandbox::testing::skip(
-                "le faux CLI est un script Python 3, introuvable ici",
+                "the fake CLI is a Python 3 script, not found here",
             );
             return None;
         };
@@ -231,7 +231,7 @@ fn a_linux_login_is_kept_in_the_home_and_read_back_under_the_engine_profile() {
     let uid = std::fs::metadata("/proc/self").unwrap().uid();
     if std::os::unix::net::UnixStream::connect(format!("/run/user/{uid}/bus")).is_err() {
         termorcharness_sandbox::testing::skip(
-            "pas de bus de session ici : le refus du trousseau par le profil n’est pas éprouvé",
+            "no session bus here: the profile's refusal of the keyring is not tested",
         );
         return;
     }
@@ -328,7 +328,7 @@ fn a_refresh_of_a_given_access_token_is_refused_through_the_rpc() {
         .expect("the engine answered the refresh request");
     assert!(answer.get("result").is_none(), "{answer}");
     let message = answer["error"]["message"].as_str().unwrap_or_default();
-    assert!(message.contains("jeton d'accès ChatGPT expiré"), "{answer}");
+    assert!(message.contains("ChatGPT access token expired"), "{answer}");
 }
 
 /// An expired access token is refused before app-server is asked to use it.
@@ -343,7 +343,7 @@ fn an_expired_given_access_token_is_refused_at_start() {
         account_id: "acct-fake".into(),
     });
     let error = fake.config.connect().err().unwrap().to_string();
-    assert!(error.contains("jeton d'accès ChatGPT expiré"), "{error}");
+    assert!(error.contains("ChatGPT access token expired"), "{error}");
     let sent: Vec<Value> = fake
         .log()
         .into_iter()
@@ -417,7 +417,7 @@ fn a_codex_turn_runs_the_tool_in_the_kernel_and_declines_codex_native_approvals(
     let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
     let summary = harness
-        .run_turn(&mut task, "Additionne", &mut engine)
+        .run_turn(&mut task, "Add up", &mut engine)
         .unwrap();
 
     assert_eq!((summary.executed, summary.denied), (1, 0));
@@ -548,10 +548,10 @@ fn a_turn_that_never_ends_is_interrupted_at_the_deadline() {
     let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(1)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
     let error = harness
-        .run_turn(&mut task, "Attends", &mut engine)
+        .run_turn(&mut task, "Wait", &mut engine)
         .err()
         .unwrap();
-    assert!(error.to_string().contains("interrompu"), "{error}");
+    assert!(error.to_string().contains("interrupted"), "{error}");
     fake.received("turn/interrupt");
     let kinds: Vec<String> = harness
         .journal()
@@ -589,10 +589,10 @@ fn an_app_server_that_dies_during_a_turn_reports_its_exit() {
         None
     );
     let error = harness
-        .run_turn(&mut task, "Plante", &mut engine)
+        .run_turn(&mut task, "Crash", &mut engine)
         .err()
         .unwrap();
-    assert!(error.to_string().contains("fin de flux"), "{error}");
+    assert!(error.to_string().contains("end of stream"), "{error}");
     let exit = engine.exited().unwrap();
     assert_eq!(exit.code, Some(3));
     assert!(!exit.cap);
@@ -664,7 +664,7 @@ fn failed_turn(fake: &Fake, task_id: &str) -> (String, Vec<String>) {
     let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
     let error = harness
-        .run_turn(&mut task, "Additionne", &mut engine)
+        .run_turn(&mut task, "Add up", &mut engine)
         .expect_err("the turn must fail")
         .to_string();
     let kinds = harness
@@ -708,7 +708,7 @@ fn a_tool_call_before_the_tool_list_was_checked_is_refused() {
         return;
     };
     let (error, kinds) = failed_turn(&fake, "codex-unverified");
-    assert!(error.contains("vérification des outils"), "{error}");
+    assert!(error.contains("Codex tools were checked"), "{error}");
     assert!(!kinds.iter().any(|k| k == "kernel.exec"), "{kinds:?}");
     let tool = fake
         .log()
@@ -814,7 +814,7 @@ fn the_cli_runs_a_newer_codex_and_refuses_one_replaced_before_its_start() {
     assert!(
         error.contains("0.160.0")
             && error.contains(&format!(
-                "installer la version {}",
+                "install version {}",
                 termorcharness_engine_codex::CODEX_VERSION
             )),
         "{error}"
@@ -962,7 +962,7 @@ fn a_turn_refused_by_a_used_up_window_is_journaled_as_a_quota() {
     let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
     harness
-        .run_turn(&mut task, "Additionne", &mut engine)
+        .run_turn(&mut task, "Add up", &mut engine)
         .expect_err("the turn must fail");
     let failed = harness
         .journal()
@@ -1004,7 +1004,7 @@ fn an_engine_compaction_is_journaled_once_and_shown_in_the_thread() {
     let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
     let summary = harness
-        .run_turn(&mut task, "Additionne", &mut engine)
+        .run_turn(&mut task, "Add up", &mut engine)
         .unwrap();
     assert_eq!((summary.executed, summary.denied), (1, 0));
     let events = harness.journal().events(id, 0, 1000).unwrap();
@@ -1084,9 +1084,12 @@ fn the_tool_call_limit_interrupts_the_codex_turn_and_the_next_message_keeps_the_
     let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
     let error = harness
-        .run_turn(&mut task, "Boucle", &mut engine)
+        .run_turn(&mut task, "Loop", &mut engine)
         .unwrap_err();
-    assert!(error.to_string().contains("limite de 6 appels"), "{error}");
+    assert!(
+        matches!(error, termorcharness_core::HarnessError::StepLimit(6, _)),
+        "{error}"
+    );
 
     let log = fake.log();
     let answers: Vec<Vec<String>> = log
@@ -1140,7 +1143,7 @@ fn the_tool_call_limit_interrupts_the_codex_turn_and_the_next_message_keeps_the_
         .run_turn(&mut task, "Continue", &mut engine)
         .unwrap();
     assert_eq!((summary.turn, summary.executed), (2, 2));
-    assert_eq!(summary.messages, ["2 appels faits."]);
+    assert_eq!(summary.messages, ["2 calls made."]);
     // Same thread: one `thread/start`, two turns on it.
     assert_eq!(sent(&fake, "thread/start").len(), 1);
     let turns = sent(&fake, "turn/start");
@@ -1187,9 +1190,9 @@ fn a_failed_codex_turn_is_not_continued_and_the_next_message_keeps_the_thread() 
     let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
     let error = harness
-        .run_turn(&mut task, "Additionne", &mut engine)
+        .run_turn(&mut task, "Add up", &mut engine)
         .unwrap_err();
-    assert!(error.to_string().contains("tour Codex en échec"), "{error}");
+    assert!(error.to_string().contains("Codex turn failed"), "{error}");
     let kinds: Vec<String> = harness
         .journal()
         .events("codex-failed", 0, 1000)
@@ -1204,7 +1207,7 @@ fn a_failed_codex_turn_is_not_continued_and_the_next_message_keeps_the_thread() 
     assert_eq!(sent(&fake, "turn/start").len(), 1);
 
     let summary = harness
-        .run_turn(&mut task, "Additionne encore", &mut engine)
+        .run_turn(&mut task, "Add up again", &mut engine)
         .unwrap();
     assert_eq!((summary.turn, summary.executed), (2, 1));
     assert_eq!(sent(&fake, "thread/start").len(), 1);
@@ -1215,7 +1218,7 @@ fn a_failed_codex_turn_is_not_continued_and_the_next_message_keeps_the_thread() 
 fn stop_after(control: termorcharness_core::harness::TurnControl, after: Duration) {
     std::thread::spawn(move || {
         std::thread::sleep(after);
-        control.stop("le système d’orchestration a été révoqué");
+        control.stop("the orchestration system was revoked");
     });
 }
 
@@ -1244,7 +1247,7 @@ fn a_stop_reaches_a_silent_codex_turn_and_a_confirmed_thread_takes_the_next_mess
     stop_after(task.turn_control(), Duration::from_millis(300));
     let started = std::time::Instant::now();
     let error = harness
-        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .run_turn(&mut task, "Think", &mut engine)
         .unwrap_err();
     assert!(
         // The stop at 300 ms, seen within `STOP_POLL`, then a cleanup the fake answers.
@@ -1330,7 +1333,7 @@ fn a_codex_turn_that_keeps_producing_past_the_turn_timeout_is_not_cut() {
         return;
     };
     let started = std::time::Instant::now();
-    engine.start_turn("Écris longtemps").unwrap();
+    engine.start_turn("Write for a long time").unwrap();
     let (end, said, elapsed) = until_the_end(&mut engine, started);
     assert_eq!(end, Ok(()), "after {elapsed:?}; fake log: {:?}", fake.log());
     assert_eq!(said, ["Answer after a long stream."]);
@@ -1348,11 +1351,11 @@ fn a_silent_codex_turn_is_cut_at_the_turn_timeout_as_before() {
         return;
     };
     let started = std::time::Instant::now();
-    engine.start_turn("Attends").unwrap();
+    engine.start_turn("Wait").unwrap();
     let (end, _, elapsed) = until_the_end(&mut engine, started);
     assert_eq!(
         end,
-        Err("tour Codex de plus de 1 s : interrompu".to_owned())
+        Err("Codex turn longer than 1 s: interrupted".to_owned())
     );
     assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
     assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
@@ -1371,11 +1374,11 @@ fn codex_notifications_that_are_not_the_model_producing_do_not_extend_the_turn()
         return;
     };
     let started = std::time::Instant::now();
-    engine.start_turn("Attends").unwrap();
+    engine.start_turn("Wait").unwrap();
     let (end, _, elapsed) = until_the_end(&mut engine, started);
     assert_eq!(
         end,
-        Err("tour Codex de plus de 1 s : interrompu".to_owned())
+        Err("Codex turn longer than 1 s: interrupted".to_owned())
     );
     // Counted, the noise would have kept it until 4 s + 1 s.
     assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
@@ -1391,11 +1394,11 @@ fn a_codex_turn_that_falls_silent_is_cut_the_activity_window_after_its_last_delt
         return;
     };
     let started = std::time::Instant::now();
-    engine.start_turn("Écris puis tais-toi").unwrap();
+    engine.start_turn("Write, then go quiet").unwrap();
     let (end, _, elapsed) = until_the_end(&mut engine, started);
     assert_eq!(
         end,
-        Err("tour Codex de plus de 1 s : interrompu".to_owned())
+        Err("Codex turn longer than 1 s: interrupted".to_owned())
     );
     // The last delta near 2 s, then the 1 s window.
     assert!(elapsed >= Duration::from_millis(2800), "{elapsed:?}");
@@ -1419,7 +1422,7 @@ fn stop_after_marker(
             std::thread::sleep(Duration::from_millis(20));
         }
         std::thread::sleep(Duration::from_secs(1));
-        control.stop("la session a été fermée");
+        control.stop("the session was closed");
         std::time::Instant::now()
     })
 }
@@ -1445,7 +1448,7 @@ fn a_stop_is_seen_within_a_second_in_a_codex_turn_its_activity_extends() {
         task.turn_control(),
     );
     let error = harness
-        .run_turn(&mut task, "Écris puis tais-toi", &mut engine)
+        .run_turn(&mut task, "Write, then go quiet", &mut engine)
         .unwrap_err();
     let after = stopper.join().unwrap().elapsed();
     assert!(
@@ -1466,11 +1469,11 @@ fn a_codex_turn_that_never_stops_producing_is_cut_at_four_turn_timeouts() {
         return;
     };
     let started = std::time::Instant::now();
-    engine.start_turn("Écris sans fin").unwrap();
+    engine.start_turn("Write without end").unwrap();
     let (end, _, elapsed) = until_the_end(&mut engine, started);
     assert_eq!(
         end,
-        Err("tour Codex de plus de 1 s : interrompu".to_owned())
+        Err("Codex turn longer than 1 s: interrupted".to_owned())
     );
     assert!(elapsed >= Duration::from_millis(3900), "{elapsed:?}");
     assert!(elapsed < Duration::from_millis(5500), "{elapsed:?}");
@@ -1505,12 +1508,12 @@ fn after_a_user_stop_the_same_task_runs_the_next_message_in_the_kept_thread() {
         let control = control.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
-            assert!(control.stop_admitted("arrêté par l’utilisateur"));
+            assert!(control.stop_admitted("stopped by the user"));
         })
     };
     let started = std::time::Instant::now();
     let error = harness
-        .run_turn(&mut task, "Réfléchis", &mut engine)
+        .run_turn(&mut task, "Think", &mut engine)
         .unwrap_err();
     stopper.join().unwrap();
     assert!(
@@ -1519,7 +1522,7 @@ fn after_a_user_stop_the_same_task_runs_the_next_message_in_the_kept_thread() {
         started.elapsed()
     );
     assert!(
-        matches!(&error, termorcharness_core::HarnessError::Stopped(r) if r == "arrêté par l’utilisateur"),
+        matches!(&error, termorcharness_core::HarnessError::Stopped(r) if r == "stopped by the user"),
         "{error}"
     );
     drop(admitted);
@@ -1570,7 +1573,7 @@ fn a_call_pending_at_a_confirmed_interrupt_is_answered_as_aborted() {
             other => panic!("unexpected step: {other:?}"),
         }
     }
-    engine.stop_with_usage("arrêté par l’utilisateur");
+    engine.stop_with_usage("stopped by the user");
     // The fake logs the answer once it reads it: wait for that line, a bounded time.
     let answer = (0..100)
         .find_map(|_| {
@@ -1632,7 +1635,7 @@ fn a_quota_window_crossing_a_warning_threshold_is_journaled_once() {
     let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
     harness
-        .run_turn(&mut task, "Travaille", &mut engine)
+        .run_turn(&mut task, "Work", &mut engine)
         .unwrap();
     let warnings: Vec<Value> = harness
         .journal()
@@ -1694,14 +1697,14 @@ fn a_user_image_reaches_turn_start_and_the_journal_keeps_only_its_hash() {
     let image = ToolImage::from_data_url(&url, "capture.png").unwrap();
     engine.attach_images(vec![image.clone()]).unwrap();
     harness
-        .run_turn(&mut task, "Regarde la capture", &mut engine)
+        .run_turn(&mut task, "Look at the capture", &mut engine)
         .unwrap();
 
     let input = &fake.received("turn/start")["params"]["input"];
     assert_eq!(
         input,
         &serde_json::json!([
-            { "type": "text", "text": "Regarde la capture" },
+            { "type": "text", "text": "Look at the capture" },
             { "type": "image", "url": url },
         ])
     );
@@ -1721,7 +1724,7 @@ fn a_user_image_reaches_turn_start_and_the_journal_keeps_only_its_hash() {
         .all(|e| !e.payload.to_string().contains(&data)));
 
     // Taken by that turn: the next one goes without it.
-    harness.run_turn(&mut task, "Encore", &mut engine).unwrap();
+    harness.run_turn(&mut task, "Again", &mut engine).unwrap();
     let turns = sent(&fake, "turn/start");
     assert_eq!(turns[1]["params"]["input"].as_array().unwrap().len(), 1);
 }

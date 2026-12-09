@@ -3,7 +3,7 @@
 use termorcharness_engine_codex::{auth, CodexConfig, EngineSandbox};
 
 #[test]
-#[ignore = "lit le compte ChatGPT du CLI"]
+#[ignore = "reads the ChatGPT account of the CLI"]
 fn a_sandboxed_app_server_uses_the_login_of_the_cli_without_keeping_it() {
     let root = termorcharness_platform::default_data_dir();
     std::fs::create_dir_all(&root).unwrap();

@@ -1120,7 +1120,7 @@ mod tests {
         let error = parse(&["run", "--codex-login-file", path.to_str().unwrap()])
             .err()
             .unwrap();
-        assert!(error.contains("jeton d'accès ChatGPT expiré"), "{error}");
+        assert!(error.contains("ChatGPT access token expired"), "{error}");
     }
 
     /// The engine (`claude()`) and the bench's record (`claude_refusal_fallback()`) read the

@@ -37,23 +37,23 @@ const CREATE_ATTEMPTS: usize = 16;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AccountError {
-    #[error("identifiant de compte ChatGPT invalide : {0:?}")]
+    #[error("invalid ChatGPT account id: {0:?}")]
     InvalidId(String),
-    #[error("nom de compte invalide : 1 à {MAX_LABEL} caractères, sans retour à la ligne")]
+    #[error("invalid account name: 1 to {MAX_LABEL} characters, no line break")]
     InvalidLabel,
-    #[error("le compte ChatGPT « {0} » n’existe pas sur cette machine : choisis un autre compte dans le sélecteur de modèle")]
+    #[error("ChatGPT account \"{0}\" does not exist on this machine: pick another account in the model picker")]
     Unknown(String),
-    #[error("le compte ChatGPT principal ne se retire pas : il peut seulement se déconnecter")]
+    #[error("the main ChatGPT account cannot be removed: it can only sign out")]
     DefaultIsPermanent,
-    #[error("le compte du CLI appartient à Codex : termorcharness ne le renomme, ne le connecte, ne le déconnecte ni ne le retire (`codex logout` dans un terminal)")]
+    #[error("the CLI account belongs to Codex: termorcharness does not rename, sign in, sign out or remove it (`codex logout` in a terminal)")]
     Borrowed,
-    #[error("le login du CLI Codex est introuvable (`codex login` dans un terminal, avec un stockage en fichier) : choisis un autre compte dans le sélecteur de modèle")]
+    #[error("the Codex CLI login is not found (`codex login` in a terminal, with file storage): pick another account in the model picker")]
     CliSignedOut,
     #[error(
-        "compte ChatGPT « {id} » : déconnexion impossible ({source}) ; le compte n’est pas retiré"
+        "ChatGPT account \"{id}\": cannot sign out ({source}); the account is not removed"
     )]
     Logout { id: String, source: ClientError },
-    #[error("compte ChatGPT : {0}")]
+    #[error("ChatGPT account: {0}")]
     Io(#[from] std::io::Error),
 }
 
@@ -141,9 +141,9 @@ fn read_meta(dir: &Path) -> Result<Option<Meta>, String> {
     match std::fs::read_to_string(dir.join(META_FILE)) {
         Ok(text) => serde_json::from_str(&text)
             .map(Some)
-            .map_err(|e| format!("{META_FILE} illisible ({e})")),
+            .map_err(|e| format!("{META_FILE} unreadable ({e})")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{META_FILE} illisible ({e})")),
+        Err(e) => Err(format!("{META_FILE} unreadable ({e})")),
     }
 }
 
@@ -302,7 +302,7 @@ pub fn create(data_dir: &Path, name: &str) -> Result<Account, AccountError> {
         return Ok(entry(&id, &dir));
     }
     Err(AccountError::Io(std::io::Error::other(
-        "aucun identifiant libre pour le nouveau compte",
+        "no free id for the new account",
     )))
 }
 
@@ -351,7 +351,7 @@ pub fn remove(config: &CodexConfig, data_dir: &Path, id: &str) -> Result<(), Acc
     let dir = account_dir(data_dir, id);
     if config.codex_home != dir || config.cli_home.is_some() {
         return Err(AccountError::Io(std::io::Error::other(
-            "configuration de Codex sur un autre dossier que le compte retiré",
+            "Codex configuration on a folder other than the removed account's",
         )));
     }
     let logout = config
@@ -448,10 +448,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path();
         assert_eq!(list(data).unwrap().len(), 1);
-        let work = create(data, "  Travail (Team)  ").unwrap();
-        assert!(work.id.starts_with("travail-team-"), "{}", work.id);
+        let work = create(data, "  Work (Team)  ").unwrap();
+        assert!(work.id.starts_with("work-team-"), "{}", work.id);
         assert!(account_dir(data, &work.id).is_dir());
-        let twin = create(data, "Travail (Team)").unwrap();
+        let twin = create(data, "Work (Team)").unwrap();
         assert_ne!(work.id, twin.id);
         // Never named like a reserved account.
         assert!(create(data, "cli").unwrap().id.starts_with("compte-"));
@@ -473,9 +473,9 @@ mod tests {
     #[test]
     fn a_removed_account_is_refused_never_replaced() {
         let dir = tempfile::tempdir().unwrap();
-        let error = require(dir.path(), "travail-1").unwrap_err().to_string();
+        let error = require(dir.path(), "work-1").unwrap_err().to_string();
         assert!(
-            error.contains("travail-1") && error.contains("autre compte"),
+            error.contains("work-1") && error.contains("another account"),
             "{error}"
         );
         assert!(require(dir.path(), DEFAULT_ACCOUNT).is_ok());
