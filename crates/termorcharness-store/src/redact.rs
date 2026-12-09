@@ -6,15 +6,33 @@ use std::ops::Range;
 pub const REDACTED: &str = "[secret expurgé]";
 
 /// (prefix, minimum length of the token body after the prefix)
+///
+/// The formats `termorcharness-mcp` masks (`TOKEN_PREFIXES`), with a body long enough that
+/// a word of code (`hf_model`, `npm_config_cache`) is not one. Left out, as words of free
+/// text would match them: `eyJ` (any base64 JSON), `ASIA` (`ASIA_PACIFIC_...`), and the bare
+/// `sk_` and `rk_` (`desk_...`); Stripe's live keys are here by their full prefix.
 const PREFIXES: &[(&str, usize)] = &[
     ("sk-ant-", 16),
     ("sk-proj-", 16),
     ("sk-", 32),
+    ("sk_live_", 24),
+    ("rk_live_", 24),
     ("ghp_", 30),
     ("gho_", 30),
+    ("ghu_", 30),
+    ("ghs_", 30),
+    ("ghr_", 30),
     ("github_pat_", 30),
+    ("glpat-", 20),
     ("xoxb-", 20),
+    ("xoxp-", 20),
+    ("xoxa-", 20),
+    ("xapp-", 20),
     ("AKIA", 16),
+    ("AIza", 35),
+    ("ya29.", 30),
+    ("npm_", 36),
+    ("hf_", 34),
     ("Bearer ", 20),
 ];
 
@@ -276,6 +294,37 @@ mod tests {
         assert!(!out.contains("ghp_abc"));
         assert!(out.contains("sk-learn"));
         assert!(out.starts_with("clé [secret expurgé] fin"));
+    }
+
+    /// The formats `termorcharness-mcp` masks in a server's command or URL are masked in a
+    /// cell's output and the journal too. Built at run time: no literal token in the source.
+    #[test]
+    fn token_formats_of_the_mcp_masking_are_redacted() {
+        let body = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+        let formats = [
+            ("ghs_", 36),
+            ("ghu_", 36),
+            ("ghr_", 36),
+            ("glpat-", 20),
+            ("xoxp-", 24),
+            ("xoxa-", 24),
+            ("xapp-", 24),
+            ("AIza", 35),
+            ("ya29.", 36),
+            ("npm_", 36),
+            ("hf_", 34),
+            ("sk_live_", 24),
+            ("rk_live_", 24),
+        ];
+        for (prefix, len) in formats {
+            let token = format!("{prefix}{}", &body[..len]);
+            let out = redact(&format!("remote https://x:{token}@host fin"));
+            assert!(!out.contains(&body[..len]), "{prefix}: {out}");
+            assert!(out.contains(REDACTED), "{prefix}: {out}");
+        }
+        // Words of code that only start like one stay.
+        let code = "self.hf_model, npm_config_cache, ASIA_PACIFIC_REGION_ENDPOINT, desk_live_view";
+        assert_eq!(redact(code), code);
     }
 
     #[test]
