@@ -49,7 +49,7 @@ fn a_cell_over_the_memory_cap_fails_with_its_reason_and_the_kernel_goes_on() {
     };
     let start = kernel.ensure_started().unwrap().unwrap();
     assert_eq!(start.limits.memory_bytes, Some(256 * MIB));
-    eprintln!("plafonds tenus : {:?}", start.limits);
+    eprintln!("caps held: {:?}", start.limits);
     let held_by = start.limits.held_by.expect("caps held");
     let expected: &[&str] = if cfg!(windows) {
         &["job"]
@@ -68,7 +68,7 @@ fn a_cell_over_the_memory_cap_fails_with_its_reason_and_the_kernel_goes_on() {
         let over = kernel.exec(GREEDY, &mut Quiet).unwrap();
         assert_eq!(over.status, Outcome::MemoryLimit, "round {round}: {over:?}");
         eprintln!(
-            "plafond mémoire, passage {round} : {:?} en {:?}",
+            "memory cap, pass {round}: {:?} in {:?}",
             over.limit,
             started.elapsed()
         );
@@ -227,7 +227,7 @@ fn an_ordinary_cell_passes_under_the_default_caps() {
     let outcome = kernel.exec(code, &mut Quiet).unwrap();
     assert_eq!(outcome.status, Outcome::Ok, "{outcome:?}");
     assert!(outcome.limit.is_none());
-    eprintln!("cellule ordinaire sous les plafonds par défaut : {outcome:?}");
+    eprintln!("ordinary cell under the default caps: {outcome:?}");
 }
 
 /// Through the harness: the caps are journaled when the task is created and

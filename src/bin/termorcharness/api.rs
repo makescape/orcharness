@@ -6,7 +6,7 @@ pub fn serve(options: &Options) -> Result<bool, String> {
     let socket = options.socket();
     termorcharness_api::serve_blocking(&options.data_dir(), Some(&socket), |path| {
         eprintln!(
-            "API en lecture seule sur {} · ex. curl --unix-socket {} http://termorcharness/v1/tasks · Ctrl-C pour arrêter",
+            "Read-only API on {} · e.g. curl --unix-socket {} http://termorcharness/v1/tasks · Ctrl-C to stop",
             path.display(),
             path.display()
         )
@@ -17,13 +17,11 @@ pub fn serve(options: &Options) -> Result<bool, String> {
 
 pub fn get(options: &Options, target: &str) -> Result<bool, String> {
     if !target.starts_with('/') {
-        return Err(format!(
-            "api get : un chemin qui commence par /, pas {target}"
-        ));
+        return Err(format!("api get: a path that starts with /, not {target}"));
     }
     let response = termorcharness_api::get_blocking(&options.socket(), target).map_err(|e| {
         format!(
-            "{e} (l'API tourne-t-elle ? `termorcharness api serve`, socket {})",
+            "{e} (is the API running? `termorcharness api serve`, socket {})",
             options.socket().display()
         )
     })?;
@@ -45,7 +43,7 @@ pub fn follow(options: &Options) -> Result<(), String> {
         "{}",
         paint(
             DIM,
-            &format!("suivi après l'événement {after} · Ctrl-C pour arrêter")
+            &format!("following after event {after} · Ctrl-C to stop")
         )
     );
     loop {

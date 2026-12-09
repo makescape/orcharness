@@ -20,7 +20,7 @@ fn deleting_an_unknown_task_is_an_error() {
     let result = delete(dir.path(), "unknown");
     assert!(!result.status.success());
     let error = String::from_utf8_lossy(&result.stderr);
-    assert!(error.contains("unknown est absente du journal"), "{error}");
+    assert!(error.contains("unknown is not in the journal"), "{error}");
 }
 
 #[test]
@@ -87,12 +87,9 @@ fn task_delete_refuses_an_open_turn_and_removes_a_finished_task() {
         String::from_utf8_lossy(&deleted.stderr)
     );
     let receipt = String::from_utf8_lossy(&deleted.stdout);
+    assert!(receipt.contains("Task run-cli-delete deleted"), "{receipt}");
     assert!(
-        receipt.contains("Tâche run-cli-delete supprimée"),
-        "{receipt}"
-    );
-    assert!(
-        receipt.contains("checkpoints, transcription et journal"),
+        receipt.contains("checkpoints, transcript and journal"),
         "{receipt}"
     );
     assert!(!worktree.exists() && !scratch.exists() && !transcript.exists());

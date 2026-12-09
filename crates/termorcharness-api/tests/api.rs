@@ -30,7 +30,7 @@ fn data() -> tempfile::TempDir {
             (
                 Some(1),
                 "turn.started",
-                json!({ "consigne": "Calcule les ventes", "engine": "termorcharness" }),
+                json!({ "consigne": "Compute the sales", "engine": "termorcharness" }),
             ),
             (
                 Some(1),

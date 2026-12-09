@@ -16,7 +16,7 @@ pub(crate) fn python() -> Option<PathBuf> {
     testing::backend_or_skip()?;
     let found = kernel::find_python();
     if found.is_none() {
-        testing::skip("le kernel exige Python 3, introuvable ici");
+        testing::skip("the kernel needs Python 3, not found here");
     }
     found
 }

@@ -19,7 +19,7 @@ pub fn delete(options: &Options, task: &str) -> Result<(), String> {
     let created = events
         .iter()
         .find(|event| event.kind == "task.created")
-        .ok_or_else(|| format!("La tâche {task} est absente du journal."))?;
+        .ok_or_else(|| format!("Task {task} is not in the journal."))?;
     if let Some(turn) = termorcharness::harness::unfinished_turn(&events) {
         return Err(termorcharness::harness::HarnessError::TurnRunning(turn).to_string());
     }
@@ -29,7 +29,7 @@ pub fn delete(options: &Options, task: &str) -> Result<(), String> {
     } else {
         "worktree, "
     };
-    println!("Tâche {task} supprimée avec ses données ({worktree}fichiers temporaires, checkpoints, transcription et journal).");
+    println!("Task {task} deleted with its data ({worktree}temporary files, checkpoints, transcript and journal).");
     Ok(())
 }
 
@@ -40,12 +40,12 @@ pub fn restore(options: &Options, task: &str, checkpoint: &str) -> Result<(), St
         .restore_task(task, checkpoint)
         .map_err(|e| e.to_string())?;
     let target = match restored.turn {
-        Some(0) => "au départ de la tâche".to_owned(),
-        Some(n) => format!("au checkpoint du tour {n}"),
-        None => format!("au checkpoint {}", restored.target),
+        Some(0) => "to the task's start".to_owned(),
+        Some(n) => format!("to the checkpoint of turn {n}"),
+        None => format!("to checkpoint {}", restored.target),
     };
     println!(
-        "{task} est revenue {target} : {} fichier(s) réécrit(s) ou retiré(s).",
+        "{task} went back {target}: {} file(s) rewritten or removed.",
         restored.files.len()
     );
     println!(
@@ -53,7 +53,7 @@ pub fn restore(options: &Options, task: &str, checkpoint: &str) -> Result<(), St
         paint(
             DIM,
             &format!(
-                "Pour annuler : termorcharness task restore {task} {}",
+                "To undo: termorcharness task restore {task} {}",
                 restored.backup
             )
         )
@@ -70,8 +70,8 @@ pub fn rebase(options: &Options, task: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let short = |commit: &str| commit.get(..12).unwrap_or(commit).to_owned();
     println!(
-        "{task} part maintenant du commit {} du projet (avant : {}) : {} fichier(s) réécrit(s) \
-         ou retiré(s), {} changement(s) à appliquer.",
+        "{task} now starts from the project's commit {} (before: {}): {} file(s) rewritten \
+         or removed, {} change(s) to apply.",
         short(&rebased.new_base),
         short(&rebased.old_base),
         rebased.files.len(),
@@ -79,14 +79,14 @@ pub fn rebase(options: &Options, task: &str) -> Result<(), String> {
     );
     if !rebased.conflicts.is_empty() {
         println!(
-            "Conflits posés dans le dossier de la tâche, à résoudre par un tour avant d'appliquer : {}",
+            "Conflicts written in the task's folder, for a turn to resolve before applying: {}",
             rebased.conflicts.join(", ")
         );
     }
     if !rebased.project_dirty.is_empty() {
         println!(
-            "Le projet a des changements non commités ({} fichier(s)) : « Appliquer » refusera ceux \
-             qu'il touche.",
+            "The project has uncommitted changes ({} file(s)): \"Apply\" will refuse those \
+             it touches.",
             rebased.project_dirty.len()
         );
     }
@@ -95,7 +95,7 @@ pub fn rebase(options: &Options, task: &str) -> Result<(), String> {
         paint(
             DIM,
             &format!(
-                "Pour annuler : termorcharness task restore {task} {}",
+                "To undo: termorcharness task restore {task} {}",
                 rebased.backup
             )
         )
@@ -113,7 +113,7 @@ pub fn fork(options: &Options, source: &str, checkpoint: &str) -> Result<(), Str
         .map_err(|e| e.to_string())?;
     let path = task.worktree.path.clone();
     harness.close_task(task).map_err(|e| e.to_string())?;
-    println!("Tâche {id}, partie de {source} : {}", path.display());
+    println!("Task {id}, started from {source}: {}", path.display());
     warn_transcripts(&harness);
     Ok(())
 }
@@ -128,8 +128,8 @@ pub fn publish(options: &Options, task: &str) -> Result<(), String> {
             "{}",
             paint(
                 BOLD,
-                "--allow-tainted : si la tâche est contaminée, elle est publiée quand même et le \
-                 journal le garde. Les fichiers et valeurs secrets restent refusés."
+                "--allow-tainted: if the task is tainted, it is published anyway and the \
+                 journal keeps it. Secret files and values stay refused."
             )
         );
     }
@@ -143,22 +143,22 @@ pub fn publish(options: &Options, task: &str) -> Result<(), String> {
         .publish_changes(task, &request)
         .map_err(|e| e.to_string())?;
     println!(
-        "{task} publiée : branche {} sur {} (commit {}, {} fichier(s)).",
+        "{task} published: branch {} on {} (commit {}, {} file(s)).",
         published.branch,
         published.remote,
         &published.commit[..published.commit.len().min(12)],
         published.files.len()
     );
     match &published.pull_request {
-        Some(PullRequest::Draft { url }) => println!("Pull request en brouillon : {url}"),
-        Some(PullRequest::Compare { url }) => println!("Ouvre la pull request : {url}"),
-        None => println!("Hébergeur inconnu : ouvre la pull request depuis sa page."),
+        Some(PullRequest::Draft { url }) => println!("Draft pull request: {url}"),
+        Some(PullRequest::Compare { url }) => println!("Open the pull request: {url}"),
+        None => println!("Unknown host: open the pull request from its page."),
     }
     let scan = &published.secret_scan;
     if scan.already_published_count > 0 {
         println!(
-            "{} fichier(s) modifié(s) portaient déjà une valeur secrète connue à leur départ, déjà sur \
-             origin ({}{}) : publiés, rien de nouveau n’y est lisible.",
+            "{} modified file(s) already held a known secret value at their start, already on \
+             origin ({}{}): published, nothing new is readable in them.",
             scan.already_published_count,
             scan.already_published
                 .iter()
@@ -167,17 +167,17 @@ pub fn publish(options: &Options, task: &str) -> Result<(), String> {
                 .collect::<Vec<_>>()
                 .join(", "),
             if scan.already_published_count > 10 {
-                ", …"
+                ", ..."
             } else {
                 ""
             }
         );
     }
     if scan.unscanned_count > 0 || scan.walk_cut {
-        let mut said = String::from("Recherche de valeurs secrètes incomplète : ");
+        let mut said = String::from("Search for secret values incomplete: ");
         if scan.unscanned_count > 0 {
             said.push_str(&format!(
-                "{} fichier(s) non lus en entier ({}{}). ",
+                "{} file(s) not read whole ({}{}). ",
                 scan.unscanned_count,
                 scan.unscanned
                     .iter()
@@ -186,27 +186,27 @@ pub fn publish(options: &Options, task: &str) -> Result<(), String> {
                     .collect::<Vec<_>>()
                     .join(", "),
                 if scan.unscanned_count > 10 {
-                    ", …"
+                    ", ..."
                 } else {
                     ""
                 }
             ));
         }
         if scan.walk_cut {
-            said.push_str(
-                "Des fichiers secrets trop profonds ou trop nombreux n’ont pas été lus. ",
-            );
+            said.push_str("Secret files too deep or too many were not read. ");
         }
-        said.push_str("Relis ces fichiers avant de fusionner.");
+        said.push_str("Read these files again before merging.");
         println!("{}", paint(BOLD, &said));
     }
     if published.allowed_tainted {
-        println!("Tâche contaminée publiée sur ta décision (--allow-tainted), notée au journal.");
+        println!(
+            "Tainted task published on your decision (--allow-tainted), noted in the journal."
+        );
     }
     if let Some(error) = &published.pull_request_error {
         println!(
             "{}",
-            paint(DIM, &format!("gh n’a pas ouvert de brouillon : {error}"))
+            paint(DIM, &format!("gh did not open a draft: {error}"))
         );
     }
     Ok(())

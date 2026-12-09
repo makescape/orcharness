@@ -277,7 +277,7 @@ impl Engine for Held {
 fn until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !done() {
-        assert!(Instant::now() < deadline, "attendu en vain : {what}");
+        assert!(Instant::now() < deadline, "waited in vain: {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -308,7 +308,7 @@ fn a_turn_without_a_free_place_waits_in_line_instead_of_starting() {
 
     let (release, held) = mpsc::channel();
     let a = run(&harness, first, Held(held));
-    until("a tient la place", || {
+    until("a holds the place", || {
         harness
             .engine_places()
             .iter()

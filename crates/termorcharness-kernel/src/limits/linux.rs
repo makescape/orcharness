@@ -23,7 +23,7 @@ pub(crate) struct Cgroup {
 impl Cgroup {
     /// Beside the caller's own cgroup, in the parent that must be the user's
     /// (delegated) and distribute the memory controller. The reason otherwise,
-    /// in the journal's language.
+    /// in English.
     pub(crate) fn create(memory: Option<u64>) -> Result<Self, String> {
         let root = Path::new(ROOT);
         if !root.join("cgroup.controllers").is_file() {

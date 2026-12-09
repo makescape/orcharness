@@ -102,14 +102,14 @@ fn all_consignes(given: &[String], files: &[std::path::PathBuf]) -> Result<Vec<S
         // A FIFO or a device would block here, before any turn timeout applies.
         if !std::fs::metadata(file).is_ok_and(|m| m.is_file()) {
             return Err(format!(
-                "--consigne-file {} : fichier ordinaire attendu",
+                "--consigne-file {}: regular file expected",
                 file.display()
             ));
         }
         let text = std::fs::read_to_string(file)
-            .map_err(|e| format!("--consigne-file {} : {e}", file.display()))?;
+            .map_err(|e| format!("--consigne-file {}: {e}", file.display()))?;
         if text.trim().is_empty() {
-            return Err(format!("--consigne-file {} : fichier vide", file.display()));
+            return Err(format!("--consigne-file {}: empty file", file.display()));
         }
         consignes.push(text);
     }
@@ -119,12 +119,12 @@ fn all_consignes(given: &[String], files: &[std::path::PathBuf]) -> Result<Vec<S
 /// `run --goal`: 0 reached, 3 stopped by a guard or a limit, 1 otherwise.
 pub fn goal_exit(status: GoalStatus) -> std::process::ExitCode {
     let (code, text) = match status {
-        GoalStatus::Completed => (0, "objectif atteint"),
-        GoalStatus::Blocked => (3, "objectif bloqué"),
-        GoalStatus::BudgetLimited => (3, "limite de l'objectif atteinte"),
-        GoalStatus::Error => (1, "objectif en erreur"),
-        GoalStatus::Paused => (1, "objectif en pause"),
-        GoalStatus::Active | GoalStatus::Cleared => (1, "objectif inachevé"),
+        GoalStatus::Completed => (0, "goal reached"),
+        GoalStatus::Blocked => (3, "goal blocked"),
+        GoalStatus::BudgetLimited => (3, "goal limit reached"),
+        GoalStatus::Error => (1, "goal in error"),
+        GoalStatus::Paused => (1, "goal paused"),
+        GoalStatus::Active | GoalStatus::Cleared => (1, "goal unfinished"),
     };
     println!("{}", paint(if code == 0 { DIM } else { AMBER }, text));
     std::process::ExitCode::from(code)
@@ -167,7 +167,7 @@ fn goal_loop(
                         .goal_turn_unstarted(task, &error.to_string())
                         .map_err(|e| e.to_string())?;
                     if !paused {
-                        eprintln!("{} {error}", paint(AMBER, "tour en échec :"));
+                        eprintln!("{} {error}", paint(AMBER, "turn failed:"));
                     }
                 }
             }
@@ -184,9 +184,9 @@ fn goal_loop(
     let goal = harness
         .goal(&task.id)
         .map_err(|e| e.to_string())?
-        .ok_or("objectif introuvable")?;
+        .ok_or("goal not found")?;
     if let Some(reason) = &goal.reason {
-        println!("{}", paint(DIM, &format!("objectif : {reason}")));
+        println!("{}", paint(DIM, &format!("goal: {reason}")));
     }
     Ok(goal.status)
 }
@@ -199,7 +199,9 @@ pub fn run(
 ) -> Result<Option<GoalStatus>, String> {
     let consignes = all_consignes(consignes, &options.consigne_files)?;
     if consignes.is_empty() {
-        return Err("run <dépôt> <consigne>… : au moins une consigne (ou --consigne-file)".into());
+        return Err(
+            "run <repo> <instruction>...: at least one instruction (or --consigne-file)".into(),
+        );
     }
     // Sandbox, then account: nothing starts and no worktree is left behind.
     require_sandbox()?;
@@ -244,7 +246,7 @@ pub fn run(
     outcome.and(finished).and(closed)?;
     warn_transcripts(&harness);
     if !options.in_place {
-        println!("\nWorktree gardé : {}", path.display());
+        println!("\nWorktree kept: {}", path.display());
     }
     Ok(goal)
 }
@@ -290,7 +292,7 @@ fn background(
                         "{}",
                         paint(
                             AMBER,
-                            "attente des commandes en arrière-plan écoulée : elles sont arrêtées"
+                            "wait for the background commands over: they are stopped"
                         )
                     );
                 }
@@ -313,7 +315,7 @@ fn background(
 
 pub const DEMO: &[&str] = &[
     "import platform, subprocess\nprint('Python', platform.python_version())\nfiles = subprocess.run(['git', 'ls-files'], capture_output=True, text=True).stdout.split()\nlen(files)",
-    "termorcharness.write_file('TERMORCHARNESS.md', f'# Rapport harness\\n\\n{len(files)} fichiers suivis.\\n')",
+    "termorcharness.write_file('TERMORCHARNESS.md', f'# Harness report\\n\\n{len(files)} tracked files.\\n')",
 ];
 
 pub fn demo(options: &Options, repo: &str, cells: &[String]) -> Result<(), String> {
@@ -327,7 +329,7 @@ pub fn demo(options: &Options, repo: &str, cells: &[String]) -> Result<(), Strin
     harness
         .run_turn(
             &mut task,
-            "Démo harness",
+            "Harness demo",
             &mut ScriptedEngine::from_cells(&cells),
         )
         .map_err(|e| e.to_string())?;
@@ -340,7 +342,7 @@ pub fn demo(options: &Options, repo: &str, cells: &[String]) -> Result<(), Strin
 pub fn warn_transcripts(harness: &Harness) {
     if let Some(error) = harness.transcripts().last_error() {
         eprintln!(
-            "{} transcription non écrite ({error}) : le journal est complet, `journal rebuild` la refait",
+            "{} transcript not written ({error}): the journal is complete, `journal rebuild` writes it again",
             paint(AMBER, "!")
         );
     }
@@ -538,9 +540,9 @@ mod tests {
         let blank = dir.path().join("blank.md");
         std::fs::write(&blank, " \n\t\n").unwrap();
         let empty = all_consignes(&["kept".into()], &[blank]).unwrap_err();
-        assert!(empty.contains("fichier vide"), "{empty}");
+        assert!(empty.contains("empty file"), "{empty}");
         // A directory, like a FIFO, is refused before any read can block.
         let folder = all_consignes(&[], &[dir.path().to_path_buf()]).unwrap_err();
-        assert!(folder.contains("fichier ordinaire attendu"), "{folder}");
+        assert!(folder.contains("regular file expected"), "{folder}");
     }
 }

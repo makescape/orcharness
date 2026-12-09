@@ -16,7 +16,7 @@ use termorcharness::{Harness, HarnessConfig, NullSink};
 fn python() -> Option<PathBuf> {
     let found = kernel::find_python();
     if found.is_none() {
-        eprintln!("ignoré : aucun Python 3 trouvé");
+        eprintln!("skipped: no Python 3 found");
     }
     found
 }
@@ -217,10 +217,7 @@ fn a_kernel_is_alive_from_its_first_start_until_it_dies_even_between_two_cells()
     let env = fixture(python);
     let mut kernel = KernelSupervisor::new(env.config.clone());
     let probe = kernel.interrupter();
-    assert!(
-        !probe.kernel_alive(),
-        "aucun process avant la première cellule"
-    );
+    assert!(!probe.kernel_alive(), "no process before the first cell");
     kernel.ensure_started().unwrap().unwrap();
     assert!(probe.kernel_alive());
     // The cell ends normally; the process dies after it, with nothing running.
@@ -233,7 +230,7 @@ fn a_kernel_is_alive_from_its_first_start_until_it_dies_even_between_two_cells()
     while probe.kernel_alive() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(!probe.kernel_alive(), "la mort du process n'a pas été vue");
+    assert!(!probe.kernel_alive(), "the process's death was not seen");
 }
 
 fn git(dir: &Path, args: &[&str]) {

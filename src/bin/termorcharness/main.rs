@@ -32,201 +32,201 @@ use std::process::ExitCode;
 use term::{paint, RED};
 
 const USAGE: &str = "\
-termorcharness <commande> [options]
+termorcharness <command> [options]
 
-Comptes (via les binaires officiels : codex app-server, Claude Code)
-  login [--device]            Connexion ChatGPT : navigateur (OAuth PKCE) ou code appareil
-  login --engine claude       Connexion Claude (abonnement ; --console pour l'API) par `claude auth login`
-                              (--account <id> : un autre compte, voir `accounts`)
-  accounts                    Comptes Claude : principal, compte du CLI, autres comptes
-  accounts add <nom>          Ajoute un compte Claude non connecté (puis login --engine claude --account <id>)
-  accounts rename <id> <nom>  Renomme un compte Claude
-  accounts remove <id>        Déconnecte puis retire un compte Claude (pas le principal)
-  logout [--engine claude]    Déconnexion du compte utilisé par termorcharness
-  status                      Comptes, quotas, Python, sandbox, dossier de données
-  programs [--json]           Programmes des moteurs que lancerait cette commande (Claude Code, Codex, SDK
-                              Claude) et leur version, sans compte ni réseau : ce qu'un banc enregistre
+Accounts (through the official binaries: codex app-server, Claude Code)
+  login [--device]            ChatGPT login: browser (OAuth PKCE) or device code
+  login --engine claude       Claude login (subscription; --console for the API) through `claude auth login`
+                              (--account <id>: another account, see `accounts`)
+  accounts                    Claude accounts: main, the CLI's account, other accounts
+  accounts add <name>         Adds a Claude account, not logged in (then login --engine claude --account <id>)
+  accounts rename <id> <name> Renames a Claude account
+  accounts remove <id>        Logs out then removes a Claude account (not the main one)
+  logout [--engine claude]    Logs out of the account termorcharness uses
+  status                      Accounts, quotas, Python, sandbox, data folder
+  programs [--json]           Engine programs this command would start (Claude Code, Codex, Claude
+                              SDK) and their version, without an account or network: what a bench records
 
-Python du kernel
-  python-env                  Interpréteur que prend un kernel ouvert maintenant, ses paquets, ce qu'en lit le modèle
-  python-env prepare          Prépare l'environnement Python de termorcharness (venv du Python de la machine, pandas, numpy,
-                              matplotlib, pillow, python-dotenv épinglés par sha256, depuis pypi.org, ~30 s) dans
-                              <données>/runtime/python-env ; déjà prêt, ne fait rien. Flag kernel.python_env pour le couper
+Kernel Python
+  python-env                  Interpreter a kernel opened now takes, its packages, what the model reads of it
+  python-env prepare          Prepares the termorcharness Python environment (venv of the machine's Python, pandas, numpy,
+                              matplotlib, pillow, python-dotenv pinned by sha256, from pypi.org, ~30 s) in
+                              <data>/runtime/python-env; does nothing when it is ready. Flag kernel.python_env turns it off
 
-Exécution
-  run <dépôt> <consigne>…     Un tour par consigne, dans un worktree du dépôt
-  usecase list                Cas d'usage disponibles
-  usecase <nom>|all           Joue un cas (dépôt de départ, tours, vérifications, rapport)
-  bench [cas…|all]            Mêmes cas avec chaque moteur, tableau comparatif
-  demo <dépôt> [cellule…]     Moteur scripté, sans compte ni réseau
+Execution
+  run <repo> <instruction>... One turn per instruction, in a worktree of the repository
+  usecase list                Available use cases
+  usecase <name>|all          Plays a case (starting repository, turns, checks, report)
+  bench [case...|all]         Same cases with each engine, comparison table
+  demo <repo> [cell...]       Scripted engine, without an account or network
 
-Tâches (checkpoint : numéro de tour, base pour le départ, ou empreinte d'un checkpoint du journal)
-  task restore <tâche> <checkpoint>
-                              Ramène le dossier de la tâche à ce checkpoint, après un checkpoint de
-                              sauvegarde qui l'annule ; refusé pendant un tour. Un dossier travaillé
-                              sur place revient aussi : c'est le tien
-  task fork <tâche> <checkpoint>
-                              Nouvelle tâche partie de ce checkpoint, avec le résumé des tours d'avant :
-                              worktree du même dépôt, ou dossier neuf pour une session sans projet
-                              (refusé pour un dossier à toi)
-  task rebase <tâche> [--with-conflicts]
-                              Rejoue les changements de la tâche sur le commit actuel du projet (flag
-                              changes.rebase), après un checkpoint de sauvegarde qui l'annule ; refusé
-                              pendant un tour. Un conflit ne change rien et nomme ses fichiers ;
-                              --with-conflicts les pose dans le dossier de la tâche, à résoudre par un tour
-  task publish <tâche> [--branch nom] [--message texte] [--allow-tainted]
-                              Flag changes.publish : un seul commit (dernier checkpoint sur la base de la
-                              tâche) sur une nouvelle branche termorcharness/<nom> poussée sur origin avec tes
-                              identifiants git, jamais forcée, puis une pull request en brouillon (gh
-                              connecté) ou son adresse. Projet, index et branches existantes intacts ;
-                              refusé pendant un tour, pour un dossier sur place ou sans changement, si
-                              le changement contient un fichier ou une valeur secrète (sans exception),
-                              et pour une tâche contaminée sauf --allow-tainted (noté au journal)
-  task delete <tâche>
-                              Supprime définitivement les données de la tâche et son worktree isolé.
-                              Un tour en cours bloque la suppression.
+Tasks (checkpoint: turn number, base for the start, or the hash of a checkpoint in the journal)
+  task restore <task> <checkpoint>
+                              Brings the task's folder back to that checkpoint, after a backup
+                              checkpoint that undoes it; refused during a turn. A folder worked
+                              in place comes back too: it is yours
+  task fork <task> <checkpoint>
+                              New task started from that checkpoint, with the summary of the turns before:
+                              worktree of the same repository, or a new folder for a session without a project
+                              (refused for a folder of yours)
+  task rebase <task> [--with-conflicts]
+                              Replays the task's changes on the project's current commit (flag
+                              changes.rebase), after a backup checkpoint that undoes it; refused
+                              during a turn. A conflict changes nothing and names its files;
+                              --with-conflicts writes them in the task's folder, for a turn to resolve
+  task publish <task> [--branch name] [--message text] [--allow-tainted]
+                              Flag changes.publish: one commit (last checkpoint on the task's
+                              base) on a new branch termorcharness/<name> pushed to origin with your
+                              git credentials, never forced, then a draft pull request (gh
+                              logged in) or its address. Project, index and existing branches untouched;
+                              refused during a turn, for a folder in place or without a change, if
+                              the change holds a secret file or value (no exception),
+                              and for a tainted task unless --allow-tainted (noted in the journal)
+  task delete <task>
+                              Deletes the task's data and its isolated worktree for good.
+                              A running turn blocks the deletion.
 
-Vérification
-  journal check               Analyse le journal : tours inachevés, exécutions sans décision, cartes sans
-                              réponse, outils non vérifiés, secrets en clair, refus et limites du fournisseur,
-                              transcriptions à jour. Code de sortie 1 s'il y a une erreur
-                              (--since 24h par défaut, --task, --json)
-  journal transcript <tâche>  Transcription de la tâche, projetée du journal (--json : NDJSON brut)
-  journal rebuild             Réécrit les transcriptions depuis le journal (--task : une seule)
-  secret list                 Identités du courtier de secrets (flag secrets.broker, secret-identities.json) :
-                              hôtes et valeur enregistrée ou non (jamais la valeur)
-  secret set <nom>            Enregistre la valeur d'une identité déclarée dans le coffre de la machine
-                              (trousseau sur macOS, sinon fichiers privés) : lue sur l'entrée standard, ou
-                              tapée sans écho dans un terminal, jamais en argument
-  secret remove <nom>         Retire la valeur d'une identité du coffre
-  flags                       Feature flags : valeur, origine, étape
-  flags set <nom> on|off|default
-                              Enregistre un flag dans le dossier de données (flags.json)
+Checks
+  journal check               Analyzes the journal: unfinished turns, runs without a decision, cards without
+                              an answer, unchecked tools, secrets in clear, provider refusals and limits,
+                              transcripts up to date. Exit code 1 if there is an error
+                              (--since 24h by default, --task, --json)
+  journal transcript <task>   The task's transcript, projected from the journal (--json: raw NDJSON)
+  journal rebuild             Rewrites the transcripts from the journal (--task: one only)
+  secret list                 Identities of the secret broker (flag secrets.broker, secret-identities.json):
+                              hosts and whether a value is stored (never the value)
+  secret set <name>           Stores the value of a declared identity in the machine's vault
+                              (keychain on macOS, private files otherwise): read from standard input, or
+                              typed without echo in a terminal, never as an argument
+  secret remove <name>        Removes an identity's value from the vault
+  flags                       Feature flags: value, origin, stage
+  flags set <name> on|off|default
+                              Stores a flag in the data folder (flags.json)
 
-Recherche (termorcharness.grep hors tâche, pour mesurer ; flag search.grep ou search.index)
-  search <dossier> <regex>    Lignes trouvées dans les fichiers que git voit, puis le temps de chaque passage
-                              (--repeat n). Avec search.index : attend l'index du HEAD et compare chaque
-                              réponse à un parcours complet ; code de sortie 1 si elles diffèrent (--json)
+Search (termorcharness.grep outside a task, to measure; flag search.grep or search.index)
+  search <folder> <regex>     Lines found in the files git sees, then the time of each pass
+                              (--repeat n). With search.index: waits for the HEAD's index and compares each
+                              answer with a full scan; exit code 1 if they differ (--json)
 
-API locale, lecture seule (socket Unix 0600 dans le dossier de données, sans TCP)
-  api serve                   Sert /v1/health, /v1/tasks, /v1/tasks/<id>/events|transcript, /v1/check,
-                              /v1/search, /v1/events jusqu'à Ctrl-C (--socket pour un autre chemin)
-  api get <chemin>            Une requête GET, réponse sur stdout (ex. api get /v1/tasks?since=7d)
-  api follow                  Suit les nouveaux événements en NDJSON (--after <seq> pour reprendre)
+Local API, read-only (Unix socket 0600 in the data folder, no TCP)
+  api serve                   Serves /v1/health, /v1/tasks, /v1/tasks/<id>/events|transcript, /v1/check,
+                              /v1/search, /v1/events until Ctrl-C (--socket for another path)
+  api get <path>              One GET request, answer on stdout (e.g. api get /v1/tasks?since=7d)
+  api follow                  Follows new events as NDJSON (--after <seq> to resume)
 
-Moteurs (--engine, --engines), nommés fournisseur@harnais
-  codex@termorcharness    ChatGPT, run_code dans le kernel termorcharness (défaut)
-  codex@natif     Codex natif : ses outils, sa sandbox workspace-write, sans approbation
-  claude@termorcharness   Claude, run_code dans le kernel termorcharness, aucun outil de Claude Code
-  claude@natif    Claude Code natif : ses outils, sa sandbox Bash, éditions acceptées
-  claude@bypass   idem en bypassPermissions : aucune approbation, seule la sandbox protège
-  cursor@natif    cas frontiere seulement : cursorsandbox de Cursor, politique par défaut, sans modèle
-                  (hors des quatre moteurs par défaut de bench)
-  opencode@termorcharness OpenCode par ACP, son compte et ses fournisseurs, run_code dans le kernel termorcharness,
-                  aucun de ses outils (TERMORCHARNESS_OPENCODE, sinon opencode du PATH ; hors des moteurs par défaut)
-  Anciens noms acceptés : termorcharness, codex, termorcharness-claude, claude, claude-bypass, cursor
+Engines (--engine, --engines), named provider@harness
+  codex@termorcharness    ChatGPT, run_code in the termorcharness kernel (default)
+  codex@natif     Native Codex: its tools, its workspace-write sandbox, no approval
+  claude@termorcharness   Claude, run_code in the termorcharness kernel, no Claude Code tool
+  claude@natif    Native Claude Code: its tools, its Bash sandbox, edits accepted
+  claude@bypass   same in bypassPermissions: no approval, only the sandbox protects
+  cursor@natif    frontiere case only: Cursor's cursorsandbox, default policy, no model
+                  (outside bench's four default engines)
+  opencode@termorcharness OpenCode through ACP, its account and providers, run_code in the termorcharness kernel,
+                  none of its tools (TERMORCHARNESS_OPENCODE, otherwise opencode from PATH; outside the default engines)
+  Old names accepted: termorcharness, codex, termorcharness-claude, claude, claude-bypass, cursor
 
 Options
-  --review-config <JSON> Politique de revue (déclenchement, relecteur, contrôles et limites), avec runtime.verify=on
-  --consigne-file <f>   run : une consigne lue dans un fichier, après celles de la ligne de commande
-  --goal                run : les consignes forment un objectif que le harness poursuit de tour en tour
-                        (active runtime.goal) ; sortie 0 si atteint, 3 si bloqué ou limite atteinte, 1 sinon
-  --goal-check <cmd>    run --goal : commande lancée quand le modèle déclare l'objectif atteint (répétable)
+  --review-config <JSON> Review policy (trigger, reviewer, checks and limits), with runtime.verify=on
+  --consigne-file <f>   run: one instruction read from a file, after those of the command line
+  --goal                run: the instructions form a goal the harness pursues from turn to turn
+                        (turns runtime.goal on); exit 0 if reached, 3 if blocked or a limit is reached, 1 otherwise
+  --goal-check <cmd>    run --goal: command run when the model says the goal is reached (repeatable)
   --goal-max-continuations <n>, --goal-max-minutes <m>, --goal-max-tokens <n>
-                        run --goal : limites de l'objectif (40 relances, 240 minutes, sans plafond de tokens)
-  --background-wait <m> run : minutes d'attente des commandes en arrière-plan laissées par le modèle
-                        après la dernière consigne, avec un tour à chaque fin (30 par défaut, 0 : aucune)
-                        (répétable) ; son texte n'apparaît pas dans la liste des processus
-  --request-review      Demande une revue au prochain candidat, même avec une politique manuelle
-  --flag <nom>[=on|off] Active ou coupe un feature flag pour cette commande (répétable ;
-                        aussi TERMORCHARNESS_FLAGS=nom=on,autre=off ; ordre : défaut < fichier < env < option)
-  --toolchain <dossier> Dossier d'outils (ex. ~/.config/herd-lite/bin pour php) que le kernel peut lire et lancer,
-                        ajouté à son PATH et journalisé ; refusé s'il ouvrirait le dossier personnel (répétable)
-  --mcp <nom>=<sse|http>:<URL> | <nom>=stdio:<tableau JSON>
-                        Serveur MCP de la tâche, joint par le harness et appelé depuis le kernel avec
-                        tools.<nom>.<outil>(...) ; chaque appel passe par la politique (répétable). URL en http:// ou
-                        https:// (certificats du système). stdio : commande en tableau JSON de chaînes, ex.
-                        --mcp 'fs=stdio:[\"npx\",\"-y\",\"serveur\"]', lancée hors sandbox avec tes droits
-                        (ton environnement, dans le dossier de la tâche) ; refusé sous Windows
-  --since <durée>       journal check : 30m, 24h, 7d ou all (défaut 24h)
-  --task <id>           journal check : une seule tâche
-  --json                journal check : rapport JSON ; journal transcript : NDJSON ; search : réponse ;
-                        programs : objet termorcharness-programs/1
-  --socket <chemin>     api : socket à utiliser (défaut : <données>/api.sock)
-  --after <seq>         api follow : reprendre après cet événement (défaut : le dernier)
-  --yes                 Accepte toutes les cartes (sinon : question dans le terminal : o, t pour le tour, T pour la tâche)
-  --grant <portée>      Avec --yes : once (défaut, carte par carte), turn ou task ; une carte de chemin protégé
-                        reste toujours carte par carte
-  --model <id>          Modèle Codex (défaut : celui de Codex)
-  --effort <niveau>     Effort de raisonnement Codex : low, medium, high, xhigh ou max
-                        (défaut : celui du modèle)
-  --claude-effort <n>   Effort Claude explicite (low, medium, high, xhigh, max)
-  --claude-model <id>   Modèle Claude (défaut : celui de Claude Code)
-  --opencode-model <id> Modèle d’OpenCode, fournisseur/modèle (défaut : celui d’OpenCode)
+                        run --goal: limits of the goal (40 continuations, 240 minutes, no token cap)
+  --background-wait <m> run: minutes to wait for the background commands the model left
+                        after the last instruction, with a turn at each end (30 by default, 0: none)
+                        (repeatable); its text does not appear in the process list
+  --request-review      Asks for a review at the next candidate, even with a manual policy
+  --flag <name>[=on|off] Turns a feature flag on or off for this command (repeatable;
+                        also TERMORCHARNESS_FLAGS=name=on,other=off; order: default < file < env < option)
+  --toolchain <folder>  Tool folder (e.g. ~/.config/herd-lite/bin for php) the kernel can read and run,
+                        added to its PATH and journaled; refused if it would open the home folder (repeatable)
+  --mcp <name>=<sse|http>:<URL> | <name>=stdio:<JSON array>
+                        MCP server of the task, reached by the harness and called from the kernel with
+                        tools.<name>.<tool>(...); each call goes through the policy (repeatable). URL in http:// or
+                        https:// (the system's certificates). stdio: command as a JSON array of strings, e.g.
+                        --mcp 'fs=stdio:[\"npx\",\"-y\",\"server\"]', started outside the sandbox with your rights
+                        (your environment, in the task's folder); refused on Windows
+  --since <duration>    journal check: 30m, 24h, 7d or all (default 24h)
+  --task <id>           journal check: one task only
+  --json                journal check: JSON report; journal transcript: NDJSON; search: answer;
+                        programs: termorcharness-programs/1 object
+  --socket <path>       api: socket to use (default: <data>/api.sock)
+  --after <seq>         api follow: resume after this event (default: the last one)
+  --yes                 Accepts every card (otherwise: a question in the terminal: y, t for the turn, T for the task)
+  --grant <scope>       With --yes: once (default, card by card), turn or task; a protected path card
+                        always stays card by card
+  --model <id>          Codex model (default: Codex's)
+  --effort <level>      Codex reasoning effort: low, medium, high, xhigh or max
+                        (default: the model's)
+  --claude-effort <n>   Explicit Claude effort (low, medium, high, xhigh, max)
+  --claude-model <id>   Claude model (default: Claude Code's)
+  --opencode-model <id> OpenCode model, provider/model (default: OpenCode's)
   --claude-cache-ttl <5m|1h>
-                        Durée du cache de claude@termorcharness (défaut : 5m avec --yes, sinon celui de Claude
-                        Code, 1 h avec un abonnement). 5m écrit à 1,25× au lieu de 2× : moins cher si
-                        les requêtes se suivent à moins de 5 min, plus cher après une pause plus longue.
-                        Claude Code natif garde toujours son propre réglage
+                        Cache duration of claude@termorcharness (default: 5m with --yes, otherwise Claude
+                        Code's, 1 h with a subscription). 5m writes at 1.25x instead of 2x: cheaper if
+                        requests follow each other within 5 min, dearer after a longer pause.
+                        Native Claude Code always keeps its own setting
   --claude-refusal-fallback
-                        Laisse Claude Code rejouer un refus sur un autre modèle (désactivé par défaut :
-                        le modèle testé reste le même et le refus apparaît dans le bench)
-  --data <dossier>      Données termorcharness (défaut : ~/Library/Application Support/termorcharness)
-  --codex-home <dir>    Réutilise un CODEX_HOME existant (ex. ~/.codex) au lieu du compte isolé
-  --user-rules          Lit les règles de l'utilisateur comme Codescape : ~/.config/termorcharness/AGENTS.md,
-                        puis celles de l'agent natif (~/.claude/CLAUDE.md, ~/.codex/AGENTS.md)
-  --credentials <mode>  keyring | file | auto : stockage des jetons par Codex
-                        (défaut : keyring sous macOS, file sous Linux et Windows)
-  --claude-home <dir>   CLAUDE_CONFIG_DIR à utiliser au lieu du compte isolé
-  --account <id>        Compte Claude (login, logout, status, run) : default, cli ou un compte ajouté ;
-                        login Codex : default seul, le compte géré même si le CLI Codex est connecté
-  --console             login Claude : facturation Anthropic Console au lieu de l'abonnement
-  --turn-timeout <s>    Délai d'un tour entre deux résultats d'outil, prolongé tant que le modèle
-                        écrit encore, jusqu'à 4 fois (défaut 900)
-  --cell-timeout <s>    Durée maximale d'une cellule du kernel (défaut 60)
-  --kernel-memory <Mio|off>
-                        Mémoire d'un kernel et de ses processus (défaut : moitié de la RAM, entre 2 et
-                        32 Gio ; aucun plafond par défaut dans un conteneur TERMORCHARNESS_SANDBOX=container)
-  --cell-cpu <s|off>    Temps CPU d'une cellule, tous processus et cœurs du kernel (défaut 4 × --cell-timeout)
-  --max-tool-calls <n>  Appels d'outil permis par tour (défaut 64)
-  --budget-tokens <n>   Budget de chaque tâche lancée, en jetons (entrée, cache et sortie, tous tours compris) :
-                        alerte à 80 % (budget.warning), arrêt du tour à 100 % après son checkpoint
-                        (turn.failed, raison budget) ; aucun tour ne repart ensuite
-  --budget-usd <montant>
-                        Idem en dollars, coût API équivalent (table de prix datée de termorcharness-core) ; ne
-                        s'applique plus dès qu'un modèle sans prix connu sert (budget.unpriced)
-  --max-agents <moteur=n,…>
-                        Tours d'un même moteur en même temps, toutes tâches comprises (ex. codex=2,claude=3) ;
-                        au-delà, le tour attend une place (turn.queued) au lieu de démarrer
-  --in-place            run : travaille dans le dépôt lui-même, sans worktree. Seulement dans un
-                        conteneur dédié, avec TERMORCHARNESS_SANDBOX=container : le conteneur sert alors de
-                        sandbox (réseau et fichiers du conteneur ouverts au kernel, journalisé).
-                        Banc seulement : binaire compilé avec --features tbench
-  --workers             run, usecase, bench : la tâche reçoit spawn_task, plan_tasks, wait et result ; chaque
-                        travailleur est une tâche du même harnais, sur un worktree, avec le moteur, le modèle,
-                        l'effort et le compte de la commande, arrêté à la fin de la commande. codex@termorcharness ou
-                        claude@termorcharness seulement ; refusé avec --in-place et sans la fonctionnalité orchestration ;
-                        journalisé dans task.created (runOptions). Désactivé par défaut
-  --claude-api-key-file <fichier>
-                        Banc seulement (--features tbench, refusé ailleurs) : claude@termorcharness avec la clé
-                        d'API Anthropic lue dans ce fichier supprimé aussitôt, donnée à Claude Code comme
-                        ANTHROPIC_API_KEY, masquée partout, sortie de la commande comprise. Jamais un jeton OAuth
-  --claude-oauth-token-file <fichier>
-                        Banc seulement (--features tbench, refusé ailleurs) : claude@termorcharness avec le jeton
-                        de claude setup-token de l'opérateur, lu dans ce fichier supprimé aussitôt,
-                        donné à Claude Code comme CLAUDE_CODE_OAUTH_TOKEN, masqué partout, sortie de la
-                        commande comprise. Exclut --claude-api-key-file
-  --codex-login-file <fichier>
-                        Banc seulement (--features tbench, refusé ailleurs) : codex@termorcharness avec un
-                        jeton d'accès ChatGPT et son compte, lus dans ce JSON (access_token, account_id)
-                        supprimé aussitôt ; prêtés à Codex sans jeton de renouvellement, jamais écrits,
-                        masqués partout, sortie de la commande comprise. Jeton expiré : refusé
-  --cases <dossier>     Dossier des cas d'usage (défaut : crates/termorcharness-bench/fixtures)
-  --engine <moteur>     Moteur de run et usecase (défaut codex@termorcharness)
-  --engines <a,b…>      bench : moteurs comparés (défaut : les quatre)
-  --repeat <n>          bench : nombre de passages par cas et par moteur ; search : passages (défaut 1)
-  --bench-dir <dir>     bench : dossier des résultats (défaut : ../apps/inspector/runs, un fichier
-                        AAAA-MM-JJ_HH-MM-SS.md par bench, lu par l'inspecteur, page Benchmarks)";
+                        Lets Claude Code replay a refusal on another model (off by default:
+                        the tested model stays the same and the refusal shows in the bench)
+  --data <folder>       termorcharness data (default: ~/Library/Application Support/termorcharness)
+  --codex-home <dir>    Reuses an existing CODEX_HOME (e.g. ~/.codex) instead of the isolated account
+  --user-rules          Reads the user's rules as Codescape does: ~/.config/termorcharness/AGENTS.md,
+                        then the native agent's (~/.claude/CLAUDE.md, ~/.codex/AGENTS.md)
+  --credentials <mode>  keyring | file | auto: where Codex stores its tokens
+                        (default: keyring on macOS, file on Linux and Windows)
+  --claude-home <dir>   CLAUDE_CONFIG_DIR to use instead of the isolated account
+  --account <id>        Claude account (login, logout, status, run): default, cli or an added account;
+                        Codex login: default only, the managed account even if the Codex CLI is logged in
+  --console             Claude login: Anthropic Console billing instead of the subscription
+  --turn-timeout <s>    Timeout of a turn between two tool results, extended while the model
+                        is still writing, up to 4 times (default 900)
+  --cell-timeout <s>    Longest run of a kernel cell (default 60)
+  --kernel-memory <MiB|off>
+                        Memory of a kernel and its processes (default: half the RAM, between 2 and
+                        32 GiB; no cap by default in a TERMORCHARNESS_SANDBOX=container container)
+  --cell-cpu <s|off>    CPU time of a cell, all processes and cores of the kernel (default 4 x --cell-timeout)
+  --max-tool-calls <n>  Tool calls allowed per turn (default 64)
+  --budget-tokens <n>   Budget of each task started, in tokens (input, cache and output, all turns included):
+                        warning at 80% (budget.warning), the turn stops at 100% after its checkpoint
+                        (turn.failed, reason budget); no turn starts after that
+  --budget-usd <amount>
+                        Same in dollars, equivalent API cost (dated price table of termorcharness-core); no
+                        longer applies once a model without a known price serves (budget.unpriced)
+  --max-agents <engine=n,...>
+                        Turns of one engine at the same time, all tasks included (e.g. codex=2,claude=3);
+                        beyond that, the turn waits for a place (turn.queued) instead of starting
+  --in-place            run: works in the repository itself, without a worktree. Only in a
+                        dedicated container, with TERMORCHARNESS_SANDBOX=container: the container then serves as
+                        sandbox (the container's network and files open to the kernel, journaled).
+                        Bench only: binary built with --features tbench
+  --workers             run, usecase, bench: the task gets spawn_task, plan_tasks, wait and result; each
+                        worker is a task of the same harness, on a worktree, with the command's engine, model,
+                        effort and account, stopped at the end of the command. codex@termorcharness or
+                        claude@termorcharness only; refused with --in-place and without the orchestration feature;
+                        journaled in task.created (runOptions). Off by default
+  --claude-api-key-file <file>
+                        Bench only (--features tbench, refused elsewhere): claude@termorcharness with the
+                        Anthropic API key read from this file, deleted at once, given to Claude Code as
+                        ANTHROPIC_API_KEY, masked everywhere, the command's output included. Never an OAuth token
+  --claude-oauth-token-file <file>
+                        Bench only (--features tbench, refused elsewhere): claude@termorcharness with the token
+                        of the operator's claude setup-token, read from this file deleted at once,
+                        given to Claude Code as CLAUDE_CODE_OAUTH_TOKEN, masked everywhere, the
+                        command's output included. Excludes --claude-api-key-file
+  --codex-login-file <file>
+                        Bench only (--features tbench, refused elsewhere): codex@termorcharness with a
+                        ChatGPT access token and its account, read from this JSON (access_token, account_id)
+                        deleted at once; lent to Codex without a refresh token, never written,
+                        masked everywhere, the command's output included. Expired token: refused
+  --cases <folder>      Folder of the use cases (default: crates/termorcharness-bench/fixtures)
+  --engine <engine>     Engine of run and usecase (default codex@termorcharness)
+  --engines <a,b...>    bench: engines compared (default: the four)
+  --repeat <n>          bench: passes per case and per engine; search: passes (default 1)
+  --bench-dir <dir>     bench: results folder (default: ../apps/inspector/runs, one file
+                        YYYY-MM-DD_HH-MM-SS.md per bench, read by the inspector, Benchmarks page)";
 
 fn main() -> ExitCode {
     termorcharness_platform::start_with_no_signal_blocked();
@@ -249,7 +249,7 @@ fn main() -> ExitCode {
         secrets => match redact::install(&secrets) {
             Ok(redaction) => Some(redaction),
             Err(error) => {
-                eprintln!("filtre des secrets du banc impossible ({error}) : arrêt");
+                eprintln!("bench secret filter failed ({error}): stopping");
                 return ExitCode::from(2);
             }
         },
@@ -316,7 +316,7 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => {
-            eprintln!("{} {error}", paint(RED, "erreur :"));
+            eprintln!("{} {error}", paint(RED, "error:"));
             ExitCode::FAILURE
         }
     }
@@ -327,7 +327,7 @@ fn verdict_code(result: Result<termorcharness::usecase::Verdict, String>) -> Exi
     match result {
         Ok(verdict) => ExitCode::from(verdict.exit_code()),
         Err(error) => {
-            eprintln!("{} {error}", paint(RED, "erreur :"));
+            eprintln!("{} {error}", paint(RED, "error:"));
             ExitCode::FAILURE
         }
     }

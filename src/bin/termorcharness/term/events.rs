@@ -16,7 +16,7 @@ impl EventSink for Terminal {
                 .to_owned()
         };
         let line = match event.kind.as_str() {
-            "turn.started" => format!("\n{} {}", paint(BOLD, "▌ Tour"), text("consigne")),
+            "turn.started" => format!("\n{} {}", paint(BOLD, "▌ Turn"), text("consigne")),
             "engine.message" | "engine.plan" => {
                 format!("{}\n{}", paint(BOLD, "◆ agent"), indent(&text("text"), 60))
             }
@@ -34,11 +34,11 @@ impl EventSink for Terminal {
             "engine.codex.declined" => paint(
                 RED,
                 &format!(
-                    "  ✗ Codex a demandé {} : refusé (seul run_code est permis)",
+                    "  ✗ Codex asked for {}: refused (only run_code is allowed)",
                     text("method")
                 ),
             ),
-            "engine.codex.error" => paint(RED, &format!("  ! erreur Codex : {}", p["error"])),
+            "engine.codex.error" => paint(RED, &format!("  ! Codex error: {}", p["error"])),
             "tool.requested" => format!(
                 "{}\n{}",
                 paint(BOLD, "▸ run_code"),
@@ -54,7 +54,7 @@ impl EventSink for Terminal {
                     text("python"),
                     p["pid"],
                     if p["stateLost"] == true {
-                        " · état perdu"
+                        " · state lost"
                     } else {
                         ""
                     }
@@ -85,7 +85,7 @@ impl EventSink for Terminal {
                 if p["ok"] == true && p["method"] == "search.grep" && summary.is_object() {
                     let stats = &summary["stats"];
                     let mut line = format!(
-                        "  ↳ {} : {} ligne(s) dans {} fichier(s) · {} · {} candidat(s) · {} ms",
+                        "  ↳ {}: {} line(s) in {} file(s) · {} · {} candidate(s) · {} ms",
                         text("method"),
                         summary["lines"],
                         summary["files"],
@@ -94,15 +94,15 @@ impl EventSink for Terminal {
                         stats["elapsedMs"]
                     );
                     if summary["limitHit"] == true {
-                        line += " · limite atteinte";
+                        line += " · limit reached";
                     }
                     paint(GREEN, &line)
                 } else if p["ok"] == true {
-                    paint(GREEN, &format!("  ↳ {}{path} : ok", text("method")))
+                    paint(GREEN, &format!("  ↳ {}{path}: ok", text("method")))
                 } else {
                     paint(
                         AMBER,
-                        &format!("  ↳ {} : refusé · {}", text("method"), text("error")),
+                        &format!("  ↳ {}: refused · {}", text("method"), text("error")),
                     )
                 }
             }
@@ -125,7 +125,7 @@ impl EventSink for Terminal {
                         "  checkpoint {} · {}",
                         &text("commit")[..12.min(text("commit").len())],
                         if files.is_empty() {
-                            "aucun changement".into()
+                            "no change".into()
                         } else {
                             files.join(", ")
                         }
@@ -146,7 +146,7 @@ impl EventSink for Terminal {
                         let output = item["aggregatedOutput"].as_str().unwrap_or_default();
                         format!(
                             "{}\n{}\n{}",
-                            paint(BOLD, "▸ commande Codex"),
+                            paint(BOLD, "▸ Codex command"),
                             paint(DIM, &indent(&command, 6)),
                             paint(
                                 if exit == "0" { GREEN } else { RED },
@@ -163,7 +163,7 @@ impl EventSink for Terminal {
                             .collect();
                         format!("{} {}", paint(BOLD, "▸ patch Codex"), paths.join(", "))
                     }
-                    other => paint(DIM, &format!("  · item Codex {}", other.unwrap_or("?"))),
+                    other => paint(DIM, &format!("  · Codex item {}", other.unwrap_or("?"))),
                 }
             }
             "engine.codex.trace" => {
@@ -187,7 +187,7 @@ impl EventSink for Terminal {
                 paint(
                     DIM,
                     &format!(
-                        "  Claude Code {} · {} · {} outil(s) : {}",
+                        "  Claude Code {} · {} · {} tool(s): {}",
                         p["version"].as_str().unwrap_or("?"),
                         p["model"].as_str().unwrap_or("?"),
                         tools.len(),
@@ -198,11 +198,11 @@ impl EventSink for Terminal {
             "engine.claude.refusal" => paint(
                 AMBER,
                 &format!(
-                    "  ! refus du modèle {} ({}){}",
+                    "  ! model {} refused ({}){}",
                     p["originalModel"].as_str().unwrap_or("?"),
-                    p["category"].as_str().unwrap_or("sans catégorie"),
+                    p["category"].as_str().unwrap_or("no category"),
                     match p["fallbackModel"].as_str() {
-                        Some(to) if p["fallback"] == true => format!(", repli sur {to}"),
+                        Some(to) if p["fallback"] == true => format!(", fallback to {to}"),
                         _ => String::new(),
                     }
                 ),
@@ -214,7 +214,7 @@ impl EventSink for Terminal {
             "engine.claude.declined" => paint(
                 RED,
                 &format!(
-                    "  ✗ Claude a demandé {} {} : refusé (seul run_code est permis)",
+                    "  ✗ Claude asked for {} {}: refused (only run_code is allowed)",
                     text("subtype"),
                     p["tool"].as_str().unwrap_or_default()
                 ),
@@ -250,12 +250,12 @@ impl EventSink for Terminal {
                     if failed { RED } else { GREEN },
                     &format!(
                         "  = {}\n{}",
-                        if failed { "erreur" } else { "ok" },
+                        if failed { "error" } else { "ok" },
                         indent(&content, 8)
                     ),
                 )
             }
-            "turn.failed" => paint(RED, &format!("✗ tour en échec : {}", text("error"))),
+            "turn.failed" => paint(RED, &format!("✗ turn failed: {}", text("error"))),
             // Journaled, not shown: cards are asked by Prompt, the rest is noise in a terminal.
             _ => return,
         };

@@ -294,7 +294,7 @@ fn matplotlib_figures_reach_the_model_through_show_and_at_the_end_of_a_cell() {
         .is_ok_and(|s| s.success());
     if !has {
         termorcharness::sandbox::testing::skip(format_args!(
-            "matplotlib absent de {} (TERMORCHARNESS_PYTHON pour en donner un)",
+            "matplotlib missing from {} (TERMORCHARNESS_PYTHON to give one)",
             python.display()
         ));
         return;

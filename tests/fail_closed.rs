@@ -105,7 +105,7 @@ fn a_refused_sandbox_spawns_no_engine_and_creates_no_worktree() {
         if args[0] == "status" {
             // Diagnostic only: says the sandbox is missing, reads no account.
             assert!(output.status.success(), "{stderr}");
-            assert!(stdout.contains("aucun moteur lancé"), "{stdout}");
+            assert!(stdout.contains("no engine started"), "{stdout}");
         } else {
             assert!(!output.status.success(), "{args:?} succeeded");
             assert!(

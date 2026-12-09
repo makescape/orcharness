@@ -107,23 +107,23 @@ pub fn show(options: &Options) -> Result<(), String> {
     let line = |engine: &Value| {
         format!(
             "{} {} ({}{})",
-            engine["path"].as_str().unwrap_or("introuvable"),
-            engine["version"].as_str().unwrap_or("version illisible"),
-            engine["status"].as_str().unwrap_or("statut inconnu"),
+            engine["path"].as_str().unwrap_or("not found"),
+            engine["version"].as_str().unwrap_or("unreadable version"),
+            engine["status"].as_str().unwrap_or("unknown status"),
             if engine["locallyValidated"] == true {
-                ", validée sur cette machine"
+                ", validated on this machine"
             } else {
                 ""
             }
         )
     };
-    println!("Claude Code : {}", line(&report["claude"]));
-    println!("Codex       : {}", line(&report["codex"]));
+    println!("Claude Code:  {}", line(&report["claude"]));
+    println!("Codex:        {}", line(&report["codex"]));
     println!(
-        "SDK Claude  : {}",
+        "Claude SDK:   {}",
         report["claudeSdk"]["path"]
             .as_str()
-            .unwrap_or("introuvable (TERMORCHARNESS_CLAUDE_SDK)")
+            .unwrap_or("not found (TERMORCHARNESS_CLAUDE_SDK)")
     );
     Ok(())
 }
