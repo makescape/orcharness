@@ -1628,18 +1628,18 @@ mod tests {
         let text =
             refused(json!([{ "name": "faux.png", "content": "data:image/png;base64,aGk=" }]));
         assert!(
-            text.starts_with("images[0] refusée : ce n’est pas une image"),
+            text.starts_with("images[0] refusée : not a complete"),
             "{text}"
         );
         let wide = crate::attachments::tests::png_url(4000, 10);
         let text = refused(json!([{ "content": wide }]));
-        assert!(text.contains("4000x10 px, au-delà de 3000 px"), "{text}");
+        assert!(text.contains("4000x10 px, over 3000 px"), "{text}");
         let heavy = format!(
             "data:image/png;base64,{}",
             "A".repeat(termorcharness_core::image::MAX_USER_IMAGE_BYTES / 3 * 4 + 8)
         );
         let text = refused(json!([{ "content": heavy }]));
-        assert!(text.contains("refusée : plus de"), "{text}");
+        assert!(text.contains("refusée : more than"), "{text}");
         let many: Vec<Value> = (0..11).map(|_| json!({ "content": png })).collect();
         assert_eq!(refused(json!(many)), "10 images au plus par message");
 
@@ -1951,7 +1951,7 @@ mod tests {
         .unwrap();
         let none = json!({ "taskId": "desk-none" });
         let refused = dispatch(&host, "harness_mcp_statuses", none).unwrap_err();
-        assert!(refused.contains("has no MCP server"), "{refused}");
+        assert!(refused.contains("has no open MCP server"), "{refused}");
         let one = json!({ "taskId": "desk-none", "name": "docs" });
         assert!(dispatch(&host, "harness_mcp_connect", one.clone()).is_err());
         assert!(dispatch(&host, "harness_mcp_disconnect", one).is_err());
@@ -2534,7 +2534,7 @@ mod tests {
         );
         let refused = get(json!({ "style": "short" })).unwrap_err();
         assert!(
-            refused.contains("/docs:review_code attend topic"),
+            refused.contains("/docs:review_code expects topic"),
             "{refused}"
         );
         assert!(refused.contains("<topic> [style]"), "{refused}");

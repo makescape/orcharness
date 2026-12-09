@@ -72,7 +72,7 @@ fn task_delete_refuses_an_open_turn_and_removes_a_finished_task() {
     assert!(!refused.status.success());
     let error = String::from_utf8_lossy(&refused.stderr);
     assert!(
-        error.contains("le tour 1 de cette tâche n'est pas fini"),
+        error.contains("turn 1 of this task is not finished"),
         "{error}"
     );
     assert!(worktree.is_dir() && scratch.is_dir() && transcript.is_file());

@@ -415,7 +415,7 @@ fn assert_review_reasoning_cuts(cuts: usize) {
         .filter(|e| e.kind == "runtime.auxiliary_continued")
         .collect();
     assert_eq!(continued.len(), 1);
-    let error = "moteur : réflexion coupée par la limite de sortie";
+    let error = "engine: réflexion coupée par la limite de sortie";
     assert_eq!(
         continued[0].payload,
         serde_json::json!({"role":"review","error":error,"attempt":1,"max":1,"cause":"output_cut"}),

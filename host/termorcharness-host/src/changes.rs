@@ -489,7 +489,7 @@ Binary files /dev/null and b/logo.png differ
         let changes = task_changes(&journal, "task").unwrap();
         let recovery = changes.apply_recovery.unwrap();
         assert_eq!(recovery.state, "uncertain");
-        assert!(recovery.reason.contains("incohérent"));
+        assert!(recovery.reason.contains("inconsistent"));
         assert!(recovery.action.contains("journal"));
         assert_eq!(recovery.checkpoint.as_deref(), Some("candidate"));
         assert!(changes.applied.is_none());

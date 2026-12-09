@@ -211,7 +211,7 @@ mod tests {
         assert_eq!(status("2.1.400-beta"), Status::Unknown);
         let unread = manifest.resolve("claude", "Claude Code", None);
         assert_eq!(unread.status, Status::Unknown);
-        assert!(unread.message.unwrap().contains("illisible"));
+        assert!(unread.message.unwrap().contains("unreadable"));
         let broken = manifest.resolve("claude", "Claude Code", Some("1.9.0"));
         assert_eq!(
             broken.message.as_deref(),

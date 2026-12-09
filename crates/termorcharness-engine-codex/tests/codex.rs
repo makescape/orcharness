@@ -1086,7 +1086,10 @@ fn the_tool_call_limit_interrupts_the_codex_turn_and_the_next_message_keeps_the_
     let error = harness
         .run_turn(&mut task, "Boucle", &mut engine)
         .unwrap_err();
-    assert!(error.to_string().contains("limite de 6 appels"), "{error}");
+    assert!(
+        error.to_string().contains("limit of 6 tool calls"),
+        "{error}"
+    );
 
     let log = fake.log();
     let answers: Vec<Vec<String>> = log
