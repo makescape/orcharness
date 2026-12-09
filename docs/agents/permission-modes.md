@@ -33,9 +33,10 @@ reason. Each invocation requires its own human decision, even if an earlier cell
 The command runs with the host account's rights in the task directory. It can read or change anything that
 account can. The kernel stays confined. A refusal returns an error to the cell. Approval returns
 `exitCode` and combined `output`, with `timedOut` and `truncated`: a command still running after 45 seconds, or
-printing more than 64 KiB, is stopped (its process group killed) and returns what it printed until then with a
-null `exitCode`. When a cell's output looks like the sandbox refusing a socket (`permission denied` or `operation not
-permitted` with a socket), its result carries a `hostCommand` hint naming this route. For SSH use noninteractive options
+printing more than 64 KiB, is stopped (its process group killed) and returns what it printed until then, to its last whole line (a value cut in
+two would escape masking), with a null `exitCode`. When a line of a cell's output, error or value looks like the
+sandbox refusing a socket (`permission denied` or `operation not permitted` with a socket), the result the engine
+receives carries a `hostCommand` hint naming this route. For SSH use noninteractive options
 such as `-o BatchMode=yes`. Local interruption signals the command's process group. Remote processes
 have their own lifecycle. The command receives PATH, HOME, LANG and SSH_AUTH_SOCK only.
 The daemon exposes this operation to the primary task in termorcharness mode. Plan, static approvals,

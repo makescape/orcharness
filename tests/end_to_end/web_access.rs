@@ -492,3 +492,76 @@ fn a_host_command_needs_a_new_interactive_card_even_after_task_approval() {
         }
     }
 }
+
+/// 09/12/2026: a model saw `docker` refused on its socket and never asked for a host
+/// command. The cell result now names the route, whether the refusal was printed or raised.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_socket_in_a_cell_result_names_the_host_command_route() {
+    use termorcharness::permissions::{Answer, Approver, Card};
+    struct Operator;
+    impl Approver for Operator {
+        fn interactive_commands(&self) -> bool {
+            true
+        }
+        fn decide(&self, _: &Card) -> Answer {
+            Answer {
+                decision: Decision::Allow,
+                scope: Scope::Task,
+            }
+        }
+    }
+
+    let Some(python) = python() else { return };
+    let dir = tempdir();
+    let folder = dir.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let mut config = HarnessConfig::new(dir.path().join("data"));
+    config.python = Some(python);
+    let harness = Harness::open(config, Arc::new(Operator), Arc::new(Collect::default())).unwrap();
+    let mut task = harness
+        .create_task_in_folder_with(&folder, "probe", PermissionMode::Auto, None)
+        .unwrap();
+    // What the engine receives for the cell, not the journal's outcome.
+    struct Seen {
+        cells: ScriptedEngine,
+        output: Option<Value>,
+    }
+    impl Engine for Seen {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+        fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+            self.cells.start_turn(consigne)
+        }
+        fn next(
+            &mut self,
+            last: Option<termorcharness::engine::ToolResult>,
+        ) -> Result<EngineStep, EngineError> {
+            if let Some(termorcharness::engine::ToolResult::Completed { output, .. }) = &last {
+                self.output = Some(output.clone());
+            }
+            self.cells.next(last)
+        }
+    }
+    let mut seen = |code: &str| {
+        let mut engine = Seen {
+            cells: ScriptedEngine::from_cells(&[code]),
+            output: None,
+        };
+        harness.run_turn(&mut task, "Cherche", &mut engine).unwrap();
+        engine.output.unwrap()
+    };
+    let docker = "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock";
+    let printed = seen(&format!("print({docker:?})"));
+    assert!(
+        printed["hostCommand"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("termorcharness.host_command")),
+        "{printed}"
+    );
+    let raised = seen(&format!("raise PermissionError({docker:?})"));
+    assert!(raised["hostCommand"].is_string(), "{raised}");
+    let file = seen("print(\"Permission denied: 'out.txt'\")");
+    assert!(file.get("hostCommand").is_none(), "{file}");
+}

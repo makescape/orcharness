@@ -151,9 +151,13 @@ impl Harness {
         let values = task.secrets.values_with(&seen);
         let (mut output, held) = engine_output(&outcome, &output, state_lost, &values);
         if host_command
-            && output["stdout"]
-                .as_str()
-                .is_some_and(super::host_command::socket_refusal)
+            && ["stdout", "error", "value"]
+                .iter()
+                .any(|field| match &output[field] {
+                    Value::String(text) => super::host_command::socket_refusal(text),
+                    Value::Null => false,
+                    other => super::host_command::socket_refusal(&other.to_string()),
+                })
         {
             output["hostCommand"] = json!(super::host_command::HINT);
         }

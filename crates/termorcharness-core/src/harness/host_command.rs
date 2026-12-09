@@ -9,11 +9,14 @@ pub(super) const INSTRUCTIONS: &str = "If the user's task requires a command the
 /// socket (`docker`, `ssh`): where the choice is made, not only in the prompt.
 pub(super) const HINT: &str = "This output looks like the sandbox refusing a socket. To run the command on the host, ask the operator through termorcharness.host_command(argv, reason).";
 
-/// A refusal of a socket, as `docker`, `ssh` or Python print it under the sandbox.
+/// A refusal of a socket, as `docker`, `ssh` or Python print it under the sandbox:
+/// the refusal and the socket on one line.
 pub(super) fn socket_refusal(output: &str) -> bool {
-    let output = output.to_ascii_lowercase();
-    (output.contains("permission denied") || output.contains("operation not permitted"))
-        && (output.contains(".sock") || output.contains("socket"))
+    output.lines().any(|line| {
+        let line = line.to_ascii_lowercase();
+        (line.contains("permission denied") || line.contains("operation not permitted"))
+            && (line.contains(".sock") || line.contains("socket"))
+    })
 }
 
 pub(super) fn request(params: &Value, cwd: &Path) -> Result<Value, String> {
@@ -80,7 +83,7 @@ pub(super) fn run(params: &Value, cwd: &Path, stopped: &dyn Fn() -> bool) -> Res
     let mut child = command.spawn().map_err(io)?;
     drop(command);
     let pid = child.id() as i32;
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let deadline = Instant::now() + Duration::from_secs(if cfg!(test) { 2 } else { 45 });
     let mut bytes = Vec::new();
     let mut chunk = [0; 8192];
     // Cut short by the deadline or the output cap, the command still answers
@@ -148,6 +151,16 @@ pub(super) fn run(params: &Value, cwd: &Path, stopped: &dyn Fn() -> bool) -> Res
             Err(e) if e.kind() == ErrorKind::WouldBlock => break,
             Err(e) => return Err(io(e)),
         }
+    }
+    // Cut mid-line, the last line may hold the start of a secret that masking,
+    // which looks for whole values, would not recognize: it is dropped.
+    if timed_out || truncated {
+        bytes.truncate(
+            bytes
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |at| at + 1),
+        );
     }
     let exit_code = (!timed_out && !truncated).then(|| status.code()).flatten();
     Ok(Reply {
@@ -235,16 +248,40 @@ mod tests {
         ));
     }
 
-    /// Past 64 KiB the command is stopped, and the model still gets what it printed.
+    /// Past 64 KiB the command is stopped, and the model still gets what it printed,
+    /// to the last whole line: a value cut in two would escape masking.
     #[test]
     fn output_past_the_cap_comes_back_truncated_instead_of_lost() {
         let dir = tempfile::tempdir().unwrap();
-        let params = json!({"argv":["/usr/bin/head","-c","70000","/dev/zero"],"reason":"r"});
+        let params = json!({"argv":["/usr/bin/yes","abcdefg"],"reason":"r"});
         let reply = run(&params, dir.path(), &|| false).unwrap();
         assert_eq!(reply.value["truncated"], true);
         assert_eq!(reply.value["timedOut"], false);
         assert_eq!(reply.value["exitCode"], Value::Null);
-        assert_eq!(reply.value["output"].as_str().unwrap().len(), 65536);
+        let output = reply.value["output"].as_str().unwrap();
+        assert_eq!(output.len(), 65536);
+        assert!(output.lines().all(|line| line == "abcdefg"));
+        let cut = json!({"argv":["/usr/bin/head","-c","70000","/dev/zero"],"reason":"r"});
+        assert_eq!(
+            run(&cut, dir.path(), &|| false).unwrap().value["output"],
+            ""
+        );
+    }
+
+    /// Past the deadline (2 s under test, 45 s otherwise) the command is stopped and
+    /// answers with the whole lines it printed, its partial last line dropped.
+    #[test]
+    fn a_command_past_the_deadline_comes_back_timed_out_with_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let params =
+            json!({"argv":["/bin/sh","-c","echo start; printf partial; sleep 30"],"reason":"r"});
+        let started = std::time::Instant::now();
+        let reply = run(&params, dir.path(), &|| false).unwrap();
+        assert!(started.elapsed().as_secs() < 5);
+        assert_eq!(
+            reply.value,
+            json!({"exitCode":null,"output":"start\n","timedOut":true,"truncated":false})
+        );
     }
 
     #[test]
