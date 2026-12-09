@@ -35,7 +35,7 @@ fn only_full_access_takes_the_kernel_out_of_the_sandbox_and_neither_mode_asks() 
             "mode-auto",
             PermissionMode::Auto,
             "[('fichier', 'refus'), ('reseau', 'refus')]",
-            "The kernel is isolated. The sandbox blocks direct network connections from `run_code`, including SSH and remote Docker",
+            "The kernel is isolated. The sandbox blocks direct network connections from `run_code`, including SSH and Docker, remote or through the local daemon's socket",
         ),
         (
             "mode-full",
