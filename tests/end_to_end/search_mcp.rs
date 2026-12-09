@@ -86,7 +86,17 @@ fn termorcharness_grep_is_refused_while_its_flag_is_off() {
     }
     let dir = tempdir();
     let repo = repo(dir.path());
-    let harness = harness_with_flags(dir.path(), &[], Arc::new(Collect::default()));
+    // On by default since 09/12/2026: the user turns it off.
+    let data = dir.path().join("data");
+    let mut config = HarnessConfig::new(&data);
+    config.flags =
+        termorcharness::flags::Flags::load(&data, None, &["search.grep=off".to_owned()]).unwrap();
+    let harness = Harness::open(
+        config,
+        Arc::new(termorcharness::permissions::StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
     let mut task = harness.create_task(&repo, "off", "HEAD").unwrap();
     let off = cell(
         &harness,
@@ -1055,4 +1065,70 @@ fn a_server_of_the_user_file_is_called_through_a_card_and_its_secret_stays_out()
     for event in &everything {
         assert!(!event.payload.to_string().contains(TOKEN), "{}", event.kind);
     }
+}
+
+/// Ranked as OpenCode's code mode (BM25 over name, server, description and parameters,
+/// 09/12/2026): a parameter name or a word that starts a longer one finds its tool,
+/// and a search kept to one server whose words match none of its tools lists them all
+/// rather than nothing (the case of a server described in French, searched in English).
+#[test]
+fn a_search_matches_parameters_and_prefixes_and_a_server_search_never_comes_back_empty() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let listed = json!([
+        { "name": "search", "description": "Catalogue du module brain, filtré par sous-chaîne.",
+          "inputSchema": { "type": "object", "properties": { "query": { "type": "string" } } } },
+        { "name": "execute", "description": "Exécute un script Python sur l'hôte du cerveau.",
+          "inputSchema": { "type": "object", "properties": { "code": { "type": "string" } } } },
+    ]);
+    let brain = fake_mcp_server_listing("brain", None, listed, Arc::default());
+    let empty = fake_mcp_server_listing("empty", None, json!([]), Arc::default());
+    let mut config = HarnessConfig::new(dir.path().join("data"));
+    config.mcp_servers = vec![
+        termorcharness::mcp::ServerSpec::parse(&brain).unwrap(),
+        termorcharness::mcp::ServerSpec::parse(&empty).unwrap(),
+    ];
+    let approver = Arc::new(termorcharness::permissions::StaticApprover(Decision::Allow));
+    let harness = Harness::open(config, approver, Arc::new(Collect::default())).unwrap();
+    let mut task = harness.create_task(&repo, "mcp-rank", "HEAD").unwrap();
+    let mut engine = ScriptedEngine::from_cells(&["import json\n\
+         none = tools.search('recall journal project', server='brain')\n\
+         nowhere = [t['name'] for t in tools.search('code', server='empty')]\n\
+         print('RESULT ' + json.dumps({'param': [t['name'] for t in tools.search('code')],\n\
+             'prefix': [t['name'] for t in tools.search('catalog')],\n\
+             'none': [t['name'] for t in none], 'printed': str(none),\n\
+             'global': [t['name'] for t in tools.search('recall journal project')],\n\
+             'nowhere': nowhere}))"]);
+    harness.run_turn(&mut task, "Cherche", &mut engine).unwrap();
+    let output: String = harness
+        .journal()
+        .events("mcp-rank", 0, 1000)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "kernel.output")
+        .map(|e| e.payload["text"].as_str().unwrap_or("").to_string())
+        .collect();
+    let line = output
+        .lines()
+        .find_map(|line| line.strip_prefix("RESULT "))
+        .unwrap_or_else(|| panic!("{output}"));
+    let result: Value = serde_json::from_str(line).unwrap();
+    assert_eq!(result["param"], json!(["execute"]), "{result}");
+    assert_eq!(result["prefix"], json!(["search"]), "{result}");
+    assert_eq!(result["none"], json!(["execute", "search"]), "{result}");
+    assert!(
+        result["printed"]
+            .as_str()
+            .unwrap()
+            .contains("\nno tool of this server matches the query: here are all its tools\n"),
+        "{result}"
+    );
+    // Without a server, nothing matching stays nothing.
+    assert_eq!(result["global"], json!([]), "{result}");
+    // A server that lists no tool: an empty result, not a ZeroDivisionError.
+    assert_eq!(result["nowhere"], json!([]), "{result}");
+    harness.close_task(task).unwrap();
 }

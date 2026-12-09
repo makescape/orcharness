@@ -99,7 +99,10 @@ A sentence in English, based on the interpreter actually used (`KernelPython::no
 
 `INSTRUCTIONS` also says that neither `rg` nor `grep` on the command line is guaranteed in the kernel and that search
 must be done from Python, never through `subprocess`, and, when `termorcharness.grep` is available, to prefer it over `rg`
-(`GREP_NOT_RG`). No `rg` launcher in the venv `bin`: ripgrep is not a Python package, and a launcher would need to bundle
+(`GREP_NOT_RG`). Since 09/12/2026 `termorcharness.grep` is on by default (flag `search.grep`, as OpenCode, Codex and Pi ship a
+ripgrep search that respects `.gitignore`): in a real session a model searched a repository from Python with `os.walk`,
+went down the `target/` folders of its worktrees (89 GB) and swallowed the interrupt in a bare `except:`, so its cell was
+killed at 60 s. No `rg` launcher in the venv `bin`: ripgrep is not a Python package, and a launcher would need to bundle
 another binary per platform, while `termorcharness.grep` already does this, journaled and bounded. The container bench prompt
 (`container_instructions`, `TOOL_DESCRIPTION`) and native mode do not change.
 
