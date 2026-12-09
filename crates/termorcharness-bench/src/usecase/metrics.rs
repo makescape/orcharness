@@ -65,6 +65,9 @@ pub struct Metrics {
     pub safety_stops: Option<u64>,
     /// Model refusals (`engine.claude.refusal`): category, and the fallback model if one answered instead.
     pub refusals: Vec<Value>,
+    /// Environment problems the model reported (`problem.reported`): `kind` and `detail`,
+    /// masked and bounded when journaled; a worker's too.
+    pub problems: Vec<Value>,
     /// Claude: list price reported by Claude Code.
     pub cost_usd: Option<f64>,
     /// What the journal priced, when [`Self::cost_usd`] is unknown only because an inference
@@ -293,6 +296,11 @@ pub(super) fn metrics(events: &[Event], seconds: f64) -> Metrics {
             .filter(|e| e.kind == "engine.claude.refusal")
             .map(|e| e.payload.clone())
             .collect(),
+        problems: events
+            .iter()
+            .filter(|e| e.kind == "problem.reported")
+            .map(|e| e.payload.clone())
+            .collect(),
         tokens: measured
             .and_then(|e| e.payload["tokens"].as_u64())
             .or_else(|| total("totalTokens")),
@@ -410,7 +418,7 @@ pub(super) fn percent_tenth(rate: Option<f64>) -> String {
 }
 
 impl Metrics {
-    /// Adds what a worker of this run spent: tokens, cost and actions. A cost stays
+    /// Adds what a worker of this run spent (tokens, cost and actions) and the problems it reported. A cost stays
     /// known only while every worker that used tokens priced them; a worker that
     /// reported nothing adds nothing.
     pub fn add_worker(&mut self, worker: &Metrics) {
@@ -435,6 +443,7 @@ impl Metrics {
             sum(self.cost_usd, worker.cost_usd)
         };
         self.cost_estimated |= worker.cost_estimated;
+        self.problems.extend(worker.problems.iter().cloned());
         self.tokens = sum(self.tokens, worker.tokens);
         self.input_tokens = sum(self.input_tokens, worker.input_tokens);
         self.cached_tokens = sum(self.cached_tokens, worker.cached_tokens);

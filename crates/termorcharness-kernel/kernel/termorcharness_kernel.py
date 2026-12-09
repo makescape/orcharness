@@ -490,6 +490,11 @@ class Host:
     def info(self):
         return self.call("env.info")
 
+    def report(self, kind, detail):
+        """Record an environment problem for the operator (a missing file, a credential that
+        does not work, a tool that fails without an error). Returns at once; the cell goes on."""
+        self.call("problem.report", kind=kind, detail=str(detail))
+
     def grep(self, pattern, path=None, *, include=None, exclude=None, ignore_case=False,
              literal=False, whole_word=False, context=0, before=None, after=None,
              max_results=200):

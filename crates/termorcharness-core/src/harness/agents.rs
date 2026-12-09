@@ -867,6 +867,10 @@ impl ExecHandler for AgentHandler<'_> {
             "mcp.tools" | "mcp.call" | "mcp.resources" | "mcp.read" => Err(
                 "MCP servers are not reachable from a sub-agent: say in your report what to ask them".into(),
             ),
+            // Its parent's journal keeps reported problems: the parent reads the report.
+            "problem.report" => Err(
+                "a sub-agent reports no problem itself: say it in your report, the task that delegated can report it".into(),
+            ),
             _ => Err(format!("{method} is refused: a sub-agent is read-only")),
         }
     }

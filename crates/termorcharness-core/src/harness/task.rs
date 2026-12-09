@@ -512,6 +512,12 @@ next tool result or at the next turn, which starts by itself when the session is
 each up to `timeout` seconds (`None`: 24 h) with CPU time in proportion to that timeout, as a cell's is to the cell time limit, \
 and this kernel's memory cap; a command stopped by a cap says which one in its `status`. Each command has its own scratch directory in `TERMORCHARNESS_JOB_SCRATCH`.";
 
+/// What the model is told of `termorcharness.report` (DEV-TOAUTH-49), in every turn of a
+/// task: a sub-agent is not told, it reports in words.
+const REPORT_NOTE: &str = "When the environment gets in the way (a missing file, a credential that does not work, a \
+tool that fails without an error), `termorcharness.report(kind, detail)` records it for the operator, `kind` being one \
+word such as `file`, `credential` or `tool`: it returns at once and your turn goes on.";
+
 impl Task {
     /// The next turn is not the goal's after all (a human turn went first).
     pub fn clear_goal_turn(&mut self) {
@@ -578,7 +584,7 @@ impl Task {
     /// holds the kernel in the task's mode (DEV-ESC-101), the kernel's Python, the rules,
     /// the list of skills, then the declared agents. Every engine gets this text, with
     /// the rules it reads natively ([`rules::RulesFor`], [`crate::engine::compose_instructions`]);
-    /// `None` without any.
+    /// always some, since `REPORT_NOTE` is in every task's.
     pub fn project_context(&self, engine: rules::RulesFor) -> Option<String> {
         let agents = self.declared_agents.block();
         let kernel = Confinement::current().map(|c| self.mode.kernel_note(c));
@@ -596,6 +602,7 @@ impl Task {
             helpers.iter().any(|helper| helper == "say").then_some(super::messages::INSTRUCTIONS),
             helpers.iter().any(|helper| helper == "rlm_jobs").then_some(JOBS_NOTE),
             helpers.iter().any(|helper| helper == "web").then_some(super::web::INSTRUCTIONS),
+            Some(REPORT_NOTE),
             helpers.iter().any(|helper| helper == "goal").then_some("The user may give this session a goal that persists across turns: its messages start with `[goal]`. `termorcharness.goal.get()` returns it (or `None`); `termorcharness.goal.complete(summary)` claims it done, `termorcharness.goal.block(reason)` says only the user can lift what stops it."),
             self.system
                 .as_ref()

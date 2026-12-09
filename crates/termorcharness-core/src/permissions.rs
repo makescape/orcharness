@@ -481,6 +481,7 @@ pub const READ_ONLY_HOST_METHODS: &[&str] = &[
     "goal.get",
     "goal.complete",
     "goal.block",
+    "problem.report",
 ];
 /// Allowlist: any other method is refused before reaching the policy.
 /// `mcp.call` and `mcp.read` act on a server outside the kernel: decided by
@@ -509,6 +510,7 @@ pub const HOST_METHODS: &[&str] = &[
     "goal.get",
     "goal.complete",
     "goal.block",
+    "problem.report",
 ];
 
 /// Requests asked card by card in every mode, whatever a rule or grant says, unless

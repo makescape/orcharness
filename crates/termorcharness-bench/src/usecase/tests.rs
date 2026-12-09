@@ -70,9 +70,18 @@ fn a_run_counts_its_workers_and_adds_what_they_spent() {
     let spawned = event("worker.spawned", serde_json::json!({ "task": "t-w1" }));
     let mut run = metrics(&[spawned, usage(1000, Some(1.0))], 1.0);
     assert_eq!(run.workers, 1);
-    let worker = metrics(&[usage(500, Some(0.25))], 0.0);
+    let problem = serde_json::json!({ "kind": "credential", "detail": "the token is refused" });
+    let worker = metrics(
+        &[
+            usage(500, Some(0.25)),
+            event("problem.reported", problem.clone()),
+        ],
+        0.0,
+    );
     run.add_worker(&worker);
     assert_eq!((run.tokens, run.cost_usd), (Some(1500), Some(1.25)));
+    // What a worker reported reaches the run's record.
+    assert_eq!(run.problems, [problem]);
     assert_eq!(run.input_tokens, Some(1480));
     // A worker that reported nothing adds nothing; one that spent unpriced tokens
     // leaves the run's cost unknown rather than too low.

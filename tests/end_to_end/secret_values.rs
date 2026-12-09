@@ -14,7 +14,7 @@ use termorcharness::{Harness, HarnessConfig};
 /// No known token format: only its file says it is a secret.
 const VALUE: &str = "Tr0ub4dor-and-3-horses";
 
-fn repo_with_env(dir: &Path, env: &str) -> PathBuf {
+pub(crate) fn repo_with_env(dir: &Path, env: &str) -> PathBuf {
     let repo = dir.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
@@ -25,7 +25,7 @@ fn repo_with_env(dir: &Path, env: &str) -> PathBuf {
     repo
 }
 
-fn harness(dir: &Path) -> Harness {
+pub(crate) fn harness(dir: &Path) -> Harness {
     let approver = Arc::new(StaticApprover(Decision::Allow));
     let config = HarnessConfig::new(dir.join("data"));
     Harness::open(config, approver, Arc::new(Collect::default())).unwrap()
