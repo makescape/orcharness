@@ -291,7 +291,7 @@ Lifetime: one deadline of 30 s for the whole trial. The launch must end within 1
 deadline, or the end of the host's process (the thread goes with it, and the launcher, which watches its parent, exits
 and closes its job). The trial also checks the gate's stop (`reset.stop()`) while it waits, but nothing calls it on
 Windows: factory reset returns an error there before it stops anything (`reset/mod.rs`, `supported`), so the sentence
-"… a été interrompu par l'arrêt ou la réinitialisation de l'hôte" is never written on Windows. The folder, the ACL
+"... was interrupted by the host's stop or reset" is never written on Windows. The folder, the ACL
 grants and the `CreateProcessW` call are single Win32 calls the deadline cannot interrupt. Cleanup: the AppContainer
 profile (`DeleteAppContainerProfile` through `delete_within`, waiting for the profile lock no longer than what is left
 of the deadline, `ProfileLock::take_within`), then the trial folder with the entries granted on it; each failure is said
