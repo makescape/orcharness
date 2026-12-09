@@ -29,12 +29,12 @@ revision: never modify a consumer application to make this workspace compile or 
 - On Windows, test directories go through `tempdir()` (system drive root): under `C:\Users`, git and Node fail in AppContainer.
 - Exclude a test from a platform only case by case, with its reason written down.
 - A test that cannot run here goes through `termorcharness_sandbox::testing` (`backend_or_skip`, `seatbelt_or_skip`, `skip`) and then
-  `return`: one `SAUTÉ <test> (<fichier:ligne>) : <raison>` line in the `cargo test` output, never a silent `return`. libtest still counts
-  the test as `ok`: read the `SAUTÉ` lines. With `TERMORCHARNESS_CONTRACT_REQUIRED=1`, a skip fails the test.
+  `return`: one `SKIPPED <test> (<file:line>): <reason>` line in the `cargo test` output, never a silent `return`. libtest still counts
+  the test as `ok`: read the `SKIPPED` lines. With `TERMORCHARNESS_CONTRACT_REQUIRED=1`, a skip fails the test.
   On Linux, the Landlock backend requires kernel 6.7+ and user namespaces: without them, any test that launches an engine
   or a kernel is skipped. In Docker, launch the container with `--security-opt seccomp=unconfined --security-opt systempaths=unconfined`
   (never `--privileged`), and run tests as a non-root user. Only contracts for missing CLIs are then skipped; on macOS, none are.
-- Contract tests (`crates/termorcharness-engine-*/tests`) launch installed Codex and Claude Code offline: no subscription is used. A Codex or OpenCode that is not the pinned version is skipped (`SAUTÉ`); the Claude contract checks the installed version whatever it is and prints a `CONTRAT … pas la version validée` line when it is not `CLAUDE_VERSION`. Only `TERMORCHARNESS_<ENGINE>_CONTRACT_VERSION`, when someone sets it (nightly drift, `validate-engine`), requires an exact version: if a test fails on it, read that variable and `CODEX_VERSION` / `CLAUDE_VERSION` before fixing anything else.
+- Contract tests (`crates/termorcharness-engine-*/tests`) launch installed Codex and Claude Code offline: no subscription is used. A Codex or OpenCode that is not the pinned version is skipped (`SKIPPED`); the Claude contract checks the installed version whatever it is and prints a `CONTRAT … pas la version validée` line when it is not `CLAUDE_VERSION`. Only `TERMORCHARNESS_<ENGINE>_CONTRACT_VERSION`, when someone sets it (nightly drift, `validate-engine`), requires an exact version: if a test fails on it, read that variable and `CODEX_VERSION` / `CLAUDE_VERSION` before fixing anything else.
 - A `bench` run whose control (`"control": true`) fails is invalid: do not derive a score from it.
 
 ## When it fails at runtime

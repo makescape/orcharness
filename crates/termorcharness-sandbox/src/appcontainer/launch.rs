@@ -69,12 +69,12 @@ pub(crate) fn command<A: AsRef<OsStr>>(
     profile: &SandboxProfile,
 ) -> Result<Command, SandboxError> {
     let (launcher, flag) = launcher().ok_or(SandboxError::Unsupported(
-        "lanceur termorcharness-sandbox-launch.exe introuvable",
+        "launcher termorcharness-sandbox-launch.exe not found",
     ))?;
     // An ACL grants existing paths: a family of names to come has no equivalent.
     if !profile.writable_siblings.is_empty() {
         return Err(SandboxError::Unsupported(
-            "fichiers écrits par nom (writable_siblings) hors d'AppContainer seulement",
+            "files written by name (writable_siblings) outside AppContainer only",
         ));
     }
     let resolve = |path: &PathBuf| {
@@ -249,15 +249,15 @@ fn guard_git(
                 .map(|e| e.to_string())
                 .collect();
             let rollback = match undone.is_empty() {
-                true => "les refus déjà posés par ce lancement ont été retirés".to_owned(),
+                true => "the denials this launch had already set were removed".to_owned(),
                 false => format!(
-                    "retrait incomplet des refus déjà posés ({}) : voir docs/agents/windows.md",
-                    undone.join(" ; ")
+                    "the denials already set were not all removed ({}): see docs/agents/windows.md",
+                    undone.join("; ")
                 ),
             };
             return Err(SandboxError::Grant(
                 path,
-                format!("protection du .git (sandbox.windows_guard) : {error} ; {rollback}"),
+                format!(".git protection (sandbox.windows_guard): {error}; {rollback}"),
             ));
         }
     }
@@ -267,7 +267,7 @@ fn guard_git(
 fn guard_error(path: &Path, error: io::Error) -> SandboxError {
     SandboxError::Grant(
         path.to_path_buf(),
-        format!("protection du .git (sandbox.windows_guard) : {error} ; rien n'a été posé"),
+        format!(".git protection (sandbox.windows_guard): {error}; nothing was set"),
     )
 }
 
@@ -300,7 +300,7 @@ pub(crate) fn unconfined_command<A: AsRef<OsStr>>(
     args: &[A],
 ) -> Result<Command, SandboxError> {
     let (launcher, flag) = launcher().ok_or(SandboxError::Unsupported(
-        "lanceur termorcharness-sandbox-launch.exe introuvable",
+        "launcher termorcharness-sandbox-launch.exe not found",
     ))?;
     let mut command = Command::new(launcher);
     command.args(flag);
@@ -374,7 +374,7 @@ pub(crate) fn parse(arguments: impl Iterator<Item = OsString>) -> Option<Launch>
 /// means, closes the job and with it every process of the tree.
 pub fn launch(arguments: impl Iterator<Item = OsString>) -> u32 {
     let Some(mut launch) = parse(arguments) else {
-        eprintln!("termorcharness-sandbox-launch : arguments invalides");
+        eprintln!("termorcharness-sandbox-launch: invalid arguments");
         return 125;
     };
     // Meant for the launcher only: the child inherits its environment.
@@ -387,7 +387,7 @@ pub fn launch(arguments: impl Iterator<Item = OsString>) -> u32 {
             Some(bytes) => launch.job_memory = Some(bytes),
             // A cap asked for and not understood must not mean no cap.
             None => {
-                eprintln!("termorcharness-sandbox-launch : plafond mémoire illisible {memory:?}");
+                eprintln!("termorcharness-sandbox-launch: unreadable memory cap {memory:?}");
                 return 125;
             }
         }
@@ -395,7 +395,7 @@ pub fn launch(arguments: impl Iterator<Item = OsString>) -> u32 {
     match spawn_and_wait(&launch) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("termorcharness-sandbox-launch : {error}");
+            eprintln!("termorcharness-sandbox-launch: {error}");
             125
         }
     }

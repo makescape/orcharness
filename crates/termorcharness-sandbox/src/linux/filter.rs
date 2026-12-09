@@ -59,9 +59,8 @@ fn program_with(
     services: Services,
     extra: BTreeMap<i64, Vec<SeccompRule>>,
 ) -> Result<BpfProgram, String> {
-    let error = |e: seccompiler::BackendError| format!("seccomp : {e}");
-    let arch =
-        TargetArch::try_from(std::env::consts::ARCH).map_err(|e| format!("seccomp : {e}"))?;
+    let error = |e: seccompiler::BackendError| format!("seccomp: {e}");
+    let arch = TargetArch::try_from(std::env::consts::ARCH).map_err(|e| format!("seccomp: {e}"))?;
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = extra;
     for syscall in REFUSED {
         rules.insert(syscall, Vec::new());
@@ -228,9 +227,8 @@ pub(crate) fn programs_without_namespaces(services: Services) -> Result<Vec<BpfP
 
 /// A filter that refuses `syscalls` with `errno`, whatever their arguments.
 fn refusing(errno: i32, syscalls: &[i64]) -> Result<BpfProgram, String> {
-    let error = |e: seccompiler::BackendError| format!("seccomp : {e}");
-    let arch =
-        TargetArch::try_from(std::env::consts::ARCH).map_err(|e| format!("seccomp : {e}"))?;
+    let error = |e: seccompiler::BackendError| format!("seccomp: {e}");
+    let arch = TargetArch::try_from(std::env::consts::ARCH).map_err(|e| format!("seccomp: {e}"))?;
     let rules = syscalls.iter().map(|s| (*s, Vec::new())).collect();
     let filter = SeccompFilter::new(
         rules,
@@ -244,7 +242,7 @@ fn refusing(errno: i32, syscalls: &[i64]) -> Result<BpfProgram, String> {
 
 /// The first of [`programs_without_namespaces`]: refusals with `EPERM`.
 fn program_without_namespaces(services: Services) -> Result<BpfProgram, String> {
-    let error = |e: seccompiler::BackendError| format!("seccomp : {e}");
+    let error = |e: seccompiler::BackendError| format!("seccomp: {e}");
     let kernel: &[i64] = if services == Services::None {
         &PROCESS_GROUP
     } else {
@@ -282,7 +280,7 @@ fn program_without_namespaces(services: Services) -> Result<BpfProgram, String> 
 /// Installs a filter on the calling thread, for good (`no_new_privs` is set
 /// by Landlock before).
 pub(crate) fn apply(program: &BpfProgram) -> Result<(), String> {
-    seccompiler::apply_filter(program).map_err(|e| format!("seccomp : {e}"))
+    seccompiler::apply_filter(program).map_err(|e| format!("seccomp: {e}"))
 }
 
 #[cfg(test)]

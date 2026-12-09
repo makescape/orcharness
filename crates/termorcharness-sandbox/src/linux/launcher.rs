@@ -125,22 +125,20 @@ fn check() -> Result<Result<Mode, String>, String> {
     let Err(bwrap) = through_bwrap else {
         return Ok(Ok(Mode::Bwrap));
     };
-    let bwrap = bwrap.strip_prefix("Linux : ").unwrap_or(&bwrap);
-    let namespaces = format!("{namespaces}. Par bubblewrap : {bwrap}");
+    let bwrap = bwrap.strip_prefix("Linux: ").unwrap_or(&bwrap);
+    let namespaces = format!("{namespaces}. Through bubblewrap: {bwrap}");
     match landlock_only::status() {
         Ok(()) => Ok(Err(landlock_only::partial(&namespaces))),
         Err(without) => Err(format!(
-            "{namespaces}. Repli sans espaces de noms impossible : {}",
-            without.strip_prefix("Linux : ").unwrap_or(without)
+            "{namespaces}. No fallback without namespaces: {}",
+            without.strip_prefix("Linux: ").unwrap_or(without)
         )),
     }
 }
 
 fn found_launcher() -> Result<Command, String> {
     launcher_command().ok_or_else(|| {
-        format!(
-            "Linux : lanceur {LAUNCHER_FILE} introuvable à côté de l'exécutable ({LAUNCHER_ENV})"
-        )
+        format!("Linux: launcher {LAUNCHER_FILE} not found next to the executable ({LAUNCHER_ENV})")
     })
 }
 
@@ -152,7 +150,7 @@ fn probe(mut launcher: Command, request: &str) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("Linux : lanceur du sandbox injoignable : {e}"))?;
+        .map_err(|e| format!("Linux: sandbox launcher unreachable: {e}"))?;
     if output.status.success() {
         return Ok(());
     }
@@ -160,9 +158,9 @@ fn probe(mut launcher: Command, request: &str) -> Result<(), String> {
     let detail = String::from_utf8_lossy(&output.stderr);
     let detail = detail.trim();
     let detail = detail
-        .strip_prefix("termorcharness-sandbox-launch : ")
+        .strip_prefix("termorcharness-sandbox-launch: ")
         .unwrap_or(detail);
-    Err(format!("Linux : {detail}"))
+    Err(format!("Linux: {detail}"))
 }
 
 /// Builds `program args…` wrapped in the launcher: the profile is resolved
@@ -183,13 +181,13 @@ pub(crate) fn command<A: AsRef<OsStr>>(
     // Landlock grants a hierarchy, not a family of names to come.
     if !profile.writable_siblings.is_empty() {
         return Err(SandboxError::Unsupported(
-            "fichiers écrits par nom (writable_siblings) sous Seatbelt seulement",
+            "files written by name (writable_siblings) under Seatbelt only",
         ));
     }
     let mut plan = resolve(program, args, profile)?;
     plan.via_bwrap = mode() == Ok(Mode::Bwrap);
     let mut command = launcher_command().ok_or(SandboxError::Unsupported(
-        "lanceur termorcharness-sandbox-launch introuvable",
+        "launcher termorcharness-sandbox-launch not found",
     ))?;
     command.args(plan.to_args());
     Ok(command)
@@ -202,8 +200,8 @@ fn gone(error: &std::io::Error) -> bool {
 
 fn unreadable(path: &Path, error: &std::io::Error) -> SandboxError {
     SandboxError::InvalidPath(format!(
-        "chemin protégé {} illisible ({error}) sous un dossier inscriptible du sandbox : \
-         rends le dossier traversable ou retire-le des chemins protégés",
+        "protected path {} unreadable ({error}) under a writable folder of the sandbox: \
+         make the folder traversable or remove it from the protected paths",
         path.display()
     ))
 }
@@ -371,16 +369,16 @@ mod tests {
         let mut failing = Command::new("/bin/sh");
         failing.args([
             "-c",
-            "echo 'termorcharness-sandbox-launch : boucle locale absente' >&2; exit 125",
+            "echo 'termorcharness-sandbox-launch: no loopback' >&2; exit 125",
             "sh",
         ]);
         assert_eq!(
             probe(failing, PROBE_LOOPBACK),
-            Err("Linux : boucle locale absente".into())
+            Err("Linux: no loopback".into())
         );
         assert_eq!(
             probe(Command::new("/bin/false"), PROBE_LOOPBACK),
-            Err("Linux : ".into())
+            Err("Linux: ".into())
         );
     }
 
@@ -394,7 +392,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         // SAFETY: plain query.
         if unsafe { libc::geteuid() } == 0 {
-            crate::testing::skip("root passe outre les droits du dossier");
+            crate::testing::skip("root overrides the folder's permissions");
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -444,10 +442,7 @@ mod tests {
             let path = wt.join("config").join(name);
             assert!(refused.contains(&path.display().to_string()), "{refused}");
             assert!(refused.contains("Permission denied"), "{refused}");
-            assert!(
-                refused.contains("rends le dossier traversable"),
-                "{refused}"
-            );
+            assert!(refused.contains("make the folder traversable"), "{refused}");
         }
         for dropped in [outside_plain, outside_guarded] {
             let plan = dropped.unwrap();

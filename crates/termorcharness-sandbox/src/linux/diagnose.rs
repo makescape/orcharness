@@ -7,7 +7,7 @@
 //! /proc or /sys, kept as text so that the tests replay recorded machines. A
 //! read never waits and never takes more than [`READ_LIMIT`] bytes: where a
 //! container put something else at one of these paths (a FIFO, a device), the
-//! fact is "illisible" and the refusal still comes at once. A regular file on
+//! fact is "unreadable" and the refusal still comes at once. A regular file on
 //! a stalled filesystem (FUSE, network) can still make `open` or `read` wait,
 //! so the whole reading runs on a thread of its own and is given
 //! [`READ_TIMEOUT`]: past it the refusal goes out with what failed and the
@@ -222,18 +222,18 @@ impl Machine {
     fn facts(&self) -> String {
         if self.timed_out {
             return format!(
-                "rien : la lecture de /proc et /sys n'a pas répondu en {} s",
+                "nothing: reading /proc and /sys did not answer in {} s",
                 READ_TIMEOUT.as_secs()
             );
         }
-        let unreadable = "illisible";
+        let unreadable = "unreadable";
         let mut facts = vec![
             format!(
-                "noyau (osrelease) : {}",
+                "kernel (osrelease): {}",
                 self.release().unwrap_or(unreadable)
             ),
             format!(
-                "lsm (/sys/kernel/security/lsm) : {}",
+                "lsm (/sys/kernel/security/lsm): {}",
                 self.lsm_list()
                     .map_or(unreadable.to_owned(), |list| list.join(","))
             ),
@@ -251,18 +251,18 @@ impl Machine {
             }
         }
         facts.push(format!(
-            "Seccomp (/proc/self/status) : {}",
+            "Seccomp (/proc/self/status): {}",
             self.seccomp().unwrap_or(unreadable)
         ));
         if let Some(marker) = self.container {
-            facts.push(format!("marqueur de conteneur : {marker}"));
+            facts.push(format!("container marker: {marker}"));
         }
         if self.wsl1() {
-            facts.push("WSL1 (osrelease finit par -Microsoft)".to_owned());
+            facts.push("WSL1 (osrelease ends with -Microsoft)".to_owned());
         } else if self.wsl2() {
-            facts.push("WSL2 (osrelease contient microsoft)".to_owned());
+            facts.push("WSL2 (osrelease contains microsoft)".to_owned());
         }
-        facts.join(" ; ")
+        facts.join("; ")
     }
 }
 
@@ -294,12 +294,13 @@ fn remedy(breadth: Breadth, text: impl Into<String>) -> Remedy {
 
 /// The launcher's system calls a seccomp profile must allow for the namespaces:
 /// `unshare` with these flags, then `mount` (tmpfs, binds, read-only remounts, /proc).
-const NAMESPACE_CALLS: &str = "unshare (CLONE_NEWUSER, CLONE_NEWNS, CLONE_NEWPID) et mount";
+const NAMESPACE_CALLS: &str = "unshare (CLONE_NEWUSER, CLONE_NEWNS, CLONE_NEWPID) and mount";
 /// The three Landlock system calls.
-const LANDLOCK_CALLS: &str = "landlock_create_ruleset, landlock_add_rule et landlock_restrict_self";
+const LANDLOCK_CALLS: &str =
+    "landlock_create_ruleset, landlock_add_rule and landlock_restrict_self";
 
 /// The mount API by descriptor the launcher binds the worktree's `.git` with.
-const MOUNT_API_CALLS: &str = "open_tree, mount_setattr et move_mount";
+const MOUNT_API_CALLS: &str = "open_tree, mount_setattr and move_mount";
 
 /// A seccomp filter is active: allowing the named calls, scoped to this
 /// program; in a container, the whole-profile switch last.
@@ -308,19 +309,21 @@ fn seccomp_remedies(machine: &Machine, calls: &str, remedies: &mut Vec<Remedy>) 
         return;
     }
     let scoped = if machine.container.is_some() {
-        "un profil dérivé de celui du conteneur, --security-opt seccomp=<profil.json>"
+        "a profile derived from the container's, --security-opt seccomp=<profile.json>"
     } else {
-        "sous systemd, RestrictNamespaces= et SystemCallFilter= du service"
+        "under systemd, the service's RestrictNamespaces= and SystemCallFilter="
     };
     remedies.push(remedy(
         Breadth::Program,
-        format!("un filtre seccomp est actif (Seccomp: 2) : s'il refuse {calls}, les autoriser ({scoped})"),
+        format!(
+            "a seccomp filter is active (Seccomp: 2): if it refuses {calls}, allow them ({scoped})"
+        ),
     ));
     if machine.container.is_some() {
         remedies.push(remedy(
             Breadth::ProtectionOffHere,
-            "un filtre seccomp est actif dans ce conteneur : en dernier recours seulement, \
-             --security-opt seccomp=unconfined (la recette de nos tests), jamais --privileged",
+            "a seccomp filter is active in this container: as a last resort only, \
+             --security-opt seccomp=unconfined (the recipe of our tests), never --privileged",
         ));
     }
 }
@@ -331,24 +334,24 @@ fn kernel_remedy(machine: &Machine, abi_too_low: Option<i32>, remedies: &mut Vec
     let old = machine.version().filter(|version| *version < (6, 7));
     let because = match (abi_too_low, old) {
         (Some(abi), _) => format!("Landlock ABI {abi}"),
-        (None, Some((major, minor))) => format!("noyau {major}.{minor}, antérieur à 6.7"),
+        (None, Some((major, minor))) => format!("kernel {major}.{minor}, older than 6.7"),
         (None, None) => return,
     };
     let how = if machine.wsl2() {
-        "un noyau WSL2 6.7 ou plus récent (une version de WSL qui le livre, ou `kernel=` dans \
+        "a WSL2 kernel 6.7 or later (a WSL version that ships one, or `kernel=` in \
          .wslconfig)"
     } else {
-        "un noyau 6.7 ou plus récent"
+        "a kernel 6.7 or later"
     };
-    remedies.push(remedy(Breadth::Kernel, format!("{because} : {how}")));
+    remedies.push(remedy(Breadth::Kernel, format!("{because}: {how}")));
 }
 
-/// `failed. Lu : facts. À faire, du plus ciblé au plus large : remedies.`
+/// `failed. Read: facts. To do, from the narrowest to the broadest: remedies.`
 fn render(failed: String, machine: &Machine, mut remedies: Vec<Remedy>) -> String {
     // Stable: remedies of the same breadth keep the order they were found in.
     remedies.sort_by_key(|remedy| remedy.breadth);
     let advice = if remedies.is_empty() {
-        "Aucune de ces lectures n'explique cet échec".to_owned()
+        "None of these readings explains this failure".to_owned()
     } else {
         let list: Vec<String> = remedies
             .iter()
@@ -356,15 +359,15 @@ fn render(failed: String, machine: &Machine, mut remedies: Vec<Remedy>) -> Strin
             .map(|(index, remedy)| format!("{}) {}", index + 1, remedy.text))
             .collect();
         format!(
-            "À faire, du plus ciblé au plus large : {}",
-            list.join(" ; ")
+            "To do, from the narrowest to the broadest: {}",
+            list.join("; ")
         )
     };
-    format!("{failed}. Lu : {}. {advice}", machine.facts())
+    format!("{failed}. Read: {}. {advice}", machine.facts())
 }
 
-const WSL1: &str = "WSL1 : passer la distribution en WSL2 (`wsl --set-version <distribution> 2`), \
-    WSL1 n'ayant ni Landlock ni espaces de noms";
+const WSL1: &str = "WSL1: switch the distribution to WSL2 (`wsl --set-version <distribution> 2`), \
+    as WSL1 has neither Landlock nor namespaces";
 
 /// The refusal for the kernel's answer to the Landlock version query, or
 /// `None` when it is enough. `machine` is read only for a refusal.
@@ -380,37 +383,37 @@ pub(crate) fn landlock_refusal(
     let mut remedies = Vec::new();
     let failed = match abi {
         Ok(abi) => format!(
-            "Linux : Landlock ABI {abi}, il faut l'ABI {min_abi} pour couper le TCP du kernel et \
-             limiter celui des moteurs"
+            "Linux: Landlock ABI {abi}, ABI {min_abi} is needed to cut the kernel's TCP and \
+             limit the engines'"
         ),
-        Err(error) => format!("Linux : requête de version Landlock : {error}"),
+        Err(error) => format!("Linux: Landlock version query: {error}"),
     };
     if machine.wsl1() {
         remedies.push(remedy(Breadth::Kernel, WSL1));
     }
     if abi.is_err() {
         let wsl = if machine.wsl2() {
-            " ; sous WSL2, `kernelCommandLine` dans .wslconfig"
+            "; under WSL2, `kernelCommandLine` in .wslconfig"
         } else {
             ""
         };
         let enable = format!(
-            "l'activer (`landlock` dans `lsm=` de la ligne de commande du noyau{wsl}) s'il est \
-             compilé dans ce noyau (CONFIG_SECURITY_LANDLOCK, /boot/config-<version>), sinon un \
-             noyau qui l'a"
+            "enable it (`landlock` in `lsm=` of the kernel command line{wsl}) if it is \
+             built into this kernel (CONFIG_SECURITY_LANDLOCK, /boot/config-<version>), otherwise a \
+             kernel that has it"
         );
         match machine.lsm_list() {
             Some(list) if !list.contains(&"landlock") => remedies.push(remedy(
                 Breadth::MachineSetting,
-                format!("Landlock n'est pas dans la liste active : {enable}"),
+                format!("Landlock is not in the active list: {enable}"),
             )),
             // Listed: active, nothing to enable.
             Some(_) => {}
             None => remedies.push(remedy(
                 Breadth::MachineSetting,
                 format!(
-                    "liste lsm illisible : y chercher `landlock` (sur l'hôte pour un conteneur) ; \
-                     s'il manque, {enable}"
+                    "lsm list unreadable: look for `landlock` in it (on the host for a container); \
+                     if it is missing, {enable}"
                 ),
             )),
         }
@@ -434,11 +437,11 @@ pub(crate) enum Step {
 impl Step {
     fn what(self) -> &'static str {
         match self {
-            Step::Unshare => "espace de noms utilisateur refusé",
+            Step::Unshare => "user namespace refused",
             Step::Setgroups => "/proc/self/setgroups",
             Step::UidMap => "/proc/self/uid_map",
             Step::GidMap => "/proc/self/gid_map",
-            Step::PrivateMounts => "espace de noms de montage",
+            Step::PrivateMounts => "mount namespace",
         }
     }
 }
@@ -466,15 +469,15 @@ pub(crate) fn userns_refusal(
         if Machine::sysctl(&machine.userns_clone) == Some("0") {
             remedies.push(remedy(
                 Breadth::MachineSetting,
-                "kernel.unprivileged_userns_clone = 0 : `sudo sysctl -w \
-                 kernel.unprivileged_userns_clone=1`, gardé dans /etc/sysctl.d",
+                "kernel.unprivileged_userns_clone = 0: `sudo sysctl -w \
+                 kernel.unprivileged_userns_clone=1`, kept in /etc/sysctl.d",
             ));
         }
         if Machine::sysctl(&machine.max_userns) == Some("0") {
             remedies.push(remedy(
                 Breadth::MachineSetting,
-                "user.max_user_namespaces = 0 : une valeur positive (`sudo sysctl -w \
-                 user.max_user_namespaces=15000`), gardée dans /etc/sysctl.d",
+                "user.max_user_namespaces = 0: a positive value (`sudo sysctl -w \
+                 user.max_user_namespaces=15000`), kept in /etc/sysctl.d",
             ));
         }
     }
@@ -489,23 +492,23 @@ pub(crate) fn userns_refusal(
         if machine.container.is_none() && machine.apparmor_fs {
             remedies.push(remedy(
             Breadth::Program,
-            "kernel.apparmor_restrict_unprivileged_userns = 1 : ou un profil AppArmor qui accorde \
-             `userns,` à /usr/bin/bwrap sans confiner ce qu'il lance (`flags=(unconfined)`), \
-             par lequel le lanceur passe alors",
+            "kernel.apparmor_restrict_unprivileged_userns = 1: or an AppArmor profile that grants \
+             `userns,` to /usr/bin/bwrap without confining what it starts (`flags=(unconfined)`), \
+             which the launcher then goes through",
             ));
         }
         // Turns the restriction off for every program of the machine: last of all.
         remedies.push(remedy(
             Breadth::ProtectionOffMachine,
-            "kernel.apparmor_restrict_unprivileged_userns = 1 : en dernier recours, ce sysctl à 0, \
-             ce qui lève la restriction pour toute la machine",
+            "kernel.apparmor_restrict_unprivileged_userns = 1: as a last resort, this sysctl at 0, \
+             which lifts the restriction for the whole machine",
         ));
     }
     // A filter can refuse unshare or mount, not the writes to /proc/self.
     if matches!(step, Step::Unshare | Step::PrivateMounts) {
         seccomp_remedies(machine, NAMESPACE_CALLS, &mut remedies);
     }
-    let mut text = render(format!("{} : {error}", step.what()), machine, remedies);
+    let mut text = render(format!("{}: {error}", step.what()), machine, remedies);
     // Under the restriction, an unconfined program gets a namespace without rights:
     // writing its maps is refused (EPERM), which no seccomp filter does.
     if Machine::sysctl(&machine.apparmor_restrict) == Some("1")
@@ -520,33 +523,33 @@ pub(crate) fn userns_refusal(
 
 /// The AppArmor remedy for `launcher`: a command only where it can work as shown.
 fn apparmor_profile(machine: &Machine, launcher: &str) -> String {
-    const OPENING: &str = "kernel.apparmor_restrict_unprivileged_userns = 1 : ";
+    const OPENING: &str = "kernel.apparmor_restrict_unprivileged_userns = 1: ";
     if machine.container.is_some() || !machine.apparmor_fs {
         return format!(
-            "{OPENING}AppArmor n'est pas visible ici (conteneur ou securityfs absent) : aucun \
-             profil ne peut être chargé depuis cette machine. Ce remède vaut pour un harness \
-             lancé sur l'hôte seulement (docs/agents/linux.md de termorcharness)"
+            "{OPENING}AppArmor is not visible here (a container, or no securityfs): no \
+             profile can be loaded from this machine. This remedy holds for a harness \
+             started on the host only (termorcharness docs/agents/linux.md)"
         );
     }
     match &machine.apparmor_script {
         Some(Script::Checkout { script, root }) => format!(
-            "{OPENING}sur une machine de développement seulement, un profil AppArmor qui accorde \
-             `userns,` aux binaires compilés de ce dépôt (des dossiers que ton compte peut \
-             modifier : la restriction est affaiblie pour eux), chargé avec sudo : `{} --dev {}`",
+            "{OPENING}on a development machine only, an AppArmor profile that grants \
+             `userns,` to the binaries built from this repository (folders your account can \
+             modify: the restriction is weakened for them), loaded with sudo: `{} --dev {}`",
             quoted(script),
             quoted(root)
         ),
         Some(Script::Beside(script)) => format!(
-            "{OPENING}un profil AppArmor qui accorde `userns,` au lanceur {launcher} seul, s'il \
-             appartient à root dans des dossiers de root, chargé avec sudo : `{} --path {}`",
+            "{OPENING}an AppArmor profile that grants `userns,` to the launcher {launcher} alone, if it \
+             is owned by root in root's folders, loaded with sudo: `{} --path {}`",
             quoted(script),
             quoted(launcher)
         ),
         None => format!(
-            "{OPENING}un profil AppArmor qui accorde `userns,` au lanceur {launcher} seul, \
-             installé dans un dossier de root : celui que charge l'installateur de l'application \
-             (termorcli : scripts/install.sh), sinon scripts/linux-apparmor-profile.sh du dépôt \
-             termorcharness (--path)"
+            "{OPENING}an AppArmor profile that grants `userns,` to the launcher {launcher} alone, \
+             installed in a folder of root's: the one the application's installer loads \
+             (termorcli: scripts/install.sh), otherwise scripts/linux-apparmor-profile.sh of the \
+             termorcharness repository (--path)"
         ),
     }
 }
@@ -560,7 +563,7 @@ pub(crate) fn mount_api_refusal(error: &io::Error, machine: &Machine) -> String 
     kernel_remedy(machine, None, &mut remedies);
     render(
         format!(
-            "montage par descripteur ({MOUNT_API_CALLS}), qui protège le .git du worktree : {error}"
+            "mount by descriptor ({MOUNT_API_CALLS}), which protects the worktree's .git: {error}"
         ),
         machine,
         remedies,
@@ -599,13 +602,13 @@ mod tests {
 
     /// The remedies of a refusal, in order, cut at their numbers `1) `, `2) `…
     fn remedies(text: &str) -> Vec<String> {
-        let Some((_, mut rest)) = text.split_once("À faire, du plus ciblé au plus large : 1) ")
+        let Some((_, mut rest)) = text.split_once("To do, from the narrowest to the broadest: 1) ")
         else {
             return Vec::new();
         };
         let mut found = Vec::new();
         let mut next = 2;
-        while let Some((remedy, tail)) = rest.split_once(&format!(" ; {next}) ")) {
+        while let Some((remedy, tail)) = rest.split_once(&format!("; {next}) ")) {
             found.push(remedy.to_owned());
             rest = tail;
             next += 1;
@@ -643,15 +646,12 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert!(stuck.timed_out);
         assert!(
-            stuck.facts().starts_with("rien : la lecture"),
+            stuck.facts().starts_with("nothing: reading"),
             "{}",
             stuck.facts()
         );
         let text = userns(Step::Unshare, libc::EPERM, &stuck);
-        assert!(
-            text.starts_with("espace de noms utilisateur refusé : "),
-            "{text}"
-        );
+        assert!(text.starts_with("user namespace refused: "), "{text}");
         let read = Machine::read_within(std::time::Duration::from_secs(5), || machine("6.8.0", 0));
         assert!(!read.timed_out);
         assert_eq!(read.release(), Some("6.8.0"));
@@ -677,8 +677,8 @@ mod tests {
         }
         let raw = super::super::run::wait_child(child).unwrap();
         match super::super::run::code(raw) {
-            2 => crate::testing::skip("espace de noms utilisateur refusé ici"),
-            code => assert_eq!(code, 0, "lecture abandonnée sans fil de lecture"),
+            2 => crate::testing::skip("user namespace refused here"),
+            code => assert_eq!(code, 0, "reading dropped without a reading thread"),
         }
     }
 
@@ -714,27 +714,27 @@ mod tests {
         let text = mount_api_refusal(&errno(libc::ENOSYS), &docker);
         assert!(
             text.starts_with(
-                "montage par descripteur (open_tree, mount_setattr et move_mount), qui protège le \
-                 .git du worktree : "
+                "mount by descriptor (open_tree, mount_setattr and move_mount), which protects the \
+                 worktree's .git: "
             ),
             "{text}"
         );
-        assert!(text.contains("Seccomp (/proc/self/status) : 2"), "{text}");
+        assert!(text.contains("Seccomp (/proc/self/status): 2"), "{text}");
         assert_remedies(
             &text,
             &[
-                "un filtre seccomp est actif (Seccomp: 2) : s'il refuse open_tree, mount_setattr et \
-                 move_mount, les autoriser (un profil dérivé",
-                "un filtre seccomp est actif dans ce conteneur : en dernier recours",
+                "a seccomp filter is active (Seccomp: 2): if it refuses open_tree, mount_setattr and \
+                 move_mount, allow them (a profile derived",
+                "a seccomp filter is active in this container: as a last resort",
             ],
         );
         let plain = mount_api_refusal(&errno(libc::ENOSYS), &machine("6.12.0", 0));
         assert!(
-            plain.ends_with("Aucune de ces lectures n'explique cet échec"),
+            plain.ends_with("None of these readings explains this failure"),
             "{plain}"
         );
         let old = mount_api_refusal(&errno(libc::ENOSYS), &machine("5.4.0", 0));
-        assert_remedies(&old, &["noyau 5.4, antérieur à 6.7"]);
+        assert_remedies(&old, &["kernel 5.4, older than 6.7"]);
     }
 
     #[test]
@@ -752,19 +752,19 @@ mod tests {
         debian.userns_clone = Some("1\n".into());
         let text = landlock(Ok(2), debian);
         assert!(
-            text.starts_with("Linux : Landlock ABI 2, il faut l'ABI 4"),
+            text.starts_with("Linux: Landlock ABI 2, ABI 4 is needed"),
             "{text}"
         );
         assert!(
-            text.contains("noyau (osrelease) : 6.1.0-28-amd64"),
+            text.contains("kernel (osrelease): 6.1.0-28-amd64"),
             "{text}"
         );
         assert!(
             text.contains("kernel.unprivileged_userns_clone = 1"),
             "{text}"
         );
-        assert!(text.contains("Seccomp (/proc/self/status) : 0"), "{text}");
-        assert_remedies(&text, &["Landlock ABI 2 : un noyau 6.7 ou plus récent"]);
+        assert!(text.contains("Seccomp (/proc/self/status): 0"), "{text}");
+        assert_remedies(&text, &["Landlock ABI 2: a kernel 6.7 or later"]);
     }
 
     #[test]
@@ -773,19 +773,19 @@ mod tests {
         rhel.lsm = Some("lockdown,capability,yama,selinux,bpf\n".into());
         let text = landlock(Err(errno(libc::ENOSYS)), rhel);
         assert!(
-            text.starts_with("Linux : requête de version Landlock : "),
+            text.starts_with("Linux: Landlock version query: "),
             "{text}"
         );
         assert!(
-            text.contains("lsm (/sys/kernel/security/lsm) : lockdown,capability,yama,selinux,bpf"),
+            text.contains("lsm (/sys/kernel/security/lsm): lockdown,capability,yama,selinux,bpf"),
             "{text}"
         );
-        assert!(!text.contains("sans Landlock"), "{text}");
+        assert!(!text.contains("without Landlock"), "{text}");
         assert_remedies(
             &text,
             &[
-                "Landlock n'est pas dans la liste active : l'activer",
-                "noyau 5.14, antérieur à 6.7",
+                "Landlock is not in the active list: enable it",
+                "kernel 5.14, older than 6.7",
             ],
         );
     }
@@ -795,7 +795,7 @@ mod tests {
         let mut jammy = machine("5.15.0-91-generic", 0);
         jammy.lsm = Some("lockdown,capability,landlock,yama,apparmor\n".into());
         let text = landlock(Ok(1), jammy);
-        assert_remedies(&text, &["Landlock ABI 1 : un noyau 6.7"]);
+        assert_remedies(&text, &["Landlock ABI 1: a kernel 6.7"]);
     }
 
     #[test]
@@ -805,35 +805,35 @@ mod tests {
             machine("4.4.0-19041-Microsoft", 0),
         );
         assert!(
-            wsl1.contains("WSL1 (osrelease finit par -Microsoft)"),
+            wsl1.contains("WSL1 (osrelease ends with -Microsoft)"),
             "{wsl1}"
         );
         assert_remedies(
             &wsl1,
             &[
-                "liste lsm illisible",
-                "WSL1 : passer la distribution",
-                "noyau 4.4",
+                "lsm list unreadable",
+                "WSL1: switch the distribution",
+                "kernel 4.4",
             ],
         );
         let wsl2 = landlock(Ok(3), machine("6.6.87.2-microsoft-standard-WSL2", 0));
         assert!(
-            wsl2.contains("WSL2 (osrelease contient microsoft)"),
+            wsl2.contains("WSL2 (osrelease contains microsoft)"),
             "{wsl2}"
         );
-        assert_remedies(&wsl2, &["Landlock ABI 3 : un noyau WSL2 6.7"]);
+        assert_remedies(&wsl2, &["Landlock ABI 3: a WSL2 kernel 6.7"]);
         // A recent WSL2 with Landlock off: how to enable it, no newer kernel.
         let mut recent = machine("6.18.3.1-microsoft-standard-WSL2", 0);
         recent.lsm = Some("capability,yama\n".into());
         let off = landlock(Err(errno(libc::EOPNOTSUPP)), recent);
         assert!(off.contains("kernelCommandLine"), "{off}");
-        assert_remedies(&off, &["Landlock n'est pas dans la liste active"]);
+        assert_remedies(&off, &["Landlock is not in the active list"]);
         let refused = userns(
             Step::Unshare,
             libc::EINVAL,
             &machine("4.4.0-22621-Microsoft", 0),
         );
-        assert_remedies(&refused, &["WSL1 : passer la distribution"]);
+        assert_remedies(&refused, &["WSL1: switch the distribution"]);
     }
 
     /// Review case: a list without landlock under a filter gives both remedies,
@@ -844,16 +844,13 @@ mod tests {
         docker.container = Some("/.dockerenv");
         docker.lsm = Some("lockdown,capability,yama,apparmor\n".into());
         let text = landlock(Err(errno(libc::ENOSYS)), docker.clone());
-        assert!(
-            text.contains("marqueur de conteneur : /.dockerenv"),
-            "{text}"
-        );
+        assert!(text.contains("container marker: /.dockerenv"), "{text}");
         assert_remedies(
             &text,
             &[
-                "un filtre seccomp est actif (Seccomp: 2) : s'il refuse landlock_create_ruleset",
-                "Landlock n'est pas dans la liste active",
-                "un filtre seccomp est actif dans ce conteneur : en dernier recours seulement",
+                "a seccomp filter is active (Seccomp: 2): if it refuses landlock_create_ruleset",
+                "Landlock is not in the active list",
+                "a seccomp filter is active in this container: as a last resort only",
             ],
         );
         // Listed: nothing to enable, the filter is left.
@@ -862,23 +859,23 @@ mod tests {
         assert_remedies(
             &listed,
             &[
-                "un filtre seccomp est actif (Seccomp: 2)",
-                "un filtre seccomp est actif dans ce conteneur",
+                "a seccomp filter is active (Seccomp: 2)",
+                "a seccomp filter is active in this container",
             ],
         );
         // Unreadable (securityfs not mounted): where to look.
         docker.lsm = None;
         let unread = landlock(Err(errno(libc::ENOSYS)), docker);
         assert!(
-            unread.contains("lsm (/sys/kernel/security/lsm) : illisible"),
+            unread.contains("lsm (/sys/kernel/security/lsm): unreadable"),
             "{unread}"
         );
         assert_remedies(
             &unread,
             &[
-                "un filtre seccomp est actif (Seccomp: 2)",
-                "liste lsm illisible",
-                "un filtre seccomp est actif dans ce conteneur",
+                "a seccomp filter is active (Seccomp: 2)",
+                "lsm list unreadable",
+                "a seccomp filter is active in this container",
             ],
         );
     }
@@ -891,8 +888,8 @@ mod tests {
         service.lsm = Some("lockdown,capability,landlock,yama,apparmor\n".into());
         let text = landlock(Err(errno(libc::ENOSYS)), service);
         assert!(!text.contains("seccomp=unconfined"), "{text}");
-        assert!(!text.contains("marqueur de conteneur"), "{text}");
-        assert_remedies(&text, &["un filtre seccomp est actif (Seccomp: 2)"]);
+        assert!(!text.contains("container marker"), "{text}");
+        assert_remedies(&text, &["a seccomp filter is active (Seccomp: 2)"]);
         assert!(text.contains("SystemCallFilter="), "{text}");
     }
 
@@ -903,19 +900,19 @@ mod tests {
         let mut debian = machine("6.12.12-amd64", 0);
         debian.userns_clone = Some("0\n".into());
         let later = userns(Step::UidMap, libc::EPERM, &debian);
-        assert!(later.starts_with("/proc/self/uid_map : "), "{later}");
+        assert!(later.starts_with("/proc/self/uid_map: "), "{later}");
         assert!(
             later.contains("kernel.unprivileged_userns_clone = 0"),
             "{later}"
         );
         assert!(
-            later.ends_with("Aucune de ces lectures n'explique cet échec"),
+            later.ends_with("None of these readings explains this failure"),
             "{later}"
         );
         let creation = userns(Step::Unshare, libc::EPERM, &debian);
         assert_remedies(
             &creation,
-            &["kernel.unprivileged_userns_clone = 0 : `sudo sysctl -w"],
+            &["kernel.unprivileged_userns_clone = 0: `sudo sysctl -w"],
         );
         let mut limited = machine("6.12.0-55.el10.x86_64", 0);
         limited.max_userns = Some("0\n".into());
@@ -933,17 +930,14 @@ mod tests {
         both.userns_clone = Some("1\n".into());
         both.apparmor_restrict = Some("1\n".into());
         let text = userns(Step::Unshare, libc::EPERM, &both);
-        assert!(
-            text.starts_with("espace de noms utilisateur refusé : "),
-            "{text}"
-        );
+        assert!(text.starts_with("user namespace refused: "), "{text}");
         assert_remedies(
             &text,
             &[
-                "kernel.apparmor_restrict_unprivileged_userns = 1 : AppArmor n'est pas visible ici (conteneur ou securityfs absent) : aucun profil ne peut être chargé depuis cette machine. Ce remède vaut pour un harness lancé sur l'hôte seulement",
-                "un filtre seccomp est actif (Seccomp: 2) : s'il refuse unshare (CLONE_NEWUSER, CLONE_NEWNS, CLONE_NEWPID) et mount",
-                "un filtre seccomp est actif dans ce conteneur : en dernier recours seulement",
-                "kernel.apparmor_restrict_unprivileged_userns = 1 : en dernier recours, ce sysctl à 0",
+                "kernel.apparmor_restrict_unprivileged_userns = 1: AppArmor is not visible here (a container, or no securityfs): no profile can be loaded from this machine. This remedy holds for a harness started on the host only",
+                "a seccomp filter is active (Seccomp: 2): if it refuses unshare (CLONE_NEWUSER, CLONE_NEWNS, CLONE_NEWPID) and mount",
+                "a seccomp filter is active in this container: as a last resort only",
+                "kernel.apparmor_restrict_unprivileged_userns = 1: as a last resort, this sysctl at 0",
             ],
         );
         // A refused unshare may come from the seccomp filter: no marker for a client.
@@ -957,9 +951,9 @@ mod tests {
         assert_remedies(
             &text,
             &[
-                "kernel.apparmor_restrict_unprivileged_userns = 1 : un profil",
-                "kernel.apparmor_restrict_unprivileged_userns = 1 : ou un profil AppArmor qui accorde `userns,` à /usr/bin/bwrap",
-                "kernel.apparmor_restrict_unprivileged_userns = 1 : en dernier recours",
+                "kernel.apparmor_restrict_unprivileged_userns = 1: an AppArmor profile",
+                "kernel.apparmor_restrict_unprivileged_userns = 1: or an AppArmor profile that grants `userns,` to /usr/bin/bwrap",
+                "kernel.apparmor_restrict_unprivileged_userns = 1: as a last resort",
             ],
         );
         // Refused at the maps under the restriction: the AppArmor case, marked for a client.
@@ -1008,10 +1002,7 @@ mod tests {
             &noble,
             "/home/u/src/termorcharness/target/debug/termorcharnessd",
         );
-        assert!(
-            dev.contains("sur une machine de développement seulement"),
-            "{dev}"
-        );
+        assert!(dev.contains("on a development machine only"), "{dev}");
         assert!(
             dev.ends_with(
                 "`'/home/u/src/termorcharness/scripts/linux-apparmor-profile.sh' --dev \
@@ -1023,12 +1014,11 @@ mod tests {
         noble.apparmor_script = None;
         let none = first(&noble, LAUNCHER);
         assert!(!none.contains("`'"), "{none}");
-        assert!(none.contains("termorcli : scripts/install.sh"), "{none}");
+        assert!(none.contains("termorcli: scripts/install.sh"), "{none}");
         // The sysctl is readable but AppArmor is not (securityfs hidden): no command at all.
         noble.apparmor_fs = false;
         noble.apparmor_script = Some(Script::Beside("/opt/x/linux-apparmor-profile.sh".into()));
-        assert!(first(&noble, LAUNCHER)
-            .contains("aucun profil ne peut être chargé depuis cette machine"));
+        assert!(first(&noble, LAUNCHER).contains("no profile can be loaded from this machine"));
     }
 
     #[test]
@@ -1077,21 +1067,21 @@ mod tests {
         assert_remedies(
             &text,
             &[
-                "un filtre seccomp est actif (Seccomp: 2) : s'il refuse",
-                "un filtre seccomp est actif dans ce conteneur",
+                "a seccomp filter is active (Seccomp: 2): if it refuses",
+                "a seccomp filter is active in this container",
             ],
         );
         // A filter does not refuse the writes to /proc/self.
         let gid = userns(Step::GidMap, libc::EPERM, &docker);
         assert!(
-            gid.ends_with("Aucune de ces lectures n'explique cet échec"),
+            gid.ends_with("None of these readings explains this failure"),
             "{gid}"
         );
         // Nothing read at all.
         let bare = userns(Step::Unshare, libc::EPERM, &Machine::default());
-        assert!(bare.contains("noyau (osrelease) : illisible"), "{bare}");
+        assert!(bare.contains("kernel (osrelease): unreadable"), "{bare}");
         assert!(
-            bare.ends_with("Aucune de ces lectures n'explique cet échec"),
+            bare.ends_with("None of these readings explains this failure"),
             "{bare}"
         );
     }

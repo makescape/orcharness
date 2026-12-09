@@ -25,9 +25,7 @@ fn ready() -> Option<PathBuf> {
     }
     let found = python();
     if found.is_none() {
-        termorcharness_sandbox::testing::skip(
-            "aucun Python 3 hors de /usr/bin pour sonder Seatbelt",
-        );
+        termorcharness_sandbox::testing::skip("no Python 3 outside /usr/bin to probe Seatbelt");
     }
     found
 }
@@ -283,7 +281,7 @@ fn installed(name: &str) -> Option<(PathBuf, PathBuf)> {
 fn succeeded(what: &str, output: &Output) -> String {
     assert!(
         output.status.success(),
-        "{what} : {}{}",
+        "{what}: {}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -321,7 +319,7 @@ fn the_kernel_profile_still_runs_ordinary_programs() {
         .unwrap();
     assert_eq!(
         task.python(&python, facts, &profile),
-        succeeded("python hors sandbox", &outside)
+        succeeded("python outside the sandbox", &outside)
     );
     let modules = "import importlib.util\n\
                    print(all(importlib.util.find_spec(m) for m in ('numpy', 'pandas')))";
@@ -338,7 +336,7 @@ fn the_kernel_profile_still_runs_ordinary_programs() {
                      print(float((a @ a).sum()), len(pandas.DataFrame({'x': range(5)})))";
         assert_eq!(task.python(&python, numpy, &profile), "27000000.0 5");
     } else {
-        termorcharness_sandbox::testing::skip("numpy et pandas absents de cet interpréteur");
+        termorcharness_sandbox::testing::skip("numpy and pandas missing from this interpreter");
     }
 
     let git = Path::new("/usr/bin/git");
@@ -360,7 +358,7 @@ fn the_kernel_profile_still_runs_ordinary_programs() {
             .env("GIT_COMMITTER_EMAIL", "t@t")
             .output()
             .unwrap();
-        succeeded("git hors sandbox", &status);
+        succeeded("git outside the sandbox", &status);
     };
     repository(&["init", "-q", "--template="]);
     std::fs::write(task.worktree.join("a.txt"), "a").unwrap();
@@ -395,7 +393,7 @@ fn the_kernel_profile_still_runs_ordinary_programs() {
             let output = task.run(&node, &["-e", script], &profile);
             assert_eq!(succeeded("node -e", &output), "true true true");
         }
-        None => termorcharness_sandbox::testing::skip("node absent"),
+        None => termorcharness_sandbox::testing::skip("node missing"),
     }
     match cargo {
         Some(((cargo, _), home)) => {
@@ -407,7 +405,7 @@ fn the_kernel_profile_still_runs_ordinary_programs() {
             let output = task.run_with(&cargo, &["--version"], &profile, &env);
             assert!(succeeded("cargo --version", &output).starts_with("cargo "));
         }
-        None => termorcharness_sandbox::testing::skip("cargo absent"),
+        None => termorcharness_sandbox::testing::skip("cargo missing"),
     }
 }
 
@@ -438,7 +436,10 @@ fn multiprocessing_locks_stay_closed_in_a_cell() {
         .args(["-I", "-B", "-c", code])
         .output()
         .unwrap();
-    assert_eq!(succeeded("python hors sandbox", &outside), "ok sh-ok");
+    assert_eq!(
+        succeeded("python outside the sandbox", &outside),
+        "ok sh-ok"
+    );
     assert_eq!(task.python(&python, code, &profile), "refused sh-ok");
 }
 
@@ -587,7 +588,7 @@ impl Repo {
             .current_dir(cwd)
             .output()
             .unwrap();
-        succeeded("git hors sandbox", &output);
+        succeeded("git outside the sandbox", &output);
     }
 
     /// A repository at the root with one commit, its `.git` a directory with a
@@ -665,24 +666,24 @@ impl Repo {
         let describe = |path: &Path| match std::fs::symlink_metadata(path) {
             Err(_) => "absent".to_owned(),
             Ok(m) if m.is_symlink() => {
-                format!("lien {:?}", std::fs::read_link(path).unwrap())
+                format!("link {:?}", std::fs::read_link(path).unwrap())
             }
-            Ok(m) if m.is_file() => format!("fichier {:?}", std::fs::read_to_string(path)),
+            Ok(m) if m.is_file() => format!("file {:?}", std::fs::read_to_string(path)),
             Ok(_) => {
                 let mut names: Vec<_> = std::fs::read_dir(path)
                     .unwrap()
                     .map(|e| e.unwrap().file_name())
                     .collect();
                 names.sort();
-                format!("dossier {names:?}")
+                format!("folder {names:?}")
             }
         };
         // `.git` by its kind alone: what lies in it besides the settings is writable.
         let entry = match describe(&git) {
-            kind if kind.starts_with("dossier") => "dossier".to_owned(),
+            kind if kind.starts_with("folder") => "folder".to_owned(),
             kind => kind,
         };
-        let mut state = vec![format!("racine {}", self.root.is_dir()), entry];
+        let mut state = vec![format!("root {}", self.root.is_dir()), entry];
         for name in [
             "config",
             "config.worktree",
@@ -704,18 +705,21 @@ fn refused_by_the_rule(python: &Path, make: &dyn Fn() -> Repo, script: &str) {
     let repo = make();
     let before = repo.guarded();
     let output = repo.sh(python, &repo.profile(python, true), script);
-    assert!(!output.status.success(), "accepté sous la règle : {script}");
+    assert!(
+        !output.status.success(),
+        "accepted under the rule: {script}"
+    );
     assert_eq!(repo.guarded(), before, "{script}");
     let twin = make();
     let control = twin.sh(python, &twin.profile(python, false), script);
-    succeeded(&format!("témoin sans la règle : {script}"), &control);
+    succeeded(&format!("control without the rule: {script}"), &control);
 }
 
 /// `script` run whole under the `.git` rule.
 #[track_caller]
 fn allowed_under_the_rule(python: &Path, repo: &Repo, script: &str) {
     let output = repo.sh(python, &repo.profile(python, true), script);
-    succeeded(&format!("sous la règle : {script}"), &output);
+    succeeded(&format!("under the rule: {script}"), &output);
 }
 
 /// A confined cell cannot replace the worktree's `.git` entry nor write the four
@@ -730,7 +734,7 @@ fn a_cell_cannot_plant_code_for_git_in_the_worktree() {
     };
     let git = Command::new("/usr/bin/git").arg("--version").output();
     if !git.is_ok_and(|output| output.status.success()) {
-        termorcharness_sandbox::testing::skip("git absent (/usr/bin/git --version échoue)");
+        termorcharness_sandbox::testing::skip("git missing (/usr/bin/git --version fails)");
         return;
     }
     let python = python.as_path();
@@ -827,7 +831,7 @@ fn a_cell_cannot_plant_code_for_git_in_the_worktree() {
         .current_dir(&linked.root)
         .output()
         .unwrap();
-    succeeded("commit hors sandbox", &outside);
+    succeeded("commit outside the sandbox", &outside);
 
     // A folder without git: no `.git` at its root, of any kind; a repository in a
     // sub-folder still is made there.

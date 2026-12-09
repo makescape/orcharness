@@ -131,7 +131,7 @@ pub(crate) fn spawn_and_wait(launch: &Launch) -> io::Result<u32> {
         // A job of that name already there is someone else's: its caps are not ours.
         if job_name.is_some() && GetLastError() == ERROR_ALREADY_EXISTS {
             CloseHandle(job);
-            return Err(io::Error::other("job déjà existant sous ce nom"));
+            return Err(io::Error::other("a job of that name already exists"));
         }
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;

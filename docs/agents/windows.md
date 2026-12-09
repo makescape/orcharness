@@ -142,8 +142,8 @@ kernel until the next launch). Specific to this mechanism:
   decided before anything is written; the DACL of each path is read just before it is changed, and kept for rollback
   only when this launch really wrote it (`deny_held` says whether it added an entry). When a later write fails, every
   path kept gets its DACL back (`SavedDacl`, written back through `SetNamedSecurityInfoW` like the change itself),
-  then the launch fails with "protection du .git (sandbox.windows_guard) : … ; les refus déjà posés par ce lancement
-  ont été retirés". If writing one back fails too, the message says "retrait incomplet" and the targeted removal below
+  then the launch fails with ".git protection (sandbox.windows_guard): ...; the denials this launch had already set
+  were removed". If writing one back fails too, the message says "were not all removed" and the targeted removal below
   is the way out. Two host processes on one machine are not serialized: a rollback of
   one can undo an entry the other wrote meanwhile on the same path.
 - A denial that succeeded stays on its file after the kernel, and after the flag is turned off. To remove only the
@@ -244,7 +244,7 @@ rename over `config`, `ReplaceFile`, a new hard link, a write through an existin
 linked worktree's `.git` rewritten, replaced, removed or moved: each refused, each on a twin without the flag
 accepted; what is absent at launch stays creatable), `under_the_windows_guard_a_short_name_reaches_the_same_denial`,
 `without_the_windows_guard_the_git_rule_changes_nothing` (same DACLs as a launch without `git_protected`, the changes
-accepted; with the flag, a deny entry appears), and the three `observe_` tests above, which print `OBSERVÉ …` and
+accepted; with the flag, a deny entry appears), and the three `observe_` tests above, which print `OBSERVED ...` and
 assert only their control: record what they print here. Then in the
 app: `{"sandbox.windows_guard": true}` in `<data>\flags.json` (or `TERMORCHARNESS_FLAGS=sandbox.windows_guard=on`, or
 `--flag sandbox.windows_guard` on the CLI), restart, read the precondition lines in the log (a data folder under the
@@ -281,9 +281,9 @@ host's, which may hold provider keys. Folder: `<data>\scratch\.sandbox-probe\tri
 Its outcome is one line of the host's log (`[termorcharness] …` on stderr: the window's log, `termorcharnessd.log` for the
 daemon): nothing in the RPC contract or the window changes, and `available()` and every decision are unchanged. The
 child's output is never copied there: the line gives the launcher's exit code and, when the launch itself failed, the
-Win32 error code. Sentences: "AppContainer : test du lanceur réussi en N ms", "le test du lanceur AppContainer a
-échoué : le lanceur est sorti avec le code N[, erreur Win32 M] ; …", "… n'a pas pu être tenté : <raison> ; …", "… n'a
-pas fini en 15 s et a été arrêté ; …", each failure followed by what to try, and "; nettoyage incomplet : …" when the
+Win32 error code. Sentences: "AppContainer: launcher test passed in N ms", "the AppContainer launcher test
+failed: the launcher exited with code N[, Win32 error M]; ...", "... could not be tried: <reason>; ...", "... did
+not finish in 15 s and was stopped; ...", each failure followed by what to try, and "; incomplete cleanup: ..." when the
 cleanup left something.
 
 Lifetime: one deadline of 30 s for the whole trial. The launch must end within 15 s (a kernel's `startup_timeout`) and

@@ -48,13 +48,13 @@ pub use linux::launch;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
-    #[error("sandbox indisponible sur cette plateforme : {0}")]
+    #[error("sandbox unavailable on this platform: {0}")]
     Unsupported(&'static str),
-    #[error("chemin refusé pour le profil sandbox : {0}")]
+    #[error("path refused for the sandbox profile: {0}")]
     InvalidPath(String),
-    #[error("chemin introuvable : {0}")]
+    #[error("path not found: {0}")]
     Missing(PathBuf),
-    #[error("droits de la sandbox sur {0} : {1}")]
+    #[error("sandbox rights on {0}: {1}")]
     Grant(PathBuf, String),
 }
 
@@ -440,8 +440,8 @@ pub fn loopback_status() -> Result<(), &'static str> {
 }
 
 /// Why an AppContainer refuses [`Services::EngineLoopback`].
-const WINDOWS_LOOPBACK: &str = "Windows : boucle locale d'un moteur refusée, l'exemption de \
-    l'AppContainer exige un administrateur et ouvre tous les services locaux";
+const WINDOWS_LOOPBACK: &str = "Windows: an engine's loopback refused, the AppContainer \
+    exemption needs an administrator and opens every local service";
 
 /// Runs the launcher and exits when this process was started as one; otherwise
 /// makes it the launcher of its own children. First line of `main` of every
@@ -557,7 +557,7 @@ fn resolve_through(path: &Path, hops: u32) -> Result<PathBuf, SandboxError> {
         match termorcharness_platform::canonicalize(folder) {
             Ok(_) if ambiguous() => {
                 return Err(refused(
-                    "« .. » après un dossier absent : destination inconnue".into(),
+                    "\"..\" after a missing folder: unknown destination".into(),
                 ))
             }
             Ok(resolved) => return Ok(plain(below(resolved))),
@@ -573,7 +573,7 @@ fn resolve_through(path: &Path, hops: u32) -> Result<PathBuf, SandboxError> {
                     let destination =
                         std::fs::read_link(folder).map_err(|e| refused(e.to_string()))?;
                     if hops == 0 {
-                        return Err(refused("trop de liens à suivre".into()));
+                        return Err(refused("too many links to follow".into()));
                     }
                     let destination = match folder.parent() {
                         Some(parent) => parent.join(destination),
@@ -590,7 +590,7 @@ fn resolve_through(path: &Path, hops: u32) -> Result<PathBuf, SandboxError> {
         .any(|part| part == std::path::Component::ParentDir)
     {
         return Err(refused(
-            "« .. » après un dossier absent : destination inconnue".into(),
+            "\"..\" after a missing folder: unknown destination".into(),
         ));
     }
     Ok(plain(path.to_path_buf()))
@@ -621,7 +621,7 @@ pub fn refuse_around(root: &Path, denied: &[PathBuf]) -> Result<(), SandboxError
         let held = resolve_existing(held)?;
         if held.starts_with(&resolved) {
             return Err(SandboxError::InvalidPath(format!(
-                "{} contient {}, que le sandbox doit refuser (données des comptes de termorcharness, dossiers personnels…) : lancement refusé, choisis un dossier qui ne le contient pas",
+                "{} holds {}, which the sandbox must refuse (termorcharness account data, personal folders...): launch refused, choose a folder that does not hold it",
                 resolved.display(),
                 held.display()
             )));
@@ -687,7 +687,7 @@ pub fn required_roots() -> Result<Vec<PathBuf>, SandboxError> {
 fn profile_roots(profile: Option<PathBuf>) -> Result<Vec<PathBuf>, SandboxError> {
     profile.map(|profile| vec![profile]).ok_or_else(|| {
         SandboxError::InvalidPath(
-            "profil Windows de l’utilisateur introuvable : aucun lancement confiné sans lui".into(),
+            "the user's Windows profile was not found: no confined launch without it".into(),
         )
     })
 }
@@ -730,7 +730,7 @@ pub fn refuse_enclosing(folder: &Path, data_dir: &Path) -> Result<(), SandboxErr
     let data = resolve_existing(data_dir)?;
     if data.starts_with(&folder) {
         return Err(SandboxError::InvalidPath(format!(
-            "{} contient les données de termorcharness ({}), dont les connexions des comptes : choisis un dossier qui ne les contient pas",
+            "{} holds the termorcharness data ({}), including the accounts' logins: choose a folder that does not hold it",
             folder.display(),
             data.display()
         )));
@@ -940,7 +940,7 @@ mod enclosing {
         }
         for folder in [dir.path(), &dir.path().join("var"), &data] {
             let error = refuse_enclosing(folder, &data).unwrap_err().to_string();
-            assert!(error.contains("données de termorcharness"), "{error}");
+            assert!(error.contains("termorcharness data"), "{error}");
         }
         for folder in [&inside, &beside] {
             assert!(refuse_enclosing(folder, &data).is_ok(), "{folder:?}");
@@ -971,7 +971,7 @@ mod enclosing {
         let error = launch(granted.join("lib/termorcharness"))
             .unwrap_err()
             .to_string();
-        assert!(error.contains("lancement refusé"), "{error}");
+        assert!(error.contains("launch refused"), "{error}");
         let locked = dir.path().join("locked");
         std::fs::create_dir_all(locked.join("inner")).unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -981,7 +981,7 @@ mod enclosing {
         // Root reads through a mode of 000: nothing to tell apart then.
         if unreadable {
             let error = refused.unwrap_err().to_string();
-            assert!(error.contains("droits de la sandbox"), "{error}");
+            assert!(error.contains("sandbox rights"), "{error}");
         }
     }
 
@@ -1046,7 +1046,7 @@ mod enclosing {
     #[cfg(windows)]
     #[test]
     fn a_grant_of_or_around_the_system_s_user_profile_is_refused() {
-        let profile = user_profile().expect("profil donné par Windows");
+        let profile = user_profile().expect("profile given by Windows");
         let granting = |root: PathBuf| SandboxProfile {
             readable: vec![root],
             denied: Vec::new(),
@@ -1065,7 +1065,7 @@ mod enclosing {
     fn the_required_roots_are_the_system_s_profile() {
         assert_eq!(
             required_roots().unwrap(),
-            [user_profile().expect("profil donné par Windows")]
+            [user_profile().expect("profile given by Windows")]
         );
     }
 
@@ -1078,7 +1078,7 @@ mod enclosing {
     fn a_profile_the_system_cannot_tell_is_a_refusal() {
         let error = profile_roots(None).unwrap_err().to_string();
         assert!(
-            error.contains("profil Windows de l’utilisateur introuvable"),
+            error.contains("the user's Windows profile was not found"),
             "{error}"
         );
         let profile = PathBuf::from(r"C:\Users\a");
@@ -1125,7 +1125,7 @@ mod enclosing {
         };
         for around in [&prefix, &skills, &data] {
             let error = launch(around).unwrap_err().to_string();
-            assert!(error.contains("lancement refusé"), "{around:?}: {error}");
+            assert!(error.contains("launch refused"), "{around:?}: {error}");
         }
         assert!(launch(&account).is_ok());
     }

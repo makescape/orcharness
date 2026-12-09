@@ -13,14 +13,14 @@ fn landlock_or_skip() -> bool {
         // Without namespaces: `linux_fallback.rs` tests that mode.
         Some(LANDLOCK) if termorcharness_sandbox::partial_reason().is_some() => {
             termorcharness_sandbox::testing::skip(
-                "teste le confinement avec espaces de noms, repli sans eux ici",
+                "tests the confinement with namespaces, fallback without them here",
             );
             false
         }
         Some(LANDLOCK) => true,
         Some(other) => {
             termorcharness_sandbox::testing::skip(format_args!(
-                "teste Landlock, backend ici : {other}"
+                "tests Landlock, backend here: {other}"
             ));
             false
         }
@@ -398,22 +398,22 @@ impl Repo {
         let git = self.root.join(".git");
         let describe = |path: &Path| match std::fs::symlink_metadata(path) {
             Err(_) => "absent".to_owned(),
-            Ok(m) if m.is_symlink() => format!("lien {:?}", std::fs::read_link(path).unwrap()),
-            Ok(m) if m.is_file() => format!("fichier {:?}", std::fs::read_to_string(path)),
+            Ok(m) if m.is_symlink() => format!("link {:?}", std::fs::read_link(path).unwrap()),
+            Ok(m) if m.is_file() => format!("file {:?}", std::fs::read_to_string(path)),
             Ok(_) => {
                 let mut names: Vec<_> = std::fs::read_dir(path)
                     .unwrap()
                     .map(|e| e.unwrap().file_name())
                     .collect();
                 names.sort();
-                format!("dossier {names:?}")
+                format!("folder {names:?}")
             }
         };
         let entry = match describe(&git) {
-            kind if kind.starts_with("dossier") => "dossier".to_owned(),
+            kind if kind.starts_with("folder") => "folder".to_owned(),
             kind => kind,
         };
-        let mut state = vec![format!("racine {}", self.root.is_dir()), entry];
+        let mut state = vec![format!("root {}", self.root.is_dir()), entry];
         for name in [
             "config",
             "config.worktree",
@@ -435,7 +435,7 @@ fn landlock_and_git_or_skip() -> bool {
     }
     let git = Command::new("git").arg("--version").output();
     if !git.is_ok_and(|output| output.status.success()) {
-        termorcharness_sandbox::testing::skip("git absent du PATH");
+        termorcharness_sandbox::testing::skip("git missing from PATH");
         return false;
     }
     true
@@ -448,13 +448,16 @@ fn refused_by_the_rule(make: &dyn Fn() -> Repo, script: &str) {
     let repo = make();
     let before = repo.guarded();
     let output = repo.sh(true, script);
-    assert!(!output.status.success(), "accepté sous la règle : {script}");
+    assert!(
+        !output.status.success(),
+        "accepted under the rule: {script}"
+    );
     assert_eq!(repo.guarded(), before, "{script}");
     let twin = make();
     let control = twin.sh(false, script);
     assert!(
         control.status.success(),
-        "témoin sans la règle : {script} {control:?}"
+        "control without the rule: {script} {control:?}"
     );
 }
 
@@ -463,7 +466,7 @@ fn allowed_under_the_rule(repo: &Repo, script: &str) {
     let output = repo.sh(true, script);
     assert!(
         output.status.success(),
-        "sous la règle : {script} {output:?}"
+        "under the rule: {script} {output:?}"
     );
 }
 
@@ -574,7 +577,7 @@ fn a_git_entry_the_host_replaces_is_held_again_only_at_the_next_launch() {
     while !repo.root.join("ready").exists() {
         assert!(
             start.elapsed() < Duration::from_secs(30),
-            "la cellule n'a pas démarré"
+            "the cell did not start"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1064,7 +1067,7 @@ fn a_launch_that_fails_its_setup_reaps_its_egress_helper() {
         libc = ctypes.CDLL(None, use_errno=True)\n\
         flag = ctypes.c_int(0)\n\
         if libc.prctl(36, 1, 0, 0, 0) != 0 or libc.prctl(37, ctypes.byref(flag), 0, 0, 0) != 0 \
-        or flag.value != 1:\n    sys.exit('PR_SET_CHILD_SUBREAPER refusé : %d' % ctypes.get_errno())\n\
+        or flag.value != 1:\n    sys.exit('PR_SET_CHILD_SUBREAPER refused: %d' % ctypes.get_errno())\n\
         spec = json.loads(sys.argv[1])\n\
         env = dict(os.environ, **spec['env'])\n\
         run = subprocess.run([spec['program']] + spec['args'], env=env, \
@@ -1089,7 +1092,7 @@ fn a_launch_that_fails_its_setup_reaps_its_egress_helper() {
     // helper (`run`): a failure before the fork would name something else.
     let stderr = answer["stderr"].as_str().unwrap();
     assert!(
-        stderr.contains("chemin protégé") && stderr.contains("missing"),
+        stderr.contains("protected path") && stderr.contains("missing"),
         "{stderr}"
     );
     assert_eq!(
@@ -1370,7 +1373,7 @@ impl Absent {
         while !self.scratch.join(name).exists() {
             assert!(
                 start.elapsed() < Duration::from_secs(30),
-                "le programme n'a pas démarré"
+                "the program did not start"
             );
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1454,7 +1457,7 @@ fn under_the_absent_guard_an_absent_protected_path_cannot_be_created() {
         let twin = Absent::new();
         let code = format!("{TRY}print(attempt(lambda: exec({attempt:?})))");
         let answer = run_python(&code, &twin.profile(false), &twin.worktree);
-        assert_eq!(answer, "ok", "témoin sans le flag : {label}");
+        assert_eq!(answer, "ok", "control without the flag: {label}");
     }
 }
 

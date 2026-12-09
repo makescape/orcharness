@@ -56,7 +56,7 @@ fn layout() -> Layout {
     for dir in [&task, &shared, &outside] {
         std::fs::create_dir(dir).unwrap();
     }
-    std::fs::write(shared.join("read.txt"), "lisible").unwrap();
+    std::fs::write(shared.join("read.txt"), "readable").unwrap();
     std::fs::write(outside.join("secret.txt"), "secret").unwrap();
     Layout {
         _root: root,
@@ -91,7 +91,7 @@ fn a_child_reaches_its_paths_and_nothing_else() {
     let output = powershell(&script, &profile, &dirs.task);
     let out = text(&output);
     assert!(output.status.success(), "{out}");
-    assert!(out.contains("read=lisible"), "{out}");
+    assert!(out.contains("read=readable"), "{out}");
     assert!(out.contains("denied-read"), "{out}");
     assert!(out.contains("denied-readonly"), "{out}");
     assert!(out.contains("denied-write"), "{out}");
@@ -332,7 +332,7 @@ fn wait_for_beat(file: &Path) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("le sous-processus n'a jamais démarré");
+    panic!("the subprocess never started");
 }
 
 fn assert_stopped(file: &Path) {
@@ -397,7 +397,7 @@ fn the_tree_dies_with_the_parent() {
 }
 
 #[test]
-#[ignore = "réseau réel"]
+#[ignore = "real network"]
 fn an_engine_reaches_https() {
     let dirs = layout();
     let profile = profile(&[&dirs.task], &[], Services::Engine);
@@ -447,7 +447,7 @@ fn children_of_one_container_can_start_at_the_same_moment() {
 fn git_or_skip() -> Option<PathBuf> {
     let git = termorcharness_sandbox::resolve_program("git".as_ref());
     if git.is_none() {
-        termorcharness_sandbox::testing::skip("git absent du PATH");
+        termorcharness_sandbox::testing::skip("git missing from PATH");
     }
     git
 }
@@ -597,22 +597,22 @@ impl Repo {
         let dot_git = self.root.join(".git");
         let describe = |path: &Path| match std::fs::symlink_metadata(path) {
             Err(_) => "absent".to_owned(),
-            Ok(m) if m.is_symlink() => format!("lien {:?}", std::fs::read_link(path).ok()),
-            Ok(m) if m.is_file() => format!("fichier {:?}", std::fs::read_to_string(path).ok()),
+            Ok(m) if m.is_symlink() => format!("link {:?}", std::fs::read_link(path).ok()),
+            Ok(m) if m.is_file() => format!("file {:?}", std::fs::read_to_string(path).ok()),
             Ok(_) => {
                 let mut names: Vec<_> = std::fs::read_dir(path)
                     .unwrap()
                     .map(|e| e.unwrap().file_name())
                     .collect();
                 names.sort();
-                format!("dossier {names:?}")
+                format!("folder {names:?}")
             }
         };
         let entry = match describe(&dot_git) {
-            kind if kind.starts_with("dossier") => "dossier".to_owned(),
+            kind if kind.starts_with("folder") => "folder".to_owned(),
             kind => kind,
         };
-        let mut state = vec![format!("racine {}", self.root.is_dir()), entry];
+        let mut state = vec![format!("root {}", self.root.is_dir()), entry];
         for name in ["config", "config.worktree", "commondir", "hooks"] {
             state.push(describe(&dot_git.join(name)));
         }
@@ -657,13 +657,16 @@ fn refused_by_the_guard(make: &dyn Fn() -> Repo, script: &str) {
     let repo = make();
     let before = repo.guarded();
     let output = repo.ps(true, script);
-    assert!(!output.status.success(), "accepté sous la règle : {script}");
+    assert!(
+        !output.status.success(),
+        "accepted under the rule: {script}"
+    );
     assert_eq!(repo.guarded(), before, "{script}");
     let twin = make();
     let control = twin.ps(false, script);
     assert!(
         control.status.success(),
-        "témoin sans le flag : {script} {}",
+        "control without the flag: {script} {}",
         text(&control)
     );
 }
@@ -673,7 +676,7 @@ fn allowed_under_the_guard(repo: &Repo, script: &str) {
     let output = repo.ps(true, script);
     assert!(
         output.status.success(),
-        "sous la règle : {script} {}",
+        "under the rule: {script} {}",
         text(&output)
     );
 }
@@ -710,7 +713,7 @@ fn under_the_windows_guard_the_git_entry_and_settings_stay_read_only_while_commi
     let control = in_place().ps(false, &commits);
     assert!(
         control.status.success(),
-        "sans le flag, git ne commite pas dans AppContainer ici : {}",
+        "without the flag, git does not commit in AppContainer here: {}",
         text(&control)
     );
     // The reasoning of `windows_guard.rs`: each file of `.git` keeps its own DELETE.
@@ -863,14 +866,14 @@ fn the_trial_launch_reports_and_leaves_nothing_behind() {
     assert!(
         trial
             .sentence
-            .starts_with("AppContainer : test du lanceur réussi en "),
+            .starts_with("AppContainer: launcher test passed in "),
         "{}",
         trial.sentence
     );
     let parent = scratch.path().join(".sandbox-probe");
     assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
     assert!(task.join("kept").is_file());
-    let container = trial.container.expect("profil nommé");
+    let container = trial.container.expect("named profile");
     let packages = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap();
     assert!(
         !packages.join("Packages").join(&container).exists(),
@@ -912,7 +915,7 @@ fn icacls(path: &Path, args: &[&str]) {
 /// `FILE_DELETE_CHILD`, which the guard denies. Expected unknown until run on Windows:
 /// predicted, a commit fails under the guard. Prints what it saw.
 #[test]
-#[ignore = "à observer sous Windows : résultat attendu inconnu, jamais exécuté (windows.md)"]
+#[ignore = "to observe on Windows: expected result unknown, never run (windows.md)"]
 fn observe_a_commit_when_the_index_grants_no_delete_of_its_own() {
     let Some(git_path) = git_or_skip() else {
         return;
@@ -934,12 +937,12 @@ fn observe_a_commit_when_the_index_grants_no_delete_of_its_own() {
     let control = outcome(false);
     assert!(
         control.status.success(),
-        "sans le flag, le dossier suffisait : {}",
+        "without the flag, the folder was enough: {}",
         text(&control)
     );
     let guarded = outcome(true);
     println!(
-        "OBSERVÉ index sans DELETE propre, sous la règle : {} {}",
+        "OBSERVED index without its own DELETE, under the rule: {} {}",
         guarded.status,
         text(&guarded)
     );
@@ -950,7 +953,7 @@ fn observe_a_commit_when_the_index_grants_no_delete_of_its_own() {
 /// does not reach it. Expected unknown until run on Windows: predicted, it stays
 /// writable under the guard. Prints what it saw.
 #[test]
-#[ignore = "à observer sous Windows : résultat attendu inconnu, jamais exécuté (windows.md)"]
+#[ignore = "to observe on Windows: expected result unknown, never run (windows.md)"]
 fn observe_a_hook_with_a_protected_dacl_and_its_own_write_grant() {
     let Some(git_path) = git_or_skip() else {
         return;
@@ -969,12 +972,12 @@ fn observe_a_hook_with_a_protected_dacl_and_its_own_write_grant() {
     let control = make().ps(false, append);
     assert!(
         control.status.success(),
-        "témoin sans le flag : {}",
+        "control without the flag: {}",
         text(&control)
     );
     let output = make().ps(true, append);
     println!(
-        "OBSERVÉ hook à DACL protégée, sous la règle : {} {}",
+        "OBSERVED hook with a protected DACL, under the rule: {} {}",
         output.status,
         text(&output)
     );
@@ -986,7 +989,7 @@ fn observe_a_hook_with_a_protected_dacl_and_its_own_write_grant() {
 /// from `hooks`. Expected unknown until run on Windows: predicted, the hook stays writable
 /// under the guard. Prints what it saw.
 #[test]
-#[ignore = "à observer sous Windows : résultat attendu inconnu, jamais exécuté (windows.md)"]
+#[ignore = "to observe on Windows: expected result unknown, never run (windows.md)"]
 fn observe_a_hook_with_its_own_allow_entry_and_inheritance_on() {
     let Some(git_path) = git_or_skip() else {
         return;
@@ -1004,12 +1007,12 @@ fn observe_a_hook_with_its_own_allow_entry_and_inheritance_on() {
     let control = make().ps(false, append);
     assert!(
         control.status.success(),
-        "témoin sans le flag : {}",
+        "control without the flag: {}",
         text(&control)
     );
     let output = make().ps(true, append);
     println!(
-        "OBSERVÉ hook à entrée d'autorisation propre, héritage actif, sous la règle : {} {}",
+        "OBSERVED hook with its own allow entry, inheritance on, under the rule: {} {}",
         output.status,
         text(&output)
     );
