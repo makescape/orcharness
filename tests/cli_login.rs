@@ -294,7 +294,7 @@ fn a_named_default_account_signs_chatgpt_in_beside_the_codex_cli_login() {
     };
     std::fs::write(machine.home().join(".codex/auth.json"), CLI_CHATGPT).unwrap();
     let (text, log) = machine.login_codex(&codex, "0", &["--account", "default"]);
-    assert!(!text.contains("via le CLI Codex"), "{text}");
+    assert!(!text.contains("through the Codex CLI"), "{text}");
     assert!(text.contains("Logged in to ChatGPT"), "{text}");
     assert!(log.contains("account/login/start"), "{log}");
     assert!(!log.contains("fake-access"), "{log}");
@@ -375,7 +375,7 @@ fn a_codex_home_with_an_api_key_never_announces_the_cli_login() {
     };
     std::fs::write(machine.home().join(".codex/auth.json"), CLI_CHATGPT).unwrap();
     let (text, log) = machine.login_codex(&codex, "apikey", &[]);
-    assert!(!text.contains("via le CLI Codex"), "{text}");
+    assert!(!text.contains("through the Codex CLI"), "{text}");
     assert!(
         !log.contains("chatgptAuthTokens") && !log.contains("fake-access"),
         "{log}"
