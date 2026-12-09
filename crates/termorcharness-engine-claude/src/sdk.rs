@@ -34,7 +34,7 @@ fn version_from(manifest: &str) -> std::io::Result<String> {
     let package: serde_json::Value = serde_json::from_str(manifest)?;
     let version = package["dependencies"]["@anthropic-ai/claude-agent-sdk"]
         .as_str()
-        .ok_or_else(|| std::io::Error::other("version du SDK Claude absente du manifeste"))?;
+        .ok_or_else(|| std::io::Error::other("Claude SDK version missing from the manifest"))?;
     let parts: Vec<_> = version.split('.').collect();
     if parts.len() != 3
         || parts
@@ -42,7 +42,7 @@ fn version_from(manifest: &str) -> std::io::Result<String> {
             .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
     {
         return Err(std::io::Error::other(
-            "le SDK Claude demande une version stable exacte",
+            "the Claude SDK needs an exact stable version",
         ));
     }
     Ok(version.to_owned())
@@ -97,7 +97,7 @@ pub fn still_speaks(bridge: &Path) -> bool {
 }
 
 /// Why a launch refuses its bridge: not the one checked, or another protocol at `initialize`.
-pub const MISMATCH: &str = "protocole ou version du SDK Claude incompatible";
+pub const MISMATCH: &str = "Claude SDK protocol or version incompatible";
 
 /// The first bridge found whose metadata ([`METADATA`] beside it) names it, gives its sha256
 /// and says it speaks [`PROTOCOL_VERSION`]: one left by an older version in the data folder,
@@ -121,9 +121,9 @@ fn choose(candidates: &[PathBuf]) -> std::io::Result<PathBuf> {
         .ok_or_else(|| {
             let found: Vec<_> = found.iter().map(|p| p.display().to_string()).collect();
             std::io::Error::other(format!(
-                "Claude Agent SDK indisponible : aucun pont termorcharness-claude-sdk du protocole \
-                 {PROTOCOL_VERSION} (trouvés : {}, chacun avec son {METADATA}). Réinstaller \
-                 termorcharness, ou désactiver le flag claude.sdk (claude.sdk=off).",
+                "Claude Agent SDK unavailable: no termorcharness-claude-sdk bridge of protocol \
+                 {PROTOCOL_VERSION} (found: {}, each with its {METADATA}). Reinstall \
+                 termorcharness, or turn off the claude.sdk flag (claude.sdk=off).",
                 found.join(", ")
             ))
         })
@@ -228,9 +228,9 @@ fn digest_of(file: &mut std::fs::File) -> Option<String> {
 fn missing(candidates: &[PathBuf]) -> String {
     let searched: Vec<_> = candidates.iter().map(|p| p.display().to_string()).collect();
     format!(
-        "Claude Agent SDK indisponible : termorcharness-claude-sdk introuvable (cherché : {}). \
-         Réinstaller termorcharness ou définir TERMORCHARNESS_CLAUDE_SDK sur le binaire du pont ; \
-         pour revenir à `claude -p`, désactiver le flag claude.sdk (claude.sdk=off).",
+        "Claude Agent SDK unavailable: termorcharness-claude-sdk not found (searched: {}). \
+         Reinstall termorcharness or set TERMORCHARNESS_CLAUDE_SDK to the bridge binary; \
+         to go back to `claude -p`, turn off the claude.sdk flag (claude.sdk=off).",
         searched.join(", ")
     )
 }
@@ -238,11 +238,11 @@ fn missing(candidates: &[PathBuf]) -> String {
 pub(super) fn command(config: &ClaudeConfig, bridge: &Path) -> std::io::Result<Command> {
     if config.mode != Mode::Termorcharness || config.program.len() != 1 {
         return Err(std::io::Error::other(
-            "le SDK demande un binaire Claude Code et le mode kernel",
+            "the SDK needs a Claude Code binary and the kernel mode",
         ));
     }
     let cli = termorcharness_sandbox::resolve_program(&config.program[0])
-        .ok_or_else(|| std::io::Error::other("binaire Claude Code introuvable pour le SDK"))?;
+        .ok_or_else(|| std::io::Error::other("Claude Code binary not found for the SDK"))?;
     let mut config = config.clone();
     // Both executables are readable, but no new writable root or network right.
     if let Some(profile) = &mut config.sandbox {
@@ -423,7 +423,7 @@ mod tests {
         let all = [none.clone(), older.clone(), other.clone(), shipped.clone()];
         assert_eq!(choose(&all).unwrap(), shipped);
         let refused = choose(&[none, older, other]).unwrap_err().to_string();
-        assert!(refused.contains("protocole"), "{refused}");
+        assert!(refused.contains("protocol"), "{refused}");
     }
 
     /// A copy this process may not execute, valid metadata and all, would fail at launch
@@ -435,7 +435,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         // SAFETY: `geteuid` has no precondition.
         if unsafe { libc::geteuid() } == 0 {
-            termorcharness_sandbox::testing::skip("root exécute tout fichier qui a un bit x");
+            termorcharness_sandbox::testing::skip("root runs any file with an x bit");
             return;
         }
         let dir = tempfile::tempdir().unwrap();

@@ -37,16 +37,16 @@ pub fn installed_version(config: &ClaudeConfig) -> Result<Option<String>, AuthEr
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
     #[error(
-        "claude introuvable ou non exécutable ({0}) : installer Claude Code ou définir TERMORCHARNESS_CLAUDE"
+        "claude not found or not executable ({0}): install Claude Code or set TERMORCHARNESS_CLAUDE"
     )]
     Spawn(std::io::Error),
-    #[error("claude auth {command} : délai de {seconds} s dépassé")]
+    #[error("claude auth {command}: timed out after {seconds} s")]
     Timeout { command: String, seconds: u64 },
-    #[error("claude auth {command} : {detail}")]
+    #[error("claude auth {command}: {detail}")]
     Failed { command: String, detail: String },
-    #[error("connexion Claude annulée")]
+    #[error("Claude sign-in cancelled")]
     Cancelled,
-    #[error("le compte du CLI se connecte et se déconnecte dans un terminal (`claude auth login`), pas depuis termorcharness")]
+    #[error("the CLI account signs in and out in a terminal (`claude auth login`), not from termorcharness")]
     Borrowed,
 }
 
@@ -123,7 +123,7 @@ pub fn status(config: &ClaudeConfig) -> Result<Status, AuthError> {
     let stdout = run(&mut command, "status", config.request_timeout)?;
     let value: Value = serde_json::from_str(stdout.trim()).map_err(|e| AuthError::Failed {
         command: "status".into(),
-        detail: format!("réponse illisible ({e})"),
+        detail: format!("unreadable answer ({e})"),
     })?;
     Ok(parse_status(&value))
 }
@@ -172,7 +172,7 @@ pub(crate) fn renew_cli_login(config: &ClaudeConfig) -> Result<(), AuthError> {
     } else {
         Err(AuthError::Failed {
             command: "status".into(),
-            detail: format!("Claude Code n’a pas renouvelé la connexion ({exit})"),
+            detail: format!("Claude Code did not renew the sign-in ({exit})"),
         })
     }
 }
@@ -192,7 +192,7 @@ pub fn login(config: &ClaudeConfig, console: bool) -> Result<(), AuthError> {
     if !exit.success() {
         return Err(AuthError::Failed {
             command: "login".into(),
-            detail: format!("sortie {exit}"),
+            detail: format!("exit {exit}"),
         });
     }
     Ok(())
@@ -293,7 +293,7 @@ pub fn login_detached_as(
             .and_then(|reader| reader.join().ok())
             .map(|text| text.trim().to_owned())
             .filter(|text| !text.is_empty())
-            .unwrap_or_else(|| format!("sortie {exit}"));
+            .unwrap_or_else(|| format!("exit {exit}"));
         return Err(AuthError::Failed {
             command: "login".into(),
             detail,

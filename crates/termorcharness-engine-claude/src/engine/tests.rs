@@ -3,7 +3,7 @@ use std::process::Command;
 
 fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
     let Some(python) = termorcharness_kernel::find_python() else {
-        termorcharness_sandbox::testing::skip("Python indisponible pour le transport scripté");
+        termorcharness_sandbox::testing::skip("Python unavailable for the scripted transport");
         return None;
     };
     let mut command = Command::new(python);
@@ -488,7 +488,7 @@ fn a_bridge_ending_before_the_answer_is_seen_whichever_comes_first() {
     let mut process = ClaudeProcess::spawn(command).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !closed_input.exists() {
-        assert!(Instant::now() < deadline, "entrée jamais fermée");
+        assert!(Instant::now() < deadline, "input never closed");
         std::thread::sleep(Duration::from_millis(10));
     }
     let error = initialize(&mut process);

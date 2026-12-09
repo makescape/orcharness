@@ -84,6 +84,6 @@ mod tests {
         let auto =
             catalog_model(&json!({ "value": "o", "displayName": "O", "supportsAutoMode": true }));
         assert!(auto.unwrap().modes.contains(&PermissionMode::Auto));
-        assert!(catalog_model(&json!({ "displayName": "sans valeur" })).is_none());
+        assert!(catalog_model(&json!({ "displayName": "no value" })).is_none());
     }
 }

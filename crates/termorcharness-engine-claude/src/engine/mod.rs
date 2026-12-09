@@ -114,14 +114,14 @@ fn client_uuid() -> String {
 }
 
 const CLI_NOT_LOGGED_IN: &str =
-    "le Claude Code de la machine n’est plus connecté : `claude auth login` dans un terminal, ou choisis un autre compte";
+    "the machine's Claude Code is no longer signed in: `claude auth login` in a terminal, or pick another account";
 const NOT_LOGGED_IN: &str =
-    "aucun compte Claude connecté : connecter Claude Code sur cette machine (`claude auth login`), se connecter dans Forfait et usage, ou lancer `termorcharness login --engine claude`";
+    "no Claude account signed in: sign Claude Code in on this machine (`claude auth login`), sign in under Plan and usage, or run `termorcharness login --engine claude`";
 /// The CLI's login was renewed on the machine while this process still ran on the access
 /// token it was started with, which the renewal revoked: the login itself is fine. A
 /// diagnostic only: the host says the restart that follows, the CLI command restarts nothing.
 const CLI_TOKEN_STALE: &str =
-    "la connexion de Claude Code a été renouvelée sur la machine pendant que Claude tournait encore avec l’ancienne";
+    "the Claude Code sign-in was renewed on the machine while Claude still ran with the old one";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClaudePermissionMode {
@@ -391,7 +391,7 @@ fn fallback_note(chosen: &Path, refused: &str, shipped: &Path) -> String {
         BRIDGE_ENDED
     };
     format!(
-        "[termorcharness] pont Claude SDK {} refusé ({kind}) : repli sur le pont livré {}",
+        "[termorcharness] Claude SDK bridge {} refused ({kind}): falling back to the shipped bridge {}",
         chosen.display(),
         shipped.display()
     )
@@ -408,7 +408,7 @@ fn ended_before_answer(error: &StreamError) -> bool {
 }
 
 /// Heads the error of an SDK bridge whose output closed before it answered `initialize`.
-const BRIDGE_ENDED: &str = "le pont Claude SDK s’est arrêté avant de répondre à initialize";
+const BRIDGE_ENDED: &str = "the Claude SDK bridge stopped before answering initialize";
 
 fn launch_with(
     config: &ClaudeConfig,
@@ -444,7 +444,7 @@ fn launch_with(
         Err(StreamError::Stopped(reason)) => return Err((EngineError(reason), None)),
         Err(error) => {
             let error = match &config.sdk_bridge {
-                Some(_) if ended_before_answer(&error) => format!("{BRIDGE_ENDED} : {error}"),
+                Some(_) if ended_before_answer(&error) => format!("{BRIDGE_ENDED}: {error}"),
                 _ => error.to_string(),
             };
             let exit = process
@@ -572,7 +572,7 @@ impl ClaudeEngine {
     ) -> Result<ClaudeConfig, EngineError> {
         if config.gateway.is_some() {
             return Err(EngineError(
-                "ce fournisseur Claude n’offre pas de recherche native".into(),
+                "this Claude provider offers no native search".into(),
             ));
         }
         // One search, never kept: its command line says `--no-session-persistence`.
@@ -638,7 +638,7 @@ impl ClaudeEngine {
             let cwd = self
                 .cwd
                 .clone()
-                .ok_or_else(|| EngineError("dossier de travail non défini (set_cwd)".into()))?;
+                .ok_or_else(|| EngineError("working folder not set (set_cwd)".into()))?;
             let started = launch(
                 &self.config,
                 &cwd,
@@ -1021,7 +1021,7 @@ impl Engine for ClaudeEngine {
         engine.set_cwd(
             self.cwd
                 .clone()
-                .ok_or_else(|| EngineError("dossier absent".into()))?,
+                .ok_or_else(|| EngineError("folder missing".into()))?,
         );
         Ok(Box::new(engine))
     }
@@ -1076,20 +1076,20 @@ impl Engine for ClaudeEngine {
     /// new session and the notes it was connected with (a recap). Once per engine.
     fn restore_session(&mut self, session: &str) -> Result<(), EngineError> {
         if self.process.is_some() {
-            return Err(EngineError("Claude est déjà démarré".into()));
+            return Err(EngineError("Claude is already started".into()));
         }
         if !self.loads_sessions() {
-            return Err(EngineError("reprise native indisponible".into()));
+            return Err(EngineError("native resume unavailable".into()));
         }
         if std::mem::replace(&mut self.native.tried, true) {
             return Err(EngineError(
-                "Claude : reprise de session déjà tentée pour cette tâche".into(),
+                "Claude: session resume already tried for this task".into(),
             ));
         }
         let cwd = self
             .cwd
             .clone()
-            .ok_or_else(|| EngineError("dossier de travail non défini (set_cwd)".into()))?;
+            .ok_or_else(|| EngineError("working folder not set (set_cwd)".into()))?;
         let mut config = self.config.clone();
         config.resume_session = Some(session.to_owned());
         config.requested_session = None;
@@ -1135,7 +1135,7 @@ impl Engine for ClaudeEngine {
     }
     fn reset_context(&mut self) -> Result<(), EngineError> {
         if self.pending_call.is_some() {
-            return Err(EngineError("appel d'outil encore en attente".into()));
+            return Err(EngineError("tool call still pending".into()));
         }
         self.process = None;
         self.applied_permission_mode = Some(ClaudePermissionMode::Default);
@@ -1344,7 +1344,7 @@ impl Engine for ClaudeEngine {
         self.output_cut_before_answer = false;
         self.auth_failed = false;
         if let Some(reason) = &self.stopped {
-            return Err(EngineError(format!("session Claude arrêtée : {reason}")));
+            return Err(EngineError(format!("Claude session stopped: {reason}")));
         }
         let session = self.session_id.clone().unwrap_or_default();
         let (mode, applied) = (self.permission_mode, self.applied_permission_mode);
@@ -1509,7 +1509,7 @@ impl ClaudeEngine {
             let pending = self
                 .pending_call
                 .take()
-                .ok_or_else(|| EngineError("résultat d'outil sans appel en attente".into()))?;
+                .ok_or_else(|| EngineError("tool result without a pending call".into()))?;
             // A sub-agent or a card can take minutes: the limit is on the engine's own time.
             self.last_progress = Instant::now();
             self.last_activity = None;
@@ -1517,7 +1517,7 @@ impl ClaudeEngine {
             let process = self
                 .process
                 .as_mut()
-                .ok_or_else(|| EngineError("Claude Code non démarré".into()))?;
+                .ok_or_else(|| EngineError("Claude Code not started".into()))?;
             match pending {
                 PendingCall::Question {
                     request_id,
@@ -1567,7 +1567,7 @@ impl ClaudeEngine {
                         }),
                         _ => {
                             return Err(EngineError(
-                                "réponse à une autre demande d’autorisation Claude".into(),
+                                "answer to another Claude permission request".into(),
                             ))
                         }
                     };
@@ -1601,7 +1601,7 @@ impl ClaudeEngine {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 let reason = format!(
-                    "tour Claude de plus de {} s : interrompu",
+                    "Claude turn longer than {} s: interrupted",
                     self.turn_timeout.as_secs()
                 );
                 self.abandon_request(&reason);
@@ -1630,7 +1630,7 @@ impl ClaudeEngine {
             let message = self
                 .process
                 .as_mut()
-                .ok_or_else(|| EngineError("Claude Code non démarré".into()))?
+                .ok_or_else(|| EngineError("Claude Code not started".into()))?
                 .next(wait)
                 .map_err(err)?;
             if let Some(message) = message.filter(|message| self.matches_active_turn(message)) {
@@ -1652,7 +1652,7 @@ impl ClaudeEngine {
                         {
                             queued_steer = true;
                         } else {
-                            let reason = "Claude Code n’a pas confirmé le message de pilotage";
+                            let reason = "Claude Code did not confirm the steering message";
                             self.stop(reason, false);
                             return Err(EngineError(reason.into()));
                         }
@@ -1684,7 +1684,7 @@ impl ClaudeEngine {
                 }
                 if std::mem::take(&mut self.reasoning_cut) {
                     // Interrupt Claude Code's retry and settle usage before the harness continues.
-                    self.recover_request("réflexion coupée par la limite de sortie")?;
+                    self.recover_request("reasoning cut by the output limit")?;
                     self.output_cut_before_answer = self.continuable;
                     continue;
                 }
@@ -1697,7 +1697,7 @@ impl ClaudeEngine {
                 && self.last_progress.elapsed() >= self.config.stall_timeout
             {
                 let reason = format!(
-                    "requête Claude figée : aucune progression depuis {} min",
+                    "Claude request stalled: no progress for {} min",
                     self.config.stall_timeout.as_secs() / 60
                 );
                 self.recover_request(&reason)?;

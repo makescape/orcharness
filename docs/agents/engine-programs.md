@@ -122,7 +122,7 @@ cargo run -p termorcharness-host --example validate-engine -- codex /chemin/vers
 Without the variable, the Codex and OpenCode contracts skip a version that is not the pinned one. The Claude contract
 requires no version: it checks the one the program reports (Claude Code updates itself, and termorcharness runs the machine's
 current one), so a run checks the pinned version only when that is the one installed. It prints
-`CONTRAT Claude Code <version> vérifié, pas la version validée <pin>` when that is not `CLAUDE_VERSION`, which such a
+`CONTRACT Claude Code <version> checked, not the validated version <pin>` when that is not `CLAUDE_VERSION`, which such a
 run does not validate. Claude runs without a connected account; OpenCode
 only contacts its local fake provider and runs in temporary directories. No paid provider is called.
 

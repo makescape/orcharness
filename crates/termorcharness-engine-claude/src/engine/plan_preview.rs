@@ -93,7 +93,7 @@ mod tests {
             (r#" { "pla"#, ""),
             (r#"n" : "#, ""),
             ("\"# Plan \\", "# Plan "),
-            (r#""Claude\"\nDécision: \uD83"#, "\"Claude\"\nDécision: "),
+            (r#""Claude\"\nDecision: \uD83"#, "\"Claude\"\nDecision: "),
             (r"D\uDE", ""),
             (r#"97" }"#, "🚗"),
         ] {

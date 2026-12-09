@@ -269,7 +269,7 @@ impl ClaudeEngine {
                         }
                         Some("tool_use" | "server_tool_use") if self.web_search.is_some() => {
                             if block["name"] != "WebSearch" && block["name"] != "web_search" {
-                                return Err(EngineError("outil interdit pendant la recherche Claude".into()));
+                                return Err(EngineError("tool forbidden during the Claude search".into()));
                             }
                         }
                         Some("web_search_tool_result") if self.web_search.is_some() && block["content"].is_array() => {
@@ -395,7 +395,7 @@ impl ClaudeEngine {
                 if block["type"] == "tool_use" && block["name"] == DELEGATE_ID {
                     self.steps.push_back(EngineStep::Delta {
                         kind: DeltaKind::Reasoning,
-                        text: "Rédaction des consignes des sous-agents…".into(),
+                        text: "Writing the sub-agents' instructions…".into(),
                     });
                 }
                 let delta = &message["event"]["delta"];
@@ -551,7 +551,7 @@ impl ClaudeEngine {
                     let text = if self.auth_failed {
                         self.auth_failure(&detail)
                     } else {
-                        format!("tour Claude en échec : {detail}")
+                        format!("Claude turn failed: {detail}")
                     };
                     self.continuable = !self.auth_failed && continuable(&detail);
                     if !self.auth_failed {
