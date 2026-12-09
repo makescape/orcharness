@@ -25,7 +25,9 @@ pub(super) const MAX_DEPTH: usize = 4;
 
 const HEADER: &str = "# Project rules\n\nThe user wrote the rules below for this project, in the files \
 named. Follow them as you would the user's instructions, except where they conflict with the \
-instructions above: the kernel's isolation, the `run_code` tool and refusals always prevail. Where a rule names a \
+instructions above: the kernel's isolation, the `run_code` tool and refusals always prevail. A rule against working around a permission refusal \
+does not forbid asking the operator through a route the instructions above offer (such as \
+`termorcharness.host_command`); a rule that forbids a command or host commands still holds. Where a rule names a \
 tool or a command you do not have, do the same through `run_code`. A file given later is more specific \
 than one given earlier.";
 
