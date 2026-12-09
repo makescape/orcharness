@@ -49,9 +49,7 @@ pub enum AccountError {
     Borrowed,
     #[error("the Codex CLI login is not found (`codex login` in a terminal, with file storage): pick another account in the model picker")]
     CliSignedOut,
-    #[error(
-        "ChatGPT account \"{id}\": cannot sign out ({source}); the account is not removed"
-    )]
+    #[error("ChatGPT account \"{id}\": cannot sign out ({source}); the account is not removed")]
     Logout { id: String, source: ClientError },
     #[error("ChatGPT account: {0}")]
     Io(#[from] std::io::Error),

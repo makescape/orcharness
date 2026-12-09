@@ -277,7 +277,10 @@ mod tests {
             value["contentItems"][1]["imageUrl"],
             "[image image/png omitted: 34 characters]"
         );
-        assert_eq!(value["content"][0]["data"], "[image omitted: 12 characters]");
+        assert_eq!(
+            value["content"][0]["data"],
+            "[image omitted: 12 characters]"
+        );
         assert_eq!(value["content"][0]["mimeType"], "image/png");
         assert_eq!(
             value["block"]["source"]["data"],

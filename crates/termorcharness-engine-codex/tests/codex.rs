@@ -416,9 +416,7 @@ fn a_codex_turn_runs_the_tool_in_the_kernel_and_declines_codex_native_approvals(
     let mut task = harness.create_task(&repo, "codex-1", "HEAD").unwrap();
     let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
-    let summary = harness
-        .run_turn(&mut task, "Add up", &mut engine)
-        .unwrap();
+    let summary = harness.run_turn(&mut task, "Add up", &mut engine).unwrap();
 
     assert_eq!((summary.executed, summary.denied), (1, 0));
     assert!(
@@ -1003,9 +1001,7 @@ fn an_engine_compaction_is_journaled_once_and_shown_in_the_thread() {
     let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
     let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
-    let summary = harness
-        .run_turn(&mut task, "Add up", &mut engine)
-        .unwrap();
+    let summary = harness.run_turn(&mut task, "Add up", &mut engine).unwrap();
     assert_eq!((summary.executed, summary.denied), (1, 0));
     let events = harness.journal().events(id, 0, 1000).unwrap();
     let compactions: Vec<_> = events
@@ -1634,9 +1630,7 @@ fn a_quota_window_crossing_a_warning_threshold_is_journaled_once() {
         .unwrap();
     let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
-    harness
-        .run_turn(&mut task, "Work", &mut engine)
-        .unwrap();
+    harness.run_turn(&mut task, "Work", &mut engine).unwrap();
     let warnings: Vec<Value> = harness
         .journal()
         .events("codex-quota-warn", 0, 1000)

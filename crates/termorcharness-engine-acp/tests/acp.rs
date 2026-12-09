@@ -637,7 +637,9 @@ fn the_model_and_plan_mode_go_to_the_session() {
         })
         .unwrap();
     harness.set_mode(&mut task, PermissionMode::Plan).unwrap();
-    harness.run_turn(&mut task, "Plan ahead", &mut engine).unwrap();
+    harness
+        .run_turn(&mut task, "Plan ahead", &mut engine)
+        .unwrap();
     harness.set_mode(&mut task, PermissionMode::Ask).unwrap();
     harness.run_turn(&mut task, "Do it", &mut engine).unwrap();
     let option = &fake.received("session/set_config_option")[0];

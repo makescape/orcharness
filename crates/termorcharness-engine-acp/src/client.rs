@@ -367,8 +367,12 @@ mod tests {
         let root = Path::new("/w/task");
         assert_eq!(relative(root, "/w/task/src/a.rs").unwrap(), "src/a.rs");
         assert_eq!(relative(root, "/w/task/./b").unwrap(), "b");
-        assert!(relative(root, "src/a.rs").unwrap_err().contains("not absolute"));
-        assert!(relative(root, "/w/other/a").unwrap_err().contains("outside"));
+        assert!(relative(root, "src/a.rs")
+            .unwrap_err()
+            .contains("not absolute"));
+        assert!(relative(root, "/w/other/a")
+            .unwrap_err()
+            .contains("outside"));
         assert!(relative(root, "/w/task/../other/a").is_err());
         assert!(relative(root, "/w/task/.git/config")
             .unwrap_err()

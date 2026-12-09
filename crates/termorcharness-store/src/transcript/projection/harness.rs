@@ -639,10 +639,7 @@ fn kernel_state(state: &serde_json::Value) -> String {
         .as_array()
         .is_some_and(|missing| !missing.is_empty())
     {
-        text += &format!(
-            " Not restored: {}.",
-            names(&state["missing"], Some("name"))
-        );
+        text += &format!(" Not restored: {}.", names(&state["missing"], Some("name")));
     }
     text
 }
@@ -687,8 +684,9 @@ mod tests {
             "Prompt cache missed: 23\u{202f}000 tokens sent again without the cache (model changed)"
         );
         let idle = json!({ "missedTokens": 1_500_000, "reason": "idle", "idleMs": 420_000 });
-        assert!(cache_miss(&idle)
-            .ends_with("1\u{202f}500\u{202f}000 tokens sent again without the cache (7 min without a request)"));
+        assert!(cache_miss(&idle).ends_with(
+            "1\u{202f}500\u{202f}000 tokens sent again without the cache (7 min without a request)"
+        ));
     }
 
     #[test]

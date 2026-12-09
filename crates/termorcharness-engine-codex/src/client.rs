@@ -521,6 +521,6 @@ mod tests {
             classify(r#"{"method":"turn/completed","params":{}}"#),
             Incoming::Message(Message::Notification { .. })
         ));
-        assert!(matches!(classify("pas du json"), Incoming::Closed(_)));
+        assert!(matches!(classify("not json"), Incoming::Closed(_)));
     }
 }

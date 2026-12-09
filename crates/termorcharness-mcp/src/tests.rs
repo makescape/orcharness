@@ -584,10 +584,7 @@ done
         "{resources}"
     );
     let prompts = hub.prompts(Some("pages"), &|| false).unwrap_err();
-    assert!(
-        prompts.contains("prompts/list: list too long"),
-        "{prompts}"
-    );
+    assert!(prompts.contains("prompts/list: list too long"), "{prompts}");
     assert!(
         begun.elapsed() < Duration::from_secs(45),
         "{:?}",

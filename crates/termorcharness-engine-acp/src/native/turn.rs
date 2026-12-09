@@ -240,10 +240,7 @@ mod tests {
             "Antigravity",
             "session/prompt: Authentication required".into(),
         );
-        assert!(
-            text.contains("run it once in a terminal"),
-            "{text}"
-        );
+        assert!(text.contains("run it once in a terminal"), "{text}");
         let other = with_login_hint("Antigravity", "session/prompt: overloaded".into());
         assert_eq!(other, "session/prompt: overloaded");
     }

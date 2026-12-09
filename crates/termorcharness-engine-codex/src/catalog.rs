@@ -70,9 +70,8 @@ impl CodexConfig {
         }
         let command = self.base_command(&["debug", "models"])?;
         let output = run_bounded(command, self.request_timeout)?;
-        serde_json::from_slice(&output).map_err(|e| {
-            std::io::Error::other(format!("Codex model catalog unreadable: {e}"))
-        })
+        serde_json::from_slice(&output)
+            .map_err(|e| std::io::Error::other(format!("Codex model catalog unreadable: {e}")))
     }
 
     /// With a borrowed login, `codex_home` has no account: `debug models` falls
@@ -108,9 +107,9 @@ impl CodexConfig {
             .filter(|models| !models.is_empty())
             .ok_or_else(|| std::io::Error::other("Codex model catalog empty"))?;
         for model in models {
-            let model = model.as_object_mut().ok_or_else(|| {
-                std::io::Error::other("Codex model catalog: invalid entry")
-            })?;
+            let model = model
+                .as_object_mut()
+                .ok_or_else(|| std::io::Error::other("Codex model catalog: invalid entry"))?;
             model.insert("multi_agent_version".into(), json!("disabled"));
             model.remove("multi_agent_reasoning_effort");
             if search {
@@ -162,7 +161,10 @@ mod tests {
         };
 
         write(CODEX_VERSION);
-        assert_eq!(config.cli_catalog().unwrap()["models"][0]["slug"], "account");
+        assert_eq!(
+            config.cli_catalog().unwrap()["models"][0]["slug"],
+            "account"
+        );
 
         // Another version may not read it: its own list is safer.
         write("0.0.1");

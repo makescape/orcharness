@@ -25,8 +25,8 @@ fn open_at(dir: Option<&OwnedFd>, name: &CString, flags: libc::c_int) -> io::Res
 
 /// The folder at `path`, not a link to one.
 pub(super) fn open_dir(path: &Path) -> io::Result<OwnedFd> {
-    let path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::other("invalid path"))?;
+    let path =
+        CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::other("invalid path"))?;
     open_at(
         None,
         &path,

@@ -256,8 +256,7 @@ pub static CONTRACT: Contract = Contract::new(
 /// `auth list --format json`: `[{"id", "name", "connections": [{"type", "id", "label",
 /// "method"}]}]`, no secret in it; other fields are ignored.
 pub fn parse_providers(bytes: &[u8]) -> Result<Vec<AuthProvider>, String> {
-    serde_json::from_slice(bytes)
-        .map_err(|e| format!("OpenCode connection list unreadable: {e}"))
+    serde_json::from_slice(bytes).map_err(|e| format!("OpenCode connection list unreadable: {e}"))
 }
 
 /// `models --standalone`: one `provider/model` per line, the providers it reaches. Not

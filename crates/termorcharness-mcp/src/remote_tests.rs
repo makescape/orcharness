@@ -1306,7 +1306,9 @@ fn a_slow_callback_head_respects_cancel_and_deadline() {
     let begun = Instant::now();
     let (login, _) = Login::start(&server, store, Tls::default(), options).unwrap();
     slow(&login);
-    assert!(matches!(wait_done(&login), LoginState::Failed { error } if error.contains("timed out")));
+    assert!(
+        matches!(wait_done(&login), LoginState::Failed { error } if error.contains("timed out"))
+    );
     assert!(
         begun.elapsed() < Duration::from_secs(3),
         "{:?}",

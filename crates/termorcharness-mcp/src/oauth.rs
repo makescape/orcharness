@@ -485,13 +485,10 @@ fn authorization_metadata(issuer: &str, tls: &Tls, wait: Wait) -> Result<Metadat
         }
         let metadata: Metadata = body
             .and_then(|body| serde_json::from_value(body).ok())
-            .ok_or_else(|| {
-                Fail::Failed("authorization server metadata unreadable".into())
-            })?;
+            .ok_or_else(|| Fail::Failed("authorization server metadata unreadable".into()))?;
         if !same_issuer(&metadata.issuer, issuer) {
             return Err(Fail::IssuerChanged(
-                "metadata refused: their issuer is not the announced authorization server"
-                    .into(),
+                "metadata refused: their issuer is not the announced authorization server".into(),
             ));
         }
         return Ok(metadata);
@@ -1240,9 +1237,7 @@ impl Login {
         let name = &spec.name;
         let server_url = match (&spec.transport, &spec.url) {
             (TransportKind::Stdio, _) | (_, None) => {
-                return Err(format!(
-                    "{name}: a stdio server has no OAuth sign-in"
-                ))
+                return Err(format!("{name}: a stdio server has no OAuth sign-in"))
             }
             (_, Some(url)) => url.clone(),
         };
@@ -1582,9 +1577,7 @@ fn register(
     let mut client: Client = serde_json::from_str(&fetched.body)
         .map_err(|_| Fail::Failed("registration answer unreadable".into()))?;
     if client.client_id.is_empty() {
-        return Err(Fail::Failed(
-            "registration answer without client_id".into(),
-        ));
+        return Err(Fail::Failed("registration answer without client_id".into()));
     }
     client
         .redirect_uris
@@ -1842,14 +1835,11 @@ fn callback(
             "Sign-in refused: different state.",
         );
         return Some(Err(
-            "return refused: state differs from this sign-in's".into(),
+            "return refused: state differs from this sign-in's".into()
         ));
     }
     if let Some(error) = get("error") {
-        let error = format!(
-            "the authorization server refused: {}",
-            oauth_error(&error)
-        );
+        let error = format!("the authorization server refused: {}", oauth_error(&error));
         answer(&mut socket, "400 Bad Request", &error);
         return Some(Err(error));
     }
@@ -1870,11 +1860,7 @@ fn callback(
         cancel,
     );
     match &outcome {
-        Ok(()) => answer(
-            &mut socket,
-            "200 OK",
-            "Signed in. You can close this tab.",
-        ),
+        Ok(()) => answer(&mut socket, "200 OK", "Signed in. You can close this tab."),
         Err(error) => answer(
             &mut socket,
             "400 Bad Request",
@@ -1895,9 +1881,7 @@ fn finish(
     // RFC 9207: the issuer named in the return, when there is one, is the server's.
     match iss {
         Some(iss) if iss != pending.metadata.issuer => {
-            return Err(
-                "return refused: its issuer is not the authorization server's".into(),
-            )
+            return Err("return refused: its issuer is not the authorization server's".into())
         }
         None if pending
             .metadata

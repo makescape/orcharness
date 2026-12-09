@@ -582,9 +582,10 @@ mod tests {
             entries[0].content[0],
             Block::Notice {
                 kind: "engine.claude.quota_fallback".into(),
-                text: "relay decision=wait from=claude to=- limit=seven_day resets=1800000000000 \
+                text:
+                    "relay decision=wait from=claude to=- limit=seven_day resets=1800000000000 \
                     due=1800000030000 · claude quota spent, no fallback instance available: waiting"
-                    .into()
+                        .into()
             }
         );
         assert_eq!(

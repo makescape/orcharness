@@ -635,8 +635,8 @@ fn answer(
         return Err(transport("stream closed without an answer"));
     }
     let text = response.text(64 * 1024 * 1024).map_err(transport)?;
-    let value: Value = serde_json::from_str(&text)
-        .map_err(|e| transport(format!("invalid JSON answer: {e}")))?;
+    let value: Value =
+        serde_json::from_str(&text).map_err(|e| transport(format!("invalid JSON answer: {e}")))?;
     note_change(changed, &value);
     response_to(value, id)
         .map(Some)

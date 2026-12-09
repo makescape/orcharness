@@ -243,8 +243,7 @@ pub fn login_script_text(
         "status=$?".to_owned(),
         "echo".to_owned(),
         "if [ \"$status\" -eq 0 ]; then".to_owned(),
-        "  echo \"Done: go back to termorcharness and check, the sign-in shows there.\""
-            .to_owned(),
+        "  echo \"Done: go back to termorcharness and check, the sign-in shows there.\"".to_owned(),
         "else".to_owned(),
         format!("  echo \"{agent} stopped (code $status).\""),
         "fi".to_owned(),

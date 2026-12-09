@@ -57,7 +57,8 @@ mod tests {
 
     const CUT_NOTICE: &str = "Answer cut: the model reached its output limit while \
         reasoning, without running anything. Trying again.";
-    const REPEATED_CUT_NOTICE: &str = "Turn stopped: the model reached its output limit again while \
+    const REPEATED_CUT_NOTICE: &str =
+        "Turn stopped: the model reached its output limit again while \
         reasoning, without running anything. Split the request into smaller steps, or ask it to \
         start by writing code.";
 
@@ -419,7 +420,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let shared = "notes of the memory folder -work-example-a, which Claude Code shares between \
+        let shared =
+            "notes of the memory folder -work-example-a, which Claude Code shares between \
                       the paths of the same key";
         assert_eq!(
             notices,
@@ -434,8 +436,7 @@ mod tests {
                     "Claude Code native memory changed (MEMORY.md, 240 lines): {shared} · \
                      Claude gets the new version."
                 ),
-                "Claude Code native memory removed (link) · Claude no longer gets it."
-                    .to_owned(),
+                "Claude Code native memory removed (link) · Claude no longer gets it.".to_owned(),
                 "Claude Code native memory not read: link.".to_owned(),
             ]
         );

@@ -319,10 +319,7 @@ fn a_missing_sign_in_says_where_to_sign_in() {
     let mut engine = run.engine("login");
     let (_, error) = turn(&mut engine, true);
     let error = error.expect("failed");
-    assert!(
-        error.contains("run it once in a terminal"),
-        "{error}"
-    );
+    assert!(error.contains("run it once in a terminal"), "{error}");
 }
 
 fn alive(pid: u32) -> bool {

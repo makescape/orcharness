@@ -311,18 +311,14 @@ impl ServerSpec {
     pub fn with_env(mut self, env: Vec<(String, String)>) -> Result<Self, String> {
         let name = &self.name;
         if self.transport != TransportKind::Stdio && !env.is_empty() {
-            return Err(format!(
-                "{name}: only a stdio server gets variables (env)"
-            ));
+            return Err(format!("{name}: only a stdio server gets variables (env)"));
         }
         for (variable, value) in &env {
             if !redact::variable_name(variable) {
                 return Err(format!("{name}: invalid variable name \"{variable}\""));
             }
             if value.contains('\0') {
-                return Err(format!(
-                    "{name}: null character in variable {variable}"
-                ));
+                return Err(format!("{name}: null character in variable {variable}"));
             }
         }
         self.env = env;

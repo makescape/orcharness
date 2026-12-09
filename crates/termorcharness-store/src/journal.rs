@@ -971,7 +971,12 @@ mod tests {
             )
             .unwrap();
         journal
-            .append("t", None, "kernel.output", json!({"text": "something else"}))
+            .append(
+                "t",
+                None,
+                "kernel.output",
+                json!({"text": "something else"}),
+            )
             .unwrap();
         let found = journal.search("sales", 10).unwrap();
         assert_eq!(found.len(), 1);
