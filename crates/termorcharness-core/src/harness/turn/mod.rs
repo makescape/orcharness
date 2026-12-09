@@ -447,11 +447,7 @@ impl Harness {
             return Err(HarnessError::Stopped(reason));
         }
         self.check_task_system(task)?;
-        let mut meter = self
-            .config
-            .flags
-            .on(crate::flags::Flag::RuntimeMeter)
-            .then(meter::Meter::new);
+        let mut meter = meter::Meter::new(self.config.flags.on(crate::flags::Flag::RuntimeMeter));
         let trace =
             self.config.flags.on(crate::flags::Flag::RuntimeTrace) && !engine.uses_native_tools();
         let editable = operator_turn && self.runtime_outputs_editable(task, engine);
@@ -761,9 +757,7 @@ impl Harness {
                 // Only the host can create a chat message in explicit mode.
                 EngineStep::Event { kind, .. } if explicit.is_some() && kind == "message" => {}
                 EngineStep::Event { kind, payload } => {
-                    if let Some(meter) = &mut meter {
-                        meter.observe(&kind, &payload);
-                    }
+                    meter.observe(&kind, &payload);
                     self.record(&task.id, Some(turn), &format!("engine.{kind}"), payload)?;
                 }
                 EngineStep::NativeTool {
@@ -995,12 +989,12 @@ impl Harness {
                         engine.set_mode(task.mode)?;
                     }
                     // Only a result that can carry the note decides it: a budget limit not
-                    // told now is told with the next one. The budget note comes first, the
-                    // calls left last, under the one `turnLimit` header.
+                    // told now is told with the next one. The elapsed time (or the meter) comes
+                    // first, then the budget, the calls left last, under the one `turnLimit` header.
                     if let ToolResult::Completed { output, .. } = &mut result {
                         if let Some(output) = output.as_object_mut() {
                             let notes: Vec<String> = [
-                                meter.as_mut().and_then(|meter| meter.note(&task.spend)),
+                                meter.note(&task.spend),
                                 budget_note(&task.spend, &mut budget_told, explicit.is_some()),
                                 tool_calls_note(
                                     tool_calls,

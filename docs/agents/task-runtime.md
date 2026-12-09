@@ -63,7 +63,7 @@ TERMORCHARNESS_CLAUDE_SDK=/absolute/path/termorcharness-claude-sdk target/debug/
 
 ## Editable tool output, meter and trace
 
-Each of these experiments defaults to off. Enable them per machine or per CLI run with the usual flag sources.
+The elapsed-time note is not a flag. Each experiment below defaults to off. Enable them per machine or per CLI run with the usual flag sources.
 
 - `runtime.editable_context` works with `runtime.context` on compatible kernel engines that can rebuild from the
   harness journal, including Codex in termorcharness mode. The kernel's `$HOME/termorch-context.json` lists recent
@@ -75,10 +75,16 @@ Each of these experiments defaults to off. Enable them per machine or per CLI ru
   historical data and does not execute its tools. Compacted history stays in the existing checkpoint. A stale,
   malformed, oversized or expanding draft is rejected and the previous history stays in use. Claude SDK and other
   native session resume paths keep their session identity and do not receive the editable view.
-- `runtime.meter` adds a note to completed kernel tool results with the latest measured context and cache reads, cumulative task usage
-  and estimated cost, and the elapsed turn time. Missing figures are `unknown`. A response ID or distinct usage
-  counter gates the note to one result per recognized model reply. When the adapter cannot identify replies, the
-  note accompanies each completed result. The note lives in `turnLimit` and is removed from reconstructed history.
+- Elapsed time (always on, DEV-TOAUTH-48, 09/12/2026): every turn's completed kernel tool results carry
+  `[termorcharness] Turn elapsed: <n>s.`, so the model paces itself on a real signal. It shows no invented budget
+  or countdown: a real limit appears only through the budget and calls-left notes below, when they apply.
+- `runtime.meter` replaces that line with a fuller note: the latest measured context and cache reads, cumulative
+  task usage and estimated cost, and the elapsed turn time (still said once). Missing figures are `unknown`.
+  Both notes (`Meter`, `harness/turn/meter.rs`) follow one rule: a response ID or distinct usage counter gates the
+  note to one result per recognized model reply. When the adapter cannot identify replies (the direct API engines
+  report their replies only with `runtime.meter` on), the note accompanies each completed result. The note lives in
+  `turnLimit` and is removed from reconstructed history. Sub-agents (`delegate`) run their own loop without
+  `turnLimit` and get neither note; workers are tasks and get it like any turn.
 - `runtime.trace` journals a sanitized `runtime.tool_result_handoff` for results passed to a kernel engine adapter
   when the call to the adapter returns a step. It records text fields and an image count. Direct API engines also
   record changes between API requests in `engine.<id>.request_trace`. The Claude SDK provides the adapter handoff, while its
@@ -340,14 +346,14 @@ the machine host (desktop, SSH) has no setting and keeps 64; Terminal-Bench lift
   (`render_result_with_note`). In every case it is still text the model reads, not a structured signal. A line of the
   cell's stdout, value or error that holds the header is rewritten `--- turn limit (printed by the cell) ---`, so
   the output cannot carry a second real header; a cell can still print a sentence starting with `[termorcharness]`.
-  Earlier results carry nothing, and the instructions do not change: the prompt cache is not affected. A refused call
+  Earlier results carry no warning (only the elapsed-time note), and the instructions do not change: the prompt cache is not affected. A refused call
   carries no note. Five is a margin chosen, not measured: meant to leave room to check the work, give the answer (a
   call of its own in explicit mode) and redo a failed cell.
 - **Budget note** (29/11/2026). A task with a budget whose limit is at 80% or more gets a note of the same kind on
   the next completed result, once per limit and turn (`budget_note`, details in
   [budgets-and-places.md](budgets-and-places.md), "Model note"). It travels in the same `turnLimit` field, under the
-  one header: the budget note first, the calls left last, each its own `[termorcharness]` paragraph. A task without a
-  budget never sees it.
+  one header: the elapsed-time (or meter) note first, then the budget note, the calls left last, each its own
+  `[termorcharness]` paragraph. A task without a budget never sees it.
 - **Rebuilt context.** With `runtime.context` on, the result is journaled with its `turnLimit` (`tool.result`), but
   the context rebuilt from the journal leaves the field out (`project_range`, `harness/runtime/context.rs`): a note
   on calls left or on the budget speaks of the turn as it was, and a later turn must not read it as current.

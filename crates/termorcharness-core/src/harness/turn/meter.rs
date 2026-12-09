@@ -2,7 +2,11 @@ use super::Spend;
 use serde_json::Value;
 use std::time::Instant;
 
+/// The note each completed kernel result carries, once per model reply. Every turn gets the
+/// elapsed time (a real signal the model paces itself on); `runtime.meter` adds context,
+/// cache reads, task usage and cost.
 pub(super) struct Meter {
+    full: bool,
     started: Instant,
     context: Option<u64>,
     cached: Option<u64>,
@@ -11,8 +15,9 @@ pub(super) struct Meter {
 }
 
 impl Meter {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(full: bool) -> Self {
         Self {
+            full,
             started: Instant::now(),
             context: None,
             cached: None,
@@ -74,6 +79,10 @@ impl Meter {
             return None;
         }
         self.reported.clone_from(&self.response);
+        let elapsed = self.started.elapsed().as_secs();
+        if !self.full {
+            return Some(format!("[termorcharness] Turn elapsed: {elapsed}s."));
+        }
         let context = self
             .context
             .map_or_else(|| "unknown".into(), |n| n.to_string());
@@ -100,7 +109,7 @@ impl Meter {
             .usd()
             .filter(|_| measured)
             .map_or_else(|| "unknown".into(), |usd| format!("{usd:.4} USD"));
-        Some(format!("[termorcharness] Latest measured context: {context} tokens. Latest cache read: {cache}. Task total: {tokens} tokens. Estimated task cost: {cost}. Turn elapsed: {}s.", self.started.elapsed().as_secs()))
+        Some(format!("[termorcharness] Latest measured context: {context} tokens. Latest cache read: {cache}. Task total: {tokens} tokens. Estimated task cost: {cost}. Turn elapsed: {elapsed}s."))
     }
 }
 
@@ -112,7 +121,7 @@ mod tests {
 
     #[test]
     fn meter_separates_measured_prompt_from_cumulative_spend_and_groups_responses() {
-        let mut meter = Meter::new();
+        let mut meter = Meter::new(true);
         let mut spend = Spend::default();
         let first = meter.note(&spend).unwrap();
         assert!(first.contains("context: unknown tokens"));

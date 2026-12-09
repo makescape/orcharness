@@ -686,7 +686,12 @@ fn an_image_shown_by_the_cell_reaches_claude_as_an_mcp_image() {
     let result = &tool["response"]["mcp_response"]["result"];
     assert_eq!(result["isError"], false);
     let content = result["content"].as_array().unwrap();
-    assert_eq!(content.len(), 2, "{result}");
+    // The cell's text, its image, then the harness's elapsed-time note.
+    assert_eq!(content.len(), 3, "{result}");
+    assert!(content[2]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("--- turn limit ---\n[termorcharness] Turn elapsed: "));
     assert_eq!(content[0]["type"], "text");
     let text = content[0]["text"].as_str().unwrap();
     assert!(
@@ -2465,8 +2470,9 @@ fn the_tool_call_limit_interrupts_claude_code_and_the_next_message_keeps_its_ses
         .unwrap_err();
     assert!(error.to_string().contains("limite de 6 appels"), "{error}");
 
-    // What Claude Code read back: six results, the last five with the calls left in a
-    // text block of their own; what the cell printed cannot pass for that note.
+    // What Claude Code read back: six results, each with the harness's note in a text block
+    // of its own (the elapsed time, the calls left on the last five); what the cell printed
+    // cannot pass for that note.
     let answers: Vec<Vec<String>> = fake
         .log()
         .into_iter()
@@ -2474,12 +2480,15 @@ fn the_tool_call_limit_interrupts_claude_code_and_the_next_message_keeps_its_ses
         .filter(|blocks: &Vec<String>| blocks[0] != "Operation aborted")
         .collect();
     assert_eq!(answers.len(), 6, "{answers:?}");
-    for (n, blocks) in answers.iter().enumerate() {
+    for blocks in &answers {
         assert!(blocks[0].contains("--- turn limit (printed by the cell) ---"));
         assert!(!blocks[0].contains("--- turn limit ---\n"), "{}", blocks[0]);
-        assert_eq!(blocks.len(), if n == 0 { 1 } else { 2 }, "{blocks:?}");
+        // Every result carries the harness's note: the elapsed time, then the calls left.
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert!(blocks[1].starts_with("--- turn limit ---\n"), "{blocks:?}");
     }
-    assert!(answers[1][1].starts_with("--- turn limit ---\n[termorcharness] 4 tool calls left"));
+    assert!(answers[0][1].contains("Turn elapsed: ") && !answers[0][1].contains("calls left"));
+    assert!(answers[1][1].contains("\n[termorcharness] 4 tool calls left"));
     assert!(answers[5][1].contains("That was the last tool call of this turn"));
     // The seventh call never ran: it got an error, then Claude Code was interrupted.
     assert_eq!(aborted_answers(&fake), 1);

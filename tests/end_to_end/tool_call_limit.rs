@@ -112,11 +112,16 @@ fn the_last_calls_are_warned_and_the_call_past_the_limit_stops_the_turn_after_it
         "{said}"
     );
 
-    // Seven results reached the model; the first two say nothing of the limit.
+    // Seven results reached the model; the first two say nothing of the limit, only the
+    // elapsed time every result carries here (the fixture names no model reply).
     assert_eq!(engine.read.len(), 7, "{:?}", engine.read);
     for (n, text) in engine.read.iter().enumerate() {
         let left = 7 - (n + 1);
-        let noted = text.contains("--- turn limit ---");
+        assert!(
+            text.contains("--- turn limit ---\n[termorcharness] Turn elapsed: "),
+            "{text}"
+        );
+        let noted = text.contains("(limit 7 per turn)");
         assert_eq!(noted, left < 5, "call {}: {text}", n + 1);
         if left > 1 && noted {
             assert!(
@@ -177,7 +182,7 @@ fn the_last_calls_are_warned_and_the_call_past_the_limit_stops_the_turn_after_it
     assert_eq!((summary.turn, summary.executed), (2, 2));
     assert_eq!(summary.messages, ["tour 2 fini"]);
     assert!(
-        engine.read.iter().all(|text| !text.contains("turn limit")),
+        engine.read.iter().all(|text| !text.contains("per turn)")),
         "{:?}",
         engine.read
     );

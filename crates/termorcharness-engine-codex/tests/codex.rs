@@ -498,7 +498,12 @@ fn an_image_shown_by_the_cell_reaches_codex_as_an_input_image() {
     let log = fake.log();
     let answer = log.iter().find_map(|e| e.get("tool_answer")).unwrap();
     let items = answer["result"]["contentItems"].as_array().unwrap();
-    assert_eq!(items.len(), 2, "{answer}");
+    // The cell's text, its image, then the harness's elapsed-time note.
+    assert_eq!(items.len(), 3, "{answer}");
+    assert!(items[2]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("--- turn limit ---\n[termorcharness] Turn elapsed: "));
     assert_eq!(items[0]["type"], "inputText");
     let text = items[0]["text"].as_str().unwrap();
     assert!(
@@ -1091,13 +1096,15 @@ fn the_tool_call_limit_interrupts_the_codex_turn_and_the_next_message_keeps_the_
     assert_eq!(answers.len(), 6, "{answers:?}");
     // The cell's text, then the harness's note as an item of its own; what the cell printed
     // cannot pass for it.
-    assert_eq!(answers[0].len(), 1, "{:?}", answers[0]);
-    for (n, items) in answers.iter().enumerate() {
+    for items in &answers {
         assert!(items[0].contains("--- turn limit (printed by the cell) ---"));
         assert!(!items[0].contains("--- turn limit ---\n"), "{}", items[0]);
-        assert_eq!(items.len(), if n == 0 { 1 } else { 2 }, "{items:?}");
+        // Every result carries the harness's note: the elapsed time, then the calls left.
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert!(items[1].starts_with("--- turn limit ---\n"), "{items:?}");
     }
-    assert!(answers[1][1].starts_with("--- turn limit ---\n[termorcharness] 4 tool calls left"));
+    assert!(answers[0][1].contains("Turn elapsed: ") && !answers[0][1].contains("calls left"));
+    assert!(answers[1][1].contains("\n[termorcharness] 4 tool calls left"));
     assert!(answers[5][1].contains("That was the last tool call of this turn"));
     // The seventh call was still pending when the turn was interrupted, and the worker saw
     // the interruption before `turn/completed`.
