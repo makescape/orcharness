@@ -129,7 +129,7 @@ Then `harness_start` with the same `taskId` and its message, exactly as before. 
 
 A new method, not an optional message on `harness_start`: an older harness would read a `harness_start` without
 `consigne` as an invalid call or, worse, a newer client could not tell a prepared task from a started one in the
-answer. With a method of its own, an older harness answers « méthode inconnue » and the client goes on as before;
+answer. With a method of its own, an older harness answers "unknown method" and the client goes on as before;
 `harness_status` announces it (`prepareProtocol: 1`), `server_methods` lists it. No `PROTOCOL_VERSION` bump: an
 addition. It starts work (`STARTS_WORK`): refused while a shutdown is reserved.
 

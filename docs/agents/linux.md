@@ -221,7 +221,7 @@ engines start, with no root step (stdio MCP servers run outside the sandbox). `t
 `Linux : confinement partiel (Landlock et seccomp, sans espaces de noms). Cause : <the namespace refusal, as above,
 with its readings and remedies>. Perdu par rapport au confinement complet : <the list below>`. The backend stays
 `landlock`; that text is `sandboxReason` of `harness_status` (`api.rs`), and the daemon's log line
-(`(sandbox : landlock, <reason>)`). Measured on Linux 7.0 (Ubuntu, sysctl at 1, 02/12/2026), the cause reads
+(`(sandbox: landlock, <reason>)`). Measured on Linux 7.0 (Ubuntu, sysctl at 1, 02/12/2026), the cause reads
 `/proc/self/setgroups : Permission denied` with `kernel.apparmor_restrict_unprivileged_userns = 1` among the readings.
 
 What still holds, as with namespaces: the Landlock file rules around the denied roots and the task's paths; Landlock

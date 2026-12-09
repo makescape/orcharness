@@ -16,7 +16,7 @@ The native driver and its only agent exist only in a build with the feature `agy
 package forwards it to `termorcharness-host`, which forwards it to `termorcharness-engine-acp`. Without it, the
 shipped binary has no native ACP module (`native/`), no registry entry, descriptor, contract, maintenance or update
 row, provider instance, place or activity row for agy. Every call that names `agy` gets the unknown engine refusal
-(`moteur agy non branché au harness`), and no `agy` program is ever run, not even for its version. There is no
+(`engine agy is not plugged into the harness`), and no `agy` program is ever run, not even for its version. There is no
 runtime flag: `flags.json` has nothing to turn on.
 
 A task that ran on agy (an `engine.agy.*` event, or an engine change from or to it) is not reopened by a build
