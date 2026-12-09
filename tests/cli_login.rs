@@ -154,7 +154,7 @@ fn an_expired_claude_code_login_is_not_announced_and_a_sign_in_follows() {
         text.contains("Claude Code's login cannot be used"),
         "{text}"
     );
-    assert!(text.contains("ouvre Claude Code une fois"), "{text}");
+    assert!(text.contains("open Claude Code once"), "{text}");
     assert!(!text.contains("Already logged in"), "{text}");
     assert!(machine.outside("login-ran"));
 }

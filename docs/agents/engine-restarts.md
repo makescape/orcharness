@@ -3,12 +3,12 @@
 ## Restarting a dead engine
 
 Finding (DEV-ESC-98, 08/11/2026, on an SSH machine): a session never restarted its engine. As soon as its process exited
-(crash, kill, program update, sleep, OOM), every following turn failed on "fin de flux" (end of stream) and a new session
+(crash, kill, program update, sleep, OOM), every following turn failed on "end of stream" and a new session
 was needed. Since DEV-ESC-100 (08/11/2026), the session restarts its engine on the next turn.
 
 **Detection.** `Engine::exited` (`termorcharness-core`, default `None`) says how the engine process ended: `EngineExit`
 (`engine_exit.rs`) with `code`, `signal` (Unix), the last 5 non-empty stderr lines (at most 300 characters each, redacted
-by `termorcharness_store::redact` before the journal, which redacts them again), `reason` (the stream closed, "fin de flux", or the
+by `termorcharness_store::redact` before the journal, which redacts them again), `reason` (the stream closed, "end of stream", or the
 reason for a stop by termorcharness) and `cap` (termorcharness stopped it for a cap). Codex (`AppServer::exit`), Claude Code
 (`ClaudeProcess::exit`) and ACP agents (`AgentProcess::exit`) read it through `try_wait` on their child; a process whose
 output has closed has 2 s to finish, then is killed (nothing can talk to it anymore). Claude Code and an ACP agent stopped
@@ -102,7 +102,7 @@ stall watchdog went from 6 minutes to 300 s ([below](#a-turn-timeout-that-activi
 | Timeout | Value, where | Measures, from | At expiry | Origin |
 | --- | --- | --- | --- | --- |
 | Turn timeout | 900 s, `TURN_TIMEOUT` (`termorcharness-host/src/engines.rs`); `--turn-timeout` in the CLI, same default | the engine's own time, from the prompt or a continuation, and again from each tool result sent back; once spent and the prompt accepted, Claude Code, Codex and ACP agents are cut only when the model of the current request also wrote nothing new for `ACTIVITY_WINDOW` (300 s, `termorcharness-core/src/engine.rs`), and at the latest at `ACTIVITY_CEILING` (4) turn timeouts | Claude Code interrupted, its session kept once the interrupt is confirmed (stopped as a cap otherwise); an ACP agent cancelled then stopped as a cap; Codex `turn/interrupt`, its thread kept. The turn fails; the host starts a stopped engine again at the next message | 900 s: no reason written here; already in the snapshot imported at the extraction (commit 9e2372e, 11/11/2026). 300 s: pi 1.7.0's idle timeout ([below](#a-turn-timeout-that-activity-extends)) |
-| Claude stall watchdog | 300 s, `ClaudeConfig::stall_timeout` (termorcharness mode only) | silence of foreground frames (text, thinking, tool use, and since 01/12/2026 Claude Code's own API retries, `api_retry`, journaled as `claude.api_retry`; never a ping) while termorcharness waits for the model | the request is interrupted; once confirmed the turn continues (`requête Claude figée`, one of four continuations); unconfirmed, the turn fails | commit 94728aa (22/11/2026) brought it from 45 to 6 min after Terminal-Bench stalls of 7 to 20 min that produced almost nothing ([below](#continuing-after-a-turn-error-the-session-survives)); 300 s since 29/11/2026, pi 1.7.0's idle timeout; not a bound on genuine reasoning |
+| Claude stall watchdog | 300 s, `ClaudeConfig::stall_timeout` (termorcharness mode only) | silence of foreground frames (text, thinking, tool use, and since 01/12/2026 Claude Code's own API retries, `api_retry`, journaled as `claude.api_retry`; never a ping) while termorcharness waits for the model | the request is interrupted; once confirmed the turn continues (`Claude request stalled`, one of four continuations); unconfirmed, the turn fails | commit 94728aa (22/11/2026) brought it from 45 to 6 min after Terminal-Bench stalls of 7 to 20 min that produced almost nothing ([below](#continuing-after-a-turn-error-the-session-survives)); 300 s since 29/11/2026, pi 1.7.0's idle timeout; not a bound on genuine reasoning |
 | Engine restarts | 3 in 5 min, `MAX_RESTARTS`, `RESTART_WINDOW` (`engine_exit.rs`) | restarts of one session's engine after an exit that is not a cap | `task.engine_restart_refused`; the window opens again when the oldest restart leaves it | DEV-ESC-100, "like 3 kernel crashes in 5 minutes"; no measurement written |
 | Cell | 60 s, `HarnessConfig::exec_timeout`; `--cell-timeout` in the CLI | a cell's wall time from its dispatch, paused while a host call blocks | SIGINT: a cell that stops returns `interrupted`; one that goes on 2 s more (`interrupt_grace`) has its kernel killed, and the model reads `timed_out`. Either error names the limit, says what was lost (variables and imports, on a kill) and kept (files on disk), and points to `termorcharness.run(command, timeout=600)` when background commands are on (`time_limit` of `exec.rs`). Since 04/12/2026 a kill journals why, never shown to the model: `kernel.result` `outcome.killed` (`interruptRaised`, whether the kernel raised `KeyboardInterrupt` in the cell, which it marks on its stderr; `stderrTail`). Not raised: the cell never came back to Python, as in a `re` match that backtracks (C code that holds the interpreter, so no handler runs); raised: the cell caught or lost it, as in a `__del__` (`a_killed_kernel_says_whether_the_interrupt_was_raised`) | no reason written here; already in the imported snapshot (commit 9e2372e) |
 
@@ -209,7 +209,7 @@ In termorcharness mode, a main-thread `message_delta` with `stop_reason: max_tok
 block normally triggers an interrupt before Claude Code retries from scratch. The direct CLI and the SDK bridge
 use partial stream events with Claude Code's default thinking display. The stop reason and block types suffice even
 with omitted thinking text. After the active prompt's terminal result, a confirmed abort is reported as a
-continuable error (`réflexion coupée par la limite de sortie`). Stream and terminal usage are reconciled and charged
+continuable error (`reasoning cut by the output limit`). Stream and terminal usage are reconciled and charged
 against the budget before the next prompt. `Engine::output_cut_before_answer` selects a short continuation about the
 output limit and the next action. For the main turn, it asks the model to use `run_code` in small, verified steps.
 
@@ -257,7 +257,7 @@ Claude Code's own retries of a failing API do (`api_retry`, journaled as `claude
 itself (`api_retries_are_journaled_and_keep_the_stall_watchdog_quiet`, fake `FAKE_TURN=api_retry`). The hard
 turn deadline takes precedence. The engine interrupts the request and waits for the active prompt's terminal result.
 It preserves a natural success or failure, refuses tool and permission requests during cancellation, and reports a
-confirmed abort as continuable (`requête Claude figée`). Stream usage and terminal usage are reconciled before any
+confirmed abort as continuable (`Claude request stalled`). Stream usage and terminal usage are reconciled before any
 continuation. If Claude Code does not confirm the interrupt or the active request never ends, the turn fails.
 Native mode leaves termorcharness's stall watchdog disabled because Claude Code's own tools can run silently. Claude Code
 keeps its own API stream watchdog configuration. Measured on Terminal-Bench (22/11/2026): 27 silences of 7 to 20 minutes across the run
@@ -322,13 +322,13 @@ The turn loop (`harness/turn/mod.rs`) then journals `runtime.turn_continued` (`e
 starts a continuation in the same session. `cause` is `output_cut` when `Engine::output_cut_before_answer` selects
 the short prompt above and `failure` when the loop uses `CONTINUE_AFTER_FAILURE` (`harness/messages.rs`). A reasoning
 cut has one continuation per turn. Its thread notice reads
-“Réponse coupée : le modèle a atteint sa limite de sortie en plein raisonnement, sans rien exécuter. Nouvelle tentative en cours.”
+"Answer cut: the model reached its output limit while reasoning, without running anything. Trying again."
 A second such cut fails the turn with the engine's error. If the journaled `turn.failed` error equals the last
 `output_cut` continuation's error in that turn, the `turn.failed` notice reads
-“Tour arrêté : le modèle a de nouveau atteint sa limite de sortie en raisonnant, sans rien exécuter. Découpe la demande en étapes plus petites, ou demande-lui de commencer par écrire du code.”
+"Turn stopped: the model reached its output limit again while reasoning, without running anything. Split the request into smaller steps, or ask it to start by writing code."
 Other failures display the journaled error. Only `output_cut` continuations produce a notice, so older events without
 `cause` remain silent. When Claude Code natively resumes thinking, `engine.claude.thinking_resumed` displays
-“Raisonnement repris après une coupure.” The preceding `engine.claude.thinking_resumable` event is silent.
+"Reasoning resumed after a cut." The preceding `engine.claude.thinking_resumable` event is silent.
 Other continuable errors have a separate allowance of four per turn
 (`MAX_CONTINUED`; one Terminal-Bench turn met five stalled streams). The journal uses the attempt and maximum for the
 applicable allowance. The budget and the runtime's room are checked first,

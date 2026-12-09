@@ -74,7 +74,7 @@ fn plan_or_refuse(
     let text = |key: &str| {
         params[key]
             .as_str()
-            .ok_or(format!("{method} : {key} manquant"))
+            .ok_or(format!("{method}: {key} missing"))
     };
     match method {
         "fs/read_text_file" => {
@@ -99,14 +99,14 @@ fn plan_or_refuse(
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|a| a.as_str().ok_or("terminal/create : argument non textuel"))
+                .map(|a| a.as_str().ok_or("terminal/create: argument not text"))
                 .collect::<Result<_, _>>()?;
             let mut env = serde_json::Map::new();
             for variable in params["env"].as_array().into_iter().flatten() {
                 let (Some(name), Some(value)) =
                     (variable["name"].as_str(), variable["value"].as_str())
                 else {
-                    return Err("terminal/create : variable sans nom ou sans valeur".into());
+                    return Err("terminal/create: variable without a name or a value".into());
                 };
                 env.insert(name.into(), json!(value));
             }
@@ -127,7 +127,7 @@ fn plan_or_refuse(
             let done = terminals
                 .done
                 .get(id)
-                .ok_or(format!("terminal inconnu : {id}"))?;
+                .ok_or(format!("unknown terminal: {id}"))?;
             let exit = json!({ "exitCode": done["exitCode"], "signal": done["signal"] });
             Ok(Plan::Answer(match method {
                 "terminal/output" => json!({
@@ -142,7 +142,7 @@ fn plan_or_refuse(
                 }
             }))
         }
-        _ => Ok(Plan::Refuse(-32601, format!("{method} non pris en charge"))),
+        _ => Ok(Plan::Refuse(-32601, format!("{method} not supported"))),
     }
 }
 
@@ -150,7 +150,7 @@ fn plan_or_refuse(
 pub fn finish(op: Op, result: &ToolResult, terminals: &mut Terminals) -> Result<Value, String> {
     let output = match result {
         ToolResult::Denied { reason, .. } => {
-            return Err(format!("refusé par termorcharness : {reason}"))
+            return Err(format!("refused by termorcharness: {reason}"))
         }
         ToolResult::Completed { output, .. } => output,
     };
@@ -162,7 +162,7 @@ pub fn finish(op: Op, result: &ToolResult, terminals: &mut Terminals) -> Result<
         .find_map(|line| line.strip_prefix(MARK))
         .and_then(|line| serde_json::from_str::<Value>(line).ok());
     let Some(answer) = answer else {
-        let error = output["error"].as_str().unwrap_or("sortie illisible");
+        let error = output["error"].as_str().unwrap_or("unreadable output");
         let first = error.lines().rev().find(|l| !l.trim().is_empty());
         return Err(first.unwrap_or(error).trim().to_owned());
     };
@@ -185,7 +185,7 @@ pub fn finish(op: Op, result: &ToolResult, terminals: &mut Terminals) -> Result<
 fn relative(root: &Path, path: &str) -> Result<String, String> {
     let rel = relative_dir(root, path)?;
     if rel.is_empty() {
-        return Err(format!("{path} : un dossier, pas un fichier"));
+        return Err(format!("{path}: a folder, not a file"));
     }
     Ok(rel)
 }
@@ -194,7 +194,7 @@ fn relative(root: &Path, path: &str) -> Result<String, String> {
 fn relative_dir(root: &Path, path: &str) -> Result<String, String> {
     let given = Path::new(path);
     if !given.is_absolute() {
-        return Err(format!("{path} : chemin non absolu"));
+        return Err(format!("{path}: path not absolute"));
     }
     let canonical = termorcharness_platform::canonicalize(root).ok();
     let rest = given
@@ -205,20 +205,20 @@ fn relative_dir(root: &Path, path: &str) -> Result<String, String> {
                 .as_deref()
                 .and_then(|c| given.strip_prefix(c).ok())
         })
-        .ok_or(format!("{path} : hors du dossier de la tâche"))?;
+        .ok_or(format!("{path}: outside the task folder"))?;
     let mut parts = Vec::new();
     for component in rest.components() {
         match component {
             Component::Normal(part) if part == ".git" => {
-                return Err(format!("{path} : .git est interdit"))
+                return Err(format!("{path}: .git is forbidden"))
             }
             Component::Normal(part) => parts.push(
                 part.to_str()
-                    .ok_or(format!("{path} : nom non UTF-8"))?
+                    .ok_or(format!("{path}: name not UTF-8"))?
                     .to_owned(),
             ),
             Component::CurDir => {}
-            _ => return Err(format!("{path} : chemin non normalisé")),
+            _ => return Err(format!("{path}: path not normalized")),
         }
     }
     Ok(parts.join("/"))
@@ -367,8 +367,12 @@ mod tests {
         let root = Path::new("/w/task");
         assert_eq!(relative(root, "/w/task/src/a.rs").unwrap(), "src/a.rs");
         assert_eq!(relative(root, "/w/task/./b").unwrap(), "b");
-        assert!(relative(root, "src/a.rs").unwrap_err().contains("absolu"));
-        assert!(relative(root, "/w/other/a").unwrap_err().contains("hors"));
+        assert!(relative(root, "src/a.rs")
+            .unwrap_err()
+            .contains("not absolute"));
+        assert!(relative(root, "/w/other/a")
+            .unwrap_err()
+            .contains("outside"));
         assert!(relative(root, "/w/task/../other/a").is_err());
         assert!(relative(root, "/w/task/.git/config")
             .unwrap_err()

@@ -33,7 +33,7 @@ describe('SDK transport boundaries', () => {
   test('passes the images of a user message as image blocks before its text', () => {
     const sent: unknown = { role: 'user', content: [
       { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } },
-      { type: 'text', text: 'Regarde la capture' },
+      { type: 'text', text: 'Look at the capture' },
     ] }
     expect(userMessage.parse(sent) as unknown).toEqual(sent)
     expect(userMessage.parse({ role: 'user', content: 'hello' })).toEqual({ role: 'user', content: 'hello' })

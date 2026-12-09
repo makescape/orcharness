@@ -26,7 +26,7 @@ pub fn check_initialize(
     let protocol = answer["protocolVersion"].as_u64();
     if protocol != Some(PROTOCOL_VERSION) {
         return Err(format!(
-            "{} parle le protocole ACP {}, termorcharness la version {PROTOCOL_VERSION}",
+            "{} speaks ACP protocol {}, termorcharness version {PROTOCOL_VERSION}",
             agent.name, answer["protocolVersion"]
         ));
     }
@@ -35,10 +35,10 @@ pub fn check_initialize(
     let known = version.is_some_and(|version| accepted.iter().any(|v| v == version));
     if name != Some(agent.agent_name) || !known {
         return Err(format!(
-            "agent {} {} refusé : termorcharness ne lance que {} {}, les versions dont il a vérifié \
-             qu’elles n’agissent que par le kernel",
-            name.unwrap_or("sans nom"),
-            version.unwrap_or("sans version"),
+            "agent {} {} refused: termorcharness only launches {} {}, the versions it checked \
+             act through the kernel only",
+            name.unwrap_or("no name"),
+            version.unwrap_or("no version"),
             agent.agent_name,
             if accepted.is_empty() {
                 "(aucune)".to_owned()
@@ -103,8 +103,8 @@ impl Tracker {
                 let call = self.open.remove(id).expect("inserted above");
                 if ACTING_KINDS.contains(&call.kind.as_str()) && !call.served {
                     return Err(format!(
-                        "l’agent a utilisé son propre outil « {} » ({}) sans passer par le kernel : \
-                         session arrêtée",
+                        "the agent used its own tool \"{}\" ({}) without going through the kernel: \
+                         session stopped",
                         call.title, call.kind
                     ));
                 }
@@ -180,7 +180,7 @@ mod tests {
         let v2 = json!({ "protocolVersion": 2, "agentInfo": { "name": "essai-agent", "version": "1.2.3" } });
         assert!(check_initialize(&AGENT, &validated, &v2)
             .unwrap_err()
-            .contains("protocole"));
+            .contains("protocol"));
         // Nothing accepted, nothing starts.
         assert!(check_initialize(&AGENT, &[], &answer("essai-agent", "1.2.3")).is_err());
     }

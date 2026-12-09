@@ -55,11 +55,12 @@ mod tests {
         Journal::open(dir.join("journal.sqlite3")).unwrap()
     }
 
-    const CUT_NOTICE: &str = "Réponse coupée : le modèle a atteint sa limite de sortie en plein \
-        raisonnement, sans rien exécuter. Nouvelle tentative en cours.";
-    const REPEATED_CUT_NOTICE: &str = "Tour arrêté : le modèle a de nouveau atteint sa limite de \
-        sortie en raisonnant, sans rien exécuter. Découpe la demande en étapes plus petites, ou \
-        demande-lui de commencer par écrire du code.";
+    const CUT_NOTICE: &str = "Answer cut: the model reached its output limit while \
+        reasoning, without running anything. Trying again.";
+    const REPEATED_CUT_NOTICE: &str =
+        "Turn stopped: the model reached its output limit again while \
+        reasoning, without running anything. Split the request into smaller steps, or ask it to \
+        start by writing code.";
 
     fn reasoning_cut(turn: u32, error: &str) -> (u32, &'static str, Value) {
         (
@@ -266,7 +267,7 @@ mod tests {
             ],
             &[(
                 "engine.claude.thinking_resumed",
-                "Raisonnement repris après une coupure.",
+                "Reasoning resumed after a cut.",
             )],
         );
     }
@@ -279,9 +280,9 @@ mod tests {
         add(
             Some(1),
             "turn.started",
-            json!({ "consigne": "Compte les lignes" }),
+            json!({ "consigne": "Count the lines" }),
         );
-        add(Some(1), "engine.message", json!({ "text": "Je regarde." }));
+        add(Some(1), "engine.message", json!({ "text": "Looking." }));
         add(
             Some(1),
             "tool.requested",
@@ -359,8 +360,8 @@ mod tests {
             entries[0].content[0],
             Block::Notice {
                 kind: "cache.miss".into(),
-                text: "Cache du prompt manqué : 31\u{202f}000 jetons renvoyés sans cache \
-                    (début du contexte modifié)"
+                text: "Prompt cache missed: 31\u{202f}000 tokens sent again without the cache \
+                    (start of the context changed)"
                     .into()
             }
         );
@@ -376,7 +377,7 @@ mod tests {
                 None,
                 "task.quota_wait",
                 json!({ "decision": "wait", "resetsAtMs": 1_800_000_000_000_i64, "wake": 0,
-                    "maxWakes": 3, "reason": "quota épuisé : en attente jusqu'à 14:05" }),
+                    "maxWakes": 3, "reason": "quota spent: waiting until 14:05" }),
             )
             .unwrap();
         let entries = project(&journal.task_events("t9").unwrap());
@@ -384,8 +385,8 @@ mod tests {
             entries[0].content[0],
             Block::Notice {
                 kind: "task.quota_wait".into(),
-                text: "quota wait decision=wait resets=1800000000000 wake=0/3 · quota épuisé : \
-                    en attente jusqu'à 14:05"
+                text: "quota wait decision=wait resets=1800000000000 wake=0/3 · quota spent: \
+                    waiting until 14:05"
                     .into()
             }
         );
@@ -397,7 +398,7 @@ mod tests {
         let journal = journal(dir.path());
         let memory = |state: &str, truncated: bool, first: bool| {
             json!({ "state": state, "key": "-work-example-a", "lines": 240, "truncated": truncated,
-                "limitLines": 200, "limitBytes": 25000, "reason": "lien", "first": first })
+                "limitLines": 200, "limitBytes": 25000, "reason": "link", "first": first })
         };
         let add = |payload: Value| {
             journal
@@ -419,24 +420,24 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let shared = "notes du dossier de mémoire -work-example-a, que Claude Code partage entre \
-                      les chemins de même clé";
+        let shared =
+            "notes of the memory folder -work-example-a, which Claude Code shares between \
+                      the paths of the same key";
         assert_eq!(
             notices,
             [
                 format!(
-                    "Mémoire native de Claude Code lue pour Claude (MEMORY.md, 240 lignes, coupée \
-                     à 200 lignes ou 25000 octets : Claude n'en lit pas la fin) : {shared} · \
-                     données non vérifiées, en lecture seule."
+                    "Claude Code native memory read for Claude (MEMORY.md, 240 lines, cut \
+                     at 200 lines or 25000 bytes: Claude does not read the end): {shared} · \
+                     unverified data, read-only."
                 ),
-                "Mémoire native de Claude Code retirée · Claude ne la reçoit plus.".to_owned(),
+                "Claude Code native memory removed · Claude no longer gets it.".to_owned(),
                 format!(
-                    "Mémoire native de Claude Code modifiée (MEMORY.md, 240 lignes) : {shared} · \
-                     Claude reçoit la nouvelle version."
+                    "Claude Code native memory changed (MEMORY.md, 240 lines): {shared} · \
+                     Claude gets the new version."
                 ),
-                "Mémoire native de Claude Code retirée (lien) · Claude ne la reçoit plus."
-                    .to_owned(),
-                "Mémoire native de Claude Code non lue : lien.".to_owned(),
+                "Claude Code native memory removed (link) · Claude no longer gets it.".to_owned(),
+                "Claude Code native memory not read: link.".to_owned(),
             ]
         );
     }
@@ -575,7 +576,7 @@ mod tests {
         };
         add(
             "task.engine_exited",
-            json!({ "engine": "codex", "code": 3, "reason": "fin de flux",
+            json!({ "engine": "codex", "code": 3, "reason": "end of stream",
                     "stderr": "starting\npanic: sk-ant-api03-abcdefghijklmnopqrstuvwxyz" }),
         );
         add(
@@ -589,7 +590,7 @@ mod tests {
         );
         add(
             "task.engine_restart_failed",
-            json!({ "engine": "codex", "error": "agent ACP arrêté : fin de flux" }),
+            json!({ "engine": "codex", "error": "ACP agent stopped: end of stream" }),
         );
         add(
             "task.engine_restart_refused",
@@ -608,13 +609,13 @@ mod tests {
             [
                 (
                     "task.engine_exited",
-                    "codex · code 3 · fin de flux · panic: [secret expurgé]"
+                    "codex · code 3 · end of stream · panic: [secret expurgé]"
                 ),
                 ("task.engine_restarted", "codex 1/3 5"),
                 ("task.engine_exited", "claude · cap · budget spent"),
                 (
                     "task.engine_restart_failed",
-                    "codex · agent ACP arrêté : fin de flux"
+                    "codex · ACP agent stopped: end of stream"
                 ),
                 ("task.engine_restart_refused", "codex 3/3 5"),
             ]
@@ -643,7 +644,7 @@ mod tests {
         add(
             "t4",
             "checkpoint.restore_failed",
-            json!({ "target": "aaaa", "backup": "eeee", "error": "dossier changé" }),
+            json!({ "target": "aaaa", "backup": "eeee", "error": "folder changed" }),
         );
         add(
             "t4",
@@ -677,7 +678,7 @@ mod tests {
                     "checkpoint.restored",
                     "restored to checkpoint bbbb1111 · 0 file(s) · backup dddd"
                 ),
-                pair("checkpoint.restore_failed", "dossier changé"),
+                pair("checkpoint.restore_failed", "folder changed"),
                 pair("task.forked", "forked to t5 at the start of the task"),
             ]
         );

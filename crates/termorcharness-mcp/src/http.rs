@@ -23,7 +23,7 @@ impl Url {
         let (secure, rest) = match (text.strip_prefix("https://"), text.strip_prefix("http://")) {
             (Some(rest), _) => (true, rest),
             (None, Some(rest)) => (false, rest),
-            (None, None) => return Err("URL refusée : http:// ou https:// attendu".into()),
+            (None, None) => return Err("URL refused: http:// or https:// expected".into()),
         };
         let (authority, path) = match rest.find(['/', '?']) {
             Some(i) if rest[i..].starts_with('/') => (&rest[..i], rest[i..].to_string()),
@@ -31,13 +31,13 @@ impl Url {
             None => (rest, "/".to_string()),
         };
         if authority.is_empty() || authority.contains('@') {
-            return Err("URL refusée : hôte absent ou identifiants".to_owned());
+            return Err("URL refused: missing server address or credentials".to_owned());
         }
         let (host, port) = match authority.strip_prefix('[') {
             Some(bracketed) => {
                 let (host, after) = bracketed
                     .split_once(']')
-                    .ok_or_else(|| "URL refusée : adresse IPv6 non fermée".to_owned())?;
+                    .ok_or_else(|| "URL refused: unclosed IPv6 address".to_owned())?;
                 (host, after.strip_prefix(':'))
             }
             None => match authority.rsplit_once(':') {
@@ -48,12 +48,12 @@ impl Url {
         let port = match port {
             Some(port) => port
                 .parse::<u16>()
-                .map_err(|_| "URL refusée : port invalide".to_owned())?,
+                .map_err(|_| "URL refused: invalid port".to_owned())?,
             None if secure => 443,
             None => 80,
         };
         if host.is_empty() {
-            return Err("URL refusée : hôte absent".to_owned());
+            return Err("URL refused: missing server address".to_owned());
         }
         Ok(Self {
             secure,
@@ -70,7 +70,7 @@ impl Url {
             let joined = Self::parse(reference)?;
             if self.secure && !joined.secure {
                 return Err(format!(
-                    "{reference} : un serveur https ne peut pas renvoyer vers http"
+                    "{reference}: an https server cannot redirect to http"
                 ));
             }
             return Ok(joined);
@@ -156,7 +156,7 @@ impl Hangup {
             let _ = socket.shutdown(Shutdown::Both);
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
-                "échange abandonné",
+                "exchange abandoned",
             ));
         }
         state.1 = socket.try_clone().ok();
@@ -231,12 +231,12 @@ pub fn request(
         .split_whitespace()
         .nth(1)
         .and_then(|code| code.parse().ok())
-        .ok_or_else(|| invalid(format!("ligne de statut HTTP invalide : {}", line.trim())))?;
+        .ok_or_else(|| invalid(format!("invalid HTTP status line: {}", line.trim())))?;
     let mut headers = Vec::new();
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
-            return Err(invalid("en-têtes HTTP interrompus".into()));
+            return Err(invalid("HTTP headers cut off".into()));
         }
         let text = line.trim_end_matches(['\r', '\n']);
         if text.is_empty() {
@@ -278,11 +278,11 @@ pub fn request(
 /// exchange is abandoned (`hangup`).
 fn connect(url: &Url, limit: Duration, hangup: &Hangup) -> io::Result<TcpStream> {
     let deadline = Instant::now() + limit;
-    let abandoned = || io::Error::new(io::ErrorKind::Interrupted, "échange abandonné");
+    let abandoned = || io::Error::new(io::ErrorKind::Interrupted, "exchange abandoned");
     let late = || {
         io::Error::new(
             io::ErrorKind::TimedOut,
-            format!("{} : injoignable", url.host),
+            format!("{}: unreachable", url.host),
         )
     };
     // The system resolver cannot be cancelled: it runs on its own thread, left to
@@ -319,8 +319,8 @@ fn connect_to(
     hangup: &Hangup,
     host: &str,
 ) -> io::Result<TcpStream> {
-    let abandoned = || io::Error::new(io::ErrorKind::Interrupted, "échange abandonné");
-    let late = || io::Error::new(io::ErrorKind::TimedOut, format!("{host} : injoignable"));
+    let abandoned = || io::Error::new(io::ErrorKind::Interrupted, "exchange abandoned");
+    let late = || io::Error::new(io::ErrorKind::TimedOut, format!("{host}: unreachable"));
     let mut last = None;
     let count = addresses.len();
     for (tried, address) in addresses.into_iter().enumerate() {
@@ -337,9 +337,8 @@ fn connect_to(
             Err(error) => last = Some(error),
         }
     }
-    Err(last.unwrap_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, format!("{host} : aucune adresse"))
-    }))
+    Err(last
+        .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{host}: no address"))))
 }
 
 fn invalid(message: String) -> io::Error {
@@ -365,7 +364,7 @@ impl<R: BufRead> Read for Chunked<R> {
             }
             let size = line.trim().split(';').next().unwrap_or("").trim();
             let size = u64::from_str_radix(size, 16)
-                .map_err(|_| invalid(format!("taille de bloc invalide : {size}")))?;
+                .map_err(|_| invalid(format!("invalid chunk size: {size}")))?;
             if size == 0 {
                 self.done = true;
                 // Trailers, up to the empty line.
@@ -470,7 +469,7 @@ mod tests {
             "https://me:hunter2#pass@host/mcp",
         ] {
             let error = Url::parse(url).unwrap_err();
-            assert!(error.starts_with("URL refusée : "), "{url}: {error}");
+            assert!(error.starts_with("URL refused: "), "{url}: {error}");
             assert!(
                 !error.contains("hunter2") && !error.contains("host"),
                 "{url}: {error}"

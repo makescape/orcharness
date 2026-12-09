@@ -94,7 +94,7 @@ pub type Stop<'a> = &'a dyn Fn() -> bool;
 /// Why a call ended when its caller stopped it: neither a timeout nor a failure of
 /// the server. The call is never replayed, and is no failure of the server.
 pub const INTERRUPTED: &str =
-    "appel interrompu par l'arrêt demandé (ni délai dépassé, ni panne du serveur), non rejoué";
+    "call interrupted by the requested stop (neither a timeout nor a server failure), not replayed";
 
 /// How often a wait looks at its [`Stop`] and its deadline, whatever arrives.
 const STOP_POLL: Duration = Duration::from_millis(50);
@@ -142,7 +142,7 @@ impl Failure {
             Failure::Http { message, .. } => message,
             Failure::Rpc {
                 method, message, ..
-            } => format!("{method} : {message}"),
+            } => format!("{method}: {message}"),
             Failure::Interrupted => INTERRUPTED.to_owned(),
         }
     }
@@ -213,7 +213,7 @@ impl<'a> Wait<'a> {
         let left = self.deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(Failure::Timeout(format!(
-                "pas de réponse en {} s",
+                "no answer in {} s",
                 self.timeout.as_secs()
             )));
         }
@@ -280,7 +280,7 @@ impl<'a> Listing<'a> {
             return Err(Failure::Rpc {
                 method: self.method.to_owned(),
                 message: format!(
-                    "liste trop longue : plus de {} Mio ou de {LISTING_PAGES} pages",
+                    "list too long: more than {} MiB or {LISTING_PAGES} pages",
                     LISTING_BYTES / (1024 * 1024)
                 ),
             });
@@ -336,7 +336,7 @@ fn off_thread<T: Send + 'static>(
     });
     match wait.next(&result) {
         Ok(Some(result)) => result,
-        Ok(None) => Err(transport("échange HTTP perdu")),
+        Ok(None) => Err(transport("HTTP exchange lost")),
         Err(over) => {
             hangup.close();
             Err(over)
@@ -373,7 +373,7 @@ fn http_error(response: Response) -> Failure {
     let text = response.text(2000).unwrap_or_default();
     Failure::Http {
         status,
-        message: format!("HTTP {status} : {}", text.trim()),
+        message: format!("HTTP {status}: {}", text.trim()),
         challenge,
     }
 }
@@ -402,7 +402,7 @@ fn await_reply(
     loop {
         let incoming = wait
             .next(inbox)?
-            .ok_or_else(|| transport("flux fermé par le serveur"))?;
+            .ok_or_else(|| transport("stream closed by the server"))?;
         if let Some(response) = response_to(incoming.clone(), id) {
             return Ok(response);
         }
@@ -469,7 +469,7 @@ impl Sse {
         }
         if !response.is_event_stream() {
             return Err(transport(format!(
-                "GET {} : flux d'événements attendu",
+                "GET {}: event stream expected",
                 url.path
             )));
         }
@@ -503,7 +503,7 @@ impl Sse {
                 let _ = socket.shutdown(std::net::Shutdown::Both);
                 return Err(match failed {
                     Err(Failure::Interrupted) => Failure::Interrupted,
-                    _ => transport("le serveur SSE n'a pas annoncé d'endpoint"),
+                    _ => transport("the SSE server announced no endpoint"),
                 });
             }
         };
@@ -632,15 +632,15 @@ fn answer(
                 }
             }
         }
-        return Err(transport("flux fermé sans réponse"));
+        return Err(transport("stream closed without an answer"));
     }
     let text = response.text(64 * 1024 * 1024).map_err(transport)?;
-    let value: Value = serde_json::from_str(&text)
-        .map_err(|e| transport(format!("réponse JSON invalide : {e}")))?;
+    let value: Value =
+        serde_json::from_str(&text).map_err(|e| transport(format!("invalid JSON answer: {e}")))?;
     note_change(changed, &value);
     response_to(value, id)
         .map(Some)
-        .ok_or_else(|| transport("réponse sans l'identifiant de la requête"))
+        .ok_or_else(|| transport("answer without the request id"))
 }
 
 pub struct Client {
@@ -707,7 +707,7 @@ impl Client {
             true => Ok(()),
             false => Err(Failure::Rpc {
                 method: method.to_owned(),
-                message: format!("le serveur n'annonce pas la capacité « {capability} »"),
+                message: format!("the server does not announce the \"{capability}\" capability"),
             }),
         }
     }
@@ -759,7 +759,7 @@ impl Client {
             .unwrap_or_default();
         if !LEGACY_VERSIONS.contains(&version) {
             return Err(Failure::Protocol(format!(
-                "le serveur répond avec la version de protocole {:?}, que termorcharness ne parle pas ({})",
+                "the server answers with protocol version {:?}, which termorcharness does not speak ({})",
                 redact::printable(&version.chars().take(40).collect::<String>()),
                 LEGACY_VERSIONS.join(", ")
             )));
@@ -821,7 +821,7 @@ impl Client {
                     return Err(Failure::Rpc {
                         method: method.to_owned(),
                         message: format!(
-                            "le serveur répond {:?} (une saisie ou une suite), que termorcharness ne gère pas",
+                            "the server answers {:?} (an input or a follow-up), which termorcharness does not handle",
                             redact::printable(&kind.chars().take(40).collect::<String>())
                         ),
                     })
@@ -861,16 +861,16 @@ impl Client {
                     }
                     Some(_) => {
                         return Err(Failure::NeedsAuth(
-                            "le serveur refuse le jeton OAuth même rafraîchi (HTTP 401) : reconnecte-toi depuis l'application (harness_mcp_login)".into(),
+                            "the server refuses the OAuth token even refreshed (HTTP 401): sign in again from the application (harness_mcp_login)".into(),
                         ))
                     }
                     None => {
                         return Err(Failure::NeedsAuth(
-                            "le serveur demande une autorisation (HTTP 401) et aucune connexion OAuth n'est possible ici (oauth: false, ou pas de coffre d'identifiants)".into(),
+                            "the server asks for authorization (HTTP 401) and no OAuth sign-in is possible here (oauth: false, or no credentials vault)".into(),
                         ))
                     }
                 },
-                other => break other?.ok_or_else(|| transport("aucune réponse"))?,
+                other => break other?.ok_or_else(|| transport("no answer"))?,
             }
         };
         if let Some(error) = reply.get("error") {
@@ -1174,7 +1174,7 @@ impl Hub {
                         }
                         (Err(Failure::Http { status: 401, .. }), _) => {
                             return Err(Failure::NeedsAuth(
-                                "le serveur demande une autorisation (HTTP 401) : connecte-le depuis l'application (harness_mcp_login)".into(),
+                                "the server asks for authorization (HTTP 401): sign it in from the application (harness_mcp_login)".into(),
                             ))
                         }
                         (opened, _) => break Box::new(opened?),
@@ -1207,14 +1207,14 @@ impl Hub {
     ) -> Result<Negotiated, Failure> {
         let pinned = || {
             Failure::Protocol(
-                "le serveur ne propose pas la révision 2026-07-28 (server/discover) : règle protocol sur \"legacy\" ou \"auto\"".into(),
+                "the server does not offer revision 2026-07-28 (server/discover): set protocol to \"legacy\" or \"auto\"".into(),
             )
         };
         match (spec.protocol.unwrap_or(Protocol::Auto), spec.transport) {
             (Protocol::Legacy, _) | (Protocol::Auto, TransportKind::Sse) => client.initialize(wait)?,
             (Protocol::Revision20260728, TransportKind::Sse) => {
                 return Err(Failure::Protocol(
-                    "le transport SSE ne porte pas la révision 2026-07-28 : règle protocol sur \"legacy\" ou \"auto\"".into(),
+                    "the SSE transport does not carry revision 2026-07-28: set protocol to \"legacy\" or \"auto\"".into(),
                 ))
             }
             (Protocol::Revision20260728, _) => match client.discover(wait) {

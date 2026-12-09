@@ -63,13 +63,13 @@ fn claude(dir: &Path) -> Option<(ClaudeConfig, String)> {
     let output = Command::new(&program).arg("--version").output();
     let Some(output) = output.ok().filter(|o| o.status.success()) else {
         termorcharness_sandbox::testing::skip(format_args!(
-            "Claude Code introuvable ({program:?}) ; le donner par TERMORCHARNESS_CLAUDE"
+            "Claude Code not found ({program:?}); give it with TERMORCHARNESS_CLAUDE"
         ));
         return None;
     };
     let reported = version_of(&output.stdout).unwrap_or_else(|| {
         panic!(
-            "version de Claude Code illisible ({program:?}) : {:?}",
+            "Claude Code version unreadable ({program:?}): {:?}",
             String::from_utf8_lossy(&output.stdout)
         )
     });
@@ -99,14 +99,14 @@ fn the_installed_claude_code_reports_the_version_under_contract() {
         // Passing here says nothing about the pin: name the version that was checked.
         // One write past libtest's capture, as `termorcharness_sandbox::testing::skip` does.
         let line = format!(
-            "CONTRAT Claude Code {expected} vérifié, pas la version validée {CLAUDE_VERSION}\n"
+            "CONTRACT Claude Code {expected} checked, not the validated version {CLAUDE_VERSION}\n"
         );
         let _ = std::io::stderr().lock().write_all(line.as_bytes());
     }
 }
 
 #[test]
-#[ignore = "utilise le compte du CLI Claude et une recherche web réelle"]
+#[ignore = "uses the Claude CLI account and a real web search"]
 fn live_web_search_through_claude() {
     use std::sync::Arc;
     use termorcharness_core::engine::{Engine, EngineError, ScriptedEngine};
@@ -290,7 +290,7 @@ fn control_verbs(process: &mut ClaudeProcess, init: &Value) {
     let mut control = |request: Value| {
         process
             .control(request.clone(), Duration::from_secs(30), &mut answer)
-            .unwrap_or_else(|e| panic!("{request} : {e}"))
+            .unwrap_or_else(|e| panic!("{request}: {e}"))
     };
     let context = control(json!({ "subtype": "get_context_usage" }));
     assert!(

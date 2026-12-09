@@ -14,7 +14,7 @@ FAKE_TURN=own            a tool of its own that edits without termorcharness
 FAKE_TURN=fetch          asks permission to fetch a page
 FAKE_TURN=text           a reply only
 FAKE_TURN=wait           a reply once the file FAKE_RELEASE (default `<FAKE_LOG>.release`) exists,
-                         or « Pas libéré. » after FAKE_WAIT_MAX seconds (default 30)
+                         or "Not released." after FAKE_WAIT_MAX seconds (default 30)
 FAKE_TURN=hold           one run_code that writes its kernel's pid to kernel.pid, then sleeps
 FAKE_TURN=code           one run_code of the cell in the file FAKE_CODE, its output as the reply
 FAKE_TURN=crash          the first time, dies mid-turn (code 3, a secret on stderr); then a reply
@@ -133,7 +133,7 @@ def turn(rid, params):
     usage = None
     if kind == "tool":
         update(session, {"sessionUpdate": "agent_thought_chunk",
-                         "content": {"type": "text", "text": "Le kernel calcule."}})
+                         "content": {"type": "text", "text": "The kernel computes."}})
         call = {"toolCallId": "t1", "title": "run_code", "kind": "other", "status": "pending"}
         update(session, dict(call, sessionUpdate="tool_call"))
         ask("session/request_permission", {"sessionId": session, "toolCall": call, "options": [
@@ -143,7 +143,7 @@ def turn(rid, params):
         result = state["mcp"].call("tools/call", {"name": "run_code", "arguments": {"code": code}})
         log({"tool_result": result})
         update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"})
-        text(session, "Résultat : " + result["result"]["content"][0]["text"].split("\n")[0])
+        text(session, "Result: " + result["result"]["content"][0]["text"].split("\n")[0])
         used = {"sessionUpdate": "usage_update", "used": 1200, "size": 200000}
         if os.environ.get("FAKE_TOTALS"):
             turns = [[float(t) for t in turn.split("/")] for turn in os.environ["FAKE_TOTALS"].split(",")]
@@ -171,7 +171,7 @@ def turn(rid, params):
         run = {"toolCallId": "x1", "title": "sh", "kind": "execute", "status": "pending"}
         update(session, dict(run, sessionUpdate="tool_call"))
         created = ask("terminal/create", {"sessionId": session, "command": "sh",
-                                          "args": ["-c", "echo dehors; echo erreur >&2; exit 3"],
+                                          "args": ["-c", "echo outside; echo error >&2; exit 3"],
                                           "env": [{"name": "TERMORCHARNESS_FAKE", "value": "1"}]})
         if "result" in created:
             tid = created["result"]["terminalId"]
@@ -184,13 +184,13 @@ def turn(rid, params):
         text(session, "Fait.")
     elif kind == "wait":
         update(session, {"sessionUpdate": "agent_thought_chunk",
-                         "content": {"type": "text", "text": "J’attends."}})
+                         "content": {"type": "text", "text": "Waiting."}})
         release = os.environ.get("FAKE_RELEASE", LOG + ".release")
         # A finite wait of its own: a client that never sees its stop fails, it does not hang.
         until = time.monotonic() + float(os.environ.get("FAKE_WAIT_MAX", "30"))
         while not os.path.exists(release) and time.monotonic() < until:
             time.sleep(0.05)
-        text(session, "Libéré." if os.path.exists(release) else "Pas libéré.")
+        text(session, "Released." if os.path.exists(release) else "Not released.")
     elif kind in ("stream", "stream_then_silent", "noise"):
         # A finite time of its own, whatever the client does.
         until = time.monotonic() + float(os.environ.get("FAKE_FOR", "2.5"))
@@ -224,7 +224,7 @@ def turn(rid, params):
         code = ("import os, time\nopen('kernel.pid', 'w').write(str(os.getpid()))\n"
                 "time.sleep(600)")
         state["mcp"].call("tools/call", {"name": "run_code", "arguments": {"code": code}})
-        text(session, "Fini.")
+        text(session, "Done.")
     elif kind == "code":
         call = {"toolCallId": "c1", "title": "run_code", "kind": "other", "status": "pending"}
         update(session, dict(call, sessionUpdate="tool_call"))
@@ -238,7 +238,7 @@ def turn(rid, params):
         call = {"toolCallId": "q1", "title": "run_code", "kind": "other", "status": "pending"}
         update(session, dict(call, sessionUpdate="tool_call"))
         if os.path.exists(marker):
-            code = "termorcharness.write_file('partial.txt', 'moitié\\n')\nprint('écrit')"
+            code = "termorcharness.write_file('partial.txt', 'half\\n')\nprint('written')"
             state["mcp"].call("tools/call", {"name": "run_code", "arguments": {"code": code}})
             update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "q1", "status": "completed"})
             os.remove(marker)
@@ -249,7 +249,7 @@ def turn(rid, params):
                 "termorcharness.write_file('done.txt', text + 'fin\\n')\nprint(text.strip())")
         result = state["mcp"].call("tools/call", {"name": "run_code", "arguments": {"code": code}})
         update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "q1", "status": "completed"})
-        text(session, "Repris : " + result["result"]["content"][0]["text"].split("\n")[0])
+        text(session, "Resumed: " + result["result"]["content"][0]["text"].split("\n")[0])
     elif kind == "crash" and not os.path.exists(LOG + ".crashed"):
         open(LOG + ".crashed", "w").close()
         text(session, "Je commence…")
@@ -261,7 +261,7 @@ def turn(rid, params):
         edit = {"toolCallId": "o1", "title": "Edit a.txt", "kind": "edit", "status": "pending"}
         update(session, dict(edit, sessionUpdate="tool_call"))
         update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "o1", "status": "completed"})
-        text(session, "Modifié moi-même.")
+        text(session, "Edited it myself.")
     elif kind == "fetch":
         fetch = {"toolCallId": "f1", "title": "Fetch example.com", "kind": "fetch", "status": "pending"}
         update(session, dict(fetch, sessionUpdate="tool_call"))
@@ -269,7 +269,7 @@ def turn(rid, params):
             {"optionId": "yes", "name": "Yes", "kind": "allow_once"},
             {"optionId": "no", "name": "No", "kind": "reject_once"}]})
         update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "f1", "status": "failed"})
-        text(session, "Pas de réseau.")
+        text(session, "No network.")
     else:
         text(session, "Bonjour.")
     result = {"stopReason": "end_turn"}
@@ -335,9 +335,9 @@ def handle(message):
         session = params["sessionId"]
         state["cost"] = float(os.environ.get("FAKE_LOAD_COST", "0.5"))
         update(session, {"sessionUpdate": "user_message_chunk",
-                         "content": {"type": "text", "text": "Question d'avant"}})
+                         "content": {"type": "text", "text": "Earlier question"}})
         update(session, {"sessionUpdate": "agent_message_chunk", "messageId": "old",
-                         "content": {"type": "text", "text": "Réponse d'avant"}})
+                         "content": {"type": "text", "text": "Earlier answer"}})
         update(session, {"sessionUpdate": "usage_update", "used": 900, "size": 200000})
         send({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method in ("session/set_config_option", "session/set_model") and os.environ.get(

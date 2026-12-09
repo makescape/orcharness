@@ -15,7 +15,7 @@ use termorcharness_engine_acp::{catalog, AcpAgent, AcpConfig, EngineSandbox};
 
 static AGENT: AcpAgent = AcpAgent {
     id: "fake",
-    name: "Agent scripté",
+    name: "Scripted agent",
     logo: "",
     program: |_| "python3".into(),
     args: &[],
@@ -52,7 +52,7 @@ impl Fake {
         termorcharness_sandbox::testing::backend_or_skip()?;
         let Some(python) = termorcharness_kernel::find_python() else {
             termorcharness_sandbox::testing::skip(
-                "l’agent scripté est un script Python 3, introuvable ici",
+                "the scripted agent is a Python 3 script, not found here",
             );
             return None;
         };
@@ -159,11 +159,11 @@ fn a_scripted_agent_runs_a_whole_turn_cell_card_and_checkpoint() {
     let (harness, cards) = fake.harness(Decision::Allow);
     let mut task = harness.create_task(&repo, "acp-1", "HEAD").unwrap();
     let mut engine = fake.engine(&task.worktree.path);
-    let summary = harness.run_turn(&mut task, "Calcule", &mut engine).unwrap();
+    let summary = harness.run_turn(&mut task, "Compute", &mut engine).unwrap();
 
     assert_eq!((summary.executed, summary.denied), (1, 0));
     assert!(
-        summary.messages[0].starts_with("Résultat : status: ok"),
+        summary.messages[0].starts_with("Result: status: ok"),
         "{:?}",
         summary.messages
     );
@@ -212,7 +212,7 @@ fn a_scripted_agent_runs_a_whole_turn_cell_card_and_checkpoint() {
         .as_str()
         .unwrap()
         .starts_with(termorcharness_core::engine::INSTRUCTIONS));
-    assert_eq!(prompt[1]["text"], "Calcule");
+    assert_eq!(prompt[1]["text"], "Compute");
     let init = &fake.received("initialize")[0];
     assert_eq!(init["clientCapabilities"]["terminal"], true);
     assert_eq!(init["clientCapabilities"]["fs"]["writeTextFile"], true);
@@ -225,7 +225,7 @@ fn a_scripted_agent_runs_a_whole_turn_cell_card_and_checkpoint() {
         "allow"
     );
     let reasoning = &events(&harness, "acp-1", "engine.fake.reasoning")[0];
-    assert_eq!(reasoning["text"], "Le kernel calcule.");
+    assert_eq!(reasoning["text"], "The kernel computes.");
     let usage = &events(&harness, "acp-1", "engine.fake.usage")[0];
     assert_eq!(
         (
@@ -245,7 +245,7 @@ fn a_scripted_agent_runs_a_whole_turn_cell_card_and_checkpoint() {
     );
 
     // The same session goes on: the instructions are not sent again.
-    harness.run_turn(&mut task, "Encore", &mut engine).unwrap();
+    harness.run_turn(&mut task, "Again", &mut engine).unwrap();
     let prompts = fake.received("session/prompt");
     assert_eq!(prompts[1]["prompt"].as_array().unwrap().len(), 1);
     assert_eq!(fake.received("session/new").len(), 1);
@@ -268,17 +268,17 @@ fn the_cost_the_agent_reports_in_dollars_counts_against_the_budget() {
         let (harness, _) = fake.harness(Decision::Allow);
         let mut task = harness.create_task(&repo, "acp-cost", "HEAD").unwrap();
         let mut engine = fake.engine(&task.worktree.path);
-        for consigne in ["Calcule", "Encore"] {
+        for consigne in ["Compute", "Again"] {
             harness.run_turn(&mut task, consigne, &mut engine).unwrap();
         }
         let usages = events(&harness, "acp-cost", "budget.usage");
-        assert_eq!(usages.len(), 2, "{currency} : {usages:?}");
+        assert_eq!(usages.len(), 2, "{currency}: {usages:?}");
         let last = usages.last().unwrap();
         assert_eq!(last["tokens"], 30, "{currency}");
         assert_eq!(
             last["usd"].as_f64().filter(|_| last["priced"] == true),
             expected,
-            "{currency} : {last}"
+            "{currency}: {last}"
         );
         if expected.is_some() {
             assert_eq!(last["added"]["usd"], 0.125);
@@ -312,7 +312,7 @@ fn a_restored_session_is_loaded_and_its_replay_is_not_journaled_again() {
     // 0.50 journaled by the earlier process: the replay carries no cost, as on 2.2.6.
     engine.set_session_cost(0.5);
     engine.restore_session("S0").unwrap();
-    harness.run_turn(&mut task, "Calcule", &mut engine).unwrap();
+    harness.run_turn(&mut task, "Compute", &mut engine).unwrap();
     assert_eq!(engine.runtime_session().as_deref(), Some("S0"));
     // Loaded in the task folder with termorcharness's MCP server, never a new session.
     let loaded = fake.received("session/load");
@@ -335,7 +335,7 @@ fn a_restored_session_is_loaded_and_its_replay_is_not_journaled_again() {
         texts[0].starts_with("This conversation was resumed"),
         "{prompt}"
     );
-    assert_eq!(texts[1], "Calcule");
+    assert_eq!(texts[1], "Compute");
     let journal = serde_json::to_string(
         &harness
             .journal()
@@ -346,8 +346,8 @@ fn a_restored_session_is_loaded_and_its_replay_is_not_journaled_again() {
             .collect::<Vec<_>>(),
     )
     .unwrap();
-    assert!(!journal.contains("Réponse d'avant"), "{journal}");
-    assert!(!journal.contains("Question d'avant"), "{journal}");
+    assert!(!journal.contains("Earlier answer"), "{journal}");
+    assert!(!journal.contains("Earlier question"), "{journal}");
     // 0.50 journaled, 0.625 reported after the turn: the turn cost 0.125, and the session's
     // cost is journaled for the next load.
     let usage = events(&harness, "acp-load", "budget.usage");
@@ -359,7 +359,7 @@ fn a_restored_session_is_loaded_and_its_replay_is_not_journaled_again() {
     // A context rebuilt from the recap opens a new session at the next turn.
     engine.reset_context().unwrap();
     assert_eq!(engine.runtime_session(), None);
-    harness.run_turn(&mut task, "Encore", &mut engine).unwrap();
+    harness.run_turn(&mut task, "Again", &mut engine).unwrap();
     assert_eq!(fake.received("session/new").len(), 1);
     assert!(engine.restore_session("S0").is_err(), "already open");
 }
@@ -384,7 +384,7 @@ fn a_session_the_agent_no_longer_has_starts_a_new_one_with_the_instructions() {
     // Refused now, so that the caller keeps or rebuilds what the session would have held.
     let refused = engine.restore_session("gone").unwrap_err().0;
     assert!(refused.contains("Session not found"), "{refused}");
-    harness.run_turn(&mut task, "Calcule", &mut engine).unwrap();
+    harness.run_turn(&mut task, "Compute", &mut engine).unwrap();
     assert_eq!(fake.received("session/new").len(), 1);
     assert_eq!(engine.runtime_session().as_deref(), Some("S1"));
     let resume = &events(&harness, "acp-gone", "engine.fake.resume")[0];
@@ -412,7 +412,7 @@ fn a_session_cost_that_goes_down_never_lowers_its_baseline() {
     let (harness, _) = fake.harness(Decision::Allow);
     let mut task = harness.create_task(&repo, "acp-down", "HEAD").unwrap();
     let mut engine = fake.engine(&task.worktree.path);
-    for consigne in ["Un", "Deux", "Trois"] {
+    for consigne in ["One", "Two", "Three"] {
         harness.run_turn(&mut task, consigne, &mut engine).unwrap();
     }
     let added: Vec<Value> = events(&harness, "acp-down", "budget.usage")
@@ -439,7 +439,7 @@ fn a_session_opened_ahead_is_journaled_once_with_its_id() {
     let mut task = harness.create_task(&repo, "acp-warm", "HEAD").unwrap();
     let mut engine = fake.engine(&task.worktree.path);
     engine.warm().unwrap();
-    for consigne in ["Un", "Deux"] {
+    for consigne in ["One", "Two"] {
         harness.run_turn(&mut task, consigne, &mut engine).unwrap();
     }
     let inits = events(&harness, "acp-warm", "engine.fake.init");
@@ -458,7 +458,7 @@ fn a_turn_costs_what_its_reports_raised_the_session_cost_by() {
     let (harness, _) = fake.harness(Decision::Allow);
     let mut task = harness.create_task(&repo, "acp-within", "HEAD").unwrap();
     let mut engine = fake.engine(&task.worktree.path);
-    for consigne in ["Un", "Deux"] {
+    for consigne in ["One", "Two"] {
         harness.run_turn(&mut task, consigne, &mut engine).unwrap();
     }
     let added: Vec<Value> = events(&harness, "acp-within", "budget.usage")
@@ -481,7 +481,7 @@ fn an_agent_that_is_not_the_validated_version_is_stopped_at_startup() {
         .err()
         .unwrap();
     assert!(
-        error.0.contains("fake-acp 1.0.1 refusé") && error.0.contains("1.0.0"),
+        error.0.contains("fake-acp 1.0.1 refused") && error.0.contains("1.0.0"),
         "{error}"
     );
     assert!(fake.received("session/new").is_empty(), "no session opened");
@@ -514,9 +514,9 @@ fn files_and_commands_of_the_agent_go_through_the_kernel_and_its_policy() {
     assert!(reads[2]["error"]["message"]
         .as_str()
         .unwrap()
-        .contains("hors"));
+        .contains("outside"));
     let output = &fake.answers("terminal/output")[0]["result"];
-    assert_eq!(output["output"], "dehors\nerreur\n");
+    assert_eq!(output["output"], "outside\nerror\n");
     assert_eq!(output["exitStatus"]["exitCode"], 3);
     assert_eq!(
         fake.answers("terminal/wait_for_exit")[0]["result"]["exitCode"],
@@ -539,7 +539,7 @@ fn files_and_commands_of_the_agent_go_through_the_kernel_and_its_policy() {
         [
             "# fs/write_text_file notes/n.txt",
             "# fs/read_text_file notes/n.txt",
-            "# terminal/create: sh -c echo dehors; echo erreur >&2; exit 3",
+            "# terminal/create: sh -c echo outside; echo error >&2; exit 3",
         ]
     );
 }
@@ -562,7 +562,7 @@ fn a_refused_card_is_an_error_for_the_agent_and_nothing_is_written() {
         write["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("refusé par termorcharness"),
+            .contains("refused by termorcharness"),
         "{write}"
     );
 }
@@ -580,11 +580,11 @@ fn an_agent_that_edits_with_its_own_tool_is_stopped() {
     assert!(
         error
             .to_string()
-            .contains("son propre outil « Edit a.txt » (edit)"),
+            .contains("its own tool \"Edit a.txt\" (edit)"),
         "{error}"
     );
     let again = harness.run_turn(&mut task, "x", &mut engine).err().unwrap();
-    assert!(again.to_string().contains("arrêté"), "{again}");
+    assert!(again.to_string().contains("stopped"), "{again}");
 }
 
 #[test]
@@ -596,7 +596,7 @@ fn a_fetch_is_refused_and_the_instructions_go_to_the_system_prompt() {
     let (harness, _) = fake.harness(Decision::Allow);
     let mut task = harness.create_task(&repo, "acp-5", "HEAD").unwrap();
     let mut engine = fake.engine(&task.worktree.path);
-    harness.run_turn(&mut task, "Lis", &mut engine).unwrap();
+    harness.run_turn(&mut task, "Read", &mut engine).unwrap();
     let answer = &fake.answers("session/request_permission")[0]["result"]["outcome"];
     assert_eq!(answer["optionId"], "no");
     let system = &fake.received("session/new")[0]["systemPrompt"];
@@ -637,9 +637,11 @@ fn the_model_and_plan_mode_go_to_the_session() {
         })
         .unwrap();
     harness.set_mode(&mut task, PermissionMode::Plan).unwrap();
-    harness.run_turn(&mut task, "Prévois", &mut engine).unwrap();
+    harness
+        .run_turn(&mut task, "Plan ahead", &mut engine)
+        .unwrap();
     harness.set_mode(&mut task, PermissionMode::Ask).unwrap();
-    harness.run_turn(&mut task, "Fais", &mut engine).unwrap();
+    harness.run_turn(&mut task, "Do it", &mut engine).unwrap();
     let option = &fake.received("session/set_config_option")[0];
     assert_eq!(
         (option["configId"].clone(), option["value"].clone()),
@@ -662,7 +664,7 @@ fn the_agent_runs_under_the_engine_sandbox_and_reaches_termorcharness_through_it
         Some("seatbelt" | termorcharness_sandbox::LANDLOCK) => {}
         Some(other) => {
             termorcharness_sandbox::testing::skip(format_args!(
-                "tubes nommés du pont sous Seatbelt ou Landlock, backend ici : {other}"
+                "the bridge's named pipes need Seatbelt or Landlock, backend here: {other}"
             ));
             return;
         }
@@ -697,7 +699,7 @@ fn the_agent_runs_under_the_engine_sandbox_and_reaches_termorcharness_through_it
         .into_iter()
         .find_map(|e| e.get("home_readable").cloned());
     assert_eq!(home, Some(json!(false)), "the agent runs confined");
-    let summary = harness.run_turn(&mut task, "Calcule", &mut engine).unwrap();
+    let summary = harness.run_turn(&mut task, "Compute", &mut engine).unwrap();
     assert_eq!(summary.executed, 1);
     assert!(task.worktree.path.join("hello.txt").exists());
 }
@@ -706,7 +708,7 @@ fn the_agent_runs_under_the_engine_sandbox_and_reaches_termorcharness_through_it
 fn stop_after(control: termorcharness_core::harness::TurnControl, after: Duration) {
     std::thread::spawn(move || {
         std::thread::sleep(after);
-        control.stop("la session a été fermée");
+        control.stop("the session was closed");
     });
 }
 
@@ -731,7 +733,7 @@ fn a_stop_reaches_a_silent_agent_and_the_next_message_runs_on_a_new_one() {
     stop_after(task.turn_control(), Duration::from_millis(300));
     let started = std::time::Instant::now();
     let error = harness
-        .run_turn(&mut task, "Attends", &mut engine)
+        .run_turn(&mut task, "Wait", &mut engine)
         .unwrap_err();
     assert!(
         // The stop at 300 ms, seen within `STOP_POLL`, then a cleanup the fake answers.
@@ -755,7 +757,7 @@ fn a_stop_reaches_a_silent_agent_and_the_next_message_runs_on_a_new_one() {
     }
     let mut task = harness.reopen_task("acp-stop").unwrap().task;
     let mut engine = fake.engine(&task.worktree.path);
-    let summary = harness.run_turn(&mut task, "Réponds", &mut engine).unwrap();
+    let summary = harness.run_turn(&mut task, "Answer", &mut engine).unwrap();
     assert!(!summary.messages.is_empty());
 }
 
@@ -806,7 +808,7 @@ fn short_clocks_at(
     Some((fake, engine))
 }
 
-const TIMED_OUT: &str = "tour de Agent scripté de plus de 1 s : interrompu";
+const TIMED_OUT: &str = "Scripted agent turn longer than 1 s: interrupted";
 
 /// An agent whose model keeps writing past the turn timeout is not cut: its answer arrives.
 #[test]
@@ -815,7 +817,7 @@ fn an_agent_turn_that_keeps_producing_past_the_turn_timeout_is_not_cut() {
         return;
     };
     let started = std::time::Instant::now();
-    engine.start_turn("Écris longtemps").unwrap();
+    engine.start_turn("Write for a long time").unwrap();
     let (end, said, elapsed) = until_the_end(&mut engine, started);
     assert_eq!(
         end,
@@ -848,7 +850,7 @@ fn a_silent_agent_turn_is_cut_at_the_turn_timeout_as_before() {
     engine.set_cwd(fake.dir.path().to_path_buf());
     // `wait` sends one thought, then nothing: start the clock after it.
     let started = std::time::Instant::now();
-    engine.start_turn("Attends").unwrap();
+    engine.start_turn("Wait").unwrap();
     let (end, _, elapsed) = until_the_end(&mut engine, started);
     assert_eq!(end, Err(TIMED_OUT.to_owned()));
     // The thought at once, then its 1 s window ends with the 1 s turn timeout.
@@ -866,7 +868,7 @@ fn agent_updates_that_are_not_the_model_producing_do_not_extend_the_turn() {
         return;
     };
     let started = std::time::Instant::now();
-    engine.start_turn("Attends").unwrap();
+    engine.start_turn("Wait").unwrap();
     let (end, _, elapsed) = until_the_end(&mut engine, started);
     assert_eq!(end, Err(TIMED_OUT.to_owned()));
     // Counted, the noise would have kept it until 4 s + 1 s.
@@ -882,7 +884,7 @@ fn an_agent_turn_that_falls_silent_is_cut_the_activity_window_after_its_last_chu
         return;
     };
     let started = std::time::Instant::now();
-    engine.start_turn("Écris puis tais-toi").unwrap();
+    engine.start_turn("Write, then go quiet").unwrap();
     let (end, _, elapsed) = until_the_end(&mut engine, started);
     assert_eq!(end, Err(TIMED_OUT.to_owned()));
     // The last chunk near 2 s, then the 1 s window.
@@ -908,7 +910,7 @@ fn stop_after_marker(
             std::thread::sleep(Duration::from_millis(20));
         }
         std::thread::sleep(Duration::from_secs(1));
-        control.stop("la session a été fermée");
+        control.stop("the session was closed");
         std::time::Instant::now()
     })
 }
@@ -933,7 +935,7 @@ fn a_stop_is_seen_within_a_second_in_an_agent_turn_its_activity_extends() {
         task.turn_control(),
     );
     let error = harness
-        .run_turn(&mut task, "Écris puis tais-toi", &mut engine)
+        .run_turn(&mut task, "Write, then go quiet", &mut engine)
         .unwrap_err();
     let after = stopper.join().unwrap().elapsed();
     assert!(
@@ -952,7 +954,7 @@ fn an_agent_turn_that_never_stops_producing_is_cut_at_four_turn_timeouts() {
         return;
     };
     let started = std::time::Instant::now();
-    engine.start_turn("Écris sans fin").unwrap();
+    engine.start_turn("Write without end").unwrap();
     let (end, _, elapsed) = until_the_end(&mut engine, started);
     assert_eq!(end, Err(TIMED_OUT.to_owned()));
     assert!(elapsed >= Duration::from_millis(3900), "{elapsed:?}");
@@ -983,12 +985,12 @@ fn after_a_user_stop_the_same_task_runs_the_next_message_on_a_new_agent() {
         let control = control.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
-            assert!(control.stop_admitted("arrêté par l’utilisateur"));
+            assert!(control.stop_admitted("stopped by the user"));
         })
     };
     let started = std::time::Instant::now();
     let error = harness
-        .run_turn(&mut task, "Attends", &mut engine)
+        .run_turn(&mut task, "Wait", &mut engine)
         .unwrap_err();
     stopper.join().unwrap();
     assert!(
@@ -997,7 +999,7 @@ fn after_a_user_stop_the_same_task_runs_the_next_message_on_a_new_agent() {
         started.elapsed()
     );
     assert!(
-        matches!(&error, termorcharness_core::HarnessError::Stopped(r) if r == "arrêté par l’utilisateur"),
+        matches!(&error, termorcharness_core::HarnessError::Stopped(r) if r == "stopped by the user"),
         "{error}"
     );
     drop(admitted);
@@ -1011,7 +1013,7 @@ fn after_a_user_stop_the_same_task_runs_the_next_message_on_a_new_agent() {
     }
     let mut engine = fake.engine(&task.worktree.path);
     let _admitted = control.admit();
-    let summary = harness.run_turn(&mut task, "Réponds", &mut engine).unwrap();
+    let summary = harness.run_turn(&mut task, "Answer", &mut engine).unwrap();
     assert!(!summary.messages.is_empty());
     harness.close_task(task).unwrap();
 }

@@ -166,7 +166,7 @@ impl Board {
 
 /// Why no call reaches `server`: a client turned it off for the task.
 pub(crate) fn off_error(server: &str) -> String {
-    format!("MCP server {server}: coupé pour cette tâche (harness_mcp_connect le rebranche)")
+    format!("MCP server {server}: turned off for this task (harness_mcp_connect turns it back on)")
 }
 
 /// [`Controls`] that end with their hub.
@@ -239,7 +239,7 @@ impl Controls {
         let health = board
             .health
             .get_mut(server)
-            .ok_or_else(|| format!("pas de serveur {server} dans cette tâche"))?;
+            .ok_or_else(|| format!("no server {server} in this task"))?;
         health.off = true;
         board.set(server, Status::Disabled, None);
         Ok(Status::Disabled)
@@ -275,7 +275,7 @@ impl Controls {
         let health = board
             .health
             .get_mut(server)
-            .ok_or_else(|| format!("pas de serveur {server} dans cette tâche"))?;
+            .ok_or_else(|| format!("no server {server} in this task"))?;
         health.off = false;
         health.failures = 0;
         health.retry_at = None;
@@ -324,12 +324,12 @@ impl Controls {
                     match left.is_zero() {
                         true => Ok(()),
                         false => Err(format!(
-                            "{error} ; nouvel essai possible dans {} s",
+                            "{error}; next try possible in {} s",
                             left.as_secs_f64().ceil() as u64
                         )),
                     }
                 }
-                None => Err(format!("{error} ; plus de nouvel essai pour cette tâche")),
+                None => Err(format!("{error}; no more tries for this task")),
             },
             Status::NeedsAuth { error } => match credential {
                 Some(digest) if health.seen_credential != Some(digest) => Ok(()),
@@ -410,10 +410,10 @@ impl Controls {
         );
         match wait {
             Some(wait) => format!(
-                "{error} ; nouvel essai au prochain appel, dans {} s au plus tôt",
+                "{error}; next try at the next call, in {} s at the earliest",
                 wait.as_secs_f64().ceil() as u64
             ),
-            None => format!("{error} ; plus de nouvel essai pour cette tâche"),
+            None => format!("{error}; no more tries for this task"),
         }
     }
 }

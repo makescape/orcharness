@@ -4,7 +4,7 @@
 use termorcharness_engine_claude::{auth, ClaudeConfig, EngineSandbox};
 
 #[test]
-#[ignore = "envoie une requête minimale avec le compte de termorcharness"]
+#[ignore = "sends a minimal request with the termorcharness account"]
 fn a_sandboxed_claude_reads_its_own_login_without_a_token_from_termorcharness() {
     let mut config = ClaudeConfig::isolated(&termorcharness_platform::default_data_dir());
     config.sandbox = Some(EngineSandbox {
@@ -16,7 +16,7 @@ fn a_sandboxed_claude_reads_its_own_login_without_a_token_from_termorcharness() 
     let status = auth::status(&config).unwrap();
     assert!(
         status.logged_in,
-        "se connecter d'abord à Claude dans termorcharness"
+        "sign in to Claude in termorcharness first"
     );
 
     let mut command = config.base_command().unwrap();

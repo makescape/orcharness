@@ -68,8 +68,8 @@ impl std::fmt::Debug for CliLogin {
 /// Why a login handed over without its refresh token ([`crate::CodexConfig::given_login`])
 /// stops serving: nothing here can renew it.
 pub const GIVEN_LOGIN_EXPIRED: &str =
-    "jeton d'accès ChatGPT expiré : fourni sans jeton de renouvellement \
-     (--codex-login-file), termorcharness ne le renouvelle pas ; relancer avec un jeton frais";
+    "ChatGPT access token expired: given without a refresh token \
+     (--codex-login-file), termorcharness does not renew it; run again with a fresh token";
 
 /// Where the Codex CLI keeps its login.
 pub fn cli_home() -> Option<PathBuf> {
@@ -162,13 +162,13 @@ pub enum LoginPrompt {
 pub enum LoginError {
     #[error(transparent)]
     Client(#[from] ClientError),
-    #[error("réponse de login inattendue : {0}")]
+    #[error("unexpected login answer: {0}")]
     Unexpected(String),
-    #[error("connexion ChatGPT refusée ou interrompue : {0}")]
+    #[error("ChatGPT sign-in refused or interrupted: {0}")]
     Failed(String),
-    #[error("connexion non terminée après {0} min : annulée")]
+    #[error("sign-in not finished after {0} min: cancelled")]
     TimedOut(u64),
-    #[error("connexion ChatGPT annulée")]
+    #[error("ChatGPT sign-in cancelled")]
     Cancelled,
 }
 
@@ -251,14 +251,14 @@ pub fn login_cancellable(
                 let error = params
                     .get("error")
                     .and_then(Value::as_str)
-                    .unwrap_or("raison inconnue");
+                    .unwrap_or("unknown reason");
                 return Err(LoginError::Failed(error.to_owned()));
             }
             Some(Message::Request { id, method, .. }) => {
                 server.respond_error(
                     &id,
                     -32601,
-                    &format!("{method} non géré pendant la connexion"),
+                    &format!("{method} not handled during sign-in"),
                 )?;
             }
             _ => {}

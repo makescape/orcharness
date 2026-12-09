@@ -137,7 +137,7 @@ impl ToolSet {
             Ok(())
         } else {
             Err(format!(
-                "Codex expose un outil interdit pendant la recherche web : {}",
+                "Codex exposes a tool forbidden during the web search: {}",
                 unexpected.join(", ")
             ))
         }
@@ -150,12 +150,12 @@ impl ToolSet {
         let unexpected = self.unexpected_beside(native);
         if !unexpected.is_empty() {
             return Err(format!(
-                "Codex expose des outils hors du harness : {}",
+                "Codex exposes tools outside the harness: {}",
                 unexpected.join(", ")
             ));
         }
         if !self.code_mode.iter().any(|t| t == "run_code") {
-            return Err("Codex n'expose pas run_code au modèle".into());
+            return Err("Codex does not expose run_code to the model".into());
         }
         Ok(())
     }
@@ -240,7 +240,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             set.check_web_search().unwrap_err(),
-            "Codex expose un outil interdit pendant la recherche web : functions.exec, exec:apply_patch, exec:web__run"
+            "Codex exposes a tool forbidden during the web search: functions.exec, exec:apply_patch, exec:web__run"
         );
     }
 

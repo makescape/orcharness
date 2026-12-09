@@ -222,8 +222,8 @@ fn with_login_hint(agent: &str, text: String) -> String {
     .any(|word| lower.contains(word));
     if login {
         format!(
-            "{text}\n{agent} ne semble pas connecté : lancez-le une fois dans un terminal pour vous \
-             connecter, puis réessayez."
+            "{text}\n{agent} does not seem signed in: run it once in a terminal to sign in, \
+             then try again."
         )
     } else {
         text
@@ -238,13 +238,10 @@ mod tests {
     fn a_missing_sign_in_says_where_to_sign_in() {
         let text = with_login_hint(
             "Antigravity",
-            "session/prompt : Authentication required".into(),
+            "session/prompt: Authentication required".into(),
         );
-        assert!(
-            text.contains("lancez-le une fois dans un terminal"),
-            "{text}"
-        );
-        let other = with_login_hint("Antigravity", "session/prompt : overloaded".into());
-        assert_eq!(other, "session/prompt : overloaded");
+        assert!(text.contains("run it once in a terminal"), "{text}");
+        let other = with_login_hint("Antigravity", "session/prompt: overloaded".into());
+        assert_eq!(other, "session/prompt: overloaded");
     }
 }

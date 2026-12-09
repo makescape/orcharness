@@ -1065,7 +1065,7 @@ mod tests {
         let entry = Entry::parse("x", &json!({ "url": "https://me:hunter2pass@h/mcp" })).unwrap();
         let reason = entry.resolve(&vars(&[])).unwrap_err();
         assert!(
-            reason.contains("identifiants") && !reason.contains("hunter2pass"),
+            reason.contains("credentials") && !reason.contains("hunter2pass"),
             "{reason}"
         );
     }

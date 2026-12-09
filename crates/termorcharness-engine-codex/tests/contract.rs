@@ -36,7 +36,7 @@ fn codex(dir: &Path) -> Option<CodexConfig> {
         .filter(|o| o.status.success())
     else {
         skip(format_args!(
-            "Codex introuvable ({program:?}) ; donner Codex {CODEX_VERSION} par TERMORCHARNESS_CODEX"
+            "Codex not found ({program:?}); give Codex {CODEX_VERSION} with TERMORCHARNESS_CODEX"
         ));
         return None;
     };
@@ -45,7 +45,7 @@ fn codex(dir: &Path) -> Option<CodexConfig> {
     let version = printed.split_whitespace().last().unwrap_or("?");
     if version != expected {
         skip(format_args!(
-            "Codex {version} trouvé ({program:?}), contrat demandé pour {expected} ; donner ce Codex par TERMORCHARNESS_CODEX"
+            "Codex {version} found ({program:?}), contract asked for {expected}; give that Codex with TERMORCHARNESS_CODEX"
         ));
         return None;
     }
@@ -63,7 +63,7 @@ fn run(config: &CodexConfig, args: &[&str], extra: &[std::ffi::OsString]) -> Vec
         .unwrap();
     assert!(
         output.status.success(),
-        "codex {args:?} : {}",
+        "codex {args:?}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     output.stdout
@@ -84,7 +84,7 @@ fn the_installed_codex_is_the_expected_version_and_starts_with_termorcharness_fl
 }
 
 #[test]
-#[ignore = "utilise le compte du CLI Codex et une recherche web réelle avec un serveur MCP déclaré"]
+#[ignore = "uses the Codex CLI account and a real web search with a declared MCP server"]
 fn live_web_search_through_codex_with_mcp_configured() {
     use std::sync::Arc;
     use termorcharness_core::engine::{Engine, EngineError, ScriptedEngine};
@@ -208,10 +208,10 @@ fn methods(schemas: &BTreeMap<String, Value>, union: &str) -> Vec<String> {
 fn properties(schemas: &BTreeMap<String, Value>, name: &str) -> Vec<String> {
     let schema = schemas
         .get(name)
-        .unwrap_or_else(|| panic!("type {name} absent du protocole"));
+        .unwrap_or_else(|| panic!("type {name} missing from the protocol"));
     schema["properties"]
         .as_object()
-        .unwrap_or_else(|| panic!("type {name} sans propriétés"))
+        .unwrap_or_else(|| panic!("type {name} without properties"))
         .keys()
         .cloned()
         .collect()
@@ -243,7 +243,7 @@ fn the_app_server_protocol_still_has_what_termorcharness_uses() {
             .iter()
             .filter(|m| !available.iter().any(|a| a == *m))
             .collect();
-        assert!(missing.is_empty(), "{union} : {missing:?} absents");
+        assert!(missing.is_empty(), "{union}: {missing:?} missing");
     };
     expect(
         "ClientRequest",
@@ -289,7 +289,7 @@ fn the_app_server_protocol_still_has_what_termorcharness_uses() {
             .iter()
             .filter(|f| !available.iter().any(|a| a == *f))
             .collect();
-        assert!(missing.is_empty(), "{name} : {missing:?} absents");
+        assert!(missing.is_empty(), "{name}: {missing:?} missing");
     };
     expect_fields(
         "ThreadStartParams",
@@ -328,7 +328,7 @@ fn the_app_server_protocol_still_has_what_termorcharness_uses() {
             items
                 .iter()
                 .any(|(k, fields)| k == kind && fields.contains(&field.to_owned())),
-            "DynamicToolCallOutputContentItem : {kind}.{field} absent de {items:?}"
+            "DynamicToolCallOutputContentItem: {kind}.{field} missing from {items:?}"
         );
     }
     // The tool list arrives as this notification (`rawResponseItem/completed`).
@@ -336,7 +336,7 @@ fn the_app_server_protocol_still_has_what_termorcharness_uses() {
     let versions = &schemas["MultiAgentVersion"]["enum"];
     assert!(
         versions.as_array().unwrap().iter().any(|v| v == "disabled"),
-        "MultiAgentVersion : {versions}"
+        "MultiAgentVersion: {versions}"
     );
 }
 
@@ -371,11 +371,11 @@ fn termorcharness_threads_expose_no_tool_outside_the_harness_for_any_model() {
         assert_eq!(
             tools.unexpected(),
             Vec::<String>::new(),
-            "{slug} : {tools:?}"
+            "{slug}: {tools:?}"
         );
         checked += 1;
     }
-    assert!(checked > 0, "aucun modèle n'expose de liste d'outils");
+    assert!(checked > 0, "no model exposes a tool list");
 }
 
 /// Codex reads no `AGENTS.md` of the project in termorcharness mode: the rules come from
@@ -435,12 +435,12 @@ fn a_termorcharness_thread_reads_no_agents_md_of_the_project() {
     };
     assert!(
         !prompt(&config).contains(MARKER),
-        "Codex lit encore l'AGENTS.md du projet en mode termorcharness"
+        "Codex still reads the project's AGENTS.md in termorcharness mode"
     );
     let mut native = config.clone();
     native.mode = termorcharness_engine_codex::Mode::Native;
     assert!(
         prompt(&native).contains(MARKER),
-        "témoin : Codex natif devrait lire l'AGENTS.md du projet"
+        "control: native Codex should read the project's AGENTS.md"
     );
 }

@@ -1809,7 +1809,7 @@ mod tests {
         let host = HarnessHost::open(dir.path().join("data"));
         let out = json!({ "engine": "opencode", "provider": "--all", "credential": "x" });
         let refused = dispatch(&host, "harness_engine_sign_out", out).unwrap_err();
-        assert_eq!(refused, "connexion inconnue");
+        assert_eq!(refused, "unknown sign-in");
         let claude = dispatch(
             &host,
             "harness_engine_install",
@@ -2279,7 +2279,7 @@ mod tests {
     /// as for a disconnected server, `harness_mcp_statuses` says `disabled`, one
     /// `mcp.status` journals it, and `harness_mcp_connect` turns it back on.
     fn assert_off_then_back_on(host: &HarnessHost, task: &str) {
-        let off = "coupé pour cette tâche";
+        let off = "turned off for this task";
         assert!(
             journaled(host, task, "host.result", off),
             "appel non refusé"
@@ -2397,7 +2397,7 @@ mod tests {
             &host,
             task,
             "host.result",
-            "coupé pour cette tâche"
+            "turned off for this task"
         ));
         let statuses = dispatch(&host, "harness_mcp_statuses", json!({ "taskId": task }));
         let disabled = json!([{ "name": "docs", "status": { "status": "disabled" } }]);

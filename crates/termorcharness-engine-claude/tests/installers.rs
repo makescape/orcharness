@@ -16,7 +16,7 @@ use termorcharness_engine_claude::{ClaudeConfig, EngineSandbox, CLAUDE_VERSION, 
 use termorcharness_sandbox::testing::{backend_or_skip, install_global, INSTALLERS};
 
 #[test]
-#[ignore = "installe Claude Code par npm, pnpm et bun (réseau)"]
+#[ignore = "installs Claude Code with npm, pnpm and bun (network)"]
 fn claude_code_installed_by_each_package_manager_starts_under_the_engine_sandbox() {
     if backend_or_skip().is_none() {
         return;
@@ -64,7 +64,7 @@ fn claude_code_installed_by_each_package_manager_starts_under_the_engine_sandbox
                         Ok(true)
                     },
                 )
-                .unwrap_or_else(|e| panic!("{what} : {e}"));
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_eq!(init["claude_code_version"], CLAUDE_VERSION, "{what}");
             assert_eq!(init["account"]["tokenSource"], "none", "{what}");
         }

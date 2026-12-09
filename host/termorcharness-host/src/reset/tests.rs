@@ -156,7 +156,7 @@ fn populated_reset_joins_sessions_and_jobs_keeps_manifest_until_finish() {
         .last_seq()
         .unwrap_err()
         .to_string()
-        .contains("fermé"));
+        .contains("closed"));
     assert!(crate::rpc::dispatch(&host, "harness_start", json!({}))
         .unwrap_err()
         .contains("réinitialisation"));

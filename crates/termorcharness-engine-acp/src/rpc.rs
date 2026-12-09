@@ -19,15 +19,15 @@ const STDERR_SETTLE: Duration = Duration::from_millis(200);
 
 #[derive(Debug, thiserror::Error)]
 pub enum RpcError {
-    #[error("agent ACP introuvable ou non exécutable : {0}")]
+    #[error("ACP agent not found or not executable: {0}")]
     Spawn(std::io::Error),
-    #[error("agent ACP arrêté : {0}")]
+    #[error("ACP agent stopped: {0}")]
     Closed(String),
-    #[error("{what} : délai de {seconds} s dépassé")]
+    #[error("{what}: timed out after {seconds} s")]
     Timeout { what: String, seconds: u64 },
-    #[error("{what} : {message}")]
+    #[error("{what}: {message}")]
     Remote { what: String, message: String },
-    #[error("écriture vers l’agent ACP : {0}")]
+    #[error("writing to the ACP agent: {0}")]
     Write(std::io::Error),
 }
 
@@ -198,7 +198,7 @@ impl AgentProcess {
                     })
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err(self.closed_error("lecteur arrêté"))
+                    return Err(self.closed_error("reader stopped"))
                 }
             };
             if is_response(&message) && message["id"] == id {
@@ -241,7 +241,7 @@ impl AgentProcess {
             }
             Ok(other) => Ok(Some(other)),
             Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => Err(self.closed_error("lecteur arrêté")),
+            Err(RecvTimeoutError::Disconnected) => Err(self.closed_error("reader stopped")),
         }
     }
 }
@@ -265,7 +265,7 @@ pub fn answer(what: &str, message: &Value) -> Result<Value, RpcError> {
             what: what.into(),
             message: error["message"]
                 .as_str()
-                .unwrap_or("erreur sans message")
+                .unwrap_or("error without a message")
                 .to_owned(),
         }),
         None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
@@ -279,9 +279,9 @@ fn read_lines(stdout: impl Read, sender: Sender<Incoming>) {
     loop {
         line.clear();
         let closed = match reader.by_ref().take(MAX_LINE as u64).read_line(&mut line) {
-            Ok(0) => Some("fin de flux".to_owned()),
+            Ok(0) => Some("end of stream".to_owned()),
             Ok(_) if !line.ends_with('\n') && line.len() >= MAX_LINE => {
-                Some("ligne de plus de 64 Mio".to_owned())
+                Some("line longer than 64 MiB".to_owned())
             }
             Ok(_) if line.trim().is_empty() => None,
             Ok(_) => match serde_json::from_str::<Value>(line.trim_end()) {
@@ -292,7 +292,7 @@ fn read_lines(stdout: impl Read, sender: Sender<Incoming>) {
                     None
                 }
                 Err(_) => Some(format!(
-                    "ligne JSON invalide : {}",
+                    "invalid JSON line: {}",
                     line.chars().take(200).collect::<String>()
                 )),
             },

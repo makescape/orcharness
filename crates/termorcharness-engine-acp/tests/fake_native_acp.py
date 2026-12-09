@@ -85,11 +85,11 @@ def turn(rid, session):
                 f.write("hello")
             update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "c1",
                              "status": "completed"})
-            say(session, "Écrit.")
+            say(session, "Written.")
         else:
             update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "c1",
                              "status": "failed"})
-            say(session, "Refusé.")
+            say(session, "Refused.")
     elif kind == "unasked":
         update(session, {"sessionUpdate": "tool_call", "toolCallId": "u1", "title": "Write b.txt",
                          "kind": "edit", "status": "in_progress"})
@@ -116,7 +116,7 @@ def turn(rid, session):
             f.write(str(child.pid))
         update(session, {"sessionUpdate": "tool_call", "toolCallId": "h1", "title": "sleep",
                          "kind": "execute", "status": "in_progress"})
-        say(session, "J'attends.")
+        say(session, "Waiting.")
         time.sleep(120)
     elif kind == "login":
         send({"jsonrpc": "2.0", "id": rid,

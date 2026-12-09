@@ -12,7 +12,7 @@ use termorcharness_engine_acp::{no_env, AcpAgent, AcpConfig};
 
 static AGENT: AcpAgent = AcpAgent {
     id: "fake-native",
-    name: "Agent natif",
+    name: "Native agent",
     logo: "",
     program: |_| "python".into(),
     args: &[],
@@ -96,7 +96,7 @@ fn turn(engine: &mut NativeAcpEngine, allow: bool) -> (Vec<EngineStep>, Option<S
                     } else {
                         ToolResult::Denied {
                             id: id.clone(),
-                            reason: "refusé".into(),
+                            reason: "refused".into(),
                         }
                     });
                 }
@@ -187,7 +187,7 @@ fn an_allowed_card_lets_the_agent_act_once_never_always() {
         json!([run.task.join("a.txt").display().to_string()])
     );
     assert!(!card.2);
-    assert_eq!(said(&steps), "Écrit.");
+    assert_eq!(said(&steps), "Written.");
     assert_eq!(
         std::fs::read_to_string(run.task.join("a.txt")).unwrap(),
         "hello"
@@ -210,7 +210,7 @@ fn a_rejected_card_leaves_nothing_written() {
     let mut engine = run.engine("edit");
     let (steps, error) = turn(&mut engine, false);
     assert_eq!(error, None);
-    assert_eq!(said(&steps), "Refusé.");
+    assert_eq!(said(&steps), "Refused.");
     assert!(!run.task.join("a.txt").exists());
     assert_eq!(
         run.answers()[0]["answer"]["result"]["outcome"]["optionId"],
@@ -224,7 +224,7 @@ fn an_edit_it_did_not_ask_for_stops_the_session() {
     let mut engine = run.engine("unasked");
     let (_, error) = turn(&mut engine, true);
     let error = error.expect("stopped");
-    assert!(error.contains("sans demander la permission"), "{error}");
+    assert!(error.contains("without asking for permission"), "{error}");
     assert!(engine.execution_confirmed_stopped());
     assert!(engine.start_turn("again").is_err());
 }
@@ -309,7 +309,7 @@ fn another_agent_or_version_is_refused() {
         let error = NativeAcpEngine::connect(config, None, Duration::from_secs(30))
             .err()
             .expect("refused");
-        assert!(error.0.contains("refusé"), "{}", error.0);
+        assert!(error.0.contains("refused"), "{}", error.0);
     }
 }
 
@@ -319,10 +319,7 @@ fn a_missing_sign_in_says_where_to_sign_in() {
     let mut engine = run.engine("login");
     let (_, error) = turn(&mut engine, true);
     let error = error.expect("failed");
-    assert!(
-        error.contains("lancez-le une fois dans un terminal"),
-        "{error}"
-    );
+    assert!(error.contains("run it once in a terminal"), "{error}");
 }
 
 fn alive(pid: u32) -> bool {
@@ -368,7 +365,7 @@ fn a_stop_kills_what_its_own_tools_started() {
     let pid: u32 = wait_for(&child).trim().parse().unwrap();
     assert!(alive(pid));
     assert!(!engine.execution_confirmed_stopped());
-    engine.abandon_turn("budget dépassé");
+    engine.abandon_turn("budget spent");
     assert!(engine.execution_confirmed_stopped());
     let until = Instant::now() + Duration::from_secs(10);
     while alive(pid) {
@@ -426,7 +423,7 @@ fn an_agent_that_does_not_take_images_refuses_them_naming_the_capability() {
     let error = engine.attach_images(vec![capture()]).unwrap_err();
     assert_eq!(
         error.0,
-        "Agent natif ne prend pas d’image jointe à un message (son initialize n’annonce pas \
+        "Native agent takes no image attached to a message (its initialize does not announce \
          promptCapabilities.image)"
     );
     engine.attach_images(Vec::new()).unwrap();
@@ -440,7 +437,7 @@ fn an_agent_that_does_not_take_images_refuses_them_naming_the_capability() {
 fn the_candidate_answers_initialize_as_agy() {
     let Some(program) = std::env::var_os("TERMORCHARNESS_AGY") else {
         termorcharness_sandbox::testing::skip(
-            "TERMORCHARNESS_AGY absent : donner le programme agy à valider",
+            "TERMORCHARNESS_AGY missing: give the agy program to validate",
         );
         return;
     };

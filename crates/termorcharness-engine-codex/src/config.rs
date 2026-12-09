@@ -296,7 +296,7 @@ impl CodexConfig {
         let (program, leading) = self
             .program
             .split_first()
-            .ok_or_else(|| ClientError::Setup(std::io::Error::other("programme codex vide")))?;
+            .ok_or_else(|| ClientError::Setup(std::io::Error::other("empty codex program")))?;
         let mut command = Command::new(program);
         command.args(leading).arg("--version");
         let output = run_bounded(command, self.request_timeout).map_err(|e| {
@@ -331,7 +331,7 @@ impl CodexConfig {
         let home = self
             .cli_home
             .as_deref()
-            .ok_or_else(|| setup("pas de login CLI à renouveler"))?;
+            .ok_or_else(|| setup("no CLI login to renew"))?;
         let (program, leading) = self
             .program
             .split_first()
@@ -350,7 +350,7 @@ impl CodexConfig {
             json!({ "refreshToken": true }),
             self.request_timeout,
         )?;
-        auth::read_cli_login(home).ok_or_else(|| setup("login du CLI Codex illisible"))
+        auth::read_cli_login(home).ok_or_else(|| setup("Codex CLI login unreadable"))
     }
 
     /// `codex <subcommand…>` with this CODEX_HOME (0700), without configuration flags.
@@ -374,7 +374,7 @@ impl CodexConfig {
         let mut command = match (&self.sandbox, self.mode) {
             (Some(sandbox), Mode::Termorcharness) => {
                 let binary = termorcharness_sandbox::resolve_program(program).ok_or_else(|| {
-                    std::io::Error::other(format!("codex introuvable : {program:?}"))
+                    std::io::Error::other(format!("codex not found: {program:?}"))
                 })?;
                 let tmp = self.codex_home.join("tmp");
                 std::fs::create_dir_all(&tmp)?;
@@ -408,7 +408,7 @@ impl CodexConfig {
             // Its key, and only its key, in the instance's own home.
             if self.cli_home.is_some() || self.secret_env.names() != [gateway.key_env()] {
                 return Err(std::io::Error::other(
-                    "un fournisseur de Codex autre qu’OpenAI demande sa clé, et rien d’autre",
+                    "a Codex provider other than OpenAI takes its key, and nothing else",
                 ));
             }
             std::fs::create_dir_all(&self.codex_home)?;
@@ -422,7 +422,7 @@ impl CodexConfig {
         } else if !self.secret_env.is_empty() {
             if self.cli_home.is_some() {
                 return Err(std::io::Error::other(
-                    "une clé d’API ne va pas avec le login du CLI de Codex",
+                    "an API key does not go with the Codex CLI login",
                 ));
             }
             self.secret_env
@@ -482,7 +482,7 @@ impl CodexConfig {
             };
             let catalog = catalog
                 .to_str()
-                .ok_or_else(|| std::io::Error::other("chemin du catalogue non UTF-8"))?;
+                .ok_or_else(|| std::io::Error::other("catalog path not UTF-8"))?;
             // A JSON string is a valid TOML basic string.
             config(format!("model_catalog_json={}", json!(catalog)));
             for feature in DISABLED_FEATURES {
@@ -611,7 +611,7 @@ pub(crate) fn run_bounded(mut command: Command, timeout: Duration) -> std::io::R
             let _ = child.kill();
             let _ = child.wait();
             return Err(std::io::Error::other(format!(
-                "codex debug models : délai de {} s dépassé",
+                "codex debug models: timed out after {} s",
                 timeout.as_secs()
             )));
         }
@@ -619,11 +619,11 @@ pub(crate) fn run_bounded(mut command: Command, timeout: Duration) -> std::io::R
     };
     let stdout = out
         .join()
-        .map_err(|_| std::io::Error::other("lecture de codex interrompue"))??;
+        .map_err(|_| std::io::Error::other("reading codex cut off"))??;
     if !status.success() {
         let stderr = err.join().unwrap_or_default();
         return Err(std::io::Error::other(format!(
-            "codex debug models a échoué ({status}) : {}",
+            "codex debug models failed ({status}): {}",
             stderr.trim()
         )));
     }
@@ -738,8 +738,8 @@ mod tests {
     #[test]
     fn codex_never_inherits_an_identity_or_a_home() {
         for (name, value) in [
-            ("OPENAI_API_KEY", "sk-hérité"),
-            ("OPENAI_BASE_URL", "https://ailleurs.example"),
+            ("OPENAI_API_KEY", "sk-inherited"),
+            ("OPENAI_BASE_URL", "https://elsewhere.example"),
             ("CODEX_API_KEY", "k"),
             ("CODEX_ACCESS_TOKEN", "t"),
             ("CODEX_CA_CERTIFICATE", "/etc/ca.pem"),
@@ -755,7 +755,7 @@ mod tests {
             "CODEX_API_KEY",
             "CODEX_ACCESS_TOKEN",
         ] {
-            assert!(withheld(&command, name), "{name} transmise");
+            assert!(withheld(&command, name), "{name} passed on");
         }
         let set = |name: &str| {
             command
@@ -798,7 +798,7 @@ mod tests {
         }
         // A native program that prints the file it is given, standing in for Codex.
         if !Path::new("/usr/bin/grep").is_file() {
-            termorcharness_sandbox::testing::skip("pas de /usr/bin/grep pour lire sous le profil");
+            termorcharness_sandbox::testing::skip("no /usr/bin/grep to read under the profile");
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -831,7 +831,7 @@ mod tests {
         assert!(read(&bin.join("codex")).status.success());
         for beside in ["codex-code-mode-host", "real-host"] {
             let output = read(&bin.join(beside));
-            assert!(!output.status.success(), "{beside} : {output:?}");
+            assert!(!output.status.success(), "{beside}: {output:?}");
             assert!(!String::from_utf8_lossy(&output.stdout).contains("host-ok"));
         }
     }
@@ -889,7 +889,7 @@ mod tests {
         // A native program that prints the file it is given, standing in for Codex (`cat`
         // may be a multi-call binary that goes by its name).
         if !Path::new("/usr/bin/grep").is_file() {
-            termorcharness_sandbox::testing::skip("pas de /usr/bin/grep pour lire sous le profil");
+            termorcharness_sandbox::testing::skip("no /usr/bin/grep to read under the profile");
             return;
         }
         std::fs::copy("/usr/bin/grep", package.join("bin/codex")).unwrap();

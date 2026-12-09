@@ -379,7 +379,7 @@ def run_mode(prompt, mode, web):
             event({"type": "message_start", "message": {**api, "role": "assistant", "content": []}})
             block = {"type": "tool_use", "name": "mcp__kernel__propose_plan", "id": "tu-plan", "input": {}}
             event({"type": "content_block_start", "index": 0, "content_block": block})
-            chunks = (' { "pla', 'n" : ', '"# Plan \\', r'"Claude\"\nDécision: \uD83', r'D\uDE', '97" }')
+            chunks = (' { "pla', 'n" : ', '"# Plan \\', r'"Claude\"\nDecision: \uD83', r'D\uDE', '97" }')
             for chunk in chunks:
                 event({"type": "content_block_delta", "index": 0,
                        "delta": {"type": "input_json_delta", "partial_json": chunk}})
@@ -448,7 +448,7 @@ def run_mode(prompt, mode, web):
             answer = mcp({"jsonrpc": "2.0", "id": 100 + n, "method": "tools/call", "params": {
                 "name": "run_code", "arguments": code, "_meta": {"claudecode/toolUseId": tool_id}}})
             log({"tool_answers": [block.get("text") for block in answer["response"]["mcp_response"]["result"]["content"]]})
-        assistant([{"type": "text", "text": f"{calls} appels faits."}], api=request(0, 0))
+        assistant([{"type": "text", "text": f"{calls} calls made."}], api=request(0, 0))
         result()
         return
     cuts_file = LOG + ".cuts"
@@ -582,7 +582,7 @@ def run_mode(prompt, mode, web):
         sys.stdout.flush()
         os._exit(0)
     if mode == "text":
-        assistant([{"type": "text", "text": "Bonjour."}])
+        assistant([{"type": "text", "text": "Hello."}])
         result()
         return
     if mode == "auth":
@@ -632,7 +632,7 @@ def run_mode(prompt, mode, web):
         assistant([{"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": "ls"}}])
         send({"type": "user", "parent_tool_use_id": None, "session_id": SESSION, "message": {"role": "user", "content": [
             {"type": "tool_result", "tool_use_id": "tu1", "is_error": False, "content": "a.txt"}]}})
-        assistant([{"type": "text", "text": f"Consigne « {prompt} » : a.txt"}])
+        assistant([{"type": "text", "text": f"Instruction \"{prompt}\": a.txt"}])
         result()
         return
     permission = ask({"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "rm -rf /"},
@@ -659,7 +659,7 @@ def run_mode(prompt, mode, web):
     text = tool["response"]["mcp_response"]["result"]["content"][0]["text"]
     answer = request(500, 40)
     blocks = [{"type": "thinking", "thinking": "the kernel answered"},
-              {"type": "text", "text": f"Consigne « {prompt} ». J'ai obtenu :\n{text}"}]
+              {"type": "text", "text": f"Instruction \"{prompt}\". I got:\n{text}"}]
     if os.environ.get("FAKE_STREAMED") == "1":
         streamed(answer, blocks, 7)
     else:

@@ -135,7 +135,7 @@ impl CacheTtl {
         match value {
             "5m" => Ok(Self::FiveMinutes),
             "1h" => Ok(Self::OneHour),
-            other => Err(format!("durée de cache inconnue : {other} (5m ou 1h)")),
+            other => Err(format!("unknown cache duration: {other} (5m or 1h)")),
         }
     }
 
@@ -247,7 +247,7 @@ pub struct ClaudeConfig {
     /// It restarts from the prompt, a tool result sent back, and each foreground frame
     /// (`events::foreground_progress`: text, thinking, tool use; never a ping), and is not
     /// counted while a tool call waits on termorcharness. At expiry the request is interrupted
-    /// and, once Claude Code confirms, the turn continues (`requête Claude figée`, one of the
+    /// and, once Claude Code confirms, the turn continues (`Claude request stalled`, one of the
     /// continuations of `MAX_CONTINUED`, which stays 4: one Terminal-Bench turn met five
     /// stalled streams, so it is not aligned on pi's 3 retries); unconfirmed, the turn fails.
     /// The turn timeout takes precedence. Set on this field; the host and the CLI keep 300 s.
@@ -542,12 +542,12 @@ impl ClaudeConfig {
         let (program, leading) = self
             .program
             .split_first()
-            .ok_or_else(|| std::io::Error::other("programme claude vide"))?;
+            .ok_or_else(|| std::io::Error::other("empty claude program"))?;
         let mut sandbox_tmp = None;
         let mut command = match (&self.sandbox, self.mode) {
             (Some(sandbox), Mode::Termorcharness) => {
                 let binary = termorcharness_sandbox::resolve_program(program).ok_or_else(|| {
-                    std::io::Error::other(format!("claude introuvable : {program:?}"))
+                    std::io::Error::other(format!("claude not found: {program:?}"))
                 })?;
                 let tmp = self.work_dir.join("tmp");
                 std::fs::create_dir_all(&tmp)?;
@@ -612,7 +612,7 @@ impl ClaudeConfig {
             // Its key, and only its key: no other identity beside it.
             if cli || self.secret_env.names() != [AUTH_TOKEN_ENV] {
                 return Err(std::io::Error::other(
-                    "une passerelle de Claude Code demande sa clé, et rien d’autre",
+                    "a Claude Code gateway takes its key, and nothing else",
                 ));
             }
             for (name, value) in gateway.env() {
@@ -624,14 +624,14 @@ impl ClaudeConfig {
         } else if !self.secret_env.is_empty() {
             if cli {
                 return Err(std::io::Error::other(
-                    "une clé d’API ne va pas avec le login du CLI de Claude Code",
+                    "an API key does not go with the Claude Code CLI login",
                 ));
             }
             // One identity: Claude Code would prefer the key over the token.
             #[cfg(feature = "tbench")]
             if self.secret_env.names().len() != 1 {
                 return Err(std::io::Error::other(
-                    "Claude Code reçoit une seule identité : la clé d’API ou le jeton OAuth",
+                    "Claude Code gets one identity only: the API key or the OAuth token",
                 ));
             }
             self.secret_env
@@ -1121,7 +1121,7 @@ mod tests {
             "--no-session-persistence",
             "--disable-slash-commands",
         ] {
-            assert!(args.iter().any(|a| a == flag), "{flag} absent : {args:?}");
+            assert!(args.iter().any(|a| a == flag), "{flag} missing: {args:?}");
         }
         let tools = args.iter().position(|a| a == "--tools").unwrap();
         assert_eq!(args[tools + 1], "");
@@ -1168,7 +1168,7 @@ mod tests {
             "--termorcharness-sdk-session",
             "--termorcharness-sdk-resume",
         ] {
-            assert!(!args.iter().any(|a| a == flag), "{flag} : {args:?}");
+            assert!(!args.iter().any(|a| a == flag), "{flag}: {args:?}");
         }
     }
 
@@ -1192,11 +1192,7 @@ mod tests {
                     .map(|a| a.to_string_lossy().into_owned())
                     .collect();
                 for flag in ["--setting-sources=project,local", "--strict-mcp-config"] {
-                    assert_eq!(
-                        args.iter().any(|a| a == flag),
-                        isolated,
-                        "{flag} : {args:?}"
-                    );
+                    assert_eq!(args.iter().any(|a| a == flag), isolated, "{flag}: {args:?}");
                 }
                 assert!(
                     !args.iter().any(|a| a == "--safe-mode"),

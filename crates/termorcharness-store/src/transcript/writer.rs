@@ -57,7 +57,7 @@ impl Transcripts {
                 open.remove(&event.task_id);
             }
             if let Ok(mut last) = self.last_error.lock() {
-                *last = Some(format!("{} : {error}", event.task_id));
+                *last = Some(format!("{}: {error}", event.task_id));
             }
         }
     }
@@ -219,6 +219,6 @@ mod tests {
         transcripts.append(&journal, &event);
         assert!(transcripts
             .last_error()
-            .is_some_and(|e| e.starts_with("t1 : ")));
+            .is_some_and(|e| e.starts_with("t1: ")));
     }
 }
