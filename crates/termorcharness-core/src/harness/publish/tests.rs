@@ -408,7 +408,7 @@ fn an_existing_local_branch_is_never_overwritten() {
         ..Default::default()
     };
     let said = reason(f.publish(&request));
-    assert!(said.contains("existe déjà dans le projet"), "{said}");
+    assert!(said.contains("already exists in the project"), "{said}");
     assert_eq!(git(&f.repo, &["rev-parse", "termorcharness/mine"]), before);
     assert!(git_fails(
         &f.bare,
@@ -431,7 +431,7 @@ fn an_existing_remote_branch_is_never_overwritten() {
     );
     let before = git(&f.bare, &["rev-parse", "refs/heads/termorcharness/desk-42"]);
     let said = reason(f.publish(&PublishRequest::default()));
-    assert!(said.contains("existe déjà sur origin"), "{said}");
+    assert!(said.contains("already exists on origin"), "{said}");
     assert_eq!(
         git(&f.bare, &["rev-parse", "refs/heads/termorcharness/desk-42"]),
         before
@@ -452,7 +452,7 @@ fn an_invalid_branch_name_is_refused_before_any_git() {
             ..Default::default()
         };
         let said = reason(f.publish(&request));
-        assert!(said.contains("nom de branche refusé"), "{bad}: {said}");
+        assert!(said.contains("branch name refused"), "{bad}: {said}");
     }
 }
 
@@ -464,7 +464,7 @@ fn a_push_the_remote_refuses_leaves_no_local_branch() {
     git(&f.bare, &["config", "receive.maxInputSize", "1"]);
     let before = f.user_state();
     let said = reason(f.publish(&PublishRequest::default()));
-    assert!(said.contains("git push refusé"), "{said}");
+    assert!(said.contains("git push refused"), "{said}");
     assert!(said.contains("pack exceeds maximum allowed size"), "{said}");
     assert!(said.contains("was removed"), "{said}");
     assert!(git_fails(
@@ -578,7 +578,7 @@ fn one_commit_on_the_base_with_the_checkpoint_tree_and_the_project_untouched() {
     assert!(payload["pullRequest"].is_null());
     // Published once: the same name again is a refusal, never an overwrite.
     let said = reason(f.publish(&request));
-    assert!(said.contains("existe déjà"), "{said}");
+    assert!(said.contains("already exists"), "{said}");
 }
 
 #[test]

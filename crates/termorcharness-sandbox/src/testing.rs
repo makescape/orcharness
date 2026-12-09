@@ -3,7 +3,7 @@
 //! Stable libtest has no runtime skip, so a skipped test returns early and is
 //! still reported `ok`. The skip is therefore written straight to the stderr of
 //! the test binary, which libtest does not capture (`eprintln!` would vanish
-//! with the output of a passing test): `cargo test` prints one `SAUTÉ` line per
+//! with the output of a passing test): `cargo test` prints one `SKIPPED` line per
 //! skipped test, with its reason. Under `TERMORCHARNESS_CONTRACT_REQUIRED=1` a skip
 //! fails the test instead.
 
@@ -24,10 +24,10 @@ pub fn skip(reason: impl Display) {
     let required = std::env::var(REQUIRED_ENV).is_ok_and(|v| v == "1");
     assert!(
         !required,
-        "{test} ({at}) ne peut pas tourner ici : {reason} ; {REQUIRED_ENV}=1 interdit de le sauter"
+        "{test} ({at}) cannot run here: {reason}; {REQUIRED_ENV}=1 forbids skipping it"
     );
     // One write, so that the line is not cut by what other tests print meanwhile.
-    let line = format!("SAUTÉ {test} ({at}) : {reason}\n");
+    let line = format!("SKIPPED {test} ({at}): {reason}\n");
     let _ = std::io::stderr().lock().write_all(line.as_bytes());
 }
 
@@ -68,7 +68,7 @@ pub fn backend_or_skip() -> Option<&'static str> {
     let backend = crate::backend();
     if backend.is_none() {
         skip(format_args!(
-            "exige un sandbox, aucun ici : {}",
+            "needs a sandbox, none here: {}",
             crate::unsupported_reason()
         ));
     }
@@ -82,8 +82,8 @@ pub fn seatbelt_or_skip() -> bool {
     let backend = crate::backend();
     if backend != Some("seatbelt") {
         skip(format_args!(
-            "teste le profil Seatbelt (macOS), backend ici : {}",
-            backend.unwrap_or("aucun")
+            "tests the Seatbelt profile (macOS), backend here: {}",
+            backend.unwrap_or("none")
         ));
     }
     backend == Some("seatbelt")
@@ -104,7 +104,7 @@ pub fn sandbox_temp_root() -> std::path::PathBuf {
     {
         let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
         let root = std::path::PathBuf::from(format!(r"{drive}\termorcharness-tmp"));
-        std::fs::create_dir_all(&root).expect("dossier des tests sandboxés");
+        std::fs::create_dir_all(&root).expect("folder of the sandboxed tests");
         for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let Some(rest) = name.strip_prefix(SANDBOX_TEST_PREFIX) else {
@@ -188,9 +188,7 @@ pub fn install_global(
         .output()
         .is_ok_and(|o| o.status.success());
     if !found {
-        skip(format_args!(
-            "{installer} introuvable pour installer {package}"
-        ));
+        skip(format_args!("{installer} not found to install {package}"));
         return None;
     }
     let home = root.join(installer);
@@ -229,7 +227,7 @@ pub fn install_global(
             command.env("BUN_INSTALL", &home).args(["add", "--global"]);
             vec![home.join("bin")]
         }
-        other => panic!("installeur inconnu : {other}"),
+        other => panic!("unknown installer: {other}"),
     };
     // Nothing of this process's environment loads code into the installer either.
     let output = command
@@ -237,12 +235,12 @@ pub fn install_global(
         .env_remove("NODE_OPTIONS")
         .current_dir(root)
         .output()
-        .unwrap_or_else(|e| panic!("{installer} : {e}"));
+        .unwrap_or_else(|e| panic!("{installer}: {e}"));
     assert!(
         output.status.success(),
-        "{installer} n'a pas installé {package} : {}",
+        "{installer} did not install {package}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     let program = bins.iter().map(|dir| dir.join(bin)).find(|p| p.is_file());
-    Some(program.unwrap_or_else(|| panic!("{installer} n'a pas lié {bin} dans {bins:?}")))
+    Some(program.unwrap_or_else(|| panic!("{installer} did not link {bin} in {bins:?}")))
 }

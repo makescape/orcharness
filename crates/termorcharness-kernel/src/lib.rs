@@ -41,15 +41,15 @@ pub const KERNEL_SOURCE: &str = include_str!("../kernel/termorcharness_kernel.py
 pub enum KernelError {
     #[error(transparent)]
     Sandbox(#[from] SandboxError),
-    #[error("démarrage du kernel : {0}")]
+    #[error("kernel start: {0}")]
     Spawn(std::io::Error),
-    #[error("le kernel ne s'est pas annoncé : {0}")]
+    #[error("the kernel did not announce itself: {0}")]
     Handshake(String),
-    #[error("canal du kernel : {0}")]
+    #[error("kernel channel: {0}")]
     Channel(#[from] FrameError),
-    #[error("{MAX_RESTARTS} plantages du kernel en 5 min : relance suspendue")]
+    #[error("{MAX_RESTARTS} kernel crashes in 5 min: restart suspended")]
     CrashLoop,
-    #[error("aucun interpréteur Python 3 trouvé (définir TERMORCHARNESS_PYTHON)")]
+    #[error("no Python 3 interpreter found (set TERMORCHARNESS_PYTHON)")]
     NoPython,
 }
 

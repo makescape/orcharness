@@ -20,14 +20,14 @@ test('refuses incomplete campaigns, duplicate runs and failed measurement', () =
 test('retains failures and their cost; a cheap failure cannot win', () => {
   const c = campaign(); c.results[1]!.record!.runs[0]!.passed = false
   const text = report(c)
-  expect(text).toContain('aucune réussite')
-  expect(text).toContain('non démontré')
+  expect(text).toContain('no pass')
+  expect(text).toContain('not shown')
 })
 test('a pilot cannot prove a confirmatory win', () => {
   const c = campaign(); c.pilot = true
-  expect(report(c)).toContain('non démontré')
+  expect(report(c)).toContain('not shown')
   c.pilot = false
-  expect(report(c)).toContain('atteint sur ce corpus')
+  expect(report(c)).toContain('reached on this corpus')
 })
 
 test('medium campaigns require effort recorded by the actual CLI run', () => {

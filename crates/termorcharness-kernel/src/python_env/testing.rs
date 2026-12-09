@@ -43,10 +43,10 @@ with zipfile.ZipFile(sys.argv[1], 'w') as z:
         .arg(&wheel)
         .arg(files.to_string())
         .status()
-        .expect("python pour écrire la roue de test");
-    assert!(status.success(), "roue de test non écrite");
+        .expect("python to write the test wheel");
+    assert!(status.success(), "test wheel not written");
     hex(&Sha256::digest(
-        std::fs::read(&wheel).expect("roue de test illisible"),
+        std::fs::read(&wheel).expect("test wheel unreadable"),
     ))
 }
 

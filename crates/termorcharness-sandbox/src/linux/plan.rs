@@ -177,15 +177,12 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Request,
                 Request::Run(plan) if !plan.landlock_only && plan.status_fd.is_none() => {
                     Ok(Request::ViaBwrap(rest))
                 }
-                _ => Err(format!("{VIA_BWRAP} : plan attendu")),
+                _ => Err(format!("{VIA_BWRAP}: plan expected")),
             };
         }
         if first && flag == OsStr::new(STATUS_FD) {
             let fd = args.next().and_then(|fd| fd.to_str()?.parse().ok());
-            plan.status_fd = Some(
-                fd.filter(|fd| *fd > 2)
-                    .ok_or("descripteur de statut invalide")?,
-            );
+            plan.status_fd = Some(fd.filter(|fd| *fd > 2).ok_or("invalid status descriptor")?);
             let mut rest: Vec<OsString> = args.collect();
             plan.sigchld_ignored = rest.first().is_some_and(|arg| arg == SIGCHLD_IGNORED);
             if plan.sigchld_ignored {
@@ -199,22 +196,22 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Request,
                         ..inner
                     }))
                 }
-                _ => Err(format!("{STATUS_FD} : plan attendu")),
+                _ => Err(format!("{STATUS_FD}: plan expected")),
             };
         }
         first = false;
         if flag == OsStr::new("--") {
             if !plan.loopback_ports.is_empty() && plan.services != Services::EngineLoopback {
-                return Err("ports locaux transmis hors du réseau local d'un moteur".into());
+                return Err("local ports forwarded outside an engine's loopback network".into());
             }
-            let program = args.next().ok_or("programme manquant après --")?;
+            let program = args.next().ok_or("program missing after --")?;
             plan.program = PathBuf::from(program);
             plan.args = args.collect();
             return Ok(Request::Run(plan));
         }
         let value = args
             .next()
-            .ok_or_else(|| format!("valeur manquante après {}", flag.to_string_lossy()))?;
+            .ok_or_else(|| format!("value missing after {}", flag.to_string_lossy()))?;
         match flag.to_str() {
             Some("--write") => plan.writable.push(value.into()),
             Some("--read") => plan.readable.push(value.into()),
@@ -228,7 +225,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Request,
                     .to_str()
                     .and_then(|port| port.parse().ok())
                     .filter(|port| *port != 0)
-                    .ok_or_else(|| format!("port local invalide : {}", value.to_string_lossy()))?,
+                    .ok_or_else(|| format!("invalid local port: {}", value.to_string_lossy()))?,
             ),
             Some("--services") => {
                 plan.services = match value.to_str() {
@@ -236,13 +233,13 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Request,
                     Some("engine") => Services::Engine,
                     Some("network") => Services::Network,
                     Some("engine-loopback") => Services::EngineLoopback,
-                    _ => return Err(format!("services inconnus : {}", value.to_string_lossy())),
+                    _ => return Err(format!("unknown services: {}", value.to_string_lossy())),
                 }
             }
-            _ => return Err(format!("argument inconnu : {}", flag.to_string_lossy())),
+            _ => return Err(format!("unknown argument: {}", flag.to_string_lossy())),
         }
     }
-    Err("programme manquant : -- attendu".into())
+    Err("program missing: -- expected".into())
 }
 
 #[cfg(test)]

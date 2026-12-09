@@ -940,7 +940,7 @@ fn a_reviewer_around_the_data_is_refused_before_its_engine_connects() {
     let auxiliaries = Arc::clone(&engine.auxiliaries);
     let error = h
         .run_turn(&mut t, "Review", &mut engine)
-        .expect_err("le relecteur autour des données doit être refusé")
+        .expect_err("the reviewer around the data must be refused")
         .to_string();
     let events = h.journal().task_events(&t.id).unwrap();
     // Reached the reviewer: its verification started, then the folder was refused.
@@ -950,7 +950,7 @@ fn a_reviewer_around_the_data_is_refused_before_its_engine_connects() {
     );
     let folder = termorcharness_platform::canonicalize(dir.path()).unwrap();
     assert!(
-        error.contains("données de termorcharness") && error.contains(folder.to_str().unwrap()),
+        error.contains("termorcharness's data") && error.contains(folder.to_str().unwrap()),
         "{error}"
     );
     assert!(!events.iter().any(|e| e.kind == "runtime.auxiliary_started"));
@@ -966,9 +966,9 @@ fn bench_container_or_skip() -> bool {
     use termorcharness::sandbox;
     if sandbox::backend() != Some(sandbox::CONTAINER) {
         sandbox::testing::skip(format_args!(
-            "teste le relecteur confiné du conteneur du banc (binaire `tbench`, \
-             TERMORCHARNESS_SANDBOX=container, Linux) ; backend ici : {}",
-            sandbox::backend().unwrap_or("aucun")
+            "tests the confined reviewer of the bench container (`tbench` binary, \
+             TERMORCHARNESS_SANDBOX=container, Linux); backend here: {}",
+            sandbox::backend().unwrap_or("none")
         ));
         return false;
     }
@@ -1137,7 +1137,7 @@ fn in_the_bench_container_a_reviewer_that_cannot_be_confined_is_refused() {
         error.contains("require a truly isolated read-only kernel"),
         "{error}"
     );
-    assert!(error.contains("refusé"), "{error}");
+    assert!(error.contains("refused"), "{error}");
     let events = h.journal().events(&t.id, 0, u32::MAX).unwrap();
     assert!(!events
         .iter()

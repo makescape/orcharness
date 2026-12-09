@@ -123,7 +123,7 @@ def _shared_private_folders():
 
 if _in_app_container():
     _shared_private_folders()
-CELL = "<cellule>"
+CELL = "<cell>"
 OUTPUT_CHUNK = 64 * 1024
 OUTPUT_LIMIT = 1024 * 1024
 REPR_LIMIT = 4000
@@ -177,7 +177,7 @@ def _read_exact(n):
         chunk = os.read(IN_FD, n - len(buf))
         if not chunk:
             if buf:
-                raise ProtocolError("trame tronquée")
+                raise ProtocolError("truncated frame")
             return None
         buf += chunk
     return bytes(buf)
@@ -189,10 +189,10 @@ def read_frame():
         return None
     (length,) = struct.unpack(">I", header)
     if length > MAX_FRAME:
-        raise ProtocolError(f"trame de {length} octets")
+        raise ProtocolError(f"frame of {length} bytes")
     payload = _read_exact(length)
     if payload is None:
-        raise ProtocolError("trame tronquée")
+        raise ProtocolError("truncated frame")
     return json.loads(payload)
 
 
@@ -205,7 +205,7 @@ _outbox = queue.SimpleQueue()
 def send(message):
     data = json.dumps(message, ensure_ascii=False).encode("utf-8")
     if len(data) > MAX_FRAME:
-        raise ProtocolError(f"trame sortante de {len(data)} octets")
+        raise ProtocolError(f"outgoing frame of {len(data)} bytes")
     _outbox.put(struct.pack(">I", len(data)) + data)
 
 
@@ -1614,7 +1614,7 @@ def _send_result(result):
     """The cell's result frame."""
     data = json.dumps(result, ensure_ascii=False).encode("utf-8")
     if len(data) > MAX_FRAME:
-        raise ProtocolError(f"trame sortante de {len(data)} octets")
+        raise ProtocolError(f"outgoing frame of {len(data)} bytes")
     _outbox.put(struct.pack(">I", len(data)) + data)
 
 
@@ -1622,9 +1622,9 @@ def _short_repr(value):
     try:
         text = repr(value)
     except Exception as error:  # a broken __repr__ must not lose the result
-        text = f"<repr impossible : {type(error).__name__}>"
+        text = f"<repr failed: {type(error).__name__}>"
     if len(text) > REPR_LIMIT:
-        text = text[:REPR_LIMIT] + f"… [{len(text) - REPR_LIMIT} caractères omis]"
+        text = text[:REPR_LIMIT] + f"... [{len(text) - REPR_LIMIT} characters omitted]"
     return text
 
 

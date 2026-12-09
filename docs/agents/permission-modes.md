@@ -295,8 +295,8 @@ the server is not reached before the decision. The taint plays no part: an MCP c
 its `deny` or `ask` applies, else the mode's default ([MCP servers](mcp-servers.md#calling-tools-and-permissions)). « Pour le projet » on a card covers only what it covered before: an argument-free call to an
 unauthenticated HTTPS server (`harness/project_grants.rs`); OpenCode's « always » saves an allow for any MCP tool of the
 project, which the harness does not. A card no one can answer is refused, never left waiting: the CLI without `--yes`
-and without a terminal refuses it at once (« carte refusée : aucun terminal pour y répondre (relancer dans un terminal,
-ou avec --yes) », `src/bin/termorcharness/term/prompt.rs`), as OpenCode rejects an `ask` in a run without a prompt;
+and without a terminal refuses it at once ("card refused: no terminal to answer it (run again in a terminal,
+or with --yes)", `src/bin/termorcharness/term/prompt.rs`), as OpenCode rejects an `ask` in a run without a prompt;
 the app's card is refused when no one answers within its timeout (`host/termorcharness-host/src/approver.rs`). Tests:
 `an_mcp_tool_is_decided_by_its_rule_then_by_the_modes_default` (`permissions.rs`),
 `with_no_rule_the_mode_decides_an_mcp_tool` and `a_rule_file_decides_in_every_mode_and_the_last_match_wins`

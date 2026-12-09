@@ -63,7 +63,7 @@ pub fn launch(args: impl IntoIterator<Item = OsString>) -> i32 {
         Err(error) => Err(error),
     };
     outcome.unwrap_or_else(|reason| {
-        eprintln!("termorcharness-sandbox-launch : {reason}");
+        eprintln!("termorcharness-sandbox-launch: {reason}");
         SETUP_FAILED
     })
 }
@@ -75,10 +75,10 @@ fn probe() -> Result<(), String> {
     reset_sigchld();
     let filter = filter::program(Services::None)?;
     ns::enter(false)?;
-    let (mut refusal_r, mut refusal_w) = std::io::pipe().map_err(|e| format!("tube : {e}"))?;
+    let (mut refusal_r, mut refusal_w) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
     // SAFETY: no other thread exists in the launcher.
     match unsafe { libc::fork() } {
-        -1 => return Err(format!("fork : {}", std::io::Error::last_os_error())),
+        -1 => return Err(format!("fork: {}", std::io::Error::last_os_error())),
         // The PID 1 of the namespace, which alone may mount its /proc; then what a
         // `.git` beneath a writable root needs at each launch (`ns::protect_git`).
         // Here and not in the launcher: after `unshare(CLONE_NEWPID)` the launcher
@@ -121,13 +121,14 @@ fn probe_loopback() -> Result<(), String> {
     ns::enter(true)?;
     ns::loopback_up()?;
     confine(&Plan::nothing(Services::EngineLoopback), &filter)?;
-    let error = |e: std::io::Error| format!("port éphémère dans l'espace réseau du sandbox : {e}");
+    let error =
+        |e: std::io::Error| format!("ephemeral port in the sandbox's network namespace: {e}");
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(error)?;
     TcpStream::connect(listener.local_addr().map_err(error)?).map_err(error)?;
     listener.accept().map_err(error)?;
     match TcpListener::bind((Ipv4Addr::LOCALHOST, 1)) {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
-        _ => Err("Landlock : un port fixe reste ouvert dans l'espace réseau du sandbox".into()),
+        _ => Err("Landlock: a fixed port stays open in the sandbox's network namespace".into()),
     }
 }
 
@@ -187,13 +188,13 @@ fn run(plan: &Plan) -> Result<i32, String> {
     for path in &plan.git {
         ns::protect_git(path)?;
     }
-    let (alive_r, alive_w) = std::io::pipe().map_err(|e| format!("tube : {e}"))?;
-    let (status_r, status_w) = std::io::pipe().map_err(|e| format!("tube : {e}"))?;
+    let (alive_r, alive_w) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
+    let (status_r, status_w) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
     // Listed now: once the init mounts its /proc, the launcher's own is gone.
     let open = open_fds();
     // SAFETY: no other thread exists in the launcher.
     match unsafe { libc::fork() } {
-        -1 => Err(format!("fork : {}", std::io::Error::last_os_error())),
+        -1 => Err(format!("fork: {}", std::io::Error::last_os_error())),
         // The init leaves by `exit`, never dropping the placeholders: the launcher's.
         0 => {
             drop((alive_w, status_r));
@@ -247,14 +248,14 @@ fn init(
     // launch before the program, never lost on a PID 1 without a handler.
     forward_signals(0);
     if let Err(reason) = ns::mount_proc() {
-        eprintln!("termorcharness-sandbox-launch : {reason}");
+        eprintln!("termorcharness-sandbox-launch: {reason}");
         std::process::exit(SETUP_FAILED);
     }
     let proxy = egress.map(|(hosts, forwarded)| {
         let started = egress::start_forwarders(hosts, forwarded, &plan.loopback_ports);
         stopped_before_the_program(&status);
         started.unwrap_or_else(|reason| {
-            eprintln!("termorcharness-sandbox-launch : {reason}");
+            eprintln!("termorcharness-sandbox-launch: {reason}");
             std::process::exit(SETUP_FAILED)
         })
     });
@@ -311,7 +312,7 @@ pub(super) fn wait_child(pid: libc::pid_t) -> Result<libc::c_int, String> {
         }
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(format!("attente du processus {pid} : {error}"));
+            return Err(format!("waiting for process {pid}: {error}"));
         }
     }
 }
@@ -343,7 +344,7 @@ fn start(plan: &Plan, filter: &BpfProgram, proxy: Option<u16>) -> i32 {
     // SAFETY: plain syscall.
     unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
     if let Err(reason) = confine(plan, filter) {
-        eprintln!("termorcharness-sandbox-launch : {reason}");
+        eprintln!("termorcharness-sandbox-launch: {reason}");
         return SETUP_FAILED;
     }
     let mut command = std::process::Command::new(&plan.program);
@@ -358,7 +359,7 @@ fn start(plan: &Plan, filter: &BpfProgram, proxy: Option<u16>) -> i32 {
     restore_sigchld();
     let error = command.exec();
     eprintln!(
-        "termorcharness-sandbox-launch : {} : {error}",
+        "termorcharness-sandbox-launch: {}: {error}",
         plan.program.display()
     );
     match error.kind() {
@@ -374,7 +375,7 @@ fn confine(plan: &Plan, filter: &BpfProgram) -> Result<(), String> {
     let bits = libc::SECBIT_NOROOT | libc::SECBIT_NOROOT_LOCKED;
     // SAFETY: plain syscall.
     if unsafe { libc::prctl(libc::PR_SET_SECUREBITS, bits as libc::c_ulong) } != 0 {
-        return Err(format!("securebits : {}", std::io::Error::last_os_error()));
+        return Err(format!("securebits: {}", std::io::Error::last_os_error()));
     }
     rules::restrict(plan)?;
     filter::apply(filter)
@@ -583,7 +584,7 @@ pub(super) fn forward_signals(pid: libc::pid_t) {
 pub(super) fn fork_for_test() -> libc::pid_t {
     // SAFETY: the caller's child only runs what its test gives it.
     let pid = unsafe { libc::fork() };
-    assert!(pid >= 0, "fork : {}", std::io::Error::last_os_error());
+    assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
     pid
 }
 
@@ -609,7 +610,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
             let code = match wait_child(grandchild) {
-                Err(reason) if reason.contains("attente du processus") => 0,
+                Err(reason) if reason.contains("waiting for process") => 0,
                 _ => 1,
             };
             unsafe { libc::_exit(code) };

@@ -467,7 +467,12 @@ fn hunks_of_the_same_file_merge_and_apply_succeeds_where_it_was_refused() {
         &[("a.txt", Some(lines(&[(6, "project 6")]).as_bytes()))],
     );
     let refused = harness.apply_changes("hunks-1").unwrap_err();
-    assert!(refused.to_string().contains("a changé"), "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("changed since the task started"),
+        "{refused}"
+    );
     let state = project_state(&repo);
 
     let rebased = harness.rebase_checkpoint(&mut task, false).unwrap();
@@ -635,7 +640,10 @@ fn restoring_the_backup_undoes_the_rebase_tree_and_base() {
     harness.close_task(task).unwrap();
     // No conflicted state any more; apply is refused for the old reason.
     let refused = harness.apply_changes("undo-1").unwrap_err().to_string();
-    assert!(refused.contains("a changé depuis le départ"), "{refused}");
+    assert!(
+        refused.contains("changed since the task started"),
+        "{refused}"
+    );
 }
 
 #[test]

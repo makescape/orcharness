@@ -104,7 +104,7 @@ fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() 
         "Short names.",
         "App rule.",
     ] {
-        assert!(block.contains(rule), "{rule} : {block}");
+        assert!(block.contains(rule), "{rule}: {block}");
     }
     let events = harness.journal().task_events("rules-1").unwrap();
     let created = &events

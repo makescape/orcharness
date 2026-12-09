@@ -21,9 +21,9 @@ const BROKEN_LAUNCHER_CHILD: &str = "TERMORCHARNESS_TEST_BROKEN_LAUNCHER";
 fn container_or_skip() -> bool {
     if termorcharness_sandbox::backend() != Some(CONTAINER) {
         skip(format_args!(
-            "teste le kernel en lecture seule du conteneur : TERMORCHARNESS_SANDBOX=container dans un \
-             conteneur Linux, backend ici : {}",
-            termorcharness_sandbox::backend().unwrap_or("aucun")
+            "tests the container's read-only kernel: TERMORCHARNESS_SANDBOX=container in a \
+             Linux container, backend here: {}",
+            termorcharness_sandbox::backend().unwrap_or("none")
         ));
         return false;
     }
@@ -31,7 +31,7 @@ fn container_or_skip() -> bool {
         return false;
     }
     if let Err(reason) = container_read_only() {
-        panic!("noyau sans confinement sans espaces de noms : {reason}");
+        panic!("kernel without confinement without namespaces: {reason}");
     }
     true
 }
@@ -352,7 +352,7 @@ attempt('fd9', lambda: os.fstat(9))
     });
     let _ = sibling.kill();
     let _ = sibling.wait();
-    eprintln!("Landlock ABI {} ; uid {}", results["abi"], results["uid"]);
+    eprintln!("Landlock ABI {}; uid {}", results["abi"], results["uid"]);
     for name in [
         "kill_sibling",
         "kill_parent",
@@ -391,7 +391,7 @@ attempt('fd9', lambda: os.fstat(9))
 #[test]
 fn a_launcher_that_cannot_confine_refuses_the_kernel() {
     if termorcharness_sandbox::backend() != Some(CONTAINER) {
-        skip("teste le refus du kernel en lecture seule du conteneur : TERMORCHARNESS_SANDBOX=container");
+        skip("tests the refusal of the container's read-only kernel: TERMORCHARNESS_SANDBOX=container");
         return;
     }
     if std::env::var_os(BROKEN_LAUNCHER_CHILD).is_none() {
@@ -414,7 +414,7 @@ fn a_launcher_that_cannot_confine_refuses_the_kernel() {
     }
     let reason = container_read_only().unwrap_err();
     println!("{reason}");
-    assert!(reason.contains("refusé"), "{reason}");
+    assert!(reason.contains("refused"), "{reason}");
     let tree = tree();
     let refused =
         container_read_only_command(&python(), &["-c", "pass"], &profile(&tree)).unwrap_err();

@@ -55,36 +55,36 @@ use std::sync::OnceLock;
 const KEPT_FDS: libc::c_int = 5;
 
 /// What the fallback loses against the namespaces, as the status says it.
-pub(crate) const LOST: &str = "Perdu par rapport au confinement complet : \
-    1) les racines refusées (dossiers personnels, /tmp, /run/user) ne sont pas cachées, \
-    seulement illisibles : noms, tailles, dates et droits de leurs entrées restent visibles par \
-    `stat`, jamais leur contenu ni leurs attributs étendus ; \
-    2) les autres processus de la machine restent visibles (`ps`, /proc/<pid>/cmdline) ; \
-    3) un chemin protégé sous un dossier inscriptible (.env, .git) n'est tenu qu'en retirant \
-    l'écriture directe dans son dossier : à la racine du worktree et dans chaque dossier menant \
-    à un chemin protégé, rien ne se crée, ne se supprime ni ne se renomme, tout le .git est en \
-    lecture seule (git add et git commit échouent dans le kernel), et un fichier de la racine \
-    que l'hôte remplace par renommage pendant le lancement n'y est plus inscriptible avant le \
-    suivant ; \
-    4) chmod, chown, utime et attributs étendus (lus ou écrits) refusés partout, dossier de \
-    travail compris ; \
-    5) un moteur avec serveur local (boucle locale, OpenCode) refusé sous le sandbox du moteur ; \
-    6) sans espace de noms PID, un gardien tue tous les descendants du programme quand il se \
-    termine ou que son lanceur meurt, `setsid` compris : seul un gardien tué lui-même (par son \
-    pid ou son groupe, que termorcharness ne vise jamais) les laisse vivre";
+pub(crate) const LOST: &str = "Lost against the full confinement: \
+    1) the refused roots (personal folders, /tmp, /run/user) are not hidden, \
+    only unreadable: the names, sizes, dates and permissions of their entries stay visible to \
+    `stat`, never their content nor their extended attributes; \
+    2) the machine's other processes stay visible (`ps`, /proc/<pid>/cmdline); \
+    3) a protected path under a writable folder (.env, .git) is held only by taking away \
+    direct writes in its folder: at the worktree root and in each folder leading \
+    to a protected path, nothing can be created, deleted or renamed, the whole .git is \
+    read-only (git add and git commit fail in the kernel), and a root file \
+    the host replaces by renaming during the launch is no longer writable there until the \
+    next one; \
+    4) chmod, chown, utime and extended attributes (read or written) refused everywhere, working \
+    folder included; \
+    5) an engine with a local server (loopback, OpenCode) refused under the engine sandbox; \
+    6) without a PID namespace, a keeper kills all the program's descendants when it \
+    ends or its launcher dies, `setsid` included: only a keeper killed itself (by its \
+    pid or its group, which termorcharness never targets) lets them live";
 
 /// Why `Services::EngineLoopback` is refused without namespaces.
-pub(crate) const LOOPBACK_REFUSED: &str = "Linux : confinement partiel, sans espace de noms \
-    réseau : Landlock filtre le TCP par port et non par adresse, il ne peut pas réserver le port \
-    éphémère du serveur local d'un moteur à ce moteur sans l'ouvrir à toute la machine ; boucle \
-    locale refusée";
+pub(crate) const LOOPBACK_REFUSED: &str = "Linux: partial confinement, without a network \
+    namespace: Landlock filters TCP by port and not by address, it cannot keep the \
+    ephemeral port of an engine's local server to that engine without opening it to the whole machine; \
+    loopback refused";
 
 /// The status of the fallback: partial, why (the namespaces' own refusal, which
 /// names the sysctl or the step that failed), and what is lost.
 pub(crate) fn partial(cause: &str) -> String {
-    let cause = cause.strip_prefix("Linux : ").unwrap_or(cause);
+    let cause = cause.strip_prefix("Linux: ").unwrap_or(cause);
     format!(
-        "Linux : confinement partiel (Landlock et seccomp, sans espaces de noms). Cause : \
+        "Linux: partial confinement (Landlock and seccomp, without namespaces). Cause: \
          {cause}. {LOST}"
     )
 }
@@ -94,17 +94,17 @@ pub(super) fn refusal(abi: &std::io::Result<i32>) -> Option<String> {
     match abi {
         Ok(abi) if *abi >= SCOPED_ABI => None,
         Ok(abi) => Some(format!(
-            "Linux : Landlock ABI {abi}, il faut l'ABI {SCOPED_ABI} (noyau 6.12 ou plus récent) \
-             pour confiner sans espaces de noms : ses portées tiennent les signaux et les sockets \
-             Unix abstraites"
+            "Linux: Landlock ABI {abi}, ABI {SCOPED_ABI} is needed (kernel 6.12 or later) \
+             to confine without namespaces: its scopes hold signals and abstract Unix \
+             sockets"
         )),
         Err(error) if error.raw_os_error() == Some(libc::EOPNOTSUPP) => Some(
-            "Linux : Landlock est compilé dans le noyau mais désactivé au démarrage (`lsm=`)"
+            "Linux: Landlock is built into the kernel but disabled at boot (`lsm=`)"
                 .to_owned(),
         ),
         Err(error) => Some(format!(
-            "Linux : Landlock indisponible ({error}) : noyau sans Landlock, ou appel refusé par le \
-             profil seccomp du conteneur"
+            "Linux: Landlock unavailable ({error}): kernel without Landlock, or call refused by the \
+             container's seccomp profile"
         )),
     }
 }
@@ -120,30 +120,30 @@ fn check() -> Result<(), String> {
     if let Some(refusal) = refusal(&kernel_abi()) {
         return Err(refusal);
     }
-    let mut probe = launcher_command()
-        .ok_or("Linux : lanceur du confinement introuvable à côté de l'exécutable")?;
+    let mut probe =
+        launcher_command().ok_or("Linux: confinement launcher not found next to the executable")?;
     let output = probe
         .arg(PROBE_LANDLOCK_ONLY)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("Linux : lanceur injoignable : {e}"))?;
+        .map_err(|e| format!("Linux: launcher unreachable: {e}"))?;
     if output.status.success() {
         return Ok(());
     }
     let detail = String::from_utf8_lossy(&output.stderr);
     let detail = detail.trim();
     let detail = detail
-        .strip_prefix("termorcharness-sandbox-launch : ")
+        .strip_prefix("termorcharness-sandbox-launch: ")
         .unwrap_or(detail);
     Err(if detail.is_empty() {
         format!(
-            "Linux : confinement sans espaces de noms refusé ({})",
+            "Linux: confinement without namespaces refused ({})",
             output.status
         )
     } else {
-        format!("Linux : {detail}")
+        format!("Linux: {detail}")
     })
 }
 
@@ -160,15 +160,14 @@ pub(crate) fn command<A: AsRef<OsStr>>(
     }
     if !profile.writable_siblings.is_empty() {
         return Err(SandboxError::Unsupported(
-            "fichiers écrits par nom (writable_siblings) sous Seatbelt seulement",
+            "files written by name (writable_siblings) under Seatbelt only",
         ));
     }
     status().map_err(SandboxError::Unsupported)?;
     let mut plan = resolve(program, args, profile)?;
     plan.landlock_only = true;
-    let mut command = launcher_command().ok_or(SandboxError::Unsupported(
-        "lanceur du confinement introuvable",
-    ))?;
+    let mut command =
+        launcher_command().ok_or(SandboxError::Unsupported("confinement launcher not found"))?;
     command.args(plan.to_args());
     Ok(command)
 }
@@ -201,7 +200,7 @@ pub(crate) fn probe() -> Result<(), String> {
     let refused = unsafe { libc::kill(libc::getppid(), 0) } != 0
         && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
     if !refused {
-        return Err("Landlock : la portée des signaux ne tient pas".into());
+        return Err("Landlock: the signal scope does not hold".into());
     }
     Ok(())
 }
@@ -214,7 +213,7 @@ fn keeper_signals_a_child() -> Result<(), String> {
     // SAFETY: the launcher has a single thread; the child only waits.
     let child = unsafe { libc::fork() };
     if child < 0 {
-        return Err(format!("fork : {}", std::io::Error::last_os_error()));
+        return Err(format!("fork: {}", std::io::Error::last_os_error()));
     }
     if child == 0 {
         loop {
@@ -255,8 +254,8 @@ pub(super) fn open_pidfd(pid: libc::pid_t) -> Result<libc::c_int, String> {
 
 fn pidfd_refused(call: &str) -> String {
     format!(
-        "{call} refusé ({}) : le gardien du confinement sans espaces de noms ne pourrait pas \
-         arrêter son programme",
+        "{call} refused ({}): the keeper of the confinement without namespaces could not \
+         stop its program",
         std::io::Error::last_os_error()
     )
 }
@@ -280,7 +279,7 @@ pub(crate) fn run(plan: &Plan) -> Result<i32, String> {
     let launcher = unsafe { libc::getpid() };
     // SAFETY: no other thread exists in the launcher.
     match unsafe { libc::fork() } {
-        -1 => Err(format!("fork : {}", std::io::Error::last_os_error())),
+        -1 => Err(format!("fork: {}", std::io::Error::last_os_error())),
         0 => std::process::exit(keep(plan, &filters, launcher)),
         keeper => {
             // Only the program holds the caller's pipes and the kernel's channel.
@@ -354,7 +353,7 @@ fn keep(plan: &Plan, filters: &[BpfProgram], launcher: libc::pid_t) -> i32 {
         libc::setpgid(0, 0);
         if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, ON, NONE, NONE, NONE) != 0 {
             eprintln!(
-                "termorcharness-sandbox-launch : récupération des descendants : {}",
+                "termorcharness-sandbox-launch: reaping the descendants: {}",
                 std::io::Error::last_os_error()
             );
             return SETUP_FAILED;
@@ -375,7 +374,7 @@ fn keep(plan: &Plan, filters: &[BpfProgram], launcher: libc::pid_t) -> i32 {
             unsafe { libc::kill(program, libc::SIGKILL) };
             end_descendants();
             // Straight to descriptor 2, whoever captures `eprintln!` in this process.
-            let line = format!("termorcharness-sandbox-launch : {reason}\n");
+            let line = format!("termorcharness-sandbox-launch: {reason}\n");
             let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
             return SETUP_FAILED;
         }
@@ -426,13 +425,13 @@ fn start(plan: &Plan, filters: &[BpfProgram], keeper: libc::pid_t) -> i32 {
         return SETUP_FAILED;
     }
     if let Err(reason) = confine(plan, filters) {
-        eprintln!("termorcharness-sandbox-launch : {reason}");
+        eprintln!("termorcharness-sandbox-launch: {reason}");
         return SETUP_FAILED;
     }
     restore_sigchld();
     let error = Command::new(&plan.program).args(&plan.args).exec();
     eprintln!(
-        "termorcharness-sandbox-launch : {} : {error}",
+        "termorcharness-sandbox-launch: {}: {error}",
         plan.program.display()
     );
     match error.kind() {
@@ -453,10 +452,10 @@ fn wait_program(program: libc::pid_t, stop: impl Fn() -> bool) -> Result<libc::c
         }
         let error = std::io::Error::last_os_error();
         if pid < 0 && error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(format!("attente du programme : {error}"));
+            return Err(format!("waiting for the program: {error}"));
         }
         if stop() {
-            return Err("lanceur disparu".into());
+            return Err("launcher gone".into());
         }
     }
 }
@@ -508,10 +507,7 @@ fn confine(plan: &Plan, filters: &[BpfProgram]) -> Result<(), String> {
     drop_capabilities()?;
     // SAFETY: plain syscall.
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, ON, NONE, NONE, NONE) } != 0 {
-        return Err(format!(
-            "no_new_privs : {}",
-            std::io::Error::last_os_error()
-        ));
+        return Err(format!("no_new_privs: {}", std::io::Error::last_os_error()));
     }
     rules::restrict(plan)?;
     filters.iter().try_for_each(filter::apply)
@@ -528,7 +524,7 @@ fn close_inherited() -> Result<(), String> {
         return Ok(());
     }
     let open: Vec<libc::c_int> = std::fs::read_dir("/proc/self/fd")
-        .map_err(|e| format!("descripteurs hérités : {e}"))?
+        .map_err(|e| format!("inherited descriptors: {e}"))?
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse().ok())
         .collect();
@@ -566,7 +562,7 @@ const ON: Arg = 1;
 /// included. The bounding set is emptied too when this process may (root in a
 /// container holds CAP_SETPCAP by default), as a second lock.
 fn drop_capabilities() -> Result<(), String> {
-    let error = |what: &str| format!("{what} : {}", std::io::Error::last_os_error());
+    let error = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
     // SAFETY: plain prctl calls with integer arguments.
     unsafe {
         if libc::prctl(
@@ -577,7 +573,7 @@ fn drop_capabilities() -> Result<(), String> {
             NONE,
         ) != 0
         {
-            return Err(error("capacités ambiantes"));
+            return Err(error("ambient capabilities"));
         }
         // PR_CAPBSET_READ fails (EINVAL) past the last capability of this kernel.
         for cap in 0..=Arg::from(u8::MAX) {
@@ -602,7 +598,7 @@ fn drop_capabilities() -> Result<(), String> {
     }; 2];
     // SAFETY: a v3 header and the two data words it reads.
     if unsafe { libc::syscall(libc::SYS_capset, &header, none.as_ptr()) } != 0 {
-        return Err(error("capacités"));
+        return Err(error("capabilities"));
     }
     Ok(())
 }
@@ -658,7 +654,7 @@ mod tests {
         pidfd_open_refused(true);
         let refused = check().unwrap_err();
         println!("{refused}");
-        assert!(refused.contains("pidfd_open refusé"), "{refused}");
+        assert!(refused.contains("pidfd_open refused"), "{refused}");
     }
 
     /// The keeper's own branch: `pidfd_open` refused after the program was forked. The
@@ -692,7 +688,7 @@ mod tests {
         let mut said = String::new();
         err_r.read_to_string(&mut said).unwrap();
         assert_eq!(super::super::run::code(raw), SETUP_FAILED, "{said}");
-        assert!(said.contains("pidfd_open refusé"), "{said}");
+        assert!(said.contains("pidfd_open refused"), "{said}");
         let left = Command::new("pgrep")
             .args(["-f", &format!("^/bin/sleep {marker}$")])
             .output()
@@ -749,7 +745,7 @@ mod tests {
         assert_ne!(
             unsafe { libc::kill(program, 0) },
             0,
-            "le programme {program} survit à son lanceur"
+            "program {program} outlives its launcher"
         );
     }
 
@@ -763,7 +759,7 @@ mod tests {
         // ENOSYS, or EPERM from a container's seccomp profile: refused, never run.
         for errno in [libc::ENOSYS, libc::EPERM] {
             let missing = says(Err(std::io::Error::from_raw_os_error(errno)));
-            assert!(missing.contains("indisponible"), "{missing}");
+            assert!(missing.contains("unavailable"), "{missing}");
         }
         assert!(refusal(&Ok(SCOPED_ABI)).is_none());
         assert!(refusal(&Ok(10)).is_none());
@@ -785,7 +781,7 @@ mod tests {
             loopback_ports: Vec::new(),
         };
         let refused = command(Path::new("/bin/true"), &[] as &[&str], &profile).unwrap_err();
-        assert!(refused.to_string().contains("boucle locale"), "{refused}");
+        assert!(refused.to_string().contains("loopback"), "{refused}");
         let by_name = SandboxProfile {
             services: Services::Engine,
             writable_siblings: vec![dir.path().join("x.json")],
@@ -800,10 +796,10 @@ mod tests {
 
     #[test]
     fn the_partial_status_says_its_cause_and_what_is_lost() {
-        let said = partial("Linux : /proc/self/uid_map : Operation not permitted (os error 1)");
-        assert!(said.starts_with("Linux : confinement partiel"), "{said}");
-        assert!(said.contains("Cause : /proc/self/uid_map"), "{said}");
-        for lost in ["stat", ".git", "chmod", "boucle locale", "setsid"] {
+        let said = partial("Linux: /proc/self/uid_map: Operation not permitted (os error 1)");
+        assert!(said.starts_with("Linux: partial confinement"), "{said}");
+        assert!(said.contains("Cause: /proc/self/uid_map"), "{said}");
+        for lost in ["stat", ".git", "chmod", "loopback", "setsid"] {
             assert!(said.contains(lost), "{lost}: {said}");
         }
     }

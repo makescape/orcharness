@@ -19,9 +19,9 @@ export const VAULT = resolve(import.meta.dir, '../pilot/hidden.enc')
 
 /** The key, from this process's standard input: a pipe, never a terminal (it would echo it). */
 export function vaultKey(): Buffer {
-  if (process.stdin.isTTY) throw new Error('clé du coffre du pilote absente : la passer sur l’entrée standard, depuis le gestionnaire de mots de passe qui la garde')
+  if (process.stdin.isTTY) throw new Error('pilot vault key missing: pass it on standard input, from the password manager that keeps it')
   const key = Buffer.from(readFileSync(0, 'utf8').trim(), 'hex')
-  if (key.length !== 32) throw new Error('l’entrée standard ne porte pas la clé du coffre du pilote (32 octets en hexadécimal)')
+  if (key.length !== 32) throw new Error('standard input does not carry the pilot vault key (32 bytes in hexadecimal)')
   return key
 }
 

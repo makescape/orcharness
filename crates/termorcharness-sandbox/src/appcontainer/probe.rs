@@ -38,14 +38,14 @@ const PARENT: &str = ".sandbox-probe";
 const PROGRAM: &str = r"System32\hostname.exe";
 /// What a Windows process cannot start without: the kernel's list (`spawn.rs`).
 const ESSENTIALS: [&str; 4] = ["SystemRoot", "windir", "ComSpec", "PATHEXT"];
-const ADVICE: &str = "rien n'est refusé pour autant, les tâches démarrent comme avant ; si leur \
-                      kernel échoue aussi au démarrage, installer termorcharness et Python hors de \
-                      C:\\Users (un AppContainer n'y lit rien) ou passer la tâche en accès complet";
+const ADVICE: &str = "nothing is refused for all that, tasks start as before; if their \
+                      kernel fails to start too, install termorcharness and Python outside \
+                      C:\\Users (an AppContainer reads nothing there) or switch the task to full access";
 
 /// What the trial launch came to ([`windows_diagnosis`]).
 #[derive(Debug, Clone)]
 pub struct WindowsDiagnosis {
-    /// One French sentence for the host's log: the outcome, and what cleanup left.
+    /// One English sentence for the host's log: the outcome, and what cleanup left.
     pub sentence: String,
     /// The throwaway AppContainer profile the trial used, once it was named; deleted by
     /// the trial unless the sentence says otherwise.
@@ -71,26 +71,28 @@ pub fn windows_diagnosis(scratch: &Path, cancelled: &dyn Fn() -> bool) -> Window
     let (outcome, container, cleanup) = trial(scratch, deadline, cancelled);
     let sentence = match outcome {
         Outcome::Ran(took) => format!(
-            "AppContainer : test du lanceur réussi en {} ms",
+            "AppContainer: launcher test passed in {} ms",
             took.as_millis()
         ),
         Outcome::NotTried(why) => {
-            format!("le test du lanceur AppContainer n'a pas pu être tenté : {why} ; {ADVICE}")
+            format!("the AppContainer launcher test could not be tried: {why}; {ADVICE}")
         }
         Outcome::Failed(why) => {
-            format!("le test du lanceur AppContainer a échoué : {why} ; {ADVICE}")
+            format!("the AppContainer launcher test failed: {why}; {ADVICE}")
         }
         Outcome::TimedOut => format!(
-            "le test du lanceur AppContainer n'a pas fini en {} s et a été arrêté ; {ADVICE}",
+            "the AppContainer launcher test did not finish in {} s and was stopped; {ADVICE}",
             LAUNCH.as_secs()
         ),
-        Outcome::Cancelled => "le test du lanceur AppContainer a été interrompu par l'arrêt ou la \
-             réinitialisation de l'hôte"
-            .to_owned(),
+        Outcome::Cancelled => {
+            "the AppContainer launcher test was interrupted by the host's stop or \
+             reset"
+                .to_owned()
+        }
     };
     let sentence = match cleanup.is_empty() {
         true => sentence,
-        false => format!("{sentence} ; nettoyage incomplet : {}", cleanup.join(" ; ")),
+        false => format!("{sentence}; incomplete cleanup: {}", cleanup.join("; ")),
     };
     WindowsDiagnosis {
         sentence,
@@ -111,14 +113,14 @@ fn trial(
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     let program = system.join(PROGRAM);
     if !program.is_file() {
-        let missing = format!("{} introuvable", program.display());
+        let missing = format!("{} not found", program.display());
         return (Outcome::NotTried(missing), None, Vec::new());
     }
     let parent = scratch.join(PARENT);
     let prepared = std::fs::create_dir_all(&parent)
         .and_then(|()| termorcharness_platform::restrict_dir(&parent));
     if let Err(error) = prepared {
-        let error = format!("dossier {} : {error}", parent.display());
+        let error = format!("folder {}: {error}", parent.display());
         return (Outcome::NotTried(error), None, Vec::new());
     }
     let nanos = SystemTime::now()
@@ -127,7 +129,7 @@ fn trial(
     let folder = parent.join(format!("trial-{}-{nanos:x}", std::process::id()));
     // Exclusive: an existing folder of that name is not ours to use or remove.
     if let Err(error) = std::fs::create_dir(&folder) {
-        let error = format!("dossier {} : {error}", folder.display());
+        let error = format!("folder {}: {error}", folder.display());
         return (Outcome::NotTried(error), None, Vec::new());
     }
     let container = termorcharness_platform::canonicalize(&folder)
@@ -142,14 +144,11 @@ fn trial(
         let left = deadline.saturating_duration_since(Instant::now());
         let milliseconds = u32::try_from(left.as_millis()).unwrap_or(u32::MAX);
         if let Err(error) = delete_within(name, milliseconds) {
-            cleanup.push(format!("profil AppContainer {name} non supprimé ({error})"));
+            cleanup.push(format!("AppContainer profile {name} not deleted ({error})"));
         }
     }
     if let Err(error) = std::fs::remove_dir_all(&folder) {
-        cleanup.push(format!(
-            "dossier {} non supprimé ({error})",
-            folder.display()
-        ));
+        cleanup.push(format!("folder {} not deleted ({error})", folder.display()));
     }
     (outcome, container, cleanup)
 }
@@ -191,7 +190,7 @@ fn run(program: &Path, folder: &Path, by: Instant, cancelled: &dyn Fn() -> bool)
     let started = Instant::now();
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(error) => return Outcome::Failed(format!("lanceur non démarré{}", win32(&error))),
+        Err(error) => return Outcome::Failed(format!("launcher not started{}", win32(&error))),
     };
     // Read aside, and never copied to the log: only a Win32 error code is taken from it.
     let stderr = child.stderr.take();
@@ -211,7 +210,7 @@ fn run(program: &Path, folder: &Path, by: Instant, cancelled: &dyn Fn() -> bool)
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
-            Err(error) => Outcome::Failed(format!("attente du lanceur{}", win32(&error))),
+            Err(error) => Outcome::Failed(format!("waiting for the launcher{}", win32(&error))),
         };
         // Killing the launcher closes its job, and the program with it. The reader is
         // left to end with the pipe, never waited for.
@@ -225,17 +224,17 @@ fn run(program: &Path, folder: &Path, by: Instant, cancelled: &dyn Fn() -> bool)
     let bytes = reader.join().unwrap_or_default();
     let code = status
         .code()
-        .map_or_else(|| "sans code".to_owned(), |code| format!("code {code}"));
+        .map_or_else(|| "no code".to_owned(), |code| format!("code {code}"));
     let error = os_error(&String::from_utf8_lossy(&bytes))
-        .map(|code| format!(", erreur Win32 {code}"))
+        .map(|code| format!(", Win32 error {code}"))
         .unwrap_or_default();
-    Outcome::Failed(format!("le lanceur est sorti avec le {code}{error}"))
+    Outcome::Failed(format!("the launcher exited with {code}{error}"))
 }
 
 fn win32(error: &std::io::Error) -> String {
     error
         .raw_os_error()
-        .map(|code| format!(" (erreur Win32 {code})"))
+        .map(|code| format!(" (Win32 error {code})"))
         .unwrap_or_default()
 }
 

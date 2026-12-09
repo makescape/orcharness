@@ -46,7 +46,7 @@ fn machine_clones_a_user_namespace() -> bool {
     // SAFETY: the forked child only makes raw syscalls and exits.
     unsafe {
         let child = libc::fork();
-        assert!(child >= 0, "fork : {}", std::io::Error::last_os_error());
+        assert!(child >= 0, "fork: {}", std::io::Error::last_os_error());
         if child == 0 {
             let flags = (libc::CLONE_NEWUSER | libc::SIGCHLD) as libc::c_ulong;
             let null = std::ptr::null_mut::<libc::c_void>();
@@ -70,9 +70,9 @@ fn fallback_or_skip() -> bool {
     namespaces_refused();
     if termorcharness_sandbox::partial_reason().is_none() {
         termorcharness_sandbox::testing::skip(format_args!(
-            "teste le repli sans espaces de noms, backend ici : {} (Landlock ABI 6 \
-             requise)",
-            termorcharness_sandbox::backend().unwrap_or("aucun")
+            "tests the fallback without namespaces, backend here: {} (Landlock ABI 6 \
+             required)",
+            termorcharness_sandbox::backend().unwrap_or("none")
         ));
         return false;
     }
@@ -149,12 +149,9 @@ fn the_status_says_partial_confinement_with_its_cause_and_what_is_lost() {
     assert_eq!(termorcharness_sandbox::backend(), Some(LANDLOCK));
     let reason = termorcharness_sandbox::partial_reason().unwrap();
     println!("{reason}");
+    assert!(reason.starts_with("Linux: partial confinement"), "{reason}");
     assert!(
-        reason.starts_with("Linux : confinement partiel"),
-        "{reason}"
-    );
-    assert!(
-        reason.contains("Cause : ") && reason.contains("Perdu"),
+        reason.contains("Cause: ") && reason.contains("Lost"),
         "{reason}"
     );
     // The machine's own cause, as the namespaces' refusal read it.
@@ -165,14 +162,11 @@ fn the_status_says_partial_confinement_with_its_cause_and_what_is_lost() {
             "{reason}"
         );
         // The step the restriction refused: the namespace itself, or its first write.
-        let step = [
-            "Cause : espace de noms utilisateur refusé",
-            "Cause : /proc/self/",
-        ];
+        let step = ["Cause: user namespace refused", "Cause: /proc/self/"];
         assert!(step.iter().any(|s| reason.contains(s)), "{reason}");
     }
     let loopback = termorcharness_sandbox::loopback_status().unwrap_err();
-    assert!(loopback.contains("boucle locale"), "{loopback}");
+    assert!(loopback.contains("loopback"), "{loopback}");
     let mut engine = profile(&[], Services::EngineLoopback);
     engine.loopback_ports = vec![11434];
     let refused = command(Path::new("/bin/true"), &[] as &[&str], &engine).unwrap_err();
@@ -306,8 +300,8 @@ attempt('spawn', lambda: subprocess.run(['/bin/true'], check=True))
             expect(&results, "clone_newuser", &["EPERM"]);
         } else {
             termorcharness_sandbox::testing::skip(
-                "clone(CLONE_NEWUSER) refusé par la machine hors du sandbox : la règle du \
-                 produit n'est pas prouvée ici",
+                "clone(CLONE_NEWUSER) refused by the machine outside the sandbox: the product's \
+                 rule is not proven here",
             );
         }
         expect(&results, "clone_plain", &["ok"]);
@@ -508,7 +502,7 @@ results['detached'] = str(detached)
             .output()
             .unwrap();
         let left = String::from_utf8_lossy(&left.stdout);
-        assert!(left.trim().is_empty(), "restent : {left} ({services:?})");
+        assert!(left.trim().is_empty(), "left: {left} ({services:?})");
     }
 }
 
@@ -539,7 +533,7 @@ fn extended_attributes_are_not_read() {
     };
     if set != 0 {
         termorcharness_sandbox::testing::skip(format_args!(
-            "attribut étendu refusé par le système de fichiers de {} : {}",
+            "extended attribute refused by the file system of {}: {}",
             root.display(),
             std::io::Error::last_os_error()
         ));
@@ -614,5 +608,5 @@ time.sleep(60)
     while !left().is_empty() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(left().is_empty(), "restent : {}", left());
+    assert!(left().is_empty(), "left: {}", left());
 }

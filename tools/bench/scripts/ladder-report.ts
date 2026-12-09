@@ -15,7 +15,7 @@ type Campaign = {
 export const CHEAPER_BY = 0.2
 
 const sum = (values: number[]) => values.reduce((a, b) => a + b, 0)
-const pct = (ratio: number) => `${ratio >= 0 ? '+' : '−'}${Math.abs(ratio * 100).toFixed(1)} %`
+const pct = (ratio: number) => `${ratio >= 0 ? '+' : '−'}${Math.abs(ratio * 100).toFixed(1)}%`
 const usd = (value: number) => value.toFixed(4)
 
 export type Pair = { case: string; round: number; native: Row; harness: Row }
@@ -62,7 +62,7 @@ export function verdict(native: Side, harness: Side, perTier: { native: Side; ha
   if (higherSomewhere) return `harness passes more (${harness.passed}/${harness.runs} against ${native.passed}/${native.runs}), cost ${pct(ratio)}`
   if (ratio <= -CHEAPER_BY) return `harness cheaper at equal success: ${pct(ratio)}`
   if (ratio >= CHEAPER_BY) return `harness more expensive at equal success: ${pct(ratio)}`
-  return `equal success, cost within ±${CHEAPER_BY * 100} % (${pct(ratio)})`
+  return `equal success, cost within ±${CHEAPER_BY * 100}% (${pct(ratio)})`
 }
 
 export function report(c: Campaign): string {

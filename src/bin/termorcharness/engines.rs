@@ -57,7 +57,7 @@ impl EngineKind {
             .ok_or_else(|| {
                 // `repeat-maison.sh --check` reads the known engines from this message.
                 format!(
-                    "moteur inconnu : {name} (codex@termorcharness, codex@natif, claude@termorcharness, claude@natif, claude@bypass, cursor@natif, opencode@termorcharness)"
+                    "unknown engine: {name} (codex@termorcharness, codex@natif, claude@termorcharness, claude@natif, claude@bypass, cursor@natif, opencode@termorcharness)"
                 )
             })
     }
@@ -188,7 +188,7 @@ pub fn connect_engine_with(
     let rules = task.and_then(|task| task.project_context(rules_for));
     require_sandbox()?;
     if kind == EngineKind::Cursor {
-        return Err("cursor : moteur de sonde seulement (cas frontiere), sans modèle".into());
+        return Err("cursor: probe engine only (frontiere case), no model".into());
     }
     if kind == EngineKind::OpenCode {
         let (mut config, program, compat) = options.opencode_program();
@@ -210,7 +210,7 @@ pub fn connect_engine_with(
             "{}",
             paint(
                 DIM,
-                &format!("OpenCode, son propre compte · moteur {}", kind.name())
+                &format!("OpenCode, its own account · engine {}", kind.name())
             )
         );
         return Ok(Box::new(engine));
@@ -261,7 +261,7 @@ pub fn connect_engine_with(
             engine.set_cwd(cwd.to_path_buf());
         }
         let account = format!(
-            "ChatGPT {} · offre {}",
+            "ChatGPT {} · plan {}",
             engine.account.email.as_deref().unwrap_or("?"),
             engine.account.plan.as_deref().unwrap_or("?")
         );
@@ -269,7 +269,7 @@ pub fn connect_engine_with(
     };
     println!(
         "{}",
-        paint(DIM, &format!("{account} · moteur {}", kind.name()))
+        paint(DIM, &format!("{account} · engine {}", kind.name()))
     );
     Ok(engine)
 }
@@ -293,7 +293,7 @@ fn record_program(
 }
 
 /// What is said of the program about to start: the machine's, passed over because the
-/// manifest refuses its version (its message, in French); then the program, its version and
+/// manifest refuses its version (its message); then the program, its version and
 /// whether this termorcharness checked it, or validated it on this machine. Nothing of the program
 /// when the engine will refuse it: it then says why.
 fn program_lines(name: &str, validated: &str, program: &ProgramChoice) -> Vec<String> {
@@ -314,12 +314,12 @@ fn program_lines(name: &str, validated: &str, program: &ProgramChoice) -> Vec<St
     let path = program.program.display();
     lines.push(match program.status {
         Some(Status::Supported) if program.local => format!(
-            "{name} {version} · {path} · validé sur cette machine par son contrat local"
+            "{name} {version} · {path} · validated on this machine by its local contract"
         ),
         Some(Status::Supported) => format!("{name} {version} · {path}"),
         _ => format!(
-            "{name} {version} · {path} · non vérifié avec cette version de termorcharness (vérifié : {validated}) : \
-             termorcharness le fait tourner quand même, sans garantie"
+            "{name} {version} · {path} · not checked with this termorcharness version (checked: {validated}): \
+             termorcharness runs it anyway, without a guarantee"
         ),
     });
     lines
@@ -439,7 +439,7 @@ mod tests {
             path: "/machine/opencode".into(),
             version: Some("2.2.9".into()),
             status: Status::Broken,
-            message: Some("OpenCode 2.2.9 est connu pour ne pas marcher.".into()),
+            message: Some("OpenCode 2.2.9 is known not to work.".into()),
             local: false,
         };
         let mut program = ProgramChoice {
@@ -455,7 +455,7 @@ mod tests {
         assert_eq!(
             program_lines("OpenCode", "2.2.6", &program),
             [
-                "OpenCode 2.2.9 est connu pour ne pas marcher.",
+                "OpenCode 2.2.9 is known not to work.",
                 "OpenCode 2.2.6 · /data/opencode"
             ]
         );
@@ -463,10 +463,10 @@ mod tests {
         program.version = Some("2.2.9".into());
         program.accepted = vec!["2.2.9".into()];
         program.status = Some(Status::Unknown);
-        assert!(program_lines("OpenCode", "2.2.6", &program)[0].contains("sans garantie"));
+        assert!(program_lines("OpenCode", "2.2.6", &program)[0].contains("without a guarantee"));
         program.status = Some(Status::Supported);
         program.local = true;
-        assert!(program_lines("OpenCode", "2.2.6", &program)[0].contains("contrat local"));
+        assert!(program_lines("OpenCode", "2.2.6", &program)[0].contains("local contract"));
         // The engine will refuse it: it says why itself.
         program.accepted = vec!["2.2.6".into()];
         assert!(program_lines("OpenCode", "2.2.6", &program).is_empty());

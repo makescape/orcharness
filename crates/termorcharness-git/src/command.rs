@@ -258,7 +258,7 @@ fn settings_for(listed: &[u8], from_system: bool) -> Result<Vec<String>, GitErro
     let mut overrides = Vec::new();
     let unexpected = |name: &str| GitError::Failed {
         command: "config".into(),
-        stderr: format!("filtre git au nom inattendu : {name}"),
+        stderr: format!("git filter with an unexpected name: {name}"),
     };
     let unreadable = || unexpected("(non UTF-8)");
     let more = lfs_runs_more(listed);

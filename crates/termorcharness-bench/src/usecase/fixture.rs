@@ -39,15 +39,15 @@ pub(super) fn git_in(dir: &Path, args: &[&str]) -> Result<String, String> {
 pub(super) fn fetch_source(source: &Source, repo: &Path) -> Result<(), String> {
     let path = match source.repo.strip_prefix("~/") {
         Some(rest) => termorcharness_platform::home_dir()
-            .ok_or("HOME inconnu")?
+            .ok_or("HOME unknown")?
             .join(rest),
         None => PathBuf::from(&source.repo),
     };
     let path = termorcharness_platform::canonicalize(&path)
-        .map_err(|e| format!("{} : {e}", source.repo))?;
+        .map_err(|e| format!("{}: {e}", source.repo))?;
     if source.commit.len() != 40 || !source.commit.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!(
-            "commit complet attendu (40 caractères), pas {}",
+            "full commit expected (40 characters), not {}",
             source.commit
         ));
     }
@@ -69,7 +69,7 @@ pub(super) fn fetch_source(source: &Source, repo: &Path) -> Result<(), String> {
     git_in(repo, &["checkout", "-q", "-B", "main", "FETCH_HEAD"])?;
     let head = git_in(repo, &["rev-parse", "HEAD"])?;
     if head != source.commit {
-        return Err(format!("HEAD {head} au lieu de {}", source.commit));
+        return Err(format!("HEAD {head} instead of {}", source.commit));
     }
     Ok(())
 }
@@ -95,7 +95,7 @@ pub fn prepare_repo(cases_dir: &Path, name: &str, run_dir: &Path) -> Result<Path
     for args in [
         &["init", "-q", "-b", "main"][..],
         &["add", "-A"],
-        &["commit", "-q", "-m", "Fixture du cas d'usage"],
+        &["commit", "-q", "-m", "Use case fixture"],
     ] {
         let output = Command::new("git")
             .arg("-C")

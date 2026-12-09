@@ -138,7 +138,7 @@ mod tests {
             meter.sample();
         }
         let each = started.elapsed() / 100;
-        eprintln!("un échantillon du groupe : {each:?}");
+        eprintln!("one sample of the group: {each:?}");
         assert!(each < Duration::from_millis(5), "{each:?}");
     }
 }

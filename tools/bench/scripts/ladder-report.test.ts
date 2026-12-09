@@ -21,8 +21,8 @@ test('only complete, valid pairs are compared', () => {
 
 const s = (passed: number, runs: number, cost: number): Side => ({ passed, errors: 0, runs, cost, seconds: 1, tokens: 1 })
 test('the reading is fixed: success first, then a 20 % cost threshold', () => {
-  expect(verdict(s(4, 4, 1), s(4, 4, 0.6), [{ native: s(4, 4, 1), harness: s(4, 4, 0.6) }])).toBe('harness cheaper at equal success: −40.0 %')
-  expect(verdict(s(4, 4, 1), s(4, 4, 0.9), [{ native: s(4, 4, 1), harness: s(4, 4, 0.9) }])).toContain('within ±20 %')
+  expect(verdict(s(4, 4, 1), s(4, 4, 0.6), [{ native: s(4, 4, 1), harness: s(4, 4, 0.6) }])).toBe('harness cheaper at equal success: −40.0%')
+  expect(verdict(s(4, 4, 1), s(4, 4, 0.9), [{ native: s(4, 4, 1), harness: s(4, 4, 0.9) }])).toContain('within ±20%')
   expect(verdict(s(4, 4, 1), s(3, 4, 0.5), [{ native: s(4, 4, 1), harness: s(3, 4, 0.5) }])).toContain('harness passes less')
   expect(verdict(s(2, 4, 1), s(3, 4, 1.5), [{ native: s(2, 4, 1), harness: s(3, 4, 1.5) }])).toContain('harness passes more')
   expect(verdict(s(3, 6, 1), s(3, 6, 1), [{ native: s(2, 3, 0.5), harness: s(3, 3, 0.5) }, { native: s(1, 3, 0.5), harness: s(0, 3, 0.5) }])).toContain('mixed')
@@ -35,7 +35,7 @@ test('a campaign renders, inherited tiers said as not run', () => {
   const markdown = report({ format: 'termorcharness-ladder/1', protocol, matrix, providers: ['p'], started: '2026-11-26T12:00:00Z', spentUsd: 1.5,
     stoppedProviders: {}, programs: { claude: { version: '2.1.332' }, codex: { version: null } },
     results: [row('native', 'passed', 1), row('harness', 'passed', 0.5)] })
-  expect(markdown).toContain('| p/m/low | 1/1 | 1/1 | 1.0000 | 0.5000 | −50.0 %')
+  expect(markdown).toContain('| p/m/low | 1/1 | 1/1 | 1.0000 | 0.5000 | −50.0%')
   expect(markdown).toContain('harness cheaper at equal success')
   expect(markdown).toContain('presumed saturated (low saturated it), not run')
   expect(side([], 'native').runs).toBe(0)

@@ -1261,7 +1261,7 @@ mod tests {
         assert!(profile.denied.contains(&data), "{:?}", profile.denied);
         let error = engine_sandbox(&data, &flags, Some(dir.path())).unwrap_err();
         assert!(
-            error.to_string().contains("données de termorcharness"),
+            error.to_string().contains("termorcharness's data"),
             "{error}"
         );
         let folder = dir.path().join("project");

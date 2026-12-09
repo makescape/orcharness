@@ -11,8 +11,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// What to enable when the namespace's own /proc is refused.
-pub(crate) const PROC_HELP: &str = "/proc du sandbox refusé : un /proc partiellement masqué \
-    ne se remonte pas (dans Docker, --security-opt systempaths=unconfined)";
+pub(crate) const PROC_HELP: &str = "sandbox /proc refused: a partly masked /proc \
+    cannot be mounted again (in Docker, --security-opt systempaths=unconfined)";
 
 /// New user, mount and PID namespaces (the latter for the children), with the
 /// same uid and gid inside, and a network namespace when `network` is asked
@@ -53,7 +53,7 @@ pub(crate) fn enter(network: bool) -> Result<(), String> {
 /// launcher holds `CAP_NET_ADMIN` in its user namespace, which owns it.
 pub(crate) fn loopback_up() -> Result<(), String> {
     use std::os::fd::FromRawFd;
-    let error = |e: std::io::Error| format!("boucle locale du sandbox : {e}");
+    let error = |e: std::io::Error| format!("sandbox loopback: {e}");
     // SAFETY: plain syscall; the descriptor is owned below.
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
@@ -118,7 +118,7 @@ pub(crate) fn hide(denied: &[PathBuf], shown: &[PathBuf]) -> Result<(), String> 
         // A path given twice (readable and writable) is bound once.
         beneath.sort();
         beneath.dedup();
-        cover(root, &beneath).map_err(|e| format!("dossier masqué {} : {e}", root.display()))?;
+        cover(root, &beneath).map_err(|e| format!("masked folder {}: {e}", root.display()))?;
         covered.push(root);
     }
     // The launcher's folder may have been covered: go back to it through the
@@ -175,7 +175,7 @@ fn path_fd(path: &Path) -> std::io::Result<OwnedFd> {
 /// Binds `path` read-only over itself: neither written, removed nor renamed
 /// (a mount point is busy), whatever the rights on the folder it is in.
 pub(crate) fn protect(path: &Path) -> Result<(), String> {
-    let error = |e: std::io::Error| format!("chemin protégé {} : {e}", path.display());
+    let error = |e: std::io::Error| format!("protected path {}: {e}", path.display());
     let target = c_path(path).map_err(error)?;
     mount(Some(&target), &target, None, libc::MS_BIND | libc::MS_REC).map_err(error)?;
     // A remount inside a user namespace must keep the flags of the mount it
@@ -198,7 +198,7 @@ pub(crate) fn protect(path: &Path) -> Result<(), String> {
 /// cannot be renamed or removed (a mount point is busy) while a commit still writes
 /// in it. A `.git` link or none: nothing (a link would be bound, not what git reads).
 pub(crate) fn protect_git(root: &Path) -> Result<(), String> {
-    let error = |e: std::io::Error| format!("dossier git de {} : {e}", root.display());
+    let error = |e: std::io::Error| format!("git folder of {}: {e}", root.display());
     let absent = |e: &std::io::Error| e.raw_os_error() == Some(libc::ENOENT);
     let root_fd = open_at(None, root, libc::O_DIRECTORY).map_err(error)?;
     let git = match open_at(Some(&root_fd), Path::new(crate::GIT_ENTRY), 0) {
@@ -243,7 +243,7 @@ pub(crate) fn probe_bind() -> Result<(), String> {
         .iter()
         .map(Path::new)
         .find(|path| path.is_dir())
-        .ok_or("sonde du montage : aucun dossier système où monter un tmpfs")?;
+        .ok_or("mount probe: no system folder to mount a tmpfs on")?;
     let target = c_path(base).map_err(mounts)?;
     let flags = libc::MS_NOSUID | libc::MS_NODEV;
     mount(Some(c"tmpfs"), &target, Some(c"tmpfs"), flags).map_err(mounts)?;
@@ -253,12 +253,10 @@ pub(crate) fn probe_bind() -> Result<(), String> {
     bind(&fd, true).map_err(refused)?;
     match std::fs::create_dir(held.join("written")) {
         Err(e) if e.raw_os_error() == Some(libc::EROFS) => Ok(()),
-        Err(e) => Err(format!("sonde du montage par descripteur : {e}")),
-        Ok(()) => Err(
-            "sonde du montage par descripteur : le dossier lié en lecture seule reste \
-             inscriptible"
-                .into(),
-        ),
+        Err(e) => Err(format!("descriptor mount probe: {e}")),
+        Ok(()) => Err("descriptor mount probe: the folder bound read-only stays \
+             writable"
+            .into()),
     }
 }
 

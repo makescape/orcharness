@@ -43,7 +43,7 @@ pub fn search(options: &Options, dir: &str, pattern: &str) -> Result<bool, Strin
                 paint(
                     DIM,
                     &format!(
-                        "index {} prêt en {} ms · {} fichiers, {} indexés, {} Mio de texte · surveillance {}",
+                        "index {} ready in {} ms · {} files, {} indexed, {} MiB of text · watching {}",
                         &index.meta.commit[..12.min(index.meta.commit.len())],
                         started.elapsed().as_millis(),
                         index.meta.files,
@@ -55,7 +55,7 @@ pub fn search(options: &Options, dir: &str, pattern: &str) -> Result<bool, Strin
             ),
             Some(Status::NotReady(state)) => eprintln!(
                 "{}",
-                paint(RED, &format!("index indisponible : {state:?} ; parcours"))
+                paint(RED, &format!("index unavailable: {state:?}; scanning"))
             ),
             None => unreachable!("with_index always has an index"),
         }
@@ -63,7 +63,7 @@ pub fn search(options: &Options, dir: &str, pattern: &str) -> Result<bool, Strin
     } else if flags.on(Flag::SearchGrep) {
         WorktreeSearch::new(&checkout.root)
     } else {
-        return Err("search a besoin du flag search.grep (ou search.index)".into());
+        return Err("search needs the flag search.grep (or search.index)".into());
     };
 
     let repeat = options.repeat.unwrap_or(1);
@@ -86,12 +86,12 @@ pub fn search(options: &Options, dir: &str, pattern: &str) -> Result<bool, Strin
             let equal = scan.matches == reply.matches && scan.limit_hit == reply.limit_hit;
             same &= equal;
             line += &format!(
-                " · parcours {} ms : {}",
+                " · scan {} ms: {}",
                 scan.stats.elapsed_ms,
                 if equal {
-                    paint(GREEN, "identique")
+                    paint(GREEN, "identical")
                 } else {
-                    paint(RED, "DIFFÉRENT")
+                    paint(RED, "DIFFERENT")
                 }
             );
         }
@@ -112,7 +112,7 @@ fn print_lines(reply: &GrepReply) {
 fn timing(run: usize, reply: &GrepReply) -> String {
     let stats = &reply.stats;
     let mut line = format!(
-        "{} {} ms · {:?} · {} candidat(s) · {} ligne(s) dans {} fichier(s)",
+        "{} {} ms · {:?} · {} candidate(s) · {} line(s) in {} file(s)",
         paint(BOLD, &format!("#{run}")),
         stats.elapsed_ms,
         stats.engine,
@@ -121,10 +121,10 @@ fn timing(run: usize, reply: &GrepReply) -> String {
         reply.files,
     );
     if reply.limit_hit {
-        line += " · limite atteinte";
+        line += " · limit reached";
     }
     if stats.skipped > 0 {
-        line += &format!(" · {} ignoré(s)", stats.skipped);
+        line += &format!(" · {} skipped", stats.skipped);
     }
     line
 }

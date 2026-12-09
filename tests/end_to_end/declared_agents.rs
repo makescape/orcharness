@@ -565,7 +565,7 @@ fn a_sub_agent_inherits_the_session_model_on_its_engine_only() {
             .iter()
             .find(|e| e.kind == "agent.started" && e.payload["title"] == title)
             .map(|e| e.payload.clone())
-            .unwrap_or_else(|| panic!("pas de agent.started pour {title}"))
+            .unwrap_or_else(|| panic!("no agent.started for {title}"))
     };
     let ran_on = |title: &str| {
         let p = started(title);

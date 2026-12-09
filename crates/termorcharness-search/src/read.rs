@@ -193,7 +193,7 @@ mod tests {
         let outside = dir.path().join("outside");
         std::fs::create_dir_all(root_path.join("src")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("secret"), "clé privée").unwrap();
+        std::fs::write(outside.join("secret"), "private key").unwrap();
         std::fs::write(root_path.join("src/a.rs"), "fn main() {}\n").unwrap();
         std::fs::write(root_path.join("bin"), b"\x00\x01").unwrap();
         std::os::unix::fs::symlink(outside.join("secret"), root_path.join("link")).unwrap();

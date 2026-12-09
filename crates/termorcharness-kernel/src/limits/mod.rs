@@ -352,9 +352,7 @@ impl Setup {
                 (Some(watch), report)
             }
             Err(error) => {
-                report.note = Some(format!(
-                    "plafonds non tenus : surveillance impossible ({error})"
-                ));
+                report.note = Some(format!("caps not held: watching failed ({error})"));
                 (None, report)
             }
         }
@@ -376,16 +374,14 @@ impl Setup {
     #[cfg(windows)]
     fn meter(self, _pid: u32) -> Result<(Box<dyn Meter>, &'static str), String> {
         let job = termorcharness_sandbox::appcontainer::JobUsage::open(&self.job).map_err(|e| {
-            format!(
-                "job du kernel introuvable ({e}) : temps CPU non compté, mémoire tenue par le job"
-            )
+            format!("kernel job not found ({e}): CPU time not counted, memory held by the job")
         })?;
         Ok((Box::new(windows::JobMeter::new(job)), "job"))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     fn meter(self, _pid: u32) -> Result<(Box<dyn Meter>, &'static str), String> {
-        Err("plafonds du kernel non tenus sur cette plateforme".into())
+        Err("kernel caps not held on this platform".into())
     }
 }
 

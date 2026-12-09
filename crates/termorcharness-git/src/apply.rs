@@ -15,12 +15,12 @@ pub enum ApplyError {
     #[error(transparent)]
     Git(#[from] GitError),
     /// Files of the diff that already differ in the user's working tree.
-    #[error("déjà modifiés dans le projet : {}", .0.join(", "))]
+    #[error("already modified in the project: {}", .0.join(", "))]
     Dirty(Vec<String>),
     /// The repository moved on since the task started.
-    #[error("le projet a changé depuis le départ de la tâche : {0}")]
+    #[error("the project changed since the task started: {0}")]
     Conflict(String),
-    #[error("le changement contient des pièces jointes réservées au harness")]
+    #[error("the change holds attachments reserved for the harness")]
     Attachments,
 }
 
@@ -101,7 +101,7 @@ fn require_object_id(id: &str) -> Result<(), GitError> {
     } else {
         Err(GitError::Failed {
             command: "apply".into(),
-            stderr: "identifiant Git complet requis".into(),
+            stderr: "full Git id required".into(),
         })
     }
 }
@@ -126,7 +126,7 @@ pub fn pin_apply_commits(repo: &Path, task_id: &str, from: &str, to: &str) -> Re
         if git_direct(repo, ["cat-file", "-t", id], &[])? != "commit" {
             return Err(GitError::Failed {
                 command: "apply".into(),
-                stderr: "checkpoint d’application sans commit Git".into(),
+                stderr: "apply checkpoint without a Git commit".into(),
             });
         }
     }
@@ -203,7 +203,7 @@ pub fn validate_apply_images(
     for tree in [&images.before, &images.after] {
         if git_direct(repo, ["cat-file", "-t", tree], &[])? != "tree" {
             return Err(ApplyError::Conflict(
-                "image d’application sans arbre Git".into(),
+                "apply image without a Git tree".into(),
             ));
         }
     }
@@ -213,7 +213,7 @@ pub fn validate_apply_images(
     }
     if paths != images.paths {
         return Err(ApplyError::Conflict(
-            "chemins de l’intention d’application incohérents".into(),
+            "inconsistent paths in the apply intent".into(),
         ));
     }
     let expected = if paths.is_empty() {
@@ -222,9 +222,7 @@ pub fn validate_apply_images(
         apply_to_tree(repo, &images.before, from, to)?
     };
     if expected != images.after {
-        return Err(ApplyError::Conflict(
-            "postimage de l’application incohérente".into(),
-        ));
+        return Err(ApplyError::Conflict("inconsistent apply postimage".into()));
     }
     Ok(())
 }
@@ -250,7 +248,7 @@ fn matches_image(
             "tree" | "commit"
         ) {
             return Err(ApplyError::Conflict(
-                "image d’application sans arbre Git".into(),
+                "apply image without a Git tree".into(),
             ));
         }
         return Ok(true);
@@ -840,7 +838,7 @@ mod tests {
             .output()
             .is_ok_and(|output| output.status.success());
         if !installed {
-            termorcharness_sandbox::testing::skip("git-lfs absent");
+            termorcharness_sandbox::testing::skip("git-lfs missing");
         }
         installed
     }

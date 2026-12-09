@@ -35,7 +35,10 @@ pub fn login_claude(options: &Options) -> Result<(), String> {
     let config = options.claude()?;
     let current = claude::auth::status(&config).map_err(|e| e.to_string())?;
     if current.logged_in {
-        println!("Déjà connecté à Claude ({}).", claude_account(&current));
+        println!(
+            "Already logged in to Claude ({}).",
+            claude_account(&current)
+        );
         return Ok(());
     }
     // No account named: the default one runs on the CLI's login while it has none.
@@ -46,15 +49,15 @@ pub fn login_claude(options: &Options) -> Result<(), String> {
                 match claude::accounts::cli_login_usable(&cli) {
                     Ok(()) if status.logged_in => {
                         println!(
-                            "Déjà connecté via Claude Code ({}) : termorcharness utilise ce login. \
-                             Pour un compte à part : termorcharness login --engine claude --account default",
+                            "Already logged in through Claude Code ({}): termorcharness uses this login. \
+                             For a separate account: termorcharness login --engine claude --account default",
                             claude_account(&status)
                         );
                         return Ok(());
                     }
                     Err(reason) if status.logged_in => println!(
-                        "{} : {reason}. Connexion d’un compte termorcharness à la place.",
-                        paint(AMBER, "Le login de Claude Code ne sert pas")
+                        "{}: {reason}. Logging in a termorcharness account instead.",
+                        paint(AMBER, "Claude Code's login cannot be used")
                     ),
                     _ => {}
                 }
@@ -62,7 +65,7 @@ pub fn login_claude(options: &Options) -> Result<(), String> {
         }
     }
     println!(
-        "Connexion par Claude Code (`claude auth login`), compte isolé dans {}",
+        "Logging in through Claude Code (`claude auth login`), account isolated in {}",
         config.config_dir.display()
     );
     let mut sign_in = config.clone();
@@ -72,16 +75,16 @@ pub fn login_claude(options: &Options) -> Result<(), String> {
     claude::auth::login(&sign_in, options.console).map_err(|e| e.to_string())?;
     let status = claude::auth::status(&config).map_err(|e| e.to_string())?;
     if !status.logged_in {
-        return Err("claude auth login terminé sans compte connecté".into());
+        return Err("claude auth login ended without a logged-in account".into());
     }
     println!(
-        "{} {} · jetons gardés par Claude Code {}",
-        paint(GREEN, "✓ Connecté à Claude :"),
+        "{} {} · tokens kept by Claude Code {}",
+        paint(GREEN, "✓ Logged in to Claude:"),
         claude_account(&status),
         if cfg!(target_os = "macos") {
-            "(trousseau macOS)".to_owned()
+            "(macOS keychain)".to_owned()
         } else {
-            format!("dans {}", config.config_dir.display())
+            format!("in {}", config.config_dir.display())
         }
     );
     Ok(())
@@ -94,11 +97,11 @@ fn codex_account_named(options: &Options) -> Result<bool, String> {
     match options.account.as_deref() {
         None => Ok(false),
         Some(_) if options.codex_home.is_some() => {
-            Err("--codex-home et --account s’excluent".into())
+            Err("--codex-home and --account exclude each other".into())
         }
         Some(termorcharness::codex::accounts::DEFAULT_ACCOUNT) => Ok(true),
         Some(other) => Err(format!(
-            "--account avec Codex : seul « default », le compte géré par termorcharness (pas {other})"
+            "--account with Codex: only \"default\", the account termorcharness manages (not {other})"
         )),
     }
 }
@@ -122,7 +125,7 @@ pub fn login(options: &Options) -> Result<(), String> {
     let current = auth::account(&mut server).map_err(|e| e.to_string())?;
     if current.is_chatgpt() {
         println!(
-            "Déjà connecté à ChatGPT ({}, offre {}).",
+            "Already logged in to ChatGPT ({}, plan {}).",
             current.email.as_deref().unwrap_or("?"),
             current.plan.as_deref().unwrap_or("?")
         );
@@ -139,31 +142,38 @@ pub fn login(options: &Options) -> Result<(), String> {
         };
         if cli.cli_login_usable() {
             println!(
-                "Déjà connecté à ChatGPT via le CLI Codex ({}) : termorcharness utilise ce login.",
+                "Already logged in to ChatGPT through the Codex CLI ({}): termorcharness uses this login.",
                 home.join("auth.json").display()
             );
             return Ok(());
         }
         println!(
-            "{} : sa session a expiré et ne s’est pas renouvelée (lance `codex` une fois pour la renouveler). Connexion d’un compte termorcharness à la place.",
-            paint(AMBER, "Le login du CLI Codex ne sert pas")
+            "{}: its session expired and was not renewed (run `codex` once to renew it). Logging in a termorcharness account instead.",
+            paint(AMBER, "The Codex CLI's login cannot be used")
         );
     }
-    let account = auth::login(&mut server, options.device || auth::DEVICE_CODE_ONLY, auth::LOGIN_TIMEOUT, |prompt| match prompt {
-        LoginPrompt::Browser { url } => {
-            println!("Ouverture du navigateur pour se connecter à ChatGPT…\nSi rien ne s'ouvre : {url}");
-            let _ = termorcharness_platform::open_https(url);
-        }
-        LoginPrompt::DeviceCode { url, code } => println!("Ouvre {url} et saisis le code {}", paint(BOLD, code)),
-    })
+    let account = auth::login(
+        &mut server,
+        options.device || auth::DEVICE_CODE_ONLY,
+        auth::LOGIN_TIMEOUT,
+        |prompt| match prompt {
+            LoginPrompt::Browser { url } => {
+                println!("Opening the browser to log in to ChatGPT...\nIf nothing opens: {url}");
+                let _ = termorcharness_platform::open_https(url);
+            }
+            LoginPrompt::DeviceCode { url, code } => {
+                println!("Open {url} and enter the code {}", paint(BOLD, code))
+            }
+        },
+    )
     .map_err(|e| e.to_string())?;
     println!(
-        "{} {} · offre {} · jetons gardés par Codex dans {}",
-        paint(GREEN, "✓ Connecté à ChatGPT :"),
+        "{} {} · plan {} · tokens kept by Codex in {}",
+        paint(GREEN, "✓ Logged in to ChatGPT:"),
         account.email.as_deref().unwrap_or("?"),
         account.plan.as_deref().unwrap_or("?"),
         match config.credentials_store.as_deref() {
-            Some("keyring") => "le trousseau macOS".to_string(),
+            Some("keyring") => "the macOS keychain".to_string(),
             _ => config.codex_home.display().to_string(),
         }
     );
@@ -174,7 +184,7 @@ pub fn logout(options: &Options) -> Result<(), String> {
     require_sandbox()?;
     if options.kind()?.is_claude() {
         claude::auth::logout(&options.claude()?).map_err(|e| e.to_string())?;
-        println!("Déconnecté de Claude.");
+        println!("Logged out of Claude.");
         return Ok(());
     }
     codex_account_named(options)?;
@@ -183,7 +193,7 @@ pub fn logout(options: &Options) -> Result<(), String> {
     config.cli_home = None;
     let mut server = config.connect().map_err(|e| e.to_string())?;
     auth::logout(&mut server).map_err(|e| e.to_string())?;
-    println!("Déconnecté.");
+    println!("Logged out.");
     Ok(())
 }
 
@@ -191,34 +201,34 @@ pub fn status(options: &Options) -> Result<(), String> {
     let harness = harness(options)?;
     let s = harness.status();
     println!(
-        "Python   : {}",
+        "Python:    {}",
         s.python
             .as_deref()
-            .unwrap_or("absent (TERMORCHARNESS_PYTHON)")
+            .unwrap_or("missing (TERMORCHARNESS_PYTHON)")
     );
     println!(
-        "Sandbox  : {}",
-        s.sandbox.unwrap_or("aucune : exécution refusée")
+        "Sandbox:   {}",
+        s.sandbox.unwrap_or("none: execution refused")
     );
-    println!("Données  : {}", s.data_dir);
+    println!("Data:      {}", s.data_dir);
     // Accounts are read through app-server and Claude Code: none starts without the sandbox.
     if s.sandbox.is_none() {
-        println!("Comptes  : non lus, aucun moteur lancé sans sandbox");
+        println!("Accounts:  not read, no engine started without a sandbox");
         return Ok(());
     }
     let config = options.codex()?;
-    println!("Codex    : CODEX_HOME {}", config.codex_home.display());
+    println!("Codex:     CODEX_HOME {}", config.codex_home.display());
     match config.connect() {
-        Err(e) => println!("ChatGPT  : {}", paint(RED, &e.to_string())),
+        Err(e) => println!("ChatGPT:   {}", paint(RED, &e.to_string())),
         Ok(mut server) => {
             let account = auth::account(&mut server).map_err(|e| e.to_string())?;
             if account.is_chatgpt() {
                 println!(
-                    "ChatGPT  : {} · offre {}{}",
+                    "ChatGPT:   {} · plan {}{}",
                     account.email.as_deref().unwrap_or("?"),
                     account.plan.as_deref().unwrap_or("?"),
                     if server.borrows_cli_login() {
-                        " · via le CLI Codex (login du CLI)"
+                        " · through the Codex CLI (the CLI's login)"
                     } else {
                         ""
                     }
@@ -226,27 +236,27 @@ pub fn status(options: &Options) -> Result<(), String> {
                 match auth::rate_limits(&mut server) {
                     Ok(limits) => {
                         for line in quota_lines(&limits) {
-                            println!("Quotas   : {line}");
+                            println!("Quotas:    {line}");
                         }
                     }
-                    Err(e) => println!("Quotas   : {e}"),
+                    Err(e) => println!("Quotas:    {e}"),
                 }
             } else {
                 println!(
-                    "ChatGPT  : {} (lancer `termorcharness login`)",
-                    paint(AMBER, "non connecté")
+                    "ChatGPT:   {} (run `termorcharness login`)",
+                    paint(AMBER, "not logged in")
                 );
             }
         }
     }
     let claude = options.claude()?;
     let home = if claude.account.is_cli() {
-        "compte du CLI".to_owned()
+        "the CLI's account".to_owned()
     } else {
         format!("CLAUDE_CONFIG_DIR {}", claude.config_dir.display())
     };
     println!(
-        "Claude   : {} · {home}",
+        "Claude:    {} · {home}",
         claude.program[0].to_string_lossy()
     );
     let read = if claude.account.is_cli() {
@@ -261,16 +271,16 @@ pub fn status(options: &Options) -> Result<(), String> {
             .filter(|status| status.logged_in)
     };
     match read {
-        Err(e) => println!("Compte   : {}", paint(RED, &e.to_string())),
-        Ok(status) if status.logged_in => println!("Compte   : {}", claude_account(&status)),
+        Err(e) => println!("Account:   {}", paint(RED, &e.to_string())),
+        Ok(status) if status.logged_in => println!("Account:   {}", claude_account(&status)),
         Ok(_) => match fallback() {
             Some(status) => println!(
-                "Compte   : {} · via Claude Code (login du CLI)",
+                "Account:   {} · through Claude Code (the CLI's login)",
                 claude_account(&status)
             ),
             None => println!(
-                "Compte   : {} (lancer `termorcharness login --engine claude`)",
-                paint(AMBER, "non connecté")
+                "Account:   {} (run `termorcharness login --engine claude`)",
+                paint(AMBER, "not logged in")
             ),
         },
     }
@@ -288,8 +298,8 @@ pub fn list(options: &Options) -> Result<(), String> {
         let id = account.id.as_str();
         let name = match (&account.label, id) {
             (Some(label), _) => label.clone(),
-            (None, claude::accounts::CLI_ACCOUNT) => "Compte du CLI".into(),
-            (None, _) => "Principal".into(),
+            (None, claude::accounts::CLI_ACCOUNT) => "The CLI's account".into(),
+            (None, _) => "Main".into(),
         };
         let config = claude::ClaudeConfig::for_account(
             &data,
@@ -302,7 +312,7 @@ pub fn list(options: &Options) -> Result<(), String> {
         };
         let state = match read {
             Ok(status) if status.logged_in => claude_account(&status),
-            Ok(_) => paint(AMBER, "non connecté"),
+            Ok(_) => paint(AMBER, "not logged in"),
             Err(e) => paint(RED, &e.to_string()),
         };
         let warning = account
@@ -317,7 +327,7 @@ pub fn list(options: &Options) -> Result<(), String> {
 pub fn add(options: &Options, name: &str) -> Result<(), String> {
     let account = claude::accounts::create(&options.data_dir(), name).map_err(|e| e.to_string())?;
     println!(
-        "Compte ajouté : {} (termorcharness login --engine claude --account {})",
+        "Account added: {} (termorcharness login --engine claude --account {})",
         account.id, account.id
     );
     Ok(())
@@ -326,7 +336,7 @@ pub fn add(options: &Options, name: &str) -> Result<(), String> {
 pub fn rename(options: &Options, id: &str, name: &str) -> Result<(), String> {
     let id = claude::accounts::AccountId::parse(id).map_err(|e| e.to_string())?;
     claude::accounts::rename(&options.data_dir(), &id, name).map_err(|e| e.to_string())?;
-    println!("Compte renommé.");
+    println!("Account renamed.");
     Ok(())
 }
 
@@ -337,7 +347,7 @@ pub fn remove(options: &Options, id: &str) -> Result<(), String> {
     let data = options.data_dir();
     let config = claude::ClaudeConfig::for_account(&data, &id);
     claude::accounts::remove(&config, &data).map_err(|e| e.to_string())?;
-    println!("Compte {id} déconnecté et retiré.");
+    println!("Account {id} logged out and removed.");
     Ok(())
 }
 
@@ -347,12 +357,12 @@ fn quota_lines(limits: &serde_json::Value) -> Vec<String> {
     let window = |w: &serde_json::Value| -> Option<String> {
         let used = w.get("usedPercent")?.as_i64()?;
         let span = match w.get("windowDurationMins").and_then(|m| m.as_i64()) {
-            Some(m) if m % 1440 == 0 => format!("{} j", m / 1440),
+            Some(m) if m % 1440 == 0 => format!("{} d", m / 1440),
             Some(m) if m % 60 == 0 => format!("{} h", m / 60),
             Some(m) => format!("{m} min"),
             None => "?".into(),
         };
-        Some(format!("{used} % sur {span}"))
+        Some(format!("{used}% over {span}"))
     };
     let mut snapshots: Vec<&serde_json::Value> = Vec::new();
     match limits
@@ -377,23 +387,23 @@ fn quota_lines(limits: &serde_json::Value) -> Vec<String> {
             let mut line = format!(
                 "{name} · {}",
                 if windows.is_empty() {
-                    "aucune fenêtre".to_string()
+                    "no window".to_string()
                 } else {
                     windows.join(", ")
                 }
             );
             if let Some(credits) = snapshot.get("credits").filter(|c| !c.is_null()) {
                 if credits["unlimited"] == true {
-                    line += " · crédits illimités";
+                    line += " · unlimited credits";
                 } else if let Some(balance) = credits["balance"].as_str() {
-                    line += &format!(" · crédits {balance}");
+                    line += &format!(" · credits {balance}");
                 }
             }
             line
         })
         .collect();
     if limits["ordinaryUsageAllowed"] == false {
-        lines.push("usage inclus bloqué par le service".into());
+        lines.push("included usage blocked by the service".into());
     }
     lines
 }
@@ -419,7 +429,7 @@ mod tests {
         let lines = quota_lines(&limits);
         assert_eq!(
             lines,
-            ["codex · 12 % sur 5 h, 3 % sur 7 j · crédits 12.5000"]
+            ["codex · 12% over 5 h, 3% over 7 d · credits 12.5000"]
         );
         assert!(!lines.join(" ").contains("secret") && !lines.join(" ").contains("ResetCredit"));
     }
