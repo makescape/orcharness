@@ -331,7 +331,7 @@ fn a_turn_without_a_free_place_waits_in_line_instead_of_starting() {
     });
     stop.store(true, Ordering::SeqCst);
     let (third, ran) = c.join().unwrap();
-    assert!(ran.unwrap_err().contains("file d'attente"));
+    assert!(ran.unwrap_err().contains("while queued"));
     let events = harness.journal().task_events("place-c").unwrap();
     assert_eq!(last(&events, "turn.failed")["reason"], "interrupted");
 

@@ -42,7 +42,7 @@ pub(super) fn project_file_lock(repo: &Path) -> Result<ProjectFileLock, HarnessE
     let path = common.join("termorcharness-apply.lock");
     if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err(HarnessError::Apply(
-            "verrou du projet remplacé par un lien".into(),
+            "project lock replaced by a link".into(),
         ));
     }
     let mut options = std::fs::OpenOptions::new();
@@ -65,13 +65,13 @@ pub(super) fn project_file_lock(repo: &Path) -> Result<ProjectFileLock, HarnessE
         // FILE_ATTRIBUTE_REPARSE_POINT also covers non-symlink reparse points.
         if file.metadata()?.file_attributes() & 0x400 != 0 {
             return Err(HarnessError::Apply(
-                "verrou du projet remplacé par un lien".into(),
+                "project lock replaced by a link".into(),
             ));
         }
     }
     file.try_lock().map_err(|error| {
         HarnessError::Apply(format!(
-            "verrou d’application du projet indisponible : {error}"
+            "project apply lock unavailable: {error}"
         ))
     })?;
     Ok(ProjectFileLock(file))
@@ -94,7 +94,7 @@ struct ApplyHistory<'a> {
 /// settle another attempt. Legacy unkeyed events remain readable in order.
 fn apply_history(events: &[Event]) -> Result<ApplyHistory<'_>, &'static str> {
     let inconsistent =
-        "journal d’application incohérent : vérifier les événements avant de continuer";
+        "inconsistent apply journal: check the events before going on";
     let mut pending: Option<&Event> = None;
     let mut completed: HashMap<i64, (&str, &str, &str)> = HashMap::new();
     let mut legacy_outcomes = std::collections::HashSet::new();
@@ -205,7 +205,7 @@ pub(super) fn ensure_apply_resolved(events: &[Event]) -> Result<(), HarnessError
     match pending_apply(events) {
         Ok(None) => Ok(()),
         Ok(Some(_)) => Err(HarnessError::Apply(
-            "application interrompue : réconcilier les fichiers avant de modifier la base de la tâche".into(),
+            "apply interrupted: reconcile the files before changing the task's base".into(),
         )),
         Err(reason) => Err(HarnessError::Apply(reason.into())),
     }
@@ -229,7 +229,7 @@ impl Harness {
             .iter()
             .any(|event| event.kind == "plan.declared" && event.payload.get("automatic").is_some());
         if automatic_worker || automatic_coordinator {
-            return Err("les plans automatiques ont été retirés : ce candidat ne peut plus quitter sa copie de travail".into());
+            return Err("automatic plans were retired: this candidate can no longer leave its working copy".into());
         }
         Ok(())
     }
@@ -243,14 +243,14 @@ impl Harness {
         let initial_created = initial
             .iter()
             .find(|e| e.kind == "task.created")
-            .ok_or_else(|| refused("tâche absente du journal"))?;
+            .ok_or_else(|| refused("task missing from the journal"))?;
         if initial_created.payload["inPlace"].as_bool() == Some(true) {
-            return Err(refused("cette session travaille déjà dans son dossier"));
+            return Err(refused("this session already works in its folder"));
         }
         let initial_repo = initial_created.payload["repo"]
             .as_str()
             .filter(|repo| !repo.is_empty())
-            .ok_or_else(|| refused("task.created sans repo"))?;
+            .ok_or_else(|| refused("task.created without repo"))?;
         let project_lock = project_lock(Path::new(initial_repo))?;
         let _project = project_lock
             .lock()
@@ -263,20 +263,20 @@ impl Harness {
         let created = events
             .iter()
             .find(|e| e.kind == "task.created")
-            .ok_or_else(|| refused("tâche absente du journal"))?;
+            .ok_or_else(|| refused("task missing from the journal"))?;
         let p = &created.payload;
         if p["inPlace"].as_bool() == Some(true) {
-            return Err(refused("cette session travaille déjà dans son dossier"));
+            return Err(refused("this session already works in its folder"));
         }
         let field = |key: &str| {
             p[key]
                 .as_str()
                 .filter(|v| !v.is_empty())
-                .ok_or_else(|| HarnessError::Apply(format!("task.created sans {key}")))
+                .ok_or_else(|| HarnessError::Apply(format!("task.created without {key}")))
         };
         let (repo, reference) = (field("repo")?, field("checkpointRef")?);
         if repo != initial_repo {
-            return Err(refused("le dépôt de la tâche a changé"));
+            return Err(refused("the task's repository changed"));
         }
         field("base")?;
         // `task.created.base`, unless a rebase moved it since.
@@ -287,32 +287,32 @@ impl Harness {
             let current = termorcharness_platform::canonicalize(repo)?;
             let common = termorcharness_git::common_dir(&current)?;
             if current != repo || p["commonDir"].as_str().map(Path::new) != Some(common.as_path()) {
-                return Err(refused("le dépôt cible de la mission a changé"));
+                return Err(refused("the mission's target repository changed"));
             }
             if p["worker"]["project"]["directoryIdentity"].as_str()
                 != Some(termorcharness_platform::directory_identity(&common)?.as_str())
             {
-                return Err(refused("le dépôt cible de la mission a été remplacé"));
+                return Err(refused("the mission's target repository was replaced"));
             }
         }
         if let Some(intent) = pending_apply(&events).map_err(refused)? {
             let images: ApplyImages = serde_json::from_value(intent.payload["images"].clone())
                 .map_err(|error| {
-                    refused(&format!("intention d’application illisible : {error}"))
+                    refused(&format!("unreadable apply intent: {error}"))
                 })?;
             let previous_from = intent.payload["from"]
                 .as_str()
-                .ok_or_else(|| refused("intention sans base"))?;
+                .ok_or_else(|| refused("intent without base"))?;
             let previous_to = intent.payload["to"]
                 .as_str()
-                .ok_or_else(|| refused("intention sans checkpoint"))?;
+                .ok_or_else(|| refused("intent without checkpoint"))?;
             validate_apply_images(repo, previous_from, previous_to, &images).map_err(|error| {
-                refused(&format!("intention d’application incohérente : {error}"))
+                refused(&format!("inconsistent apply intent: {error}"))
             })?;
             let matches = |tree: &str| {
                 matches_apply_image(repo, tree, &images.paths).map_err(|error| {
                     refused(&format!(
-                        "vérification de l’application interrompue : {error}"
+                        "apply check interrupted: {error}"
                     ))
                 })
             };
@@ -335,7 +335,7 @@ impl Harness {
                     "intentSeq": intent.seq
                 }))?;
             } else {
-                return Err(refused("application interrompue : les fichiers du projet ne correspondent ni à l’état initial ni au résultat attendu ; vérifie les changements avant de continuer"));
+                return Err(refused("apply interrupted: the project's files match neither the initial state nor the expected result; check the changes before going on"));
             }
         }
         if let Some(reason) = super::rebase::unresolved_rebase(&events, repo, reference)? {
@@ -348,13 +348,13 @@ impl Harness {
                 Err(error) => return Err(error.into()),
             };
         if commit.is_empty() {
-            return Err(refused("aucun changement pour l’instant"));
+            return Err(refused("no change yet"));
         }
         self.validate_automatic_candidate(&events, p)
             .map_err(|reason| refused(&reason))?;
         let from = last_applied(&events).unwrap_or(base);
         if from == commit {
-            return Err(refused("ces changements sont déjà dans le projet"));
+            return Err(refused("these changes are already in the project"));
         }
         let images = prepare_apply(repo, from, &commit)
             .map_err(|error| HarnessError::Apply(error.to_string()))?;
@@ -362,7 +362,7 @@ impl Harness {
             .map_err(|error| HarnessError::Apply(error.to_string()))?
         {
             return Err(refused(
-                "le projet a changé pendant la préparation de l’application",
+                "the project changed while the apply was being prepared",
             ));
         }
         pin_apply_commits(repo, task_id, from, &commit)?;
@@ -378,7 +378,7 @@ impl Harness {
         if !matches_apply_image(repo, &images.after, &images.paths)
             .map_err(|error| HarnessError::Apply(error.to_string()))?
         {
-            return Err(refused("application incertaine : le projet ne correspond pas au résultat attendu ; vérifie les fichiers avant de continuer"));
+            return Err(refused("uncertain apply: the project does not match the expected result; check the files before going on"));
         }
         self.record(
             task_id,
@@ -479,7 +479,7 @@ mod tests {
             .apply_changes("task")
             .unwrap_err()
             .to_string()
-            .contains("interrompue"));
+            .contains("interrupted"));
         assert_eq!(
             std::fs::read_to_string(repo.join("a.txt")).unwrap(),
             "user change\n"
@@ -509,7 +509,7 @@ mod tests {
                 .apply_changes("task")
                 .unwrap_err()
                 .to_string()
-                .contains("interrompue"));
+                .contains("interrupted"));
             assert_eq!(
                 std::fs::read_to_string(repo.join("a.txt")).unwrap(),
                 "after\n"
@@ -559,7 +559,7 @@ mod tests {
             .apply_changes("task")
             .unwrap_err()
             .to_string()
-            .contains("plans automatiques"));
+            .contains("automatic plans"));
         assert_eq!(
             std::fs::read_to_string(repo.join("a.txt")).unwrap(),
             "before\n"
@@ -583,7 +583,7 @@ mod tests {
             .apply_changes("worker")
             .unwrap_err()
             .to_string()
-            .contains("plans automatiques"));
+            .contains("automatic plans"));
         assert_eq!(
             std::fs::read_to_string(repo.join("a.txt")).unwrap(),
             "before\n"
@@ -755,7 +755,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("journal d’application incohérent"),
+                .contains("inconsistent apply journal"),
             "{error}"
         );
         assert_eq!(
@@ -804,7 +804,7 @@ mod tests {
             assert!(
                 error
                     .to_string()
-                    .contains("intention d’application incohérente"),
+                    .contains("inconsistent apply intent"),
                 "{corruption}: {error}"
             );
             assert_eq!(
@@ -927,7 +927,7 @@ mod tests {
             .unwrap_err();
         worker.join().unwrap();
         assert!(
-            error.to_string().contains("application interrompue"),
+            error.to_string().contains("apply interrupted"),
             "{error}"
         );
         assert!(!harness.journal.task_events("task").unwrap().is_empty());
