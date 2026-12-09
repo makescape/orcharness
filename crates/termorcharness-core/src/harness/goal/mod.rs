@@ -311,7 +311,7 @@ fn facts(events: &[Event], turn: u32) -> TurnFacts {
                 .filter(|reason| *reason == "interrupted")
                 .or(e.payload["error"].as_str())
                 .or(reason)
-                .unwrap_or("échec")
+                .unwrap_or("failed")
                 .to_owned()
         }),
         executed: of_turn().filter(|e| e.kind == "kernel.exec").count(),
@@ -357,7 +357,7 @@ impl Harness {
                 None,
                 &goal.id,
                 GoalStatus::Paused,
-                Some("session rouverte : reprendre pour continuer"),
+                Some("session reopened: resume to continue"),
                 json!({}),
             )?;
         }
@@ -368,29 +368,29 @@ impl Harness {
     pub fn set_goal(&self, task_id: &str, spec: GoalSpec) -> Result<GoalState, HarnessError> {
         if !self.goal_enabled() {
             return Err(goal_error(
-                "la boucle d’objectif est désactivée (runtime.goal)",
+                "the goal loop is disabled (runtime.goal)",
             ));
         }
         if spec.objective.trim().is_empty() {
-            return Err(goal_error("objectif vide"));
+            return Err(goal_error("empty objective"));
         }
         if spec.checks.len() > MAX_CHECKS || spec.checks.iter().any(|c| c.trim().is_empty()) {
             return Err(goal_error(&format!(
-                "vérifications : {MAX_CHECKS} commandes non vides au plus"
+                "checks: at most {MAX_CHECKS} non-empty commands"
             )));
         }
         if let Some(limits) = spec.limits {
             if limits.continuations == 0 || limits.seconds == 0 || limits.tokens == Some(0) {
-                return Err(goal_error("limites de l’objectif : des valeurs positives"));
+                return Err(goal_error("goal limits: positive values only"));
             }
         }
         let events = self.journal.task_events(task_id)?;
         if !events.iter().any(|e| e.kind == "task.created") {
-            return Err(goal_error(&format!("tâche {task_id} inconnue")));
+            return Err(goal_error(&format!("unknown task {task_id}")));
         }
         if let Some(goal) = GoalState::fold(&events).filter(|g| g.status.open()) {
             return Err(goal_error(&format!(
-                "un objectif est déjà en cours ({}) : l’effacer d’abord",
+                "a goal is already in progress ({}): clear it first",
                 goal.status.name()
             )));
         }
@@ -407,7 +407,7 @@ impl Harness {
             json!({"id": id, "spec": spec}),
         )?;
         self.goal(task_id)?
-            .ok_or_else(|| goal_error("objectif illisible après sa création"))
+            .ok_or_else(|| goal_error("goal unreadable once created"))
     }
 
     /// Pause, resume or clear the task's goal. Resuming restarts its streaks; a goal whose
@@ -430,13 +430,13 @@ impl Harness {
     ) -> Result<GoalState, HarnessError> {
         if !self.goal_enabled() {
             return Err(goal_error(
-                "la boucle d’objectif est désactivée (runtime.goal)",
+                "the goal loop is disabled (runtime.goal)",
             ));
         }
         let goal = self
             .goal(task_id)?
             .filter(|g| g.status.open())
-            .ok_or_else(|| goal_error("aucun objectif en cours"))?;
+            .ok_or_else(|| goal_error("no goal in progress"))?;
         let (status, mut extra) = match action {
             GoalAction::Pause if goal.status == GoalStatus::Active => {
                 (GoalStatus::Paused, json!({}))
@@ -444,7 +444,7 @@ impl Harness {
             GoalAction::Pause => return Ok(goal),
             GoalAction::Resume if goal.spent(now_ms()).is_some() => {
                 return Err(goal_error(
-                    "limite de l’objectif atteinte : en créer un autre pour continuer",
+                    "goal limit reached: create another one to continue",
                 ))
             }
             GoalAction::Resume => (GoalStatus::Active, json!({"resumed": true})),
@@ -454,13 +454,13 @@ impl Harness {
             extra["message"] = json!(said.trim());
         }
         let reason = match action {
-            GoalAction::Pause => Some("mis en pause"),
-            GoalAction::Clear => Some("effacé"),
+            GoalAction::Pause => Some("paused"),
+            GoalAction::Clear => Some("cleared"),
             GoalAction::Resume => None,
         };
         self.goal_status(task_id, None, &goal.id, status, reason, extra)?;
         self.goal(task_id)?
-            .ok_or_else(|| goal_error("objectif illisible"))
+            .ok_or_else(|| goal_error("unreadable goal"))
     }
 
     fn goal_status(
@@ -507,9 +507,9 @@ impl Harness {
         if let Some(turn) = &last {
             if let Some(reason) = &turn.failed {
                 let reason = if reason == "interrupted" {
-                    "tour interrompu".to_owned()
+                    "turn interrupted".to_owned()
                 } else {
-                    format!("le tour a échoué : {}", cut(reason, REASON_CHARS))
+                    format!("the turn failed: {}", cut(reason, REASON_CHARS))
                 };
                 self.goal_judged(task, &goal, turn.turn, "failed")?;
                 self.goal_status(
@@ -565,7 +565,7 @@ impl Harness {
                         Some(turn.turn),
                         &goal.id,
                         GoalStatus::Error,
-                        Some("trois tours de suite sans action ni réponse"),
+                        Some("three turns in a row with no action and no answer"),
                         json!({}),
                     )?;
                     return Ok(GoalStep::Idle);
@@ -579,7 +579,7 @@ impl Harness {
                         .answered
                         .as_deref()
                         .map(|text| cut(text.trim(), REASON_CHARS))
-                        .unwrap_or_else(|| "trois tours de suite sans action".into());
+                        .unwrap_or_else(|| "three turns in a row with no action".into());
                     self.goal_status(
                         &task.id,
                         Some(turn.turn),
@@ -668,7 +668,7 @@ impl Harness {
         let Some(goal) = GoalState::fold(&events).filter(|g| g.status == GoalStatus::Active) else {
             return Ok(false);
         };
-        let reason = format!("le tour n'a pas pu partir : {}", cut(error, REASON_CHARS));
+        let reason = format!("the turn could not start: {}", cut(error, REASON_CHARS));
         self.goal_status(
             &task.id,
             None,

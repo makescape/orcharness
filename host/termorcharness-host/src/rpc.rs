@@ -3254,7 +3254,7 @@ Body.
             json!({"taskId":"desk-old", "action":"resume"}),
         )
         .unwrap_err();
-        assert!(error.contains("retirée"), "{error}");
+        assert!(error.contains("retired"), "{error}");
         let state = dispatch(&host, "harness_plan_state", json!({"taskId":"desk-old"})).unwrap();
         assert_eq!(state["paused"], true);
         assert_eq!(state["holds"][0]["state"], "retired");

@@ -333,7 +333,7 @@ fn a_human_turn_breaks_an_idle_streak_and_a_failed_turn_pauses_the_goal() {
     assert_eq!(h.goal_next(&mut t).unwrap(), GoalStep::Idle);
     let goal = h.goal(&t.id).unwrap().unwrap();
     assert_eq!(goal.status, GoalStatus::Paused);
-    assert_eq!(goal.reason.as_deref(), Some("tour interrompu"));
+    assert_eq!(goal.reason.as_deref(), Some("turn interrupted"));
     // Resumed by the user: it goes on.
     h.control_goal(&t.id, GoalAction::Resume).unwrap();
     assert!(matches!(
@@ -471,7 +471,7 @@ fn a_goal_turn_that_cannot_start_pauses_the_goal() {
     assert_eq!(goal.status, GoalStatus::Paused);
     let reason = goal.reason.unwrap();
     assert!(
-        reason.starts_with("le tour n'a pas pu partir") && reason.contains("mcp.json"),
+        reason.starts_with("the turn could not start") && reason.contains("mcp.json"),
         "{reason}"
     );
     assert!(kinds(&h, &task, "turn.started").is_empty());
@@ -518,6 +518,6 @@ fn a_goal_turn_whose_checkpoint_fails_pauses_the_goal() {
     assert!(goal
         .reason
         .unwrap()
-        .starts_with("le tour n'a pas pu partir"));
+        .starts_with("the turn could not start"));
     assert!(kinds(&h, &task, "turn.started").is_empty());
 }

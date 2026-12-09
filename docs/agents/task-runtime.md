@@ -643,7 +643,7 @@ What was queued behind it:
 - a message the host already holds (`Command::Turn`: a recovered turn of the durable queue, a mail wake) runs after
   it, as its own turn; a user's message sent meanwhile was refused (`la tâche travaille déjà`) and stays in the
   console's queue, which the Stop's interrupt paused (`stopped`, `message-queue.md`) until the user resumes it;
-- the goal loop pauses on a turn failed as `interrupted` (`tour interrompu`), as after any stopped turn;
+- the goal loop pauses on a turn failed as `interrupted` (`turn interrupted`), as after any stopped turn;
 - background commands, of this turn or an earlier one, keep running: they read the stop for good only; with job wakes
   on, their end can start a turn by itself (known limit below).
 
