@@ -1,5 +1,5 @@
 ---
 name: example
-description: Exemple de skill ; remplace-moi. Lue seulement si le modèle en a besoin.
+description: Example skill; replace me. Read only when the model needs it.
 ---
-Décris ici la procédure, et mets les scripts utiles à côté de ce fichier.
+Describe the procedure here, and put the useful scripts next to this file.

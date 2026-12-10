@@ -82,7 +82,7 @@ def freehand_usage(calls, totals):
     uncached = totals["input_tokens"] - read - written
     output = totals.get("output_tokens") or 0
     if min(uncached, read, written, output) < 0:
-        raise ValueError("compteurs FreeHand incohérents")
+        raise ValueError("inconsistent FreeHand counters")
     return dict(input_tokens=uncached, cache_read_tokens=read, cache_write_tokens=written, output_tokens=output)
 LEAN_JOURNAL = "leanharness.jsonl"
 # Harbor's exceptions that say the infrastructure, not the harness, ended a trial (the list of
@@ -250,29 +250,29 @@ def seconds(execution: dict | None) -> float | None:
 def freehand_harbor(agent: Path, task: str, model: str | None) -> dict:
     root = agent / "harness"
     if task not in WITNESS_TASKS:
-        raise ValueError(f"{task} : hors du lot logiciel du témoin Harbor")
+        raise ValueError(f"{task}: outside the software batch of the Harbor control")
     if not root.is_dir():
         return dict(infra_error="NoJournal")
     if not root.resolve().is_relative_to(agent.resolve()):
-        raise ValueError(f"{task} : dossier FreeHand hors des artefacts de l’essai")
+        raise ValueError(f"{task}: FreeHand folder outside the attempt's artifacts")
     def artifact(name):
         path = (root / name).resolve()
         return path if path.is_relative_to(root.resolve()) and path.is_file() else None
     if any(not (p := artifact(name)) or hashlib.sha256(p.read_bytes()).hexdigest() != expected
            for name, expected in FREEHAND_PAYLOAD.items()):
-        raise ValueError(f"{task} : fichiers du témoin FreeHand différents de {FREEHAND_REV}")
+        raise ValueError(f"{task}: FreeHand control files differ from {FREEHAND_REV}")
     config = artifact("config.json")
     if not config:
-        raise ValueError(f"{task} : configuration du témoin FreeHand absente")
+        raise ValueError(f"{task}: FreeHand control configuration missing")
     cfg = json.loads(config.read_text())
     if not model or cfg.get("model") != model.split("/", 1)[-1]:
-        raise ValueError(f"{task} : modèle de la configuration FreeHand différent du modèle Harbor")
+        raise ValueError(f"{task}: model of the FreeHand configuration differs from the Harbor model")
     if cfg.get("provider") != "openai-responses" or cfg.get("auth") != "none" or cfg.get("stream") is not False:
-        raise ValueError(f"{task} : protocole ou mode d’authentification FreeHand hors contrat")
+        raise ValueError(f"{task}: FreeHand protocol or authentication mode outside the contract")
     endpoint = urlsplit(cfg.get("api_base") or "")
     if (endpoint.scheme not in {"https", "http"} or not endpoint.hostname or endpoint.username is not None
             or endpoint.path != "/v1" or endpoint.query or endpoint.fragment):
-        raise ValueError(f"{task} : URL de relais FreeHand hors contrat")
+        raise ValueError(f"{task}: FreeHand relay URL outside the contract")
     transport = "openai-responses"
     journal, meta_path = artifact("log/journal.jsonl"), artifact(".state/meta.json")
     meta = json.loads(meta_path.read_text()) if meta_path else {}
@@ -322,7 +322,7 @@ def collect(harness: str, job: Path) -> list[dict]:
         if harness == "freehand":
             adapter = "freehand_witness_agent:FreehandWitnessAgent"
             if adapter not in (agent_config.get("name"), agent_config.get("import_path")) or agent_config.get("env"):
-                raise ValueError(f"{line['task_id']} : adaptateur Harbor FreeHand ou environnement hors contrat")
+                raise ValueError(f"{line['task_id']}: FreeHand Harbor adapter or environment outside the contract")
             line["transport"] = None
             totals = freehand_harbor(agent_dir, line["task_id"], model)
             line["infra_error"] = line["infra_error"] or totals.pop("infra_error", None)
@@ -404,15 +404,15 @@ def contract_gaps(job: Path, expected: dict[str, str], reference: Path | None = 
             for key in path.split("."):
                 got = got.get(key) if isinstance(got, dict) else None
             if not same(got, want):
-                gaps.append(f"{result_file.parent.name} : {path} = {got!r}, contrat {want!r}")
+                gaps.append(f"{result_file.parent.name}: {path} = {got!r}, contract {want!r}")
         kwargs = (config.get("agent") or {}).get("kwargs") or {}
         for key in sorted(set(kwargs) - named - FREE_KWARGS):
-            gaps.append(f"{result_file.parent.name} : agent.kwargs.{key} = {kwargs[key]!r}, hors contrat")
+            gaps.append(f"{result_file.parent.name}: agent.kwargs.{key} = {kwargs[key]!r}, outside the contract")
     played = checksums(job)
-    gaps += [f"{task} : {len(sums)} essais, contrat 1" for task, sums in played.items() if len(sums) > 1]
+    gaps += [f"{task}: {len(sums)} attempts, contract 1" for task, sums in played.items() if len(sums) > 1]
     if reference is not None:
         other = checksums(reference)
-        gaps += [f"{task} : task_checksum {sums[0]!r}, {other[task][0]!r} dans {reference}"
+        gaps += [f"{task}: task_checksum {sums[0]!r}, {other[task][0]!r} in {reference}"
                  for task, sums in played.items() if task in other and sums[0] != other[task][0]]
     return gaps
 
@@ -473,7 +473,7 @@ def exit_rule(by: dict, points: int) -> list[str]:
     base, verify = by[BASE_ARM], by[VERIFY_ARM]
     common = sorted(t for t in base if t in verify and not base[t]["infra_error"] and not verify[t]["infra_error"])
     if not common:
-        return ["", "## Règle de sortie", "", f"Aucune tâche jugée pour {BASE_ARM} et {VERIFY_ARM} : règle non applicable."]
+        return ["", "## Exit rule", "", f"No task judged for {BASE_ARM} and {VERIFY_ARM}: rule not applicable."]
     stats = {arm: summary([by[arm][t] for t in common]) for arm in (BASE_ARM, VERIFY_ARM)}
     delta = stats[VERIFY_ARM]["rate"] - stats[BASE_ARM]["rate"]
     spent = {arm: sum(tokens(by[arm][t]) for t in common) for arm in (BASE_ARM, VERIFY_ARM)}
@@ -482,20 +482,20 @@ def exit_rule(by: dict, points: int) -> list[str]:
     extra_cost = 100 * (costs[1] / costs[0] - 1) if None not in costs and costs[0] else None
     kept = delta >= points
     return [
-        "", "## Règle de sortie", "",
-        f"{VERIFY_ARM} est retenu s'il dépasse {BASE_ARM} d'au moins {points} points de taux de réussite, "
-        f"sur les {len(common)} tâches jugées pour les deux (un point vaut {fmt(100 / len(common), 1)} % "
-        "d'une tâche ; deux lancements d'un même bras peuvent différer d'une tâche).", "",
-        f"| Mesure | {BASE_ARM} | {VERIFY_ARM} |", "| --- | --- | --- |",
-        f"| Réussite | {stats[BASE_ARM]['passed']}/{len(common)} ({fmt(stats[BASE_ARM]['rate'], 1)} %) | "
+        "", "## Exit rule", "",
+        f"{VERIFY_ARM} is kept if it beats {BASE_ARM} by at least {points} points of success rate, "
+        f"on the {len(common)} tasks judged for both (one task is worth {fmt(100 / len(common), 1)} "
+        "points; two launches of the same arm can differ by one task).", "",
+        f"| Measure | {BASE_ARM} | {VERIFY_ARM} |", "| --- | --- | --- |",
+        f"| Success | {stats[BASE_ARM]['passed']}/{len(common)} ({fmt(stats[BASE_ARM]['rate'], 1)} %) | "
         f"{stats[VERIFY_ARM]['passed']}/{len(common)} ({fmt(stats[VERIFY_ARM]['rate'], 1)} %) |",
-        f"| Jetons totaux | {fmt(spent[BASE_ARM])} | {fmt(spent[VERIFY_ARM])} |",
-        f"| Coût total ($) | {fmt(costs[0], 2)} | {fmt(costs[1], 2)} |", "",
-        f"Écart : {delta:+.1f} points ; surcoût en jetons : "
-        f"{'n/d' if extra_tokens is None else f'{extra_tokens:+.1f} %'} ; surcoût en dollars : "
-        f"{'n/d' if extra_cost is None else f'{extra_cost:+.1f} %'}.",
-        f"Verdict : **{VERIFY_ARM} {'retenu' if kept else 'non retenu'}** "
-        f"({fmt(delta, 1)} points, seuil {points}).",
+        f"| Total tokens | {fmt(spent[BASE_ARM])} | {fmt(spent[VERIFY_ARM])} |",
+        f"| Total cost ($) | {fmt(costs[0], 2)} | {fmt(costs[1], 2)} |", "",
+        f"Gap: {delta:+.1f} points; extra cost in tokens: "
+        f"{'n/a' if extra_tokens is None else f'{extra_tokens:+.1f} %'}; extra cost in dollars: "
+        f"{'n/a' if extra_cost is None else f'{extra_cost:+.1f} %'}.",
+        f"Verdict: **{VERIFY_ARM} {'kept' if kept else 'not kept'}** "
+        f"({fmt(delta, 1)} points, threshold {points}).",
     ]
 
 
@@ -507,7 +507,7 @@ def report(runs: list[list[dict]], exit_points: int | None = None) -> str:
         for line in lines:
             by.setdefault(line["harness"], {})[line["task_id"]] = line
     if "freehand" in by:
-        raise ValueError("report: utiliser witness pour vérifier et comparer le témoin FreeHand")
+        raise ValueError("report: use witness to check and compare the FreeHand control")
     arms = [h for h in HARNESSES if h in by] + sorted(h for h in by if h not in HARNESSES)
     if len(arms) not in (2, 3):
         raise ValueError(f"report: two or three arms expected, found {arms}")
@@ -519,48 +519,48 @@ def report(runs: list[list[dict]], exit_points: int | None = None) -> str:
                          "infrastructure error or not played by every arm)")
     stats = {h: summary([by[h][t] for t in shared]) for h in arms}
     out = [
-        "# Banc de comparaison leanharness / termorcharness",
+        "# leanharness / termorcharness comparison bench",
         "",
-        f"Tâches comparées : {len(shared)} (jouées par tous les bras sans erreur d'infrastructure).",
-        "Limite commune : appels d'outil (commande bash / cellule `run_code`) et temps ; le nombre de requêtes "
-        "au modèle n'est pas plafonné à l'identique (termorcharness v0.2.4 n'a pas ce plafond).",
+        f"Tasks compared: {len(shared)} (played by every arm without an infrastructure error).",
+        "Common limit: tool calls (bash command / `run_code` cell) and time; the number of requests "
+        "to the model is not capped the same way (termorcharness v0.2.4 has no such cap).",
     ]
     for arm in arms:
         attempts = list(by[arm].values())
         delivered = sum(r["success"] for r in attempts)
         cost = summary(attempts)["total_cost"]
         per_delivery = None if cost is None or not delivered else cost / delivered
-        out.append(f"{arm} : {delivered}/{len(attempts)} tâches livrées sur toutes les tentatives, "
-                   f"coût total {fmt(cost, 2)} $, coût par livraison {fmt(per_delivery, 2)} $.")
+        out.append(f"{arm}: {delivered}/{len(attempts)} tasks delivered over all attempts, "
+                   f"total cost {fmt(cost, 2)} $, cost per delivery {fmt(per_delivery, 2)} $.")
     if VERIFY_ARM in arms:
-        out.append(f"{VERIFY_ARM} : termorcharness compte la limite d'appels d'outil par tour et sa boucle "
-                   "d'objectif ouvre un tour par relance ; pour ce bras, la limite commune effective est le temps.")
+        out.append(f"{VERIFY_ARM}: termorcharness counts the tool call limit per turn and its goal "
+                   "loop opens a turn per restart; for this arm, the effective common limit is time.")
     if excluded:
-        out.append(f"Tâches exclues : {len(excluded)} ({', '.join(excluded)}).")
-    out += ["", "## Résultats agrégés", "", "| Mesure | " + " | ".join(arms) + " |",
+        out.append(f"Tasks excluded: {len(excluded)} ({', '.join(excluded)}).")
+    out += ["", "## Aggregated results", "", "| Measure | " + " | ".join(arms) + " |",
             "| --- |" + " --- |" * len(arms)]
     row = lambda label, f: out.append(f"| {label} | " + " | ".join(f(stats[h]) for h in arms) + " |")  # noqa: E731
-    row("Réussite", lambda s: f"{s['passed']}/{s['tasks']} ({fmt(s['rate'], 1)} %)")
-    row("Coût total ($)", lambda s: fmt(s["total_cost"], 2))
-    row("Coût par tâche réussie ($)", lambda s: fmt(s["cost_per_success"], 2))
+    row("Success", lambda s: f"{s['passed']}/{s['tasks']} ({fmt(s['rate'], 1)} %)")
+    row("Total cost ($)", lambda s: fmt(s["total_cost"], 2))
+    row("Cost per successful task ($)", lambda s: fmt(s["cost_per_success"], 2))
     for key, label, digits in (
-        ("turns", "Tours", 0), ("input_tokens", "Jetons d'entrée", 0), ("output_tokens", "Jetons de sortie", 0),
-        ("cache_read_tokens", "Jetons de cache lus", 0), ("cache_write_tokens", "Jetons de cache écrits", 0),
-        ("cost_usd", "Coût par tâche ($)", 2), ("duration_s", "Durée (s)", 0), ("tool_errors", "Erreurs d'outil", 0),
+        ("turns", "Turns", 0), ("input_tokens", "Input tokens", 0), ("output_tokens", "Output tokens", 0),
+        ("cache_read_tokens", "Cache read tokens", 0), ("cache_write_tokens", "Cache written tokens", 0),
+        ("cost_usd", "Cost per task ($)", 2), ("duration_s", "Duration (s)", 0), ("tool_errors", "Tool errors", 0),
     ):
-        row(f"{label} : médiane / p90", lambda s: f"{fmt(s[key][0], digits)} / {fmt(s[key][1], digits)}")
+        row(f"{label}: median / p90", lambda s: f"{fmt(s[key][0], digits)} / {fmt(s[key][1], digits)}")
     if exit_points is not None and BASE_ARM in arms and VERIFY_ARM in arms:
         out += exit_rule(by, exit_points)
     names = " / ".join(arms)
-    out += ["", "Erreurs d'outil : non comparables d'un harness à l'autre. leanharness compte chaque commande "
-            "bash sortie en erreur ou coupée (un `grep` sans résultat compte) ; termorcharness, chaque cellule "
-            "`run_code` dont le code Python a levé une exception.",
-            "", "## Les 5 tâches au plus gros écart", "",
-            "Ordre : verdict différent d'abord, puis plus grand écart de jetons totaux.", "",
-            f"| Tâche | Réussite {names} | Jetons {names} | Tours {names} | "
+    out += ["", "Tool errors: not comparable from one harness to the other. leanharness counts each bash command "
+            "that exited in error or was cut (a `grep` without a result counts); termorcharness, each "
+            "`run_code` cell whose Python code raised an exception.",
+            "", "## The 5 tasks with the largest gap", "",
+            "Order: different verdict first, then largest gap in total tokens.", "",
+            f"| Task | Success {names} | Tokens {names} | Turns {names} | "
             + " | ".join(f"Journal {h}" for h in arms) + " |",
             "| --- |" + " --- |" * (3 + len(arms))]
-    verdict = lambda r: "oui" if r["success"] else "non"  # noqa: E731
+    verdict = lambda r: "yes" if r["success"] else "no"  # noqa: E731
     for task in sorted(shared, key=lambda t: gap([by[h][t] for h in arms]), reverse=True)[:5]:
         lines = [by[h][task] for h in arms]
         out.append(f"| {task} | {' / '.join(map(verdict, lines))} | {' / '.join(fmt(tokens(r)) for r in lines)} | "
@@ -571,46 +571,46 @@ def report(runs: list[list[dict]], exit_points: int | None = None) -> str:
 
 def witness_report(candidate: list[dict], reference: list[dict], model: str, effort: str) -> str:
     if not candidate or not reference:
-        raise ValueError("witness: les deux jobs Harbor doivent contenir des essais")
+        raise ValueError("witness: both Harbor jobs must hold attempts")
     if twice := duplicates(candidate + reference):
-        raise ValueError(f"witness: plusieurs essais pour {', '.join(twice)}")
+        raise ValueError(f"witness: several attempts for {', '.join(twice)}")
     by_task = {r["task_id"]: r for r in reference}
     pairs = []
     for row in candidate:
         task = row["task_id"]
         other = by_task.get(task, {})
         if (task not in WITNESS_TASKS or not row["task_checksum"] or row["task_checksum"] != other.get("task_checksum")):
-            raise ValueError(f"{task} : empreinte Harbor absente ou différente de la référence")
+            raise ValueError(f"{task}: Harbor digest missing or different from the reference")
         for r in (other, row):
             if (r.get("model") or "").split("/", 1)[-1] != model.split("/", 1)[-1]:
-                raise ValueError(f"{task} : le modèle Harbor diffère de {model}")
+                raise ValueError(f"{task}: the Harbor model differs from {model}")
         if row.get("witness_revision") and row["effort"] != effort:
-            raise ValueError(f"{task} : effort FreeHand différent de {effort}")
+            raise ValueError(f"{task}: FreeHand effort different from {effort}")
         pairs.append((other, row))
     name = reference[0]["harness"]
     verified = sum(bool(r.get("witness_revision")) for r in candidate)
-    out = [f"# Témoin FreeHand Harbor ({FREEHAND_REV[:8]})", "",
-           f"Modèle déclaré {model}. Effort FreeHand attendu {effort}, vérifié pour {verified}/{len(candidate)} essais.",
-           f"Les {len(pairs)} tâches du témoin ont la même empreinte Harbor que celles du bras {name}.", "",
-           "| tâche | bras | transport | effort observé | verdict | entrée | sortie | cache lu | cache écrit | requêtes | durée s | coût catalogue $ |",
+    out = [f"# FreeHand Harbor control ({FREEHAND_REV[:8]})", "",
+           f"Declared model {model}. Expected FreeHand effort {effort}, checked for {verified}/{len(candidate)} attempts.",
+           f"The {len(pairs)} tasks of the control have the same Harbor digest as those of the {name} arm.", "",
+           "| task | arm | transport | observed effort | verdict | input | output | cache read | cache written | requests | duration s | catalog cost $ |",
            "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for pair in pairs:
         for r in pair:
-            verdict = r.get("infra_error") or ("réussite" if r["success"] else "échec")
+            verdict = r.get("infra_error") or ("success" if r["success"] else "failure")
             out.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
-                r["task_id"], r["harness"], r.get("transport") or "inconnu", r.get("effort") or "non renseigné",
+                r["task_id"], r["harness"], r.get("transport") or "unknown", r.get("effort") or "not given",
                 verdict, *(fmt(r[k]) for k in ("input_tokens", "output_tokens", "cache_read_tokens",
                                                 "cache_write_tokens", "turns")), fmt(r["duration_s"], 1), fmt(r["cost_usd"], 4)))
     measured = [(ref, run) for ref, run in pairs if not ref["infra_error"] and not run["infra_error"]
                 and run.get("transport") and ref.get("transport") == run["transport"]
                 and run.get("effort") and ref.get("effort") == run["effort"]]
-    out += ["", f"Tâches appariées à transport et effort égaux : {len(measured)}.",
-            "Les essais FreeHand sur Responses gardent le coût catalogue inconnu pour cette table Anthropic."]
+    out += ["", f"Tasks paired with equal transport and effort: {len(measured)}.",
+            "The FreeHand attempts on Responses keep the catalog cost unknown for this Anthropic table."]
     if measured:
         baseline, witness = map(list, zip(*measured))
         for label, rows in ((name, baseline), ("freehand", witness)):
             s = summary(rows)
-            out.append(f"{label} : {s['passed']}/{s['tasks']} réussites, coût catalogue {fmt(s['total_cost'], 4)} $.")
+            out.append(f"{label}: {s['passed']}/{s['tasks']} successes, catalog cost {fmt(s['total_cost'], 4)} $.")
     return "\n".join(out) + "\n"
 
 
@@ -620,17 +620,17 @@ def repro(first: list[dict], second: list[dict]) -> tuple[bool, str]:
     way: the agreement holds only if it holds whatever those tasks would have given."""
     harnesses = [{r["harness"] for r in run} for run in (first, second)]
     if any(len(h) != 1 for h in harnesses) or harnesses[0] != harnesses[1]:
-        return False, f"harness : un seul et le même attendu des deux côtés, trouvé {harnesses}"
+        return False, f"harness: a single and identical one expected on both sides, found {harnesses}"
     if twice := duplicates(first) + duplicates(second):
-        return False, f"essais en double : {', '.join(twice)}"
+        return False, f"duplicate attempts: {', '.join(twice)}"
     tasks =[{r["task_id"] for r in run} for run in (first, second)]
     if tasks[0] != tasks[1]:
-        return False, (f"périmètres différents : {len(tasks[0])} puis {len(tasks[1])} tâches, "
-                       f"{len(tasks[0] ^ tasks[1])} jouée(s) d'un seul côté")
+        return False, (f"different scopes: {len(tasks[0])} then {len(tasks[1])} tasks, "
+                       f"{len(tasks[0] ^ tasks[1])} played on one side only")
     valid = [{r["task_id"]: r for r in run if not r["infra_error"]} for run in (first, second)]
     common = sorted(set(valid[0]) & set(valid[1]))
     if not common:
-        return False, "aucune tâche jugée dans les deux exécutions"
+        return False, "no task judged in both runs"
     a, b = (sum(1 for t in common if run[t]["success"]) for run in valid)
     # Bounds of the full-set gap (first minus second): an unjudged side may have gone either way,
     # a judged side keeps its known outcome.
@@ -640,13 +640,13 @@ def repro(first: list[dict], second: list[dict]) -> tuple[bool, str]:
         outcomes = [{int(run[t]["success"])} if t in run else {0, 1} for run in valid]
         gaps = [x - y for x in outcomes[0] for y in outcomes[1]]
         low, high = low + min(gaps), high + max(gaps)
-    message = f"réussites sur {len(common)} tâches communes : {a} puis {b} (écart {abs(a - b)}, tolérance 1)"
+    message = f"successes on {len(common)} common tasks: {a} then {b} (gap {abs(a - b)}, tolerance 1)"
     if max(abs(low), abs(high)) <= 1:
         return True, message
     if low > 1 or high < -1:
         return False, message
-    return False, (f"{message} ; incomplet : selon {len(unjudged)} tâche(s) non jugée(s), l'écart irait "
-                   f"de {low} à {high}")
+    return False, (f"{message}; incomplete: depending on {len(unjudged)} unjudged task(s), the gap would range "
+                   f"from {low} to {high}")
 
 
 def main(argv: list[str]) -> int:

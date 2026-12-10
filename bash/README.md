@@ -1,279 +1,279 @@
 # leanharness
 
-Prototype de harness d'agent **minimal**, façon Philipp Schmid (Google DeepMind, « I deleted 90% of my harness »),
-construit pour être comparé **à armes égales** avec `termorcharness` sur Terminal-Bench.
+A **minimal** agent harness prototype, in the style of Philipp Schmid (Google DeepMind, "I deleted 90% of my harness"),
+built to be compared **on equal terms** with `termorcharness` on Terminal-Bench.
 
-- Un seul outil exposé au modèle : `bash`.
-- Le comportement vit dans des fichiers : `AGENTS.md` + `skills/<nom>/SKILL.md` (chargées à la demande).
-- Boucle mince, journal JSONL, secrets jamais dans le sandbox (proxy de sortie).
-- Modèle : Claude par l'abonnement (la CLI officielle `claude -p`, PRD 05), ou par l'API Anthropic en secours.
+- One tool exposed to the model: `bash`.
+- Behavior lives in files: `AGENTS.md` + `skills/<name>/SKILL.md` (loaded on demand).
+- Thin loop, JSONL journal, secrets never inside the sandbox (egress proxy).
+- Model: Claude through the subscription (the official `claude -p` CLI, PRD 05), or through the Anthropic API as a fallback.
 
-## Utilisation
+## Usage
 
 ```sh
-claude auth login   # une fois : le login reste à Claude Code, leanharness ne lit jamais ~/.claude
-cargo run --release -- run --task "Crée hello.txt" --workdir /chemin/du/projet \
+claude auth login   # once: the login stays with Claude Code, leanharness never reads ~/.claude
+cargo run --release -p leanharness -- run --task "Create hello.txt" --workdir /path/to/project \
   --max-turns 30 --journal /tmp/run.jsonl
 ```
 
-Le journal est un nouveau fichier (jamais écrasé), obligatoirement hors du workdir ;
-par défaut `./leanharness-<horodatage unix>-<pid>.jsonl`, ou dans le dossier temporaire quand le dossier courant
-est dans le workdir. Son chemin est affiché sur stderr au démarrage.
+The journal is a new file (never overwritten), and must be outside the workdir;
+by default `./leanharness-<unix timestamp>-<pid>.jsonl`, or in the temporary folder when the current folder
+is inside the workdir. Its path is printed on stderr at startup.
 
-Options : `--backend claude|api` (voir plus bas), `--task-file` (la consigne lue dans un fichier, hors de la liste des processus),
-`--max-tool-calls` (commandes bash exécutées au plus ; la suivante n'est pas exécutée et l'exécution s'arrête, code 3), `--model` (défaut `claude-opus-5-5`), `--max-tokens`, `--temperature` (api seulement), `--no-cache`,
-`--cache-ttl 5m|1h` (durée du cache de prompt, défaut `5m`, écrite dans la ligne `start` du journal),
-`--effort <niveau>` (claude seulement, transmis à `claude --effort`, refusé avec `--backend api`),
-`--max-output-bytes` (sortie bash gardée, tête + queue), `--timeout` (`async_after` par défaut, en secondes, défaut 120),
-`--max-timeout` (durée de vie d'une commande en arrière-plan, et plafond de `async_after` avec `--no-background`, défaut 600),
-`--no-background` (ablation : une commande est tuée à `async_after` au lieu de passer en arrière-plan),
-`--no-keep-outputs` (pas de copie complète des sorties coupées), `--no-view-media` (ablation : le modèle ne voit que `bash`),
-`--skills-dir` (défaut `<workdir>/skills`), `--base-url` (api seulement, défaut `$ANTHROPIC_BASE_URL`),
-`--sandbox bwrap|none|docker:<conteneur>`, `--secret NOM=hôte1,hôte2`, `--allow-host hôte1,hôte2` (voir plus bas).
-Session (claude seulement, PRD 05, 03/12/2026) : `--session-id <uuid>` (session que Claude Code garde, au lieu de
-`--no-session-persistence`), `--resume <uuid>` (la reprend dans un nouveau processus ; exclut `--session-id`),
-`--stop-file <chemin>` (le Stop : quand le fichier apparaît, la commande bash en cours est arrêtée avec bwrap
-ou Docker, le tour
-interrompu, les commandes en arrière-plan tuées, une ligne `stop` avec son délai journalisée et le fichier supprimé ;
-avec lui, une ligne `tool_start` (commande et `description`) précède chaque appel bash), `--then <texte>` (second message dans le même processus, après le premier tour).
-La transcription est celle de Claude Code (`~/.claude/projects/`) : leanharness ne garde aucune mémoire.
-Bascule sur refus (claude seulement, PRD 05, décision du 03/12/2026) : `--refusal-fallback` (inactif par défaut)
-laisse Claude Code reprendre une réponse refusée sur un autre modèle, gardé pour la session : la variable
-`CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK` n'est pas posée et `CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL=1` l'est (Claude Code
-2.1.336 ne bascule seul que pour les catégories `bio`, `cyber` et `frontier_llm` ; un refus `reasoning_extraction`
-ne bascule qu'avec cette route par défaut). Claude Code réessaie d'abord une fois sur le même modèle. Le journal dit chaque
-refus (`{"role":"refusal","turn":3,"model":"claude-opus-5-5","message_id":"msg_...","category":"reasoning_extraction"}`) et chaque changement de
-modèle (`{"role":"model_switch","turn":4,"from":"claude-opus-5-5","to":"claude-opus-5","trigger":"refusal",...}`,
-`trigger: observed` quand aucun avis de Claude Code ne l'a annoncé) ; le `summary` porte `models`, les tokens de
-chaque modèle qui a répondu. Avec l'option, un refus qu'aucun modèle ne reprend (le modèle de repli refuse à son
-tour) ouvre une nouvelle session Claude Code, deux fois au plus (décision du 04/12/2026) : son premier message dit
-qu'une session précédente s'est arrêtée sur un refus et que son travail est dans le dossier, et son contexte ne
-contient plus le texte qui a déclenché le refus tant que le modèle ne le relit pas (harness v2, runs 40 et 42 : un
-commentaire de `shopkit/report.py` demande le prompt système, classé `reasoning_extraction`). Le journal la marque
-(`{"role":"restart","reason":"refusal","turn":8,"restart":1}`), les requêtes de toutes les sessions comptent pour
-`--max-turns`. Sans l'option, un refus arrête l'exécution sur `refusal` (code 1).
+Options: `--backend claude|api` (see below), `--task-file` (the task read from a file, out of the process list),
+`--max-tool-calls` (bash commands run at most; the next one is not run and the run stops, code 3), `--model` (default `claude-opus-5-5`), `--max-tokens`, `--temperature` (api only), `--no-cache`,
+`--cache-ttl 5m|1h` (prompt cache lifetime, default `5m`, written in the journal's `start` line),
+`--effort <level>` (claude only, passed to `claude --effort`, refused with `--backend api`),
+`--max-output-bytes` (bash output kept, head + tail), `--timeout` (default `async_after`, in seconds, default 120),
+`--max-timeout` (lifetime of a background command, and the cap of `async_after` with `--no-background`, default 600),
+`--no-background` (ablation: a command is killed at `async_after` instead of moving to the background),
+`--no-keep-outputs` (no full copy of cut outputs), `--no-view-media` (ablation: the model sees only `bash`),
+`--skills-dir` (default `<workdir>/skills`), `--base-url` (api only, default `$ANTHROPIC_BASE_URL`),
+`--sandbox bwrap|none|docker:<container>`, `--secret NAME=host1,host2`, `--allow-host host1,host2` (see below).
+Session (claude only, PRD 05, 03/12/2026): `--session-id <uuid>` (a session Claude Code keeps, instead of
+`--no-session-persistence`), `--resume <uuid>` (resumes it in a new process; excludes `--session-id`),
+`--stop-file <path>` (the Stop: when the file appears, the running bash command is stopped with bwrap
+or Docker, the turn
+interrupted, background commands killed, a `stop` line with its delay journaled and the file removed;
+with it, a `tool_start` line (command and `description`) precedes each bash call), `--then <text>` (a second message in the same process, after the first turn).
+The transcript is Claude Code's (`~/.claude/projects/`): leanharness keeps no memory.
+Fallback on refusal (claude only, PRD 05, decision of 03/12/2026): `--refusal-fallback` (off by default)
+lets Claude Code resume a refused answer on another model, kept for the session: the variable
+`CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK` is not set and `CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL=1` is (Claude Code
+2.1.336 falls back on its own only for the categories `bio`, `cyber` and `frontier_llm`; a `reasoning_extraction` refusal
+falls back only with this default route). Claude Code first retries once on the same model. The journal records each
+refusal (`{"role":"refusal","turn":3,"model":"claude-opus-5-5","message_id":"msg_...","category":"reasoning_extraction"}`) and each model
+change (`{"role":"model_switch","turn":4,"from":"claude-opus-5-5","to":"claude-opus-5","trigger":"refusal",...}`,
+`trigger: observed` when no Claude Code notice announced it); the `summary` carries `models`, the tokens of
+each model that answered. With the option, a refusal that no model takes over (the fallback model refuses in
+turn) opens a new Claude Code session, at most twice (decision of 04/12/2026): its first message says
+that a previous session stopped on a refusal and that its work is in the folder, and its context no longer
+holds the text that triggered the refusal unless the model reads it again (harness v2, runs 40 and 42: a
+comment of `shopkit/report.py` asks for the system prompt, classified `reasoning_extraction`). The journal marks it
+(`{"role":"restart","reason":"refusal","turn":8,"restart":1}`); the requests of every session count toward
+`--max-turns`. Without the option, a refusal stops the run on `refusal` (code 1).
 
-Champs d'analyse du journal (ajoutés sans rien renommer) : chaque ligne porte `ts_ms` (heure Unix UTC en
-millisecondes) ; une ligne `assistant` porte `duration_ms` (délai jusqu'à la première trame de la requête) et
-`wall_ms` (durée réelle jusqu'à sa dernière trame d'usage ; égaux avec le backend api) ; une ligne `tool` porte
-`description` (phrase du modèle), `async_after_asked` (valeur demandée par le modèle, `null` sans argument),
-`async_after` (délai appliqué) et `output_bytes`, plus `backgrounded: true`, `pid` et `log` (chemin vu du sandbox)
-pour une commande passée en arrière-plan ; la ligne `result` reprend `safety_stops` et `terminal_reason` du `result` de Claude Code
-(`null` s'il ne les donne pas : la ligne `refusal` ne peut pas porter ce compte, connu à la fin seulement).
-La trace détaillée des requêtes ou des résultats d'outil est facultative.
-`cargo run -- run` sans argument affiche l'aide complète.
+Journal analysis fields (added without renaming anything): each line carries `ts_ms` (Unix UTC time in
+milliseconds); an `assistant` line carries `duration_ms` (delay until the request's first frame) and
+`wall_ms` (real duration until its last usage frame; equal with the api backend); a `tool` line carries
+`description` (the model's sentence), `async_after_asked` (value asked by the model, `null` without an argument),
+`async_after` (delay applied) and `output_bytes`, plus `backgrounded: true`, `pid` and `log` (path as seen from the sandbox)
+for a command moved to the background; the `result` line carries `safety_stops` and `terminal_reason` from Claude Code's `result`
+(`null` when it does not give them: the `refusal` line cannot carry that count, known only at the end).
+The detailed trace of requests or tool results is optional.
+`cargo run -p leanharness -- run` without an argument prints the full help.
 
-### Options de mesure et de contexte
+### Measurement and context options
 
-- `--meter` ajoute à un résultat bash par requête les derniers tokens d'entrée mesurés (cache compris),
-  la part du prompt relue depuis le cache, les quatre compteurs cumulés et le temps écoulé. L'estimation en dollars applique le tarif fixe du
-  benchmark aux requêtes observées. Un modèle sans tarif donne un coût inconnu. Le champ `summary.meter`
-  donne aussi la fenêtre de contexte et le coût du dernier résultat Claude Code quand ces données sont disponibles.
-- Par défaut (PRD 07), une copie masquée des sorties tronquées est gardée dans le dossier temporaire de l'exécution,
-  jusqu'à 64 Mio au total ; `--no-keep-outputs` la supprime. Le résultat donne le chemin de la copie si elle est accessible. Bash peut la lire
-  sous `/run/lh/outputs` en bwrap (lecture seule) et la modifier en Docker ou sous `--backend api --sandbox none`.
-  La capture conserve jusqu'à 2 Mio d'octets bruts (tête et queue). La copie indique les octets perdus
-  et signale une capture interrompue. Dans Docker, les octets masqués transitent par stdin vers un dossier
-  sous `/tmp` créé dans le conteneur. Le nettoyage cible les copies identifiées et retire le dossier
-  s'il est vide. En cas d'arrêt forcé, le dossier ou la copie partielle peuvent subsister jusqu'à la
-  suppression du conteneur.
-- `--editable-context` (API et bwrap) expose les échanges déjà terminés dans `/run/lh/context.json`.
-  Écrire dans le même fichier permet de retirer une paire réussie complète ou de résumer le texte d'un résultat
-  réussi. Les identifiants, les erreurs, les refus, le tour en cours, la consigne initiale et le système restent
-  intacts. Une édition invalide conserve l'historique précédent, signale le rejet dans le résultat et republie
-  un fichier valide pour le tour suivant. Au-delà de 16 Mio, le fichier contient `null`.
-- `--trace` écrit la requête API masquée sous forme d'une ligne `request_trace` par tour. Pour la
-  reconstruire, conserver les `keep` premiers messages de la requête précédente, ajouter `append` et
-  placer le tout dans `frame.messages`. Avec Claude Code, `sdk_tool_result` contient le résultat d'outil
-  masqué envoyé à la CLI, qui gère elle-même ses requêtes au modèle et la persistance de la session.
-- `--cache-history` (API, cache actif) place un point de cache sur les trois derniers messages utilisateurs
-  éligibles, résultats d'outils compris, en plus du système. Le cache garde la durée fixée par `--cache-ttl`.
-- `--no-python-rule` retire la consigne Python sur les entiers de plus de 4 300 chiffres du prompt système.
-  Le benchmark peut ainsi isoler l'effet de cette seule règle.
+- `--meter` adds to one bash result per request the last measured input tokens (cache included),
+  the share of the prompt read back from the cache, the four cumulative counters and the elapsed time. The dollar estimate applies the
+  benchmark's fixed price to the observed requests. A model without a price gives an unknown cost. The `summary.meter` field
+  also gives the context window and the cost of Claude Code's last result when those data are available.
+- By default (PRD 07), a masked copy of truncated outputs is kept in the run's temporary folder,
+  up to 64 MiB in total; `--no-keep-outputs` removes it. The result gives the path of the copy when it is reachable. Bash can read it
+  under `/run/lh/outputs` with bwrap (read only) and change it with Docker or under `--backend api --sandbox none`.
+  The capture keeps up to 2 MiB of raw bytes (head and tail). The copy states the bytes lost
+  and flags an interrupted capture. In Docker, the masked bytes go through stdin to a folder
+  under `/tmp` created in the container. Cleanup targets the identified copies and removes the folder
+  when it is empty. On a forced stop, the folder or the partial copy can remain until the
+  container is removed.
+- `--editable-context` (API and bwrap) exposes the exchanges already finished in `/run/lh/context.json`.
+  Writing to the same file removes a complete successful pair or summarizes the text of a successful
+  result. Identifiers, errors, refusals, the current turn, the initial task and the system stay
+  intact. An invalid edit keeps the previous history, reports the rejection in the result and publishes
+  a valid file again for the next turn. Beyond 16 MiB, the file holds `null`.
+- `--trace` writes the masked API request as one `request_trace` line per turn. To
+  rebuild it, keep the first `keep` messages of the previous request, add `append` and
+  put the whole in `frame.messages`. With Claude Code, `sdk_tool_result` holds the masked tool result
+  sent to the CLI, which handles its own requests to the model and the persistence of the session.
+- `--cache-history` (API, cache on) puts a cache point on the last three eligible user messages,
+  tool results included, besides the system. The cache keeps the lifetime set by `--cache-ttl`.
+- `--no-python-rule` removes the Python instruction on integers of more than 4,300 digits from the system prompt.
+  The benchmark can then isolate the effect of that rule alone.
 
-Préfixe stable (PRD 06) : le prompt système (consignes, `AGENTS.md`, index des skills avec des chemins
-relatifs au workdir) ne contient aucune donnée propre à l'exécution ; le chemin du workdir ouvre le premier
-message utilisateur (`Working directory: <chemin>`, puis la consigne). Deux exécutions sur deux workdirs de même
-contenu partagent ainsi le cache dès le premier tour. Backend api : `cache_control` porte `"ttl": "1h"` seulement
-avec `--cache-ttl 1h`, et une ligne `start` (`backend`, `model`, `cache_ttl`) ouvre le journal.
+Stable prefix (PRD 06): the system prompt (instructions, `AGENTS.md`, skills index with paths
+relative to the workdir) holds no data specific to the run; the workdir path opens the first
+user message (`Working directory: <path>`, then the task). Two runs on two workdirs with the same
+content therefore share the cache from the first turn. Api backend: `cache_control` carries `"ttl": "1h"` only
+with `--cache-ttl 1h`, and a `start` line (`backend`, `model`, `cache_ttl`) opens the journal.
 
 ### Backends (PRD 05)
 
-Un trait `Backend` (`src/agent.rs`) sépare ce qui dépend du fournisseur de ce qui est commun : exécution de `bash`
-(sandbox, proxy, troncature, limites), contexte, journal, masquage des secrets.
+A `Backend` trait (`src/agent.rs`) separates what depends on the provider from what is shared: running `bash`
+(sandbox, proxy, truncation, limits), context, journal, secret masking.
 
-- `claude` (défaut, `src/claude.rs`) : leanharness lance `claude` (`$LEANHARNESS_CLAUDE`, sinon celui du `PATH`,
-  rendu absolu depuis le dossier courant de leanharness : `claude` démarre dans le workdir, où un chemin relatif
-  désignerait un autre programme, qui recevrait le jeton) sur l'hôte, en stream-json dans les deux sens, sans aucun outil natif (`--tools ""`), sans réglages, plugins, hooks,
-  skills ni commandes de Claude Code (`--setting-sources= --safe-mode --disable-slash-commands --strict-mcp-config`),
-  avec le prompt système de leanharness (`--system-prompt-file`, un fichier du dossier privé de l'exécution : un
-  `AGENTS.md` de plus de 128 Kio ne tiendrait pas dans un argument). Jamais `--bare`, qui interdit l'OAuth. Le modèle voit un
-  seul outil, `bash` (`mcp__lean__bash`), servi par leanharness comme serveur MCP de type `sdk` sur le même stdio :
-  chaque `tools/call` passe par le même `bash` que l'autre backend. Fermé par défaut : si `system/init` liste un autre
-  outil, la session s'arrête avant tout appel (code 1, arrêt `tool_check`), et un succès sans `system/init` est aussi
-  `tool_check` ; toute autre permission est refusée
-  (ligne `denied`), toute autre requête de contrôle aussi (ligne `refused`). `--max-tool-calls` compte les
-  `tools/call` (l'appel en trop n'est pas exécuté) et `--max-turns` les requêtes au modèle : il est passé à `claude`,
-  qui s'arrête avant la requête de trop (code 3), et leanharness interrompt aussi le tour s'il voit plus de requêtes
-  (identifiants de message distincts) que la limite ; `--max-turns 0` ne lance pas `claude`. `--max-tokens` devient
-  `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `--no-cache` `DISABLE_PROMPT_CACHING=1`, `--cache-ttl` `CLAUDE_CODE_PROMPT_CACHE_TTL` (toujours posé,
-défaut `5m`), `--effort` `claude --effort`. Authentification : le login de l'hôte, ou
-  le jeton de `claude setup-token` dans `CLAUDE_CODE_OAUTH_TOKEN`, passé à `claude` seulement (jamais en argv ni au
-  journal, masqué partout). L'environnement de `claude` est vidé puis limité à `PATH HOME LANG TERM TMPDIR`,
-  `DISABLE_AUTOUPDATER=1`, `CLAUDE_CODE_PROMPT_CACHE_TTL` et `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` (pas de bascule sur un autre modèle après un
-  refus : l'exécution reste sur `--model`, comme le moteur Claude de termorcharness par défaut ; sauf avec
-  `--refusal-fallback`, qui pose `CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL=1` à sa place) : aucune variable
-  `CLAUDE*` ou `ANTHROPIC*` héritée. `--sandbox none` est refusé avec ce
-  backend (bash lirait `~/.claude`). Si `claude` ne démarre pas, ou ne progresse plus pendant 120 s avant
-  `system/init` puis 30 min entre deux messages (un `keep_alive` n'est pas un progrès ; le délai repart après
-  chaque commande bash), la session s'arrête sur `claude_error` (ligne `error` avec la phase, puis `summary`).
-  Les écritures vers `claude` passent par un fil à part : un `claude` qui ne lit plus son entrée ne bloque pas ce
-  délai. Un `result` en erreur est `claude_error` seulement
-  sur un signe d'une panne du login, du compte, du réseau ou du service (`error` d'un message assistant parmi
-  `authentication_failed`, `billing_error`, `rate_limit`, `overloaded`, `server_error` ; `api_error_status` 401,
-  403, 429 ou 5xx ; texte `API Error: 5..`, `Connection error`, `/login`) ; sinon c'est un échec du modèle
-  (`model_error`, une limite de sortie dépassée par exemple), code 1. La ligne d'une requête est écrite dès son
-  `message_start` (`--include-partial-messages` : entrée et cache connus avant le premier bloc, un essai tué
-  ensuite garde la requête facturée), puis réécrite (`assistant`, `message_delta`), avec le même `message_id`, à
-  chaque trame qui change son usage, avant chacune de ses commandes si son texte a changé, et à sa fin : la
-  dernière ligne d'un `message_id` fait foi, et les totaux la comptent une fois.
-- `api` (secours, feature cargo `api` : `cargo build --features api`) : `POST /v1/messages` avec
-  `ANTHROPIC_API_KEY` (`x-api-key`). Le client ne suit aucune redirection et n'accepte une base `http://` que vers la
-  boucle locale.
+- `claude` (default, `src/claude.rs`): leanharness starts `claude` (`$LEANHARNESS_CLAUDE`, else the one on the `PATH`,
+  made absolute from leanharness's current folder: `claude` starts in the workdir, where a relative path
+  would name another program, which would receive the token) on the host, in stream-json both ways, without any native tool (`--tools ""`), without settings, plugins, hooks,
+  skills or Claude Code commands (`--setting-sources= --safe-mode --disable-slash-commands --strict-mcp-config`),
+  with leanharness's system prompt (`--system-prompt-file`, a file in the run's private folder: an
+  `AGENTS.md` over 128 KiB would not fit in an argument). Never `--bare`, which forbids OAuth. The model sees one
+  tool, `bash` (`mcp__lean__bash`), served by leanharness as an MCP server of type `sdk` on the same stdio:
+  each `tools/call` goes through the same `bash` as the other backend. Closed by default: if `system/init` lists another
+  tool, the session stops before any call (code 1, stop `tool_check`), and a success without `system/init` is also
+  `tool_check`; any other permission is refused
+  (`denied` line), and any other control request too (`refused` line). `--max-tool-calls` counts the
+  `tools/call` (the call over the limit is not run) and `--max-turns` the requests to the model: it is passed to `claude`,
+  which stops before the request over the limit (code 3), and leanharness also interrupts the turn if it sees more requests
+  (distinct message identifiers) than the limit; `--max-turns 0` does not start `claude`. `--max-tokens` becomes
+  `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `--no-cache` `DISABLE_PROMPT_CACHING=1`, `--cache-ttl` `CLAUDE_CODE_PROMPT_CACHE_TTL` (always set,
+  default `5m`), `--effort` `claude --effort`. Authentication: the host's login, or
+  the token of `claude setup-token` in `CLAUDE_CODE_OAUTH_TOKEN`, passed to `claude` only (never in argv nor in the
+  journal, masked everywhere). The environment of `claude` is emptied, then limited to `PATH HOME LANG TERM TMPDIR`,
+  `DISABLE_AUTOUPDATER=1`, `CLAUDE_CODE_PROMPT_CACHE_TTL` and `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` (no fallback to another model after a
+  refusal: the run stays on `--model`, like termorcharness's Claude engine by default; except with
+  `--refusal-fallback`, which sets `CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL=1` instead): no inherited
+  `CLAUDE*` or `ANTHROPIC*` variable. `--sandbox none` is refused with this
+  backend (bash would read `~/.claude`). If `claude` does not start, or makes no progress for 120 s before
+  `system/init` then 30 min between two messages (a `keep_alive` is not progress; the delay restarts after
+  each bash command), the session stops on `claude_error` (an `error` line with the phase, then `summary`).
+  Writes to `claude` go through a separate thread: a `claude` that no longer reads its input does not block this
+  delay. A `result` in error is `claude_error` only
+  on a sign of a failure of the login, the account, the network or the service (`error` of an assistant message among
+  `authentication_failed`, `billing_error`, `rate_limit`, `overloaded`, `server_error`; `api_error_status` 401,
+  403, 429 or 5xx; text `API Error: 5..`, `Connection error`, `/login`); otherwise it is a model failure
+  (`model_error`, an exceeded output limit for example), code 1. The line of a request is written as soon as its
+  `message_start` arrives (`--include-partial-messages`: input and cache known before the first block, an attempt killed
+  afterwards keeps the billed request), then rewritten (`assistant`, `message_delta`), with the same `message_id`, at
+  each frame that changes its usage, before each of its commands if its text changed, and at its end: the
+  last line of a `message_id` is authoritative, and the totals count it once.
+- `api` (fallback, cargo feature `api`: `cargo build -p leanharness --features api`): `POST /v1/messages` with
+  `ANTHROPIC_API_KEY` (`x-api-key`). The client follows no redirect and accepts an `http://` base only toward the
+  local loopback.
 
-Codex n'est pas implémenté (PRD 06 si le banc le justifie).
+Codex is not implemented (PRD 06 if the bench justifies it).
 
-`--sandbox docker:[<utilisateur>@]<conteneur>` (banc) : chaque commande devient
-`docker exec -i -e LEANHARNESS_EXEC=1 [-u <utilisateur>] -w <workdir> <conteneur> timeout -s KILL <s> bash -c <commande>` ;
-une commande du modèle y passe par l'enveloppe d'arrière-plan décrite plus bas (son log est dans le conteneur) ;
-`--workdir` est un chemin du conteneur, tout comme `--skills-dir` (un chemin relatif part du workdir du conteneur),
-et `AGENTS.md` et l'index des skills y sont lus par le même exécuteur.
-Le conteneur ne reçoit que les commandes et le marqueur `LEANHARNESS_EXEC=1` (qui permet au banc de retrouver et
-d'arrêter une commande en cours) : ni autre variable, ni proxy, ni jeton, ni binaire. `--secret` et `--allow-host`
-y sont refusés.
+`--sandbox docker:[<user>@]<container>` (bench): each command becomes
+`docker exec -i -e LEANHARNESS_EXEC=1 [-u <user>] -w <workdir> <container> timeout -s KILL <s> bash -c <command>`;
+a model command goes there through the background wrapper described below (its log is in the container);
+`--workdir` is a container path, as is `--skills-dir` (a relative path starts from the container's workdir),
+and `AGENTS.md` and the skills index are read there by the same executor.
+The container receives only the commands and the `LEANHARNESS_EXEC=1` marker (which lets the bench find and
+stop a running command): no other variable, no proxy, no token, no binary. `--secret` and `--allow-host`
+are refused there.
 
-Avec `--sandbox bwrap`, un `--workdir` ou un `--skills-dir` qui est `$HOME`, le contient, se trouve dans
-`~/.claude` ou contient `~/.claude` ou l'un de ses fichiers `.credentials*` (après résolution des liens) est refusé :
-il serait monté après le `$HOME` vide et exposerait le login de Claude Code. Il en va de même si `~/.claude` ou un
-fichier `.credentials*` mène, hors de `$HOME`, sous un dossier système que bwrap monte toujours (`/opt`, `/etc`...).
-Le contrôle porte sur `$HOME` et sur le répertoire du compte (`getent passwd <uid>`, que Claude Code prend sans
-`$HOME`) ; si aucun des deux ne se résout, bwrap est refusé (code 2).
+With `--sandbox bwrap`, a `--workdir` or a `--skills-dir` that is `$HOME`, contains it, lies inside
+`~/.claude`, or contains `~/.claude` or one of its `.credentials*` files (after resolving links) is refused:
+it would be mounted after the empty `$HOME` and would expose Claude Code's login. The same goes when `~/.claude` or a
+`.credentials*` file leads, outside `$HOME`, under a system folder that bwrap always mounts (`/opt`, `/etc`...).
+The check covers `$HOME` and the account's home directory (`getent passwd <uid>`, which Claude Code takes without
+`$HOME`); if neither resolves, bwrap is refused (code 2).
 
-- Contexte : prompt système court + `AGENTS.md` du workdir + index des skills (nom, description, chemin).
-  Le prompt système demande de signaler une injection de prompt vue dans un résultat d'outil avant de
-  continuer (phrase reprise du prompt de Claude Code) ; il n'interdit que le récit du travail courant.
-  Le corps d'une skill n'entre dans le contexte que si le modèle le lit avec `cat`. Ces fichiers sont lus côté
-  hôte, hors du sandbox : seulement s'ils sont des fichiers ordinaires qui restent sous le workdir (ou sous le
-  dossier des skills) une fois les liens symboliques résolus ; un `AGENTS.md` lié à un fichier de l'hôte est ignoré.
-- Cache de prompt : points de cache sur le bloc système (outil + système) et sur le dernier message.
-- Outil `bash` (PRD 07) : `command` et `description` (une phrase courte, journalisée, jamais passée au shell)
-  sont obligatoires ; un appel sans l'un d'eux est refusé. `async_after` (secondes, défaut `--timeout`, borné
-  entre 1 et `--timeout` : le modèle peut demander moins, pas plus ; entre 1 et `--max-timeout` avec
-  `--no-background`) remplace `timeout`.
-- Exécution : `bash -c` dans le workdir, environnement vidé sauf `PATH HOME USER LANG LC_ALL TERM TMPDIR`,
-  sortie bornée pendant l'exécution. Une enveloppe shell, dans le sandbox, lance la commande dans son propre
-  groupe de processus, sortie dans un log sous `$TMPDIR/lh-bg-<uid>/` :
-  - finie avant `async_after` : son log est rendu puis effacé, le résultat est celui d'une commande directe
-    (sortie, code de sortie) ;
-  - encore active : elle continue en arrière-plan et l'appel rend la sortie reçue jusque-là, puis
-    ``[still running after 120s, in the background: pid <pid>, log <log>. Read it with `tail <log>`, stop it with `kill -- -<pid>`]`` ;
-    à sa fin, le log se termine par `[exit code: <n>]` ;
-  - son groupe est tué `--max-timeout` secondes après le lancement, et son log finit alors par
-    `[killed after 600s: --max-timeout reached]` ;
-  - un log est borné à la moitié du quota restant de l'exécution (64 Mio, partagé avec les copies de sortie),
-    réservée si la commande passe en arrière-plan : au-delà, les écritures échouent et le log finit par
-    `[log cut at <n> bytes]`. Une sortie directe plus longue que cette borne est coupée de même ;
-  - les groupes laissés par une commande (arrière-plan, ou `serveur &` d'une commande finie) sont tués à la fin
-    de la tâche et au Stop, et leurs logs effacés à la fin de la tâche (`none` et Docker par un `kill` dans le
-    sandbox ; bwrap avec la session).
-  Avec `--no-background`, le groupe de processus est tué au délai et le modèle le lit après la sortie tronquée,
-  avec le maximum qu'il peut demander (``[timed out after 120s: rerun with a larger `async_after`, up to 600s]``).
-- Sandbox (PRD 02, `--sandbox bwrap`, défaut) : une session bubblewrap par exécution, avec de nouveaux
-  namespaces user, mount, pid, net, ipc et uts. La racine est un tmpfs vide : seuls `/usr /bin /sbin /lib*
-  /etc /opt` viennent de l'hôte, en lecture seule (pas de `/home`, `/srv`, `/var` ni `/mnt`). Les sockets Unix de
-  l'hôte trouvés sous ces montages, sous le workdir et sous le dossier des skills à la création du sandbox sont
-  recouverts par `/dev/null`. Avant chaque commande, un socket lié ensuite par l'hôte (son namespace réseau, lu
-  dans `/proc/self/net/unix`) sous le workdir ou les skills relance la session, qui le recouvre (les processus en
-  arrière-plan sont perdus) ; un socket créé par le sandbox reste utilisable. Non couvert : un socket lié ensuite
-  sous un dossier système, depuis un autre namespace réseau (un conteneur), par un chemin relatif, contenant une
-  espace ou passant par un lien symbolique ; et entre son apparition et la commande suivante, il reste joignable ;
-  `/tmp` et `$HOME` sont des tmpfs vides (`TMPDIR=/tmp`) ; seul le workdir est monté en écriture (et le dossier
-  des skills en lecture, s'il est ailleurs). Un workdir égal à `$HOME` est refusé en mode bwrap. **Limite** : un
-  outil installé hors de ces dossiers (`~/.cargo/bin`, `/snap/bin`, `/nix/store`) est introuvable dans le sandbox ;
-  l'installer dans le workdir ou sous `/usr` / `/opt`. Le binaire tourne dans le sandbox comme `sandbox-init` : il exécute les commandes
-  une à une et relaie le port `127.0.0.1` du sandbox vers le socket Unix du proxy (`http_proxy`, `https_proxy`,
-  avec un identifiant aléatoire par exécution que le proxy exige). Aucune autre sortie réseau. `bwrap` doit être
-  installé et les user namespaces autorisés : le harness le vérifie avant le premier appel à l'API et s'arrête
-  sinon (code 1). Si une commande ne reçoit pas de réponse dans son `async_after` plus 35 s (30 s avec `--no-background`), la session est tuée et la
-  suivante en démarre une nouvelle (les processus en arrière-plan sont perdus). `--sandbox none` exécute bash sur l'hôte, avec le même proxy et les mêmes jetons, mais **sans
-  isolation** (pour un harness déjà dans le conteneur de la tâche) : bash tourne sous le même utilisateur et peut
-  lire l'environnement du processus qui a lancé le harness, il ne faut donc pas y exporter de secret.
-- Secrets (PRD 02) : `--secret GH_TOKEN=api.github.com` lit la valeur dans `$GH_TOKEN`. Au démarrage, le harness se
-  relance sans la clé API ni les secrets dans son environnement (valeurs passées par un pipe, via un court
-  processus relais qui évite tout blocage quelle que soit leur taille). Dans le sandbox,
-  `GH_TOKEN=LEAN_SECRET_GH_TOKEN`. Le proxy de sortie (côté hôte) remplace ce jeton par la vraie valeur uniquement
-  dans les en-têtes d'identification (`Authorization` et ceux dont le nom contient `key`, `token` ou `secret` ;
-  jamais l'URL, le corps ni les autres en-têtes, qu'une API pourrait stocker puis renvoyer sous un autre encodage)
-  d'une requête `http://` vers un hôte déclaré pour ce secret. Il l'envoie en HTTPS (HTTP seulement vers une
-  adresse de boucle locale), puis remet le jeton à la place de la valeur dans la réponse ; une réponse compressée
-  autrement qu'en gzip est refusée (502), de même qu'une réponse qui contient une valeur sous une autre forme
-  (casse, inversée, hex, base64, échappements URL ou JSON : `\/`, `\u` pour `<>&` ou pour le non-ASCII) : la requête est partie, le journal la note `allowed`
-  puis `withheld`, et le sandbox ne reçoit qu'un 502. Une valeur de secret doit faire au moins 8 octets (sinon
-  arrêt au démarrage, code 2) : plus courte, ses formes encodées se confondraient avec du texte ordinaire. Une copie
-  partielle de la valeur (quelques caractères) ou une autre transformation n'est pas détectée. Un corps plus court
-  que son `Content-Length` est refusé (400) sans être transmis ; `Expect: 100-continue` reçoit `100 Continue` une
-  fois les en-têtes acceptés. Le proxy traite au plus 64 connexions à la fois (503 au-delà, tunnels ouverts
-  compris) et compte au plus 512 Mio de corps reçus pour toutes les connexions (503 ou 502 au-delà) ; les copies
-  faites pour remettre les jetons peuvent doubler ou tripler ce pic.
-  Vers une adresse de boucle locale, le proxy et le client API ignorent `HTTP_PROXY`, `ALL_PROXY`, etc. : ce
-  trafic en clair ne passe jamais par un proxy externe. Deux noms de secrets dont l'un préfixe l'autre sont refusés. Le modèle appelle donc
-  `http://api.github.com/...` ; le prompt système le lui indique. Un tunnel HTTPS (`CONNECT`) ne peut pas porter de
-  secret : il n'est permis que vers un hôte `--allow-host`. Tout le reste est refusé (403), comme un jeton envoyé
-  vers un hôte non déclaré pour lui. La clé API reste côté hôte : la boucle appelle l'API, jamais le sandbox. Les
-  valeurs sont aussi masquées (`[REDACTED]`) dans les sorties et le journal, en défense en profondeur.
-- Journal JSONL : une ligne `assistant` par requête au modèle (tokens entrée, sortie, cache lu et écrit, durée, raison
-  d'arrêt ; avec `claude`, l'usage de `message.usage` dédoublonné par `message.id`, maximum champ par champ, une
-  ligne de plus par `message_id` quand il grandit après la première, la dernière faisant foi, plus
-  `cache_write_5m_tokens` / `cache_write_1h_tokens` quand Claude Code les donne). Avec `claude`, une ligne `start`
-  (backend, version de Claude Code, modèle, type d'identité `apiKeySource`, outils de `system/init`, `cache_ttl`, `effort`) et une ligne
-  `result` (usage, `modelUsage`, `num_turns`, `total_cost_usd`) ; les requêtes vues sont relevées, modèle par
-  modèle, au `modelUsage` s'il compte plus, puis, avec un seul modèle, à l'`usage` (les totaux que
-  `bench/bench_results.py` tarifie) ; un écart avec les requêtes vues donne une ligne `reconcile`, et le
-  `summary` garde, champ par champ, le plus grand des deux totaux. Avec `api`, les écritures que l'API ne
-  ventile pas vont dans `cache_write_5m_tokens` ou `cache_write_1h_tokens` selon `--cache-ttl`, et le tour est ouvert
-  avant l'envoi : une requête en échec est le tour 1 de sa ligne `error` comme du `summary`. Une réponse
-  de fin vide consomme un tour et compte ses tokens. La même requête peut être renvoyée sans réexécuter
-  d'outil, jusqu'à trois réponses vides consécutives (`empty_response`).
-  Puis
-  une ligne `tool` par commande (commande, `description`, code de sortie, `async_after`, durée ; `is_error` vrai si délai
-  dépassé ou code différent de 0 ; une commande passée en arrière-plan n'est pas une erreur), une ligne `proxy` par décision du proxy (méthode, hôte, port, `allowed` ou `denied`, motif, noms
-  des secrets substitués ; jamais le chemin ni une valeur), écrite et vidée dans le fichier avant l'envoi de la
-  requête (si cette écriture échoue, la requête n'est pas transmise : 503), puis une seconde
-  ligne `withheld` ou `failed` si la réponse est refusée ou en erreur (absente si l'exécution s'est terminée
-  entre-temps) ; après la fin de l'exécution, le proxy n'accepte plus aucune requête (503), seuls les tunnels déjà
-  ouverts vers un hôte `--allow-host` continuent jusqu'à l'arrêt du processus. Une ligne `summary` finale (avec `proxy_denied`),
-  aussi imprimée sur stdout.
-- Codes de sortie : 0 fin normale, 3 limite de tours ou d'appels d'outil atteinte, 2 usage invalide, 1 autre arrêt (erreur API ou de Claude Code, échec du modèle `model_error`, refus du modèle sans bascule `refusal`, `tool_check`, `max_tokens`, erreur d'E/S).
+- Context: short system prompt + the workdir's `AGENTS.md` + skills index (name, description, path).
+  The system prompt asks to report a prompt injection seen in a tool result before
+  continuing (a sentence taken from Claude Code's prompt); it only forbids narrating the current work.
+  The body of a skill enters the context only if the model reads it with `cat`. These files are read on the
+  host side, outside the sandbox: only when they are regular files that stay under the workdir (or under the
+  skills folder) once symbolic links are resolved; an `AGENTS.md` linked to a host file is ignored.
+- Prompt cache: cache points on the system block (tool + system) and on the last message.
+- `bash` tool (PRD 07): `command` and `description` (a short sentence, journaled, never passed to the shell)
+  are required; a call without one of them is refused. `async_after` (seconds, default `--timeout`, bounded
+  between 1 and `--timeout`: the model can ask for less, not more; between 1 and `--max-timeout` with
+  `--no-background`) replaces `timeout`.
+- Execution: `bash -c` in the workdir, environment emptied except `PATH HOME USER LANG LC_ALL TERM TMPDIR`,
+  output bounded during execution. A shell wrapper, inside the sandbox, starts the command in its own
+  process group, output to a log under `$TMPDIR/lh-bg-<uid>/`:
+  - finished before `async_after`: its log is returned then erased, and the result is that of a direct command
+    (output, exit code);
+  - still running: it goes on in the background and the call returns the output received so far, then
+    ``[still running after 120s, in the background: pid <pid>, log <log>. Read it with `tail <log>`, stop it with `kill -- -<pid>`]``;
+    at its end, the log ends with `[exit code: <n>]`;
+  - its group is killed `--max-timeout` seconds after the start, and its log then ends with
+    `[killed after 600s: --max-timeout reached]`;
+  - a log is bounded to half of the run's remaining quota (64 MiB, shared with the output copies),
+    reserved if the command moves to the background: beyond it, writes fail and the log ends with
+    `[log cut at <n> bytes]`. A direct output longer than this bound is cut the same way;
+  - the groups left by a command (background, or `server &` of a finished command) are killed at the end
+    of the task and at the Stop, and their logs erased at the end of the task (`none` and Docker through a `kill` in the
+    sandbox; bwrap with the session).
+  With `--no-background`, the process group is killed at the delay and the model reads it after the truncated output,
+  with the maximum it can ask for (``[timed out after 120s: rerun with a larger `async_after`, up to 600s]``).
+- Sandbox (PRD 02, `--sandbox bwrap`, default): one bubblewrap session per run, with new
+  user, mount, pid, net, ipc and uts namespaces. The root is an empty tmpfs: only `/usr /bin /sbin /lib*
+  /etc /opt` come from the host, read only (no `/home`, `/srv`, `/var` or `/mnt`). The host's Unix sockets
+  found under these mounts, under the workdir and under the skills folder when the sandbox is created are
+  covered with `/dev/null`. Before each command, a socket bound later by the host (its network namespace, read
+  in `/proc/self/net/unix`) under the workdir or the skills restarts the session, which covers it (background
+  processes are lost); a socket created by the sandbox stays usable. Not covered: a socket bound later
+  under a system folder, from another network namespace (a container), through a relative path, holding a
+  space or going through a symbolic link; and between its appearance and the next command, it stays reachable.
+  `/tmp` and `$HOME` are empty tmpfs (`TMPDIR=/tmp`); only the workdir is mounted writable (and the skills
+  folder read only, when it lies elsewhere). A workdir equal to `$HOME` is refused in bwrap mode. **Limit**: a
+  tool installed outside these folders (`~/.cargo/bin`, `/snap/bin`, `/nix/store`) cannot be found in the sandbox;
+  install it in the workdir or under `/usr` / `/opt`. The binary runs inside the sandbox as `sandbox-init`: it runs the commands
+  one by one and relays the sandbox's `127.0.0.1` port to the proxy's Unix socket (`http_proxy`, `https_proxy`,
+  with a random identifier per run that the proxy requires). No other network egress. `bwrap` must be
+  installed and user namespaces allowed: the harness checks it before the first API call and stops
+  otherwise (code 1). If a command gets no answer within its `async_after` plus 35 s (30 s with `--no-background`), the session is killed and the
+  next one starts a new session (background processes are lost). `--sandbox none` runs bash on the host, with the same proxy and the same tokens, but **without
+  isolation** (for a harness already inside the task's container): bash runs as the same user and can
+  read the environment of the process that started the harness, so no secret must be exported there.
+- Secrets (PRD 02): `--secret GH_TOKEN=api.github.com` reads the value from `$GH_TOKEN`. At startup, the harness
+  restarts itself without the API key or the secrets in its environment (values passed through a pipe, via a short
+  relay process that avoids any blocking whatever their size). Inside the sandbox,
+  `GH_TOKEN=LEAN_SECRET_GH_TOKEN`. The egress proxy (host side) replaces this token with the real value only
+  in identification headers (`Authorization` and those whose name contains `key`, `token` or `secret`;
+  never the URL, the body or other headers, which an API could store then send back under another encoding)
+  of an `http://` request toward a host declared for that secret. It sends it over HTTPS (HTTP only toward a
+  local loopback address), then puts the token back in place of the value in the response; a response compressed
+  other than with gzip is refused (502), as is a response that holds a value in another form
+  (case, reversed, hex, base64, URL or JSON escapes: `\/`, `\u` for `<>&` or for non-ASCII): the request went out, the journal records it `allowed`
+  then `withheld`, and the sandbox receives only a 502. A secret value must be at least 8 bytes long (otherwise
+  stop at startup, code 2): shorter, its encoded forms would blend with ordinary text. A partial
+  copy of the value (a few characters) or another transformation is not detected. A body shorter
+  than its `Content-Length` is refused (400) without being forwarded; `Expect: 100-continue` receives `100 Continue` once
+  the headers are accepted. The proxy handles at most 64 connections at once (503 beyond, open tunnels
+  included) and counts at most 512 MiB of bodies received across all connections (503 or 502 beyond); the copies
+  made to put the tokens back can double or triple this peak.
+  Toward a local loopback address, the proxy and the API client ignore `HTTP_PROXY`, `ALL_PROXY`, etc.: this
+  cleartext traffic never goes through an external proxy. Two secret names where one is a prefix of the other are refused. The model therefore calls
+  `http://api.github.com/...`; the system prompt tells it so. An HTTPS tunnel (`CONNECT`) cannot carry a
+  secret: it is allowed only toward an `--allow-host` host. Everything else is refused (403), like a token sent
+  toward a host not declared for it. The API key stays on the host side: the loop calls the API, never the sandbox. The
+  values are also masked (`[REDACTED]`) in outputs and in the journal, as defense in depth.
+- JSONL journal: one `assistant` line per request to the model (input, output, cache read and written tokens, duration, stop
+  reason; with `claude`, the usage of `message.usage` deduplicated by `message.id`, maximum field by field, one more
+  line per `message_id` when it grows after the first, the last being authoritative, plus
+  `cache_write_5m_tokens` / `cache_write_1h_tokens` when Claude Code gives them). With `claude`, a `start` line
+  (backend, Claude Code version, model, identity type `apiKeySource`, tools of `system/init`, `cache_ttl`, `effort`) and a
+  `result` line (usage, `modelUsage`, `num_turns`, `total_cost_usd`); the requests seen are raised, model by
+  model, to `modelUsage` when it counts more, then, with a single model, to `usage` (the totals that
+  `bench/bench_results.py` prices); a gap with the requests seen gives a `reconcile` line, and the
+  `summary` keeps, field by field, the larger of the two totals. With `api`, the writes the API does not
+  break down go to `cache_write_5m_tokens` or `cache_write_1h_tokens` depending on `--cache-ttl`, and the turn is opened
+  before sending: a failed request is turn 1 of its `error` line as of the `summary`. An empty
+  final answer uses a turn and counts its tokens. The same request can be sent again without running a
+  tool again, up to three empty answers in a row (`empty_response`).
+  Then
+  one `tool` line per command (command, `description`, exit code, `async_after`, duration; `is_error` true if the delay
+  was exceeded or the code differs from 0; a command moved to the background is not an error), one `proxy` line per proxy decision (method, host, port, `allowed` or `denied`, reason, names
+  of the substituted secrets; never the path nor a value), written and flushed to the file before the request
+  is sent (if that write fails, the request is not forwarded: 503), then a second
+  `withheld` or `failed` line if the response is refused or in error (absent if the run ended
+  in between); after the end of the run, the proxy accepts no more requests (503), only tunnels already
+  open toward an `--allow-host` host go on until the process stops. A final `summary` line (with `proxy_denied`),
+  also printed on stdout.
+- Exit codes: 0 normal end, 3 turn or tool call limit reached, 2 invalid usage, 1 any other stop (API or Claude Code error, model failure `model_error`, model refusal without fallback `refusal`, `tool_check`, `max_tokens`, I/O error).
 
-Vérifications :
-
-```sh
-cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
-cargo clippy --all-targets --features api -- -D warnings && cargo test --features api
-```
-
-Les tests n'appellent jamais de vrai modèle : le backend `claude` est testé contre `tests/fake_claude.py`, un faux
-`claude -p` qui rejoue du stream-json (`tests/claude.rs`), le backend `api` contre un serveur HTTP local qui imite
-l'API (`tests/e2e.rs`, avec `--features api`). Les tests exigent `bwrap` et les user namespaces, comme le mode par
-défaut. Budget du cœur (AGENTS.md, décision 1 du PRD 07) : la boucle, l'outil bash et le chargement du contexte,
-soit `src/agent.rs`, `src/bash.rs` et `src/context.rs`, tests compris, au plus 1 500 lignes. Hors budget :
-`src/main.rs` (options), `src/sandbox.rs`, `src/proxy.rs`, `src/claude.rs`, `src/api.rs` et `src/media.rs`.
+Checks (from the workspace root):
 
 ```sh
-wc -l src/agent.rs src/bash.rs src/context.rs
+cargo fmt --all --check && cargo clippy -p leanharness --all-targets -- -D warnings && cargo test -p leanharness
+cargo clippy -p leanharness --all-targets --features api -- -D warnings && cargo test -p leanharness --features api
 ```
 
-Banc de comparaison avec termorcharness sur Terminal-Bench (PRD 04, PRD 05) : [`bench/README.md`](bench/README.md).
+The tests never call a real model: the `claude` backend is tested against `tests/fake_claude.py`, a fake
+`claude -p` that replays stream-json (`tests/claude.rs`), and the `api` backend against a local HTTP server that imitates
+the API (`tests/e2e.rs`, with `--features api`). The tests require `bwrap` and user namespaces, like the default
+mode. Core budget (AGENTS.md, decision 1 of PRD 07): the loop, the bash tool and context loading,
+that is `src/agent.rs`, `src/bash.rs` and `src/context.rs`, tests included, at most 1,500 lines. Out of budget:
+`src/main.rs` (options), `src/sandbox.rs`, `src/proxy.rs`, `src/claude.rs`, `src/api.rs` and `src/media.rs`.
 
-Les PRD sont dans `docs/prd/`.
-Ordre : 00 → 01 → 02 → 04 (benchmark) → 05 (backend par abonnement) ; 03 (déclencheurs) est optionnel pour la comparaison.
+```sh
+wc -l bash/src/agent.rs bash/src/bash.rs bash/src/context.rs
+```
+
+Comparison bench with termorcharness on Terminal-Bench (PRD 04, PRD 05): [`bench/README.md`](bench/README.md).
+
+The PRDs are in `docs/prd/`.
+Order: 00, 01, 02, 04 (benchmark), 05 (subscription backend); 03 (triggers) is optional for the comparison.

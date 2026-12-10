@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Rejoue les checks d'un case.json de termorcharness sans leur harnais.
+"""Replays the checks of a termorcharness case.json without their harness.
 
 usage: tcverify.py CASE_DIR WORKDIR
-CASE_DIR contient case.json, oracle.py et repo/ (état initial). Types de checks pris en charge :
-`cell` (code Python dont la dernière expression doit être vraie, `{case}` remplacé par CASE_DIR, cwd = WORKDIR),
-`unchanged` (fichier identique à repo/), `onlyChanged` (seuls ces fichiers diffèrent de repo/ ; __pycache__ et
-.pyc ignorés). Affiche l'étiquette du premier check en échec, sinon PASS en dernière ligne.
+CASE_DIR holds case.json, oracle.py and repo/ (initial state). Supported check types:
+`cell` (Python code whose last expression must be true, `{case}` replaced by CASE_DIR, cwd = WORKDIR),
+`unchanged` (file identical to repo/), `onlyChanged` (only these files differ from repo/; __pycache__ and
+.pyc ignored). Prints the label of the first failing check, otherwise PASS on the last line.
 """
 import ast, json, os, subprocess, sys
 

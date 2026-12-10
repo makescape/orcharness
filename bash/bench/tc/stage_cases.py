@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Prépare, pour le harnais de termorcharness (bras sdk-only), un dossier de cas sans solution ni mutants.
+"""Prepares, for the termorcharness harness (sdk-only arm), a folder of cases without solutions or mutants.
 
-usage: stage_cases.py OUT_DIR name [name...]   (name = cas ladder, ou tâche bench/local/tasks/tNN-xxx)
-- cas ladder : case.json + oracle.py + repo/ ;
-- tâche locale : repo/ = sortie de setup.sh, verify.sh et ses fichiers cachés, case.json généré (consigne, un check qui
-  lance verify.sh) ; ref.sh et ref/ ne sont pas copiés.
+usage: stage_cases.py OUT_DIR name [name...]   (name = ladder case, or task bench/local/tasks/tNN-xxx)
+- ladder case: case.json + oracle.py + repo/;
+- local task: repo/ = output of setup.sh, verify.sh and its hidden files, a generated case.json (instructions, a check that
+  runs verify.sh); ref.sh and ref/ are not copied.
 """
 import json, os, shutil, subprocess, sys, tempfile
 

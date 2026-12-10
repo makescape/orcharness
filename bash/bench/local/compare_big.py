@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Agrège leanharness, claude -p et termorcharness sdk-only (2 répétitions) pour le lot t10-t23."""
+"""Aggregates leanharness, claude -p and termorcharness sdk-only (2 repetitions) for the t10-t23 batch."""
 import json, collections, os, sys, glob, subprocess
 
 MAP = {
@@ -39,8 +39,8 @@ def load_sdk(campaign, cases_root=None):
         x = r["record"]["runs"][0]
         task = MAP.get(r["case"], r["case"])
         ok = bool(x["passed"])
-        # Rejugement : les 3 grosses tâches de la 1re répétition ont échoué
-        # parce que setup.sh manquait au staging ; le worktree passe le vrai vérifieur.
+        # Rejudging: the 3 big tasks of the 1st repetition failed
+        # because setup.sh was missing at staging; the worktree passes the real verifier.
         note = None
         if (not ok) and task in ("t21-big-refactor", "t22-big-debug", "t23-big-spec") and cases_root:
             wts = glob.glob(os.path.join(os.path.dirname(campaign),
@@ -49,7 +49,7 @@ def load_sdk(campaign, cases_root=None):
             if wts and os.path.exists(vf):
                 p = subprocess.run(["bash", vf, wts[0]], capture_output=True, text=True, timeout=120)
                 if p.returncode == 0 and (p.stdout + p.stderr).strip().splitlines()[-1:] == ["PASS"]:
-                    ok, note = True, "rejuged (staging sans setup.sh)"
+                    ok, note = True, "rejudged (staging without setup.sh)"
         rows[(task, "sdk")].append(dict(
             ok=ok, cost=x["costUsd"], sec=x["seconds"] or 0,
             turns=x.get("actions") or 0, tools=x.get("actions") or 0,
@@ -85,16 +85,16 @@ def main():
     attempts = {**loc, **sdk}
     rows = {key: [x for x in xs if not x.get("invalid")] for key, xs in attempts.items()}
     lines = [
-        "# Comparatif t10–t23 : leanharness, claude -p, termorcharness sdk-only",
+        "# Comparison t10 to t23: leanharness, claude -p, termorcharness sdk-only",
         "",
-        "Modèle `claude-opus-5-5`, effort `medium`, TTL de cache `5m`, 2 répétitions, ordre des bras alterné.",
-        "leanharness = binaire `.work/leanharness-after-3252880` (main après PRD 06). `claude -p` = outils natifs, même TTL/effort.",
-        "termorcharness sdk-only = copie `.work/tc-copy`, pont Agent SDK, harnais `lh-cases.ts`. t20 n'est pas dans ce bras (vérifieur sur le texte final).",
+        "Model `claude-opus-5-5`, effort `medium`, cache TTL `5m`, 2 repetitions, alternating arm order.",
+        "leanharness = binary `.work/leanharness-after-3252880` (main after PRD 06). `claude -p` = native tools, same TTL/effort.",
+        "termorcharness sdk-only = copy `.work/tc-copy`, Agent SDK bridge, harness `lh-cases.ts`. t20 is not in this arm (verifier on the final text).",
         "",
-        "Chiffres : moyenne des 2 répétitions. `t` = tours (lean/natif) ou actions (sdk-only). `out` / `cw` / `cr` = tokens de sortie, cache écrit, cache lu.",
-        "Pour sdk-only, `out` = tokens totaux − input, `cw` = input − cache lu (approximation : leur journal ne ventile pas comme le nôtre).",
+        "Figures: mean of the 2 repetitions. `t` = turns (lean/native) or actions (sdk-only). `out` / `cw` / `cr` = output tokens, cache written, cache read.",
+        "For sdk-only, `out` = total tokens minus input, `cw` = input minus cache read (approximation: their journal does not break down like ours).",
         "",
-        "| tâche | leanharness | claude -p | termorcharness sdk-only |",
+        "| task | leanharness | claude -p | termorcharness sdk-only |",
         "|---|---|---|---|",
     ]
     for t in TASKS:
@@ -106,8 +106,8 @@ def main():
         xs = [x for t in tasks for x in rows.get((t, arm), [])]
         return xs
 
-    lines += ["", "## Totaux des essais valides", "",
-              "| bras | runs | réussites | coût total $ | coût / run $ | durée totale s | durée / run s | tours moy. | sortie | cache écrit | cache lu |",
+    lines += ["", "## Totals of valid attempts", "",
+              "| arm | runs | successes | total cost $ | cost / run $ | total duration s | duration / run s | mean turns | output | cache written | cache read |",
               "|---|---|---|---|---|---|---|---|---|---|---|"]
     for arm in ARMS:
         xs = tot(arm)
@@ -120,7 +120,7 @@ def main():
             dollars(mean_cost), sum(x["sec"] for x in xs), sum(x["sec"] for x in xs) / n,
             avg(xs, "turns"), sum(x["tout"] for x in xs), sum(x["cw"] for x in xs), sum(x["cr"] for x in xs)))
 
-    lines += ["", "| bras | tentatives | invalides | coût toutes tentatives $ |", "|---|---|---|---|"]
+    lines += ["", "| arm | attempts | invalid | cost all attempts $ |", "|---|---|---|---|"]
     for arm in ARMS:
         xs = [x for task in TASKS for x in attempts.get((task, arm), [])]
         if xs:
@@ -129,8 +129,8 @@ def main():
                          dollars(mean_cost * len(xs) if mean_cost is not None else None)))
 
     common = [t for t in TASKS if all(rows.get((t, a)) for a in ARMS)]
-    lines += ["", "## Totaux sur les %d tâches communes (hors t20)" % len(common), "",
-              "| bras | runs | réussites | coût total $ | coût / run $ | durée / run s |",
+    lines += ["", "## Totals on the %d common tasks (without t20)" % len(common), "",
+              "| arm | runs | successes | total cost $ | cost / run $ | duration / run s |",
               "|---|---|---|---|---|---|"]
     for arm in ARMS:
         xs = tot(arm, common)
@@ -142,15 +142,15 @@ def main():
             LABEL[arm], n, sum(x["ok"] for x in xs), n, dollars(mean_cost * n if mean_cost is not None else None),
             dollars(mean_cost), sum(x["sec"] for x in xs) / n))
 
-    # notes de rejugement
+    # rejudging notes
     notes = []
     for t, arm in rows:
         for i, x in enumerate(rows[(t, arm)], 1):
             if x.get("rejudged"):
-                notes.append("- %s / %s, répétition %d : noté échec à l'origine, rejugé OK (%s)." % (
-                    t, LABEL[arm], i, "texte final tronqué à 300 caractères" if arm != "sdk" else "staging sans setup.sh"))
+                notes.append("- %s / %s, repetition %d: graded as a failure at first, rejudged OK (%s)." % (
+                    t, LABEL[arm], i, "final text cut at 300 characters" if arm != "sdk" else "staging without setup.sh"))
     if notes:
-        lines += ["", "## Rejugements (sans relancer d'agent)", ""] + notes
+        lines += ["", "## Rejudgings (without restarting an agent)", ""] + notes
 
     open(out, "w").write("\n".join(lines) + "\n")
     print("\n".join(lines))

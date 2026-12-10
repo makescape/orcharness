@@ -22,8 +22,8 @@ spec.loader.exec_module(pricing)
 
 TRANSPORT = {"lean": "claude-code-oauth", "lean-nomedia": "claude-code-oauth", "lean-nobg": "claude-code-oauth",
              "native": "claude-code-oauth", "lean-api": "anthropic-messages"}
-LABEL = {"lean": "leanharness", "lean-nomedia": "leanharness sans view_media",
-         "lean-nobg": "leanharness sans arrière-plan", "native": "claude -p", "lean-api": "leanharness API"}
+LABEL = {"lean": "leanharness", "lean-nomedia": "leanharness without view_media",
+         "lean-nobg": "leanharness without background", "native": "claude -p", "lean-api": "leanharness API"}
 # PRD 07 ablations: the lean arm with one feature off (bash alone; a command killed at its delay).
 ABLATIONS = {"lean-nomedia": ["--no-view-media"], "lean-nobg": ["--no-background"]}
 LEAN_OAUTH = ("lean", *ABLATIONS)
@@ -369,20 +369,20 @@ def digest(path):
 def campaign_arms(a):
     selected = a.arms.split(",")
     if len(set(selected)) != len(selected) or any(arm not in TRANSPORT for arm in selected):
-        raise SystemExit("--arms: choisir des bras distincts parmi " + ", ".join(TRANSPORT))
+        raise SystemExit("--arms: choose distinct arms among " + ", ".join(TRANSPORT))
     axes = a.factorial.split(",") if a.factorial else []
     if len(set(axes)) != len(axes) or any(axis not in FACTORS for axis in axes):
-        raise SystemExit("--factorial: choisir des axes distincts parmi " + ", ".join(FACTORS))
+        raise SystemExit("--factorial: choose distinct axes among " + ", ".join(FACTORS))
     direct = any(TRANSPORT[arm] == "anthropic-messages" for arm in selected)
     if axes and "lean-api" not in selected:
-        raise SystemExit("--factorial requiert le bras lean-api")
+        raise SystemExit("--factorial requires the lean-api arm")
     if direct:
         base = urlsplit(a.api_base)
         if (base.scheme != "https" and not (base.scheme == "http" and base.hostname in {"localhost", "127.0.0.1", "::1"})) \
                 or not base.hostname or base.username is not None or base.query or base.fragment:
-            raise SystemExit("--api-base doit désigner un endpoint HTTPS ou HTTP local, sans identifiant ni paramètres")
+            raise SystemExit("--api-base must name an HTTPS or local HTTP endpoint, without credentials or parameters")
         if not os.environ.get("ANTHROPIC_API_KEY"):
-            raise SystemExit("Configurer ANTHROPIC_API_KEY pour les bras API")
+            raise SystemExit("Set ANTHROPIC_API_KEY for the API arms")
     axes = [axis for axis in FACTORS if axis in axes]
     arms = {arm: ABLATIONS.get(arm, []) for arm in TRANSPORT if arm in selected}
     for size in range(1, len(axes) + 1):
@@ -397,7 +397,7 @@ def capability_gap(task, arm):
     meta = Path(TASKS, task, "meta.json")
     info = json.loads(meta.read_text()) if meta.is_file() else {}
     if len(info.get("turns", [])) > 1 or info.get("runtimeActions"):
-        return "protocole Stop/reprise du pilote indisponible sur ce bras"
+        return "the pilot's Stop/resume protocol is unavailable on this arm"
     return None
 
 
@@ -413,7 +413,7 @@ def run_campaign(a, out, scratch):
     available = sorted(d for d in os.listdir(TASKS) if re.match(r"t\d\d-", d))
     tasks = a.tasks.split(",") if a.tasks else available
     if len(set(tasks)) != len(tasks) or any(task not in available for task in tasks):
-        raise SystemExit("--tasks: choisir des identifiants distincts parmi les fixtures du dépôt")
+        raise SystemExit("--tasks: choose distinct identifiers among the repository's fixtures")
     arms = campaign_arms(a)
     gaps = {task: {arm: reason for arm in arms if (reason := capability_gap(task, arm))}
             for task in tasks}
@@ -432,9 +432,9 @@ def run_campaign(a, out, scratch):
     manifest = Path(out, "campaign.json")
     if manifest.exists():
         if json.loads(manifest.read_text()) != contract:
-            raise SystemExit("Contrat de campagne différent. Utilisez un nouveau dossier.")
+            raise SystemExit("Different campaign contract. Use a new folder.")
     elif Path(out, "results.jsonl").exists():
-        raise SystemExit("Cette campagne historique n’a pas de manifeste. Utilisez un nouveau dossier.")
+        raise SystemExit("This historical campaign has no manifest. Use a new folder.")
     else:
         staged = manifest.with_suffix(".tmp")
         staged.write_text(json.dumps(contract, sort_keys=True, indent=2) + "\n")
@@ -672,7 +672,7 @@ def arm_metrics(measured, delivered):
     return {"tokens_per_pass": sum(tokens) / delivered if tokens and delivered else None,
             "cache_read_share": read / (read + write) if read is not None and write is not None and read + write else None,
             "commands_per_call": commands / calls if calls else None,
-            "prefix": "-" if not prefixes else str(prefixes[0]) if len(prefixes) == 1 else "%d à %d" % (prefixes[0], prefixes[-1])}
+            "prefix": "-" if not prefixes else str(prefixes[0]) if len(prefixes) == 1 else "%d to %d" % (prefixes[0], prefixes[-1])}
 
 
 def do_report(a):
@@ -686,15 +686,15 @@ def do_report(a):
             for transport in dict.fromkeys(TRANSPORT.values())}
     # A valid replacement supersedes the invalid measurement, while both attempts stay in expenses.
     valid = {(r["task"], r["arm"]): r for r in attempts if not r.get("invalid")}
-    L = ["# Comparatif local", "",
-         "Entrée non cachée, sortie, cache lu et cache écrit sont des catégories disjointes.",
-         "Le coût catalogue estimé applique les mêmes prix USD / million de jetons à chaque bras.",
-         "Le coût remonté par Claude Code correspond à son estimation sur le transport OAuth.", ""]
+    L = ["# Local comparison", "",
+         "Uncached input, output, cache read and cache written are disjoint categories.",
+         "The estimated catalog cost applies the same USD / million token prices to every arm.",
+         "The cost reported by Claude Code is its estimate on the OAuth transport.", ""]
     for transport, group in arms.items():
         if not group:
             continue
         L += [f"## {transport}", "",
-              "| tâche | bras | tentative | verdict | entrée | sortie | cache lu | cache écrit | catalogue $ | remonté $ | durée s | requêtes | outils |",
+              "| task | arm | attempt | verdict | input | output | cache read | cache written | catalog $ | reported $ | duration s | requests | tools |",
               "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
         seen = Counter()
         for r in sorted(attempts, key=lambda row: (row["task"], row["arm"])):
@@ -702,12 +702,12 @@ def do_report(a):
                 continue
             key = (r["task"], r["arm"])
             seen[key] += 1
-            verdict = "OK" if r["pass"] else "ÉCHEC"
+            verdict = "OK" if r["pass"] else "FAIL"
             if r.get("invalid"):
-                verdict = f"INVALIDE ({r['invalid']})"
+                verdict = f"INVALID ({r['invalid']})"
             elif r.get("timed_out"):
-                verdict += " (timeout)" if not r["pass"] else " (après timeout)"
-            n = str(seen[key]) + (" (remplacement)" if r.get("replaces") or seen[key] > 1 else "")
+                verdict += " (timeout)" if not r["pass"] else " (after timeout)"
+            n = str(seen[key]) + (" (replacement)" if r.get("replaces") or seen[key] > 1 else "")
             values = [r["task"], labels[r["arm"]], n, verdict, *(f(r.get(k)) for k in TOKEN_FIELDS),
                       f(r.get("catalog_cost_usd"), 4), f(r.get("cost_usd"), 4), f(r.get("wall_s"), 1),
                       f(r.get("turns")), f(r.get("tool_calls"))]
@@ -715,8 +715,8 @@ def do_report(a):
         for task, gaps in manifest.get("capability_gaps", {}).items():
             for arm, cause in gaps.items():
                 if arm in group:
-                    L.append(f"| {task} | {labels[arm]} | 0 | Indisponible ({cause}) |" + " - |" * 9)
-        L += ["", "| bras | tentatives | invalides | valides | livrées | catalogue toutes tentatives $ | remonté toutes tentatives $ | catalogue / livraison $ |",
+                    L.append(f"| {task} | {labels[arm]} | 0 | Unavailable ({cause}) |" + " - |" * 9)
+        L += ["", "| arm | attempts | invalid | valid | delivered | catalog all attempts $ | reported all attempts $ | catalog / delivery $ |",
               "|---|---|---|---|---|---|---|---|"]
         for arm in group:
             measured = [r for r in attempts if r["arm"] == arm]
@@ -727,10 +727,10 @@ def do_report(a):
                 labels[arm], len(measured), sum(bool(r.get("invalid")) for r in measured), len(judged), delivered,
                 f(cost, 4), f(total(measured, "cost_usd"), 4),
                 f(cost / delivered if cost is not None and delivered else None, 4)))
-        L += ["", "Jetons par tâche livrée : les quatre catégories, toutes tentatives comprises. Part de cache lu : "
-              "lu / (lu + écrit). Commandes par appel bash : découpe sur `&&`, `||`, `;`, `|` et fin de ligne, hors "
-              "chaînes, commentaires et heredocs. Préfixe : prompt système et définitions d'outils du tour 0, en octets.", "",
-              "| bras | jetons / livraison | part de cache lu | appels bash | commandes / appel | préfixe octets |",
+        L += ["", "Tokens per delivered task: the four categories, all attempts included. Share of cache read: "
+              "read / (read + written). Commands per bash call: split on `&&`, `||`, `;`, `|` and line ends, outside "
+              "strings, comments and heredocs. Prefix: system prompt and tool definitions of turn 0, in bytes.", "",
+              "| arm | tokens / delivery | cache read share | bash calls | commands / call | prefix bytes |",
               "|---|---|---|---|---|---|"]
         for arm in group:
             measured = [r for r in attempts if r["arm"] == arm]
@@ -741,8 +741,8 @@ def do_report(a):
         if len(group) < 2:
             continue
         baseline = group[0]
-        L += ["", f"Comparaisons appariées avec {labels[baseline]}. Les mesures de coût et de durée portent sur les tâches réussies par les deux bras.", "",
-              "| bras | tâches avec 2 essais valides | réussites référence / bras | réussites communes | catalogue référence / bras $ | remonté référence / bras $ | durée référence / bras s |",
+        L += ["", f"Paired comparisons with {labels[baseline]}. The cost and duration measures cover the tasks solved by both arms.", "",
+              "| arm | tasks with 2 valid attempts | successes reference / arm | common successes | catalog reference / arm $ | reported reference / arm $ | duration reference / arm s |",
               "|---|---|---|---|---|---|---|"]
         for arm in group[1:]:
             pairs = [(r, valid[(task, arm)]) for (task, ar), r in valid.items()
@@ -762,10 +762,10 @@ def do_report(a):
 
 
 def factorial_report(lines, valid):
-    lines += ["## Effets par facteur", "",
-              "Chaque paire garde la tâche et les trois autres réglages identiques.",
-              "Les écarts moyens avec le facteur activé portent sur les réussites communes.", "",
-              "| facteur | paires valides | réussites inactif / actif | réussites communes | écart catalogue $ | écart durée s |",
+    lines += ["## Effects per factor", "",
+              "Each pair keeps the task and the three other settings identical.",
+              "The mean gaps with the factor on cover the common successes.", "",
+              "| factor | valid pairs | successes off / on | common successes | catalog gap $ | duration gap s |",
               "|---|---|---|---|---|---|"]
     for axis in FACTORS:
         pairs = []
@@ -830,14 +830,14 @@ if __name__ == "__main__":
     ap.add_argument("--timeout", type=int, default=900)
     ap.add_argument("--max-turns", type=int, default=40)
     ap.add_argument("--max-cost", type=float, default=25.0)
-    ap.add_argument("--lean", type=os.path.abspath, default=os.path.join(REPO, "target", "release", "leanharness"))
+    ap.add_argument("--lean", type=os.path.abspath, default=os.path.join(os.path.dirname(REPO), "target", "release", "leanharness"))
     ap.add_argument("--claude", type=os.path.abspath, default=os.path.expanduser("~/.local/bin/claude"))
     ap.add_argument("--status-log")
     ap.add_argument("--effort", help="low|medium|high|...: CLAUDE_CODE_EFFORT_LEVEL for both arms")
     ap.add_argument("--cache-ttl", choices=["5m", "1h"], help="same prompt-cache TTL for both arms (default: each arm's own)")
     ap.add_argument("--arms", default="lean,native", help="lean,lean-nomedia,lean-nobg,native,lean-api")
-    ap.add_argument("--api-base", default="https://api.anthropic.com", help="endpoint commun des bras Anthropic Messages")
-    ap.add_argument("--factorial", metavar="AXES", help="axes à croiser sur lean-api : meter,context,cache,prompt")
+    ap.add_argument("--api-base", default="https://api.anthropic.com", help="common endpoint of the Anthropic Messages arms")
+    ap.add_argument("--factorial", metavar="AXES", help="axes to cross on lean-api: meter,context,cache,prompt")
     ap.add_argument("--offset", type=int, default=0, help="shift the alternation of the arm order (1 for a second pass)")
     a = ap.parse_args()
     sys.exit(do_run(a) if a.cmd == "run" else (do_rejudge(a) or 0) if a.cmd == "rejudge" else (do_report(a) or 0))

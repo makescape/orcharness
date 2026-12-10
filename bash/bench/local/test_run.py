@@ -268,7 +268,7 @@ print(json.dumps(dict(turns=1, input_tokens=100000, cache_read_tokens=0, cache_w
         self.assertIn("| leanharness API | 2 | 1 | 1 | 1 | 0.8000 | - | 0.8000 |", (out / "rapport.md").read_text())
         self.assertTrue((out / invalid["attempt_dir"] / "journal.jsonl").is_file())
         a.effort = "high"
-        with self.assertRaisesRegex(SystemExit, "Contrat de campagne différent"):
+        with self.assertRaisesRegex(SystemExit, "Different campaign contract"):
             run.do_run(a)
 
 
@@ -326,7 +326,7 @@ class Metrics(unittest.TestCase):
                      bash_calls=2, bash_commands=1, prefix_bytes=2100)]
         m = run.arm_metrics(rows, 2)
         self.assertEqual(m, {"tokens_per_pass": 265.0, "cache_read_share": 0.8, "commands_per_call": 1.5,
-                             "prefix": "2000 à 2100"})
+                             "prefix": "2000 to 2100"})
         m = run.arm_metrics([dict(bash_calls=0, bash_commands=0, prefix_bytes=None)], 0)
         self.assertEqual(m, {"tokens_per_pass": None, "cache_read_share": None, "commands_per_call": None,
                              "prefix": "-"})
@@ -369,7 +369,7 @@ print(json.dumps(dict(turns=1, tool_calls=2, input_tokens=5, output_tokens=5, ca
                      for argv in run.pricing.read_jsonl(log)}
             self.assertEqual(flags, {(), ("--no-view-media",), ("--no-background",)})
             report = (root / "out" / "rapport.md").read_text()
-            for label in ("leanharness", "leanharness sans view_media", "leanharness sans arrière-plan"):
+            for label in ("leanharness", "leanharness without view_media", "leanharness without background"):
                 self.assertIn(f"| {label} | 100 | 0.667 | 1 | 3.00 | 4000 |", report)
 
 
@@ -378,7 +378,7 @@ if __name__ == "__main__":
 
 
 REPO = os.path.dirname(os.path.dirname(HERE))
-LEAN = os.path.join(REPO, "target", "debug", "leanharness")
+LEAN = os.path.join(os.path.dirname(REPO), "target", "debug", "leanharness")
 
 
 @unittest.skipUnless(os.path.exists(LEAN), "cargo build first (target/debug/leanharness)")

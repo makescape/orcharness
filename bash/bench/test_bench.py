@@ -248,18 +248,18 @@ class PureParts(unittest.TestCase):
         # A full run against a one-task ONLY run: never reproducible, even on their common task.
         ok, message = bench_results.repro(run("leanharness", ten, 1), run("leanharness", ten[:1], 1))
         self.assertFalse(ok)
-        self.assertIn("périmètres différents", message)
+        self.assertIn("different scopes", message)
         # Successes of trials with an infrastructure error do not count...
         first, second = run("leanharness", ten, 6), run("leanharness", ten, 5)
         first[5]["infra_error"] = "NonZeroAgentExitCodeError"
         ok, message = bench_results.repro(first, second)
         self.assertTrue(ok, message)
-        self.assertIn("sur 9 tâches communes : 5 puis 5", message)
+        self.assertIn("on 9 common tasks: 5 then 5", message)
         # ...but enough unjudged tasks to exceed the tolerance leave the check incomplete.
         first[6]["infra_error"] = "NonZeroAgentExitCodeError"
         ok, message = bench_results.repro(first, second)
         self.assertFalse(ok)
-        self.assertIn("incomplet : selon 2 tâche(s) non jugée(s), l'écart irait de 0 à 2", message)
+        self.assertIn("incomplete: depending on 2 unjudged task(s), the gap would range from 0 to 2", message)
         # A task unjudged on one side only moves the gap one way: known to stay within tolerance.
         first, second = run("leanharness", ten, 5), run("leanharness", ten, 4)
         first[9]["infra_error"] = "ApiError"
@@ -279,7 +279,7 @@ class PureParts(unittest.TestCase):
             self.assertEqual(bench_results.contract_gaps(job, expected), [])
             expected["agent.kwargs.max_tool_calls"] = "2000"
             [gap] = bench_results.contract_gaps(job, expected)
-            self.assertIn("agent.kwargs.max_tool_calls = 300, contrat '2000'", gap)
+            self.assertIn("agent.kwargs.max_tool_calls = 300, contract '2000'", gap)
             expected["agent.kwargs.max_tool_calls"] = "300"
             # A setting the contract does not name (here, the effort) is a gap too.
             played = job / "task-a__abc1234/result.json"
@@ -288,7 +288,7 @@ class PureParts(unittest.TestCase):
             result["task_checksum"] = "aaa"
             played.write_text(json.dumps(result))
             [gap] = bench_results.contract_gaps(job, expected)
-            self.assertIn("agent.kwargs.effort = 'max', hors contrat", gap)
+            self.assertIn("agent.kwargs.effort = 'max', outside the contract", gap)
             # A second trial of the same task, and another task version than the other arm's.
             fake_termorch_trial(job / "again", "task-a", reward=0.0)
             shutil.move(job / "again/task-a__abc1234", job / "task-a__def5678")
@@ -296,8 +296,8 @@ class PureParts(unittest.TestCase):
             (reference / "task-a__x").mkdir(parents=True)
             write_result(reference / "task-a__x", "task-a", "leanharness_agent:LeanharnessAgent", 1.0)
             gaps = bench_results.contract_gaps(job, expected, reference)
-            self.assertIn("task-a : 2 essais, contrat 1", gaps)
-            self.assertIn(f"task-a : task_checksum 'aaa', None dans {reference}", gaps)
+            self.assertIn("task-a: 2 attempts, contract 1", gaps)
+            self.assertIn(f"task-a: task_checksum 'aaa', None in {reference}", gaps)
 
     def test_a_last_line_cut_inside_a_multibyte_character_is_dropped(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -429,14 +429,14 @@ class PureParts(unittest.TestCase):
                 self.assertEqual(candidate[0]["turns"], 1)
                 self.assertIsNone(candidate[0]["cost_usd"])
                 report = bench_results.witness_report(candidate, reference, model, effort)
-                self.assertIn("Tâches appariées à transport et effort égaux : 0.", report)
-                with self.assertRaisesRegex(ValueError, "effort FreeHand différent"):
+                self.assertIn("Tasks paired with equal transport and effort: 0.", report)
+                with self.assertRaisesRegex(ValueError, "FreeHand effort different"):
                     bench_results.witness_report(candidate, reference, model, "high")
                 reference[0]["task_checksum"] = "b" * 64
-                with self.assertRaisesRegex(ValueError, "empreinte Harbor"):
+                with self.assertRaisesRegex(ValueError, "Harbor digest"):
                     bench_results.witness_report(candidate, reference, model, effort)
                 (artifacts / "prompt.md").write_text("different payload")
-                with self.assertRaisesRegex(ValueError, "fichiers du témoin FreeHand différents"):
+                with self.assertRaisesRegex(ValueError, "FreeHand control files differ"):
                     bench_results.collect("freehand", witness)
 
     def test_freehand_harbor_launcher_excludes_credentials_and_stages_only_software_cases(self):
@@ -486,13 +486,13 @@ class PureParts(unittest.TestCase):
         term = [line("termorcharness", f"t{i}", i != 2, 100) for i in range(7)]
         term[6]["infra_error"] = "AgentTimeoutError"
         text = bench_results.report([lean, term])
-        self.assertIn("Tâches comparées : 6", text)
-        self.assertIn("Tâches exclues : 1 (t6)", text)
-        gaps = text.split("## Les 5 tâches au plus gros écart")[1]
+        self.assertIn("Tasks compared: 6", text)
+        self.assertIn("Tasks excluded: 1 (t6)", text)
+        gaps = text.split("## The 5 tasks with the largest gap")[1]
         rows = [r.split(" | ")[0].strip("| ") for r in gaps.splitlines() if r.startswith("| t")]
         # t2 first (different verdict), then the largest token gaps.
         self.assertEqual(rows, ["t2", "t5", "t4", "t3", "t0"])
-        self.assertIn("| Réussite | 6/6 (100.0 %) | 5/6 (83.3 %) |", text)
+        self.assertIn("| Success | 6/6 (100.0 %) | 5/6 (83.3 %) |", text)
 
     def test_three_arms_and_the_exit_rule_on_the_tasks_both_termorcharness_arms_judged(self):
         lean = [line("leanharness", f"t{i}", True, 100) for i in range(20)]
@@ -502,21 +502,21 @@ class PureParts(unittest.TestCase):
         lean[19]["infra_error"] = "ClaudeError"
         base[18]["infra_error"] = "NonZeroAgentExitCodeError"
         text = bench_results.report([verify, lean, base], exit_points=5)
-        self.assertIn("Tâches comparées : 18", text)
-        self.assertIn("| Mesure | leanharness | termorcharness | termorcharness-verify |", text)
-        self.assertIn("| Réussite | 18/18 (100.0 %) | 10/18 (55.6 %) | 11/18 (61.1 %) |", text)
-        rule = text.split("## Règle de sortie")[1].split("##")[0]
-        self.assertIn("sur les 19 tâches jugées pour les deux", rule)
-        self.assertIn("| Réussite | 10/19 (52.6 %) | 11/19 (57.9 %) |", rule)
-        self.assertIn("Écart : +5.3 points ; surcoût en jetons : +25.0 %", rule)
-        self.assertIn("**termorcharness-verify retenu** (5.3 points, seuil 5)", rule)
-        self.assertIn("**termorcharness-verify non retenu** (5.3 points, seuil 6)",
+        self.assertIn("Tasks compared: 18", text)
+        self.assertIn("| Measure | leanharness | termorcharness | termorcharness-verify |", text)
+        self.assertIn("| Success | 18/18 (100.0 %) | 10/18 (55.6 %) | 11/18 (61.1 %) |", text)
+        rule = text.split("## Exit rule")[1].split("##")[0]
+        self.assertIn("on the 19 tasks judged for both", rule)
+        self.assertIn("| Success | 10/19 (52.6 %) | 11/19 (57.9 %) |", rule)
+        self.assertIn("Gap: +5.3 points; extra cost in tokens: +25.0 %", rule)
+        self.assertIn("**termorcharness-verify kept** (5.3 points, threshold 5)", rule)
+        self.assertIn("**termorcharness-verify not kept** (5.3 points, threshold 6)",
                       bench_results.report([verify, lean, base], exit_points=6))
         # The gap table has a column per arm.
-        self.assertIn("| t10 | oui / non / oui | 100 / 100 / 125 |", text)
+        self.assertIn("| t10 | yes / no / yes | 100 / 100 / 125 |", text)
         # Without the rule's threshold, or without both termorcharness arms, no rule is printed.
-        self.assertNotIn("Règle de sortie", bench_results.report([verify, lean, base]))
-        self.assertNotIn("Règle de sortie", bench_results.report([lean, base], exit_points=5))
+        self.assertNotIn("Exit rule", bench_results.report([verify, lean, base]))
+        self.assertNotIn("Exit rule", bench_results.report([lean, base], exit_points=5))
         with self.assertRaisesRegex(ValueError, "two or three arms"):
             bench_results.report([lean], exit_points=5)
 
@@ -642,8 +642,8 @@ class SimulatedTask(unittest.TestCase):
     def prepare(self, steps, max_tool_calls):
         """The adapter after its setup, with leanharness on the host, `docker exec` played locally
         and the fake `claude`. Returns (lean, environment, root, job, trial, workdir)."""
-        binary = Path(os.environ.get("LEANHARNESS_BIN", REPO / "target" / "debug" / "leanharness"))
-        self.assertTrue(binary.is_file(), f"{binary} absent : lancer `cargo build` d'abord")
+        binary = Path(os.environ.get("LEANHARNESS_BIN", REPO.parent / "target" / "debug" / "leanharness"))
+        self.assertTrue(binary.is_file(), f"{binary} missing: run `cargo build -p leanharness` first")
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         workdir, job = root / "app", root / "jobs" / "sim-leanharness"
         trial = job / "hello-sim__abc1234"
@@ -795,7 +795,7 @@ class SimulatedTask(unittest.TestCase):
         fake_termorch_trial(root / "jobs" / "sim-termorcharness", "hello-sim", reward=0.0)
         other = bench_results.collect("termorcharness", root / "jobs" / "sim-termorcharness")
         text = bench_results.report([[row], other])
-        self.assertIn("| Réussite | 1/1 (100.0 %) | 0/1 (0.0 %) |", text)
+        self.assertIn("| Success | 1/1 (100.0 %) | 0/1 (0.0 %) |", text)
         self.assertIn(f"`{trial / 'agent' / 'leanharness.jsonl'}`", text)
 
 
@@ -1070,14 +1070,14 @@ class DryRun(unittest.TestCase):
                       "--ak bin_dir=", verify)
         self.assertIn("--job-name essai-termorcharness-verify", verify)
         self.assertEqual(base.split(" --ak flags=")[0], verify.split(" --ak flags=")[0])
-        self.assertIn("auth      : oauth pour les trois bras, Claude Code 2.1.319 (hôte : 2.1.319) ; jeton défini",
+        self.assertIn("auth      : oauth for the three arms, Claude Code 2.1.319 (host: 2.1.319); token set",
                       done.stdout)
-        self.assertIn("au moins 5 points de réussite", done.stdout)
-        self.assertIn("TERMORCH_BIN : termorcharness-claude-sdk-x86_64-unknown-linux-musl.bridge.json", done.stdout)
-        self.assertIn("tâche cad-model absente", done.stdout)
+        self.assertIn("at least 5 points of success", done.stdout)
+        self.assertIn("TERMORCH_BIN: termorcharness-claude-sdk-x86_64-unknown-linux-musl.bridge.json", done.stdout)
+        self.assertIn("task cad-model missing", done.stdout)
         self.assertIn("TERMORCH_TBENCH", done.stdout)
         # Sources outside a checkout of the pinned commit are not the reference.
-        self.assertIn("TERMORCH_TBENCH : révision inconnue", done.stdout)
+        self.assertIn("TERMORCH_TBENCH: revision unknown", done.stdout)
 
 
 class JobContract(unittest.TestCase):
@@ -1108,7 +1108,7 @@ class JobContract(unittest.TestCase):
             return done
 
         first = compare("essai", "cad-model formal-crypto")
-        self.assertIn("leanharness : 2 tâche(s) sans essai", first.stderr)
+        self.assertIn("leanharness: 2 task(s) without an attempt", first.stderr)
         contract = (tmp / "work/essai/contract.txt").read_text()
         self.assertIn("TASKS=cad-model formal-crypto\n", contract)
         self.assertIn("AUTH=oauth\nLEAN_BACKEND=claude\nCLAUDE_VERSION=2.1.319\n", contract)
@@ -1116,15 +1116,15 @@ class JobContract(unittest.TestCase):
         self.assertIn("SHA256 termorcharness-claude-sdk-x86_64-unknown-linux-musl=", contract)
         narrower = compare("essai", "cad-model")
         self.assertNotEqual(narrower.returncode, 0)
-        self.assertIn("le contrat du job essai a changé", narrower.stderr)
+        self.assertIn("the contract of job essai changed", narrower.stderr)
         self.assertIn("> TASKS=cad-model", narrower.stderr)
         (tmp / "work/jobs/orphelin-leanharness").mkdir(parents=True)
         orphan = compare("orphelin", "cad-model")
-        self.assertIn("essais sans contrat enregistré", orphan.stderr)
+        self.assertIn("attempts without a recorded contract", orphan.stderr)
         # A termorcharness job imported without its contract: no record of the binary that played it.
         (tmp / "work/jobs/importe-termorcharness").mkdir(parents=True)
         imported = compare("importe", "cad-model")
-        self.assertIn("essais sans contrat enregistré", imported.stderr)
+        self.assertIn("attempts without a recorded contract", imported.stderr)
         self.assertFalse((tmp / "work/importe/contract.txt").exists())
         # With every leanharness trial in place, the termorcharness arm is launched through the relay.
         for task in ("cad-model", "formal-crypto"):
@@ -1134,7 +1134,7 @@ class JobContract(unittest.TestCase):
             write_result(trial, task, "leanharness_agent:LeanharnessAgent", 1.0)
         # A probe without a model reply through the relay: the termorcharness arm is not launched.
         refused = compare("essai", "cad-model formal-crypto")
-        self.assertIn("relais OAuth non validé", refused.stderr)
+        self.assertIn("OAuth relay not validated", refused.stderr)
         calls = (tmp / "calls").read_text().splitlines()
         self.assertFalse([c for c in calls if "--job-name essai-termorcharness " in c + " "], calls)
         [probe] = [c for c in calls if "-sonde-" in c]
@@ -1143,7 +1143,7 @@ class JobContract(unittest.TestCase):
         self.assertIn(f"-o {tmp}/work/sondes ", probe)
         (tmp / "probe_ok").write_text("")
         launched = compare("essai", "cad-model formal-crypto")
-        self.assertIn("termorcharness : 2 tâche(s) sans essai", launched.stderr)
+        self.assertIn("termorcharness: 2 task(s) without an attempt", launched.stderr)
         calls = (tmp / "calls").read_text().splitlines()
         lean_call = next(c for c in calls if "leanharness_agent" in c)
         term_call = next(c for c in calls if "--job-name essai-termorcharness " in c + " ")
@@ -1176,13 +1176,13 @@ class JobContract(unittest.TestCase):
         result["config"]["agent"]["kwargs"]["claude_auth"] = "api-key"
         played.write_text(json.dumps(result))
         other = compare("essai", "cad-model formal-crypto")
-        self.assertIn("ne suit pas le contrat", other.stderr)
-        self.assertIn("agent.kwargs.claude_auth = 'api-key', contrat 'oauth'", other.stderr)
+        self.assertIn("does not follow the contract", other.stderr)
+        self.assertIn("agent.kwargs.claude_auth = 'api-key', contract 'oauth'", other.stderr)
         result["config"]["agent"]["kwargs"]["claude_auth"] = "oauth"
         played.write_text(json.dumps(result))
         # The verify arm gets its own probe and its own settings, then the same checks.
         verify_missing = compare("essai", "cad-model formal-crypto")
-        self.assertIn("termorcharness-verify : 2 tâche(s) sans essai", verify_missing.stderr)
+        self.assertIn("termorcharness-verify: 2 task(s) without an attempt", verify_missing.stderr)
         calls = (tmp / "calls").read_text().splitlines()
         self.assertTrue([c for c in calls if "--job-name essai-termorcharness-verify-sonde-" in c], calls)
         verify_call = next(c for c in calls if "--job-name essai-termorcharness-verify " in c + " ")
@@ -1194,15 +1194,15 @@ class JobContract(unittest.TestCase):
         # A trial of the product-defaults settings in the verify job is out of contract.
         fake_termorch_trial(verify_job, "formal-crypto", reward=1.0, arm="termorcharness")
         mixed = compare("essai", "cad-model formal-crypto")
-        self.assertIn("termorcharness-verify : le job", mixed.stderr)
-        self.assertIn("agent.kwargs.review = None, contrat 'always'", mixed.stderr)
+        self.assertIn("termorcharness-verify: job", mixed.stderr)
+        self.assertIn("agent.kwargs.review = None, contract 'always'", mixed.stderr)
         shutil.rmtree(verify_job / "formal-crypto__abc1234")
         fake_termorch_trial(verify_job, "formal-crypto", reward=1.0, arm="termorcharness-verify")
         done = compare("essai", "cad-model formal-crypto")
         self.assertEqual(done.returncode, 0, done.stderr)
         rapport = (tmp / "work/essai/rapport.md").read_text()
-        self.assertIn("Tâches comparées : 2", rapport)
-        self.assertIn("**termorcharness-verify retenu** (50.0 points, seuil 5)", rapport)
+        self.assertIn("Tasks compared: 2", rapport)
+        self.assertIn("**termorcharness-verify kept** (50.0 points, threshold 5)", rapport)
 
 
 if __name__ == "__main__":

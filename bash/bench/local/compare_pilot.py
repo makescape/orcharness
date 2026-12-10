@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Met les cinq cas du pilote (t24-t28) joués par run.py en regard des cinq bras de la campagne pilote termorcharness.
+"""Sets the five pilot cases (t24-t28) played by run.py next to the five arms of the termorcharness pilot campaign.
 
-usage: compare_pilot.py CAMPAGNE.json [RUNDIR...] [--md OUT.md]
-CAMPAGNE.json : résultats d'une campagne pilote (`tools/bench/pilot/results/<date>-pilot.json` de termorcharness).
-RUNDIR : dossiers `--out` de run.py (une répétition chacun) ; sans eux, les colonnes leanharness et claude -p local
-affichent « non joué ». Par cas et par bras : réussite, coût moyen et total, durée, appels d'outil, tokens (entrée hors
-cache, cache lu, cache écrit, sortie) en moyenne, Stops déclenchés et délai max. Un run invalide compte comme non réussi.
+usage: compare_pilot.py CAMPAIGN.json [RUNDIR...] [--md OUT.md]
+CAMPAIGN.json: results of a pilot campaign (termorcharness's `tools/bench/pilot/results/<date>-pilot.json`).
+RUNDIR: `--out` folders of run.py (one repetition each); without them, the leanharness and local claude -p columns
+show "not played". Per case and per arm: success, mean and total cost, duration, tool calls, tokens (uncached
+input, cache read, cache written, output) on average, Stops fired and max delay. An invalid run counts as not successful.
 """
 import json, os, sys
 
@@ -15,25 +15,25 @@ STOP_CASES = ("stop-continue", "resume-restart")
 LOCAL = [("lean", "leanharness (local)"), ("native", "claude -p (local)")]
 PILOT = ["claude-native", "claude-harness", "codex-native", "codex-harness", "pi"]
 NOTES = [
-    "Modèles : les bras claude-* et les bras locaux jouent Opus 5.5 ; codex-* et pi jouent gpt-6.2-sol. Ne comparer "
-    "codex-* et pi qu'entre eux.",
-    "Cache : leanharness écrit son cache pour 5 min par défaut (`--cache-ttl`), `claude -p` local garde la durée par "
-    "défaut de Claude Code sauf `run.py --cache-ttl` ; dans le pilote, claude-harness écrit pour 5 min et "
-    "claude-native garde le défaut. Le coût d'une même tâche change avec la durée d'écriture et l'état du cache.",
-    "Coût : en local, celui que Claude Code rapporte (`total_cost_usd`, part de chaque tour) ; dans le pilote, un "
-    "équivalent API recalculé depuis les tokens avec la table de prix de termorcharness, un coût inconnu compté à sa "
-    "borne haute (`chargedUsd`, marqué « au plus »). Les deux sources ne sont pas identiques.",
-    "Stop : en local, `claude -p` reçoit l'interruption dès la lecture du bloc `tool_use` de son deuxième outil (délai "
-    "mesuré après lecture de l'événement, comme pour Pi) ; leanharness reçoit son fichier de Stop au relevé de journal "
-    "suivant sa ligne `tool_start` (toutes les 20 ms, comme les bras du banc du pilote), arrête la commande bash en "
-    "cours et journalise le délai entre la création du fichier et l'interruption. Un Stop arrivé après la fin de "
-    "l'outil compté est tardif (« dont k tardifs »), pas un échec.",
-    "Redémarrage : en local, leanharness et `claude -p` reprennent tous deux la session de Claude Code elle-même "
-    "(`--resume`, transcription gardée par Claude Code) ; dans le pilote, les bras du banc de termorcharness rouvrent "
-    "un moteur qui repart d'un récapitulatif du journal (`runtime.context` coupé) ou reprend sa session native, et Pi "
-    "rouvre la sienne (`--continue`). Les reprises ne sont pas identiques.",
-    "Appels d'outil : comptés à leur départ partout (blocs `tool_use` de `claude -p`, appels `bash` de leanharness, "
-    "`startedActions` du pilote) ; un outil de Claude Code n'a pas le même grain qu'un appel `bash` ou `run_code`.",
+    "Models: the claude-* arms and the local arms play Opus 5.5; codex-* and pi play gpt-6.2-sol. Compare "
+    "codex-* and pi only with each other.",
+    "Cache: leanharness writes its cache for 5 min by default (`--cache-ttl`), local `claude -p` keeps Claude Code's "
+    "default lifetime unless `run.py --cache-ttl`; in the pilot, claude-harness writes for 5 min and "
+    "claude-native keeps the default. The cost of the same task changes with the write lifetime and the state of the cache.",
+    "Cost: locally, the one Claude Code reports (`total_cost_usd`, share of each turn); in the pilot, an "
+    "API equivalent recomputed from the tokens with termorcharness's price table, an unknown cost counted at its "
+    "upper bound (`chargedUsd`, marked \"at most\"). The two sources are not identical.",
+    "Stop: locally, `claude -p` receives the interruption as soon as the `tool_use` block of its second tool is read (delay "
+    "measured after reading the event, as for Pi); leanharness receives its Stop file at the journal check "
+    "following its `tool_start` line (every 20 ms, like the arms of the pilot bench), stops the running bash "
+    "command and journals the delay between the creation of the file and the interruption. A Stop that arrives after the end of "
+    "the counted tool is late (\"of which k late\"), not a failure.",
+    "Restart: locally, leanharness and `claude -p` both resume Claude Code's own session "
+    "(`--resume`, transcript kept by Claude Code); in the pilot, the arms of the termorcharness bench reopen "
+    "an engine that starts again from a recap of the journal (`runtime.context` off) or resumes its native session, and Pi "
+    "reopens its own (`--continue`). The resumptions are not identical.",
+    "Tool calls: counted at their start everywhere (`tool_use` blocks of `claude -p`, `bash` calls of leanharness, "
+    "the pilot's `startedActions`); a Claude Code tool does not have the same grain as a `bash` or `run_code` call.",
 ]
 
 
@@ -79,17 +79,17 @@ def load_local(dirs):
 
 def line(case, label, rs):
     if not rs:
-        return "| %s | %s | non joué |%s" % (case, label, " - |" * 10)
+        return "| %s | %s | not played |%s" % (case, label, " - |" * 10)
     n, ok = len(rs), sum(r["ok"] for r in rs)
     valid = [r for r in rs if not r["invalid"]]
     M = lambda k: mean([r[k] for r in valid])
     costs = [r["cost"] for r in rs]
     late = sum(r["late"] or 0 for r in rs)
     stop = "-" if case not in STOP_CASES else "%d/%d" % (sum(1 for r in rs if r["stops"]), n) + (
-        ", dont %d tardifs" % late if late else "")
+        ", of which %d late" % late if late else "")
     lag = max([r["lag"] for r in rs if r["lag"] is not None], default=None)
-    bound = " (au plus)" if any(r["bound"] for r in rs) else ""
-    return "| %s | %s | %d/%d livrés, %d/%d jugés | %s%s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+    bound = " (at most)" if any(r["bound"] for r in rs) else ""
+    return "| %s | %s | %d/%d delivered, %d/%d judged | %s%s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
         case, label, ok, n, ok, len(valid), fmt(M("cost"), 3), bound,
         fmt(sum(costs), 2) if all(c is not None for c in costs) else "-", fmt(M("sec"), 1),
         fmt(M("tools"), 1), fmt(M("tin")), fmt(M("cr")), fmt(M("cw")), fmt(M("tout")), stop, fmt(lag))
@@ -103,17 +103,17 @@ def main(argv):
     if not argv:
         sys.exit(__doc__)
     pilot, local = load_pilot(argv[0]), load_local(argv[1:])
-    L = ["# Pilote : leanharness et claude -p (local) face aux cinq bras de termorcharness", "",
-         "Campagne : %s ; répétitions locales : %d" % (os.path.basename(argv[0]), len(argv[1:])), "",
-         "| cas | bras | réussite | coût moy. $ | coût total $ | durée moy. s | outils moy. | entrée hors cache | "
-         "cache lu | cache écrit | sortie | Stops déclenchés | délai max ms |",
+    L = ["# Pilot: leanharness and claude -p (local) against the five termorcharness arms", "",
+         "Campaign: %s; local repetitions: %d" % (os.path.basename(argv[0]), len(argv[1:])), "",
+         "| case | arm | success | mean cost $ | total cost $ | mean duration s | mean tools | uncached input | "
+         "cache read | cache written | output | Stops fired | max delay ms |",
          "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for case in CASES:
         for arm, label in LOCAL:
             L.append(line(case, label, local.get((case, arm))))
         for arm in PILOT:
             L.append(line(case, arm, pilot.get((case, arm))))
-    L += ["", "## Ce qui n'est pas comparable", ""] + ["- " + n for n in NOTES]
+    L += ["", "## What is not comparable", ""] + ["- " + n for n in NOTES]
     text = "\n".join(L) + "\n"
     if md:
         open(md, "w").write(text)

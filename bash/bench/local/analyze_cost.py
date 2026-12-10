@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Décomposition du coût par catégorie et par tour, à partir des runs bench-local.
+"""Cost breakdown by category and by turn, from the bench-local runs.
 
 usage: analyze_cost.py RUNDIR [RUNDIR...] [--md OUT.md]
-RUNDIR = dossier .work/bench-local-*/ (contient runs/<tâche>/{lean,native}/...).
-Les prix par catégorie sont ajustés par moindres carrés sur le total_cost_usd de
-chaque run (modelUsage.costUSD), puis comparés au prix catalogue supposé.
+RUNDIR = a .work/bench-local-*/ folder (holds runs/<task>/{lean,native}/...).
+The prices per category are fitted by least squares on the total_cost_usd of
+each run (modelUsage.costUSD), then compared with the assumed catalog price.
 """
 import json, os, sys
 
@@ -19,7 +19,7 @@ def load_lean(path):
         if r == "start":
             start = d
         elif r == "assistant":
-            turns[d["message_id"]] = d  # dernier état du message
+            turns[d["message_id"]] = d  # last state of the message
         elif r == "result":
             res = d
     t = []
@@ -93,9 +93,9 @@ def main():
                     if totals is None:
                         totals = {c: sum(x[c] for x in t) for c in CATS}
                     runs.append(dict(dir=os.path.basename(d.rstrip("/")), task=task, arm=arm, turns=t, cost=cost, totals=totals))
-    # prix ajustés (USD / Mtok) par moindres carrés, une catégorie par écriture de cache (5m, 1h) ;
-    # l'entrée non cachée (négligeable : <10 tokens par tour) et toute catégorie absente des
-    # données gardent le prix mesuré.
+    # prices fitted (USD / Mtok) by least squares, one category per cache write (5m, 1h);
+    # the uncached input (negligible: <10 tokens per turn) and any category absent from the
+    # data keep the measured price.
     rows = [r for r in runs if r["cost"] is not None]
     def tot(r, c): return r["totals"][c]
     cats = CATS
@@ -110,50 +110,50 @@ def main():
     A = [[tot(r, c) / 1e6 for c in cats] for r in rows]
     b = [r["cost"] for r in rows]
     out = []
-    out.append("# Décomposition du coût (bench-local)\n")
-    out.append("Prix ajustés par moindres carrés sur total_cost_usd (USD / M tokens) : " +
+    out.append("# Cost breakdown (bench-local)\n")
+    out.append("Prices fitted by least squares on total_cost_usd (USD / M tokens): " +
                ", ".join("%s=%.2f" % (c, price[c]) for c in cats) +
-               "  (fixés au prix mesuré : %s).\n" % ", ".join(fixed))
+               "  (fixed at the measured price: %s).\n" % ", ".join(fixed))
     res = 0
     for r, a, y in zip(rows, A, b):
         res = max(res, abs(sum(x * price[c] for x, c in zip(a, cats)) - y))
-    out.append("Écart maximal modèle vs coût réel : %.4f $\n" % res)
+    out.append("Maximum gap model vs real cost: %.4f $\n" % res)
     for arm in ("lean", "native"):
         sel = [r for r in rows if r["arm"] == arm]
         if not sel:
             continue
-        out.append("\n## Bras %s (%d runs)\n" % (arm, len(sel)))
-        out.append("| catégorie | tokens | coût $ | part |")
+        out.append("\n## Arm %s (%d runs)\n" % (arm, len(sel)))
+        out.append("| category | tokens | cost $ | share |")
         out.append("|---|---|---|---|")
         T = {c: sum(tot(r, c) for r in sel) for c in cats}
         C = {c: T[c] * price[c] / 1e6 for c in cats}
         S = sum(C.values())
         for c in cats:
             out.append("| %s | %d | %.4f | %.0f%% |" % (c, T[c], C[c], 100 * C[c] / S))
-        out.append("| total modèle | | %.4f | |" % S)
-        out.append("| total mesuré | | %.4f | |" % sum(r["cost"] for r in sel))
-        # taille du contexte au tour 1 et au dernier tour
+        out.append("| model total | | %.4f | |" % S)
+        out.append("| measured total | | %.4f | |" % sum(r["cost"] for r in sel))
+        # context size at turn 1 and at the last turn
         f1 = [t["input"] + t["cw1h"] + t["cw5m"] + t["cread"] for r in sel for t in r["turns"][:1]]
-        out.append("\nTaille du contexte envoyé au tour 1 (input+cache lu+cache écrit) : min %d, médiane %d, max %d tokens"
+        out.append("\nContext size sent at turn 1 (input+cache read+cache written): min %d, median %d, max %d tokens"
                    % (min(f1), sorted(f1)[len(f1) // 2], max(f1)))
         hit1 = [t["cread"] for r in sel for t in r["turns"][:1]]
-        out.append("Cache lu au tour 1 (préfixe stable partagé entre runs) : min %d, médiane %d, max %d"
+        out.append("Cache read at turn 1 (stable prefix shared between runs): min %d, median %d, max %d"
                    % (min(hit1), sorted(hit1)[len(hit1) // 2], max(hit1)))
-        # part des tours suivants
+        # share of the following turns
         later = [t for r in sel for t in r["turns"][1:]]
         ctxs = [t["input"] + t["cw1h"] + t["cw5m"] + t["cread"] for t in later]
         hr = [t["cread"] / max(1, t["input"] + t["cw1h"] + t["cw5m"] + t["cread"]) for t in later]
-        out.append("Tours 2+ : %d tours, contexte moyen %d tokens, taux de lecture cache moyen %.0f%%" %
+        out.append("Turns 2+: %d turns, mean context %d tokens, mean cache read rate %.0f%%" %
                    (len(later), sum(ctxs) / max(1, len(ctxs)), 100 * sum(hr) / max(1, len(hr))))
-        out.append("Coût moyen par tour : %.4f $ (tours moyens par run %.1f)" %
+        out.append("Mean cost per turn: %.4f $ (mean turns per run %.1f)" %
                    (S / sum(len(r["turns"]) for r in sel), sum(len(r["turns"]) for r in sel) / len(sel)))
-    # par tour, un run exemple par bras
-    out.append("\n## Détail par tour (t07-json-merge, premier dossier)\n")
+    # per turn, one example run per arm
+    out.append("\n## Detail per turn (t07-json-merge, first folder)\n")
     for arm in ("lean", "native"):
         for r in rows:
             if r["arm"] == arm and r["task"].startswith("t07"):
-                out.append("\n%s : coût mesuré %.4f $\n" % (arm, r["cost"]))
-                out.append("| tour | input | output | cache écrit 5m | cache écrit 1h | cache lu | coût $ |")
+                out.append("\n%s: measured cost %.4f $\n" % (arm, r["cost"]))
+                out.append("| turn | input | output | cache written 5m | cache written 1h | cache read | cost $ |")
                 out.append("|---|---|---|---|---|---|---|")
                 for t in r["turns"]:
                     c = sum((t[k] if (k != "output" or arm == "lean") else 0) * price[k] for k in cats) / 1e6

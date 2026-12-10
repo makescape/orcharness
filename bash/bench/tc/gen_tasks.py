@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Génère bench/local/tasks/t13..t20 et t24..t28 à partir de bench/tc/cases, code-mode et pilot (cas du banc
-termorcharness)."""
+"""Generates bench/local/tasks/t13..t20 and t24..t28 from bench/tc/cases, code-mode and pilot (cases of the
+termorcharness bench)."""
 import json, os
 
 H = os.path.dirname(os.path.abspath(__file__))
@@ -75,8 +75,8 @@ import workload
 print("RESULT " + json.dumps(workload.expected(Path(sys.argv[2]))))
 PY
 ''', True)
-# Cas du pilote (t24..t28) : consigne du premier tour dans task.md, tous les tours et les actions prévues (Stop,
-# redémarrage) dans meta.json ; l'oracle reste scellé (hidden.enc), pilotcase.py le descelle le temps d'un verdict.
+# Pilot cases (t24..t28): the first turn's instructions in task.md, all the turns and the planned actions (Stop,
+# restart) in meta.json; the oracle stays sealed (hidden.enc), pilotcase.py unseals it for the time of a verdict.
 PILOT = ["multifile", "tool-heavy", "long-context", "stop-continue", "resume-restart"]
 protocol = json.load(open(os.path.join(H, "pilot", "protocol.json")))
 PHEAD = '#!/usr/bin/env bash\nset -eu\nT="$(cd "$(dirname "$0")" && pwd)"\n'

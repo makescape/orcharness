@@ -1,5 +1,5 @@
-# Sous-ensemble Terminal-Bench 4.1.0 (PRD 00) : les 63 tâches sans GPU du corpus de
-# ~/lab/sandbox/codeharness-tbench/tasks/terminal-bench (celles de run3h.sh), dans cet ordre.
+# Terminal-Bench 4.1.0 subset (PRD 00): the 63 GPU-free tasks of the corpus of
+# ~/lab/sandbox/codeharness-tbench/tasks/terminal-bench (those of run3h.sh), in this order.
 # Exclues (gpus = 1) : fp8-rmsnorm-gemm, jax-speedrun-gpu, math-eval-grader.
 atrx-vep-crispr
 batched-eval-parity

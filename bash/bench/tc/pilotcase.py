@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Vérifieur des cas du pilote termorcharness (t24..t28) : l'oracle caché n'est descellé que le temps d'un verdict.
+"""Verifier of the termorcharness pilot cases (t24..t28): the hidden oracle is unsealed only for the time of a verdict.
 
-usage: pilotcase.py verify CAS WORKDIR | ref CAS WORKDIR | mutants CAS
-- verify : rejoue les checks de case.json (tcverify.py) sur une copie privée de WORKDIR, avec l'oracle descellé dans
-  un dossier privé (0700) hors du workdir ; n'affiche que le verdict (PASS, ou FAIL et l'étiquette publique du check),
-  jamais la sortie de l'oracle ;
-- ref : pose la solution de référence descellée sur WORKDIR (selfcheck seulement) ;
-- mutants : chaque mauvaise réponse prévue (dépôt, référence, puis mutant) doit échouer ; affiche le compte.
-Le dossier privé est supprimé quoi qu'il arrive (exception, SIGTERM, SIGINT, SIGHUP ; pas un SIGKILL).
-Le descellement passe par pilot_unseal.ts, donc par pilot-vault.ts de termorcharness :
-- LH_TERMORCH_DIR : checkout termorcharness qui fournit tools/bench/scripts/pilot-vault.ts (obligatoire) ;
-- LH_PILOT_KEY_FILE : fichier de la clé du coffre (défaut ~/.config/termorcharness-pilot/vault.key), ouvert ici
-  comme entrée standard de bun et jamais lu par ce script.
+usage: pilotcase.py verify CASE WORKDIR | ref CASE WORKDIR | mutants CASE
+- verify: replays the checks of case.json (tcverify.py) on a private copy of WORKDIR, with the oracle unsealed in
+  a private folder (0700) outside the workdir; prints only the verdict (PASS, or FAIL and the public label of the check),
+  never the oracle's output;
+- ref: puts the unsealed reference solution on WORKDIR (selfcheck only);
+- mutants: each planned wrong answer (repository, reference, then mutant) must fail; prints the count.
+The private folder is removed whatever happens (exception, SIGTERM, SIGINT, SIGHUP; not a SIGKILL).
+Unsealing goes through pilot_unseal.ts, so through termorcharness's pilot-vault.ts:
+- LH_TERMORCH_DIR: termorcharness checkout that provides tools/bench/scripts/pilot-vault.ts (required);
+- LH_PILOT_KEY_FILE: the vault key file (default ~/.config/termorcharness-pilot/vault.key), opened here
+  as bun's standard input and never read by this script.
 """
 import json, os, shutil, signal, subprocess, sys, tempfile
 
@@ -36,12 +36,12 @@ def unseal(name, out, *parts):
     try:
         k = open(key, "rb")
     except OSError as e:
-        fail("clé du coffre illisible (LH_PILOT_KEY_FILE) : %s" % e.strerror)
+        fail("vault key unreadable (LH_PILOT_KEY_FILE): %s" % e.strerror)
     with k:
         r = subprocess.run(["bun", os.path.join(H, "pilot_unseal.ts"), repo, os.path.join(P, "hidden.enc"), source(name),
                             out, *parts], stdin=k, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if r.returncode:
-        fail("descellement refusé (code %d)" % r.returncode)
+        fail("unsealing refused (code %d)" % r.returncode)
 
 
 def overlay(src, dst):
@@ -53,7 +53,7 @@ def overlay(src, dst):
 
 
 def case_dir(name, priv, *parts):
-    """priv/case : case.json public, repo/ public (lien), et les parties cachées demandées."""
+    """priv/case: public case.json, public repo/ (link), and the hidden parts asked for."""
     case = os.path.join(priv, "case")
     os.makedirs(case)
     unseal(name, case, *parts)
@@ -63,13 +63,13 @@ def case_dir(name, priv, *parts):
 
 
 def judge(case, work):
-    """Verdict seul : la première ligne de tcverify (PASS, ou FAIL: <étiquette>), jamais le détail de l'oracle."""
+    """Verdict only: the first line of tcverify (PASS, or FAIL: <label>), never the oracle's detail."""
     r = subprocess.run([sys.executable, "-B", os.path.join(H, "tcverify.py"), case, work], capture_output=True,
                        text=True, timeout=600)
     first = (r.stdout.strip().splitlines() or [""])[0]
     if r.returncode == 0 and first == "PASS":
         return "PASS"
-    return first if first.startswith("FAIL: ") else "FAIL: vérifieur en erreur"
+    return first if first.startswith("FAIL: ") else "FAIL: verifier error"
 
 
 def main(cmd, name, work, priv):
@@ -94,7 +94,7 @@ def main(cmd, name, work, priv):
         if judge(case, w) == "PASS":
             accepted += 1
             print("mutant %s/%s ACCEPTE" % (name, m))
-    print("mutants %s : %d refusés sur %d" % (name, len(mutants) - accepted, len(mutants)))
+    print("mutants %s: %d refused out of %d" % (name, len(mutants) - accepted, len(mutants)))
     return 1 if accepted else 0
 
 
@@ -105,10 +105,10 @@ if __name__ == "__main__":
     work = os.path.abspath(sys.argv[3]) if len(sys.argv) == 4 else None
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda *_: sys.exit(1))
-    priv = tempfile.mkdtemp(prefix="lhpilot-")  # 0700, hors du workdir
+    priv = tempfile.mkdtemp(prefix="lhpilot-")  # 0700, outside the workdir
     try:
         if work and (priv + os.sep).startswith(work + os.sep):
-            fail("dossier privé dans le workdir")
+            fail("private folder inside the workdir")
         rc = main(cmd, name, work, priv)
     finally:
         shutil.rmtree(priv, ignore_errors=True)

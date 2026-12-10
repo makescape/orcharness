@@ -12,7 +12,7 @@ for t in "$H"/tasks/t*; do
   echo "$(basename "$t") pristine_pass=$([ "$pre" = PASS ] && echo yes || echo no) ref_pass=$([ "$post" = PASS ] && echo yes || echo no)"
   rm -rf "$D"
 done
-# Mutants (mauvaises réponses plausibles) des cas importés : le vérifieur doit les refuser.
+# Mutants (plausible wrong answers) of the imported cases: the verifier must refuse them.
 for m in "$H"/../tc/cases/*/mutants/*; do
   name=$(basename "$(dirname "$(dirname "$m")")"); t=$(ls -d "$H"/tasks/t*-tc-"$name")
   D=$(mktemp -d); bash "$t/setup.sh" "$D/w" >/dev/null 2>&1
@@ -21,7 +21,7 @@ for m in "$H"/../tc/cases/*/mutants/*; do
   [ "$res" = "PASS" ] && { echo "mutant $name/$(basename "$m") ACCEPTE"; bad=1; }
   rm -rf "$D"
 done
-# Mutants scellés du pilote (t24..t26) : descellés dans un dossier privé le temps du check (pilotcase.py).
+# Sealed mutants of the pilot (t24..t26): unsealed in a private folder for the time of the check (pilotcase.py).
 for name in multifile tool-heavy long-context; do
   python3 -B "$H/../tc/pilotcase.py" mutants "$name" || bad=1
 done

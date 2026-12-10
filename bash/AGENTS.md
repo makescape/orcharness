@@ -1,9 +1,12 @@
-# Règles du dépôt leanharness
+# leanharness working agreements
 
-- Objectif n°1 : rester minimal. Toute fonctionnalité ajoutée doit être justifiée par le benchmark.
-- Budget de code : le cœur (boucle + outil bash + chargement des skills + journal) reste sous ~1 500 lignes de Rust.
-- Un seul outil exposé au modèle (`bash`). Pas de nouvel outil typé sans PRD.
-- Les secrets ne sont jamais passés au processus du sandbox (ni env, ni argv, ni fichiers montés).
-- Chaque tour est journalisé (JSONL) avec les tokens d'entrée, de sortie, de cache lu/écrit.
-- `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` doivent passer avant tout commit.
-- Langue des docs : français. Identifiants et code : anglais.
+The repository rules of the root `AGENTS.md` apply here; these add the rules of the minimal harness.
+
+- Goal number one: stay minimal. Every feature added must be justified by the benchmark.
+- Code budget: the core (loop + bash tool + skills loading + journal) stays under about 1,500 lines of Rust.
+- One tool exposed to the model (`bash`). No new typed tool without a PRD.
+- Secrets are never passed to the sandbox process (not in the environment, argv, or mounted files).
+- Every turn is journaled (JSONL) with input, output, cache read and cache written tokens.
+- Validation, from the workspace root: `cargo fmt --all --check`, `cargo clippy -p leanharness --all-targets -- -D warnings`,
+  `cargo test -p leanharness`, and the same two with `--features api`.
+- Docs, code and messages are in English, as in the rest of the repository.

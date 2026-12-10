@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Importe les cas du banc termorcharness (lecture seule sur leur dépôt, au commit REF, HEAD par défaut) dans
-# bench/tc/cases, bench/tc/code-mode et bench/tc/pilot, puis génère les tâches bench/local/tasks/t13..t20 et t24..t28.
-# Du pilote, seules les parties publiques sont copiées (case.json, repo/, protocol.json) et le coffre chiffré
-# hidden.enc tel quel. usage: bench/tc/import.sh <repo termorcharness> [REF]
+# Imports the termorcharness bench cases (read only on its checkout, at commit REF, HEAD by default) into
+# bench/tc/cases, bench/tc/code-mode and bench/tc/pilot, then generates the tasks bench/local/tasks/t13..t20 and t24..t28.
+# From the pilot, only the public parts are copied (case.json, repo/, protocol.json) and the encrypted vault
+# hidden.enc as is. usage: bench/tc/import.sh <termorcharness checkout> [REF]
 set -eu
 S="$1"; REF="${2:-HEAD}"; H="$(cd "$(dirname "$0")" && pwd)"
 X="$(mktemp -d)"; trap 'rm -rf "$X"' EXIT

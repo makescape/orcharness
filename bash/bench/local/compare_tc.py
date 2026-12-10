@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Tableau avant/après sur les cas du banc termorcharness (bug, ventes, inventory).
+"""Before/after table on the termorcharness bench cases (bug, ventes, inventory).
 
 usage: compare_tc.py --tc CAMPAIGN.json --lean-before D1 D2 --native D1 D2 --lean-after D1 D2 [--md OUT]
-Chaque D est un dossier de run.py (results.jsonl). Moyennes par cas sur les répétitions.
+Each D is a run.py folder (results.jsonl). Means per case over the repetitions.
 """
 import argparse, json, collections
 
@@ -43,15 +43,15 @@ def main():
     a = ap.parse_args()
     arms = []
     if a.tc:
-        arms.append(("termorcharness natif (leur harnais)", lambda c, t: rows_tc(a.tc, "native").get(c, [])))
-        arms.append(("termorcharness sdk-only (leur harnais)", lambda c, t: rows_tc(a.tc, "sdk-only").get(c, [])))
+        arms.append(("termorcharness native (their harness)", lambda c, t: rows_tc(a.tc, "native").get(c, [])))
+        arms.append(("termorcharness sdk-only (their harness)", lambda c, t: rows_tc(a.tc, "sdk-only").get(c, [])))
     if a.native:
-        d = rows_dirs(a.native, "native"); arms.append(("claude -p natif (notre harnais)", lambda c, t, d=d: d.get(t, [])))
+        d = rows_dirs(a.native, "native"); arms.append(("claude -p native (our harness)", lambda c, t, d=d: d.get(t, [])))
     if a.lean_before:
-        d = rows_dirs(a.lean_before, "lean"); arms.append(("leanharness avant (4a3acdf)", lambda c, t, d=d: d.get(t, [])))
+        d = rows_dirs(a.lean_before, "lean"); arms.append(("leanharness before (4a3acdf)", lambda c, t, d=d: d.get(t, [])))
     if a.lean_after:
-        d = rows_dirs(a.lean_after, "lean"); arms.append(("leanharness après", lambda c, t, d=d: d.get(t, [])))
-    out = ["| bras | " + " | ".join(n for _, n in CASES) + " | essais valides | tentatives | coût toutes tentatives $ |",
+        d = rows_dirs(a.lean_after, "lean"); arms.append(("leanharness after", lambda c, t, d=d: d.get(t, [])))
+    out = ["| bras | " + " | ".join(n for _, n in CASES) + " | valid attempts | attempts | cost all attempts $ |",
            "|---|" + "---|" * (len(CASES) + 3)]
     for name, f in arms:
         cells, runs, attempts = [], [], []
