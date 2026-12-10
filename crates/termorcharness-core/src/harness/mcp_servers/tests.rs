@@ -2359,10 +2359,9 @@ fn a_private_key_or_a_secret_with_a_tab_is_masked_before_it_is_escaped() {
     );
     let leaked =
         |text: &String| text.contains("MIIEvQIBADANBgkq") || text.contains("secret-0123456789");
-    // `kernel.output` is left out: the kernel's own quoting of a server's error
-    // (`_mcp_quoted`) escapes its lines before the output is masked, a gap older than
-    // this projection, reported on its own.
-    for event in events.iter().filter(|e| e.kind != "kernel.output") {
+    // `kernel.output` too: the kernel quotes a server's error (`_mcp_quoted`), which
+    // escapes its line breaks, so the host masks it before the kernel sees it (#134).
+    for event in &events {
         for text in strings(&event.payload) {
             assert!(!leaked(&text), "{}: {text:?}", event.kind);
         }
