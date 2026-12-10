@@ -1,0 +1,47 @@
+[package]
+name = "termorch-kernel-core"
+description = "Harness: turn orchestration, Engine trait, permissions, and cards."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["orchestration"]
+# Experimental pending the decisive benchmark (`docs/agents/architecture.md`): writing workers
+# (`spawn_task`, `wait`, `result`), orchestration plans (`plan_tasks`), and the review,
+# verification and compaction of the experimental task loop. Off, the core still reads
+# what past sessions journaled about them.
+orchestration = []
+
+[dependencies]
+aho-corasick.workspace = true
+termorch-kernel-platform.workspace = true
+termorch-kernel-git.workspace = true
+termorch-kernel-python.workspace = true
+termorch-kernel-mcp.workspace = true
+termorch-kernel-frames.workspace = true
+termorch-kernel-sandbox.workspace = true
+termorch-kernel-search.workspace = true
+termorch-kernel-store.workspace = true
+ignore.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+url.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation-sys = "0.8.7"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+icu_casemap = "2.4"
+icu_normalizer = "2.4"
+
+[dev-dependencies]
+# The secret broker's tests: a local TLS server under a certificate authority of their own.
+rcgen.workspace = true
+rustls.workspace = true

@@ -3,7 +3,7 @@
 #   CLAUDE_VERSION=2.1.322 CLAUDE_AUTH=api-key K=1 N=4 setsid nohup tbench/temoin-claude.sh <job> <task…> > <log> 2>&1 &
 # Harbor installs CLAUDE_VERSION in each container (official bootstrap script, npm on Alpine) and authenticates
 # from the operator's environment with the credential kind CLAUDE_AUTH names, the same as tbench/wave.sh passes
-# to claude@termorcharness: api-key (ANTHROPIC_API_KEY) or oauth (CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`, run by
+# to claude@termorch: api-key (ANTHROPIC_API_KEY) or oauth (CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`, run by
 # the operator, through Harbor's CLAUDE_FORCE_OAUTH). The other credential is removed from Harbor's environment.
 # Optional environment: DATASET, TASK_PREFIX, JOBS, SETUP, K, N, CLAUDE_MODEL, TB_CLAUDE_EFFORT or CLAUDE_EFFORT
 # (max by default, see tools/bench/decisive/README.md#engine-versions-and-models), AGENT_TIMEOUT (Harbor's

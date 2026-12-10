@@ -1,21 +1,21 @@
 # PRD 00: Vision and comparison contract
 
 ## Why
-Check whether a minimal harness (one bash tool, behavior in files) uses fewer tokens than termorcharness
+Check whether a minimal harness (one bash tool, behavior in files) uses fewer tokens than termorch-kernel
 at a comparable success rate, and measure what is lost (security, control, multiple engines).
 
 ## Hypotheses to test
 1. Fewer tool schemas and skills loaded on demand reduce the input tokens per turn.
 2. A single bash tool reduces the number of turns per task.
-3. The Terminal-Bench success rate stays within 5 points of termorcharness.
+3. The Terminal-Bench success rate stays within 5 points of termorch-kernel.
 
 ## Rules of the game (the same for both harnesses)
 - Same Claude model, same temperature, same turn and time limit per task. The turn limit is
-  counted in tool calls (a bash command for leanharness, a `run_code` cell for termorcharness): termorcharness
+  counted in tool calls (a bash command for termorch-bash, a `run_code` cell for termorch-kernel): termorch-kernel
   v0.2.4 has no cap on requests to the model, so the number of requests is not capped the same way.
 - Same Terminal-Bench task subset (taken from `~/lab/sandbox/codeharness-tbench`), same image, same order.
 - Prompt cache on for both sides or off for both sides.
-- termorcharness in a kernel session (`run_code`), default flags of v0.2.4 (commit fad3b739).
+- termorch-kernel in a kernel session (`run_code`), default flags of v0.2.4 (commit fad3b739).
 
 ## Metrics
 Per task: success, turns, input/output/cache tokens, estimated cost, duration, tool errors.

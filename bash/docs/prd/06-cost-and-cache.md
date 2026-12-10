@@ -6,21 +6,21 @@ result in `.work/diag-cout-avant.md`), Opus 5.5, Claude Code 2.1.334, subscripti
 
 - Real prices found by least squares (zero gap) in USD per million tokens: uncached input
   5, output 20, 1h cache write 8, **5m cache write 5**, cache read 0.20.
-- Context sent at turn 1: leanharness 1.4 to 1.9 k tokens; native `claude -p` 21.8 k (of which about 18.6 k of
+- Context sent at turn 1: termorch-bash 1.4 to 1.9 k tokens; native `claude -p` 21.8 k (of which about 18.6 k of
   native tool definitions; Claude Code's default system prompt alone is about 2 k).
   Floor of `claude -p` even with a minimal `--system-prompt-file` and `--tools ""`: about 575 fixed tokens
   (injected by Claude Code, `--bare` unavailable with OAuth).
-- The cache works: from turn 2, leanharness reads 73 % of the context from the cache (growing prefix),
-  but the context is small, so the cache read weighs 2 % of the cost. leanharness's cost splits into
+- The cache works: from turn 2, termorch-bash reads 73 % of the context from the cache (growing prefix),
+  but the context is small, so the cache read weighs 2 % of the cost. termorch-bash's cost splits into
   55 % output, 43 % 1h cache writes, 2 % reads. Native: 40 % output, 42 % 1h writes, 18 % reads.
 - At turn 1, only 560 tokens are read from the cache: the system prompt holds `Working directory: <path>`
   (variable from one run to the next), which breaks the shared prefix right after these 560 tokens; the rest
   (about 900 to 1,100 tokens) is written again at each run.
 - The default cache TTL of a subscription is 1h ($8/M) while 5m costs $5/M (-37.5 %).
-  `CLAUDE_CODE_PROMPT_CACHE_TTL=5m|1h` controls it (termorcharness drives it with `--claude-cache-ttl`).
-- termorcharness starts Claude Code with the default system prompt + `--append-system-prompt`,
+  `CLAUDE_CODE_PROMPT_CACHE_TTL=5m|1h` controls it (termorch-kernel drives it with `--claude-cache-ttl`).
+- termorch-kernel starts Claude Code with the default system prompt + `--append-system-prompt`,
   `--exclude-dynamic-system-prompt-sections`, `--effort`, `CLAUDE_CODE_PROMPT_CACHE_TTL`, an `sdk` MCP tool.
-  leanharness already replaces the system prompt (`--system-prompt-file`): no Claude Code prompt on top.
+  termorch-bash already replaces the system prompt (`--system-prompt-file`): no Claude Code prompt on top.
 
 ## Requirements
 1. **Stable prefix**: the system prompt (the `--system-prompt-file` file, and the system message of the `api`

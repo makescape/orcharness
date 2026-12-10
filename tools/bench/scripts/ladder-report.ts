@@ -1,4 +1,4 @@
-// Report of a ladder campaign (ladder.ts): native against termorcharness, per configuration and tier, on paired runs
+// Report of a ladder campaign (ladder.ts): native against termorch, per configuration and tier, on paired runs
 // only (same configuration, tier, case and round on both arms), so a round cut short by the budget never skews a
 // comparison. Usage: bun tools/bench/scripts/ladder-report.ts <campaign.json> [--out report.md]
 import { readFile, writeFile } from 'node:fs/promises'
@@ -70,7 +70,7 @@ export function report(c: Campaign): string {
   const all = configs(selected)
   const current = states(all, c.protocol, c.results, c.stoppedProviders)
   const out: string[] = []
-  out.push(`# Ladder, native against termorcharness (${c.started.slice(0, 10)})`, '')
+  out.push(`# Ladder, native against termorch (${c.started.slice(0, 10)})`, '')
   out.push(`Protocol v${c.protocol.version} · Claude Code ${c.programs.claude.version ?? '—'} · Codex ${c.programs.codex.version ?? '—'} · `
     + `${c.results.length} runs · ${c.spentUsd.toFixed(2)} USD API equivalent spent (cap ${c.protocol.maxCampaignUsd}).`, '')
   out.push('API-equivalent cost from the bench record, auxiliary calls included; not a subscription bill or a quota. '
@@ -120,7 +120,7 @@ if (import.meta.main) {
   const file = process.argv[2]
   if (!file) throw new Error('Usage: bun tools/bench/scripts/ladder-report.ts <campaign.json> [--out report.md]')
   const campaign: Campaign = JSON.parse(await readFile(file, 'utf8'))
-  if (campaign.format !== 'termorcharness-ladder/1') throw new Error('Not a ladder campaign')
+  if (campaign.format !== 'termorch-ladder/1') throw new Error('Not a ladder campaign')
   const markdown = report(campaign)
   const outIndex = process.argv.indexOf('--out')
   if (outIndex > 0) await writeFile(process.argv[outIndex + 1]!, markdown)

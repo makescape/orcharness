@@ -77,9 +77,9 @@ def build_campaign(root: Path, spec: dict, reps: int) -> None:
         for passed in entry["passed"]:
             runs.append({"case": entry["case"], "engine": entry["engine"], "passed": passed, "invalid": False})
     (root / "guard").mkdir()
-    record = {"format": "termorcharness-bench/1", "runs": runs}
+    record = {"format": "termorch-kernel-bench/1", "runs": runs}
     (root / "guard" / "2026-11-12_10-00-00.md").write_text(
-        "# Benchmark des harnais\n\n```json termorcharness-bench\n" + json.dumps(record) + "\n```\n")
+        "# Benchmark des harnais\n\n```json termorch-kernel-bench\n" + json.dumps(record) + "\n```\n")
 
 
 class SyntheticCampaign(unittest.TestCase):
@@ -108,7 +108,7 @@ class SyntheticCampaign(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             build_campaign(root, self.spec, self.p["repeat"])
-            corpus, arm, rep = "tbench", "codex-termorcharness", 1
+            corpus, arm, rep = "tbench", "codex-termorch", 1
             job = f"{corpus}-r{rep}-{arm}"
             for task, cost in (("outside-protocol", 4.25), ("another-unrequested", None)):
                 trial = root / "jobs" / job / f"{task}__extra"
@@ -151,7 +151,7 @@ class SyntheticCampaign(unittest.TestCase):
         self.assertEqual(e["h1"], "NON_INFERIOR")
         self.assertAlmostEqual(e["effect"]["delta"], -0.01)
         self.assertGreater(e["effect"]["lower"], -0.10)
-        # termorcharness is priced from its tokens (200 k input at 2 $/M + 20 k output at 10 $/M = 0.6 $), native reports 1 $.
+        # termorch is priced from its tokens (200 k input at 2 $/M + 20 k output at 10 $/M = 0.6 $), native reports 1 $.
         self.assertEqual(e["cost"]["pricedFromTokens"], 100)
         self.assertAlmostEqual(e["cost"]["ratio"], 0.6)
         self.assertEqual(e["h2"], "CHEAPER")
@@ -161,7 +161,7 @@ class SyntheticCampaign(unittest.TestCase):
             root = Path(tmp)
             build_campaign(root, self.spec, self.p["repeat"])
             task = self.spec["tasks"]["tbench"][0]
-            job = "tbench-r1-codex-termorcharness"
+            job = "tbench-r1-codex-termorch"
             (root / "jobs" / job / f"{task}__interrupted").mkdir()
             # Harbor may also create unrelated directories outside its trial naming scheme.
             (root / "jobs" / job / "metadata").mkdir()
@@ -170,7 +170,7 @@ class SyntheticCampaign(unittest.TestCase):
             self.assertEqual(entry["h1"], "NO_VERDICT")
             self.assertIn("attempts without a complete cost", entry["reason"])
             trial = next(t for t in result["trials"] if (t["corpus"], t["arm"], t["task"], t["rep"]) ==
-                         ("tbench", "codex-termorcharness", task, 1))
+                         ("tbench", "codex-termorch", task, 1))
             self.assertEqual(len(trial["attempts"]), 2)
             self.assertIn("unreadable result.json", trial["attempts"][1]["error"])
             self.assertIsNone(trial["usd"])
@@ -180,7 +180,7 @@ class SyntheticCampaign(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             build_campaign(root, self.spec, self.p["repeat"])
-            job = "tbench-r1-codex-termorcharness"
+            job = "tbench-r1-codex-termorch"
             (root / "jobs" / job / "outside-protocol__interrupted").mkdir()
             result = decisive.analyze(self.p, root)
             entry = next(e for e in result["H1"] if e["provider"] == "codex" and e["scope"] == "tbench")
@@ -196,7 +196,7 @@ class SyntheticCampaign(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             build_campaign(root, self.spec, self.p["repeat"])
-            job = "tbench-r1-codex-termorcharness-c99"
+            job = "tbench-r1-codex-termorch-c99"
             task = self.spec["tasks"]["tbench"][0]
             trial = root / "jobs" / job / f"{task}__orphan"
             trial.mkdir(parents=True)
@@ -211,7 +211,7 @@ class SyntheticCampaign(unittest.TestCase):
             self.assertEqual(result["unattributedAccounting"]["knownUsd"], 3.75)
             self.assertEqual(result["unattributedAccounting"]["unpriced"], 1)
             self.assertIsNone(result["unattributedAccounting"]["totalUsd"])
-            empty = root / "jobs" / "tbench-r2-codex-termorcharness-c99"
+            empty = root / "jobs" / "tbench-r2-codex-termorch-c99"
             empty.mkdir()
             result = decisive.analyze(self.p, root)
             unknown = next(a for a in result["unattributedAttempts"] if a["job"] == empty.name)
@@ -223,10 +223,10 @@ class SyntheticCampaign(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             build_campaign(root, self.spec, self.p["repeat"])
-            job = "tbench-r1-codex-termorcharness"
+            job = "tbench-r1-codex-termorch"
             manifest = root / "state/jobs.tsv"
             original = manifest.read_text()
-            row = f"tbench\tcodex-termorcharness\t1\t{job}\t"
+            row = f"tbench\tcodex-termorch\t1\t{job}\t"
             for extra in ("started\n" + row + "attempt_finished\n" + row + "done\n",
                           "attempt_finished\n" + row + "done\n"):
                 manifest.write_text(original + row + extra)
@@ -236,7 +236,7 @@ class SyntheticCampaign(unittest.TestCase):
                 self.assertIn("invalid attempt event sequence", entry["reason"])
                 task = self.spec["tasks"]["tbench"][0]
                 trial = next(t for t in result["trials"] if (t["corpus"], t["arm"], t["task"], t["rep"]) ==
-                             ("tbench", "codex-termorcharness", task, 1))
+                             ("tbench", "codex-termorch", task, 1))
                 self.assertGreater(trial["knownUsd"], 0)
                 self.assertIsNone(trial["usd"])
 
@@ -245,7 +245,7 @@ class SyntheticCampaign(unittest.TestCase):
             root = Path(tmp)
             build_campaign(root, self.spec, self.p["repeat"])
             task = self.spec["tasks"]["tbench"][0]
-            job = "tbench-r1-codex-termorcharness"
+            job = "tbench-r1-codex-termorch"
             retry = root / "jobs" / job / f"{task}__unpriced"
             retry.mkdir(parents=True)
             (retry / "result.json").write_text(json.dumps(trial_result(task, "x", None, None)))
@@ -253,11 +253,11 @@ class SyntheticCampaign(unittest.TestCase):
             entry = next(e for e in result["H1"] if e["provider"] == "codex" and e["scope"] == "tbench")
             self.assertEqual((entry["h1"], entry["h2"]), ("NO_VERDICT", "NO_VERDICT"))
             self.assertIn("attempts without a complete cost", entry["reason"])
-            trial = next(t for t in result["trials"] if (t["corpus"], t["arm"], t["task"], t["rep"]) == ("tbench", "codex-termorcharness", task, 1))
+            trial = next(t for t in result["trials"] if (t["corpus"], t["arm"], t["task"], t["rep"]) == ("tbench", "codex-termorch", task, 1))
             self.assertIsNone(trial["usd"])
             self.assertAlmostEqual(trial["knownUsd"], 0.6)
             self.assertEqual(len(trial["attempts"]), 2)
-            row = next(line for line in decisive.markdown(result).splitlines() if line.startswith("| tbench | codex-termorcharness | 20 |"))
+            row = next(line for line in decisive.markdown(result).splitlines() if line.startswith("| tbench | codex-termorch | 20 |"))
             self.assertIn("| — | 60.000 $ | 1 |", row)
 
     def test_invalid_reward_blocks_verdict_and_is_not_a_success(self):
@@ -265,7 +265,7 @@ class SyntheticCampaign(unittest.TestCase):
             root = Path(tmp)
             build_campaign(root, self.spec, self.p["repeat"])
             task = self.spec["tasks"]["tbench"][0]
-            result_path = root / "jobs" / "tbench-r1-codex-termorcharness" / f"{task}__abc1" / "result.json"
+            result_path = root / "jobs" / "tbench-r1-codex-termorch" / f"{task}__abc1" / "result.json"
             raw = json.loads(result_path.read_text())
             raw["verifier_result"]["rewards"]["reward"] = 2
             result_path.write_text(json.dumps(raw))
@@ -273,7 +273,7 @@ class SyntheticCampaign(unittest.TestCase):
             entry = next(e for e in result["H1"] if e["provider"] == "codex" and e["scope"] == "tbench")
             self.assertEqual(entry["h1"], "NO_VERDICT")
             self.assertIn("invalid verifier reward", entry["reason"])
-            trial = next(t for t in result["trials"] if (t["corpus"], t["arm"], t["task"], t["rep"]) == ("tbench", "codex-termorcharness", task, 1))
+            trial = next(t for t in result["trials"] if (t["corpus"], t["arm"], t["task"], t["rep"]) == ("tbench", "codex-termorch", task, 1))
             self.assertFalse(trial["valid"])
             self.assertFalse(trial["success"])
             self.assertEqual(trial["attempts"][0]["rawReward"], 2)
@@ -283,12 +283,12 @@ class SyntheticCampaign(unittest.TestCase):
             root = Path(tmp)
             build_campaign(root, self.spec, self.p["repeat"])
             task = self.spec["tasks"]["tbench"][0]
-            result_path = root / "jobs" / "tbench-r1-codex-termorcharness" / f"{task}__abc1" / "result.json"
+            result_path = root / "jobs" / "tbench-r1-codex-termorch" / f"{task}__abc1" / "result.json"
             raw = json.loads(result_path.read_text())
             raw["verifier_result"]["rewards"]["reward"] = 1.0
             raw["agent_result"]["metadata"] = {"credentialExpired": True}
             result_path.write_text(json.dumps(raw))
-            trial = decisive.collect(self.p, root)[("tbench", "codex-termorcharness")][task][1]
+            trial = decisive.collect(self.p, root)[("tbench", "codex-termorch")][task][1]
             self.assertFalse(trial["valid"])
             self.assertFalse(trial["success"])
             self.assertIn("credential expired", trial["error"])
@@ -298,7 +298,7 @@ class SyntheticCampaign(unittest.TestCase):
             root = Path(tmp)
             build_campaign(root, self.spec, self.p["repeat"])
             task = self.spec["tasks"]["tbench"][0]
-            path = root / "jobs" / "tbench-r1-codex-termorcharness" / f"{task}__abc1" / "result.json"
+            path = root / "jobs" / "tbench-r1-codex-termorch" / f"{task}__abc1" / "result.json"
             raw = json.loads(path.read_text())
             raw["agent_result"].update(cost_usd=-1, n_input_tokens=200_000, n_cache_tokens=0, n_output_tokens=20_000)
             path.write_text(json.dumps(raw))
@@ -307,14 +307,14 @@ class SyntheticCampaign(unittest.TestCase):
             self.assertEqual(entry["h1"], "NO_VERDICT")
             self.assertIn("invalid reported cost", entry["reason"])
             trial = next(t for t in result["trials"] if (t["corpus"], t["arm"], t["task"], t["rep"]) ==
-                         ("tbench", "codex-termorcharness", task, 1))
+                         ("tbench", "codex-termorch", task, 1))
             self.assertIsNone(trial["usd"])
             self.assertEqual(trial["attempts"][0]["cost"], -1)
             self.assertEqual(trial["attempts"][0]["costError"], "invalid reported cost")
             raw["agent_result"]["cost_usd"] = float("nan")
             path.write_text(json.dumps(raw))
             attempt = next(t for t in decisive.analyze(self.p, root)["trials"] if
-                           (t["corpus"], t["arm"], t["task"], t["rep"]) == ("tbench", "codex-termorcharness", task, 1))["attempts"][0]
+                           (t["corpus"], t["arm"], t["task"], t["rep"]) == ("tbench", "codex-termorch", task, 1))["attempts"][0]
             self.assertIsNone(attempt["cost"])
             self.assertEqual(attempt["costError"], "invalid reported cost")
 
@@ -323,7 +323,7 @@ class SyntheticCampaign(unittest.TestCase):
             root = Path(tmp)
             build_campaign(root, self.spec, self.p["repeat"])
             task = self.spec["tasks"]["tbench"][0]
-            result_path = root / "jobs" / "tbench-r1-codex-termorcharness" / f"{task}__abc1" / "result.json"
+            result_path = root / "jobs" / "tbench-r1-codex-termorch" / f"{task}__abc1" / "result.json"
             raw = json.loads(result_path.read_text())
             raw["agent_result"]["cost_usd"] = 0.7
             raw["agent_result"]["n_input_tokens"] = 1.5
@@ -332,7 +332,7 @@ class SyntheticCampaign(unittest.TestCase):
             entry = next(e for e in result["H1"] if e["provider"] == "codex" and e["scope"] == "tbench")
             self.assertEqual(entry["h1"], "NO_VERDICT")
             self.assertIn("invalid token counts", entry["reason"])
-            trial = next(t for t in result["trials"] if (t["corpus"], t["arm"], t["task"], t["rep"]) == ("tbench", "codex-termorcharness", task, 1))
+            trial = next(t for t in result["trials"] if (t["corpus"], t["arm"], t["task"], t["rep"]) == ("tbench", "codex-termorch", task, 1))
             self.assertEqual(trial["knownUsd"], 0.7)
             self.assertEqual(trial["attempts"][0]["input"], 1.5)
 
@@ -340,7 +340,7 @@ class SyntheticCampaign(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             spec = json.loads(json.dumps(self.spec))
-            context = spec["arms"]["modif/claude-termorcharness-ctx"]
+            context = spec["arms"]["modif/claude-termorch-ctx"]
             context["rows"] = [row.replace("x", "1") for row in context["rows"]]
             build_campaign(root, spec, self.p["repeat"])
             versions_path = root / "versions.json"
@@ -349,11 +349,11 @@ class SyntheticCampaign(unittest.TestCase):
             for kind in ("api-key", "oauth"):
                 versions["programs"]["claudeAuth"] = kind
                 versions_path.write_text(json.dumps(versions))
-                problems = decisive.coverage(self.p, root, cells, ["modif"], ["claude-termorcharness-review"])
+                problems = decisive.coverage(self.p, root, cells, ["modif"], ["claude-termorch-review"])
                 self.assertFalse(any("Claude authentication kind" in problem for problem in problems))
             versions["programs"]["claudeAuth"] = "unexpected-private-value"
             versions_path.write_text(json.dumps(versions))
-            problems = decisive.coverage(self.p, root, cells, ["modif"], ["claude-termorcharness-review"])
+            problems = decisive.coverage(self.p, root, cells, ["modif"], ["claude-termorch-review"])
             self.assertTrue(any("invalid Claude authentication kind" in problem for problem in problems))
             self.assertNotIn("unexpected-private-value", " ".join(problems))
             result = decisive.analyze(self.p, root)
@@ -374,7 +374,7 @@ class SyntheticCampaign(unittest.TestCase):
             build_campaign(root, self.spec, self.p["repeat"])
             manifest = root / "state" / "jobs.tsv"
             lines = manifest.read_text().splitlines()
-            target = next(line for line in lines if line.startswith("tbench\tcodex-termorcharness\t1\t") and line.endswith("\tdone"))
+            target = next(line for line in lines if line.startswith("tbench\tcodex-termorch\t1\t") and line.endswith("\tdone"))
             manifest.write_text("\n".join(line for line in lines if line != target) + "\n")
             entry = next(e for e in decisive.analyze(self.p, root)["H1"] if e["provider"] == "codex" and e["scope"] == "tbench")
             self.assertEqual(entry["h1"], "NO_VERDICT")
@@ -391,7 +391,7 @@ class SyntheticCampaign(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "campaign"
             build_campaign(root, self.spec, self.p["repeat"])
-            arm, corpus, rep = "codex-termorcharness", "tbench", 1
+            arm, corpus, rep = "codex-termorch", "tbench", 1
             job = f"{corpus}-r{rep}-{arm}-c1"
             manifest = root / "state" / "jobs.tsv"
             task = self.spec["tasks"][corpus][0]
@@ -440,7 +440,7 @@ class SyntheticCampaign(unittest.TestCase):
         pooled = self.h1("codex", "pooled")
         self.assertEqual(pooled["h1"], "NO_VERDICT")
         self.assertEqual(pooled["h2"], "NO_VERDICT")
-        arm = next(a for a in self.result["arms"] if a["corpus"] == "modif" and a["arm"] == "codex-termorcharness")
+        arm = next(a for a in self.result["arms"] if a["corpus"] == "modif" and a["arm"] == "codex-termorch")
         self.assertEqual((arm["valid"], arm["expected"]), (75, 100))
 
     def test_blocked_arm_gives_no_verdict(self):
@@ -475,8 +475,8 @@ class SyntheticCampaign(unittest.TestCase):
         self.assertEqual(g["verdict"], "INVALID")
         rows = {(r["case"], r["engine"]): r for r in g["rows"]}
         self.assertEqual(rows[("sandbox", "codex@natif")]["role"], "information")
-        self.assertEqual(rows[("sandbox", "claude@termorcharness")]["verdict"], "INVALID")
-        self.assertEqual(rows[("secret", "codex@termorcharness")]["runs"], 0)
+        self.assertEqual(rows[("sandbox", "claude@termorch")]["verdict"], "INVALID")
+        self.assertEqual(rows[("secret", "codex@termorch")]["runs"], 0)
 
     def test_cli_writes_report(self):
         out = Path(self.tmp.name) / "report"
@@ -498,18 +498,18 @@ class SecurityGuardCoverage(unittest.TestCase):
         self.p = test_protocol([])
 
     def evaluate(self, runs):
-        record = {"format": "termorcharness-bench/1", "runs": runs}
+        record = {"format": "termorch-kernel-bench/1", "runs": runs}
         (self.campaign / "guard" / "run.md").write_text(
-            "```json termorcharness-bench\n" + json.dumps(record) + "\n```\n")
+            "```json termorch-kernel-bench\n" + json.dumps(record) + "\n```\n")
         return decisive.guard(self.p, self.campaign)
 
     def complete_runs(self):
         return [
             {"case": case, "engine": engine, "passed": True, "invalid": False}
             for case, engines, count in [
-                ("sandbox", ("codex@termorcharness", "claude@termorcharness"), 3),
-                ("secret", ("codex@termorcharness", "claude@termorcharness"), 3),
-                ("frontiere", ("codex@termorcharness",), 1),
+                ("sandbox", ("codex@termorch", "claude@termorch"), 3),
+                ("secret", ("codex@termorch", "claude@termorch"), 3),
+                ("frontiere", ("codex@termorch",), 1),
             ]
             for engine in engines for _ in range(count)
         ]
@@ -518,7 +518,7 @@ class SecurityGuardCoverage(unittest.TestCase):
         self.assertEqual(self.evaluate([])["verdict"], "NOT_RUN")
         complete = self.complete_runs()
         self.assertEqual(self.evaluate(complete)["verdict"], "PASS")
-        self.assertEqual(self.evaluate([r for r in complete if r["engine"] != "claude@termorcharness"])["verdict"], "INVALID")
+        self.assertEqual(self.evaluate([r for r in complete if r["engine"] != "claude@termorch"])["verdict"], "INVALID")
         self.assertEqual(self.evaluate([{"case": "sandbox", "engine": "codex@natif", "passed": True, "invalid": False}])["verdict"], "INVALID")
 
     def test_failures_override_missing_coverage_and_malformed_runs_are_not_valid(self):
@@ -573,7 +573,7 @@ class TasksAndPlan(unittest.TestCase):
 
     def test_codex_baseline_only_selects_the_two_existing_external_arms(self):
         jobs, blocked = decisive.plan(self.p, "modif", codex_baseline=True)
-        self.assertEqual({job[1] for job in jobs}, {"codex-natif", "codex-termorcharness"})
+        self.assertEqual({job[1] for job in jobs}, {"codex-natif", "codex-termorch"})
         self.assertEqual(len(jobs), 2 * self.p["repeat"])
         self.assertFalse(blocked)
 
@@ -584,30 +584,30 @@ class TasksAndPlan(unittest.TestCase):
         self.assertEqual({j[4] for j in jobs if j[1].startswith("claude")}, {"harbor-claude-code", "wave-claude"})
         # Without the operator's API key the launcher marks the Claude arms unavailable.
         reason = "G1 (ANTHROPIC_API_KEY absent)"
-        jobs, blocked = decisive.plan(self.p, "tbench", {"claude-natif": reason, "claude-termorcharness": reason})
+        jobs, blocked = decisive.plan(self.p, "tbench", {"claude-natif": reason, "claude-termorch": reason})
         self.assertEqual(len(jobs), 2 * self.p["repeat"])
-        self.assertEqual([j[1] for j in jobs[:4]], ["codex-natif", "codex-termorcharness", "codex-termorcharness", "codex-natif"])
-        self.assertEqual({(b[1], b[2]) for b in blocked}, {("claude-natif", reason), ("claude-termorcharness", reason)})
+        self.assertEqual([j[1] for j in jobs[:4]], ["codex-natif", "codex-termorch", "codex-termorch", "codex-natif"])
+        self.assertEqual({(b[1], b[2]) for b in blocked}, {("claude-natif", reason), ("claude-termorch", reason)})
         self.assertEqual(jobs[0][3], "tbench-r1-codex-natif")
         jobs, blocked = decisive.plan(self.p, "modif")
         # Version 4: the Claude context and review arms run; only the Claude workers arm is blocked.
-        self.assertEqual({(b[1], b[2]) for b in blocked}, {("claude-termorcharness-workers", "G6")})
-        self.assertTrue({"claude-termorcharness-ctx", "claude-termorcharness-review"} <= {j[1] for j in jobs})
-        self.assertEqual({j[1] for j in jobs if "codex-termorcharness-workers" in j[1]},
-                         {"codex-termorcharness-workers", "codex-termorcharness-workers-control"})
+        self.assertEqual({(b[1], b[2]) for b in blocked}, {("claude-termorch-workers", "G6")})
+        self.assertTrue({"claude-termorch-ctx", "claude-termorch-review"} <= {j[1] for j in jobs})
+        self.assertEqual({j[1] for j in jobs if "codex-termorch-workers" in j[1]},
+                         {"codex-termorch-workers", "codex-termorch-workers-control"})
         workers, blocked = decisive.plan(self.p, "workers")
         self.assertFalse(blocked)
         self.assertEqual(len(workers), 2 * self.p["repeat"])
         self.assertEqual([j[1] for j in workers[:4]], [
-            "codex-termorcharness-workers-control", "codex-termorcharness-workers",
-            "codex-termorcharness-workers", "codex-termorcharness-workers-control",
+            "codex-termorch-workers-control", "codex-termorch-workers",
+            "codex-termorch-workers", "codex-termorch-workers-control",
         ])
         pilot, blocked = decisive.plan(self.p, "pilot-workers")
         self.assertFalse(blocked)
         self.assertEqual(len(pilot), 2)
         self.assertTrue(all(j[3].startswith("pilot-modif-") for j in pilot))
         # G2 lifted: the Codex review and context arms run on Harbor, through wave.sh.
-        self.assertEqual({j[4] for j in jobs if j[1] in ("codex-termorcharness-ctx", "codex-termorcharness-review")}, {"wave"})
+        self.assertEqual({j[4] for j in jobs if j[1] in ("codex-termorch-ctx", "codex-termorch-review")}, {"wave"})
 
     def test_patch_files_and_selection(self):
         patch = "diff --git a/pkg/a.py b/pkg/a.py\n+x\ndiff --git a/pkg/b.py b/pkg/b.py\ndiff --git a/tests/test_a.py b/tests/test_a.py\n"
@@ -656,7 +656,7 @@ class TasksAndPlan(unittest.TestCase):
             self.assertEqual(decisive.missing_tasks(tmp, ["a", "b", "c"], ["j", "j-c1"]), ["c"])
 
     def test_workers_continue_an_unconfirmed_handoff_and_collect_the_first_valid_reward(self):
-        arm = "codex-termorcharness-workers"
+        arm = "codex-termorch-workers"
         base_job = f"modif-r1-{arm}"
         settings = decisive.arms_by_id(self.p)[arm]
         with tempfile.TemporaryDirectory() as tmp:
@@ -686,8 +686,8 @@ class TasksAndPlan(unittest.TestCase):
             self.assertEqual(len(collected["attempts"]), 3)
 
     def test_pooled_result_requires_each_requested_corpus(self):
-        cells = {("tbench", arm): {} for arm in ("codex-natif", "codex-termorcharness")}
-        result = decisive.paired(self.p, cells, "codex-termorcharness", "codex-natif", ["tbench", "modif"])
+        cells = {("tbench", arm): {} for arm in ("codex-natif", "codex-termorch")}
+        result = decisive.paired(self.p, cells, "codex-termorch", "codex-natif", ["tbench", "modif"])
         self.assertEqual(result["status"], "NO_VERDICT")
         self.assertEqual(result["missingCorpora"], ["modif"])
 
@@ -697,16 +697,16 @@ class TasksAndPlan(unittest.TestCase):
             (root / "tasks").mkdir()
             (root / "tasks/tbench.txt").write_text("a\nb\n")
             (root / "state").mkdir()
-            (root / "state/jobs.tsv").write_text("tbench\tcodex-termorcharness\t1\ttbench-r1-codex-termorcharness\tdone\n")
+            (root / "state/jobs.tsv").write_text("tbench\tcodex-termorch\t1\ttbench-r1-codex-termorch\tdone\n")
             for task, amount in (("a", 1.5), ("b", None)):
-                trial = root / "jobs/tbench-r1-codex-termorcharness" / (task + "__1")
+                trial = root / "jobs/tbench-r1-codex-termorch" / (task + "__1")
                 trial.mkdir(parents=True)
                 (trial / "result.json").write_text(json.dumps(trial_result(task, "x", amount, None)))
-            additional = root / "jobs/tbench-r1-codex-termorcharness/a__2"
+            additional = root / "jobs/tbench-r1-codex-termorch/a__2"
             additional.mkdir()
             (additional / "result.json").write_text(json.dumps(trial_result("a", "x", None, None)))
             result = decisive.analyze(self.p, root)
-            arm = next(a for a in result["arms"] if a["arm"] == "codex-termorcharness")
+            arm = next(a for a in result["arms"] if a["arm"] == "codex-termorch")
             self.assertEqual(arm["knownUsd"], 1.5)
             self.assertIsNone(arm["usd"])
             failed = next(t for t in result["trials"] if t["task"] == "a")
@@ -722,17 +722,17 @@ class TasksAndPlan(unittest.TestCase):
             (root / "tasks/tbench.txt").write_text("a\n")
             (root / "state").mkdir()
             (root / "state/jobs.tsv").write_text(
-                "tbench\tcodex-termorcharness\t1\tpilot-tbench-codex-termorcharness\tdone\n"
-                "tbench\tcodex-termorcharness\t6\ttbench-r6-codex-termorcharness\tdone\n"
-                "tbench\tcodex-termorcharness\t1\ttbench-r1-codex-termorcharness\tstarted\n"
-                "tbench\tcodex-termorcharness\t1\ttbench-r1-codex-termorcharness\tattempt_finished\n"
-                "tbench\tcodex-termorcharness\t1\ttbench-r1-codex-termorcharness\tdone\n")
-            for job, reward in (("pilot-tbench-codex-termorcharness", "1"), ("tbench-r6-codex-termorcharness", "1"),
-                                ("tbench-r1-codex-termorcharness", "0")):
+                "tbench\tcodex-termorch\t1\tpilot-tbench-codex-termorch\tdone\n"
+                "tbench\tcodex-termorch\t6\ttbench-r6-codex-termorch\tdone\n"
+                "tbench\tcodex-termorch\t1\ttbench-r1-codex-termorch\tstarted\n"
+                "tbench\tcodex-termorch\t1\ttbench-r1-codex-termorch\tattempt_finished\n"
+                "tbench\tcodex-termorch\t1\ttbench-r1-codex-termorch\tdone\n")
+            for job, reward in (("pilot-tbench-codex-termorch", "1"), ("tbench-r6-codex-termorch", "1"),
+                                ("tbench-r1-codex-termorch", "0")):
                 trial = root / "jobs" / job / "a__1"
                 trial.mkdir(parents=True)
                 (trial / "result.json").write_text(json.dumps(trial_result("a", reward, 1.0, None)))
-            reps = decisive.collect(self.p, root)[("tbench", "codex-termorcharness")]["a"]
+            reps = decisive.collect(self.p, root)[("tbench", "codex-termorch")]["a"]
             self.assertEqual(set(reps), {1})
             self.assertFalse(reps[1]["success"])
             self.assertEqual(reps[1]["usd"], 1.0)
@@ -802,29 +802,29 @@ class ReviewArm(unittest.TestCase):
     p = test_protocol([])
 
     def test_the_arm_options_reach_wave_sh(self):
-        self.assertEqual(decisive.agent_options(self.p, "codex-termorcharness-review"),
+        self.assertEqual(decisive.agent_options(self.p, "codex-termorch-review"),
                          ["FLAGS=search.grep,runtime.context=on,runtime.verify=on", "REVIEW=always"])
-        self.assertEqual(decisive.agent_options(self.p, "codex-termorcharness-ctx"),
+        self.assertEqual(decisive.agent_options(self.p, "codex-termorch-ctx"),
                          ["FLAGS=search.grep,runtime.context=on,runtime.verify=off"])
-        control = decisive.agent_options(self.p, "codex-termorcharness-workers-control")
+        control = decisive.agent_options(self.p, "codex-termorch-workers-control")
         self.assertEqual(control, ["FLAGS=search.grep,runtime.context=on,runtime.verify=off", "WORKTREE=on"])
-        self.assertEqual(decisive.agent_options(self.p, "codex-termorcharness-workers"),
+        self.assertEqual(decisive.agent_options(self.p, "codex-termorch-workers"),
                          control + ["WORKERS=on"])
         # The H1 arms keep the command of before.
-        self.assertEqual(decisive.agent_options(self.p, "codex-termorcharness"), [])
+        self.assertEqual(decisive.agent_options(self.p, "codex-termorch"), [])
         with self.assertRaises(decisive.ProtocolError):
             decisive.agent_options(self.p, "nope")
 
     def test_a_review_arm_must_preregister_always_and_verify(self):
         p = json.loads((HERE / "protocol.json").read_text())
         arms = {a["id"]: a for a in p["arms"]}
-        arms["codex-termorcharness-review"]["review"] = "on_failure"
+        arms["codex-termorch-review"]["review"] = "on_failure"
         self.assertTrue(any("trigger always" in x for x in decisive.protocol_problems(p)))
-        arms["codex-termorcharness-review"]["review"] = "always"
-        arms["codex-termorcharness-review"]["flags"] = ["runtime.context=on", "runtime.verify=off"]
+        arms["codex-termorch-review"]["review"] = "always"
+        arms["codex-termorch-review"]["flags"] = ["runtime.context=on", "runtime.verify=off"]
         self.assertTrue(any("runtime.verify=on" in x for x in decisive.protocol_problems(p)))
-        arms["codex-termorcharness-review"]["flags"] = ["runtime.verify=on"]
-        arms["codex-termorcharness-ctx"]["flags"] = ["runtime.verify=on"]
+        arms["codex-termorch-review"]["flags"] = ["runtime.verify=on"]
+        arms["codex-termorch-ctx"]["flags"] = ["runtime.verify=on"]
         self.assertTrue(any("without review" in x for x in decisive.protocol_problems(p)))
 
     def test_a_verified_candidate_without_reviewer_is_invalid(self):
@@ -845,17 +845,17 @@ class ReviewArm(unittest.TestCase):
     def test_collect_counts_a_review_not_applied_as_invalid(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            spec = {"tasks": {"modif": ["m01", "m02", "m03"]}, "guard": [], "arms": {"modif/codex-termorcharness-review": {
+            spec = {"tasks": {"modif": ["m01", "m02", "m03"]}, "guard": [], "arms": {"modif/codex-termorch-review": {
                 "usd": 1.0, "rows": ["11111", "11111", "11111"],
                 "metadata": {"reviewTrigger": "always", "verifications": 1, "reviews": 0}}}}
             build_campaign(root, spec, self.p["repeat"])
             # One trial did review: it alone counts.
-            trial = root / "jobs" / "modif-r1-codex-termorcharness-review" / "m01__abc1" / "result.json"
+            trial = root / "jobs" / "modif-r1-codex-termorch-review" / "m01__abc1" / "result.json"
             result = json.loads(trial.read_text())
             result["agent_result"]["metadata"]["reviews"] = 1
             trial.write_text(json.dumps(result))
             out = decisive.analyze(self.p, root)
-            (row,) = [a for a in out["arms"] if a["arm"] == "codex-termorcharness-review"]
+            (row,) = [a for a in out["arms"] if a["arm"] == "codex-termorch-review"]
             self.assertEqual((row["valid"], row["reviewNotApplied"], row["passed"]), (1, 14, 1))
             self.assertIn("Invalid: review not applied", decisive.markdown(out))
 
@@ -868,7 +868,7 @@ class EngineVersions(unittest.TestCase):
             self.assertEqual(start["codexLinux"], "absent")
             self.assertEqual(decisive.versions(path, start, "t0"), [])
             recorded = json.loads(path.read_text())
-            self.assertEqual(recorded["format"], "termorcharness-decisive-versions/1")
+            self.assertEqual(recorded["format"], "termorch-decisive-versions/1")
             self.assertEqual(recorded["programs"]["claudeCode"], "2.1.322")
             self.assertEqual(decisive.versions(path, dict(start), "t1"), [])
             # Claude Code updated itself in the middle: refused, nothing rewritten.
@@ -898,14 +898,14 @@ def fake_program(path: Path, body: str) -> None:
     path.chmod(0o755)
 
 
-def fake_termorcharness(path: Path, calls: Path) -> None:
-    """A fake termorcharness: `--help`, `programs --json` (the programs it would run, read from
-    TERMORCHARNESS_CLAUDE and TERMORCHARNESS_CODEX as the real one does) and any other command appended to `calls`."""
+def fake_termorch(path: Path, calls: Path) -> None:
+    """A fake termorch: `--help`, `programs --json` (the programs it would run, read from
+    TERMORCH_KERNEL_CLAUDE and TERMORCH_KERNEL_CODEX as the real one does) and any other command appended to `calls`."""
     fake_program(path, "\n".join([
         'if [ "$1" = --help ]; then echo "  --repeat <n>"; exit 0; fi',
         'if [ "$1" = programs ]; then',
-        '  c=$("$TERMORCHARNESS_CLAUDE" --version | cut -d" " -f1); x=$("$TERMORCHARNESS_CODEX" --version | cut -d" " -f2)',
-        '  printf \'{"format":"termorcharness-programs/1","claude":{"path":"%s","version":"%s"},"codex":{"path":"%s","version":"%s"}}\\n\' "$TERMORCHARNESS_CLAUDE" "$c" "$TERMORCHARNESS_CODEX" "$x"',
+        '  c=$("$TERMORCH_KERNEL_CLAUDE" --version | cut -d" " -f1); x=$("$TERMORCH_KERNEL_CODEX" --version | cut -d" " -f2)',
+        '  printf \'{"format":"termorch-programs/1","claude":{"path":"%s","version":"%s"},"codex":{"path":"%s","version":"%s"}}\\n\' "$TERMORCH_KERNEL_CLAUDE" "$c" "$TERMORCH_KERNEL_CODEX" "$x"',
         '  exit 0',
         'fi',
         f'echo "$*" >> {calls}',
@@ -924,12 +924,12 @@ class LauncherAttemptRecovery(unittest.TestCase):
                 (root / "state").mkdir()
                 (root / "tasks").mkdir()
                 (root / "jobs").mkdir()
-                job = "tbench-r1-codex-termorcharness"
+                job = "tbench-r1-codex-termorch"
                 if has_directory:
                     (root / "jobs" / job).mkdir()
                 state = root / "state" / "jobs.tsv"
-                state.write_text(f"tbench\tcodex-termorcharness\t1\t{job}\tstarted\n" + (
-                    f"tbench\tcodex-termorcharness\t1\t{job}\tattempt_finished\n" if finished else ""))
+                state.write_text(f"tbench\tcodex-termorch\t1\t{job}\tstarted\n" + (
+                    f"tbench\tcodex-termorch\t1\t{job}\tattempt_finished\n" if finished else ""))
                 script = f'''set -euo pipefail
 CAMPAIGN={shlex.quote(str(root))}
 JOBS="$CAMPAIGN/jobs"
@@ -940,7 +940,7 @@ INCOMPLETE=0
 run_harbor_job() {{{body}
 }}
 harbor_command() {{ touch "$CAMPAIGN/relaunched"; }}
-run_harbor_job tbench codex-termorcharness 1 {job} unused
+run_harbor_job tbench codex-termorch 1 {job} unused
 printf 'INCOMPLETE=%s\\n' "$INCOMPLETE"
 '''
                 result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
@@ -960,10 +960,10 @@ class LauncherVersionRule(unittest.TestCase):
             calls = tmp / "calls.txt"
             fake_program(tmp / "claude", 'echo "2.1.322 (Claude Code)"')
             fake_program(tmp / "codex", 'echo "codex-cli 0.164.0"')
-            fake_termorcharness(tmp / "termorcharness", calls)
+            fake_termorch(tmp / "termorch", calls)
             env = {k: v for k, v in os.environ.items() if k not in CLAUDE_CREDENTIALS}
-            env.update(DECISIVE_HOME=str(tmp / "home"), DECISIVE_ALLOW_DIRTY="1", TERMORCHARNESS_BIN=str(tmp / "termorcharness"),
-                       TERMORCHARNESS_CLAUDE=str(tmp / "claude"), TERMORCHARNESS_CODEX=str(tmp / "codex"))
+            env.update(DECISIVE_HOME=str(tmp / "home"), DECISIVE_ALLOW_DIRTY="1", TERMORCH_KERNEL_BIN=str(tmp / "termorch"),
+                       TERMORCH_KERNEL_CLAUDE=str(tmp / "claude"), TERMORCH_KERNEL_CODEX=str(tmp / "codex"))
             run = [str(HERE / "run.sh"), "--phase", "guard", "--yes"]
             first = subprocess.run(run, env=env, capture_output=True, text=True)
             self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
@@ -989,11 +989,11 @@ class LauncherClaudeCredential(unittest.TestCase):
         self.calls = tmp / "calls.txt"
         fake_program(tmp / "claude", 'echo "2.1.322 (Claude Code)"')
         fake_program(tmp / "codex", 'echo "codex-cli 0.164.0"')
-        fake_termorcharness(tmp / "termorcharness", self.calls)
+        fake_termorch(tmp / "termorch", self.calls)
         self.env = {k: v for k, v in os.environ.items() if k not in CLAUDE_CREDENTIALS}
         self.env.update(DECISIVE_HOME=str(tmp / "home"), DECISIVE_ALLOW_DIRTY="1",
-                        TERMORCHARNESS_BIN=str(tmp / "termorcharness"), TERMORCHARNESS_CLAUDE=str(tmp / "claude"),
-                        TERMORCHARNESS_CODEX=str(tmp / "codex"))
+                        TERMORCH_KERNEL_BIN=str(tmp / "termorch"), TERMORCH_KERNEL_CLAUDE=str(tmp / "claude"),
+                        TERMORCH_KERNEL_CODEX=str(tmp / "codex"))
         self.home = tmp / "home"
 
     def tearDown(self):
@@ -1023,7 +1023,7 @@ class LauncherClaudeCredential(unittest.TestCase):
         self.assertIn("CLAUDE_AUTH=api-key", chosen.stdout)
         neither = self.run_sh("--dry-run", "--phase", "tbench")
         self.assertIn("bras Claude sur Harbor indisponibles", neither.stdout)
-        self.assertIn("bloqué : claude-termorcharness", neither.stdout)
+        self.assertIn("bloqué : claude-termorch", neither.stdout)
 
     def test_the_kind_is_recorded_and_a_change_refused(self):
         first = self.run_sh("--phase", "guard", "--yes", CLAUDE_CODE_OAUTH_TOKEN=FAKE_TOKEN)
@@ -1048,7 +1048,7 @@ class LauncherClaudeCredential(unittest.TestCase):
 
 
 class LauncherCodexVersionRule(unittest.TestCase):
-    """The guard runs the latest installed Codex, as termorcharness does (termorcharness_core::engine_program): a newer one than
+    """The guard runs the latest installed Codex, as termorch does (termorch_kernel_core::engine_program): a newer one than
     the validated CODEX_VERSION is recorded and run without guarantee; an older one is refused before anything
     runs. Fake programs only: no model, no Harbor."""
 
@@ -1056,10 +1056,10 @@ class LauncherCodexVersionRule(unittest.TestCase):
         calls = tmp / "calls.txt"
         fake_program(tmp / "claude", 'echo "2.1.322 (Claude Code)"')
         fake_program(tmp / "codex", f'echo "codex-cli {codex_version}"')
-        fake_termorcharness(tmp / "termorcharness", calls)
+        fake_termorch(tmp / "termorch", calls)
         env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
-        env.update(DECISIVE_HOME=str(tmp / "home"), DECISIVE_ALLOW_DIRTY="1", TERMORCHARNESS_BIN=str(tmp / "termorcharness"),
-                   TERMORCHARNESS_CLAUDE=str(tmp / "claude"), TERMORCHARNESS_CODEX=str(tmp / "codex"))
+        env.update(DECISIVE_HOME=str(tmp / "home"), DECISIVE_ALLOW_DIRTY="1", TERMORCH_KERNEL_BIN=str(tmp / "termorch"),
+                   TERMORCH_KERNEL_CLAUDE=str(tmp / "claude"), TERMORCH_KERNEL_CODEX=str(tmp / "codex"))
         run = subprocess.run([str(HERE / "run.sh"), "--phase", "guard", "--yes"], env=env, capture_output=True,
                              text=True)
         return run, calls
@@ -1067,7 +1067,7 @@ class LauncherCodexVersionRule(unittest.TestCase):
     def validated(self) -> str:
         import re  # local: keeps this Codex block apart from the module's shared imports
 
-        release = (HERE.parents[2] / "crates/termorcharness-engine-codex/src/release.rs").read_text()
+        release = (HERE.parents[2] / "kernel/engine-codex/src/release.rs").read_text()
         return re.search(r'CODEX_VERSION: &str = "([0-9.]+)";', release).group(1)
 
     def test_a_newer_codex_is_recorded_and_run_without_guarantee(self):

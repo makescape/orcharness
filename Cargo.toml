@@ -1,7 +1,9 @@
 # Crates follow the blocks of the reference schema in `docs/`.
-# The root package is the harness driver: CLI, use cases and benchmark.
+# rpc/ is the contract shared by the two harnesses; kernel/ is the full harness (kernel/cli is its
+# driver: CLI, use cases and benchmark); bash/ is the minimal harness.
 [workspace]
-members = ["crates/*", "host/*", "bash"]
+members = ["rpc", "kernel/*", "bash"]
+exclude = ["kernel/claude-sdk"]
 resolver = "2"
 
 [workspace.package]
@@ -12,30 +14,30 @@ publish = false
 
 # Dependency versions belong to this workspace; consumers lock their own resolution.
 [workspace.dependencies]
-# Masking the secret values of a task's folder in every output (termorcharness-core, secret_values).
+# Masking the secret values of a task's folder in every output (termorch-kernel-core, secret_values).
 aho-corasick = "1"
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-termorcharness-api = { path = "crates/termorcharness-api" }
-termorcharness-bench = { path = "crates/termorcharness-bench" }
+termorch-kernel-api = { path = "kernel/api" }
+termorch-kernel-bench = { path = "kernel/bench" }
 # Without its default `orchestration`: a crate that needs workers, plans or the review
-# loop enables it (termorcharness-host, the CLI); the others build against the core alone.
-termorcharness-core = { path = "crates/termorcharness-core", default-features = false }
-termorcharness-engine-acp = { path = "crates/termorcharness-engine-acp" }
-termorcharness-engine-claude = { path = "crates/termorcharness-engine-claude" }
-termorcharness-engine-codex = { path = "crates/termorcharness-engine-codex" }
-termorcharness-git = { path = "crates/termorcharness-git" }
-# A machine's harness (bins termorcharness-server and termorcharnessd); a client takes it by path.
-termorcharness-host = { path = "host/termorcharness-host" }
-termorcharness-kernel = { path = "crates/termorcharness-kernel" }
-termorcharness-mcp = { path = "crates/termorcharness-mcp" }
-termorcharness-platform = { path = "crates/termorcharness-platform" }
-termorcharness-protocol = { path = "crates/termorcharness-protocol" }
+# loop enables it (termorch-kernel-host, the CLI); the others build against the core alone.
+termorch-kernel-core = { path = "kernel/core", default-features = false }
+termorch-kernel-engine-acp = { path = "kernel/engine-acp" }
+termorch-kernel-engine-claude = { path = "kernel/engine-claude" }
+termorch-kernel-engine-codex = { path = "kernel/engine-codex" }
+termorch-kernel-git = { path = "kernel/git" }
+# A machine's harness (bins termorch-kernel-server and termorch-kerneld); a client takes it by path.
+termorch-kernel-host = { path = "kernel/host" }
+termorch-kernel-python = { path = "kernel/python" }
+termorch-kernel-mcp = { path = "kernel/mcp" }
+termorch-kernel-platform = { path = "kernel/platform" }
+termorch-kernel-frames = { path = "kernel/frames" }
 # The contract between a client and the harness: serde and serde_json only (harness/host).
-termorcharness-rpc = { path = "host/termorcharness-rpc" }
-termorcharness-search = { path = "crates/termorcharness-search" }
-termorcharness-sandbox = { path = "crates/termorcharness-sandbox" }
-termorcharness-store = { path = "crates/termorcharness-store" }
+termorch-rpc = { path = "rpc" }
+termorch-kernel-search = { path = "kernel/search" }
+termorch-kernel-sandbox = { path = "kernel/sandbox" }
+termorch-kernel-store = { path = "kernel/store" }
 flate2 = "1"
 globset = "0.4.21"
 http-body-util = "0.1.5"
@@ -50,10 +52,10 @@ rayon = "1.12"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 regex = "1.13"
 regex-syntax = "0.8.11"
-# HTTPS of termorcharness-host only (harness/host): never in harness/crates.
+# HTTPS of termorch-kernel-host only (harness/host): never in harness/crates.
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
-# TLS of the MCP client, on ring: no aws-lc (cmake, nasm) in the musl build of termorcharness-server.
+# TLS of the MCP client, on ring: no aws-lc (cmake, nasm) in the musl build of termorch-kernel-server.
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-platform-verifier = "0.7.1"
 serde = { version = "1", features = ["derive"] }
@@ -62,68 +64,15 @@ sha2 = "0.10"
 tar = "0.4"
 thiserror = "2"
 tempfile = "3"
-# TypeScript of the wire contract (termorcharness-rpc), in its tests only: never in a build.
+# TypeScript of the wire contract (termorch-rpc), in its tests only: never in a build.
 ts-rs = "12.0.1"
-# Codex's `config.toml` (termorcharness-core, mcp_servers/codex.rs): parse only, spans kept,
+# Codex's `config.toml` (termorch-kernel-core, mcp_servers/codex.rs): parse only, spans kept,
 # tables in file order; no serde, no writer.
 toml = { version = "1.2.3", default-features = false, features = ["parse", "preserve_order"] }
 tokio = { version = "1.54", features = ["macros", "net", "rt", "signal", "sync", "time"] }
 url = "2"
 # The macOS packages of an ACP agent (OpenCode) are zip files: read only, deflate only.
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
-
-[package]
-name = "termorcharness"
-description = "termorcharness v2 harness: CLI, use cases, and benchmark on top of the schema crates."
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-publish.workspace = true
-
-[features]
-default = ["orchestration"]
-# Workers, orchestration plans and the experimental review loop (termorcharness-core).
-orchestration = ["termorcharness-core/orchestration"]
-# Bench binary only (Terminal-Bench, Linux musl): compiles in the `container` sandbox
-# mode (TERMORCHARNESS_SANDBOX=container, `run --in-place`) and the operator's Claude Code OAuth
-# token (`--claude-oauth-token-file`). Never in a build for the user.
-tbench = ["termorcharness-sandbox/container", "termorcharness-engine-claude/tbench"]
-# Antigravity (`agy`), the native ACP agent on standby: built only on request
-# (`cargo build --features agy`, docs/agents/acp-native-agents.md). Never in a build for the user.
-agy = ["termorcharness-host/agy", "termorcharness-engine-acp/agy"]
-
-[dependencies]
-termorcharness-api.workspace = true
-termorcharness-bench.workspace = true
-termorcharness-platform.workspace = true
-termorcharness-core.workspace = true
-termorcharness-engine-acp.workspace = true
-termorcharness-engine-claude.workspace = true
-termorcharness-engine-codex.workspace = true
-termorcharness-git.workspace = true
-# The machine's vault, for `secret set|remove|list` (the secret broker's identities).
-termorcharness-host.workspace = true
-termorcharness-kernel.workspace = true
-termorcharness-mcp.workspace = true
-termorcharness-protocol.workspace = true
-termorcharness-sandbox.workspace = true
-termorcharness-search.workspace = true
-termorcharness-store.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
-
-# `secret set` reads a value from the terminal without echo (termios).
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
-
-[dev-dependencies]
-libc.workspace = true
-rcgen.workspace = true
-# A crash between two journal entries, made by cutting the journal (`plan_combine`).
-rusqlite.workspace = true
-rustls.workspace = true
-tempfile.workspace = true
 
 [profile.dev]
 debug = "line-tables-only"

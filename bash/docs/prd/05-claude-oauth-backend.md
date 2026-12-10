@@ -1,12 +1,12 @@
 # PRD 05: Claude backend through OAuth (subscription) via `claude -p`
 
 ## Context
-leanharness today calls `POST /v1/messages` with `x-api-key` (`src/api.rs`). Kevin wants the
-default backend to go through the Claude subscription, like termorcharness: the official `claude -p` CLI
-keeps the OAuth login, and leanharness only drives it. Detailed study (paths in termorcharness):
+termorch-bash today calls `POST /v1/messages` with `x-api-key` (`src/api.rs`). Kevin wants the
+default backend to go through the Claude subscription, like termorch-kernel: the official `claude -p` CLI
+keeps the OAuth login, and termorch-bash only drives it. Detailed study (paths in termorch-kernel):
 `.work/study-05.md` of the main checkout.
 
-Justification by the bench (AGENTS.md): the termorcharness arm goes through Claude Code; a leanharness
+Justification by the bench (AGENTS.md): the termorch-kernel arm goes through Claude Code; a termorch-bash
 arm on the same transport, the same account and the same Claude Code version compares the harnesses,
 not the transports. The reported cost stays an API equivalent computed from the tokens.
 
@@ -22,19 +22,19 @@ not the transports. The reported cost stays an API equivalent computed from the 
   measured on the default build.
 
 ### 2. `claude` backend (default)
-- Process: `claude` (variable `LEANHARNESS_CLAUDE`, else the `PATH`), started on the host, outside the sandbox,
+- Process: `claude` (variable `TERMORCH_BASH_CLAUDE`, else the `PATH`), started on the host, outside the sandbox,
   in the workdir, with:
   `-p --output-format stream-json --verbose --input-format stream-json --no-session-persistence
   --disable-slash-commands --tools "" --strict-mcp-config
   --mcp-config '{"mcpServers":{"lean":{"type":"sdk","name":"lean"}}}' --allowedTools mcp__lean__bash
   --setting-sources= --safe-mode --no-chrome --permission-mode default --permission-prompt-tool stdio
-  --system-prompt <leanharness prompt> --model <id>`.
+  --system-prompt <termorch-bash prompt> --model <id>`.
   `--bare` is excluded: it forbids OAuth.
   `--no-session-persistence` stays the default; the only exception is the optional session below.
 - Optional session (owner's decision, 03/12/2026, for the two-turn cases of the pilot bench):
   `--session-id <uuid>` opens a session that Claude Code keeps, `--resume <uuid>` resumes it in a new
   process (the two exclude each other; without them, nothing changes). The transcript is Claude Code's, in
-  its own folder (`~/.claude/projects/`): leanharness stores no memory. `--stop-file <path>` is the
+  its own folder (`~/.claude/projects/`): termorch-bash stores no memory. `--stop-file <path>` is the
   Stop: when the file appears, the running bash command is stopped (bwrap), the existing `interrupt` is
   sent, a `stop` line (with its delay) is journaled and the file is removed; with this
   file, a `tool_start` line precedes each bash call so that a bench sees an action start. `--then <text>` sends a second user
@@ -50,15 +50,15 @@ not the transports. The reported cost stays an API equivalent computed from the 
   the attempt ended on `model_refusal_no_fallback` (attempt `lean-4`). With it, attempt `lean-11` fell back
   to `claude-opus-5` after the second refusal (Claude Code retries once on the same model). A bench must say which model produced the result: the journal carries a
   `refusal` line and a `model_switch` line, and the `summary` the `models` list (see Journal).
-- A single tool, without a separate MCP process (termorcharness's approach, `engine/mcp.rs`): the `initialize`
-  control request declares `sdkMcpServers: ["lean"]`; leanharness itself answers the MCP messages
+- A single tool, without a separate MCP process (termorch-kernel's approach, `engine/mcp.rs`): the `initialize`
+  control request declares `sdkMcpServers: ["lean"]`; termorch-bash itself answers the MCP messages
   relayed as `control_request` of subtype `mcp_message` (`initialize`, `tools/list` with the single tool
   `bash` and its current schema, `ping`, `tools/call`). `tools/call` goes through the same `run_bash` as
   the API: bubblewrap sandbox, egress proxy, journal.
 - Closed by default: the `system/init` event must list exactly `mcp__lean__bash`, otherwise stop
   before any call. Every `can_use_tool` is refused except for `mcp__lean__bash`; a `tools/call` toward
   another tool receives `isError`. Any other control request receives an error, journaled.
-- Prompt: `--system-prompt` replaces Claude Code's with leanharness's (the repository's thesis:
+- Prompt: `--system-prompt` replaces Claude Code's with termorch-bash's (the repository's thesis:
   minimal context); the task is sent as the first stream-json user message.
 - Option mapping:
   `--max-tool-calls` counted on `tools/call`; the call over the limit is not run (an `isError` result),
@@ -72,7 +72,7 @@ not the transports. The reported cost stays an API equivalent computed from the 
   hooks and `CLAUDE.md` of Claude Code itself.
 
 ### 3. Authentication and secrets
-- Default: the host's login (`claude auth login`), read by Claude Code alone; leanharness never reads
+- Default: the host's login (`claude auth login`), read by Claude Code alone; termorch-bash never reads
   `~/.claude/.credentials.json` nor the keyring.
 - Option: `CLAUDE_CODE_OAUTH_TOKEN` (a `claude setup-token` token, run by Kevin); read at startup
   by the existing re-exec (`read_secrets`) and passed to `claude` only. Never in argv, never in the
@@ -80,7 +80,7 @@ not the transports. The reported cost stays an API equivalent computed from the 
 - Environment of `claude`: emptied, then an allow list (`PATH`, `HOME`, `LANG`, `TERM`, `TMPDIR`) plus
   `DISABLE_AUTOUPDATER=1` and `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` (with `--refusal-fallback`:
   `CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL=1` instead); every inherited `CLAUDE*` or `ANTHROPIC*` variable is removed (a single
-  identity, like termorcharness's `inherited_identity`).
+  identity, like termorch-kernel's `inherited_identity`).
 - Sandbox: nothing changes for `bash` (environment on an allow list, `$HOME` on tmpfs). `--sandbox none` is
   refused with the `claude` backend on the host: `bash` would read `~/.claude`. Only the `docker` executor
   (bench, below) replaces bubblewrap.
@@ -112,7 +112,7 @@ not the transports. The reported cost stays an API equivalent computed from the 
   has a use, `--allow-plain-http` and `bench/key_relay.py` are removed (no compatibility kept).
 
 ### 6. Codex
-- Not implemented in this PRD: it is not simple. termorcharness drives `codex app-server` with a
+- Not implemented in this PRD: it is not simple. termorch-kernel drives `codex app-server` with a
   dynamic tool and an attestation of the tool list (`experimentalRawEvents`), about 4,950 lines. The
   `Backend` trait must be able to host it; a PRD 06 will do it if the bench justifies it.
 
@@ -121,44 +121,44 @@ not the transports. The reported cost stays an API equivalent computed from the 
   launch to the contract: the same Claude Code version for both arms). `compare.sh` requires
   `CLAUDE_CODE_OAUTH_TOKEN` (a `claude setup-token` token, one account for both arms) and checks
   the host's `claude --version` against `CLAUDE_VERSION`.
-- leanharness arm (`bench/leanharness_agent.py`): an external Harbor agent (not *installed*), which starts
-  leanharness **on the host** with `--backend claude --sandbox docker:<user>@<container>` and the journal
+- termorch-bash arm (`bench/termorch_bash_agent.py`): an external Harbor agent (not *installed*), which starts
+  termorch-bash **on the host** with `--backend claude --sandbox docker:<user>@<container>` and the journal
   written straight into the attempt's log folder. New executor `docker:[<user>@]<container>`:
-  each command becomes `docker exec -i -e LEANHARNESS_EXEC=1 [-u <user>] -w <workdir> <container>
+  each command becomes `docker exec -i -e TERMORCH_BASH_EXEC=1 [-u <user>] -w <workdir> <container>
   timeout -s KILL <s> bash -c <cmd>` (stopping a `docker exec` client does not kill the container's process,
   hence `timeout` inside, and the marker that lets the adapter stop it when Harbor cancels the attempt);
   `AGENTS.md` and the skills index are read by this same executor. The container sees only the commands and
-  the marker: no token, no relay, no leanharness binary. The token does not enter Harbor's
-  environment (passed on to `docker compose`): the adapter reads it from a private file (`LEANHARNESS_TOKEN_FILE`).
+  the marker: no token, no relay, no termorch-bash binary. The token does not enter Harbor's
+  environment (passed on to `docker compose`): the adapter reads it from a private file (`TERMORCH_BASH_TOKEN_FILE`).
   The container is the `main` service of the attempt's Compose project, proven by a random file read back. Gone: the binary upload, the ptrace and ancestor guards,
   the gateway, `--allow-plain-http`, the cleaning of the token in the logs.
-- termorcharness arm: `compare.sh` finally runs it. The pinned adapter (`fad3b739`, mode
+- termorch-kernel arm: `compare.sh` finally runs it. The pinned adapter (`fad3b739`, mode
   `claude_auth=oauth` already present) runs Claude Code in the container; it is not modified.
-  New `bench/termorch_oauth_agent.py` (a subclass of `TermorcharnessAgent`): the container receives a
+  New `bench/termorch_oauth_agent.py` (a subclass of `TermorchAgent`): the container receives a
   fake token in the `sk-ant-oat01-<random>` format (it passes the prefix check), `HTTPS_PROXY` toward
-  the gateway and `NODE_EXTRA_CA_CERTS` toward an uploaded session CA; termorcharness does not remove
+  the gateway and `NODE_EXTRA_CA_CERTS` toward an uploaded session CA; termorch-kernel does not remove
   these two variables (`engine_env.rs`). New `bench/oauth_relay.py` (replaces `key_relay.py`) on
   the host: an ephemeral CA and certificate generated by `openssl` at startup, TLS terminated for
   `api.anthropic.com` only, `Authorization: Bearer <fake>` replaced by the real token (an uncompressed body
   required for masking), every other host tunneled (`CONNECT`) without being read, toward a public address
   only; no header or body journaled.
 - Step 0, before anything else: a manual attempt on one task shows that Claude Code (the contract's version)
-  accepts this proxy and this fake token. On failure, the termorcharness arm stays collected separately
+  accepts this proxy and this fake token. On failure, the termorch-kernel arm stays collected separately
   as in PRD 04, and the report says so.
 - `bench_results.py check` expects `agent.kwargs.claude_auth=oauth` and the new agent.
-- Known limit, the same as the current relay: from the termorcharness container, the fake token
+- Known limit, the same as the current relay: from the termorch-kernel container, the fake token
   allows calls to the model on the subscription, for the duration of the launch; the real token never enters it.
 
 ## Out of scope
-Codex backend, ACP, TypeScript Agent SDK bridge (termorcharness has one, `claude -p` is enough here), session
-resumption by leanharness itself (recap, its own memory; only the optional Claude Code session
+Codex backend, ACP, TypeScript Agent SDK bridge (termorch-kernel has one, `claude -p` is enough here), session
+resumption by termorch-bash itself (recap, its own memory; only the optional Claude Code session
 above is allowed, since 03/12/2026), compaction, confinement of the `claude` process itself (it has no
 tool).
 
 ## Success criteria
-- Without `ANTHROPIC_API_KEY`, `leanharness run` solves a simple task on the host's login; the journal
+- Without `ANTHROPIC_API_KEY`, `termorch-bash run` solves a simple task on the host's login; the journal
   has the input, output, cache read and cache written tokens of each request, consistent with `result`.
-- A contract test without a model (a fake `claude` in Python, like termorcharness's `tests/fake_claude.py`)
+- A contract test without a model (a fake `claude` in Python, like termorch-kernel's `tests/fake_claude.py`)
   proves: the flags above, the stop if `system/init` shows another tool, the refusal
   of foreign `can_use_tool`, the `--max-tool-calls` and `--max-turns` limits, the deduplication by
   `message.id`.

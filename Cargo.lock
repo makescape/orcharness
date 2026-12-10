@@ -1070,14 +1070,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
-name = "leanharness"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "ureq",
-]
-
-[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2132,7 +2124,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "termorcharness"
+name = "termorch-bash"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "termorch-kernel"
 version = "0.2.44"
 dependencies = [
  "libc",
@@ -2142,26 +2142,26 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "termorcharness-api",
- "termorcharness-bench",
- "termorcharness-core",
- "termorcharness-engine-acp",
- "termorcharness-engine-claude",
- "termorcharness-engine-codex",
- "termorcharness-git",
- "termorcharness-host",
- "termorcharness-kernel",
- "termorcharness-mcp",
- "termorcharness-platform",
- "termorcharness-protocol",
- "termorcharness-sandbox",
- "termorcharness-search",
- "termorcharness-store",
+ "termorch-kernel-api",
+ "termorch-kernel-bench",
+ "termorch-kernel-core",
+ "termorch-kernel-engine-acp",
+ "termorch-kernel-engine-claude",
+ "termorch-kernel-engine-codex",
+ "termorch-kernel-frames",
+ "termorch-kernel-git",
+ "termorch-kernel-host",
+ "termorch-kernel-mcp",
+ "termorch-kernel-platform",
+ "termorch-kernel-python",
+ "termorch-kernel-sandbox",
+ "termorch-kernel-search",
+ "termorch-kernel-store",
  "thiserror",
 ]
 
 [[package]]
-name = "termorcharness-api"
+name = "termorch-kernel-api"
 version = "0.2.44"
 dependencies = [
  "http-body-util",
@@ -2171,16 +2171,16 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "termorcharness-core",
- "termorcharness-platform",
- "termorcharness-store",
+ "termorch-kernel-core",
+ "termorch-kernel-platform",
+ "termorch-kernel-store",
  "thiserror",
  "tokio",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
-name = "termorcharness-bench"
+name = "termorch-kernel-bench"
 version = "0.2.44"
 dependencies = [
  "globset",
@@ -2188,19 +2188,19 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "termorcharness-core",
- "termorcharness-engine-codex",
- "termorcharness-git",
- "termorcharness-kernel",
- "termorcharness-mcp",
- "termorcharness-platform",
- "termorcharness-protocol",
- "termorcharness-store",
+ "termorch-kernel-core",
+ "termorch-kernel-engine-codex",
+ "termorch-kernel-frames",
+ "termorch-kernel-git",
+ "termorch-kernel-mcp",
+ "termorch-kernel-platform",
+ "termorch-kernel-python",
+ "termorch-kernel-store",
  "thiserror",
 ]
 
 [[package]]
-name = "termorcharness-core"
+name = "termorch-kernel-core"
 version = "0.2.44"
 dependencies = [
  "aho-corasick",
@@ -2215,37 +2215,37 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "termorcharness-git",
- "termorcharness-kernel",
- "termorcharness-mcp",
- "termorcharness-platform",
- "termorcharness-protocol",
- "termorcharness-sandbox",
- "termorcharness-search",
- "termorcharness-store",
+ "termorch-kernel-frames",
+ "termorch-kernel-git",
+ "termorch-kernel-mcp",
+ "termorch-kernel-platform",
+ "termorch-kernel-python",
+ "termorch-kernel-sandbox",
+ "termorch-kernel-search",
+ "termorch-kernel-store",
  "thiserror",
  "toml",
  "url",
 ]
 
 [[package]]
-name = "termorcharness-engine-acp"
+name = "termorch-kernel-engine-acp"
 version = "0.2.44"
 dependencies = [
  "libc",
  "serde",
  "serde_json",
  "tempfile",
- "termorcharness-core",
- "termorcharness-kernel",
- "termorcharness-platform",
- "termorcharness-sandbox",
+ "termorch-kernel-core",
+ "termorch-kernel-platform",
+ "termorch-kernel-python",
+ "termorch-kernel-sandbox",
  "thiserror",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
-name = "termorcharness-engine-claude"
+name = "termorch-kernel-engine-claude"
 version = "0.2.44"
 dependencies = [
  "libc",
@@ -2253,43 +2253,52 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "termorcharness-core",
- "termorcharness-kernel",
- "termorcharness-platform",
- "termorcharness-sandbox",
- "termorcharness-store",
+ "termorch-kernel-core",
+ "termorch-kernel-platform",
+ "termorch-kernel-python",
+ "termorch-kernel-sandbox",
+ "termorch-kernel-store",
  "thiserror",
 ]
 
 [[package]]
-name = "termorcharness-engine-codex"
+name = "termorch-kernel-engine-codex"
 version = "0.2.44"
 dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "termorcharness-core",
- "termorcharness-kernel",
- "termorcharness-platform",
- "termorcharness-sandbox",
- "termorcharness-store",
+ "termorch-kernel-core",
+ "termorch-kernel-platform",
+ "termorch-kernel-python",
+ "termorch-kernel-sandbox",
+ "termorch-kernel-store",
  "thiserror",
 ]
 
 [[package]]
-name = "termorcharness-git"
+name = "termorch-kernel-frames"
+version = "0.2.44"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "termorch-kernel-git"
 version = "0.2.44"
 dependencies = [
  "libc",
  "serde",
  "tempfile",
- "termorcharness-platform",
- "termorcharness-sandbox",
+ "termorch-kernel-platform",
+ "termorch-kernel-sandbox",
  "thiserror",
 ]
 
 [[package]]
-name = "termorcharness-host"
+name = "termorch-kernel-host"
 version = "0.2.44"
 dependencies = [
  "base64",
@@ -2307,38 +2316,23 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
- "termorcharness-api",
- "termorcharness-core",
- "termorcharness-engine-acp",
- "termorcharness-engine-claude",
- "termorcharness-engine-codex",
- "termorcharness-git",
- "termorcharness-kernel",
- "termorcharness-platform",
- "termorcharness-rpc",
- "termorcharness-sandbox",
- "termorcharness-store",
+ "termorch-kernel-api",
+ "termorch-kernel-core",
+ "termorch-kernel-engine-acp",
+ "termorch-kernel-engine-claude",
+ "termorch-kernel-engine-codex",
+ "termorch-kernel-git",
+ "termorch-kernel-platform",
+ "termorch-kernel-python",
+ "termorch-kernel-sandbox",
+ "termorch-kernel-store",
+ "termorch-rpc",
  "tokio",
  "zip",
 ]
 
 [[package]]
-name = "termorcharness-kernel"
-version = "0.2.44"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "termorcharness-platform",
- "termorcharness-protocol",
- "termorcharness-sandbox",
- "thiserror",
-]
-
-[[package]]
-name = "termorcharness-mcp"
+name = "termorch-kernel-mcp"
 version = "0.2.44"
 dependencies = [
  "base64",
@@ -2354,7 +2348,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "termorcharness-platform"
+name = "termorch-kernel-platform"
 version = "0.2.44"
 dependencies = [
  "dunce",
@@ -2364,25 +2358,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "termorcharness-protocol"
+name = "termorch-kernel-python"
 version = "0.2.44"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
+ "termorch-kernel-frames",
+ "termorch-kernel-platform",
+ "termorch-kernel-sandbox",
  "thiserror",
 ]
 
 [[package]]
-name = "termorcharness-rpc"
-version = "0.2.44"
-dependencies = [
- "serde",
- "serde_json",
- "ts-rs",
-]
-
-[[package]]
-name = "termorcharness-sandbox"
+name = "termorch-kernel-sandbox"
 version = "0.2.44"
 dependencies = [
  "landlock",
@@ -2390,13 +2381,13 @@ dependencies = [
  "seccompiler",
  "serde_json",
  "tempfile",
- "termorcharness-platform",
+ "termorch-kernel-platform",
  "thiserror",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
-name = "termorcharness-search"
+name = "termorch-kernel-search"
 version = "0.2.44"
 dependencies = [
  "globset",
@@ -2409,21 +2400,30 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "termorcharness-git",
- "termorcharness-platform",
+ "termorch-kernel-git",
+ "termorch-kernel-platform",
  "thiserror",
 ]
 
 [[package]]
-name = "termorcharness-store"
+name = "termorch-kernel-store"
 version = "0.2.44"
 dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
- "termorcharness-platform",
+ "termorch-kernel-platform",
  "thiserror",
+]
+
+[[package]]
+name = "termorch-rpc"
+version = "0.2.44"
+dependencies = [
+ "serde",
+ "serde_json",
+ "ts-rs",
 ]
 
 [[package]]

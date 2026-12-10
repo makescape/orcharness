@@ -1,0 +1,29 @@
+{
+  "title": "Analyse de ventes sur deux tours",
+  "goal": "Lire un CSV, écrire un rapport, puis le compléter au tour suivant. Avec termorch, les données restent dans le kernel Python entre les tours.",
+  "turns": [
+    "Analyze ventes.csv: total revenue (quantity × unit price), the 3 cities with the highest revenue and the best month. Write the summary to rapport.md (Markdown, amounts in euros).",
+    "Add a \"Monthly evolution\" section to rapport.md: each month's revenue and its % change from the previous month. Reuse the data you still have in memory instead of re-reading the file if you can."
+  ],
+  "checks": [
+    {
+      "label": "rapport écrit avec la meilleure ville",
+      "file": "rapport.md",
+      "contains": [
+        "Marseille"
+      ]
+    },
+    {
+      "label": "total exact (39 314,30 €)",
+      "cell": "import re\ndigits = re.sub(r'[^0-9]', '', open('rapport.md').read())\n'393143' in digits"
+    },
+    {
+      "label": "évolution mensuelle en % (avril : +14,9 %)",
+      "cell": "import re\nt = open('rapport.md').read()\nvalues = [float(v.replace(',', '.')) for v in re.findall(r'(\\d+[.,]\\d+)\\s*%', t)]\nany(abs(v - 14.88) < 0.06 for v in values)"
+    },
+    {
+      "label": "données d'origine intactes",
+      "unchanged": "ventes.csv"
+    }
+  ]
+}

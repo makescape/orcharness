@@ -5,13 +5,13 @@
 > Current state. The target model (provider instances, based on T3 Code, decision of 08/11/2026) is in
 > `provider-instances.md`: all new account code follows it, and each migration step updates that file.
 
-**Claude** follows the t3code model (decision of 05/11/2026): the user signs in within termorcharness, Claude Code
-keeps its login in a `CLAUDE_CONFIG_DIR`, and reads and renews it itself. termorcharness never reads, passes or renews
+**Claude** follows the t3code model (decision of 05/11/2026): the user signs in within termorch, Claude Code
+keeps its login in a `CLAUDE_CONFIG_DIR`, and reads and renews it itself. termorch never reads, passes or renews
 a token of these accounts, and makes no inference using this account. The one exception is the CLI account under the
-engine sandbox on Linux and Windows (decision of 02/12/2026, below): termorcharness reads that login's current access
+engine sandbox on Linux and Windows (decision of 02/12/2026, below): termorch reads that login's current access
 token from the CLI's own file at each start and passes it to Claude Code, never stores it, never renews it itself. No direct API calls with the Claude Code identity.
 The account and quotas are read from the control protocol, without inference: `initialize` (`account`) and `get_usage`
-(`rate_limits`, as in T3 Code), in `engine/account.rs` of `termorcharness-engine-claude`; the journal (`engine.claude.rate_limit`,
+(`rate_limits`, as in T3 Code), in `engine/account.rs` of `termorch-kernel-engine-claude`; the journal (`engine.claude.rate_limit`,
 which carries the account) is the fallback. A session refuses to start without a sign-in: `claude auth status` says so
 (`ClaudeEngine::connect`), except for a session prepared ahead, whose engine process is started first and whose
 `initialize` answer is the check when it names an account with its token source (`connect_started`, 01/12/2026,
@@ -29,40 +29,40 @@ The account is selected in `ModelPicker` and passed with the session (`account` 
 (`journaled_account`, `default` for an older journal). Changing it follows the engine-change path. Sub-agents use the
 task's account; sub-agents of a Codex task use the default account. Removing an account is refused while a session
 uses it or a sign-out for that account is in progress. A sign-in still pending (an added account whose page was closed,
-08/11/2026) no longer blocks removal: `reserve_removal` (`logins.rs` in `termorcharness-host`) cancels it, then waits for its
+08/11/2026) no longer blocks removal: `reserve_removal` (`logins.rs` in `termorch-kernel-host`) cancels it, then waits for its
 reservation to drop, which happens only after `claude auth login` is killed and waited for (`login_detached_as`), so
 the folder is no longer being written when it is deleted; after 40 s (`SIGN_IN_STOP`, longer than the 30 s for
 `claude auth status`, which does not read the cancellation), removal fails and the account stays. This wait happens
 outside the session lock, which the check "no session on this account" then reacquires for the duration of removal.
-The console also cancels the sign-in it knows about before calling remove, for an older `termorcharness-server` that still
+The console also cancels the sign-in it knows about before calling remove, for an older `termorch-kernel-server` that still
 refuses it ("Réessayer" (retry) works). `default` cannot be removed: it remains the account of a session without
 `account`. When not signed in, it leaves a machine's list as soon as another account can run (`shown`, called by
-`claude_account_list`, the `AccountBook` on the Claude entry in `termorcharness-host/src/engines.rs`, request of 07/11/2026),
+`claude_account_list`, the `AccountBook` on the Claude entry in `termorch-kernel-host/src/engines.rs`, request of 07/11/2026),
 except during its sign-in; by itself, it remains, because signing into it is the entry point.
 These accounts are named Claude only in this entry and in the engine crate: the host serves them through
 `HarnessHost::engine_accounts` and related methods, the console through `loadEngineAccounts` and
 `useEngineAccountsOn(engine, machine)` (`accounts.ts`, provider lists), and "Forfait et usage" (plan and usage), "Réglages → Connexions" (Settings → Connections)
 (`HostAccounts`), `ModelPicker` and "Nouvelle session" (New session) use them for every engine whose registry says `accounts`.
-The last selected account is stored per provider, `escape-<provider>-account-v1`: `termorcharness-claude-account-v1` for
+The last selected account is stored per provider, `escape-<provider>-account-v1`: `termorch-claude-account-v1` for
 Claude, the previous key. A session has only one `account`, that of the engine with multiple accounts (`accountsEngine`:
 its own, otherwise the first in the registry).
 
 The **CLI account** (`cli`, "Compte du CLI" (CLI account), request of 06/11/2026, based on T3 Code) replaces the rule
 "escape does not borrow the login from `~/.claude`": Claude Code runs there with its default configuration, without
-`CLAUDE_CONFIG_DIR` and with the real HOME, with the same isolation flags as every termorcharness session
+`CLAUDE_CONFIG_DIR` and with the real HOME, with the same isolation flags as every termorch session
 (`--setting-sources=`, `--safe-mode`, `--strict-mcp-config`, `--tools ""`, `--no-session-persistence` (the other accounts
 keep a task's sessions, [task-runtime.md](task-runtime.md#history-and-resume)),
 `--disable-slash-commands`, `CLAUDE*` and `ANTHROPIC*` variables removed). Listed only if `claude auth status` says
-it is signed in; termorcharness does not sign it in or out, writes nothing in `~/.claude`, and its menu only keeps
+it is signed in; termorch does not sign it in or out, writes nothing in `~/.claude`, and its menu only keeps
 "Actualiser" (Refresh).
 Under Seatbelt with `engine.sandbox`, the profile opens `~/.claude` and `~/.claude.json` with their sibling files
-`~/.claude.json.<suffix>` allowed to be created (`writable_siblings` in `termorcharness-sandbox`, a Seatbelt regex), nothing
+`~/.claude.json.<suffix>` allowed to be created (`writable_siblings` in `termorch-kernel-sandbox`, a Seatbelt regex), nothing
 else from HOME, because Claude Code saves it by taking a lock `~/.claude.json.lock` and renaming a
 `~/.claude.json.tmp.<pid>.<hex>` (measured on 07/11/2026 with 2.1.319: without them, its lock is refused and the save
 is lost, without the turn failing). On Linux and Windows with `engine.sandbox`, enabled by default since 08/11/2026
 (DEV-ESC-85, `permission-modes.md`), neither Landlock nor an AppContainer grants that family of names, so the CLI
 account runs as Codex's does (`with_cli_login`, 02/12/2026; `CLI_UNSANDBOXABLE`, which refused it there, is removed):
-Claude Code runs in termorcharness's `claude-cli` (`CLAUDE_CONFIG_DIR`, HOME and transcripts there) and receives only the
+Claude Code runs in termorch's `claude-cli` (`CLAUDE_CONFIG_DIR`, HOME and transcripts there) and receives only the
 CLI's current access token, read from `~/.claude/.credentials.json` (`claudeAiOauth.accessToken`) at each start, in
 `CLAUDE_CODE_OAUTH_TOKEN` (`accounts::CLI_TOKEN_ONLY`, `CLI_TOKEN_ENV`). Never the refresh token (the parser skips it),
 never a copy of the file: a temporary config dir with a link to it was rejected, since Claude Code rewrites its
@@ -70,7 +70,7 @@ credentials by rename and would fork the single-use refresh token away from the 
 expiry (`RENEW_MARGIN`, Claude Code's own window: it renews no sooner), the token is renewed first by the official CLI,
 outside the sandbox, in the user's own configuration: `claude auth status --text` renews it without a model call
 (measured with 2.1.334 on 02/12/2026; `--json` renews nothing), then the file is read again. Still expiring, the start
-is refused with `CLI_RENEW_FAILED` ("ouvre Claude Code une fois pour renouveler la connexion"); termorcharness never
+is refused with `CLI_RENEW_FAILED` ("ouvre Claude Code une fois pour renouveler la connexion"); termorch never
 renews it itself. The CLI's login is always read on the host (`auth::cli_status`, `--json`, no renewal). The token
 is read when Claude Code starts, and Claude Code 2.1.334 asks its host for a new one only for its desktop and IDE
 entrypoints (`CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH`). A renewal by any Claude Code of the machine revokes the token a
@@ -87,7 +87,7 @@ with `CLI_TOKEN_STALE`, and the host starts a new one on the current token, with
 ([engine-restarts.md](engine-restarts.md)): the CLI account keeps no session on disk (`keeps_sessions`), so there is
 no `--resume` to go on in. A turn refused that way fails with `CLI_TOKEN_STALE` ("la connexion de Claude Code a été
 renouvelée sur la machine pendant que Claude tournait encore avec l’ancienne"), never as signed out. That diagnostic
-promises nothing: the host's own restart notice says what follows, and the `termorcharness` CLI command, which keeps
+promises nothing: the host's own restart notice says what follows, and the `termorch` CLI command, which keeps
 its engine and stops at the first failure, restarts nothing. To word it, the failed turn never renews: it runs while a
 result is handled, an interrupt's drain included. It only reads the CLI's file (`cli_current_token`) and compares: a
 different usable token there says `CLI_TOKEN_STALE`, even after a failed renewal (the CLI renewed since; the next check
@@ -109,15 +109,15 @@ sub-agent on another engine), sets `Bound::cli_fallback` (`bind_entry`, 06/12/20
 nothing was named, so no session of the window ever fell back and a machine signed in only through Claude Code was
 refused with `NOT_LOGGED_IN`); the CLI's runs, with or without `--account default`. Another account's instance, an
 API key, an OpenRouter gateway or a home named with `--claude-home` never falls back. With neither signed in the start
-is refused with `NOT_LOGGED_IN`, which names `claude auth login` beside termorcharness's own sign-in. The listing already leaves a signed-out default account out beside the CLI account
-(`shown`), which is then the first one. `termorcharness login --engine claude` without `--account` says "Already logged in
+is refused with `NOT_LOGGED_IN`, which names `claude auth login` beside termorch's own sign-in. The listing already leaves a signed-out default account out beside the CLI account
+(`shown`), which is then the first one. `termorch-kernel login --engine claude` without `--account` says "Already logged in
 through Claude Code" instead of starting a sign-in, only once the start path's own check passes (`cli_login_usable`: the
-token readable and fresh, or renewed by the CLI); otherwise it says why and signs in termorcharness's own account
-(`--account default` does so anyway). `termorcharness status` says "via Claude Code (login du CLI)". The same for Codex:
+token readable and fresh, or renewed by the CLI); otherwise it says why and signs in termorch's own account
+(`--account default` does so anyway). `termorch-kernel status` says "via Claude Code (login du CLI)". The same for Codex:
 the CLI's runs take `codex-home`, else `~/.codex/auth.json` (`with_cli_login`), whose login is read, and renewed by the
-CLI, only once `codex-home` says it has none; `termorcharness login` says "Already logged in to ChatGPT through the Codex CLI"
+CLI, only once `codex-home` says it has none; `termorch-kernel login` says "Already logged in to ChatGPT through the Codex CLI"
 once the login is usable as a start would find it (`cli_login_usable`), and its sign-in and sign-out only ever touch
-`codex-home` (`tests/cli_login.rs`). Errors never carry the borrowed token: secret values are masked in Claude Code's stderr before it is cut short
+`codex-home` (`kernel/cli/tests/cli_login.rs`). Errors never carry the borrowed token: secret values are masked in Claude Code's stderr before it is cut short
 (`stream::Masker`, values cut between two reads included), errors keep a short redacted tail
 (`engine_exit::masked_tail`), and a renewal is decided on its exit status alone, its output never read.
 
@@ -133,22 +133,22 @@ on their own login, by design, as Codex's renewal always was:
   only within 5 minutes of the Codex CLI's access token expiry, and only once `codex-home` said it has no login.
   `codex login status` renews nothing (measured with 0.171.0 on 02/12/2026, `last_refresh` moved past Codex's 8-day
   window), the only lighter command measured.
-- `claude auth login` itself, into termorcharness's isolated account folder, on Linux and Windows (`linux.md`), and
+- `claude auth login` itself, into termorch's isolated account folder, on Linux and Windows (`linux.md`), and
   the CLI binary's Codex sign-in on Windows (an AppContainer receives no localhost callback).
-- `codex app-server` on a termorcharness account's own home in the machine host (`termorcharness-host`, so
-  `termorcharnessd` and the app), on every platform: the window's sign-in and sign-out (`harness_login`,
+- `codex app-server` on a termorch account's own home in the machine host (`termorch-kernel-host`, so
+  `termorch-kerneld` and the app), on every platform: the window's sign-in and sign-out (`harness_login`,
   `harness_logout`) and its account reads (`harness_account`). `codex_config` builds it from `CodexConfig::isolated`,
   which sets no engine profile (`sandbox: None`).
 - `<program> --version`, to choose and show the installed programs.
-Everything else stays in the sandbox: from the CLI binary, the status reads of termorcharness's own accounts and Codex's
+Everything else stays in the sandbox: from the CLI binary, the status reads of termorch's own accounts and Codex's
 app-server for its own home, its sign-in included (Linux and macOS); and every engine.
 
 **ChatGPT's sign-in, by entry point** (02/12/2026):
-- `termorcharness login --engine codex` (CLI binary): app-server under the engine profile on Linux and macOS (flag
+- `termorch-kernel login --engine codex` (CLI binary): app-server under the engine profile on Linux and macOS (flag
   `engine.sandbox`, on by default), without one on Windows. By device code on Linux (`auth::DEVICE_CODE_ONLY`), where the profile listens on no port so the
   browser's localhost callback never comes back, and wherever `--device` is given; elsewhere the browser and its
   localhost callback. The URL and code are printed.
-- `harness_login` (RPC, `accounts::login_chatgpt` in `termorcharness-host`): app-server without an engine profile on every
+- `harness_login` (RPC, `accounts::login_chatgpt` in `termorch-kernel-host`): app-server without an engine profile on every
   platform (above). By device code on Linux too, the same rule (before 02/12/2026 it used the browser and its localhost
   callback there); elsewhere the browser and its localhost callback. The URL and the code to type are read with
   `harness_login_device_code` (same params as `harness_login_url`: `provider`, optional `account`), which answers `null`
@@ -160,7 +160,7 @@ app-server for its own home, its sign-in included (Linux and macOS); and every e
   written before 02/12/2026) shows the verification page without its code and cannot finish a Linux sign-in. No client
   in this repository calls it; termorcli and the desktop app have to.
 
-**Where Codex keeps a termorcharness account's login** (`cli_auth_credentials_store`, `CodexConfig::isolated`): `file`
+**Where Codex keeps a termorch account's login** (`cli_auth_credentials_store`, `CodexConfig::isolated`): `file`
 on Linux and Windows, `auth.json` in the account's `CODEX_HOME` (a folder private to the user); `keyring` on macOS. The
 sandboxed app-server that runs the turns reaches no system keyring on Linux (the engine profile grants neither the D-Bus
 session bus nor `/run/user`; measured by a review with Codex 0.171.0 under `--landlock-only`: `login status` failed
@@ -169,10 +169,10 @@ Windows (AppContainer). Linux uses `file` since 02/12/2026: a login an earlier b
 migrated, since the sandbox could never use it; sign that account in again.
 Two identities: with the managed `default` account signed in as A in the keyring and the Codex CLI signed in as B,
 the account's home now looks signed out, so its runs fall back on the CLI's login (`with_cli_login`) and use B, and
-`termorcharness login` alone says "Already logged in to ChatGPT through the Codex CLI". To get A back, sign the managed account
+`termorch-kernel login` alone says "Already logged in to ChatGPT through the Codex CLI". To get A back, sign the managed account
 in from a window (`harness_login` on that account), or from the CLI on the daemon's own data:
-`termorcharness --data <dataDir> login --account default`, `<dataDir>` as `harness_status` answers it, the absolute folder the
-daemon opened (its `TERMORCHARNESS_DATA`, relative or set by a service where this terminal does not see it); when the daemon runs on the default
+`termorch --data <dataDir> login --account default`, `<dataDir>` as `harness_status` answers it, the absolute folder the
+daemon opened (its `TERMORCH_KERNEL_DATA`, relative or set by a service where this terminal does not see it); when the daemon runs on the default
 folder of the same user, leave `--data` out. The CLI reads only `--data` (else its default folder): with another one
 it would sign in another folder's account and leave the daemon's on B, and it refuses an empty `--data` (an unset
 variable), which would put the data in the current folder. Codex accepts `default` alone there, and refuses it with `--codex-home`, which could be the CLI's home
@@ -191,7 +191,7 @@ a request in the pilot of 03/12/2026). Since 04/12/2026 `--settings` also sets `
 the home folder is still read for a task under it, as Claude Code reads it for any project there. The `default`
 account's native run walks up the same real home and was not changed. The `bench` table records the account
 (`claudeAccount`). The binary is found as in T3 Code: connection
-shell PATH (`termorcharness-platform/src/shell_path.rs`), shell wrappers ignored, npm `.cmd` shim followed to the `.exe`.
+shell PATH (`termorch-kernel-platform/src/shell_path.rs`), shell wrappers ignored, npm `.cmd` shim followed to the `.exe`.
 
 **Codex** uses `codex-home` first, otherwise the CLI login (`~/.codex/auth.json`) through `with_cli_login()`: only the
 access token passes to the sandboxed engine, via `chatgptAuthTokens` on app-server. Never copy this file or the refresh
@@ -215,36 +215,36 @@ The model and effort are selected in the composer. The catalog comes from the en
 Claude Code's `initialize`, without inference), and the choice is sent with every message (`Turn.model`,
 `Engine::set_model`), stored on the local session (`setSessionModel`). It applies to this and subsequent turns without
 restarting the engine: `turn/start` for Codex, `set_model` and `apply_flag_settings` in Claude's control protocol.
-Codex `ultra` effort has been removed: it delegates to sub-agents, which are disabled in termorcharness. Fast mode follows the
+Codex `ultra` effort has been removed: it delegates to sub-agents, which are disabled in termorch. Fast mode follows the
 same path (`ModelChoice.fast`, `ModelInfo.fast`): Codex declares it per model (`service_tiers`) and receives it as
 `serviceTier` on `turn/start`; Claude Code declares it through `supportsFastMode` and receives it through
 `--fast-mode on` and then `apply_flag_settings` (`fastMode`); without this, an SDK session returns
 `sdk_opt_in_required`. It costs more usage, and Claude also uses usage credits.
 With the CLI login, `codex-home` has no account: `codex debug models` returns the embedded list there, without the
 account's models. `cli_catalog` then reads the CLI's `models_cache.json`, without secrets, if its version is the one
-termorcharness runs (`accepted_versions`). These verbs depend on versions: recheck them when changing `CODEX_VERSION` or
+termorch runs (`accepted_versions`). These verbs depend on versions: recheck them when changing `CODEX_VERSION` or
 `CLAUDE_VERSION`, and a verb missing from a newer Claude Code fails the turn that uses it.
 
-`CODEX_VERSION` is the Codex version validated by the contract test: the one termorcharness downloads (changing it requires
+`CODEX_VERSION` is the Codex version validated by the contract test: the one termorch downloads (changing it requires
 updating the `PACKAGES` sha256 values and the compatibility manifest), and the only one the CLI and bench run. The app
 also accepts the machine's Codex at another version that the manifest says is `supported` ("Engine programs" below).
 Under the engine profile a native Codex reads its whole package when it is one (`codex-package.json` beside its `bin`,
 `node_modules` included), else only the one file its path resolves to: a lone binary (`~/.local/bin/codex`) gets no
 companion file such as `codex-code-mode-host`, and a package install is the supported way to have them.
-Claude Code's version is not required (decision of 06/11/2026): termorcharness neither bundles nor installs Claude Code, and
+Claude Code's version is not required (decision of 06/11/2026): termorch neither bundles nor installs Claude Code, and
 uses the machine's version. `CLAUDE_VERSION` (2.1.319 on 07/11/2026) is the version validated by the contract test,
-which also tries every control protocol verb termorcharness sends, without an account; `can_use_tool` is checked only by an
-actual turn (`tests/cli_login.rs`, ignored by default). The contract tests prefer it when the native installer kept it;
+which also tries every control protocol verb termorch sends, without an account; `can_use_tool` is checked only by an
+actual turn (`kernel/cli/tests/cli_login.rs`, ignored by default). The contract tests prefer it when the native installer kept it;
 when Claude Code is missing, the command offered installs the latest (`curl -fsSL https://claude.ai/install.sh | bash`,
 `irm https://claude.ai/install.ps1 | iex` on Windows), never this version.
 The baseline remains `check_init`: a session exposing a tool other than ours is stopped, and the version is journaled
-in its `system/init`. The MCP server termorcharness hosts for Claude Code is called `kernel` (DEV-ESC-60, 07/11/2026): the
+in its `system/init`. The MCP server termorch hosts for Claude Code is called `kernel` (DEV-ESC-60, 07/11/2026): the
 model sees `mcp__kernel__run_code` and `mcp__kernel__delegate`, checked by `check_init`, `can_use_tool`,
 `--allowedTools` and the contract test; an older journal says `mcp__escape__…`, and analysis (`analysis/replay`)
 accepts both names when reading.
 On the console side, a repository path is validated with `isAbsolutePath` and named with `folderName`
 (`local-sessions.ts`), never with `startsWith('/')` or `split('/')`: the folder selector returns `C:\…` on Windows.
-Attachments go in `.termorcharness-attachments/` in the worktree (`attachments.rs` in `termorcharness-host`), where the kernel and
+Attachments go in `.termorch-attachments/` in the worktree (`attachments.rs` in `termorch-kernel-host`), where the kernel and
 engine can read them. Checkpoints exclude the reserved directory independently of its ignore file. Each attachment is
 created exclusively; if its name aliases an existing file on the current filesystem, a bounded retry chooses another
 name without overwriting either attachment.

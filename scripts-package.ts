@@ -1,21 +1,21 @@
 #!/usr/bin/env bun
-// Builds the harness package Codescape installs (Réglages → Extensions): `termorcharnessd`
+// Builds the harness package Codescape installs (Réglages → Extensions): `termorch-kerneld`
 // and the Claude SDK bridge beside it, with a `harness.json` manifest that pins every file
 // by sha256.
 //
-//   bun scripts-package.ts [--archive] [--out <dir>] [--sdk <dir with termorcharness-claude-sdk>]
+//   bun scripts-package.ts [--archive] [--out <dir>] [--sdk <dir with termorch-kernel-claude-sdk>]
 //
 // Prints the archive path with `--archive`, otherwise the package folder. The build id is baked
-// into `termorcharnessd` (`TERMORCHARNESS_BUILD_ID`) and written as the manifest's `version` for the desktop.
+// into `termorch-kerneld` (`TERMORCH_KERNEL_BUILD_ID`) and written as the manifest's `version` for the desktop.
 //
-// A Windows package names `.exe` files and launches `termorcharnessd --stdio`: the daemon has no socket
+// A Windows package names `.exe` files and launches `termorch-kerneld --stdio`: the daemon has no socket
 // there, it serves the process that started it on its standard streams (`launch.args`).
 import { createHash } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
-// Generated from `termorcharness-rpc`, kept fresh by its test: the manifest announces what the daemon speaks.
+// Generated from `termorch-rpc`, kept fresh by its test: the manifest announces what the daemon speaks.
 import { PROTOCOL_VERSION } from './packages/harness-client/src/contract'
-import { checkBridge, METADATA, rustProtocol } from './claude-sdk/scripts/bridge-metadata'
+import { checkBridge, METADATA, rustProtocol } from './kernel/claude-sdk/scripts/bridge-metadata'
 
 const root = import.meta.dir
 const args = process.argv.slice(2)
@@ -45,35 +45,35 @@ const dirty = run(['git', 'status', '--porcelain', '--untracked-files=no']) !== 
 const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+$/, '')
 const buildId = `${version}+${revision}${dirty ? `.dirty.${stamp}` : ''}`
 
-console.error(`[package] termorcharnessd ${buildId} (${target})`)
+console.error(`[package] termorch-kerneld ${buildId} (${target})`)
 const build = run(
-  ['cargo', 'build', '--release', '--locked', '--target', target, '-p', 'termorcharness-host', '--bin', 'termorcharnessd', '--message-format=json-render-diagnostics'],
-  { TERMORCHARNESS_BUILD_ID: buildId },
+  ['cargo', 'build', '--release', '--locked', '--target', target, '-p', 'termorch-kernel-host', '--bin', 'termorch-kerneld', '--message-format=json-render-diagnostics'],
+  { TERMORCH_KERNEL_BUILD_ID: buildId },
 )
 const executables = build.split('\n')
   .filter(line => line.startsWith('{'))
   .flatMap(line => {
     const message = JSON.parse(line) as { reason?: string; target?: { name: string }; executable?: string }
-    return message.reason === 'compiler-artifact' && message.target?.name === 'termorcharnessd' && message.executable
+    return message.reason === 'compiler-artifact' && message.target?.name === 'termorch-kerneld' && message.executable
       ? [message.executable]
       : []
   })
-if (executables.length !== 1) throw new Error(`cargo reported ${executables.length} termorcharnessd executables, expected one`)
-const [termorcharnessd] = executables
+if (executables.length !== 1) throw new Error(`cargo reported ${executables.length} termorch-kerneld executables, expected one`)
+const [termorch-kerneld] = executables
 
-const sdkDir = resolve(option('--sdk') ?? join(root, 'claude-sdk', 'dist'))
+const sdkDir = resolve(option('--sdk') ?? join(root, 'kernel/claude-sdk', 'dist'))
 const sdkManifest = JSON.parse(readFileSync(join(sdkDir, 'manifest.json'), 'utf8')) as { harnessVersion: string; target: string; executable: string; sha256: string; sdkVersion: string; protocolVersion?: number }
-if (sdkManifest.harnessVersion !== version) throw new Error(`the Claude SDK bridge was built for ${sdkManifest.harnessVersion}, not ${version}: build it again (cd claude-sdk && bun run build)`)
-if (sdkManifest.target !== target) throw new Error(`the Claude SDK bridge in ${sdkDir} targets ${sdkManifest.target}, not ${target}: build it again (cd claude-sdk && bun run build)`)
+if (sdkManifest.harnessVersion !== version) throw new Error(`the Claude SDK bridge was built for ${sdkManifest.harnessVersion}, not ${version}: build it again (cd kernel/claude-sdk && bun run build)`)
+if (sdkManifest.target !== target) throw new Error(`the Claude SDK bridge in ${sdkDir} targets ${sdkManifest.target}, not ${target}: build it again (cd kernel/claude-sdk && bun run build)`)
 const sdk = join(sdkDir, sdkManifest.executable)
 // Never a bridge of another protocol than this harness's: the host would pass it over. The
 // metadata is read once and what is checked is what ships; the binary is checked as copied.
-const protocol = rustProtocol(readFileSync(join(root, 'crates/termorcharness-engine-claude/src/sdk.rs'), 'utf8'))
+const protocol = rustProtocol(readFileSync(join(root, 'kernel/engine-claude/src/sdk.rs'), 'utf8'))
 const bridgeMetadata = join(sdkDir, METADATA)
-if (!existsSync(bridgeMetadata)) throw new Error(`${bridgeMetadata} missing: build the bridge again (cd claude-sdk && bun run build)`)
+if (!existsSync(bridgeMetadata)) throw new Error(`${bridgeMetadata} missing: build the bridge again (cd kernel/claude-sdk && bun run build)`)
 const sdkMetadata = checkBridge(JSON.parse(readFileSync(bridgeMetadata, 'utf8')), sdkManifest, protocol)
 
-const id = 'termorcharness'
+const id = 'termorch'
 const out = resolve(option('--out') ?? join(root, 'dist', 'packages'))
 const name = `${id}-${buildId}-${target}`
 const folder = join(out, name)
@@ -83,29 +83,29 @@ mkdirSync(join(staging, 'bin'), { recursive: true })
 
 const windows = target.includes('windows')
 const suffix = windows ? '.exe' : ''
-const program = `bin/termorcharnessd${suffix}`
+const program = `bin/termorch-kerneld${suffix}`
 const files: Record<string, { sha256: string; executable: boolean }> = {}
-for (const [source, path] of [[termorcharnessd, program], [sdk, `bin/termorcharness-claude-sdk${suffix}`]] as const) {
+for (const [source, path] of [[termorch-kerneld, program], [sdk, `bin/termorch-kernel-claude-sdk${suffix}`]] as const) {
   const destination = join(staging, path)
   copyFileSync(source, destination)
   chmodSync(destination, 0o755)
   files[path] = { sha256: sha256(destination), executable: true }
 }
-const shippedBridge = files[`bin/termorcharness-claude-sdk${suffix}`].sha256
+const shippedBridge = files[`bin/termorch-kernel-claude-sdk${suffix}`].sha256
 if (shippedBridge !== sdkMetadata.sha256) throw new Error(`${sdk} matches neither its ${METADATA} nor its manifest.json: build it again`)
 // Beside the bridge, as the host reads it (`sdk.rs`): the metadata checked above.
 {
   const destination = join(staging, 'bin', METADATA)
-  writeFileSync(destination, `${JSON.stringify({ ...sdkMetadata, executable: `termorcharness-claude-sdk${suffix}` }, null, 2)}\n`)
+  writeFileSync(destination, `${JSON.stringify({ ...sdkMetadata, executable: `termorch-kernel-claude-sdk${suffix}` }, null, 2)}\n`)
   chmodSync(destination, 0o644)
   files[`bin/${METADATA}`] = { sha256: sha256(destination), executable: false }
 }
 // Apache-2.0, section 4: whoever receives the package receives the licence and the notice;
-// and the MIT text of the models.dev catalog, which `termorcharnessd` embeds.
+// and the MIT text of the models.dev catalog, which `termorch-kerneld` embeds.
 const notices = [
   ['LICENSE', 'LICENSE'],
   ['NOTICE', 'NOTICE'],
-  ['host/termorcharness-host/src/model_catalog/LICENSE.models-dev', 'LICENSE.models-dev'],
+  ['kernel/host/src/model_catalog/LICENSE.models-dev', 'LICENSE.models-dev'],
 ] as const
 for (const [source, path] of notices) {
   const destination = join(staging, path)
@@ -117,12 +117,12 @@ for (const [source, path] of notices) {
 const manifest = {
   format: 1,
   id,
-  name: 'Termorcharness',
+  name: 'Termorch',
   version: buildId,
   target,
   launch: { protocol: 1, program, ...(windows ? { args: ['--stdio'] } : {}) },
   rpcProtocol: PROTOCOL_VERSION,
-  // What the window may ask of this package outside its socket: `termorcharnessd --factory-reset`.
+  // What the window may ask of this package outside its socket: `termorch-kerneld --factory-reset`.
   // Not on Windows, where the harness refuses a factory reset (`reset::supported`).
   capabilities: windows ? [] : ['factory-reset'],
   components: { claudeSdk: sdkManifest.sdkVersion },

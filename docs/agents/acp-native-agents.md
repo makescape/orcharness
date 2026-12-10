@@ -6,14 +6,14 @@ Status: **accepted** 01/12/2026, with the isolation exception granted by the use
 **On standby** since 01/12/2026: the owner has no Antigravity account yet, so agy is built only with the cargo
 feature `agy` ([below](#standby-the-cargo-feature-agy)).
 This driver stands on its own: it neither builds on nor changes OpenCode's integration. OpenCode is a kernel engine
-(01/12/2026: its ACP agent on termorcharness kernel tools only, `run_code` and `delegate` when the task delegates,
+(01/12/2026: its ACP agent on termorch kernel tools only, `run_code` and `delegate` when the task delegates,
 under the engine sandbox, [acp-agents.md](acp-agents.md)); its former native
 driver is removed and was never this one.
 
 ## Standby: the cargo feature `agy`
 
 The native driver and its only agent exist only in a build with the feature `agy`, off by default. The root
-package forwards it to `termorcharness-host`, which forwards it to `termorcharness-engine-acp`. Without it, the
+package forwards it to `termorch-kernel-host`, which forwards it to `termorch-kernel-engine-acp`. Without it, the
 shipped binary has no native ACP module (`native/`), no registry entry, descriptor, contract, maintenance or update
 row, provider instance, place or activity row for agy. Every call that names `agy` gets the unknown engine refusal
 (`engine agy is not plugged into the harness`), and no `agy` program is ever run, not even for its version. There is no
@@ -32,8 +32,8 @@ To test it locally:
   agent) and the host's agy tests; `cargo clippy --workspace --all-targets --features agy -- -D warnings` checks it.
   Both builds are needed: the default one skips `acp_native` (`required-features`), the feature one skips
   `agy_unbuilt`.
-- The default build's guarantee is `host/termorcharness-host/tests/agy_unbuilt.rs` (a fake `agy` on `PATH` that
-  must never run, found on the login `PATH` and then named by `TERMORCHARNESS_AGY`, on every platform) and the
+- The default build's guarantee is `kernel/host/tests/agy_unbuilt.rs` (a fake `agy` on `PATH` that
+  must never run, found on the login `PATH` and then named by `TERMORCH_KERNEL_AGY`, on every platform) and the
   registry tests, run by the plain `cargo test --workspace`.
 - `validate-engine agy` (a build with the feature, Unix only: elsewhere it refuses at once, as for every engine,
   `compat/validation/runner.rs`) runs `acp_native` with `--features agy` (`Contract::features`).
@@ -41,13 +41,13 @@ To test it locally:
   Antigravity in the version found, no account needed. The rest of the suite drives the fake agent: a recorded
   result says the driver and that identity hold, not that a real turn ran.
 - With a signed-in `agy` (run it once in your own terminal), a daemon built with the feature runs it in dev mode:
-  `cargo run -p termorcharness-host --features agy --bin termorcharnessd -- --data <folder>`, with `TERMORCHARNESS_AGY`
+  `cargo run -p termorch-kernel-host --features agy --bin termorch-kerneld -- --data <folder>`, with `TERMORCH_KERNEL_AGY`
   naming the program when it is not on `PATH`. An application takes it by enabling the feature `agy` of
-  `termorcharness-host` in its own build.
+  `termorch-kernel-host` in its own build.
 
 ## Goal
 
-One driver that runs any CLI agent speaking the Agent Client Protocol (v1, JSON-RPC over stdio) as a termorcharness
+One driver that runs any CLI agent speaking the Agent Client Protocol (v1, JSON-RPC over stdio) as a termorch
 engine **with its own tools**, the way T3 Code's `acpRegistry` driver does. Each agent is a descriptor plus a contract
 test, never driver code of its own. First agent: Google Antigravity CLI (`agy acp`). Candidates afterwards: Cursor
 agent, any other ACP agent whose terms allow it. Gemini CLI is out of scope (01/12/2026): Google stopped serving
@@ -84,14 +84,14 @@ these conditions:
 ## Shape
 
 ```
-termorcharness-engine-acp
+termorch-kernel-engine-acp
   rpc.rs, catalog::session_models, check::check_initialize   shared
   native/mod.rs        NativeAcpEngine: Engine, no bridge, no fs/terminal, no Tracker stop
   native/turn.rs       what the agent sends during a turn
   native/permission.rs request_permission -> harness card; allow_once or reject only
   native/tree.rs       the agent's process tree: group on Unix, Job Object on Windows
   native/agy.rs        the agy descriptor
-termorcharness-host
+termorch-kernel-host
   engines/acp_native.rs  registry entry (Driver::Native), connect, models
 ```
 
@@ -105,7 +105,7 @@ for its existing login and OS keyring.
 
 ## Instructions
 
-The engine does not take termorcharness's kernel instructions or the project rules (`takes_rules() == false`): its tools
+The engine does not take termorch's kernel instructions or the project rules (`takes_rules() == false`): its tools
 are its own and it reads the project's files itself. The first prompt carries only the operator note (the recap of a
 reopened task), without the permission mode notes, which describe the kernel.
 
@@ -144,7 +144,7 @@ but do not stop it.
 
 ## Profile, login and accounts
 
-- The agent keeps its own login and profile; termorcharness has no account for it (`AuthMethod::AgentProviders`). It
+- The agent keeps its own login and profile; termorch has no account for it (`AuthMethod::AgentProviders`). It
   never reads the keyring or credential files.
   Sessions add the profile variables explicitly to the [ACP environment allowlist](permission-modes.md#engine-sandbox-enginesandbox).
   On Linux this includes `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR` when set, so agy can reach the user's keyring.
@@ -154,7 +154,7 @@ but do not stop it.
   comes later.
 - The agent's own settings (`~/.gemini/antigravity-cli/settings.json` for agy) are its user's and are not rewritten:
   its own rules and hooks also apply.
-- One machine user, one subscription: no pooling across termorcharness users or remote clients of a shared server.
+- One machine user, one subscription: no pooling across termorch users or remote clients of a shared server.
 
 ## Usage and quota
 
@@ -195,12 +195,12 @@ Re-read the terms when adding another agent; each agent records its terms check 
 
 ## Contract tests
 
-- `termorcharness-engine-acp/tests/acp_native.rs` with a cross-platform fake ACP agent (`tests/fake_native_acp.py`)
+- `termorch-kernel-engine-acp/tests/acp_native.rs` with a cross-platform fake ACP agent (`tests/fake_native_acp.py`)
   that waits for the card answer before acting: allow once, reject, a request without reject option, `allow_always`
   never chosen, an edit completed without a request (session stopped), native tool facts (paths, exit), a request
   for `fs/*` refused, cancel (tree killed, no orphan), wrong `agentInfo.name` or version (refused), modes other than
   Ask refused.
-- Real binary (`TERMORCHARNESS_AGY`, `TERMORCHARNESS_CONTRACT_REQUIRED=1`): initialize identity and version, model list,
+- Real binary (`TERMORCH_KERNEL_AGY`, `TERMORCH_KERNEL_CONTRACT_REQUIRED=1`): initialize identity and version, model list,
   one turn in Ask where a file write produces a card **before** the file exists, a rejected write leaves no file.
   This run needs a signed-in account and is manual; until it passes, `AGY_VERSION` is unvalidated and the entry
   stays in dev mode.

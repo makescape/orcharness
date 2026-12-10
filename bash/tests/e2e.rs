@@ -80,7 +80,7 @@ fn serve(responses: Vec<String>) -> (String, Arc<Mutex<Captured>>) {
 
 /// Bash setting `h` to the harness pid: an ancestor of the command (the background
 /// wrapper sits between), re-executed with this marker in its environment.
-const HARNESS_PID: &str = "h=$PPID; while [ \"$h\" -gt 1 ] && ! grep -qa LEANHARNESS_KEY_ON_STDIN /proc/$h/environ; \
+const HARNESS_PID: &str = "h=$PPID; while [ \"$h\" -gt 1 ] && ! grep -qa TERMORCH_BASH_KEY_ON_STDIN /proc/$h/environ; \
      do h=$(cut -d' ' -f4 /proc/$h/stat); done; ";
 
 fn tool_use(id: &str, command: &str) -> Value {
@@ -131,7 +131,7 @@ fn run_env(
     env: &[(&str, &str)],
 ) -> (std::process::Output, Vec<Value>) {
     let journal = dir.parent().unwrap().join("journal.jsonl");
-    let out = Command::new(env!("CARGO_BIN_EXE_leanharness"))
+    let out = Command::new(env!("CARGO_BIN_EXE_termorch-bash"))
         .args([
             "run",
             "--backend",
@@ -377,7 +377,7 @@ fn redirect_is_not_followed_with_the_key() {
 fn implicit_journal_leaves_workdir_dot() {
     let dir = workdir("dot");
     let (url, _) = mock(vec![end_turn()]);
-    let out = Command::new(env!("CARGO_BIN_EXE_leanharness"))
+    let out = Command::new(env!("CARGO_BIN_EXE_termorch-bash"))
         .args([
             "run",
             "--backend",
@@ -413,7 +413,7 @@ fn implicit_journal_leaves_workdir_dot() {
 
 #[test]
 fn missing_key_fails_without_request() {
-    let out = Command::new(env!("CARGO_BIN_EXE_leanharness"))
+    let out = Command::new(env!("CARGO_BIN_EXE_termorch-bash"))
         .args(["run", "--backend", "api", "--task", "x", "--workdir"])
         .arg(std::env::temp_dir())
         .env_remove("ANTHROPIC_API_KEY")
@@ -591,7 +591,7 @@ fn writable_retained_output_records_capture_loss_and_never_follows_a_symlink() {
     std::fs::write(dir.join("fake-secret.txt"), FAKE_KEY).unwrap();
     std::fs::write(dir.join("sentinel"), "unchanged").unwrap();
     let inspect = HARNESS_PID.to_string()
-        + r#"set -- "${TMPDIR:-/tmp}"/leanharness-"$h"-*/outputs
+        + r#"set -- "${TMPDIR:-/tmp}"/termorch-bash-"$h"-*/outputs
 set -e
 grep -q '^\[REDACTED\]$' "$1/1.txt"
 grep -q 'bytes omitted' "$1/1.txt"
@@ -730,7 +730,7 @@ fn task_file_on_stdin_never_reads_the_key_pipe() {
     // The re-exec puts the key on stdin: a task read from /dev/stdin would be the key.
     let dir = workdir("stdin");
     let (url, cap) = mock(vec![end_turn()]);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_leanharness"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_termorch-bash"))
         .args([
             "run",
             "--backend",
@@ -760,7 +760,7 @@ fn task_file_on_stdin_never_reads_the_key_pipe() {
 #[test]
 fn journal_inside_workdir_is_refused() {
     let dir = workdir("inside");
-    let out = Command::new(env!("CARGO_BIN_EXE_leanharness"))
+    let out = Command::new(env!("CARGO_BIN_EXE_termorch-bash"))
         .args(["run", "--backend", "api", "--task", "x", "--workdir"])
         .arg(&dir)
         .arg("--journal")
@@ -820,7 +820,7 @@ fn secrets_stay_out_of_sandbox_journal_and_model() {
     // the command's own log under /tmp/lh-bg-*, which echoes this very output.
     let dump = concat!(
         "{ env; for f in /proc/[0-9]*/environ /proc/[0-9]*/cmdline; do tr '\\0' '\\n' < $f; echo; done; ",
-        "find \"$PWD\" /tmp \"$HOME\" /run -type f ! -name leanharness ! -path '/tmp/lh-bg-*' -exec cat {} + ; } 2>/dev/null | rev"
+        "find \"$PWD\" /tmp \"$HOME\" /run -type f ! -name termorch-bash ! -path '/tmp/lh-bg-*' -exec cat {} + ; } 2>/dev/null | rev"
     );
     let call =
         format!("curl -s -H \"Authorization: Bearer $LH_TEST_TOKEN\" http://127.0.0.1:{port}/ok");
@@ -919,7 +919,7 @@ fn unusable_sandbox_fails_before_any_api_call() {
     let dir = workdir("nobwrap");
     let (url, cap) = mock(vec![end_turn()]);
     let journal = dir.parent().unwrap().join("journal.jsonl");
-    let out = Command::new(env!("CARGO_BIN_EXE_leanharness"))
+    let out = Command::new(env!("CARGO_BIN_EXE_termorch-bash"))
         .args([
             "run",
             "--backend",
@@ -1003,7 +1003,7 @@ fn secrets_larger_than_a_pipe_buffer_do_not_block_start() {
     // the key and the secret share the pipe.
     let big = "x".repeat(100_000);
     let big_key = "k".repeat(100_000);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_leanharness"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_termorch-bash"))
         .args([
             "run",
             "--backend",

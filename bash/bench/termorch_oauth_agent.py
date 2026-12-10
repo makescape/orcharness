@@ -1,18 +1,18 @@
-"""termorcharness arm on the operator's subscription, the real token kept on the host (PRD 05).
+"""termorch-kernel arm on the operator's subscription, the real token kept on the host (PRD 05).
 
-    LEANHARNESS_FAKE_TOKEN=sk-ant-oat01-<random> LEANHARNESS_PROXY_AUTH=<user>:<password> \\
-    LEANHARNESS_RELAY_CA=<ca.pem of bench/oauth_relay.py> \\
-    PYTHONPATH=bench:<tbench/ of termorcharness at the pinned commit> harbor run ... \\
+    TERMORCH_BASH_FAKE_TOKEN=sk-ant-oat01-<random> TERMORCH_BASH_PROXY_AUTH=<user>:<password> \\
+    TERMORCH_BASH_RELAY_CA=<ca.pem of bench/oauth_relay.py> \\
+    PYTHONPATH=bench:<tbench/ of termorch-kernel at the pinned commit> harbor run ... \\
         -a termorch_oauth_agent:TermorchOauthAgent --ak engine=claude --ak claude_auth=oauth \\
         --ak relay=8788 ...
 
-The pinned adapter (`TermorcharnessAgent`, unchanged) runs Claude Code inside the task
+The pinned adapter (`TermorchAgent`, unchanged) runs Claude Code inside the task
 container and gives it `CLAUDE_CODE_OAUTH_TOKEN` through the exec's environment. Here that
 token is a fake one (the `sk-ant-oat01-` prefix passes the adapter's check), and the same
 exec gets `HTTPS_PROXY` (bench/oauth_relay.py on the host, through the container's default
 gateway, with the relay's proxy credential) and `NODE_EXTRA_CA_CERTS` (the session CA,
 uploaded at install). The relay swaps the fake token for the real one towards
-api.anthropic.com only. termorcharness does not remove these two variables
+api.anthropic.com only. termorch-kernel does not remove these two variables
 (engine_env.rs). Neither the real token nor an API key may be in this process's environment
 or in the agent's `--ae`: this agent refuses to be built if one is, before Harbor starts the
 trial's environment.
@@ -21,14 +21,14 @@ trial's environment.
 import os
 from pathlib import Path, PurePosixPath
 
-from leanharness_agent import secrets_given
-from termorcharness_agent import TermorcharnessAgent
+from termorch_bash_agent import secrets_given
+from termorch_kernel_agent import TermorchAgent
 
 OAUTH_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 API_KEY_ENV = "ANTHROPIC_API_KEY"
-FAKE_ENV = "LEANHARNESS_FAKE_TOKEN"
-AUTH_ENV = "LEANHARNESS_PROXY_AUTH"
-CA_ENV = "LEANHARNESS_RELAY_CA"
+FAKE_ENV = "TERMORCH_BASH_FAKE_TOKEN"
+AUTH_ENV = "TERMORCH_BASH_PROXY_AUTH"
+CA_ENV = "TERMORCH_BASH_RELAY_CA"
 REMOTE_CA = PurePosixPath("/installed-agent/oauth-relay-ca.pem")
 
 
@@ -41,7 +41,7 @@ def gateway(route: str) -> str | None:
     return None
 
 
-class TermorchOauthAgent(TermorcharnessAgent):
+class TermorchOauthAgent(TermorchAgent):
     def __init__(self, *args, relay: int | str | None = None, **kwargs):
         # Here, not in `install`: Harbor builds the agent before it starts the trial's environment.
         if found := secrets_given(kwargs.get("extra_env")):

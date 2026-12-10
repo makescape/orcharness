@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replays the checks of a termorcharness case.json without their harness.
+"""Replays the checks of a termorch-kernel case.json without their harness.
 
 usage: tcverify.py CASE_DIR WORKDIR
 CASE_DIR holds case.json, oracle.py and repo/ (initial state). Supported check types:

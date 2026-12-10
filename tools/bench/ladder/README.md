@@ -1,17 +1,17 @@
-# Ladder: native agents against termorcharness, light to hard
+# Ladder: native agents against termorch, light to hard
 
 One question per configuration: with the **same model, effort, program and account**, does the agent cost less or
-succeed more through termorcharness than on its own? Each configuration is a provider × model × effort of
+succeed more through termorch than on its own? Each configuration is a provider × model × effort of
 `matrix.json`; each one climbs five tiers of cases, and what runs next depends on what came out.
 
 | Arm | Claude | Codex |
 | --- | --- | --- |
 | native | `claude@natif`: Claude Code's own tools, personal settings, hooks and MCP left out | `codex@natif`: Codex's own tools |
-| harness | `claude@termorcharness`, `claude.sdk=on`, `runtime.context=off`, `runtime.verify=off` (what the app ships) | `codex@termorcharness`, `runtime.context=off`, `runtime.verify=off` |
+| harness | `claude@termorch`, `claude.sdk=on`, `runtime.context=off`, `runtime.verify=off` (what the app ships) | `codex@termorch`, `runtime.context=off`, `runtime.verify=off` |
 
 Both arms of a provider get the same `--claude-model`/`--model` and `--claude-effort`/`--effort`, the same program
-(`TERMORCHARNESS_CLAUDE`, `TERMORCHARNESS_CODEX`, recorded at the start), the same account (`--account cli` for Claude,
-termorcharness's own isolated Codex account for Codex, never `~/.codex`), the same case and the same per-run budget.
+(`TERMORCH_KERNEL_CLAUDE`, `TERMORCH_KERNEL_CODEX`, recorded at the start), the same account (`--account cli` for Claude,
+termorch's own isolated Codex account for Codex, never `~/.codex`), the same case and the same per-run budget.
 Only the arm changes. A run counts only if the bench record says it ran that engine, with that effort, and that the
 requested model answered (auxiliary models are listed in the report).
 
@@ -66,7 +66,7 @@ preflight runs it and refuses a campaign if it fails.
   interrupted): retried once; invalid twice stops that configuration, not the others. **Turn error** (timeout,
   budget, quota, crash): retried once, then counted as not passed and listed apart. The same error
   `providerErrorStreak` times in a row stops the provider (quota, auth, outage).
-- **Codex quota**: before every Codex run, `termorcharness status` is read; at `codexQuotaStopPercent` (90 %) or if
+- **Codex quota**: before every Codex run, `termorch-kernel status` is read; at `codexQuotaStopPercent` (90 %) or if
   it cannot be read, Codex stops, before prepaid credits are spent. Claude's quota is not readable here: a
   Claude campaign stops on its errors.
 - **Versions**: programs, cases, protocol, matrix, scripts, price table and binary are hashed at the start and
@@ -83,7 +83,7 @@ Per configuration, on **paired runs** only (same tier, case and round on both ar
   within ±20 %.
 
 At most three rounds per case: a direction, not a statistical proof. Cost is the API equivalent from the price
-table (`crates/termorcharness-core/src/harness/budget/prices.rs`), auxiliary calls included; it is not a subscription
+table (`kernel/core/src/harness/budget/prices.rs`), auxiliary calls included; it is not a subscription
 bill, and on a subscription it is the quota that is spent.
 
 ## Adding a model
@@ -95,8 +95,8 @@ an unpriced model, whose cost could not be compared. A new tier or case is a new
 ## Commands
 
 ```sh
-cargo build --bin termorcharness                       # the binary the campaign runs and hashes
-target/debug/termorcharness login                      # once: termorcharness's own Codex account
+cargo build --bin termorch                       # the binary the campaign runs and hashes
+target/debug/termorch-kernel login                      # once: termorch's own Codex account
 bun tools/bench/scripts/ladder.ts                   # preflight, no model call
 bun tools/bench/scripts/ladder.ts --run --data /tmp/ladder-2026-11-26 [--providers claude]
 bun tools/bench/scripts/ladder.ts --resume /tmp/ladder-2026-11-26

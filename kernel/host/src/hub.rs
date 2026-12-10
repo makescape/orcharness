@@ -1,0 +1,430 @@
+//! What the window receives from the harness, over one `ipc::Channel`:
+//! transcript entries projected from committed journal events, task states
+//! and permission cards. Nothing reaches the window before the journal has it,
+//! except `Delta`: text as the model writes it, which the committed entry replaces.
+use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard};
+use termorch_kernel_core::engine::DeltaKind;
+use termorch_kernel_core::permissions::Card;
+use termorch_kernel_core::questions::QuestionRequest;
+use termorch_kernel_core::EventSink;
+use termorch_kernel_store::journal::Event;
+use termorch_kernel_store::transcript::{Entry, Projector};
+
+pub use termorch_rpc::session::TaskState;
+
+/// Versioned wire contract, mirrored by `src/platform/harness.ts`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Update {
+    /// Entries of one journal event; `seq` lets the window skip what a
+    /// transcript it loaded already holds.
+    Entries {
+        task_id: String,
+        seq: i64,
+        entries: Vec<Entry>,
+    },
+    /// Reload the transcript after a checkpoint changed which turns it contains.
+    TranscriptChanged {
+        task_id: String,
+        seq: i64,
+        turn: u32,
+        reverted: bool,
+    },
+    SessionMetadataChanged {
+        task_id: String,
+        seq: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        archived: Option<bool>,
+    },
+    /// A preview, not journaled: lost with the window, and the entry follows.
+    Delta {
+        task_id: String,
+        kind: DeltaKind,
+        text: String,
+    },
+    Status {
+        task_id: String,
+        state: TaskState,
+        error: Option<String>,
+    },
+    Card {
+        card: Card,
+    },
+    CardClosed {
+        task_id: String,
+        card_id: String,
+    },
+    Question {
+        question: QuestionRequest,
+    },
+    QuestionClosed {
+        task_id: String,
+        question_id: String,
+    },
+    /// A journal event a client counts as the task goes, as it was committed: what a model
+    /// call used and cost (`budget.usage`, `engine.*.usage`) and each tool requested. A
+    /// client shows the task's context and tools live instead of reading the journal
+    /// after each turn. One it does not know is ignored.
+    Activity {
+        task_id: String,
+        seq: i64,
+        kind: String,
+        payload: serde_json::Value,
+    },
+}
+
+/// The journal events sent as [`Update::Activity`].
+fn is_activity(kind: &str) -> bool {
+    kind == "budget.usage"
+        || kind == "tool.requested"
+        || (kind.starts_with("engine.") && kind.ends_with(".usage"))
+}
+
+/// Where updates go: the window's channel, or the socket of `termorch-kernel-server`. False once it is gone.
+pub type Sink = Box<dyn Fn(Update) -> bool + Send>;
+
+/// Holds the clients' channels and the per-task projection of the journal.
+#[derive(Default)]
+pub struct Hub {
+    /// One channel per client, by its key: every client of a daemon's socket gets the
+    /// updates (several termorcli sessions on one data folder).
+    channels: Mutex<Vec<(usize, Sink)>>,
+    projectors: Mutex<HashMap<String, Projector>>,
+}
+
+/// A panic elsewhere must not stop publication: the data under the lock stays usable.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Hub {
+    /// The window's channel (key 0): a reloaded window brings a new one, the old one is dropped.
+    pub fn subscribe(&self, channel: impl Fn(Update) -> bool + Send + 'static) {
+        self.subscribe_as(0, channel);
+    }
+
+    /// The channel of the client `key`, beside those of the other clients: a client that
+    /// subscribes again replaces its own channel only.
+    pub fn subscribe_as(&self, key: usize, channel: impl Fn(Update) -> bool + Send + 'static) {
+        let mut channels = lock(&self.channels);
+        channels.retain(|(held, _)| *held != key);
+        channels.push((key, Box::new(channel)));
+    }
+
+    /// Best effort, to every client: one whose channel is gone is dropped. Without a
+    /// client, the journal still holds everything and the next subscription reloads the
+    /// transcript from it.
+    pub fn send(&self, update: Update) {
+        lock(&self.channels).retain(|(_, open)| open(update.clone()));
+    }
+}
+
+impl EventSink for Hub {
+    fn delta(&self, task_id: &str, kind: DeltaKind, text: &str) {
+        self.send(Update::Delta {
+            task_id: task_id.to_owned(),
+            kind,
+            text: text.to_owned(),
+        });
+    }
+
+    fn publish(&self, event: &Event) {
+        if let Some((turn, reverted)) = termorch_kernel_store::turn_edits::change(event) {
+            lock(&self.projectors).remove(&event.task_id);
+            self.send(Update::TranscriptChanged {
+                task_id: event.task_id.clone(),
+                seq: event.seq,
+                turn,
+                reverted,
+            });
+            return;
+        }
+        let (title, archived) = match event.kind.as_str() {
+            "task.title_set" => (event.payload["title"].as_str().map(str::to_owned), None),
+            "task.archive_set" => (None, event.payload["archived"].as_bool()),
+            _ => (None, None),
+        };
+        if title.is_some() || archived.is_some() {
+            self.send(Update::SessionMetadataChanged {
+                task_id: event.task_id.clone(),
+                seq: event.seq,
+                title,
+                archived,
+            });
+        }
+        if is_activity(&event.kind) {
+            self.send(Update::Activity {
+                task_id: event.task_id.clone(),
+                seq: event.seq,
+                kind: event.kind.clone(),
+                payload: event.payload.clone(),
+            });
+        }
+
+        let entries = {
+            let mut projectors = lock(&self.projectors);
+            let entries = projectors
+                .entry(event.task_id.clone())
+                .or_default()
+                .project(event);
+            if event.kind == "task.closed" {
+                projectors.remove(&event.task_id);
+            }
+            entries
+        };
+        if !entries.is_empty() {
+            self.send(Update::Entries {
+                task_id: event.task_id.clone(),
+                seq: event.seq,
+                entries,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn updates_match_the_frontend_wire_contract() {
+        let status = serde_json::to_value(Update::Status {
+            task_id: "desk-1".into(),
+            state: TaskState::Idle,
+            error: None,
+        })
+        .unwrap();
+        assert_eq!(
+            status,
+            json!({ "type": "status", "taskId": "desk-1", "state": "idle", "error": null })
+        );
+        let delta = serde_json::to_value(Update::Delta {
+            task_id: "desk-1".into(),
+            kind: DeltaKind::Reasoning,
+            text: "Je ".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            delta,
+            json!({ "type": "delta", "taskId": "desk-1", "kind": "reasoning", "text": "Je " })
+        );
+        let closed = serde_json::to_value(Update::CardClosed {
+            task_id: "desk-1".into(),
+            card_id: "card-3".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            closed,
+            json!({ "type": "cardClosed", "taskId": "desk-1", "cardId": "card-3" })
+        );
+    }
+
+    /// Two termorcli sessions on one daemon: both get every update, a client that subscribes
+    /// again replaces only its own channel, and a gone one is dropped.
+    #[test]
+    fn every_client_gets_the_updates_and_resubscribing_replaces_only_its_own() {
+        let hub = Hub::default();
+        let (first, from_first) = std::sync::mpsc::channel();
+        let (second, from_second) = std::sync::mpsc::channel();
+        let (again, from_again) = std::sync::mpsc::channel();
+        hub.subscribe_as(1, move |update| first.send(update).is_ok());
+        hub.subscribe_as(2, move |update| second.send(update).is_ok());
+        let delta = |text: &str| Update::Delta {
+            task_id: "desk-1".into(),
+            kind: DeltaKind::Text,
+            text: text.into(),
+        };
+        let text = |update: Update| match update {
+            Update::Delta { text, .. } => text,
+            other => panic!("{other:?}"),
+        };
+        hub.send(delta("a"));
+        assert_eq!(text(from_first.try_recv().unwrap()), "a");
+        assert_eq!(text(from_second.try_recv().unwrap()), "a");
+        hub.subscribe_as(1, move |update| again.send(update).is_ok());
+        drop(from_second);
+        hub.send(delta("b"));
+        assert!(from_first.try_recv().is_err());
+        assert_eq!(text(from_again.try_recv().unwrap()), "b");
+        assert_eq!(lock(&hub.channels).len(), 1);
+    }
+
+    #[test]
+    fn a_committed_plan_reaches_the_client_as_one_plan_block() {
+        let hub = Hub::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        hub.subscribe(move |update| sender.send(update).is_ok());
+        hub.publish(&Event {
+            seq: 1,
+            ts_ms: 0,
+            task_id: "desk-1".into(),
+            turn: Some(1),
+            kind: "engine.plan".into(),
+            payload: json!({"text": "# Plan"}),
+        });
+        let update = serde_json::to_value(receiver.try_recv().unwrap()).unwrap();
+        assert_eq!(update["type"], "entries");
+        assert_eq!(update["entries"][0]["role"], "assistant");
+        assert_eq!(
+            update["entries"][0]["content"],
+            json!([{"type": "plan", "text": "# Plan"}])
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn run_code_preserves_optional_titles_in_live_and_stored_tool_uses() {
+        use std::sync::Arc;
+        use termorch_kernel_core::engine::{tool_input_schema, EngineStep, ScriptedEngine};
+        use termorch_kernel_core::permissions::{Decision, PermissionMode, StaticApprover};
+        use termorch_kernel_core::{Harness, HarnessConfig};
+        use termorch_kernel_store::transcript;
+
+        let schema = tool_input_schema();
+        assert_eq!(schema["required"], json!(["code"]));
+        assert_eq!(schema["properties"]["title"]["type"], "string");
+        if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let hub = Arc::new(Hub::default());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        hub.subscribe(move |update| sender.send(update).is_ok());
+        let harness = Harness::open(
+            HarnessConfig::new(dir.path().join("data")),
+            Arc::new(StaticApprover(Decision::Allow)),
+            hub,
+        )
+        .unwrap();
+        let mut task = harness.create_task_in_folder(&project, "desk-1").unwrap();
+        harness.set_mode(&mut task, PermissionMode::Plan).unwrap();
+        let inputs = [
+            json!({"code": "1 + 1", "title": "Compute the sum"}),
+            json!({"code": "2 + 2"}),
+        ];
+        let mut engine = ScriptedEngine::new(
+            inputs
+                .iter()
+                .enumerate()
+                .map(|(i, input)| EngineStep::UseTool {
+                    id: format!("cell-{i}"),
+                    name: "run_code".into(),
+                    input: input.clone(),
+                })
+                .collect(),
+        );
+        let summary = harness
+            .run_turn(&mut task, "Calculate", &mut engine)
+            .unwrap();
+        assert_eq!((summary.executed, summary.denied), (2, 0));
+
+        let live = receiver
+            .try_iter()
+            .filter_map(|update| match update {
+                Update::Entries { entries, .. } => Some(entries),
+                _ => None,
+            })
+            .flatten();
+        let path = transcript::path(harness.transcripts().dir(), &task.id).unwrap();
+        let stored = std::fs::read_to_string(path).unwrap();
+        let stored = stored
+            .lines()
+            .map(|line| serde_json::from_str::<Entry>(line).unwrap());
+        for entries in [live.collect::<Vec<_>>(), stored.collect()] {
+            let actual: Vec<_> = entries
+                .into_iter()
+                .flat_map(|entry| entry.content)
+                .filter_map(|block| match block {
+                    transcript::Block::ToolUse { name, input, .. } if name == "run_code" => {
+                        Some(input)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(actual, inputs);
+        }
+        harness.close_task(task).unwrap();
+    }
+
+    /// What a turn uses and the tools it requests reach the client as they are committed.
+    #[test]
+    fn usage_and_tool_requests_are_sent_live_and_nothing_else_is() {
+        let hub = Hub::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        hub.subscribe(move |update| sender.send(update).is_ok());
+        let event = |seq, kind: &str, payload| Event {
+            seq,
+            ts_ms: 0,
+            task_id: "desk-1".into(),
+            turn: Some(1),
+            kind: kind.into(),
+            payload,
+        };
+        hub.publish(&event(
+            3,
+            "budget.usage",
+            json!({ "tokens": 120, "usd": 0.01 }),
+        ));
+        hub.publish(&event(
+            4,
+            "engine.codex.usage",
+            json!({ "modelContextWindow": 475000 }),
+        ));
+        hub.publish(&event(
+            5,
+            "engine.codex.isolation",
+            json!({ "isolation": "kernel" }),
+        ));
+        let sent: Vec<serde_json::Value> = receiver
+            .try_iter()
+            .map(|update| serde_json::to_value(update).unwrap())
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                json!({ "type": "activity", "taskId": "desk-1", "seq": 3, "kind": "budget.usage",
+                        "payload": { "tokens": 120, "usd": 0.01 } }),
+                json!({ "type": "activity", "taskId": "desk-1", "seq": 4, "kind": "engine.codex.usage",
+                        "payload": { "modelContextWindow": 475000 } }),
+            ]
+        );
+        assert!(is_activity("tool.requested") && is_activity("engine.claude.usage"));
+        assert!(!is_activity("engine.codex.tools"));
+    }
+
+    #[test]
+    fn a_published_event_without_a_window_is_dropped_quietly() {
+        let hub = Hub::default();
+        hub.publish(&Event {
+            seq: 1,
+            ts_ms: 0,
+            task_id: "desk-1".into(),
+            turn: Some(1),
+            kind: "turn.started".into(),
+            payload: json!({ "consigne": "Hello", "engine": "termorch" }),
+        });
+        hub.publish(&Event {
+            seq: 2,
+            ts_ms: 0,
+            task_id: "desk-1".into(),
+            turn: None,
+            kind: "task.closed".into(),
+            payload: json!({}),
+        });
+        assert!(lock(&hub.projectors).is_empty());
+    }
+}

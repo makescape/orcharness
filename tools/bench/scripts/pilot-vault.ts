@@ -84,7 +84,7 @@ export function checkCases(files: Map<string, Buffer>, root: string, env: Record
 
 /** Where the standalone check (`pilot-vault.ts check`) writes: one fixed folder, so a crash's leftover is removed by
  * the next check. */
-export const STANDALONE_CHECK = join(tmpdir(), `termorcharness-pilot-check-${process.getuid?.() ?? 0}`)
+export const STANDALONE_CHECK = join(tmpdir(), `termorch-pilot-check-${process.getuid?.() ?? 0}`)
 
 if (import.meta.main) {
   const [command, dir] = process.argv.slice(2)

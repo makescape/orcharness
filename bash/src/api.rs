@@ -386,7 +386,7 @@ impl Backend for Client {
                 } else {
                     None
                 };
-                // Same event and rule as termorcharness's --max-tool-calls: the call past
+                // Same event and rule as termorch-kernel's --max-tool-calls: the call past
                 // the limit is not run and the run ends.
                 let answer = if media && refuse.is_none() {
                     h.view_media(&block["input"])?.map(|viewed| match viewed {

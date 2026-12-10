@@ -1,0 +1,325 @@
+//! Sign in with ChatGPT, driven through app-server `account/*` methods.
+use super::client::{AppServer, ClientError, Message};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// On Linux app-server signs in under the engine profile, which listens on no port: the
+/// browser could never hand the login back on localhost, so ChatGPT's sign-in there is
+/// by device code (a URL and a code to type), from the CLI as from the window.
+pub const DEVICE_CODE_ONLY: bool = cfg!(target_os = "linux");
+const SHORT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    /// `chatgpt`, `apiKey`, … ; `None` when signed out.
+    pub kind: Option<String>,
+    pub email: Option<String>,
+    pub plan: Option<String>,
+    pub requires_openai_auth: bool,
+}
+
+impl Account {
+    pub fn is_chatgpt(&self) -> bool {
+        self.kind.as_deref() == Some("chatgpt")
+    }
+}
+
+pub fn account(server: &mut AppServer) -> Result<Account, ClientError> {
+    let result = server.request("account/read", json!({ "refreshToken": false }), SHORT)?;
+    let account = result.get("account").filter(|a| !a.is_null());
+    let text = |key: &str| {
+        account
+            .and_then(|a| a.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    Ok(Account {
+        kind: text("type"),
+        email: text("email"),
+        plan: text("planType"),
+        requires_openai_auth: result
+            .get("requiresOpenaiAuth")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    })
+}
+
+/// The ChatGPT login of the Codex CLI. Only the access token leaves `auth.json`:
+/// the refresh token is single-use and stays with the CLI, its only user.
+#[derive(Clone, PartialEq)]
+pub struct CliLogin {
+    pub access_token: String,
+    pub account_id: String,
+}
+
+/// Never the token nor the account: a configuration holding a login may be printed.
+impl std::fmt::Debug for CliLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CliLogin { .. }")
+    }
+}
+
+/// Why a login handed over without its refresh token ([`crate::CodexConfig::given_login`])
+/// stops serving: nothing here can renew it.
+pub const GIVEN_LOGIN_EXPIRED: &str =
+    "ChatGPT access token expired: given without a refresh token \
+     (--codex-login-file), termorch does not renew it; run again with a fresh token";
+
+/// Where the Codex CLI keeps its login.
+pub fn cli_home() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| termorch_kernel_platform::home_dir().map(|home| home.join(".codex")))
+}
+
+/// `None` for an API key, or when the CLI keeps its tokens in the system keyring.
+pub fn read_cli_login(home: &Path) -> Option<CliLogin> {
+    let text = std::fs::read_to_string(home.join("auth.json")).ok()?;
+    let auth: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    if auth.get("auth_mode").and_then(Value::as_str) != Some("chatgpt") {
+        return None;
+    }
+    let token = |key: &str| auth["tokens"].get(key)?.as_str().map(str::to_owned);
+    Some(CliLogin {
+        access_token: token("access_token")?,
+        account_id: token("account_id")?,
+    })
+}
+
+/// `exp` of a JWT, in seconds; its signature is the server's business.
+fn jwt_expiry(token: &str) -> Option<i64> {
+    let (mut bytes, mut buffer, mut bits) = (Vec::new(), 0u32, 0u32);
+    for c in token.split('.').nth(1)?.bytes() {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()?
+        .get("exp")?
+        .as_i64()
+}
+
+impl CliLogin {
+    /// An unreadable expiry counts as valid: Codex then asks for a refresh itself.
+    pub fn expires_within(&self, margin: Duration) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        jwt_expiry(&self.access_token).is_some_and(|exp| exp <= now + margin.as_secs() as i64)
+    }
+
+    /// Answer to `account/chatgptAuthTokens/refresh`.
+    pub fn refreshed(&self) -> Value {
+        json!({
+            "accessToken": self.access_token,
+            "chatgptAccountId": self.account_id,
+            "chatgptPlanType": null,
+        })
+    }
+}
+
+/// App-server without a login of its own gets the CLI's for this connection: nothing
+/// is written, and it asks for a new token when this one expires. The caller checks
+/// first that the home has no login ([`account`]), before the CLI's is read or renewed.
+pub fn borrow_cli_login(server: &mut AppServer, login: &CliLogin) -> Result<(), ClientError> {
+    let mut params = login.refreshed();
+    params["type"] = json!("chatgptAuthTokens");
+    server.request("account/login/start", params, SHORT)?;
+    server.borrowed_login = true;
+    Ok(())
+}
+
+/// What the user must do to finish signing in.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoginPrompt {
+    /// Open this URL; Codex listens on localhost for the OAuth callback.
+    Browser { url: String },
+    /// Open `url` on any device and enter `code`.
+    DeviceCode { url: String, code: String },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LoginError {
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    #[error("unexpected login answer: {0}")]
+    Unexpected(String),
+    #[error("ChatGPT sign-in refused or interrupted: {0}")]
+    Failed(String),
+    #[error("sign-in not finished after {0} min: cancelled")]
+    TimedOut(u64),
+    #[error("ChatGPT sign-in cancelled")]
+    Cancelled,
+}
+
+/// Starts the ChatGPT login, hands the prompt to `show`, then waits for
+/// `account/login/completed`. On timeout the login is cancelled server-side.
+pub fn login(
+    server: &mut AppServer,
+    device_code: bool,
+    timeout: Duration,
+    show: impl FnOnce(&LoginPrompt),
+) -> Result<Account, LoginError> {
+    login_cancellable(
+        server,
+        device_code,
+        timeout,
+        &AtomicBool::new(false),
+        show,
+        || {},
+    )
+}
+
+/// [`login`], stopped early when `cancelled` is set (the desktop window). `authorized`
+/// runs once ChatGPT accepted the sign-in, before the account is read: its prompt is
+/// spent from then on.
+pub fn login_cancellable(
+    server: &mut AppServer,
+    device_code: bool,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+    show: impl FnOnce(&LoginPrompt),
+    authorized: impl FnOnce(),
+) -> Result<Account, LoginError> {
+    let kind = if device_code {
+        "chatgptDeviceCode"
+    } else {
+        "chatgpt"
+    };
+    let started = server.request("account/login/start", json!({ "type": kind }), SHORT)?;
+    let field = |key: &str| started.get(key).and_then(Value::as_str).map(str::to_owned);
+    let login_id = field("loginId").ok_or_else(|| LoginError::Unexpected(started.to_string()))?;
+    let prompt = match (
+        field("authUrl"),
+        field("verificationUrl"),
+        field("userCode"),
+    ) {
+        (Some(url), _, _) if !device_code => LoginPrompt::Browser { url },
+        (_, Some(url), Some(code)) if device_code => LoginPrompt::DeviceCode { url, code },
+        _ => return Err(LoginError::Unexpected(started.to_string())),
+    };
+    show(&prompt);
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let stopped = cancelled.load(Ordering::Relaxed);
+        if stopped || remaining.is_zero() {
+            let _ = server.request(
+                "account/login/cancel",
+                json!({ "loginId": login_id }),
+                SHORT,
+            );
+            return Err(if stopped {
+                LoginError::Cancelled
+            } else {
+                LoginError::TimedOut(timeout.as_secs() / 60)
+            });
+        }
+        match server.next_message(remaining.min(Duration::from_secs(1)))? {
+            Some(Message::Notification { method, params })
+                if method == "account/login/completed" =>
+            {
+                let id = params.get("loginId").and_then(Value::as_str);
+                if id.is_some_and(|id| id != login_id) {
+                    continue;
+                }
+                if params.get("success").and_then(Value::as_bool) == Some(true) {
+                    authorized();
+                    return Ok(account(server)?);
+                }
+                let error = params
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown reason");
+                return Err(LoginError::Failed(error.to_owned()));
+            }
+            Some(Message::Request { id, method, .. }) => {
+                server.respond_error(
+                    &id,
+                    -32601,
+                    &format!("{method} not handled during sign-in"),
+                )?;
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn logout(server: &mut AppServer) -> Result<(), ClientError> {
+    server.request("account/logout", json!({}), SHORT)?;
+    Ok(())
+}
+
+/// Raw `account/rateLimits/read` result: subscription windows and their use.
+pub fn rate_limits(server: &mut AppServer) -> Result<Value, ClientError> {
+    server.request("account/rateLimits/read", json!({}), SHORT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jwt(payload: &str) -> String {
+        const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut text = String::new();
+        for chunk in payload.as_bytes().chunks(3) {
+            let block =
+                chunk.iter().fold(0u32, |a, b| (a << 8) | u32::from(*b)) << (8 * (3 - chunk.len()));
+            for i in 0..=chunk.len() {
+                text.push(TABLE[(block >> (18 - 6 * i) & 63) as usize] as char);
+            }
+        }
+        format!("e30.{text}.signature")
+    }
+
+    #[test]
+    fn the_expiry_of_a_token_is_read_from_its_claims() {
+        assert_eq!(
+            jwt_expiry(&jwt(r#"{"exp":1800000000,"sub":"é"}"#)),
+            Some(1_800_000_000)
+        );
+        assert_eq!(jwt_expiry("not-a-jwt"), None);
+        let login = |exp: i64| CliLogin {
+            access_token: jwt(&format!(r#"{{"exp":{exp}}}"#)),
+            account_id: "a".into(),
+        };
+        assert!(login(1).expires_within(Duration::ZERO));
+        assert!(!login(9_999_999_999).expires_within(Duration::from_secs(300)));
+    }
+
+    #[test]
+    fn only_a_chatgpt_login_is_borrowed_and_never_its_refresh_token() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_cli_login(dir.path()).is_none());
+        let write = |text: &str| std::fs::write(dir.path().join("auth.json"), text).unwrap();
+        write(r#"{"auth_mode":"apikey","OPENAI_API_KEY":"k"}"#);
+        assert!(read_cli_login(dir.path()).is_none());
+        write(
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"a","refresh_token":"secret","account_id":"c"}}"#,
+        );
+        let login = read_cli_login(dir.path()).unwrap();
+        assert_eq!(login.account_id, "c");
+        assert!(!login.refreshed().to_string().contains("secret"));
+    }
+}

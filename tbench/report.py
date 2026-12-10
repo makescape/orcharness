@@ -54,7 +54,7 @@ def trials(job: Path):
         a = r.get("agent_result") or {}
         rewards = (r.get("verifier_result") or {}).get("rewards") or {}
         yield {
-            "agent": "termorcharness" if agent and "termorcharness" in agent else (agent or "?"),
+            "agent": "termorch" if agent and "termorch" in agent else (agent or "?"),
             "task": task,
             "reward": rewards.get("reward"),
             "cost": a.get("cost_usd"),
@@ -75,7 +75,7 @@ def main(jobs: list[str]) -> None:
     for job in jobs:
         for trial in trials(Path(job)):
             by[trial["agent"]][trial["task"]].append(trial)
-    agents = sorted(by, key=lambda a: (a != "termorcharness", a))
+    agents = sorted(by, key=lambda a: (a != "termorch", a))
     tasks = sorted({t for a in agents for t in by[a]})
     head = ["Tâche"]
     for agent in agents:

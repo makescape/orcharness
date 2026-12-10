@@ -1,0 +1,446 @@
+//! Contract with the installed Codex (`TERMORCH_KERNEL_CODEX`, else `codex` on the
+//! PATH): pinned version, app-server protocol used by termorch, and the tools an
+//! termorch thread exposes to the model. Except for the ignored live web search, only
+//! `--version`, `app-server generate-json-schema`, `debug models` and
+//! `debug prompt-input`, in a temporary CODEX_HOME.
+//!
+//! The default contract is the pinned version's; TERMORCH_KERNEL_CODEX_CONTRACT_VERSION selects
+//! an exact candidate for local validation. Without Codex, or with another
+//! version, the tests are skipped (`termorch_kernel_sandbox::testing::skip`, which names
+//! the version found), unless `TERMORCH_KERNEL_CONTRACT_REQUIRED=1` (CI): then they fail.
+//! The program is `CodexConfig::isolated`'s (the pinned release kept by the standalone
+//! installer, else `codex` on the PATH), never the CLI's `CodexConfig::on_machine`, which
+//! takes the machine's latest: by default a newer installed Codex is skipped, not validated.
+#![cfg(unix)]
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
+use termorch_kernel_engine_codex::tools::ToolSet;
+use termorch_kernel_engine_codex::{CodexConfig, CODEX_VERSION};
+use termorch_kernel_sandbox::testing::skip;
+
+/// A termorch-mode config in a fresh CODEX_HOME, or `None` once the test is
+/// skipped: no Codex, or not the pinned one.
+#[track_caller]
+fn codex(dir: &Path) -> Option<CodexConfig> {
+    let mut config = CodexConfig::isolated(dir);
+    let expected = std::env::var("TERMORCH_KERNEL_CODEX_CONTRACT_VERSION")
+        .unwrap_or_else(|_| CODEX_VERSION.to_owned());
+    config.accepted_versions = vec![expected.clone()];
+    let program = config.program.first()?.clone();
+    let Some(output) = Command::new(&program)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+    else {
+        skip(format_args!(
+            "Codex not found ({program:?}); give Codex {CODEX_VERSION} with TERMORCH_KERNEL_CODEX"
+        ));
+        return None;
+    };
+    // `codex-cli 0.164.0`
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let version = printed.split_whitespace().last().unwrap_or("?");
+    if version != expected {
+        skip(format_args!(
+            "Codex {version} found ({program:?}), contract asked for {expected}; give that Codex with TERMORCH_KERNEL_CODEX"
+        ));
+        return None;
+    }
+    Some(config)
+}
+
+fn run(config: &CodexConfig, args: &[&str], extra: &[std::ffi::OsString]) -> Vec<u8> {
+    let (program, leading) = config.program.split_first().unwrap();
+    let output = Command::new(program)
+        .args(leading)
+        .args(args)
+        .args(extra)
+        .env("CODEX_HOME", &config.codex_home)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "codex {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+#[test]
+fn the_installed_codex_is_the_expected_version_and_starts_with_termorch_kernel_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(config) = codex(dir.path()) else {
+        return;
+    };
+    // An unknown feature name or config key makes app-server refuse to start.
+    let (_server, version) = config.connect_versioned().unwrap();
+    assert_eq!(
+        version.as_deref(),
+        Some(config.accepted_versions[0].as_str())
+    );
+}
+
+#[test]
+#[ignore = "uses the Codex CLI account and a real web search with a declared MCP server"]
+fn live_web_search_through_codex_with_mcp_configured() {
+    use std::sync::Arc;
+    use termorch_kernel_core::engine::{Engine, EngineError, ScriptedEngine};
+    use termorch_kernel_core::harness::AgentDeadline;
+    use termorch_kernel_core::permissions::{Decision, PermissionMode, StaticApprover};
+    use termorch_kernel_core::{Harness, HarnessConfig, NullSink};
+    use termorch_kernel_engine_codex::engine::CodexEngine;
+
+    fn connect(
+        data: &Path,
+        worktree: &Path,
+        deadline: &AgentDeadline,
+    ) -> Result<Box<dyn Engine>, EngineError> {
+        let mut config = CodexConfig::isolated(data).with_cli_login();
+        config.accepted_versions = vec![config
+            .installed_version()
+            .expect("installed Codex")
+            .expect("Codex version")];
+        std::fs::create_dir_all(&config.codex_home).unwrap();
+        std::fs::write(
+            config.codex_home.join("config.toml"),
+            "[mcp_servers.\"contract.server\"]\ncommand = \"/usr/bin/false\"\nenabled = true\n",
+        )
+        .unwrap();
+        Ok(Box::new(CodexEngine::connect_web_search(
+            config, worktree, data, deadline,
+        )?))
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let mut config = HarnessConfig::new(dir.path().join("data"));
+    config.web_search_fallback = Some(connect);
+    let harness = Harness::open(
+        config,
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let mut task = harness
+        .create_task_in_folder_with(&folder, "codex-search", PermissionMode::Full, None)
+        .unwrap();
+    let mut parent = ScriptedEngine::from_cells(&[
+        "any(row['url'].startswith(('http://', 'https://')) for row in termorch.web_search('Python tomllib official documentation'))",
+    ]);
+    harness.run_turn(&mut task, "Search", &mut parent).unwrap();
+    let events = harness.journal().task_events(&task.id).unwrap();
+    let outcome = &events
+        .iter()
+        .find(|event| event.kind == "kernel.result")
+        .unwrap()
+        .payload["outcome"];
+    assert_eq!(outcome["value"], "True", "{outcome}");
+    let started = &events
+        .iter()
+        .find(|event| event.kind == "runtime.auxiliary_started")
+        .unwrap()
+        .payload;
+    assert_eq!(started["role"], "web_search");
+    assert_eq!(started["engine"], "codex");
+    assert!(
+        started["version"].as_str().is_some_and(|v| !v.is_empty()),
+        "{started}"
+    );
+}
+
+#[test]
+fn the_installed_codex_starts_under_the_engine_sandbox() {
+    if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut config) = codex(dir.path()) else {
+        return;
+    };
+    config.sandbox = Some(termorch_kernel_engine_codex::EngineSandbox::default());
+    let (mut server, version) = config.connect_versioned().unwrap();
+    assert_eq!(
+        version.as_deref(),
+        Some(config.accepted_versions[0].as_str())
+    );
+    // Signed out in this CODEX_HOME: the answer comes back without an error.
+    let account = termorch_kernel_engine_codex::auth::account(&mut server).unwrap();
+    assert!(account.kind.is_none());
+}
+
+/// Every schema of the bundle by name: one file per type, plus the
+/// definitions of the bundled files.
+fn schemas(dir: &Path) -> BTreeMap<String, Value> {
+    let mut all = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let schema: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        if let Some(definitions) = schema.get("definitions").and_then(Value::as_object) {
+            for (name, definition) in definitions {
+                all.entry(name.clone())
+                    .or_insert_with(|| definition.clone());
+            }
+        }
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        all.insert(name, schema);
+    }
+    all
+}
+
+fn methods(schemas: &BTreeMap<String, Value>, union: &str) -> Vec<String> {
+    schemas[union]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.pointer("/properties/method/enum")?.as_array())
+        .flatten()
+        .filter_map(|m| m.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn properties(schemas: &BTreeMap<String, Value>, name: &str) -> Vec<String> {
+    let schema = schemas
+        .get(name)
+        .unwrap_or_else(|| panic!("type {name} missing from the protocol"));
+    schema["properties"]
+        .as_object()
+        .unwrap_or_else(|| panic!("type {name} without properties"))
+        .keys()
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn the_app_server_protocol_still_has_what_termorch_kernel_uses() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(config) = codex(dir.path()) else {
+        return;
+    };
+    let out = dir.path().join("schema");
+    let out_arg = out.to_str().unwrap();
+    run(
+        &config,
+        &[
+            "app-server",
+            "generate-json-schema",
+            "--experimental",
+            "--out",
+            out_arg,
+        ],
+        &[],
+    );
+    let schemas = schemas(&out);
+    let expect = |union: &str, used: &[&str]| {
+        let available = methods(&schemas, union);
+        let missing: Vec<&&str> = used
+            .iter()
+            .filter(|m| !available.iter().any(|a| a == *m))
+            .collect();
+        assert!(missing.is_empty(), "{union}: {missing:?} missing");
+    };
+    expect(
+        "ClientRequest",
+        &[
+            "initialize",
+            "account/read",
+            "account/login/start",
+            "account/login/cancel",
+            "account/logout",
+            "account/rateLimits/read",
+            "thread/start",
+            "turn/start",
+            "turn/interrupt",
+        ],
+    );
+    expect("ClientNotification", &["initialized"]);
+    expect(
+        "ServerRequest",
+        &[
+            "item/tool/call",
+            "item/commandExecution/requestApproval",
+            "item/fileChange/requestApproval",
+            "execCommandApproval",
+            "applyPatchApproval",
+            "mcpServer/elicitation/request",
+            "item/tool/requestUserInput",
+        ],
+    );
+    expect(
+        "ServerNotification",
+        &[
+            "item/completed",
+            "turn/completed",
+            "thread/tokenUsage/updated",
+            "error",
+            "account/login/completed",
+            "model/rerouted",
+        ],
+    );
+    let expect_fields = |name: &str, used: &[&str]| {
+        let available = properties(&schemas, name);
+        let missing: Vec<&&str> = used
+            .iter()
+            .filter(|f| !available.iter().any(|a| a == *f))
+            .collect();
+        assert!(missing.is_empty(), "{name}: {missing:?} missing");
+    };
+    expect_fields(
+        "ThreadStartParams",
+        &[
+            "cwd",
+            "ephemeral",
+            "approvalPolicy",
+            "sandbox",
+            "environments",
+            "dynamicTools",
+            "developerInstructions",
+            "serviceName",
+            "experimentalRawEvents",
+            "model",
+        ],
+    );
+    expect_fields("TurnStartParams", &["threadId", "input", "outputSchema"]);
+    expect_fields("TurnInterruptParams", &["threadId", "turnId"]);
+    expect_fields("DynamicToolCallParams", &["tool", "callId", "arguments"]);
+    expect_fields("DynamicToolCallResponse", &["success", "contentItems"]);
+    // The items of a `run_code` result: its text, then the images it showed
+    // (DEV-ESC-34), each with its required fields.
+    let items: Vec<(String, Vec<String>)> = schemas["DynamicToolCallOutputContentItem"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|variant| {
+            let kind = variant.pointer("/properties/type/enum/0")?.as_str()?;
+            let required = variant["required"].as_array()?;
+            let fields = required.iter().filter_map(Value::as_str).map(str::to_owned);
+            Some((kind.to_owned(), fields.collect()))
+        })
+        .collect();
+    for (kind, field) in [("inputText", "text"), ("inputImage", "imageUrl")] {
+        assert!(
+            items
+                .iter()
+                .any(|(k, fields)| k == kind && fields.contains(&field.to_owned())),
+            "DynamicToolCallOutputContentItem: {kind}.{field} missing from {items:?}"
+        );
+    }
+    // The tool list arrives as this notification (`rawResponseItem/completed`).
+    expect_fields("RawResponseItemCompletedNotification", &["item"]);
+    let versions = &schemas["MultiAgentVersion"]["enum"];
+    assert!(
+        versions.as_array().unwrap().iter().any(|v| v == "disabled"),
+        "MultiAgentVersion: {versions}"
+    );
+}
+
+#[test]
+fn termorch_kernel_threads_expose_no_tool_outside_the_harness_for_any_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(config) = codex(dir.path()) else {
+        return;
+    };
+    let overrides = config.overrides().unwrap();
+    let catalog: Value = serde_json::from_slice(
+        &std::fs::read(
+            config
+                .codex_home
+                .join(termorch_kernel_engine_codex::MODEL_CATALOG_FILE),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut checked = 0;
+    for model in catalog["models"].as_array().unwrap() {
+        let slug = model["slug"].as_str().unwrap();
+        let mut extra = overrides.clone();
+        extra.extend(["-c".into(), format!("model=\"{slug}\"").into()]);
+        let items: Vec<Value> =
+            serde_json::from_slice(&run(&config, &["debug", "prompt-input"], &extra)).unwrap();
+        // Models without the item never get a verified tool list: the engine
+        // refuses their tool calls, so they cannot act either.
+        let Some(tools) = items.iter().find_map(ToolSet::from_item) else {
+            continue;
+        };
+        assert_eq!(
+            tools.unexpected(),
+            Vec::<String>::new(),
+            "{slug}: {tools:?}"
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "no model exposes a tool list");
+}
+
+/// Codex reads no `AGENTS.md` of the project in termorch mode: the rules come from
+/// termorch, the same for every engine. The prompt Codex would send is read with
+/// `debug prompt-input` in a repository that has one; native Codex, the control,
+/// does read it.
+#[test]
+fn a_termorch_kernel_thread_reads_no_agents_md_of_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(config) = codex(dir.path()) else {
+        return;
+    };
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    const MARKER: &str = "TERMORCH-RULE-MARKER-61";
+    std::fs::write(
+        repo.join("AGENTS.md"),
+        format!("{MARKER}: answer in verse.\n"),
+    )
+    .unwrap();
+    git(&["add", "AGENTS.md"]);
+    git(&[
+        "-c",
+        "user.name=e",
+        "-c",
+        "user.email=e@e",
+        "commit",
+        "-qm",
+        "rules",
+    ]);
+    let prompt = |config: &CodexConfig| {
+        let (program, leading) = config.program.split_first().unwrap();
+        let output = Command::new(program)
+            .args(leading)
+            .args(["debug", "prompt-input"])
+            .args(config.overrides().unwrap())
+            .current_dir(&repo)
+            .env("CODEX_HOME", &config.codex_home)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    assert!(
+        !prompt(&config).contains(MARKER),
+        "Codex still reads the project's AGENTS.md in termorch mode"
+    );
+    let mut native = config.clone();
+    native.mode = termorch_kernel_engine_codex::Mode::Native;
+    assert!(
+        prompt(&native).contains(MARKER),
+        "control: native Codex should read the project's AGENTS.md"
+    );
+}

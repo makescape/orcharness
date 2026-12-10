@@ -43,9 +43,9 @@ pub enum Backend {
     Docker(String),
 }
 
-/// Set on each `docker exec`: whoever stops the run (bench/leanharness_agent.py)
+/// Set on each `docker exec`: whoever stops the run (bench/termorch_bash_agent.py)
 /// finds the commands still running in the container by it, and kills them.
-const EXEC_MARKER: &str = "LEANHARNESS_EXEC=1";
+const EXEC_MARKER: &str = "TERMORCH_BASH_EXEC=1";
 
 /// `[user@]container` of `--sandbox docker:...`: the user (name or uid[:gid])
 /// commands run as, else the image's.
@@ -136,7 +136,7 @@ struct DockerOutputs {
     files: Vec<(String, String)>,
 }
 
-const DOCKER_OUTPUT_PREFIX: &str = "/tmp/leanharness-outputs.";
+const DOCKER_OUTPUT_PREFIX: &str = "/tmp/termorch-bash-outputs.";
 const DOCKER_OUTPUT_SUFFIX: usize = 12;
 
 fn output_identity(record: &str, prefix: &str) -> Option<(String, String)> {
@@ -345,7 +345,7 @@ fn output_json(out: &bash::Output) -> Value {
     })
 }
 
-/// `leanharness sandbox-init <proxy socket> <workdir> <credential> [secret names...]`.
+/// `termorch-bash sandbox-init <proxy socket> <workdir> <credential> [secret names...]`.
 pub fn init(args: &[String]) -> Result<(), String> {
     let [socket, workdir, credential, names @ ..] = args else {
         return Err("usage: sandbox-init <socket> <workdir> <credential> [names...]".into());
@@ -489,7 +489,7 @@ impl Sandbox {
 
     fn spawn(&self) -> std::io::Result<Session> {
         let exe = std::env::current_exe()?;
-        let inner_exe = format!("{INNER_DIR}/leanharness");
+        let inner_exe = format!("{INNER_DIR}/termorch-bash");
         let inner_socket = format!("{INNER_DIR}/proxy.sock");
         let mut cmd = Command::new("bwrap");
         let (w, s) = (&self.workdir, &self.skills_dir);

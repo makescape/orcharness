@@ -26,7 +26,7 @@ PRD: `docs/prd/07-schmid-level.md` · base: `feat/prd-07` from `main` @ 7f7dac7
 | no secret in the sandbox | log and copies written in the sandbox, which sees only tokens (`src/proxy.rs:1-7`) | yes |
 | each turn journaled with its tokens | unchanged; fields added (FR-009, FR-010) | yes |
 | fmt, clippy, test before commit | T090 | yes |
-| docs in French, code in English (rule of the time; the docs are English since the move to the termorcharness repository) | README and this file in French at the time | yes |
+| docs in French, code in English (rule of the time; the docs are English since the move to the termorch-kernel repository) | README and this file in French at the time | yes |
 | no shim (CLAUDE.md) | `--keep-outputs` removed, replaced by `--no-keep-outputs`; `timeout` replaced by `async_after` | yes |
 
 ## Design per story

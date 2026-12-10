@@ -1,0 +1,581 @@
+use super::*;
+use std::process::Command;
+
+fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
+    let Some(python) = termorch_kernel_python::find_python() else {
+        termorch_kernel_sandbox::testing::skip("Python unavailable for the scripted transport");
+        return None;
+    };
+    let mut command = Command::new(python);
+    command
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_claude.py"))
+        .arg("-p")
+        .env("FAKE_TURN", mode)
+        .env("FAKE_LOG", dir.join("fake.log"));
+    let process = ClaudeProcess::spawn(command).unwrap();
+    let config = ClaudeConfig::isolated(dir);
+    let turn_timeout = Duration::from_secs(5);
+    let account = auth::Status::default();
+    Some(ClaudeEngine {
+        config,
+        native: Default::default(),
+        process: Some(process),
+        cwd: None,
+        web_search: None,
+        web_search_version: None,
+        turn_timeout,
+        deadline: None,
+        activity_window: termorch_kernel_core::engine::ACTIVITY_WINDOW,
+        last_activity: None,
+        last_progress: Instant::now(),
+        awaiting_answer: false,
+        reasoning_cut: false,
+        thinking_resumptions: 0,
+        output_cut_before_answer: false,
+        prompt_accepted: false,
+        pending_call: None,
+        steps: VecDeque::new(),
+        session_id: None,
+        prompt_id: None,
+        steer_prompt: None,
+        session_cost_usd: None,
+        context_read: false,
+        auth_failed: false,
+        cli_renewal_failed: None,
+        model: None,
+        requests: HashSet::new(),
+        turn_tokens: None,
+        request_usage: BTreeMap::new(),
+        streaming_request: None,
+        plan_preview: None,
+        streamed_requests: BTreeMap::new(),
+        handled_permissions: HashSet::new(),
+        tool_errors: BTreeMap::new(),
+        stopped: None,
+        exit: None,
+        failed: None,
+        continuable: false,
+        rejected_window: None,
+        assistant_error: None,
+        refusal: None,
+        refused_by_every_model: false,
+        permission_mode: ClaudePermissionMode::Default,
+        applied_permission_mode: Some(ClaudePermissionMode::Default),
+        stop_probe: Default::default(),
+        input: Default::default(),
+        account,
+    })
+}
+
+#[test]
+fn only_an_unanswered_main_thread_output_cut_in_termorch_kernel_mode_triggers_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "hang") else {
+        return;
+    };
+    for (mode, parent, block, stop, expected) in [
+        (Mode::Termorch, None, "thinking", "max_tokens", true),
+        (Mode::Termorch, None, "text", "max_tokens", false),
+        (Mode::Termorch, None, "tool_use", "max_tokens", false),
+        (Mode::Termorch, None, "thinking", "end_turn", false),
+        (
+            Mode::Termorch,
+            Some("parent"),
+            "thinking",
+            "max_tokens",
+            false,
+        ),
+        (Mode::Native, None, "thinking", "max_tokens", false),
+    ] {
+        engine.config.mode = mode;
+        for event in [
+            json!({"type":"message_start", "message":{"model":"claude-fake"}}),
+            json!({"type":"content_block_start", "content_block":{"type":block}}),
+            json!({"type":"message_delta", "delta":{"stop_reason":stop}}),
+            json!({"type":"message_stop"}),
+        ] {
+            engine
+                .handle(
+                    json!({"type":"stream_event", "parent_tool_use_id":parent, "event":event}),
+                    false,
+                )
+                .unwrap();
+        }
+        assert_eq!(std::mem::take(&mut engine.reasoning_cut), expected);
+    }
+}
+
+#[test]
+fn only_a_literal_true_marks_an_output_cut_as_resumable() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "hang") else {
+        return;
+    };
+    for (top, nested, interrupting, expected) in [
+        (json!(false), json!("true"), false, true),
+        (json!(1), Value::Null, false, true),
+        (json!(true), json!(false), false, false),
+        (Value::Null, json!(true), false, false),
+        (json!(true), Value::Null, true, false),
+    ] {
+        for event in [
+            json!({"type":"message_start", "message":{"id":"msg_cut","model":"claude-fake"}}),
+            json!({"type":"message_delta", "resumable":top,
+                "delta":{"stop_reason":"max_tokens", "resumable":nested}}),
+        ] {
+            engine
+                .handle(json!({"type":"stream_event", "event":event}), interrupting)
+                .unwrap();
+        }
+        assert_eq!(std::mem::take(&mut engine.reasoning_cut), expected);
+    }
+    assert_eq!(engine.thinking_resumptions, 2);
+}
+
+/// A turn the harness stops before its result: the output each request announced is reported
+/// (its largest value, the blocks repeat it). Incomplete when Claude Code is gone and its
+/// result never comes (`crash`); complete when the interrupt drains it (`hang`, whose aborted
+/// result counts nothing more).
+#[test]
+fn a_stopped_turn_reports_the_output_its_requests_announced() {
+    let block = |output: u64| {
+        json!({"type":"assistant", "message":{"id":"msg-1", "model":"claude-opus-5-5",
+            "usage":{"input_tokens":100, "output_tokens":output},
+            "content":[{"type":"text","text":"checking"}]}})
+    };
+    for (mode, complete) in [("crash", false), ("hang", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(mut engine) = scripted(dir.path(), mode) else {
+            return;
+        };
+        engine.start_turn("Review").unwrap();
+        for output in [3, 40, 12] {
+            engine.handle(block(output), false).unwrap();
+        }
+        let receipt = engine.stop_with_usage("cell limit");
+        assert_eq!(receipt.complete, complete, "{mode}");
+        let total: (u64, u64) = receipt
+            .report
+            .iter()
+            .fold((0, 0), |(i, o), u| (i + u.input, o + u.output));
+        assert_eq!(total, (100, 40), "{mode}");
+    }
+    // A turn whose result came counts its output there: nothing is announced twice.
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "hang") else {
+        return;
+    };
+    engine.start_turn("Review").unwrap();
+    engine.handle(block(40), false).unwrap();
+    engine
+        .handle(
+            json!({"type":"result", "is_error":false, "result":"done",
+            "usage":{"input_tokens":100, "output_tokens":55}}),
+            false,
+        )
+        .unwrap();
+    let after: u64 = engine
+        .stop_with_usage("late")
+        .report
+        .iter()
+        .map(|u| u.output)
+        .sum();
+    assert_eq!(after, 55);
+}
+
+#[test]
+fn mail_claude_acceptance_waits_for_provider_content_and_resets_each_turn() {
+    for (mode, accepted) in [("auth", false), ("crash", false), ("native", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(mut engine) = scripted(dir.path(), mode) else {
+            return;
+        };
+        engine.start_turn("Read this mail").unwrap();
+        assert!(!engine.prompt_accepted());
+        loop {
+            match engine.next(None) {
+                Ok(EngineStep::Done) | Err(_) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(engine.prompt_accepted(), accepted, "{mode}");
+        if mode == "native" {
+            engine.start_turn("Second prompt").unwrap();
+            assert!(!engine.prompt_accepted(), "previous turn leaked acceptance");
+            engine
+                .handle(
+                    json!({"type":"result", "is_error":true, "result":"prompt rejected"}),
+                    false,
+                )
+                .unwrap();
+            assert!(!engine.prompt_accepted());
+            for message in [
+                json!({"type":"system", "subtype":"init", "tools":["mcp__kernel__run_code"]}),
+                json!({"type":"assistant", "message":{"model":"<synthetic>","content":[{"type":"text","text":"rejected"}]}}),
+                json!({"type":"stream_event", "event":{"type":"error"}}),
+                json!({"type":"stream_event", "event":{"type":"message_start"}}),
+                json!({"type":"assistant", "message":{"content":[{"type":"text"}]}}),
+            ] {
+                engine.handle(message, false).unwrap();
+                assert!(
+                    !engine.prompt_accepted(),
+                    "local or invalid event accepted mail"
+                );
+            }
+            engine.handle(json!({"type":"assistant", "message":{"content":[{"type":"text","text":"valid response"}]}}), false).unwrap();
+            engine
+                .handle(json!({"type":"result", "is_error":true}), false)
+                .unwrap();
+            assert!(
+                engine.prompt_accepted(),
+                "later failure lost provider acceptance"
+            );
+        }
+    }
+}
+
+#[test]
+fn web_search_only_advertises_websearch_and_reports_usage() {
+    if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
+        || termorch_kernel_sandbox::unwrapped()
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "web_search") else {
+        return;
+    };
+    // The fake transport is deliberately unsandboxed. Production builds a
+    // fresh engine profile in connect_web_search.
+    engine.web_search = Some(
+        termorch_kernel_core::engine::WebSearchSandbox::new(dir.path(), &dir.path().join("data"))
+            .unwrap(),
+    );
+    let search = engine.web_search.as_ref().unwrap();
+    let command = engine
+        .config
+        .web_search_command(&search.cwd, &search.worktree)
+        .unwrap();
+    let args: Vec<_> = command
+        .get_args()
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    assert!(args.windows(2).any(|pair| pair == ["--tools", "WebSearch"]));
+    assert!(args
+        .windows(2)
+        .any(|pair| pair == ["--allowedTools", "WebSearch"]));
+    assert!(args
+        .windows(2)
+        .any(|pair| pair == ["--permission-mode", "dontAsk"]));
+    assert!(args.contains(&"--no-session-persistence") && args.contains(&"--strict-mcp-config"));
+    assert!(args
+        .windows(2)
+        .any(|pair| pair == ["--mcp-config", r#"{"mcpServers":{}}"#]));
+    assert_ne!(search.cwd, search.worktree);
+    engine.start_turn("test search").unwrap();
+    let mut searched = false;
+    let mut usage = Vec::new();
+    let mut answer = None;
+    loop {
+        match engine.next(None).unwrap() {
+            EngineStep::Done => break,
+            EngineStep::Event { kind, .. } if kind == "web.search_performed" => searched = true,
+            EngineStep::Usage(report) => usage = report,
+            EngineStep::Say { text } => answer = Some(text),
+            _ => {}
+        }
+    }
+    let answer: Value = serde_json::from_str(&answer.unwrap()).unwrap();
+    assert_eq!(answer[0]["title"], "Claude result");
+    assert!(searched);
+    assert_eq!(usage.iter().map(TokenUsage::total).sum::<u64>(), 1116);
+}
+
+#[test]
+fn a_turn_refused_by_a_used_up_window_says_which_and_when_it_reopens() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "hang") else {
+        return;
+    };
+    engine.start_turn("First prompt").unwrap();
+    for message in [
+        json!({"type":"rate_limit_event", "rate_limit_info":
+            {"status":"rejected", "rateLimitType":"seven_day", "resetsAt": 1_800_000_000}}),
+        json!({"type":"assistant", "error":"rate_limit", "isApiErrorMessage": true,
+            "message":{"model":"<synthetic>","content":[{"type":"text","text":"You've hit your weekly limit"}]}}),
+        json!({"type":"result", "is_error":true, "api_error_status":429,
+            "result":"You've hit your weekly limit · resets Nov 30, 4am"}),
+    ] {
+        engine.handle(message, false).unwrap();
+    }
+    assert_eq!(
+        engine.refusal(),
+        Some(termorch_kernel_core::refusal::Refusal::Quota {
+            limit: Some("seven_day".into()),
+            resets_at_ms: Some(1_800_000_000_000),
+        })
+    );
+    assert!(!engine.continuable_failure());
+
+    // The next turn starts with nothing of the last one's refusal.
+    engine.start_turn("Second prompt").unwrap();
+    assert_eq!(engine.refusal(), None);
+    engine
+        .handle(
+            json!({"type":"result", "is_error":true, "api_error_status":429, "result":"Request rejected (429)"}),
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        engine.refusal(),
+        Some(termorch_kernel_core::refusal::Refusal::RateLimited {
+            retry_after_ms: None
+        })
+    );
+}
+
+#[test]
+fn client_uuids_are_valid_v4_uuids_the_sdk_bridge_accepts() {
+    // The bridge validates every user message's uuid (`z.uuid()`); since 0.2.0 an invalid one made
+    // it stop reading, and every SDK turn waited for its time limit.
+    let (a, b) = (client_uuid(), client_uuid());
+    for id in [&a, &b] {
+        let parts: Vec<&str> = id.split('-').collect();
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            [8, 4, 4, 4, 12],
+            "{id}"
+        );
+        assert!(
+            id.bytes().all(|c| c == b'-' || c.is_ascii_hexdigit()),
+            "{id}"
+        );
+        assert!(
+            parts[2].starts_with('4') && parts[3].starts_with('a'),
+            "{id}"
+        );
+    }
+    assert_ne!(a, b);
+}
+
+/// A prepared session takes its sign-in from Claude Code's answer to `initialize` only when
+/// that answer names an account signed in; anything else is left to `claude auth status`.
+#[test]
+fn only_an_account_named_with_its_token_source_spares_the_sign_in_check() {
+    let named = json!({ "account": { "apiProvider": "firstParty", "tokenSource": "claude.ai",
+        "email": "kev@exemple.test", "organization": { "name": "Acme" },
+        "subscriptionType": "max" } });
+    let account = account_signed_in(&named).unwrap();
+    assert!(account.logged_in);
+    assert_eq!(account.email.as_deref(), Some("kev@exemple.test"));
+    assert_eq!(account.subscription.as_deref(), Some("max"));
+    assert_eq!(account.organization.as_deref(), Some("Acme"));
+    // What Claude Code 2.1.332 answers signed out, then the shapes that prove nothing.
+    for unproven in [
+        json!({ "account": { "apiProvider": "firstParty", "tokenSource": "none" } }),
+        json!({ "account": { "tokenSource": "none", "email": "kev@exemple.test" } }),
+        json!({ "account": { "tokenSource": "claude.ai" } }),
+        json!({ "account": { "email": "kev@exemple.test", "subscriptionType": "max" } }),
+        json!({ "account": { "tokenSource": "", "email": "" } }),
+        json!({ "account": null }),
+        json!({ "models": [] }),
+    ] {
+        assert!(account_signed_in(&unproven).is_none(), "{unproven}");
+    }
+}
+
+/// A bridge replaced after its check by an older build, which refuses an argument it does
+/// not know and ends before it answers `initialize`: the launch falls back once to the
+/// shipped bridge. Both are scripts here, the shipped one records that it ran.
+#[cfg(unix)]
+#[test]
+fn a_bridge_that_ends_before_initialize_falls_back_once_to_the_shipped_one() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("shipped-ran");
+    let bridge = |folder: &str, script: String| {
+        let folder = dir.path().join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("termorch-kernel-claude-sdk");
+        std::fs::write(&path, &script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let metadata = json!({ "executable": "termorch-kernel-claude-sdk",
+            "protocolVersion": crate::sdk::PROTOCOL_VERSION,
+            "sha256": format!("{:x}", Sha256::digest(script.as_bytes())) });
+        std::fs::write(folder.join(crate::sdk::METADATA), metadata.to_string()).unwrap();
+        path
+    };
+    // Each reads the `initialize` request, then ends: its output closes first, every time.
+    let chosen = bridge(
+        "data",
+        format!(
+            "#!/bin/sh\nread line\necho \"error: unknown option '--termorch-sdk-harness-compaction' {FAKE_KEY}\" >&2\nexit 2\n"
+        ),
+    );
+    let shipped = bridge(
+        "shipped",
+        format!(
+            "#!/bin/sh\nread line\necho ran >> '{}'\nexit 2\n",
+            ran.display()
+        ),
+    );
+    let mut config = ClaudeConfig::isolated(dir.path());
+    config.program = vec!["/bin/sh".into()];
+    config.sandbox = None;
+    config.harness_compaction = true;
+    config.request_timeout = Duration::from_secs(10);
+    config.sdk_bridge = Some(chosen);
+    let launched = launch_or_shipped(
+        &config,
+        dir.path(),
+        None,
+        Duration::from_secs(10),
+        &Default::default(),
+        || Some(shipped.clone()),
+    );
+    let error = launched.err().expect("both bridges end at once").0 .0;
+    assert!(error.starts_with(BRIDGE_ENDED), "{error}");
+    assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n");
+    // The refusal of the chosen bridge holds its stderr, the key in it masked already
+    // (`masked_tail`): the log line holds neither.
+    let refused = launch_with(
+        &config,
+        dir.path(),
+        None,
+        Duration::from_secs(10),
+        &Default::default(),
+    )
+    .err()
+    .unwrap()
+    .0
+     .0;
+    assert!(refused.contains("unknown option"), "{refused}");
+    assert!(!refused.contains(FAKE_KEY), "{refused}");
+    let note = fallback_note(config.sdk_bridge.as_ref().unwrap(), &refused, &shipped);
+    assert!(!note.contains(FAKE_KEY), "{note}");
+    assert!(!note.contains("unknown option"), "{note}");
+    assert!(note.contains(BRIDGE_ENDED), "{note}");
+}
+
+/// A provider key as a bridge might print it on stderr.
+#[cfg(unix)]
+const FAKE_KEY: &str = "sk-ant-api03-FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE";
+
+/// Both orders a bridge may end in before it answers `initialize`, each made certain: it
+/// closed its input before the request is written (`EPIPE`, the test waits for that), or it
+/// read the request and ended (its output closes). Both count as ended before the answer.
+#[cfg(unix)]
+#[test]
+fn a_bridge_ending_before_the_answer_is_seen_whichever_comes_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let initialize = |process: &mut ClaudeProcess| {
+        process
+            .control_watched(
+                json!({ "subtype": "initialize" }),
+                Duration::from_secs(10),
+                &mut |_, _| Ok(false),
+                &mut || Ok(()),
+            )
+            .unwrap_err()
+    };
+    let closed_input = dir.path().join("closed");
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg(format!(
+        "exec 0<&-; : > '{}'; exec sleep 10",
+        closed_input.display()
+    ));
+    let mut process = ClaudeProcess::spawn(command).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !closed_input.exists() {
+        assert!(Instant::now() < deadline, "input never closed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let error = initialize(&mut process);
+    assert!(
+        matches!(&error, StreamError::Write(e) if e.kind() == std::io::ErrorKind::BrokenPipe),
+        "{error:?}"
+    );
+    assert!(ended_before_answer(&error));
+
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg("read line; exit 2");
+    let mut process = ClaudeProcess::spawn(command).unwrap();
+    let error = initialize(&mut process);
+    assert!(matches!(&error, StreamError::Closed(_)), "{error:?}");
+    assert!(ended_before_answer(&error));
+}
+
+/// The search's profile denies the data directory whether its engine ran with no profile
+/// (`engine.sandbox` off) or with one, whose own denied folders it keeps: the one Claude
+/// Code is given, with a program installed elsewhere than the data.
+#[test]
+fn a_search_never_reads_the_data_directory_whatever_its_engine_had() {
+    if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
+        || termorch_kernel_sandbox::unwrapped()
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let private = dir.path().join("private");
+    let search = termorch_kernel_core::engine::WebSearchSandbox::new(dir.path(), &data).unwrap();
+    // Its engine unconfined, then confined with a denied folder of its own.
+    let parents = [
+        None,
+        Some(termorch_kernel_sandbox::EngineSandbox {
+            denied: vec![private.clone()],
+            ..Default::default()
+        }),
+    ];
+    for parent in parents {
+        let kept = parent.is_some();
+        let mut config = ClaudeConfig::isolated(&data);
+        config.sandbox = parent;
+        let config = ClaudeEngine::web_search_config(config, &search).unwrap();
+        let profile = config
+            .sandbox
+            .unwrap()
+            .profile(&dir.path().join("install"), &[]);
+        assert!(profile.denied.contains(&data), "{:?}", profile.denied);
+        assert_eq!(
+            profile.denied.contains(&private),
+            kept,
+            "{:?}",
+            profile.denied
+        );
+        assert!(!profile.readable.contains(&data), "{:?}", profile.readable);
+    }
+}
+
+#[test]
+fn only_a_refusal_the_asked_fallback_model_also_refused_asks_for_a_new_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "hang") else {
+        return;
+    };
+    let refused = |subtype: &str| {
+        json!({"type":"system", "subtype": subtype, "api_refusal_category":"reasoning_extraction",
+            "original_model":"claude-opus-5", "fallback_model": null})
+    };
+    let failed = json!({"type":"result", "is_error":true,
+        "result":"API Error: Opus 5's safeguards flagged this message"});
+    for (fallback, subtype, expected) in [
+        (true, "model_refusal_fallback", false),
+        (true, "model_refusal_no_fallback", true),
+        // Without a fallback asked for, the model under test refused alone: the turn fails.
+        (false, "model_refusal_no_fallback", false),
+    ] {
+        engine.config.refusal_fallback = fallback;
+        engine.start_turn("Prompt").unwrap();
+        engine.handle(refused(subtype), false).unwrap();
+        engine.handle(failed.clone(), false).unwrap();
+        assert_eq!(
+            engine.refused_by_every_model(),
+            expected,
+            "{fallback} {subtype}"
+        );
+    }
+    engine.start_turn("Next prompt").unwrap();
+    assert!(!engine.refused_by_every_model(), "reset for each turn");
+}

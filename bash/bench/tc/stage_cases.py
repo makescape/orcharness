@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepares, for the termorcharness harness (sdk-only arm), a folder of cases without solutions or mutants.
+"""Prepares, for the termorch-kernel harness (sdk-only arm), a folder of cases without solutions or mutants.
 
 usage: stage_cases.py OUT_DIR name [name...]   (name = ladder case, or task bench/local/tasks/tNN-xxx)
 - ladder case: case.json + oracle.py + repo/;

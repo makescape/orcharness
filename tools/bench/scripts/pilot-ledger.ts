@@ -104,7 +104,7 @@ export async function settleLost(data: string, enginesChecked: boolean): Promise
       return `- ${e.arm} · ${e.case} · repeat ${e.repeat}: ${dir}${sids.length ? ` (sessions ${sids.join(', ')})` : ''}`
     })
     throw new Error([`Campaign ${data} has ${open.length} run(s) started that no settlement closes: the runner stopped during them, their engine may still be running.`, ...listed, ...warnings,
-      'Check that no engine is still running, for example with pgrep -af "termorcharness|claude|codex|pi" and ps -s <session> for each listed session, stop what is left,',
+      'Check that no engine is still running, for example with pgrep -af "termorch|claude|codex|pi" and ps -s <session> for each listed session, stop what is left,',
       `then run again with --resume ${data} --engines-checked: each listed run will be counted at its whole reservation (upper bound) and marked interrupted.`].join('\n'))
   }
   const lost: PilotResult[] = []

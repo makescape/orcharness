@@ -1,9 +1,9 @@
 //! Default backend (PRD 05): the official `claude -p` CLI, which keeps the
-//! Claude login (OAuth) to itself; leanharness only drives it over stream-json.
+//! Claude login (OAuth) to itself; termorch-bash only drives it over stream-json.
 //! No native tool (`--tools ""`), no settings, plugins, hooks, skills nor
 //! slash commands of Claude Code. The model sees `bash` and, unless
 //! `--no-view-media`, `view_media`, served by
-//! leanharness as an MCP server of type `sdk` on the same stdio: Claude Code
+//! termorch-bash as an MCP server of type `sdk` on the same stdio: Claude Code
 //! relays each MCP message as a `control_request` (`mcp_message`), and each
 //! `tools/call` runs through `Harness::bash` or `Harness::view_media`.
 //! Closed by default: the session stops unless `system/init` lists exactly
@@ -36,7 +36,7 @@ const ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "LANG", "TERM", "TMPDIR"];
 const INTERRUPT_GRACE: Duration = Duration::from_secs(30);
 /// Time without progress that ends the session: until `system/init`, then
 /// between two messages (stream events included: a long thinking block may
-/// send none for minutes); a `keep_alive` is no progress. `LEANHARNESS_CLAUDE_STALL_S` sets both (tests).
+/// send none for minutes); a `keep_alive` is no progress. `TERMORCH_BASH_CLAUDE_STALL_S` sets both (tests).
 const INIT_STALL: Duration = Duration::from_secs(120);
 const TURN_STALL: Duration = Duration::from_secs(1800);
 const STDERR_TAIL: usize = 4096;
@@ -321,11 +321,11 @@ fn mcp_answer(cfg: &Config, message: &Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id.unwrap_or(json!(0)), "result": result})
 }
 
-/// `$LEANHARNESS_CLAUDE`, else `claude` in the PATH, made absolute from the
+/// `$TERMORCH_BASH_CLAUDE`, else `claude` in the PATH, made absolute from the
 /// harness's own directory: `claude` starts in the workdir, where a relative
 /// path (or a relative PATH entry) would name another program, given the token.
 fn program() -> std::io::Result<PathBuf> {
-    let name = PathBuf::from(std::env::var_os("LEANHARNESS_CLAUDE").unwrap_or("claude".into()));
+    let name = PathBuf::from(std::env::var_os("TERMORCH_BASH_CLAUDE").unwrap_or("claude".into()));
     if name.to_string_lossy().contains('/') {
         return std::path::absolute(&name);
     }
@@ -374,7 +374,7 @@ impl Claude {
         }
         cmd.env("DISABLE_AUTOUPDATER", "1");
         // By default a refused answer is not retried on another model: the run
-        // stays on `--model`, as termorcharness's Claude engine does by default.
+        // stays on `--model`, as termorch-kernel's Claude engine does by default.
         // `--refusal-fallback`: Claude Code 2.1.336 routes a refusal by its category
         // (bio, cyber, frontier_llm for claude-opus-5-5); any other category, such as
         // `reasoning_extraction`, falls back only with the catch-all route.
@@ -638,7 +638,7 @@ impl Claude {
                 return Ok("claude_error".into());
             }
         };
-        let stall = std::env::var("LEANHARNESS_CLAUDE_STALL_S")
+        let stall = std::env::var("TERMORCH_BASH_CLAUDE_STALL_S")
             .ok()
             .and_then(|s| s.parse().ok())
             .map(Duration::from_secs);
@@ -992,7 +992,7 @@ impl Claude {
                             h.write(json!({"role": "denied", "tool": req["tool_name"]}))?;
                         }
                         other => {
-                            let error = format!("{other} refused by leanharness");
+                            let error = format!("{other} refused by termorch-bash");
                             s.send(&json!({"type": "control_response", "response": {
                                 "subtype": "error", "request_id": id, "error": error}}));
                             h.write(json!({"role": "refused", "request": other,
