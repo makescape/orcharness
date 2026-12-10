@@ -109,16 +109,20 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
-/// HTTP client without redirects. Loopback destinations bypass any
+#[cfg(feature = "api")]
+pub fn agent(loopback: bool) -> ureq::Agent {
+    agent_config(loopback).build().into()
+}
+
+/// HTTP client configuration without redirects. Loopback destinations bypass any
 /// environment proxy (`HTTP_PROXY`...): those requests are plain HTTP and
 /// may carry a key, which an outside proxy would then see in clear.
-pub fn agent(loopback: bool) -> ureq::Agent {
+fn agent_config(loopback: bool) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(600)));
-    let config = if loopback { config.proxy(None) } else { config };
-    config.build().into()
+    if loopback { config.proxy(None) } else { config }
 }
 
 /// Listen on `socket` until the process exits. Returns the random credential
@@ -135,7 +139,13 @@ pub fn start(socket: &Path, policy: Arc<Policy>, events: Events) -> std::io::Res
     let listener = UnixListener::bind(socket)?;
     let shared = Arc::new(Shared {
         policy,
-        agents: [agent(false), agent(true)],
+        // An upstream can close an idle connection just after ureq probes it.
+        agents: [false, true].map(|loopback| {
+            agent_config(loopback)
+                .max_idle_connections(0)
+                .build()
+                .into()
+        }),
         events,
         auth,
         buffered: AtomicU64::new(0),
@@ -726,6 +736,14 @@ mod tests {
                     body.len()
                 )
                 .unwrap();
+                if req.target == "/close-on-reuse" {
+                    // Keep the connection open through ureq's idle probes, then
+                    // close with the next request still unread to trigger a reset.
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(10)))
+                        .unwrap();
+                    stream.peek(&mut [0]).unwrap();
+                }
             }
         });
         (port, rx, release)
@@ -752,6 +770,23 @@ mod tests {
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn relays_next_request_when_upstream_closes_on_reuse() {
+        let policy = Policy {
+            allow_hosts: vec!["127.0.0.1".into()],
+            ..Policy::default()
+        };
+        let (socket, auth, _events, _slot) = start_proxy("close-on-reuse", policy);
+        let (port, _seen, _release) = upstream();
+
+        for path in ["/close-on-reuse", "/next"] {
+            let head = format!("GET http://127.0.0.1:{port}{path} HTTP/1.1");
+            let out = send(&socket, &head, &auth);
+            assert!(out.starts_with("HTTP/1.1 200"), "{path}: {out}");
+        }
+        std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
     }
 
     #[test]
