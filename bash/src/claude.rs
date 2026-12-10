@@ -356,6 +356,9 @@ impl Claude {
         restarted: bool,
     ) -> std::io::Result<Command> {
         let mut cmd = Command::new(program()?);
+        if std::env::var_os(crate::daemon::WATCH_PARENT).is_some() {
+            crate::daemon::watch_parent(&mut cmd);
+        }
         let cfg = h.cfg;
         let session = cfg.session.as_deref().filter(|_| !restarted);
         let args = args(
@@ -720,6 +723,9 @@ impl Claude {
             }
             match kind {
                 "control_response" if msg["response"]["request_id"] == init_id.as_str() => {
+                    if stop.is_some() || cfg.stop_file.as_ref().is_some_and(|file| file.exists()) {
+                        continue;
+                    }
                     if msg["response"]["subtype"] != "success" {
                         let error = &msg["response"]["error"];
                         h.write(json!({"role": "error", "error": "initialize refused", "detail": error}))?;

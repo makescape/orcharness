@@ -1,0 +1,936 @@
+//! Local RPC transport for using the same Bash runner from a terminal client.
+
+use orcharness_rpc::{Event, PROTOCOL_VERSION, Request, Response};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const SOCKET: &str = "orcharness-kerneld.sock";
+const LOCK: &str = "termorch-kerneld.lock";
+const MARKER: &str = "orcharness-bash.data";
+const VERSION: &str = concat!("orcharness-bash ", env!("CARGO_PKG_VERSION"));
+const ENGINE: &str = "claude-bash";
+pub(crate) const WATCH_PARENT: &str = "ORCHARNESS_BASH_WATCH_PARENT";
+
+type Writer = Mutex<UnixStream>;
+type Answer = Result<Value, String>;
+
+struct Session {
+    folder: PathBuf,
+    runs: PathBuf,
+    claude_id: String,
+    model: Option<String>,
+    effort: Option<String>,
+    entries: Vec<Value>,
+    usage: Vec<Value>,
+    turns: usize,
+    created: u64,
+    created_ms: u64,
+    turn_events: Vec<Value>,
+    resumable: bool,
+    state: &'static str,
+}
+
+impl Session {
+    fn view(&self, id: &str) -> Value {
+        json!({
+            "taskId": id, "repo": self.folder, "engine": ENGINE,
+            "instance": ENGINE, "state": self.state,
+        })
+    }
+
+    fn save(&self, id: &str) -> std::io::Result<()> {
+        let record = json!({
+            "taskId": id, "folder": self.folder, "model": self.model, "effort": self.effort,
+            "entries": self.entries, "usage": self.usage, "turns": self.turns,
+            "created": self.created, "createdMs": self.created_ms, "turnEvents": self.turn_events,
+            "resumable": self.resumable,
+            "running": self.state == "running",
+        });
+        let temp = self.runs.join("session.next");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temp)?;
+        serde_json::to_writer(&mut file, &record)?;
+        fs::rename(temp, self.runs.join("session.json"))
+    }
+
+    fn record_usage(&mut self, id: &str, summary: &Value, seq: &mut u64) {
+        let mut events = usage(id, self.turns, summary);
+        for event in &mut events {
+            *seq += 1;
+            event["seq"] = json!(*seq);
+        }
+        self.usage.extend(events);
+    }
+
+    fn stop_file(&self) -> PathBuf {
+        turn_stop_file(&self.runs, self.turns)
+    }
+}
+
+#[derive(Default)]
+struct State {
+    sessions: HashMap<String, Session>,
+    subscribers: Vec<Weak<Writer>>,
+    shutdown: bool,
+    sequence: u64,
+}
+
+struct Daemon {
+    data: PathBuf,
+    state: Mutex<State>,
+    settled: Condvar,
+}
+
+pub fn entry(args: &[String]) -> Result<(), String> {
+    if !cfg!(target_os = "linux") {
+        return Err("The Bash daemon requires Linux and Bubblewrap".into());
+    }
+    match args {
+        [flag] if flag == "--harness-id" => {
+            println!("orcharness-bash");
+            Ok(())
+        }
+        [flag, option, _] if flag == "--harness-id" && option == "--data" => {
+            println!("orcharness-bash");
+            Ok(())
+        }
+        [flag] if flag == "--rpc-protocol" => {
+            println!("{PROTOCOL_VERSION}");
+            Ok(())
+        }
+        [flag, option, _] if flag == "--rpc-protocol" && option == "--data" => {
+            println!("{PROTOCOL_VERSION}");
+            Ok(())
+        }
+        [flag, path] if flag == "--data" => serve(Path::new(path)),
+        _ => Err("expected --data <dedicated Bash data directory>".into()),
+    }
+}
+
+fn serve(folder: &Path) -> Result<(), String> {
+    let checked = (|| -> std::io::Result<_> {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(folder)?;
+        let info = fs::symlink_metadata(folder)?;
+        if !info.is_dir() || info.uid() != user_id() {
+            return Err(std::io::Error::other(
+                "expected an owned Bash data directory",
+            ));
+        }
+        let folder = folder.canonicalize()?;
+        if crate::sandbox::SYSTEM_DIRS.iter().any(|system| {
+            Path::new(system)
+                .canonicalize()
+                .is_ok_and(|system| folder.starts_with(system))
+        }) {
+            return Err(std::io::Error::other(
+                "Bash data cannot be within its system mounts",
+            ));
+        }
+        const O_NOFOLLOW: i32 = 0o400000;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .truncate(false)
+            .custom_flags(O_NOFOLLOW)
+            .open(folder.join(LOCK))?;
+        lock_local_data(&lock)?;
+        Ok((folder, lock))
+    })();
+    let (data, _lock) = checked.map_err(|error| format!("Bash data directory: {error}"))?;
+    let socket = data.join(SOCKET);
+    let marked = match fs::symlink_metadata(data.join(MARKER)) {
+        Ok(info) if info.is_file() && info.uid() == user_id() => true,
+        Ok(_) => return Err("Invalid Bash data marker".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.to_string()),
+    };
+    for name in [
+        "journal.sqlite3",
+        "journal.sqlite3-wal",
+        "journal.sqlite3-shm",
+    ] {
+        if fs::symlink_metadata(data.join(name)).is_ok() {
+            return Err("Use a Bash data directory separate from Kernel".into());
+        }
+    }
+    if !marked {
+        for entry in fs::read_dir(&data).map_err(|error| error.to_string())? {
+            let name = entry.map_err(|error| error.to_string())?.file_name();
+            if name != LOCK && name != "orcharness-kerneld.log" {
+                return Err("select a new, dedicated Bash data directory with --data".into());
+            }
+        }
+        File::create_new(data.join(MARKER)).map_err(|error| error.to_string())?;
+    }
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700))
+        .map_err(|error| error.to_string())?;
+    if fs::symlink_metadata(&socket).is_ok_and(|info| info.file_type().is_socket()) {
+        fs::remove_file(&socket).map_err(|error| error.to_string())?;
+    }
+    let listener = UnixListener::bind(&socket).map_err(|error| error.to_string())?;
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
+        .map_err(|error| error.to_string())?;
+    let state = read_sessions(&data)?;
+    let outcome = listen(
+        listener,
+        Arc::new(Daemon {
+            data,
+            state: Mutex::new(state),
+            settled: Condvar::new(),
+        }),
+    );
+    let _ = fs::remove_file(socket);
+    outcome
+}
+
+fn read_sessions(data: &Path) -> Result<State, String> {
+    let source = fs::read_dir(data).map_err(|error| error.to_string())?;
+    let mut state = State::default();
+    let mut recovered = Vec::new();
+    for entry in source {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if !entry
+            .file_type()
+            .map_err(|error| error.to_string())?
+            .is_dir()
+        {
+            continue;
+        }
+        let runs = entry.path();
+        let file = match File::open(runs.join("session.json")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        let record: Value = serde_json::from_reader(file).map_err(|error| error.to_string())?;
+        let id = task_id(&record)?.to_owned();
+        let folder = record["folder"]
+            .as_str()
+            .ok_or("Missing Bash session folder")?;
+        let created = record["created"]
+            .as_u64()
+            .ok_or("Missing Bash session sequence")?;
+        let turn_events = record["turnEvents"].as_array().cloned().unwrap_or_default();
+        state.sequence = state.sequence.max(created).max(
+            record["usage"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(&turn_events)
+                .filter_map(|event| event["seq"].as_u64())
+                .max()
+                .unwrap_or(0),
+        );
+        let turns = record["turns"].as_u64().unwrap_or(0) as usize;
+        let _ = fs::remove_file(runs.join(format!("{turns}.txt")));
+        let _ = fs::remove_file(turn_stop_file(&runs, turns));
+        if record["running"] == true {
+            let journal = runs.join(format!("{turns}.jsonl"));
+            if journal.is_file() {
+                let mut finished = Finished::default();
+                finished.read_journal(&journal)?;
+                recovered.push((id.clone(), finished));
+            }
+        }
+        state.sessions.insert(
+            id,
+            Session {
+                folder: folder.into(),
+                claude_id: entry.file_name().to_string_lossy().into_owned(),
+                runs,
+                model: record["model"].as_str().map(str::to_owned),
+                effort: record["effort"].as_str().map(str::to_owned),
+                entries: record["entries"].as_array().cloned().unwrap_or_default(),
+                usage: record["usage"].as_array().cloned().unwrap_or_default(),
+                turns,
+                created,
+                created_ms: record["createdMs"].as_u64().unwrap_or(0),
+                turn_events,
+                resumable: record["resumable"] == true,
+                state: "closed",
+            },
+        );
+    }
+    for (id, finished) in recovered {
+        let session = state.sessions.get_mut(&id).expect("recovered Bash session");
+        session.resumable |= finished.started;
+        session.record_usage(&id, &finished.summary, &mut state.sequence);
+        if let Some(text) = finished.answer {
+            session
+                .entries
+                .push(message("assistant", session.turns, &text));
+        }
+        session.save(&id).map_err(|error| error.to_string())?;
+    }
+    Ok(state)
+}
+
+fn user_id() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid takes no arguments and returns the effective user ID.
+    unsafe { geteuid() }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn watch_parent(command: &mut Command) {
+    const PR_SET_PDEATHSIG: i32 = 1;
+    const SIGKILL: usize = 9;
+    let parent = std::process::id();
+    unsafe extern "C" {
+        fn prctl(option: i32, value: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+        fn getppid() -> i32;
+    }
+    // SAFETY: this pre-exec hook makes only Linux process-control calls. The
+    // parent is captured before spawn so an exit before the hook also aborts.
+    unsafe {
+        command.pre_exec(move || {
+            if prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if getppid() as u32 != parent {
+                return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn watch_parent(_: &mut Command) {}
+
+fn lock_local_data(file: &File) -> std::io::Result<()> {
+    // Match the Kernel's flock on this path. File::try_lock requires Rust 1.89.
+    unsafe extern "C" {
+        fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const LOCK_EX: std::ffi::c_int = 2;
+    const LOCK_NB: std::ffi::c_int = 4;
+    // The open file stays owned by serve for the daemon's lifetime.
+    if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn listen(listener: UnixListener, daemon: Arc<Daemon>) -> Result<(), String> {
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| error.to_string())?;
+    while !daemon.state.lock().unwrap().shutdown {
+        match listener.accept() {
+            Ok((socket, _)) => {
+                let daemon = Arc::clone(&daemon);
+                thread::spawn(move || {
+                    let _ = daemon.connection(socket);
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn send(writer: &Writer, line: &[u8]) -> std::io::Result<()> {
+    let mut output = writer.lock().unwrap();
+    output.write_all(line)?;
+    output.write_all(b"\n")
+}
+
+impl Daemon {
+    fn connection(self: Arc<Self>, socket: UnixStream) -> std::io::Result<()> {
+        let writer = Arc::new(Mutex::new(socket.try_clone()?));
+        socket.set_write_timeout(Some(Duration::from_millis(500)))?;
+        for line in BufReader::new(socket).lines() {
+            let Ok(request) = serde_json::from_str::<Request>(&line?) else {
+                continue;
+            };
+            let shutdown = matches!(
+                request.method.as_str(),
+                "server_shutdown" | "server_shutdown_for_update"
+            );
+            let outcome = self.request(&request.method, &request.params, &writer);
+            if shutdown && outcome.is_ok() {
+                let mut state = self.state.lock().unwrap();
+                // Reserve shutdown before a second client can start a turn.
+                if state.sessions.values().any(|task| task.state == "running") {
+                    let response =
+                        Response::of(request.id, Err("Bash still has a running turn".into()));
+                    send(&writer, &serde_json::to_vec(&response)?)?;
+                    continue;
+                }
+                let response = Response::of(request.id, outcome);
+                send(&writer, &serde_json::to_vec(&response)?)?;
+                state.shutdown = true;
+                return Ok(());
+            }
+            let response = Response::of(request.id, outcome);
+            send(&writer, &serde_json::to_vec(&response)?)?;
+        }
+        Ok(())
+    }
+
+    fn request(self: &Arc<Self>, method: &str, params: &Value, writer: &Arc<Writer>) -> Answer {
+        match method {
+            "server_version" => Ok(json!(VERSION)),
+            "server_shutdown" | "server_shutdown_for_update" => Ok(Value::Null),
+            "harness_status" => Ok(json!({
+                "rpcProtocol": PROTOCOL_VERSION, "version": VERSION, "sandbox": "bwrap",
+                "stopProtocol": 1,
+            })),
+            "harness_engines" => Ok(json!([{
+                "id": ENGINE, "name": "Claude Code (Bash)", "provider": "claude",
+                "enabled": true, "accounts": false, "logo": "claude"
+            }])),
+            "harness_provider_instances" | "harness_models" | "harness_mcp_servers" => {
+                Ok(json!([]))
+            }
+            "harness_folder_kind" => Ok(json!({"kind": "folder"})),
+            "harness_catalog" => Ok(json!({"skills": [], "agents": []})),
+            "subscribe" => {
+                let mut state = self.state.lock().unwrap();
+                state.subscribers.retain(|entry| entry.strong_count() > 0);
+                if !state
+                    .subscribers
+                    .iter()
+                    .any(|entry| Weak::ptr_eq(entry, &Arc::downgrade(writer)))
+                {
+                    state.subscribers.push(Arc::downgrade(writer));
+                }
+                let tasks: Vec<_> = state
+                    .sessions
+                    .iter()
+                    .map(|(id, session)| session.view(id))
+                    .collect();
+                Ok(json!({ "tasks": tasks, "cards": [], "questions": [] }))
+            }
+            "harness_start" => self.start(params, true),
+            "harness_send" | "harness_resume" => self.start(params, false),
+            "harness_stop" | "harness_interrupt" => {
+                let state = self.state.lock().unwrap();
+                let session = session(&state, params)?;
+                if session.state == "running" {
+                    File::create(session.stop_file()).map_err(|error| error.to_string())?;
+                    let task = task_id(params)?;
+                    let turn = session.turns;
+                    let (_state, wait) = self
+                        .settled
+                        .wait_timeout_while(state, Duration::from_secs(35), |state| {
+                            state.sessions.get(task).is_some_and(|session| {
+                                session.turns == turn && session.state == "running"
+                            })
+                        })
+                        .unwrap();
+                    if wait.timed_out() {
+                        return Err("Bash did not finish stopping the turn".into());
+                    }
+                }
+                Ok(json!(true))
+            }
+            "harness_close" => {
+                let mut state = self.state.lock().unwrap();
+                let task = task_id(params)?;
+                let session = state.sessions.get_mut(task).ok_or("Unknown Bash session")?;
+                if session.state == "running" {
+                    return Err("Stop the Bash turn before closing its session".into());
+                }
+                session.state = "closed";
+                let event = status(task, "closed", None);
+                emit(&state, event);
+                Ok(Value::Null)
+            }
+            "harness_transcript" => {
+                let state = self.state.lock().unwrap();
+                Ok(json!(session(&state, params)?.entries))
+            }
+            "harness_session_folder" => {
+                let state = self.state.lock().unwrap();
+                Ok(json!(session(&state, params)?.folder))
+            }
+            "harness_journal" => {
+                let state = self.state.lock().unwrap();
+                Ok(json!(journal(&state, params)?))
+            }
+            _ => Err(format!("unknown method: {method}")),
+        }
+    }
+
+    fn start(self: &Arc<Self>, params: &Value, first: bool) -> Answer {
+        let id = task_id(params)?.to_owned();
+        if params["engine"]
+            .as_str()
+            .is_some_and(|engine| engine != ENGINE)
+        {
+            return Err("Bash uses the Claude Code (Bash) engine".into());
+        }
+        if params["permissionMode"] != "full" {
+            return Err(
+                "Bash runs commands in Bubblewrap without approval cards. Select --mode full."
+                    .into(),
+            );
+        }
+        if params["placement"]
+            .as_str()
+            .is_some_and(|place| place != "folder")
+            || ["images", "attachments"].iter().any(|key| {
+                params[key]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+            })
+        {
+            return Err(
+                "Bash comparison runs in the selected folder and takes text prompts".into(),
+            );
+        }
+        let prompt = params["consigne"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .ok_or("Expected a text message for Bash")?;
+        let mut state = self.state.lock().unwrap();
+        if state.shutdown {
+            return Err("Bash is shutting down".into());
+        }
+        if first {
+            state.sequence += 1;
+            let created = state.sequence;
+            if state.sessions.contains_key(&id) {
+                return Err("Bash session already exists".into());
+            }
+            let folder =
+                fs::canonicalize(params["repo"].as_str().ok_or("Expected a project folder")?)
+                    .map_err(|error| error.to_string())?;
+            validate_project(&folder, &self.data)?;
+            let claude_id = fs::read_to_string("/proc/sys/kernel/random/uuid")
+                .map_err(|error| error.to_string())?;
+            let runs = self.data.join(claude_id.trim());
+            DirBuilder::new()
+                .mode(0o700)
+                .create(&runs)
+                .map_err(|error| error.to_string())?;
+            state.sessions.insert(
+                id.clone(),
+                Session {
+                    folder,
+                    runs,
+                    claude_id: claude_id.trim().into(),
+                    model: None,
+                    effort: None,
+                    entries: Vec::new(),
+                    usage: Vec::new(),
+                    turns: 0,
+                    created,
+                    created_ms: now_millis(),
+                    turn_events: Vec::new(),
+                    resumable: false,
+                    state: "idle",
+                },
+            );
+        }
+        state.sequence += 1;
+        let sequence = state.sequence;
+        let session = state.sessions.get_mut(&id).ok_or("Unknown Bash session")?;
+        if session.state == "running" {
+            return Err("A Bash turn is already running".into());
+        }
+        validate_project(&session.folder, &self.data)?;
+        // Validate launch arguments before recording the user message.
+        let model = params["model"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| session.model.clone());
+        let effort = params["effort"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| session.effort.clone());
+        let turn = session.turns + 1;
+        let mut run = Turn::prepare(session, turn, prompt, model.as_deref(), effort.as_deref())?;
+        session.turns = turn;
+        session.turn_events.push(json!({
+            "taskId": id, "kind": "turn.started", "seq": sequence, "turn": turn, "tsMs": now_millis(),
+            "payload": {"repo": session.folder, "consigne": prompt},
+        }));
+        session.state = "running";
+        session.model = model;
+        session.effort = effort;
+        session.entries.push(message("user", turn, prompt));
+        if let Err(error) = session.save(&id) {
+            session.state = "idle";
+            let _ = fs::remove_file(&run.prompt_file);
+            return Err(error.to_string());
+        }
+        emit(&state, status(&id, "running", None));
+        drop(state);
+        let response = json!({"taskId": id});
+        let daemon = Arc::clone(self);
+        thread::spawn(move || {
+            let result = run.complete();
+            daemon.finished(&id, turn, result);
+        });
+        Ok(response)
+    }
+
+    fn finished(&self, id: &str, turn: usize, result: Result<Finished, String>) {
+        let mut state = self.state.lock().unwrap();
+        let mut sequence = state.sequence;
+        let session = state.sessions.get_mut(id).expect("started session");
+        let (answer, mut error) = match result {
+            Ok(finished) => {
+                session.resumable |= finished.started;
+                session.record_usage(id, &finished.summary, &mut sequence);
+                (finished.answer, finished.error)
+            }
+            Err(error) => (None, Some(error)),
+        };
+        let entry = answer.map(|text| message("assistant", turn, &text));
+        if let Some(entry) = &entry {
+            session.entries.push(entry.clone());
+        }
+        session.state = "idle";
+        if let Err(failure) = session.save(id) {
+            error.get_or_insert_with(|| format!("Cannot persist the Bash session: {failure}"));
+        }
+        state.sequence = sequence;
+        if let Some(entry) = entry {
+            emit(
+                &state,
+                json!({"type": "entries", "taskId": id, "entries": [entry]}),
+            );
+        }
+        let _ = fs::remove_file(turn_stop_file(&state.sessions[id].runs, turn));
+        emit(&state, status(id, "idle", error.as_deref()));
+        self.settled.notify_all();
+    }
+}
+
+fn validate_project(folder: &Path, data: &Path) -> Result<(), String> {
+    let real = folder.canonicalize().map_err(|error| error.to_string())?;
+    if real != folder || !folder.is_dir() || data.starts_with(folder) || folder.starts_with(data) {
+        return Err("Use a project folder separate from the Bash data directory".into());
+    }
+    if folder.ancestors().any(|path| path.join(LOCK).is_file()) {
+        return Err("Use a project folder outside harness data".into());
+    }
+    if folder
+        .join("skills")
+        .canonicalize()
+        .is_ok_and(|skills| !skills.starts_with(folder))
+    {
+        return Err("Bash task skills must stay inside the project folder".into());
+    }
+    Ok(())
+}
+
+fn journal(state: &State, params: &Value) -> Result<Vec<Value>, String> {
+    let selected = params["taskId"].as_str();
+    if selected.is_some() {
+        session(state, params)?;
+    }
+    let mut events = Vec::new();
+    for (id, task) in &state.sessions {
+        if selected.is_some_and(|selected| selected != id) {
+            continue;
+        }
+        events.push(json!({
+            "taskId": id, "kind": "task.created", "seq": task.created, "tsMs": task.created_ms,
+            "payload": {"engine": ENGINE, "instance": ENGINE, "repo": task.folder, "inPlace": true},
+        }));
+        events.extend(task.turn_events.iter().cloned());
+        if selected.is_some() {
+            events.extend(task.usage.iter().cloned());
+        }
+    }
+    let kinds = params["kinds"].as_array();
+    events.retain(|event| {
+        params["beforeSeq"]
+            .as_u64()
+            .is_none_or(|before| event["seq"].as_u64().unwrap_or(0) < before)
+            && params["kind"]
+                .as_str()
+                .is_none_or(|kind| event["kind"] == kind)
+            && kinds.is_none_or(|kinds| kinds.contains(&event["kind"]))
+    });
+    events.sort_by_key(|event| std::cmp::Reverse(event["seq"].as_u64().unwrap_or(0)));
+    events.truncate(params["limit"].as_u64().unwrap_or(500).min(2000) as usize);
+    Ok(events)
+}
+
+fn emit(state: &State, event: Value) {
+    let frame = serde_json::to_vec(&Event { event }).expect("JSON value");
+    for writer in state.subscribers.iter().filter_map(Weak::upgrade) {
+        if send(&writer, &frame).is_err() {
+            let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn turn_stop_file(runs: &Path, turn: usize) -> PathBuf {
+    runs.join(format!("{turn}.stop"))
+}
+
+fn task_id(params: &Value) -> Result<&str, String> {
+    params["taskId"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 128)
+        .ok_or_else(|| "Expected a Bash taskId".into())
+}
+
+fn session<'a>(state: &'a State, params: &Value) -> Result<&'a Session, String> {
+    state
+        .sessions
+        .get(task_id(params)?)
+        .ok_or_else(|| "Unknown Bash session".into())
+}
+
+fn message(role: &str, turn: usize, text: &str) -> Value {
+    json!({"role": role, "turn": turn, "content": [{"type": "text", "text": text}]})
+}
+
+fn status(id: &str, state: &str, error: Option<&str>) -> Value {
+    json!({"type": "status", "taskId": id, "state": state, "error": error})
+}
+
+fn usage(id: &str, turn: usize, summary: &Value) -> Vec<Value> {
+    let mut models = Vec::new();
+    if let Some(entries) = summary["models"].as_object() {
+        for (model, count) in entries {
+            models.push(json!({
+                "model": model, "input": count["input_tokens"], "output": count["output_tokens"],
+                "cacheRead": count["cache_read_tokens"], "cacheWrite": count["cache_write_tokens"],
+            }));
+        }
+    }
+    let mut result = Vec::new();
+    if !models.is_empty() {
+        result.push(json!({
+            "taskId": id, "kind": "budget.usage", "seq": 2, "turn": turn,
+            "payload": {"models": models, "usd": summary["providerCostUsd"]},
+        }));
+    }
+    let count = summary["tool_calls"].as_u64().unwrap_or(0);
+    result.extend((0..count).map(|call| {
+        json!({
+            "taskId": id, "kind": "tool.requested", "seq": 3 + call, "turn": turn,
+            "payload": {"name": "bash"},
+        })
+    }));
+    result
+}
+
+struct Turn {
+    command: Command,
+    prompt_file: PathBuf,
+    journal: PathBuf,
+}
+
+impl Turn {
+    fn prepare(
+        session: &Session,
+        turn: usize,
+        prompt: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<Self, String> {
+        let prompt_file = session.runs.join(format!("{turn}.txt"));
+        let journal = session.runs.join(format!("{turn}.jsonl"));
+        let stop_file = turn_stop_file(&session.runs, turn);
+        let program = std::env::current_exe().map_err(|error| error.to_string())?;
+        let mut command = Command::new(program);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&prompt_file)
+            .map_err(|error| error.to_string())?;
+        file.write_all(prompt.as_bytes())
+            .map_err(|error| error.to_string())?;
+        command
+            .arg("run")
+            .arg("--task-file")
+            .arg(&prompt_file)
+            .arg("--workdir")
+            .arg(&session.folder)
+            .arg("--journal")
+            .arg(&journal)
+            .arg("--stop-file")
+            .arg(&stop_file)
+            .args(["--sandbox", "bwrap", "--no-view-media"]);
+        let identity = if session.resumable {
+            "--resume"
+        } else {
+            "--session-id"
+        };
+        command.args([identity, &session.claude_id]);
+        if let Some(model) = model {
+            command.args(["--model", model]);
+        }
+        if let Some(effort) = effort {
+            command.args(["--effort", effort]);
+        }
+        // The daemon path borrows Claude Code's native login, with no silent
+        // change to an API credential inherited from the launching terminal.
+        command
+            .env_remove(crate::claude::TOKEN_VAR)
+            .env(WATCH_PARENT, "1")
+            .stdin(Stdio::null());
+        watch_parent(&mut command);
+        Ok(Self {
+            command,
+            prompt_file,
+            journal,
+        })
+    }
+
+    fn complete(&mut self) -> Result<Finished, String> {
+        let output = self.command.output();
+        let _ = fs::remove_file(&self.prompt_file);
+        let output = output.map_err(|error| error.to_string())?;
+        let mut finished = Finished {
+            summary: serde_json::from_slice(&output.stdout).unwrap_or(Value::Null),
+            error: (!output.status.success()).then(|| {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if stderr.lines().any(|line| line.starts_with("error: sandbox ")) {
+                    "Bash could not start Bubblewrap. Check that Bubblewrap and user namespaces are available."
+                } else {
+                    "Bash could not finish the turn. Check the Claude Code connection."
+                }.into()
+            }),
+            ..Finished::default()
+        };
+        if self.journal.is_file() {
+            finished.read_journal(&self.journal)?;
+        } else if finished.error.is_none() {
+            return Err("The Bash runner did not write a journal".into());
+        }
+        if let Some(stop) = finished.summary["stop"]
+            .as_str()
+            .filter(|_| finished.error.is_some())
+        {
+            finished.error = Some(format!(
+                "Bash turn ended with {stop}. Journal: {}",
+                self.journal.display()
+            ));
+        }
+        Ok(finished)
+    }
+}
+
+impl Finished {
+    fn read_journal(&mut self, path: &Path) -> Result<(), String> {
+        let journal = File::open(path).map_err(|error| error.to_string())?;
+        let mut requests = HashMap::new();
+        let mut calls = 0;
+        for line in BufReader::new(journal).lines() {
+            let line = line.map_err(|error| error.to_string())?;
+            let entry: Value = match serde_json::from_str(&line) {
+                Ok(entry) => entry,
+                // A process killed during a write can leave one incomplete line.
+                Err(error) if error.is_eof() => break,
+                Err(error) => return Err(error.to_string()),
+            };
+            match entry["role"].as_str() {
+                Some("start") => self.started = true,
+                Some("summary") => {
+                    let cost = self.summary["providerCostUsd"].clone();
+                    self.summary = entry;
+                    self.summary["providerCostUsd"] = cost;
+                }
+                Some("assistant") => {
+                    if let Some(text) = entry["text"].as_str().filter(|text| !text.is_empty()) {
+                        self.answer = Some(text.to_owned());
+                    }
+                    if let Some(message) = entry["message_id"].as_str() {
+                        requests.insert(message.to_owned(), entry);
+                    }
+                }
+                Some("tool") => calls += 1,
+                Some("result") => {
+                    if let Some(text) = entry["text"].as_str().filter(|text| !text.is_empty()) {
+                        self.answer = Some(text.to_owned());
+                    }
+                    if entry["total_cost_usd"].is_number() {
+                        self.summary["providerCostUsd"] = entry["total_cost_usd"].clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !self.summary["models"].is_object() && !requests.is_empty() {
+            let mut observed = HashMap::<&str, [u64; 4]>::new();
+            for entry in requests.values() {
+                if let Some(model) = entry["model"].as_str() {
+                    let totals = observed.entry(model).or_default();
+                    for (total, field) in totals.iter_mut().zip(TOKEN_FIELDS) {
+                        *total += entry[field].as_u64().unwrap_or(0);
+                    }
+                }
+            }
+            let models = observed
+                .into_iter()
+                .map(|(model, totals)| {
+                    let counts = TOKEN_FIELDS
+                        .into_iter()
+                        .zip(totals)
+                        .map(|(field, total)| (field.to_owned(), json!(total)))
+                        .collect();
+                    (model.to_owned(), Value::Object(counts))
+                })
+                .collect();
+            self.summary["models"] = Value::Object(models);
+        }
+        if self.started {
+            self.summary["tool_calls"] = json!(calls);
+        }
+        if self.summary["stop"] == "stopped" {
+            self.answer = None;
+        }
+        Ok(())
+    }
+}
+
+const TOKEN_FIELDS: [&str; 4] = [
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+];
+
+#[derive(Default)]
+struct Finished {
+    summary: Value,
+    answer: Option<String>,
+    error: Option<String>,
+    started: bool,
+}

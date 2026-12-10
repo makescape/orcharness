@@ -8,6 +8,7 @@ mod api;
 mod bash;
 mod claude;
 mod context;
+mod daemon;
 mod media;
 mod meter;
 mod proxy;
@@ -591,6 +592,18 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(
+        args.first().map(String::as_str),
+        Some("--harness-id" | "--rpc-protocol" | "--data")
+    ) {
+        return match daemon::entry(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.first().map(String::as_str) == Some("secrets-relay") {
         let mut data = Vec::new();
         let relayed = std::io::stdin()

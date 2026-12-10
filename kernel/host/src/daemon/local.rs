@@ -244,6 +244,7 @@ fn serve_stdio(data: &Path) -> Result<(), String> {
     let Some(_instance) = instance::claim(&lock(data), || false, START_TIMEOUT, HELD)? else {
         return Err(HELD.into());
     };
+    refuse_bash_data(data)?;
     eprintln!(
         "orcharness-kerneld {}: stdio (sandbox: {})",
         build_id(),
@@ -268,6 +269,7 @@ fn serve(data: &Path) -> Result<(), String> {
         );
         return Ok(());
     };
+    refuse_bash_data(data)?;
     let listener = super::bind(&path).map_err(|e| e.to_string())?;
     eprintln!(
         "orcharness-kerneld {}: {} (sandbox: {})",
@@ -280,6 +282,16 @@ fn serve(data: &Path) -> Result<(), String> {
     watch_pid();
     super::Daemon::new(host, build_id(), path).listen(listener);
     Ok(())
+}
+
+fn refuse_bash_data(data: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(data.join("orcharness-bash.data")) {
+        Ok(_) => Err("choose a Kernel data directory separate from Orcharness Bash".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "cannot identify the harness data directory: {error}"
+        )),
+    }
 }
 
 /// A process whose end ends this daemon too, by its pid: tests name theirs, so that a

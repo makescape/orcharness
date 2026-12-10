@@ -63,6 +63,25 @@ for a command moved to the background; the `result` line carries `safety_stops` 
 The detailed trace of requests or tool results is optional.
 `cargo run -p orcharness-bash -- run` without an argument prints the full help.
 
+### Use the Bash harness in orcli on Linux
+
+Point `ORCLI_BASH_HARNESS` at a local executable and choose `--harness bash`.
+The comparison uses Claude Code's existing login. Commands stay inside Bubblewrap.
+Select `--mode full` explicitly to allow commands without approval cards.
+
+```sh
+export ORCLI_BASH_HARNESS=/absolute/path/to/orcharness-bash
+orcli --harness bash --mode full --model claude-sonnet-4-6 -p "Inspect this project"
+```
+
+Orcli uses a dedicated Bash data directory. A Bash turn runs in the current folder
+and publishes its answer when the runner completes. For a comparison, use
+separate directories with identical starting files, prompts, models and effort.
+The [comparison bench](bench/README.md) defines the verifier and usage measurements.
+
+After replacing the local binary, use `orcli --harness bash call server_shutdown`
+between turns to load the new binary on the next launch.
+
 ### Measurement and context options
 
 - `--meter` adds to one bash result per request the last measured input tokens (cache included),
