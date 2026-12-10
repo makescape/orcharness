@@ -1,7 +1,7 @@
 # Crates follow the blocks of the reference schema in `docs/`.
 # The root package is the harness driver: CLI, use cases and benchmark.
 [workspace]
-members = ["crates/*", "host/*"]
+members = ["crates/*", "host/*", "bash"]
 resolver = "2"
 
 [workspace.package]
