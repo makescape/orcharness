@@ -267,5 +267,5 @@ print(total)' src/main.rs src/agent.rs src/bash.rs src/context.rs src/claude.rs
 
 Banc de comparaison avec termorcharness sur Terminal-Bench (PRD 04, PRD 05) : [`bench/README.md`](bench/README.md).
 
-Les PRD sont dans `docs/prd/`, chacun se termine par un prompt prêt à coller dans `/speckit.specify`.
+Les PRD sont dans `docs/prd/`.
 Ordre : 00 → 01 → 02 → 04 (benchmark) → 05 (backend par abonnement) ; 03 (déclencheurs) est optionnel pour la comparaison.
