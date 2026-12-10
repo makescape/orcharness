@@ -48,8 +48,8 @@ The package is built for the machine that builds it: there is no cross-compilati
 
 macOS on Apple Silicon (`aarch64-apple-darwin`), since 0.2.3 Windows (`x86_64-pc-windows-msvc`), and since 0.2.6 Linux
 (`x86_64-unknown-linux-gnu`) are packaged, each built locally on such a machine. The owner's Linux machine builds the
-Linux package and runs termorcli on it. It holds no release signing key: a signed catalog entry is made on the owner's
-Mac, which holds the key (see Publishing).
+Linux package and runs termorcli on it. Each machine publishes its own target
+(see Publishing).
 
 On Linux, termorcli installs a package by hand: copy the package folder to `~/.local/share/termorcli/harness/<build id>`,
 check it with `termorcli check-package <folder>`, then write the folder name in `~/.local/share/termorcli/harness/current`.
@@ -105,73 +105,47 @@ sandbox. What each asserts:
 
 What it does not prove: the real Claude Code and Codex releases (the contract tests cover
 those), a sign-in, a model answer, the engine sandbox, the Python environment download,
-Codescape's installer, catalog signature and upgrade path, or any target but the runner's.
+termorcli's installer and upgrade path, or any target but the runner's.
 
 A green smoke test, green contracts and green SDK checks are not enough. Before a release, run one real turn per
-engine through the candidate package itself, installed in a disposable Codescape profile, as Codescape's runbook
-describes. `tools/bench/native-comparison` does not prove a candidate either: it runs the checkout's debug CLI and
+engine through the candidate package itself, installed for termorcli and run on a disposable data folder
+(`termorcli --data "$(mktemp -d)/data" -p ...`). `tools/bench/native-comparison` does not prove a candidate either: it runs the checkout's debug CLI and
 bridge.
 
 ## Publishing
 
-The public repository `makescape/termorch-releases` (recreated on 06/12/2026) serves the packages to inser, in
-two channels. Both catalogs live on its `main` branch and inser reads them from
-`https://raw.githubusercontent.com/makescape/termorch-releases/main/<file>`:
+Each version's packages are the assets of its GitHub release `vX.Y.Z` on `makescape/termorch`, where termorcli
+downloads them (`termorcli harness update`, and termorcli's `install.sh`). Per target:
 
-| Channel | Catalog on `main` | Written by |
-| --- | --- | --- |
-| latest (« dernière ») | `termorch-catalog-latest.json` | `publish` |
-| stable | `termorch-catalog.json` | `promote` |
+| Asset | What it is |
+| --- | --- |
+| `termorch-kernel-<target>.tar.gz` | the package (`scripts-package.ts --archive`) |
+| `termorch-kernel-<target>.json` | its `harness.json`, so a client reads the RPC protocol before the archive |
+| `SHA256SUMS` | the SHA-256 of every asset above, all targets of the release |
 
-The archives are the assets of the GitHub release `vX.Y.Z` of that repository, one per target, named
-`termorch-<target>.tar.gz`:
-`https://github.com/makescape/termorch-releases/releases/download/vX.Y.Z/termorch-<target>.tar.gz`.
-
-A catalog file is `{"catalog": "<JSON string>", "signature": "<hex Ed25519 of that string's bytes>"}`. The string is
-`{"schema": 1, "releases": [{"version", "build", "target", "rpcProtocol", "size", "sha256", "url", "notes",
-"publishedAt"}]}`, what inser reads (`crates/inser-core/src/harness/package.rs`): `version` is `x.y.z`, `build` is
-`<version>+<7 hex>` (never `.dirty`), `url` is the address above. `notes` (the commit subjects since the previous tag,
-newest first, 20 at most, each cut to 200 bytes) and `publishedAt` (RFC 3339) are optional; inser's `Release` ignores
-fields it does not know. A catalog keeps the 8 most recent versions (all targets together) and stays under 64 KiB, the
-size inser downloads at most; past it, its oldest versions are dropped.
-
-`scripts-release.ts` writes both channels:
+termorcli takes the newest stable release whose manifest speaks its RPC protocol, checks the archive against
+`SHA256SUMS` and every file against `harness.json`, then switches `harness/current`. Integrity rests on GitHub and
+HTTPS: there is no signature (owner decision of 10/12/2026; SHA-256 stays sound against quantum attacks).
 
 ```sh
 bun scripts-release.ts publish [vX.Y.Z] [--add <archive>]... [--dry-run]
-bun scripts-release.ts promote vX.Y.Z [--dry-run]
 ```
 
-- `publish` takes the most recent `vX.Y.Z` tag by default. It builds the host target's package from a temporary git
-  worktree of the tag (bridge, then `scripts-package.ts --archive`; a `.dirty` build id is refused), runs the package
-  smoke test on it with `TERMORCH_KERNEL_CONTRACT_REQUIRED=1`, and adds each `--add` archive built elsewhere once its
-  `harness.json` carries the tag's build id. It refuses a version lower than or equal to the latest channel's newest
-  for the same target, before building. It then creates the GitHub release (a draft first) or completes it, uploads
-  the assets, downloads them back to compare their SHA-256, publishes the release, checks each public URL, adds the
-  entries to the latest catalog and commits that file on `main`. A real run needs the tag pushed to `origin`.
-- `promote` copies one version's entries from the latest catalog to the stable one, unchanged and without rebuilding;
-  it refuses a version older than stable's newest for a target, and does nothing for one already there.
-  **Rule: before promoting, run one real turn per engine through the package itself** (see Package smoke test).
-- Both read the catalogs from a shallow clone of the releases repository, check the existing catalog's signature with
-  the release key before rewriting it, check their own signature before sending, print the public key in hex, and push
-  as a fast-forward only: a catalog changed meanwhile fails the push, and a new run starts from it. `--dry-run` builds,
-  checks and signs, writes the archives and the catalog under `dist/release/vX.Y.Z/`, and changes nothing on GitHub.
-- The key is `TERMORCH_KERNEL_RELEASE_KEY`, else `~/.config/codeharness/release-signing-key.pem` (Ed25519, PKCS8 PEM).
-  Its public half must be one of inser's catalog keys.
+- It takes the most recent `vX.Y.Z` tag by default, which must be pushed to `origin`. It builds the host target's
+  package from a temporary git worktree of the tag (bridge, then `scripts-package.ts --archive`; a `.dirty` build id is
+  refused), runs the package smoke test on it with `TERMORCH_KERNEL_CONTRACT_REQUIRED=1`, and adds each `--add` archive
+  built elsewhere once its `harness.json` carries the tag's build id (checked before any build).
+- It creates the release (a draft first) or completes it, uploads the assets, downloads them back to compare their
+  SHA-256, merges `SHA256SUMS` with the one the release already has (a target published from another machine stays),
+  publishes the release, and checks each public URL. Only the newest tag is marked as GitHub's latest release.
+- `--dry-run` builds and checks, writes the assets under `dist/release/vX.Y.Z/`, and changes nothing on GitHub.
 
-Where each step runs:
+Run it on each machine that builds a target, one after the other: Linux (`x86_64-unknown-linux-gnu`), macOS
+(`aarch64-apple-darwin`), Windows (`x86_64-pc-windows-msvc`, where the smoke test compiles to zero tests). An archive
+built elsewhere can also be added with `--add`.
 
-- **Linux** (`x86_64-unknown-linux-gnu`), on the owner's Linux server: from a clean tree at the tag,
-  `(cd kernel/claude-sdk && bun install --frozen-lockfile && bun run build)`, `bun scripts-package.ts --archive`, then the
-  package smoke test (Package smoke test). The archive is copied to the Mac.
-- **macOS** (`aarch64-apple-darwin`) and **the signature**, on the owner's Mac, the only machine that holds the release
-  key (never copy it elsewhere): `bun scripts-release.ts publish vX.Y.Z --add <Linux archive>` builds and smoke-tests
-  the macOS package itself and publishes both. Run it with `--dry-run` first.
-- **Windows** (`x86_64-pc-windows-msvc`): built on a Windows machine, where the smoke test compiles to zero tests;
-  its archive can be added with `--add` like Linux's.
-
-`bun test ./scripts-release.test.ts` checks the catalog rules and runs `promote` against a local bare repository
-(`TERMORCH_KERNEL_RELEASES_GIT`, tests only) with a throwaway key.
+`bun test ./scripts-release.test.ts` checks the rules (`SHA256SUMS` merge, asset names, versions, notes) and that an
+archive of another build is refused before any build.
 
 ## Contract drift
 
@@ -204,3 +178,5 @@ a pin automatically.
   channel written by a new `scripts-release.ts` (`publish`, `promote`) and read by inser from `main`. The public
   `makescape/termorch-compat` repository was removed: its compatibility manifest never differed from the embedded
   one, and from 0.2.13 the daemon no longer reads it nor its cache (see [engine programs](engine-programs.md)).
+- 10/12/2026, from 0.3.0: the packages are published on the releases of `makescape/termorch` itself, for termorcli;
+  the signed catalogs and `makescape/termorch-releases` (read only by the archived Codescape) were deleted.
