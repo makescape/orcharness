@@ -272,6 +272,107 @@ print(json.dumps(dict(turns=1, input_tokens=100000, cache_read_tokens=0, cache_w
             run.do_run(a)
 
 
+class SplitCommands(unittest.TestCase):
+    def count(self, script):
+        return len(run.split_commands(script))
+
+    def test_operators_and_newlines_separate_commands(self):
+        self.assertEqual(run.split_commands("cd x && make || echo fail; ls | wc -l\npwd"),
+                         ["cd x", "make", "echo fail", "ls", "wc -l", "pwd"])
+        self.assertEqual(self.count("make 2>&1 |& tee log"), 2)
+
+    def test_quotes_comments_and_arithmetic_stay_whole(self):
+        self.assertEqual(self.count("echo 'a && b; c | d'"), 1)
+        self.assertEqual(self.count('echo "x; y \\" && z" ; ls'), 2)
+        self.assertEqual(self.count("# step one; two\nls  # list | files\n\n"), 1)
+        self.assertEqual(self.count("echo $((1<<2)); ls"), 2)
+        self.assertEqual(self.count("make \\\n  all && echo ok"), 2)
+        self.assertEqual(self.count("grep x <<< 'a;b'"), 1)
+        self.assertEqual(self.count("  \n ; "), 0)
+
+    def test_heredoc_bodies_are_skipped(self):
+        script = "cat > f <<'EOF'\na && b\nc; d | e\nEOF\nwc -l f && cat <<-END\n\tx; y\n\tEND\nls"
+        self.assertEqual(run.split_commands(script), ["cat > f <<'EOF'", "wc -l f", "cat <<-END", "ls"])
+        self.assertEqual(self.count("python3 - <<PY | tail -1\nprint(1); print(2)\nPY"), 2)
+        self.assertEqual(self.count("cat <<EOF\nnever closed; x"), 1)
+
+
+class Metrics(unittest.TestCase):
+    def test_trace_metrics_count_bash_calls_only_and_read_the_prefix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rd = Path(tmp, "runs", "t01", "lean", "attempt-x")
+            rd.mkdir(parents=True)
+            lines = [dict(role="start", system_bytes=1200, tools_bytes=800),
+                     dict(role="tool", command="cd a && ls"), dict(role="tool", tool="bash", command="pwd"),
+                     dict(role="tool", tool="view_media", path="chart.png"), dict(role="tool", error="missing command")]
+            (rd / "journal.jsonl").write_text("".join(json.dumps(l) + "\n" for l in lines))
+            (rd / "journal-2.jsonl").write_text(json.dumps(dict(role="start", system_bytes=1, tools_bytes=1)) + "\n"
+                                                + json.dumps(dict(role="tool", command="a; b; c")) + "\n")
+            m = run.trace_metrics(tmp, {"task": "t01", "arm": "lean", "attempt_dir": "runs/t01/lean/attempt-x"})
+            self.assertEqual(m, {"bash_calls": 3, "bash_commands": 6, "prefix_bytes": 2000})
+            native = Path(tmp, "runs", "t01", "native")  # an old layout, no attempt_dir: the native stream
+            native.mkdir(parents=True)
+            use = lambda i, name, cmd: dict(type="assistant", message=dict(content=[
+                dict(type="tool_use", id=i, name=name, input=dict(command=cmd))]))
+            events = [use("1", "Bash", "ls | wc -l"), use("1", "Bash", "ls | wc -l"), use("2", "Read", "x")]
+            (native / "stream.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+            m = run.trace_metrics(tmp, {"task": "t01", "arm": "native"})
+            self.assertEqual(m, {"bash_calls": 1, "bash_commands": 2, "prefix_bytes": None})
+
+    def test_arm_metrics(self):
+        rows = [dict(input_tokens=10, output_tokens=20, cache_read_tokens=300, cache_write_tokens=100,
+                     bash_calls=2, bash_commands=5, prefix_bytes=2000),
+                dict(input_tokens=0, output_tokens=0, cache_read_tokens=100, cache_write_tokens=0,
+                     bash_calls=2, bash_commands=1, prefix_bytes=2100)]
+        m = run.arm_metrics(rows, 2)
+        self.assertEqual(m, {"tokens_per_pass": 265.0, "cache_read_share": 0.8, "commands_per_call": 1.5,
+                             "prefix": "2000 à 2100"})
+        m = run.arm_metrics([dict(bash_calls=0, bash_commands=0, prefix_bytes=None)], 0)
+        self.assertEqual(m, {"tokens_per_pass": None, "cache_read_share": None, "commands_per_call": None,
+                             "prefix": "-"})
+
+
+class AblationArms(unittest.TestCase):
+    def test_each_ablation_arm_adds_its_flag_and_the_report_gives_the_metrics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = root / "tasks" / "t01-x"
+            fixture.mkdir(parents=True)
+            (fixture / "task.md").write_text("Do it.")
+            (fixture / "setup.sh").write_text('mkdir -p "$1"\n')
+            (fixture / "verify.sh").write_text('test -f "$1/done" && echo PASS\n')
+            log = root / "args.jsonl"
+            lean = root / "lean"
+            lean.write_text(f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open({str(log)!r}, "a") as f:
+    f.write(json.dumps(args) + "\\n")
+Path("done").touch()
+lines = [dict(role="start", model="claude-opus-5-5", system_bytes=3000, tools_bytes=1000),
+         dict(role="tool", command="ls && cat x | wc -l", description="look"),
+         dict(role="tool", tool="view_media", path="a.png")]
+Path(args[args.index("--journal") + 1]).write_text("".join(json.dumps(l) + "\\n" for l in lines))
+print(json.dumps(dict(turns=1, tool_calls=2, input_tokens=5, output_tokens=5, cache_read_tokens=60, cache_write_tokens=30)))
+""")
+            lean.chmod(0o700)
+            claude = root / "claude"
+            claude.write_text("")
+            a = SimpleNamespace(out=str(root / "out"), tasks=None, model="claude-opus-5-5", max_turns=4, timeout=10,
+                                offset=0, effort=None, cache_ttl=None, arms="lean-nobg,lean,lean-nomedia",
+                                api_base="https://api.anthropic.com", lean=str(lean), claude=str(claude),
+                                factorial=None, max_cost=25.0, status_log=None)
+            with patch.object(run, "TASKS", str(root / "tasks")):
+                self.assertEqual(run.do_run(a), 0)
+            flags = {tuple(f for f in argv if f in ("--no-view-media", "--no-background"))
+                     for argv in run.pricing.read_jsonl(log)}
+            self.assertEqual(flags, {(), ("--no-view-media",), ("--no-background",)})
+            report = (root / "out" / "rapport.md").read_text()
+            for label in ("leanharness", "leanharness sans view_media", "leanharness sans arrière-plan"):
+                self.assertIn(f"| {label} | 100 | 0.667 | 1 | 3.00 | 4000 |", report)
+
+
 if __name__ == "__main__":
     unittest.main()
 
