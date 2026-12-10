@@ -1,0 +1,1 @@
+Implement free_slots in slots.py following README.md exactly. Keep README.md and test_slots.py unchanged. Add useful boundary tests in test_extra.py and run all tests. Use only the Python standard library. Keep the final answer concise.

@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""Fake `claude -p` for the contract tests: stream-json both ways with the control
+protocol of Claude Code (SDK MCP server on stdio, can_use_tool, interrupt). No model,
+no network, no credential read.
+
+leanharness gives `claude` an allowlisted environment only, so the scenario comes from
+`script.json` next to this file, and every message is logged to `log.jsonl` there.
+
+script.json:
+  tools         tools listed in system/init (default: the --allowedTools list, as
+                Claude Code lists the tools the lean server serves)
+  steps         in order, each one request to the "model" unless said otherwise:
+                {"command": "..."}   2 frames of one message id (the second with the full usage),
+                                     can_use_tool for mcp__lean__bash, then tools/call `bash`;
+                                     with "input": more tool input fields (async_after);
+                                     with "late": a third frame of that id after the call;
+                                     with "snapshot": log the harness journal that many
+                                     seconds after the call is sent
+                {"permission": "X"}  can_use_tool for tool X (no request)
+                {"call": "X"}        tools/call of tool X on server `lean` (no request)
+                {"text": "..."}      a final answer; with "slow": that many seconds between
+                                     its two frames
+                {"wait_interrupt": true}  wait (10 s at most) for the host's interrupt
+                {"hang": true}       silent from here, process alive; with "ping": a
+                                     `keep_alive` every that many seconds; with "snapshot":
+                                     log the harness journal after that many seconds; with
+                                     "started": first the `message_start` of a next request
+                With --include-partial-messages, each request also streams `message_start`
+                before its frames and `message_delta` after them.
+                {"fail": {...}}      a failed request: a synthetic assistant message (with
+                                     `error` if given), then an error result with `text` and
+                                     `status` (api_error_status)
+                {"refuse": "M2"}     as recorded with Claude Code 2.1.336 (category
+                                     reasoning_extraction): a refused request, Claude Code's retry
+                                     on the same model refused too; with CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK
+                                     or without CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL, then
+                                     `model_refusal_no_fallback` and the error result; otherwise a
+                                     `model_refusal_fallback` notice to M2 inside the retry, before its
+                                     `message_delta`, and the next requests come from M2;
+                                     with "final": no fallback whatever the variables (the
+                                     fallback model refusing too)
+  result_usage  usage of the `result` event (default: the sum of the requests)
+  result_extra  more fields of the `result` event (default: none)
+  model_usage   modelUsage of the `result` event (default: the model, with the result's input)
+  hang_init     never answer `initialize`
+  deaf          answer `initialize` (no MCP handshake), then never read stdin again
+  no_init       never send `system/init`
+  ignore_max_turns  make requests past --max-turns (default: stop before, error_max_turns)
+  steps2        the steps of every later user message of the process, and of every message of a
+                resumed one (--resume) (default: none)
+  steps_next    the steps of the first message of every later process of the trial (default: steps)
+
+system/init and the result carry the --session-id or --resume value as session_id (default S1).
+
+The system prompt of --system-prompt-file is logged as {"system": ...}.
+"""
+
+import json
+import os
+import sys
+import threading
+import uuid
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = json.load(open(os.path.join(HERE, "script.json")))
+LOG = os.path.join(HERE, "log.jsonl")
+lock = threading.Lock()
+waiting = {}
+interrupted = threading.Event()
+totals = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0,
+          "cache_creation_input_tokens": 0}
+requests = [0]
+ARGV = sys.argv[1:]
+# The model asked for: what Claude Code reports when it does not fall back.
+MODEL = ARGV[ARGV.index("--model") + 1] if "--model" in ARGV else "claude-fake"
+# The model answering now, and the tokens of each model that answered (modelUsage keys).
+model = [MODEL]
+per_model = {}
+MAX_TURNS = int(ARGV[ARGV.index("--max-turns") + 1]) if "--max-turns" in ARGV else None
+SESSION = next((ARGV[i + 1] for i, a in enumerate(ARGV) if a in ("--session-id", "--resume")), "S1")
+prompts = [0]
+
+
+def process_number():
+    """1 for the trial's first process, then 2, 3..."""
+    path = os.path.join(HERE, "processes")
+    n = int(open(path).read()) + 1 if os.path.exists(path) else 1
+    open(path, "w").write(str(n))
+    return n
+
+
+PROCESS = process_number()
+
+
+def log(entry):
+    with lock, open(LOG, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def send(message):
+    with lock:
+        sys.stdout.write(json.dumps(message) + "\n")
+        sys.stdout.flush()
+
+
+def ask(request):
+    """CLI -> host control request; blocks until the host answers."""
+    request_id = str(uuid.uuid4())
+    event = threading.Event()
+    waiting[request_id] = [event, None]
+    send({"type": "control_request", "request_id": request_id, "request": request})
+    event.wait()
+    return waiting.pop(request_id)[1]
+
+
+def mcp(message):
+    return ask({"subtype": "mcp_message", "server_name": "lean", "message": message})
+
+
+PARTIAL = "--include-partial-messages" in ARGV
+
+
+def request_usage(n):
+    return {"input_tokens": 3, "cache_read_input_tokens": 100 * n, "cache_creation_input_tokens": 50,
+            "cache_creation": {"ephemeral_5m_input_tokens": 50, "ephemeral_1h_input_tokens": 0}}
+
+
+def stream(event):
+    send({"type": "stream_event", "uuid": str(uuid.uuid4()), "session_id": "S1", "parent_tool_use_id": None,
+          "event": event})
+
+
+def message_start(n):
+    """With --include-partial-messages: the request as the API opens it, before any block."""
+    if PARTIAL:
+        stream({"type": "message_start", "message": {
+            "id": f"msg{n}", "model": model[0], "role": "assistant", "content": [], "stop_reason": None,
+            "usage": {**request_usage(n), "output_tokens": 1}}})
+
+
+def assistant(content, output, slow=0):
+    """One request, repeated on two frames as Claude Code does; the usage grows. With
+    --include-partial-messages, between `message_start` and `message_delta`, as Claude Code
+    sends them."""
+    requests[0] += 1
+    n = requests[0]
+    usage = request_usage(n)
+    message_start(n)
+    for i, out in enumerate((1, output)):
+        if i:
+            threading.Event().wait(slow)
+        frame = {"id": f"msg{n}", "model": model[0], "role": "assistant",
+                 "content": content if i else [{"type": "thinking", "thinking": "..."}],
+                 "stop_reason": None if i == 0 else "tool_use", "usage": {**usage, "output_tokens": out}}
+        send({"type": "assistant", "parent_tool_use_id": None, "session_id": "S1", "message": frame})
+    if PARTIAL:
+        stream({"type": "message_delta", "delta": {"stop_reason": frame["stop_reason"]},
+                "usage": {"output_tokens": output}})
+        stream({"type": "message_stop"})
+    count(usage, output)
+    return frame
+
+
+def count(usage, output):
+    mine = per_model.setdefault(model[0], {})
+    for key in totals:
+        n = usage.get(key, output if key == "output_tokens" else 0)
+        totals[key] += n
+        camel = "".join(w.capitalize() for w in key.split("_"))
+        camel = camel[0].lower() + camel[1:]
+        mine[camel] = mine.get(camel, 0) + n
+
+
+def refuse(fallback, final=False):
+    """The refused request and Claude Code's retry. True when Claude Code falls back."""
+    falls_back = (not final and "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK" not in os.environ
+                  and os.environ.get("CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL") == "1")
+    details = {"type": "refusal", "category": "reasoning_extraction", "explanation": "blocked"}
+    for attempt in (1, 2):
+        requests[0] += 1
+        n = requests[0]
+        message_start(n)
+        if attempt == 2 and falls_back:
+            send({"type": "system", "subtype": "model_refusal_fallback", "trigger": "refusal",
+                  "direction": "retry", "scope": "session", "original_model": model[0],
+                  "fallback_model": fallback, "request_id": f"req{n}",
+                  "api_refusal_category": "reasoning_extraction", "session_id": SESSION,
+                  "uuid": str(uuid.uuid4())})
+        stream({"type": "message_delta", "usage": {"output_tokens": 30},
+                "delta": {"stop_reason": "refusal", "stop_sequence": None, "stop_details": details}})
+        stream({"type": "message_stop"})
+        count(request_usage(n), 30)
+    if falls_back:
+        model[0] = fallback
+        return True
+    send({"type": "system", "subtype": "model_refusal_no_fallback", "original_model": model[0],
+          "request_id": f"req{requests[0]}", "api_refusal_category": "reasoning_extraction",
+          "session_id": SESSION, "uuid": str(uuid.uuid4())})
+    result("success", is_error=True,
+           result="API Error: the model's safeguards flagged this message. Details: [reasoning_extraction]")
+    return False
+
+
+def late(frame, text, output):
+    """A frame of the same request sent after its tool call: more text, final usage."""
+    totals["output_tokens"] += output - frame["usage"]["output_tokens"]
+    frame = {**frame, "content": [{"type": "text", "text": text}],
+             "usage": {**frame["usage"], "output_tokens": output}}
+    send({"type": "assistant", "parent_tool_use_id": None, "session_id": "S1", "message": frame})
+
+
+def snapshot_later(seconds):
+    """The harness journal (next to this directory) in that many seconds."""
+    journal = os.path.join(HERE, "..", "journal.jsonl")
+    threading.Timer(seconds, lambda: log({"snapshot": open(journal).read()})).start()
+
+
+def call(name, arguments):
+    answer = mcp({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                  "params": {"name": name, "arguments": arguments}})
+    log({"tool_answer": answer["response"]["mcp_response"]})
+
+
+def result(subtype="success", **extra):
+    usage = SCRIPT.get("result_usage", totals)
+    send({"type": "result", "subtype": subtype, "is_error": subtype != "success", "session_id": SESSION,
+          "num_turns": requests[0], "total_cost_usd": 0.01, "usage": usage,
+          "modelUsage": SCRIPT.get("model_usage", per_model if len(per_model) > 1
+                                   else {MODEL: {"inputTokens": usage["input_tokens"]}}),
+          "permission_denials": [],
+          **SCRIPT.get("result_extra", {}), **extra})
+
+
+def turn(prompt):
+    """A broken scenario ends the process: the test fails instead of waiting."""
+    try:
+        play(prompt)
+    except Exception as e:  # noqa: BLE001
+        log({"fake_error": repr(e)})
+        os._exit(1)
+
+
+def play(prompt):
+    log({"prompt": prompt})
+    prompts[0] += 1
+    interrupted.clear()
+    first = prompts[0] == 1 and "--resume" not in ARGV
+    steps = SCRIPT["steps"] if first else SCRIPT.get("steps2", [])
+    if first and PROCESS > 1:
+        steps = SCRIPT.get("steps_next", steps)
+    if not SCRIPT.get("no_init"):
+        send({"type": "system", "subtype": "init", "session_id": SESSION, "model": MODEL,
+              "tools": SCRIPT.get("tools", ARGV[ARGV.index("--allowedTools") + 1].split(",")), "apiKeySource": "none",
+              "mcp_servers": [{"name": "lean", "status": "connected"}], "claude_code_version": "9.9.9"})
+    for step in steps:
+        if step.get("wait_interrupt"):
+            interrupted.wait(10)
+        if interrupted.is_set():
+            break
+        # Claude Code checks --max-turns before sending the next request.
+        request = "command" in step or "text" in step
+        if request and MAX_TURNS is not None and requests[0] >= MAX_TURNS and not SCRIPT.get("ignore_max_turns"):
+            result("error_max_turns")
+            return
+        if "command" in step:
+            arguments = {"command": step["command"], "description": "step", **step.get("input", {})}
+            frame = assistant([{"type": "tool_use", "id": "tu", "name": "mcp__lean__bash", "input": arguments}], 20)
+            answer = ask({"subtype": "can_use_tool", "tool_name": "mcp__lean__bash", "input": arguments,
+                          "tool_use_id": "tu"})
+            log({"permission_answer": answer["response"]})
+            if "snapshot" in step:
+                snapshot_later(step["snapshot"])
+            call("bash", arguments)
+            if "late" in step:
+                late(frame, step["late"], 70)
+        elif "hang" in step:
+            if step.get("started"):
+                # The next request reached the model, then nothing: killed before its first block.
+                message_start(requests[0] + 1)
+            if "snapshot" in step:
+                snapshot_later(step["snapshot"])
+            while True:
+                if "ping" in step:
+                    send({"type": "keep_alive"})
+                threading.Event().wait(step.get("ping", 3600))
+        elif "fail" in step:
+            fail = step["fail"]
+            event = {"type": "assistant", "parent_tool_use_id": None, "session_id": "S1",
+                     "message": {"id": "synthetic", "model": "<synthetic>", "role": "assistant",
+                                 "content": [{"type": "text", "text": fail.get("text", "")}]}}
+            if "error" in fail:
+                event["error"] = fail["error"]
+            send(event)
+            extra = {"api_error_status": fail["status"]} if "status" in fail else {}
+            result("success", is_error=True, result=fail.get("text", ""), **extra)
+            return
+        elif "refuse" in step:
+            if not refuse(step["refuse"], step.get("final", False)):
+                return
+        elif "permission" in step:
+            answer = ask({"subtype": "can_use_tool", "tool_name": step["permission"], "input": {},
+                          "tool_use_id": "tx"})
+            log({"permission_answer": answer["response"]})
+        elif "call" in step:
+            call(step["call"], {"command": "touch other-tool-ran"})
+        elif "text" in step:
+            assistant([{"type": "text", "text": step["text"]}], 5, step.get("slow", 0))
+    result("error_during_execution" if interrupted.is_set() else "success")
+
+
+def on_request(request_id, request):
+    if request["subtype"] == "initialize":
+        log({"initialize": request})
+        if SCRIPT.get("hang_init"):
+            return
+        if request.get("sdkMcpServers"):
+            log({"mcp_initialize": mcp({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                                        "params": {"protocolVersion": "2025-11-25"}})})
+    if request["subtype"] == "interrupt":
+        log({"interrupt": True})
+        interrupted.set()
+    send({"type": "control_response", "response": {"subtype": "success", "request_id": request_id,
+                                                   "response": {}}})
+    if request["subtype"] == "initialize" and request.get("sdkMcpServers"):
+        mcp({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        log({"tools_list": mcp({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})})
+
+
+def main():
+    log({"argv": ARGV, "env": dict(os.environ), "cwd": os.getcwd()})
+    if "--system-prompt-file" in ARGV:
+        with open(ARGV[ARGV.index("--system-prompt-file") + 1]) as f:
+            log({"system": f.read()})
+    for line in sys.stdin:
+        message = json.loads(line)
+        log({"received": message})
+        if message["type"] == "control_response":
+            slot = waiting.get(message["response"]["request_id"])
+            if slot:
+                slot[1] = message["response"]
+                slot[0].set()
+        elif message["type"] == "control_request" and SCRIPT.get("deaf"):
+            send({"type": "control_response", "response": {"subtype": "success",
+                                                           "request_id": message["request_id"], "response": {}}})
+            log({"deaf": True})
+            threading.Event().wait()
+        elif message["type"] == "control_request":
+            threading.Thread(target=on_request, args=(message["request_id"], message["request"]),
+                             daemon=True).start()
+        elif message["type"] == "user":
+            text = "\n".join(b["text"] for b in message["message"]["content"])
+            threading.Thread(target=turn, args=(text,), daemon=True).start()
+    log({"stdin_closed": True})
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    main()
