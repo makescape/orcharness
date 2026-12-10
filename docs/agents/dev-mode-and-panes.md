@@ -10,7 +10,7 @@ The old behavior remains the default until the feature is validated; once valida
 side only: no host command.
 
 Features being tried: `acp`, ACP agents (OpenCode, section "Agents ACP"), `workers`, workers (section "Travailleurs"),
-`engine-updates`, actions on an engine program (`docs/agents/engine-programs.md`), `app-updates`, termorcharness and termorcharness-server
+`engine-updates`, actions on an engine program (`docs/agents/engine-programs.md`), `app-updates`, termorch and termorch-kernel-server
 updates (`docs/agents/release.md`, DEV-ESC-90), and `toasts`, the toast redesign. All code calls `toast()` from
 `toasts.ts` (text, tone, then `lead`, `action`, `duration`); do not put toast state back in `App`. `Toaster`
 chooses the presentation: the original single toast (`Toast`), or the redesigned stack, whose dust exit lives in

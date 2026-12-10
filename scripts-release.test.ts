@@ -1,5 +1,5 @@
 // `bun test ./scripts-release.test.ts`: the catalog rules of the release publisher, and `promote`
-// end to end against a local bare repository standing for `makescape/termorcharness-releases`.
+// end to end against a local bare repository standing for `makescape/termorch-releases`.
 import { afterAll, describe, expect, test } from 'bun:test'
 import { createPublicKey, generateKeyPairSync, type KeyObject } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -22,7 +22,7 @@ import {
   type Entry,
 } from './scripts-release'
 
-const scratch = mkdtempSync(join(tmpdir(), 'termorcharness-release-test-'))
+const scratch = mkdtempSync(join(tmpdir(), 'termorch-release-test-'))
 afterAll(() => rmSync(scratch, { recursive: true, force: true }))
 
 function keyPair(): { privateKey: KeyObject; publicKey: KeyObject; pem: string } {
@@ -38,7 +38,7 @@ function entry(version: string, target = 'x86_64-unknown-linux-gnu', extra: Part
     rpcProtocol: 2,
     size: 1000,
     sha256: 'a'.repeat(64),
-    url: `${RELEASES}v${version}/termorcharness-${target}.tar.gz`,
+    url: `${RELEASES}v${version}/termorch-${target}.tar.gz`,
     ...extra,
   }
 }
@@ -174,7 +174,7 @@ describe('promote against a local releases repository', () => {
       cwd: import.meta.dir,
       stdout: 'pipe',
       stderr: 'pipe',
-      env: { ...identity, TERMORCHARNESS_RELEASE_KEY: key, TERMORCHARNESS_RELEASES_GIT: bare },
+      env: { ...identity, TERMORCH_KERNEL_RELEASE_KEY: key, TERMORCH_KERNEL_RELEASES_GIT: bare },
     })
     return { code: result.exitCode, said: result.stderr.toString() }
   }
@@ -255,7 +255,7 @@ describe('promote against a local releases repository', () => {
     const folder = mkdtempSync(join(scratch, 'pkg-'))
     writeFileSync(
       join(folder, 'harness.json'),
-      JSON.stringify({ format: 1, id: 'termorcharness', version: '0.0.1+0000000.dirty.20261206T000000', target: 'x86_64-unknown-linux-gnu', rpcProtocol: 2 }),
+      JSON.stringify({ format: 1, id: 'termorch', version: '0.0.1+0000000.dirty.20261206T000000', target: 'x86_64-unknown-linux-gnu', rpcProtocol: 2 }),
     )
     const archive = join(scratch, 'pkg.tar.gz')
     Bun.spawnSync(['tar', '-czf', archive, '-C', folder, 'harness.json'])

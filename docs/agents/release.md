@@ -1,4 +1,4 @@
-## Preparing a release of termorcharness
+## Preparing a release of termorch
 
 This page covers what this repository builds and checks for a release. The Codescape app bundle belongs to the
 desktop app (`docs/codeharness-release.md` in the Codescape repository).
@@ -6,18 +6,18 @@ desktop app (`docs/codeharness-release.md` in the Codescape repository).
 ## Version and tags
 
 There is one version, `version` in `[workspace.package]` of the root `Cargo.toml` (0.2.44 today). Every crate takes it
-(`version.workspace = true`); it is read as `termorcharness_core::VERSION`, journaled in each `task.created`
-(`termorcharnessVersion`) and returned by `GET /v1/health`. The Claude SDK bridge reads the same field when it is built
-(`claude-sdk/scripts/build.ts`) and writes it as `harnessVersion` in `claude-sdk/dist/manifest.json`.
+(`version.workspace = true`); it is read as `termorch_kernel_core::VERSION`, journaled in each `task.created`
+(`termorchVersion`) and returned by `GET /v1/health`. The Claude SDK bridge reads the same field when it is built
+(`kernel/claude-sdk/scripts/build.ts`) and writes it as `harnessVersion` in `kernel/claude-sdk/dist/manifest.json`.
 
 A package carries a build id, `<version>+<7-character commit>`, with `.dirty.<UTC time>` appended when tracked files
-have uncommitted changes (`scripts-package.ts`). It is baked into `termorcharnessd` (`TERMORCHARNESS_BUILD_ID`, read by
+have uncommitted changes (`scripts-package.ts`). It is baked into `termorch-kerneld` (`TERMORCH_KERNEL_BUILD_ID`, read by
 `daemon/local.rs`) and written as `version` in the package's `harness.json`, so the manifest and the running daemon
 report the same id.
 
 Release tags are `vX.Y.Z` on the source commit of that version (`v0.2.0`, `v0.2.1` and `v0.2.2` exist; 0.2.3, the first with a Windows package, and 0.2.4, since 30/11/2026; 0.2.5 is cut from `fe5039b` on the branch `release/0.2.5`, apart from the work then on `main`;
 0.2.6, 05/12/2026, from `main`, carries the Plan mode fix for Claude Code, DEV-TOAUTH-14; 0.2.7, the same day, lets Auto run clean web calls,
-lockfile writes and read-only MCP tools without a card; 0.2.8, the same day, makes the Plan note ask for a complete, grounded plan; 0.2.9, the same day, relays the engines' native questions and plans to the client; 0.2.10, the same day, asks questions before the plan, titles `run_code` cells and streams Claude's plan; 0.2.11, the same day, adds turn undo, compaction on demand, session titles, full approval cards, project rules, steering and a user shell; 0.2.12, 06/12/2026, opens a folder that holds a worktree task's repository by protecting that repository instead of refusing the folder; 0.2.13, the same day, no longer reads the online compatibility manifest of `makescape/termorcharness-compat` nor its cache, and is the first published to the recreated `makescape/termorcharness-releases`; 0.2.14, the same day, lets the main Claude instance the window names borrow the Claude Code login while its own folder has none, as Codex does; 0.2.15, the same day, sends the daemon's updates to every client of its socket instead of only the newest, so that several termorcli sessions share one daemon; 0.2.16, the same day, follows a link between the user's own skills folders, as `~/.codex/skills/x -> ~/.claude/skills/x`; 0.2.17, 07/12/2026, lists in `harness_catalog` the user's skills of the engine asked for, not termorcharness's own folder only; 0.2.18, the same day, accepts a model named `provider/model`, as OpenCode and OpenRouter name theirs; 0.2.19, the same day, lets a client work a repository in place, as Codex and OpenCode do; 0.2.20, the same day, makes `termorcharness.skill()` the text it prints, so that a slice of it works; 0.2.21, the same day, lets `harness_send` switch the engine of an open session, `engineSwitchProtocol` 1; 0.2.22, 08/12/2026, lets the user's own `mcp.json` run a stdio MCP server outside the sandbox (`"termorcharness": {"unsandboxed": true}`) and restarts Claude on the CLI's current token after a renewal; 0.2.23, the same day, tells the model that the sandbox may be why a stdio MCP server does not answer, and quotes server errors so they cannot imitate harness text; 0.2.24, the same day, launches local MCP servers the way OpenCode does (no sandbox, the user's environment, the task's folder), with its three timeouts and a Stop that ends a running MCP call, and drops the `unsandboxed` grant of 0.2.22 and the sandbox hint of 0.2.23; 0.2.25, the same day, reads OpenCode's MCP configuration (its global and project files, behind project trust), moves `<data>/mcp.json` to OpenCode's format, applies `cwd` and timeouts per server, and masks then escapes every display of project-written text; 0.2.26, the same day, calls MCP tools as `tools.<server>.<tool>(...)` with OpenCode's permission rules and native tools for `codemode: false`, and adds remote servers with OAuth login, the statuses `connected`, `pending`, `disabled`, `failed`, `needs_auth` in one `mcp.status` event (replacing `mcp.restarted` and `mcp.disabled`) and the `harness_mcp_*` methods to connect, disconnect, sign in and sign out; 0.2.27, the same day, makes `tools` and `tools.<server>` iterable in a cell instead of looping until the cell is killed, and accepts a `Host` header on a remote MCP server; 0.2.28, the same day, gives the engine each MCP server's instructions, reaches MCP resources (`tools.<server>.resources()` and `.read(uri)`) and prompts (`harness_mcp_prompts`, `harness_mcp_prompt`), lists and signs in the agents' own servers outside a task (optional `source`), and masks and bounds a tool call's result as a resource read; 0.2.29, the same day, makes `harness_mcp_connect` connect the server at once between two turns and answer its real status, and sets a server back to `pending` when a Stop interrupts an action on it; 0.2.30, the same day, lets `harness_start` name the MCP servers to leave off (`mcpDisabled`), so a choice made before the first message holds; 0.2.31, 09/12/2026, drops prompt structure that holds back current models: no reasoning script in the orchestration matrix, no audit ritual in the goal continuation, no fixed 60-word cap on a sub-agent prompt, a scoped digit rule; 0.2.32, the same day, tells the model the turn's elapsed time on every kernel result and adds `termorcharness.report(kind, detail)` to flag an environment problem without stopping the turn; 0.2.33, the same day, turns `termorcharness.grep` on by default and ranks `tools.search` as OpenCode's code mode; 0.2.34, the same day, lets a Linux task kernel read the home directory read-only, secret stores hidden; 0.2.35, the same day, tells the model to look a fact up before asking the user for it, and runs the context hooks the user lists in `hooks.json` for every engine; 0.2.36, the same day, tells the model the sandbox blocks the local Docker daemon too and that `host_command` is the way to reach it; 0.2.37, the same day, tells the model that asking through `host_command` is not a workaround of a sandbox refusal; 0.2.38, the same day, points a cell's refused socket to `host_command` and returns a host command cut at 45 s or 64 KiB with its output instead of an error; 0.2.39, the same day, gives a token-only Claude Code its login's plan, so that with no model chosen it runs the default its catalog names; 0.2.40, the same day, gives a stopped background command SIGTERM and 3 s before killing its group, leaves no text of a deleted task in the journal's files, and masks the token formats the MCP masking already knew (`ghs_`, `glpat-`, `AIza`, `npm_`, `hf_`...); 0.2.41, the same day, removes at each host start the `<data>.reset-host-<pid>.lock` files of processes that are gone; 0.2.42, the same day, says every harness message in English, as Codex CLI and OpenCode do, and runs the user's `PreToolUse` guards of `hooks.json` before a cell or a host command, as Claude Code does; 0.2.43, the same day, puts one period, not two, after a refusal reason that ends its sentence; 0.2.44, 10/12/2026, masks an MCP server's text before the kernel quotes it and hardens the home a Linux kernel reads (a data directory equal to the home, link chains, hidden FIFOs), for the termorcli open beta). Bump the workspace
+lockfile writes and read-only MCP tools without a card; 0.2.8, the same day, makes the Plan note ask for a complete, grounded plan; 0.2.9, the same day, relays the engines' native questions and plans to the client; 0.2.10, the same day, asks questions before the plan, titles `run_code` cells and streams Claude's plan; 0.2.11, the same day, adds turn undo, compaction on demand, session titles, full approval cards, project rules, steering and a user shell; 0.2.12, 06/12/2026, opens a folder that holds a worktree task's repository by protecting that repository instead of refusing the folder; 0.2.13, the same day, no longer reads the online compatibility manifest of `makescape/termorch-compat` nor its cache, and is the first published to the recreated `makescape/termorch-releases`; 0.2.14, the same day, lets the main Claude instance the window names borrow the Claude Code login while its own folder has none, as Codex does; 0.2.15, the same day, sends the daemon's updates to every client of its socket instead of only the newest, so that several termorcli sessions share one daemon; 0.2.16, the same day, follows a link between the user's own skills folders, as `~/.codex/skills/x -> ~/.claude/skills/x`; 0.2.17, 07/12/2026, lists in `harness_catalog` the user's skills of the engine asked for, not termorch's own folder only; 0.2.18, the same day, accepts a model named `provider/model`, as OpenCode and OpenRouter name theirs; 0.2.19, the same day, lets a client work a repository in place, as Codex and OpenCode do; 0.2.20, the same day, makes `termorch.skill()` the text it prints, so that a slice of it works; 0.2.21, the same day, lets `harness_send` switch the engine of an open session, `engineSwitchProtocol` 1; 0.2.22, 08/12/2026, lets the user's own `mcp.json` run a stdio MCP server outside the sandbox (`"termorch": {"unsandboxed": true}`) and restarts Claude on the CLI's current token after a renewal; 0.2.23, the same day, tells the model that the sandbox may be why a stdio MCP server does not answer, and quotes server errors so they cannot imitate harness text; 0.2.24, the same day, launches local MCP servers the way OpenCode does (no sandbox, the user's environment, the task's folder), with its three timeouts and a Stop that ends a running MCP call, and drops the `unsandboxed` grant of 0.2.22 and the sandbox hint of 0.2.23; 0.2.25, the same day, reads OpenCode's MCP configuration (its global and project files, behind project trust), moves `<data>/mcp.json` to OpenCode's format, applies `cwd` and timeouts per server, and masks then escapes every display of project-written text; 0.2.26, the same day, calls MCP tools as `tools.<server>.<tool>(...)` with OpenCode's permission rules and native tools for `codemode: false`, and adds remote servers with OAuth login, the statuses `connected`, `pending`, `disabled`, `failed`, `needs_auth` in one `mcp.status` event (replacing `mcp.restarted` and `mcp.disabled`) and the `harness_mcp_*` methods to connect, disconnect, sign in and sign out; 0.2.27, the same day, makes `tools` and `tools.<server>` iterable in a cell instead of looping until the cell is killed, and accepts a `Host` header on a remote MCP server; 0.2.28, the same day, gives the engine each MCP server's instructions, reaches MCP resources (`tools.<server>.resources()` and `.read(uri)`) and prompts (`harness_mcp_prompts`, `harness_mcp_prompt`), lists and signs in the agents' own servers outside a task (optional `source`), and masks and bounds a tool call's result as a resource read; 0.2.29, the same day, makes `harness_mcp_connect` connect the server at once between two turns and answer its real status, and sets a server back to `pending` when a Stop interrupts an action on it; 0.2.30, the same day, lets `harness_start` name the MCP servers to leave off (`mcpDisabled`), so a choice made before the first message holds; 0.2.31, 09/12/2026, drops prompt structure that holds back current models: no reasoning script in the orchestration matrix, no audit ritual in the goal continuation, no fixed 60-word cap on a sub-agent prompt, a scoped digit rule; 0.2.32, the same day, tells the model the turn's elapsed time on every kernel result and adds `termorch.report(kind, detail)` to flag an environment problem without stopping the turn; 0.2.33, the same day, turns `termorch.grep` on by default and ranks `tools.search` as OpenCode's code mode; 0.2.34, the same day, lets a Linux task kernel read the home directory read-only, secret stores hidden; 0.2.35, the same day, tells the model to look a fact up before asking the user for it, and runs the context hooks the user lists in `hooks.json` for every engine; 0.2.36, the same day, tells the model the sandbox blocks the local Docker daemon too and that `host_command` is the way to reach it; 0.2.37, the same day, tells the model that asking through `host_command` is not a workaround of a sandbox refusal; 0.2.38, the same day, points a cell's refused socket to `host_command` and returns a host command cut at 45 s or 64 KiB with its output instead of an error; 0.2.39, the same day, gives a token-only Claude Code its login's plan, so that with no model chosen it runs the default its catalog names; 0.2.40, the same day, gives a stopped background command SIGTERM and 3 s before killing its group, leaves no text of a deleted task in the journal's files, and masks the token formats the MCP masking already knew (`ghs_`, `glpat-`, `AIza`, `npm_`, `hf_`...); 0.2.41, the same day, removes at each host start the `<data>.reset-host-<pid>.lock` files of processes that are gone; 0.2.42, the same day, says every harness message in English, as Codex CLI and OpenCode do, and runs the user's `PreToolUse` guards of `hooks.json` before a cell or a host command, as Claude Code does; 0.2.43, the same day, puts one period, not two, after a refusal reason that ends its sentence; 0.2.44, 10/12/2026, masks an MCP server's text before the kernel quotes it and hardens the home a Linux kernel reads (a data directory equal to the home, link chains, hidden FIFOs), for the termorcli open beta). Bump the workspace
 version for every distinct stable build.
 
 This repository defines no data compatibility floor. The floor that refuses a downgrade onto newer data
@@ -25,20 +25,20 @@ This repository defines no data compatibility floor. The floor that refuses a do
 
 ## Building the package
 
-The package is what Codescape installs: `bin/termorcharnessd`, `bin/termorcharness-claude-sdk` beside it, the `LICENSE`
+The package is what Codescape installs: `bin/termorch-kerneld`, `bin/termorch-kernel-claude-sdk` beside it, the `LICENSE`
 (Apache-2.0) and `NOTICE` that go with any copy, `LICENSE.models-dev` (the MIT text of the catalog the daemon
 embeds), and a `harness.json` manifest that pins each file by SHA-256 and
 executable bit, with the build id, the target triple, the launch program, the RPC protocol and the bridge's SDK
 version.
 
 ```sh
-(cd claude-sdk && bun install --frozen-lockfile && bun run build)
+(cd kernel/claude-sdk && bun install --frozen-lockfile && bun run build)
 bun scripts-package.ts --archive
 ```
 
-`scripts-package.ts` builds `termorcharnessd` in release mode (`cargo build --release --locked`) for the host triple
+`scripts-package.ts` builds `termorch-kerneld` in release mode (`cargo build --release --locked`) for the host triple
 reported by `rustc -vV`, refuses a bridge built for another version or target or whose file does not match its
-manifest, and writes the folder `dist/packages/termorcharness-<build id>-<target>/` (or under `--out <dir>`). With
+manifest, and writes the folder `dist/packages/termorch-<build id>-<target>/` (or under `--out <dir>`). With
 `--archive` it also writes the `.tar.gz` beside it and prints its path. `--sdk <dir>` takes the bridge from another
 folder. (`packages/harness-client` is something else: the generated TypeScript client of the RPC contract.)
 
@@ -63,23 +63,23 @@ Every check below, and the validation in `AGENTS.md`, runs locally, and so does 
 
 ## Package smoke test
 
-`host/termorcharness-host/tests/package_smoke.rs` checks a built archive. Run it after building:
+`kernel/host/tests/package_smoke.rs` checks a built archive. Run it after building:
 
 ```sh
-(cd claude-sdk && bun install --frozen-lockfile && bun run build)
+(cd kernel/claude-sdk && bun install --frozen-lockfile && bun run build)
 archive=$(bun scripts-package.ts --archive)
-TERMORCHARNESS_PACKAGE="$archive" TERMORCHARNESS_CONTRACT_REQUIRED=1 cargo test -p termorcharness-host --test package_smoke
+TERMORCH_KERNEL_PACKAGE="$archive" TERMORCH_KERNEL_CONTRACT_REQUIRED=1 cargo test -p termorch-kernel-host --test package_smoke
 ```
 
-`TERMORCHARNESS_PACKAGE` names the archive or a package folder; without it the test is skipped, and
-`TERMORCHARNESS_CONTRACT_REQUIRED=1` turns any skip (no package, no sandbox, no Python 3) into a failure.
-On Linux the test binary confines through `target/debug/termorcharness-sandbox-launch`: in a fresh tree, build it
-first (`cargo build -p termorcharness-sandbox --bin termorcharness-sandbox-launch`), otherwise the required run fails
-with "launcher termorcharness-sandbox-launch not found".
+`TERMORCH_KERNEL_PACKAGE` names the archive or a package folder; without it the test is skipped, and
+`TERMORCH_KERNEL_CONTRACT_REQUIRED=1` turns any skip (no package, no sandbox, no Python 3) into a failure.
+On Linux the test binary confines through `target/debug/termorch-kernel-sandbox-launch`: in a fresh tree, build it
+first (`cargo build -p termorch-kernel-sandbox --bin termorch-kernel-sandbox-launch`), otherwise the required run fails
+with "launcher termorch-kernel-sandbox-launch not found".
 
 What runs: the test file is `#![cfg(unix)]`, so on Windows it compiles to zero tests. On macOS or Linux, with a package, it runs three tests against scripted agents
 (`fake_claude.py`, `daemon_codex.py`: no model call, no account), each daemon started as Codescape starts it
-(`--termorcharnessd --data <folder>`) in a throwaway folder, with `engine.sandbox` and `kernel.python_env` off in its
+(`--termorch-kerneld --data <folder>`) in a throwaway folder, with `engine.sandbox` and `kernel.python_env` off in its
 data (the scripted agents live in the checkout, which the engine profile denies); the kernel stays in the machine's
 sandbox. What each asserts:
 
@@ -87,10 +87,10 @@ sandbox. What each asserts:
   its execute bit. Not checked: a file of the archive that the manifest does not list (an extra file passes), and
   that a file not marked executable lacks the bit.
 - **Claude** (`the_packaged_claude_bridge_runs_a_turn_with_run_code`): `server_version` equals the manifest's
-  `version`; with `TERMORCHARNESS_CLAUDE_SDK` removed, a folder task in Auto ends idle with no `error` update, no
+  `version`; with `TERMORCH_KERNEL_CLAUDE_SDK` removed, a folder task in Auto ends idle with no `error` update, no
   `failed` state and no `turn.failed` in its transcript; the transcript contains `total 8` somewhere (the cell's
   output: this can match the tool result alone, it does not prove an assistant answer); the scripted CLI recorded a
-  `run_code` answer that is not an error; and the CLI's recorded parent is `bin/termorcharness-claude-sdk` of the
+  `run_code` answer that is not an error; and the CLI's recorded parent is `bin/termorch-kernel-claude-sdk` of the
   installed copy.
 - **Codex** (`the_packaged_daemon_runs_a_codex_turn_with_run_code`): the same turn checks, then `hello.txt` written
   by the cell holds `bonjour`.
@@ -114,18 +114,18 @@ bridge.
 
 ## Publishing
 
-The public repository `makescape/termorcharness-releases` (recreated on 06/12/2026) serves the packages to inser, in
+The public repository `makescape/termorch-releases` (recreated on 06/12/2026) serves the packages to inser, in
 two channels. Both catalogs live on its `main` branch and inser reads them from
-`https://raw.githubusercontent.com/makescape/termorcharness-releases/main/<file>`:
+`https://raw.githubusercontent.com/makescape/termorch-releases/main/<file>`:
 
 | Channel | Catalog on `main` | Written by |
 | --- | --- | --- |
-| latest (« dernière ») | `termorcharness-catalog-latest.json` | `publish` |
-| stable | `termorcharness-catalog.json` | `promote` |
+| latest (« dernière ») | `termorch-catalog-latest.json` | `publish` |
+| stable | `termorch-catalog.json` | `promote` |
 
 The archives are the assets of the GitHub release `vX.Y.Z` of that repository, one per target, named
-`termorcharness-<target>.tar.gz`:
-`https://github.com/makescape/termorcharness-releases/releases/download/vX.Y.Z/termorcharness-<target>.tar.gz`.
+`termorch-<target>.tar.gz`:
+`https://github.com/makescape/termorch-releases/releases/download/vX.Y.Z/termorch-<target>.tar.gz`.
 
 A catalog file is `{"catalog": "<JSON string>", "signature": "<hex Ed25519 of that string's bytes>"}`. The string is
 `{"schema": 1, "releases": [{"version", "build", "target", "rpcProtocol", "size", "sha256", "url", "notes",
@@ -144,7 +144,7 @@ bun scripts-release.ts promote vX.Y.Z [--dry-run]
 
 - `publish` takes the most recent `vX.Y.Z` tag by default. It builds the host target's package from a temporary git
   worktree of the tag (bridge, then `scripts-package.ts --archive`; a `.dirty` build id is refused), runs the package
-  smoke test on it with `TERMORCHARNESS_CONTRACT_REQUIRED=1`, and adds each `--add` archive built elsewhere once its
+  smoke test on it with `TERMORCH_KERNEL_CONTRACT_REQUIRED=1`, and adds each `--add` archive built elsewhere once its
   `harness.json` carries the tag's build id. It refuses a version lower than or equal to the latest channel's newest
   for the same target, before building. It then creates the GitHub release (a draft first) or completes it, uploads
   the assets, downloads them back to compare their SHA-256, publishes the release, checks each public URL, adds the
@@ -156,13 +156,13 @@ bun scripts-release.ts promote vX.Y.Z [--dry-run]
   the release key before rewriting it, check their own signature before sending, print the public key in hex, and push
   as a fast-forward only: a catalog changed meanwhile fails the push, and a new run starts from it. `--dry-run` builds,
   checks and signs, writes the archives and the catalog under `dist/release/vX.Y.Z/`, and changes nothing on GitHub.
-- The key is `TERMORCHARNESS_RELEASE_KEY`, else `~/.config/codeharness/release-signing-key.pem` (Ed25519, PKCS8 PEM).
+- The key is `TERMORCH_KERNEL_RELEASE_KEY`, else `~/.config/codeharness/release-signing-key.pem` (Ed25519, PKCS8 PEM).
   Its public half must be one of inser's catalog keys.
 
 Where each step runs:
 
 - **Linux** (`x86_64-unknown-linux-gnu`), on the owner's Linux server: from a clean tree at the tag,
-  `(cd claude-sdk && bun install --frozen-lockfile && bun run build)`, `bun scripts-package.ts --archive`, then the
+  `(cd kernel/claude-sdk && bun install --frozen-lockfile && bun run build)`, `bun scripts-package.ts --archive`, then the
   package smoke test (Package smoke test). The archive is copied to the Mac.
 - **macOS** (`aarch64-apple-darwin`) and **the signature**, on the owner's Mac, the only machine that holds the release
   key (never copy it elsewhere): `bun scripts-release.ts publish vX.Y.Z --add <Linux archive>` builds and smoke-tests
@@ -171,18 +171,18 @@ Where each step runs:
   its archive can be added with `--add` like Linux's.
 
 `bun test ./scripts-release.test.ts` checks the catalog rules and runs `promote` against a local bare repository
-(`TERMORCHARNESS_RELEASES_GIT`, tests only) with a throwaway key.
+(`TERMORCH_KERNEL_RELEASES_GIT`, tests only) with a throwaway key.
 
 ## Contract drift
 
 To check a newer Codex, Claude Code or OpenCode release against the contract, install it and run its engine's
-contract tests with `TERMORCHARNESS_<ENGINE>` pointing at the program, `TERMORCHARNESS_<ENGINE>_CONTRACT_VERSION` set to
-its exact version and `TERMORCHARNESS_CONTRACT_REQUIRED=1`:
+contract tests with `TERMORCH_KERNEL_<ENGINE>` pointing at the program, `TERMORCH_KERNEL_<ENGINE>_CONTRACT_VERSION` set to
+its exact version and `TERMORCH_KERNEL_CONTRACT_REQUIRED=1`:
 
 ```sh
-cargo test -p termorcharness-engine-codex --test contract
-cargo test -p termorcharness-engine-claude --test contract --test sdk_contract   # bridge built first
-cargo test -p termorcharness-engine-acp --test opencode
+cargo test -p termorch-kernel-engine-codex --test contract
+cargo test -p termorch-kernel-engine-claude --test contract --test sdk_contract   # bridge built first
+cargo test -p termorch-kernel-engine-acp --test opencode
 ```
 
 The tests are `#![cfg(unix)]`. A pass is evidence for that version on that platform only: to adopt it, follow the
@@ -200,7 +200,7 @@ a pin automatically.
   it.
 - 01/12/2026: the signed release repository (`makescape/codeharness-releases`) and `scripts-release.ts` were deleted; no
   signed catalog is published any more, so Codescape and inser no longer receive harness updates from it.
-- 06/12/2026: the release repository was recreated as `makescape/termorcharness-releases`, with a latest and a stable
+- 06/12/2026: the release repository was recreated as `makescape/termorch-releases`, with a latest and a stable
   channel written by a new `scripts-release.ts` (`publish`, `promote`) and read by inser from `main`. The public
-  `makescape/termorcharness-compat` repository was removed: its compatibility manifest never differed from the embedded
+  `makescape/termorch-compat` repository was removed: its compatibility manifest never differed from the embedded
   one, and from 0.2.13 the daemon no longer reads it nor its cache (see [engine programs](engine-programs.md)).

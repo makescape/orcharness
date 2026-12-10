@@ -1,13 +1,13 @@
 # Long-term memory
 
 Native Claude Code keeps notes it writes for itself and loads their index at the start of every session. Through
-termorcharness, Claude neither reads nor writes them: the bridge passes `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`
-(`claude-sdk/src/main.ts`), the account is isolated (`CLAUDE_CONFIG_DIR`, [engine-accounts.md](engine-accounts.md)),
-and the model has only `run_code`. Codex has memories of its own, off unless the user turns them on; termorcharness
+termorch, Claude neither reads nor writes them: the bridge passes `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`
+(`kernel/claude-sdk/src/main.ts`), the account is isolated (`CLAUDE_CONFIG_DIR`, [engine-accounts.md](engine-accounts.md)),
+and the model has only `run_code`. Codex has memories of its own, off unless the user turns them on; termorch
 neither turns them on nor off. pi 1.7.0 and Unharnessed 0.9.8 have no agent-written memory. This page covers the
-design of a memory of termorcharness's own (not built).
+design of a memory of termorch's own (not built).
 
-## Design: a memory kept by termorcharness (proposal, not built)
+## Design: a memory kept by termorch (proposal, not built)
 
 **Aim.** Notes that help every engine on a project, which the user has seen and approved, rather than notes one agent
 writes unseen. Nothing below exists yet; open questions are marked **Q**.
@@ -17,7 +17,7 @@ expires?, sha256, state: "proposed" | "active" | "revoked" }`. Text only, at mos
 `memory/<sha256 of the project path>.json` in the data directory, keyed like project trust (`trust/store.rs`,
 `project_of`: the repository whose `.git` the worktrees share, else the folder), written whole and atomically; user
 notes in `memory/user.json`. Unreadable: counts as empty, said in the thread, never a stop. **Q:** a project's notes
-in its repository (`.termorcharness/memory.md`, reviewed like code) instead of, or besides, the data directory.
+in its repository (`.termorch/memory.md`, reviewed like code) instead of, or besides, the data directory.
 
 **Life cycle.** *Propose*: the model calls a host method `memory.propose(text, scope)` from the kernel (a HostCall,
 like `skill.load`); the harness journals it and shows a card, `RequestKind::Memory` beside `Trust`
@@ -48,7 +48,7 @@ card pattern. Skills ([skills.md](skills.md)) are procedures, loaded on demand.
 
 **What changes.** Core: `harness/memory/` (store, block with the turn's message for every engine,
 refresh before each message, provenance of external content, journal `memory.proposed`, `memory.decided`, `memory.changed`). Host: Réglages handlers, the card. RPC
-(`termorcharness-rpc`, generated `packages/harness-client`): list, decide, edit, revoke, export. App: the card and the page.
+(`termorch-rpc`, generated `packages/harness-client`): list, decide, edit, revoke, export. App: the card and the page.
 
 **Steps.** 1. Store and block, notes written by hand in Réglages only (flag `memory.notes`, off). 2. `memory.propose`
 and the card. 3. Provenance marks and taint refusal. 4. Expiry and export. Measured on the bench, with and without
@@ -58,5 +58,5 @@ mistakes, step 2 stops there.
 
 **Not done, and why.** No memory written without approval: it is exactly the unreviewed-content risk above. No
 automatic summary of sessions into notes: it would turn every hostile input into a candidate note. No notes from the
-model in Claude Code's folder: termorcharness never writes the user's native files. No retrieval or embeddings: a few
+model in Claude Code's folder: termorch never writes the user's native files. No retrieval or embeddings: a few
 dozen short notes fit in the instructions.

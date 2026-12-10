@@ -1,7 +1,7 @@
 # Harness working agreements
 
 This repository owns the standalone Rust execution harness, machine host, RPC contract and Claude bridge.
-`bash/` holds the minimal harness (one `bash` tool, formerly the leanharness repository) compared with it on the
+`bash/` holds the minimal harness (one `bash` tool, formerly the termorch-bash repository) compared with it on the
 bench; its own rules are in `bash/AGENTS.md`, and it may depend on no crate of this repository but the RPC contract
 (`bash/tests/workspace_guard.rs`).
 Read `docs/agents/architecture.md` and the relevant topic documentation before changing behavior.
@@ -18,7 +18,7 @@ request, 05/12/2026: they test right after from termorcli). A change termorcli r
 `vX.Y.Z` tag and its package installed in termorcli (`docs/agents/release.md`). Keep unrelated changes intact.
 
 Validation: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-then `cargo test --workspace`. For the bridge: `cd claude-sdk && bun run check && bun test && bun run build`.
-The generated TypeScript contract belongs to `packages/harness-client`; its freshness test runs in `termorcharness-rpc`.
+then `cargo test --workspace`. For the bridge: `cd kernel/claude-sdk && bun run check && bun test && bun run build`.
+The generated TypeScript contract belongs to `packages/harness-client`; its freshness test runs in `termorch-rpc`.
 Once a branch is merged, `git worktree remove` its worktree so its `target/` goes with it. A review run builds in the
 reviewed worktree's `target/`, never in a per-run `CARGO_TARGET_DIR` under `/tmp`.

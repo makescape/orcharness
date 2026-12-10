@@ -35,7 +35,7 @@ it during the research. Do not present our architecture as approved by Anthropic
 `claude setup-token` for scripts/CI. The latter is technically supported, but our rule remains not to collect a Claude
 token: the binary manages its connection. One exception (decision of 02/12/2026): the CLI account under the engine
 sandbox on Linux and Windows gets the CLI login's current access token, read from the CLI's own file at each start,
-never stored and never renewed by termorcharness (`engine-accounts.md`). Beware of an inherited API key: in `-p` mode it can take priority over login
+never stored and never renewed by termorch (`engine-accounts.md`). Beware of an inherited API key: in `-p` mode it can take priority over login
 and change billing. `--bare` does not use subscription authentication.
 
 Three counters remain distinct: plan limits, Claude extra usage and API credits in the Console. The [monthly API
@@ -87,16 +87,16 @@ Paths below are relative to the repository root, as seen in the working tree on 
 
 | Responsibility | Current code | Consequence |
 | --- | --- | --- |
-| Official CLI and identity | `crates/termorcharness-engine-claude/src/lib.rs`, `crates/termorcharness-engine-claude/src/auth.rs` | Claude retains and renews its login; our instances choose its folder |
-| Tools and permissions | `crates/termorcharness-engine-claude/src/engine/control.rs`, `crates/termorcharness-core/src/harness/turn/mod.rs` | We already run our tools; Claude waits for their result |
-| Active conversation | `crates/termorcharness-engine-claude/src/engine/mod.rs` | The same process receives successive messages and retains its context |
-| Durable history | `crates/termorcharness-store/src/transcript/`, journal | Redacted audit source; transcript is a projection with capped blocks |
-| Restart and reopen | `crates/termorcharness-core/src/harness/resume/recap.rs`, `host/termorcharness-host/src/engine_restart.rs` | Since 01/12/2026, Claude Code resumes its kept session (`--resume`); the recap after an engine switch, a restore or a refused resume ([task-runtime.md](task-runtime.md#history-and-resume)) |
-| Context measurement | `crates/termorcharness-engine-claude/src/engine/mod.rs`, `docs/agents/context-usage.md` | Reads native context; not a message selection policy |
-| End of turn | `crates/termorcharness-core/src/harness/turn/mod.rs` | `EngineStep::Done` ends the turn without independently checking the whole objective |
+| Official CLI and identity | `kernel/engine-claude/src/lib.rs`, `kernel/engine-claude/src/auth.rs` | Claude retains and renews its login; our instances choose its folder |
+| Tools and permissions | `kernel/engine-claude/src/engine/control.rs`, `kernel/core/src/harness/turn/mod.rs` | We already run our tools; Claude waits for their result |
+| Active conversation | `kernel/engine-claude/src/engine/mod.rs` | The same process receives successive messages and retains its context |
+| Durable history | `kernel/store/src/transcript/`, journal | Redacted audit source; transcript is a projection with capped blocks |
+| Restart and reopen | `kernel/core/src/harness/resume/recap.rs`, `kernel/host/src/engine_restart.rs` | Since 01/12/2026, Claude Code resumes its kept session (`--resume`); the recap after an engine switch, a restore or a refused resume ([task-runtime.md](task-runtime.md#history-and-resume)) |
+| Context measurement | `kernel/engine-claude/src/engine/mod.rs`, `docs/agents/context-usage.md` | Reads native context; not a message selection policy |
+| End of turn | `kernel/core/src/harness/turn/mod.rs` | `EngineStep::Done` ends the turn without independently checking the whole objective |
 
 Our command already uses `--tools ""`, a controlled MCP server, `--strict-mcp-config`, `--setting-sources=` and
-`--safe-mode`. Since 01/12/2026 a task's session is kept on disk, in termorcharness's folder of the account, and
+`--safe-mode`. Since 01/12/2026 a task's session is kept on disk, in termorch's folder of the account, and
 removed with the task; `--no-session-persistence` stays for the CLI account (the machine's `~/.claude`), sub-agents,
 auxiliary sessions and web searches. That flag prevents native persistence on disk, not context retention in the active
 process.
@@ -128,7 +128,7 @@ memory.
    evidence; any automatic continuation must remain bounded by budget, cancellation and lack of progress. This check is
    independent of the CLI/SDK choice and is not universal proof of success.
 
-`termorcharness-core` remains the owner of shared rules, `termorcharness-engine-claude` of Claude sessions and their synchronization,
+`termorch-kernel-core` remains the owner of shared rules, `termorch-kernel-engine-claude` of Claude sessions and their synchronization,
 and the host resolves instances and programs. Any experimental feature follows existing dev mode. The details of
 Claude resume are not applied to Codex or ACP without checking their contracts.
 

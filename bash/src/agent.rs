@@ -509,7 +509,7 @@ pub fn run(
 
     // Private directory for the proxy socket, removed on every exit path.
     let run_dir = RunDir(std::env::temp_dir().join(format!(
-        "leanharness-{}-{}",
+        "termorch-bash-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Before/after table on the termorcharness bench cases (bug, ventes, inventory).
+"""Before/after table on the termorch-kernel bench cases (bug, ventes, inventory).
 
 usage: compare_tc.py --tc CAMPAIGN.json --lean-before D1 D2 --native D1 D2 --lean-after D1 D2 [--md OUT]
 Each D is a run.py folder (results.jsonl). Means per case over the repetitions.
@@ -43,14 +43,14 @@ def main():
     a = ap.parse_args()
     arms = []
     if a.tc:
-        arms.append(("termorcharness native (their harness)", lambda c, t: rows_tc(a.tc, "native").get(c, [])))
-        arms.append(("termorcharness sdk-only (their harness)", lambda c, t: rows_tc(a.tc, "sdk-only").get(c, [])))
+        arms.append(("termorch-kernel native (their harness)", lambda c, t: rows_tc(a.tc, "native").get(c, [])))
+        arms.append(("termorch-kernel sdk-only (their harness)", lambda c, t: rows_tc(a.tc, "sdk-only").get(c, [])))
     if a.native:
         d = rows_dirs(a.native, "native"); arms.append(("claude -p native (our harness)", lambda c, t, d=d: d.get(t, [])))
     if a.lean_before:
-        d = rows_dirs(a.lean_before, "lean"); arms.append(("leanharness before (4a3acdf)", lambda c, t, d=d: d.get(t, [])))
+        d = rows_dirs(a.lean_before, "lean"); arms.append(("termorch-bash before (4a3acdf)", lambda c, t, d=d: d.get(t, [])))
     if a.lean_after:
-        d = rows_dirs(a.lean_after, "lean"); arms.append(("leanharness after", lambda c, t, d=d: d.get(t, [])))
+        d = rows_dirs(a.lean_after, "lean"); arms.append(("termorch-bash after", lambda c, t, d=d: d.get(t, [])))
     out = ["| bras | " + " | ".join(n for _, n in CASES) + " | valid attempts | attempts | cost all attempts $ |",
            "|---|" + "---|" * (len(CASES) + 3)]
     for name, f in arms:

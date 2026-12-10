@@ -24,7 +24,7 @@
 #   --prune           removes the copies of <base>/<id> other than --keep (the one in use), and their profiles
 #   --remove          unloads the profile <name> and deletes its file; both are kept if it cannot be unloaded
 #   --name <prefix>   profile names are <prefix>-<16 hex of the SHA-256 of the covered real path>
-#                     (default termorcharness, termorcharness-dev for --dev; the full name for --remove)
+#                     (default termorch, termorch-dev for --dev; the full name for --remove)
 #   --print           only print the profile; nothing is copied, written or loaded
 #   --force           go on even when the restriction or AppArmor looks absent
 #
@@ -94,7 +94,7 @@ root_real() {
 
 profile() { # name, attachment (AppArmor text), covered path (empty for --dev)
     [ -z "$3" ] || printf '# covers: %s\n' "$3"
-    printf '# Written by scripts/linux-apparmor-profile.sh of termorcharness: run it again rather than editing.\n'
+    printf '# Written by scripts/linux-apparmor-profile.sh of termorch: run it again rather than editing.\n'
     printf '# Grants user namespaces under kernel.apparmor_restrict_unprivileged_userns = 1.\n\n'
     printf 'abi <abi/4.0>,\n'
     printf 'include <tunables/global>\n\n'
@@ -116,7 +116,7 @@ check_machine() {
         exit 0
     fi
     if [ ! -d /sys/kernel/security/apparmor ]; then
-        say "erreur : la restriction est active mais AppArmor n'est pas visible ici (securityfs absent, souvent un conteneur) : aucun profil ne peut être chargé depuis cette machine. Le remède vaut pour un harness lancé sur l'hôte seulement (docs/agents/linux.md de termorcharness)."
+        say "erreur : la restriction est active mais AppArmor n'est pas visible ici (securityfs absent, souvent un conteneur) : aucun profil ne peut être chargé depuis cette machine. Le remède vaut pour un harness lancé sur l'hôte seulement (docs/agents/linux.md de termorch)."
         exit 2
     fi
 }
@@ -297,8 +297,8 @@ main() {
     self=$(realpath -e -- "$0")
     parse "$@"
     [ -n "$mode" ] || fail "un de --package, --path, --dev, --prune ou --remove est attendu (voir --help)"
-    prefix=${name:-termorcharness}
-    [ "$mode" = dev ] && [ -z "$name" ] && prefix=termorcharness-dev
+    prefix=${name:-termorch}
+    [ "$mode" = dev ] && [ -z "$name" ] && prefix=termorch-dev
     [ "$mode" = remove ] || check_prefix "$prefix"
     case "$print:$mode" in
         1:prune|1:remove) fail "--print ne s'applique qu'à --package, --path et --dev" ;;

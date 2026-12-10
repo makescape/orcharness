@@ -1,0 +1,677 @@
+//! A closed OpenCode task reopened through the daemon (`harness_close`, then
+//! `harness_resume` on a new `termorch-kerneld`) goes on in its own session: `session/load`,
+//! whatever the runtime options, never a recap in a new session. Once with the scripted
+//! ACP agent of `termorch-kernel-engine-acp` standing for OpenCode, once with the real
+//! OpenCode the contract validates (`TERMORCH_KERNEL_OPENCODE`, skipped unless it is that
+//! version, failed then under `TERMORCH_KERNEL_CONTRACT_REQUIRED=1`).
+// The local daemon refuses to start when the server feature enables the SSH host backend.
+#![cfg(all(unix, not(feature = "server")))]
+#[path = "../../cli/tests/support/executable.rs"]
+mod executable_fixture;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use termorch_kernel_core::flags::{write_file, Flag};
+use termorch_kernel_host::daemon::client::{Client, CALL_LIMIT};
+use termorch_kernel_host::daemon::local;
+use termorch_kernel_sandbox::testing::{backend_or_skip, skip};
+
+const TERMORCH_KERNELD: &str = env!("CARGO_BIN_EXE_termorch-kerneld");
+const TASK: &str = "desk-opencode-resume";
+const WAIT: Duration = Duration::from_secs(180);
+
+/// The daemon's stdin, closed to end it as a window that goes away does.
+#[derive(Clone)]
+struct Input(Arc<Mutex<Option<ChildStdin>>>);
+
+impl Write for Input {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self.0.lock().unwrap().as_mut() {
+            Some(input) => input.write(bytes),
+            None => Err(std::io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.0.lock().unwrap().as_mut() {
+            Some(input) => input.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+/// `termorch-kerneld --stdio` with `TERMORCH_KERNEL_OPENCODE` set for it alone.
+struct Daemon {
+    child: Child,
+    input: Input,
+    client: Arc<Client>,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Daemon {
+    fn start(data: &Path, opencode: &Path) -> Self {
+        let mut child = Command::new(TERMORCH_KERNELD)
+            .arg(local::STDIO_ARG)
+            .arg("--data")
+            .arg(data)
+            .env("TERMORCH_KERNEL_OPENCODE", opencode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let input = Input(Arc::new(Mutex::new(child.stdin.take())));
+        let client = Arc::new(Client::new(input.clone(), local::PEER));
+        let output = child.stdout.take().unwrap();
+        let reader = Arc::clone(&client);
+        std::thread::spawn(move || reader.read(output, |_| {}));
+        Self {
+            child,
+            input,
+            client,
+        }
+    }
+
+    fn call(&self, method: &str, params: Value) -> Value {
+        self.client
+            .call(method, params, CALL_LIMIT)
+            .unwrap_or_else(|error| panic!("{method} : {error}"))
+    }
+
+    fn events(&self) -> Vec<Value> {
+        let mut events = self.call("harness_journal", json!({ "limit": 500, "taskId": TASK }));
+        let mut events = std::mem::take(events.as_array_mut().unwrap());
+        events.sort_by_key(|e| e["seq"].as_i64());
+        events
+    }
+
+    fn kinds(&self, kind: &str) -> Vec<Value> {
+        self.events()
+            .into_iter()
+            .filter(|e| e["kind"] == kind)
+            .map(|e| e["payload"].clone())
+            .collect()
+    }
+
+    /// Until `count` turns of the task finished; a failed one fails the test.
+    fn finished(&self, count: usize) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let events = self.events();
+            if let Some(failed) = events.iter().find(|e| e["kind"] == "turn.failed") {
+                panic!("turn failed: {failed}");
+            }
+            if events
+                .iter()
+                .filter(|e| e["kind"] == "turn.finished")
+                .count()
+                >= count
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "turn {count} never finished");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Ends by its standard input, as when its window goes away.
+    fn end(mut self) {
+        self.input.0.lock().unwrap().take();
+        let deadline = Instant::now() + WAIT;
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "termorch-kerneld does not stop");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+fn repository(dir: &Path) -> PathBuf {
+    let repo = dir.join("project");
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    ] {
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    repo
+}
+
+fn turn(consigne: &str) -> Value {
+    json!({ "taskId": TASK, "engine": "opencode", "consigne": consigne, "attachments": [],
+            "model": null, "effort": null, "fast": null })
+}
+
+/// A first turn, the task closed and its daemon gone, then `harness_resume` on a new daemon
+/// and its turn. Returns the second daemon, the task's journal still readable there.
+/// How the task goes before it is reopened.
+#[derive(Clone, Copy)]
+struct Flow {
+    /// Prepared ahead of its first message (`harness_prepare`, its agent's session opened
+    /// then), as a window does.
+    prepared: bool,
+    /// Its folder restored to the start of the task before it is reopened.
+    restored: bool,
+}
+
+fn start_close_and_resume(data: &Path, repo: &Path, opencode: &Path, flow: Flow) -> Daemon {
+    let first = Daemon::start(data, opencode);
+    let placed = json!({ "taskId": TASK, "repo": repo, "engine": "opencode",
+                         "placement": "worktree", "permissionMode": "full" });
+    if flow.prepared {
+        first.call("harness_prepare", placed.clone());
+    }
+    let mut start = turn("Write hello.txt");
+    for (key, value) in placed.as_object().unwrap() {
+        start[key] = value.clone();
+    }
+    start["system"] = Value::Null;
+    start["systemDigest"] = Value::Null;
+    first.call("harness_start", start);
+    first.finished(1);
+    first.call("harness_close", json!({ "taskId": TASK }));
+    first.end();
+    let second = Daemon::start(data, opencode);
+    if flow.restored {
+        let created = &second.kinds("checkpoint.created")[0];
+        let start = created["parent"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{created}"));
+        second.call(
+            "harness_restore_checkpoint",
+            json!({ "taskId": TASK, "checkpoint": start }),
+        );
+    }
+    second.call("harness_resume", turn("MARKER-NEXT"));
+    second.finished(2);
+    second
+}
+
+/// The session of each `engine.opencode.init`, in order, and whether it was loaded.
+fn inits(daemon: &Daemon) -> Vec<(String, bool)> {
+    daemon
+        .kinds("engine.opencode.init")
+        .iter()
+        .map(|p| {
+            (
+                p["sessionId"].as_str().unwrap().to_owned(),
+                p["loaded"] == true,
+            )
+        })
+        .collect()
+}
+
+/// A data folder where the scripted agent stands for OpenCode 2.2.6 (`opencode acp` and its
+/// `--version`), logging to `agent.log`. The first turn costs 0.50; after a load OpenCode's
+/// total is 0.50, then 1.00. `None` once skipped.
+fn scripted(dir: &Path, extra: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    backend_or_skip()?;
+    let Some(python) = termorch_kernel_python::find_python() else {
+        skip("the scripted agent is a Python 3 script, not found here");
+        return None;
+    };
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    write_file(&data, Flag::PythonEnv, Some(false)).unwrap();
+    // The script lives in this repository, which the engine profile does not read.
+    write_file(&data, Flag::EngineSandbox, Some(false)).unwrap();
+    let log = dir.join("agent.log");
+    let program = dir.join("opencode");
+    executable_fixture::write(
+        &program,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'opencode v2.2.6'; exit 0; }}\n\
+             exec {python:?} {script:?} FAKE_NAME=OpenCode FAKE_VERSION=2.2.6 FAKE_TURN=tool \
+             FAKE_LOAD=1 FAKE_COST=0.5 FAKE_LOAD_COST=0.5 FAKE_LOG={log:?} {extra} \"$@\"\n",
+            script = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../engine-acp/tests/fake_acp.py"
+            ),
+        ),
+        0o755,
+    );
+    Some((data, program, log))
+}
+
+/// What the scripted agent received for `method`, in order.
+fn received(log: &Path, method: &str) -> Vec<Value> {
+    std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|e| e["received"] == method)
+        .map(|e| e["params"].clone())
+        .collect()
+}
+
+/// Prepared ahead (`harness_prepare` opens the agent's session before the first message),
+/// the task journals that session once, and a reopened one loads it.
+#[test]
+fn a_closed_task_resumes_in_its_scripted_agent_session_through_the_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((data, program, log)) = scripted(dir.path(), "") else {
+        return;
+    };
+    let flow = Flow {
+        prepared: true,
+        restored: false,
+    };
+    let daemon = start_close_and_resume(&data, &repository(dir.path()), &program, flow);
+
+    // The first session, loaded back by the second process: never a new one.
+    let received = |method: &str| received(&log, method);
+    assert_eq!(received("session/new").len(), 1);
+    let loaded = received("session/load");
+    assert_eq!(loaded.len(), 1, "{loaded:?}");
+    assert_eq!(loaded[0]["sessionId"], "S1");
+    assert_eq!(
+        inits(&daemon),
+        [("S1".to_owned(), false), ("S1".to_owned(), true)]
+    );
+    let resume = &daemon.kinds("engine.opencode.resume")[0];
+    assert_eq!(resume["sessionId"], "S1");
+    assert_eq!(resume["sessionUsd"], 0.5);
+    // No recap with the message: the history is the agent's own.
+    let prompts = received("session/prompt");
+    let second = prompts[1]["prompt"].to_string();
+    assert!(second.contains("MARKER-NEXT"), "{second}");
+    assert!(second.contains("This conversation was resumed"), "{second}");
+    assert!(!second.contains("Turn 1 request"), "{second}");
+    // The journaled 0.50 is where the loaded session counts from: 1.00 charges 0.50.
+    let added: Vec<Value> = daemon
+        .kinds("budget.usage")
+        .iter()
+        .map(|u| u["added"]["usd"].clone())
+        .collect();
+    assert_eq!(added, [json!(0.5), json!(0.5)]);
+}
+
+/// A task whose folder was restored to a checkpoint after its last turn is not loaded back:
+/// its session holds turns whose files are gone. It starts from the recap, which says the
+/// folder went back.
+#[test]
+fn a_task_restored_to_a_checkpoint_resumes_from_its_recap() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((data, program, log)) = scripted(dir.path(), "") else {
+        return;
+    };
+    let flow = Flow {
+        prepared: false,
+        restored: true,
+    };
+    let daemon = start_close_and_resume(&data, &repository(dir.path()), &program, flow);
+    assert!(received(&log, "session/load").is_empty());
+    assert_eq!(received(&log, "session/new").len(), 2);
+    assert!(daemon.kinds("engine.opencode.resume").is_empty());
+    let second = received(&log, "session/prompt")[1]["prompt"].to_string();
+    assert!(
+        second.contains("restored the task folder") && second.contains("Write hello.txt"),
+        "{second}"
+    );
+    assert!(
+        !second.contains("the conversation above is restored"),
+        "{second}"
+    );
+}
+
+/// A checkpoint restored while the task is open ends the agent's session: the next turn
+/// opens a new one with the recap, and the session from before the restore is never loaded
+/// back, even when the agent names the new one as it did the old (`S1`, the scripted agent).
+#[test]
+fn a_hot_restore_ends_the_agent_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((data, program, log)) = scripted(dir.path(), "") else {
+        return;
+    };
+    let repo = repository(dir.path());
+    let first = Daemon::start(&data, &program);
+    let mut start = turn("Write hello.txt");
+    for (key, value) in [
+        ("repo", json!(repo)),
+        ("engine", json!("opencode")),
+        ("placement", json!("worktree")),
+        ("permissionMode", json!("full")),
+        ("system", Value::Null),
+        ("systemDigest", Value::Null),
+    ] {
+        start[key] = value;
+    }
+    first.call("harness_start", start);
+    first.finished(1);
+    let checkpoint = first.kinds("checkpoint.created")[0]["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    first.call(
+        "harness_restore_checkpoint",
+        json!({ "taskId": TASK, "checkpoint": checkpoint }),
+    );
+    first.call(
+        "harness_send",
+        json!({ "taskId": TASK, "consigne": "After the restore", "attachments": [],
+                "model": null, "effort": null, "fast": null }),
+    );
+    first.finished(2);
+    assert_eq!(received(&log, "session/new").len(), 2);
+    let second = received(&log, "session/prompt")[1]["prompt"].to_string();
+    assert!(
+        second.contains("restored to a checkpoint or rebased"),
+        "{second}"
+    );
+    first.call("harness_close", json!({ "taskId": TASK }));
+    first.end();
+    let reopened = Daemon::start(&data, &program);
+    reopened.call("harness_resume", turn("MARKER-NEXT"));
+    reopened.finished(3);
+    assert!(received(&log, "session/load").is_empty());
+    assert_eq!(received(&log, "session/new").len(), 3);
+}
+
+/// Until `count` turns of the task ended, finished or failed.
+fn ended(daemon: &Daemon, count: usize) {
+    let deadline = Instant::now() + WAIT;
+    while daemon
+        .events()
+        .iter()
+        .filter(|e| e["kind"] == "turn.finished" || e["kind"] == "turn.failed")
+        .count()
+        < count
+    {
+        assert!(Instant::now() < deadline, "turn {count} never finished");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// A session opened ahead whose first turn fails (its model refused) is still the task's:
+/// journaled when it was opened, not by a turn that succeeds, so the next turn and the
+/// reopened task go on in it.
+#[test]
+fn a_prepared_session_whose_first_turn_fails_is_loaded_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((data, program, log)) = scripted(dir.path(), "FAKE_MODELS=1 FAKE_REFUSE_MODEL=m2")
+    else {
+        return;
+    };
+    let repo = repository(dir.path());
+    let first = Daemon::start(&data, &program);
+    let placed = json!({ "taskId": TASK, "repo": repo, "engine": "opencode",
+                         "placement": "worktree", "permissionMode": "full" });
+    first.call("harness_prepare", placed.clone());
+    let mut start = turn("Write hello.txt");
+    for (key, value) in placed.as_object().unwrap() {
+        start[key] = value.clone();
+    }
+    start["model"] = json!("m2");
+    start["system"] = Value::Null;
+    start["systemDigest"] = Value::Null;
+    first.call("harness_start", start);
+    ended(&first, 1);
+    assert_eq!(
+        first.kinds("turn.failed").len(),
+        1,
+        "{:?}",
+        first.kinds("turn.failed")
+    );
+    first.call(
+        "harness_send",
+        json!({ "taskId": TASK, "consigne": "Once more", "attachments": [],
+                "model": "m1", "effort": null, "fast": null }),
+    );
+    ended(&first, 2);
+    assert_eq!(first.kinds("turn.finished").len(), 1);
+    let sessions = first.kinds("engine.opencode.session");
+    assert_eq!(sessions, [json!({ "sessionId": "S1" })]);
+    first.call("harness_close", json!({ "taskId": TASK }));
+    first.end();
+    let second = Daemon::start(&data, &program);
+    second.call("harness_resume", turn("MARKER-NEXT"));
+    ended(&second, 3);
+    let loaded = received(&log, "session/load");
+    assert_eq!(loaded.len(), 1, "{loaded:?}");
+    assert_eq!(loaded[0]["sessionId"], "S1");
+    assert_eq!(received(&log, "session/new").len(), 1);
+}
+
+/// One load per process: the host's `session/load` fails (the agent lost the session for
+/// a moment), and the runtime loop does not try it again, which would count the loaded
+/// session's whole cost as this turn's. It rebuilds the context in a new session.
+#[test]
+fn a_failed_host_load_is_not_tried_again_by_the_runtime_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((data, program, log)) = scripted(dir.path(), "FAKE_LOAD_FAIL_ONCE=1") else {
+        return;
+    };
+    write_file(&data, Flag::RuntimeContext, Some(true)).unwrap();
+    let flow = Flow {
+        prepared: false,
+        restored: false,
+    };
+    let daemon = start_close_and_resume(&data, &repository(dir.path()), &program, flow);
+    assert_eq!(received(&log, "session/load").len(), 1);
+    assert_eq!(received(&log, "session/new").len(), 2);
+    assert_eq!(daemon.kinds("runtime.resume_refused").len(), 1);
+    assert_eq!(daemon.kinds("runtime.reconstructed").len(), 1);
+    // The new session's own cost, 0.50, never the loaded one's 1.00.
+    let added: Vec<Value> = daemon
+        .kinds("budget.usage")
+        .iter()
+        .map(|u| u["added"]["usd"].clone())
+        .collect();
+    assert_eq!(added, [json!(0.5), json!(0.5)]);
+    let second = received(&log, "session/prompt")[1]["prompt"].to_string();
+    assert!(second.contains("Conversation checkpoint"), "{second}");
+}
+
+/// A fake provider of the OpenAI chat API on 127.0.0.1: with `kernel_run_code` offered, the
+/// model calls it once, then repeats its result; it keeps every request.
+fn provider() -> (u16, Arc<Mutex<Vec<Value>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&requests);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let kept = Arc::clone(&kept);
+            std::thread::spawn(move || serve(stream, &kept));
+        }
+    });
+    (port, requests)
+}
+
+fn serve(mut stream: TcpStream, requests: &Mutex<Vec<Value>>) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let (mut start, mut length) = (String::new(), 0);
+    if reader.read_line(&mut start).is_err() {
+        return;
+    }
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0; length];
+    let _ = reader.read_exact(&mut body);
+    let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if !start.contains(" /v1/chat/completions ") {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"
+        );
+        return;
+    }
+    requests.lock().unwrap().push(request.clone());
+    let tools: Vec<&str> = request["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    let last = request["messages"].as_array().and_then(|m| m.last());
+    let usage = json!({ "choices": [], "usage": { "prompt_tokens": 120, "completion_tokens": 8, "total_tokens": 128 } });
+    let chunks = if last.is_some_and(|m| m["role"] == "tool") {
+        vec![
+            json!({ "choices": [{ "delta": { "role": "assistant", "content": "Done" }, "finish_reason": null }] }),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
+            usage,
+        ]
+    } else if tools.contains(&"kernel_run_code") {
+        let code = json!({ "code": "print(6 * 7)" }).to_string();
+        vec![
+            json!({ "choices": [{ "delta": { "role": "assistant", "tool_calls": [
+                { "index": 0, "id": "call_1", "type": "function",
+                  "function": { "name": "kernel_run_code", "arguments": code } },
+            ] }, "finish_reason": null }] }),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] }),
+            usage,
+        ]
+    } else {
+        vec![
+            json!({ "choices": [{ "delta": { "role": "assistant", "content": "Title" }, "finish_reason": null }] }),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
+            usage,
+        ]
+    };
+    let mut reply: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+    reply.push_str("data: [DONE]\n\n");
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+        reply.len()
+    );
+}
+
+/// The real OpenCode, under the engine sandbox (on by default), its provider the fake one
+/// declared in its own configuration: the second daemon loads its session, and the model
+/// gets the first turn with the new message.
+#[test]
+fn a_closed_task_resumes_in_its_opencode_session_through_the_daemon() {
+    if backend_or_skip().is_none() {
+        return;
+    }
+    let validated = termorch_kernel_engine_acp::opencode::OPENCODE_VERSION;
+    let Some(program) = std::env::var_os("TERMORCH_KERNEL_OPENCODE").map(PathBuf::from) else {
+        skip(format_args!(
+            "OpenCode {validated} not given: TERMORCH_KERNEL_OPENCODE"
+        ));
+        return;
+    };
+    let version = Command::new(&program)
+        .arg("--version")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default();
+    if version
+        .trim_start_matches("opencode ")
+        .trim_start_matches('v')
+        != validated
+    {
+        skip(format_args!(
+            "OpenCode {version:?} found ({program:?}), contract asked for {validated}"
+        ));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    write_file(&data, Flag::PythonEnv, Some(false)).unwrap();
+    let (port, requests) = provider();
+    let folder = data.join("acp/opencode/xdg/config/opencode");
+    std::fs::create_dir_all(&folder).unwrap();
+    let configuration = json!({
+        "model": "t/m",
+        "providers": { "t": {
+            "name": "Test", "package": "aisdk:@ai-sdk/openai-compatible",
+            "settings": { "apiKey": "test", "baseURL": format!("http://127.0.0.1:{port}/v1") },
+            "models": { "m": {
+                "name": "M", "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+                "cost": { "input": 0, "output": 0 }, "limit": { "context": 100000, "output": 10000 },
+            } },
+        } },
+    });
+    std::fs::write(folder.join("opencode.json"), configuration.to_string()).unwrap();
+    let flow = Flow {
+        prepared: false,
+        restored: false,
+    };
+    let daemon = start_close_and_resume(&data, &repository(dir.path()), &program, flow);
+
+    let inits = inits(&daemon);
+    assert_eq!(inits.len(), 2, "{inits:?}");
+    assert_eq!(inits[1], (inits[0].0.clone(), true));
+    assert_eq!(
+        daemon.kinds("engine.opencode.resume")[0]["sessionId"],
+        json!(inits[0].0)
+    );
+    assert!(daemon
+        .kinds("engine.opencode.isolation")
+        .iter()
+        .all(|p| p["isolation"] == "kernel"));
+    let requests = requests.lock().unwrap();
+    // Under the daemon's own configuration: termorch's kernel tools only, `run_code`
+    // and `delegate` (the task delegates on a confined host).
+    for request in requests.iter().filter(|r| r["tools"].is_array()) {
+        let mut tools: Vec<&str> = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        tools.sort_unstable();
+        assert!(
+            tools.is_empty() || tools == ["kernel_delegate", "kernel_run_code"],
+            "{tools:?}"
+        );
+    }
+    // The resumed request still offers them: the loaded session kept its MCP server.
+    let resumed: Vec<&Value> = requests
+        .iter()
+        .filter(|r| r.to_string().contains("MARKER-NEXT"))
+        .collect();
+    assert!(!resumed.is_empty(), "the resumed turn reaches the model");
+    let offered = |request: &Value| {
+        let mut tools: Vec<String> = request["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+            .collect();
+        tools.sort_unstable();
+        tools
+    };
+    assert_eq!(offered(resumed[0]), ["kernel_delegate", "kernel_run_code"]);
+    let last = resumed.last().unwrap().to_string();
+    assert!(last.contains("Write hello.txt"), "{last}");
+    assert!(!last.contains("Turn 1 request"), "{last}");
+}

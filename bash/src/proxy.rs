@@ -218,7 +218,7 @@ pub fn splice(unix: UnixStream, tcp: TcpStream) {
 }
 
 fn reply(client: &mut UnixStream, status: &str, text: &str) {
-    let body = format!("leanharness proxy: {text}\n");
+    let body = format!("termorch-bash proxy: {text}\n");
     let _ = write!(
         client,
         "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

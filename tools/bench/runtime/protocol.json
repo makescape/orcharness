@@ -15,11 +15,11 @@
   "versions": {
     "sdk": "0.3.318"
   },
-  "programs": "not pinned: the latest installed Claude Code and Codex, as termorcharness chooses them (termorcharness programs --json), recorded in campaign.json at the start and checked again before every run",
+  "programs": "not pinned: the latest installed Claude Code and Codex, as termorch chooses them (termorch-kernel programs --json), recorded in campaign.json at the start and checked again before every run",
   "arms": [
     {
       "id": "claude-A",
-      "engine": "claude@termorcharness",
+      "engine": "claude@termorch",
       "sdk": false,
       "context": false,
       "verify": false,
@@ -27,7 +27,7 @@
     },
     {
       "id": "claude-B",
-      "engine": "claude@termorcharness",
+      "engine": "claude@termorch",
       "sdk": true,
       "context": false,
       "verify": false,
@@ -35,7 +35,7 @@
     },
     {
       "id": "claude-C",
-      "engine": "claude@termorcharness",
+      "engine": "claude@termorch",
       "sdk": true,
       "context": true,
       "verify": false,
@@ -43,7 +43,7 @@
     },
     {
       "id": "claude-D",
-      "engine": "claude@termorcharness",
+      "engine": "claude@termorch",
       "sdk": true,
       "context": true,
       "verify": true,
@@ -52,7 +52,7 @@
     },
     {
       "id": "claude-E",
-      "engine": "claude@termorcharness",
+      "engine": "claude@termorch",
       "sdk": true,
       "context": true,
       "verify": false,
@@ -60,7 +60,7 @@
     },
     {
       "id": "codex-A",
-      "engine": "codex@termorcharness",
+      "engine": "codex@termorch",
       "sdk": false,
       "context": false,
       "verify": false,
@@ -68,7 +68,7 @@
     },
     {
       "id": "codex-B",
-      "engine": "codex@termorcharness",
+      "engine": "codex@termorch",
       "sdk": false,
       "context": true,
       "verify": false,
@@ -76,7 +76,7 @@
     },
     {
       "id": "codex-C",
-      "engine": "codex@termorcharness",
+      "engine": "codex@termorch",
       "sdk": false,
       "context": true,
       "verify": true,

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Sets the five pilot cases (t24-t28) played by run.py next to the five arms of the termorcharness pilot campaign.
+"""Sets the five pilot cases (t24-t28) played by run.py next to the five arms of the termorch-kernel pilot campaign.
 
 usage: compare_pilot.py CAMPAIGN.json [RUNDIR...] [--md OUT.md]
-CAMPAIGN.json: results of a pilot campaign (termorcharness's `tools/bench/pilot/results/<date>-pilot.json`).
-RUNDIR: `--out` folders of run.py (one repetition each); without them, the leanharness and local claude -p columns
+CAMPAIGN.json: results of a pilot campaign (termorch-kernel's `tools/bench/pilot/results/<date>-pilot.json`).
+RUNDIR: `--out` folders of run.py (one repetition each); without them, the termorch-bash and local claude -p columns
 show "not played". Per case and per arm: success, mean and total cost, duration, tool calls, tokens (uncached
 input, cache read, cache written, output) on average, Stops fired and max delay. An invalid run counts as not successful.
 """
@@ -12,27 +12,27 @@ import json, os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 CASES = ["multifile", "tool-heavy", "long-context", "stop-continue", "resume-restart"]
 STOP_CASES = ("stop-continue", "resume-restart")
-LOCAL = [("lean", "leanharness (local)"), ("native", "claude -p (local)")]
+LOCAL = [("lean", "termorch-bash (local)"), ("native", "claude -p (local)")]
 PILOT = ["claude-native", "claude-harness", "codex-native", "codex-harness", "pi"]
 NOTES = [
     "Models: the claude-* arms and the local arms play Opus 5.5; codex-* and pi play gpt-6.2-sol. Compare "
     "codex-* and pi only with each other.",
-    "Cache: leanharness writes its cache for 5 min by default (`--cache-ttl`), local `claude -p` keeps Claude Code's "
+    "Cache: termorch-bash writes its cache for 5 min by default (`--cache-ttl`), local `claude -p` keeps Claude Code's "
     "default lifetime unless `run.py --cache-ttl`; in the pilot, claude-harness writes for 5 min and "
     "claude-native keeps the default. The cost of the same task changes with the write lifetime and the state of the cache.",
     "Cost: locally, the one Claude Code reports (`total_cost_usd`, share of each turn); in the pilot, an "
-    "API equivalent recomputed from the tokens with termorcharness's price table, an unknown cost counted at its "
+    "API equivalent recomputed from the tokens with termorch-kernel's price table, an unknown cost counted at its "
     "upper bound (`chargedUsd`, marked \"at most\"). The two sources are not identical.",
     "Stop: locally, `claude -p` receives the interruption as soon as the `tool_use` block of its second tool is read (delay "
-    "measured after reading the event, as for Pi); leanharness receives its Stop file at the journal check "
+    "measured after reading the event, as for Pi); termorch-bash receives its Stop file at the journal check "
     "following its `tool_start` line (every 20 ms, like the arms of the pilot bench), stops the running bash "
     "command and journals the delay between the creation of the file and the interruption. A Stop that arrives after the end of "
     "the counted tool is late (\"of which k late\"), not a failure.",
-    "Restart: locally, leanharness and `claude -p` both resume Claude Code's own session "
-    "(`--resume`, transcript kept by Claude Code); in the pilot, the arms of the termorcharness bench reopen "
+    "Restart: locally, termorch-bash and `claude -p` both resume Claude Code's own session "
+    "(`--resume`, transcript kept by Claude Code); in the pilot, the arms of the termorch-kernel bench reopen "
     "an engine that starts again from a recap of the journal (`runtime.context` off) or resumes its native session, and Pi "
     "reopens its own (`--continue`). The resumptions are not identical.",
-    "Tool calls: counted at their start everywhere (`tool_use` blocks of `claude -p`, `bash` calls of leanharness, "
+    "Tool calls: counted at their start everywhere (`tool_use` blocks of `claude -p`, `bash` calls of termorch-bash, "
     "the pilot's `startedActions`); a Claude Code tool does not have the same grain as a `bash` or `run_code` call.",
 ]
 
@@ -103,7 +103,7 @@ def main(argv):
     if not argv:
         sys.exit(__doc__)
     pilot, local = load_pilot(argv[0]), load_local(argv[1:])
-    L = ["# Pilot: leanharness and claude -p (local) against the five termorcharness arms", "",
+    L = ["# Pilot: termorch-bash and claude -p (local) against the five termorch-kernel arms", "",
          "Campaign: %s; local repetitions: %d" % (os.path.basename(argv[0]), len(argv[1:])), "",
          "| case | arm | success | mean cost $ | total cost $ | mean duration s | mean tools | uncached input | "
          "cache read | cache written | output | Stops fired | max delay ms |",

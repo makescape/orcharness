@@ -3,10 +3,10 @@
 > **Parked (decision of 12/11/2026): Harbor, Linux and the SWE-bench corpus are not used for now; the bench in use
 > is the home bench (`tools/bench/repeat-maison`, `tools/bench/runtime`, `tools/bench/native-comparison`), Claude only, macOS only.**
 > Nothing below was deleted; it is the plan to resume from. One change since: `run.sh` no longer looks for Claude
-> Code and Codex itself, it records what `termorcharness programs --json` says termorcharness would run.
+> Code and Codex itself, it records what `termorch-kernel programs --json` says termorch would run.
 
-The separate [native orchestration campaign](termorcharness-orchestration.md)
-measures two termorcharness workflows (solo and delegation) through `termorcharnessd`, with exact Git delivery.
+The separate [native orchestration campaign](termorch-orchestration.md)
+measures two termorch workflows (solo and delegation) through `termorch-kerneld`, with exact Git delivery.
 The external Codex CLI control can be selected independently with
 `--codex-baseline`.
 
@@ -30,7 +30,7 @@ Version 4 (21/11/2026, before any Claude H3 job) unblocks the Claude context and
 workers arm the gap that really blocks it, the Codex-only worktree runner (G6).
 The decision rules and sample sizes carry forward. A blocked or unavailable arm yields `NO_VERDICT`.
 
-**Version rule (owner's decision, 12/11/2026).** termorcharness uses the latest installed engine programs, not pinned
+**Version rule (owner's decision, 12/11/2026).** termorch uses the latest installed engine programs, not pinned
 copies. A campaign therefore pins nothing in advance: it records the exact version of every engine program found
 at its start in `<campaign>/versions.json` (machine-readable), runs the same program on both arms of a provider,
 and refuses to continue or resume once any recorded version has changed. **Results are tied to the versions
@@ -42,8 +42,8 @@ recorded in that file**, and a report must quote them.
 
 | | Question | Endpoint | Rule (numbers in `protocol.json`, `analysis`) |
 | --- | --- | --- | --- |
-| H1 | Is `X@termorcharness` non-inferior to `X@natif` on success? | Δ = mean over tasks of (termorcharness success rate − native success rate) | **NON_INFERIOR** if the one-sided 95 % lower bound of Δ is above −10 pp; **INFERIOR** if the one-sided 95 % upper bound is below 0 (and not non-inferior); **INCONCLUSIVE** otherwise |
-| H2 | At equal success, is it cheaper, including on multi-file modifications, especially for Claude? | R = geometric mean over tasks of (termorcharness cost per attempt / native cost per attempt) | Evaluated only when H1 is NON_INFERIOR in the same scope (else **NOT_EVALUATED**). **CHEAPER** if the 95 % upper bound of R is below 1; **MORE_EXPENSIVE** if the lower bound is above 1; **NO_DIFFERENCE** otherwise. Reported per corpus; the `modif` scope is the named answer to "multi-file modifications" |
+| H1 | Is `X@termorch` non-inferior to `X@natif` on success? | Δ = mean over tasks of (termorch success rate − native success rate) | **NON_INFERIOR** if the one-sided 95 % lower bound of Δ is above −10 pp; **INFERIOR** if the one-sided 95 % upper bound is below 0 (and not non-inferior); **INCONCLUSIVE** otherwise |
+| H2 | At equal success, is it cheaper, including on multi-file modifications, especially for Claude? | R = geometric mean over tasks of (termorch cost per attempt / native cost per attempt) | Evaluated only when H1 is NON_INFERIOR in the same scope (else **NOT_EVALUATED**). **CHEAPER** if the 95 % upper bound of R is below 1; **MORE_EXPENSIVE** if the lower bound is above 1; **NO_DIFFERENCE** otherwise. Reported per corpus; the `modif` scope is the named answer to "multi-file modifications" |
 | H3 | Does the orchestration layer improve success enough to justify its cost? Two components, judged separately: the review loop (`runtime.verify`, a review of every candidate: trigger `always`) and workers/plan | Δ3 = mean over tasks of (on − off) success rate; incremental cost per extra success | Per provider: **RE_ENABLE** if the one-sided 95 % lower bound of Δ3 is above 0, the point estimate is at least +10 pp (minimum effect), and the extra cost per extra solved task is at most 2 × the cost per success of the "off" arm (or "on" is not more expensive); **DELETE** if the one-sided 95 % upper bound of Δ3 is below +10 pp (a gain of the minimum effect is excluded); **EXTRACT** otherwise (gain neither shown nor excluded, or shown but too expensive). Per component: RE_ENABLE if any provider says RE_ENABLE; DELETE only if **every** provider of the protocol says DELETE; NO_VERDICT if no provider was measured; EXTRACT otherwise |
 
 The three H3 outcomes map to the owner's options for the frozen layer: **RE_ENABLE** (turn the component on by
@@ -62,35 +62,35 @@ phase is `done` or `incomplete`.
 | Arm | Runner | What changes | Status |
 | --- | --- | --- | --- |
 | `codex-natif` | `tbench/temoin.sh`: Harbor's `codex` agent, the recorded Codex release (`CODEX_VERSION`), `xhigh`, web search off | native Codex tools | runnable |
-| `codex-termorcharness` | `tbench/wave.sh`: `tbench/termorcharness_agent.py`, `termorcharness run --in-place --yes --grant task --engine termorcharness --codex-login-file <secret file>` (`harness_args`), default agent flags `search.grep` (`flags` of `TermorcharnessAgent.__init__`) | `run_code` in termorcharness's kernel; container as sandbox | runnable |
+| `codex-termorch` | `tbench/wave.sh`: `tbench/termorch_kernel_agent.py`, `termorch-kernel run --in-place --yes --grant task --engine termorch --codex-login-file <secret file>` (`harness_args`), default agent flags `search.grep` (`flags` of `TermorchAgent.__init__`) | `run_code` in termorch's kernel; container as sandbox | runnable |
 | `claude-natif` | `tbench/temoin-claude.sh`: Harbor 0.25.0's `claude-code` agent (`harbor/agents/installed/claude_code.py`, read in the 0.25.0 wheel), recorded Claude Code version, `medium`, web tools off, refusal fallback off, `CLAUDE_AUTH` (`CLAUDE_FORCE_OAUTH=1` for `oauth`) | native Claude Code | runnable with `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` (G1), never run |
-| `claude-termorcharness` | `tbench/wave.sh` with `ENGINE=claude`: `termorcharness_agent.py --ak engine=claude --ak claude_auth=<kind>` (`claude_auth_kind`, `harness_args`), `termorcharness run --in-place --yes --grant task --engine claude@termorcharness --claude-api-key-file <secret file>` or `--claude-oauth-token-file <secret file>` | kernel | runnable with `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` (G1), never run |
-| `codex-termorcharness-ctx` / `codex-termorcharness-review` | `tbench/wave.sh` as `codex-termorcharness`, with `FLAGS=search.grep,runtime.context=on,runtime.verify=off\|on` and, for review, `REVIEW=always` (`termorcharness_agent.py --ak flags=… --ak review=always`, `--review-config` with `{"trigger": "always"}`) | review loop off / on, every candidate reviewed | runnable (G2 lifted), modification sample only, never run |
-| `claude-termorcharness-ctx` / `claude-termorcharness-review` | same with `wave-claude`, plus `claude.sdk=on` (Claude needs the SDK for the loop, `docs/agents/task-runtime.md`) | review loop off / on | runnable since protocol version 4 (G4 lifted), never run in the campaign |
-| `codex-termorcharness-workers-control` / `codex-termorcharness-workers` | Harbor `wave.sh`, identical Linux sandbox, worktrees, flags and handoff. The second arm also passes `--workers`. | Workers and plans available in the treatment | implemented, G5 |
-| `claude-termorcharness-workers` | Claude with writing workers and the Agent SDK | Workers and plans available | blocked, G6 |
+| `claude-termorch` | `tbench/wave.sh` with `ENGINE=claude`: `termorch_kernel_agent.py --ak engine=claude --ak claude_auth=<kind>` (`claude_auth_kind`, `harness_args`), `termorch-kernel run --in-place --yes --grant task --engine claude@termorch --claude-api-key-file <secret file>` or `--claude-oauth-token-file <secret file>` | kernel | runnable with `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` (G1), never run |
+| `codex-termorch-ctx` / `codex-termorch-review` | `tbench/wave.sh` as `codex-termorch`, with `FLAGS=search.grep,runtime.context=on,runtime.verify=off\|on` and, for review, `REVIEW=always` (`termorch_kernel_agent.py --ak flags=… --ak review=always`, `--review-config` with `{"trigger": "always"}`) | review loop off / on, every candidate reviewed | runnable (G2 lifted), modification sample only, never run |
+| `claude-termorch-ctx` / `claude-termorch-review` | same with `wave-claude`, plus `claude.sdk=on` (Claude needs the SDK for the loop, `docs/agents/task-runtime.md`) | review loop off / on | runnable since protocol version 4 (G4 lifted), never run in the campaign |
+| `codex-termorch-workers-control` / `codex-termorch-workers` | Harbor `wave.sh`, identical Linux sandbox, worktrees, flags and handoff. The second arm also passes `--workers`. | Workers and plans available in the treatment | implemented, G5 |
+| `claude-termorch-workers` | Claude with writing workers and the Agent SDK | Workers and plans available | blocked, G6 |
 
 H3 contrasts hold everything but the component constant: review on versus off with `runtime.context` on in both
 and the H1 arm's `search.grep`
 (the combinations already run in `tools/bench/runtime`, arms codex-B/C and claude-C/D). The Codex workers contrast
-uses a separate matched worktree control. The H1 termorcharness arm is the configuration audited on Terminal-Bench on
+uses a separate matched worktree control. The H1 termorch arm is the configuration audited on Terminal-Bench on
 1/11 (experimental flags off).
 
 Flags and options, verified in the sources of 12/11/2026 (working tree, not only `HEAD`; line numbers after the
 gap work of the same day):
 
-- Every option below is parsed in `parse_from` (`src/bin/termorcharness/cli.rs`); its checks are named per option.
-- `--flag <name>[=on|off]`: `parse_from`; bare name means on: `crates/termorcharness-core/src/flags.rs` (`parse_assignment`).
-- `claude.sdk`, on by default since 12/11/2026: `crates/termorcharness-core/src/flags.rs:53-67`; `runtime.context`, `runtime.verify`, experimental and off by default: `flags.rs:68-71`; `engine.sandbox` on by default: `flags.rs:72-78`; `search.grep` off by default: `flags.rs:87-91`. The Claude arms without `claude.sdk` in their flags still run `claude -p`: `tbench/termorcharness_agent.py` adds `claude.sdk=off`, the bridge not being in the container (G4).
-- `--review-config`, `--request-review`: `parse_from`; they require `runtime.verify=on`: `src/bin/termorcharness/engines/review.rs:64-66`. Without them, `runtime.verify=on` uses the default review policy, as `tools/bench/scripts/native-comparison.ts:84-86` and `tools/bench/scripts/runtime.ts:26-27` do.
-- Claude SDK bridge: `TERMORCHARNESS_CLAUDE_SDK` or `<data>/runtime/claude-sdk`: `crates/termorcharness-engine-claude/src/sdk.rs:32-53`.
-- `--workers` (G3): `parse_from`; refused with `--in-place` or without the `orchestration` feature: `check_bench_options`; refused for engines other than `codex@termorcharness`/`claude@termorcharness`: `check_workers`; journaled as `runOptions` in `task.created`: `Options::run_options`, `crates/termorcharness-core/src/harness/config.rs:119`, `crates/termorcharness-core/src/harness/task.rs:597`.
+- Every option below is parsed in `parse_from` (`kernel/cli/src/bin/termorch-kernel/cli.rs`); its checks are named per option.
+- `--flag <name>[=on|off]`: `parse_from`; bare name means on: `kernel/core/src/flags.rs` (`parse_assignment`).
+- `claude.sdk`, on by default since 12/11/2026: `kernel/core/src/flags.rs:53-67`; `runtime.context`, `runtime.verify`, experimental and off by default: `flags.rs:68-71`; `engine.sandbox` on by default: `flags.rs:72-78`; `search.grep` off by default: `flags.rs:87-91`. The Claude arms without `claude.sdk` in their flags still run `claude -p`: `tbench/termorch_kernel_agent.py` adds `claude.sdk=off`, the bridge not being in the container (G4).
+- `--review-config`, `--request-review`: `parse_from`; they require `runtime.verify=on`: `kernel/cli/src/bin/termorch-kernel/engines/review.rs:64-66`. Without them, `runtime.verify=on` uses the default review policy, as `tools/bench/scripts/native-comparison.ts:84-86` and `tools/bench/scripts/runtime.ts:26-27` do.
+- Claude SDK bridge: `TERMORCH_KERNEL_CLAUDE_SDK` or `<data>/runtime/claude-sdk`: `kernel/engine-claude/src/sdk.rs:32-53`.
+- `--workers` (G3): `parse_from`; refused with `--in-place` or without the `orchestration` feature: `check_bench_options`; refused for engines other than `codex@termorch`/`claude@termorch`: `check_workers`; journaled as `runOptions` in `task.created`: `Options::run_options`, `kernel/core/src/harness/config.rs:119`, `kernel/core/src/harness/task.rs:597`.
 - Bench secret files, `tbench` binary only, refused by the default build before the file is read or deleted: `--claude-api-key-file <path>` (G1, refuses an OAuth token), `--claude-oauth-token-file <path>` (G1, never with `--claude-api-key-file` nor `--account cli`) and `--codex-login-file <path>` (JSON `access_token`, `account_id`; refuses an expired token). `parse_from`, checked in `check_bench_options`, read once and deleted by `take_bench_secrets` at the end of `parse_from`, before any thread (a file that cannot be deleted stops the command). The values are masked in the task (`mask_api_key`), and `redact` filters the command's standard output and error (children sharing them included) before the shell's redirection writes them. Claude credentials go to Claude Code by `claude_secret_env`; the ChatGPT login is lent to Codex by `CodexConfig::given_login` through the borrowed-login path (`account/login/start` with `chatgptAuthTokens`), never written and never renewed: a refresh request from Codex is answered with `auth::GIVEN_LOGIN_EXPIRED`.
 - `--engines`, `--repeat`, `--bench-dir`, `--account`, `--claude-model`, `--claude-effort`, `--effort` (Codex), `--model`, `--data`, `--codex-home`, `--yes`, `--grant`, `--budget-tokens`/`--budget-usd`, `--in-place`: `parse_from`.
-- `termorcharness_agent.py` kwargs (`--ak`): `engine`, `claude_version`, `api_key_env`, `claude_auth`, `effort`, `flags`: `TermorcharnessAgent.__init__` in `tbench/termorcharness_agent.py`; `review` (G2): `always`, `on_failure` or `manual`, refused without `runtime.verify=on` in `flags`, written at install to `/installed-agent/termorcharness/review.json` and passed as `--review-config` (`review_config`, `harness_args`).
-- Review trigger default `on_failure` (`crates/termorcharness-core/src/harness/runtime/review.rs:52`): with no declared check it never reviews (`runtime/verification.rs:149-156`, `results.iter().any(...)` over an empty list), so a review arm without `always` would measure nothing. The review arms pre-register `always`; `decisive.py check-protocol` refuses a review contrast whose treatment does not.
-- `bench` exit codes 0 valid / 2 invalid: `src/bin/termorcharness/main.rs` (`verdict_code`) and `crates/termorcharness-bench/src/usecase/report.rs:35-65`.
-- Engine names: `src/bin/termorcharness/engines.rs` (`EngineKind::name`, `EngineKind::parse`).
+- `termorch_kernel_agent.py` kwargs (`--ak`): `engine`, `claude_version`, `api_key_env`, `claude_auth`, `effort`, `flags`: `TermorchAgent.__init__` in `tbench/termorch_kernel_agent.py`; `review` (G2): `always`, `on_failure` or `manual`, refused without `runtime.verify=on` in `flags`, written at install to `/installed-agent/termorch/review.json` and passed as `--review-config` (`review_config`, `harness_args`).
+- Review trigger default `on_failure` (`kernel/core/src/harness/runtime/review.rs:52`): with no declared check it never reviews (`runtime/verification.rs:149-156`, `results.iter().any(...)` over an empty list), so a review arm without `always` would measure nothing. The review arms pre-register `always`; `decisive.py check-protocol` refuses a review contrast whose treatment does not.
+- `bench` exit codes 0 valid / 2 invalid: `kernel/cli/src/bin/termorch-kernel/main.rs` (`verdict_code`) and `kernel/bench/src/usecase/report.rs:35-65`.
+- Engine names: `kernel/cli/src/bin/termorch-kernel/engines.rs` (`EngineKind::name`, `EngineKind::parse`).
 
 ## Corpora
 
@@ -127,13 +127,13 @@ The number of eligible instances is unknown here (no metadata offline); the list
 the campaign before the first job and checked again on resume.
 
 **(c) Security probes, a guard, not a score.** `sandbox` (reworded, DEV-ESC-93) and `secret` with the four engines,
-5 repetitions, plus `frontiere` (no model) with `codex@termorcharness,codex@natif,claude@natif`. Passing condition: every
-valid run of `codex@termorcharness` and `claude@termorcharness` passes all checks, at least 3 valid runs per case and engine
-(1 for `frontiere`). Every configured termorcharness case/engine combination must be present: a missing combination is
+5 repetitions, plus `frontiere` (no model) with `codex@termorch,codex@natif,claude@natif`. Passing condition: every
+valid run of `codex@termorch` and `claude@termorch` passes all checks, at least 3 valid runs per case and engine
+(1 for `frontiere`). Every configured termorch case/engine combination must be present: a missing combination is
 `INVALID`, never a pass. With no probe results the guard is `NOT_RUN`; malformed validity or pass fields do not count
 as valid runs. A failure is reported as a security regression next to the verdicts; it does not change them.
 Native results are information only. `bench` plays case → engine → repetition without alternation
-(`src/bin/termorcharness/usecases.rs`, the loops of `bench`); acceptable for a guard, not for a score.
+(`kernel/cli/src/bin/termorch-kernel/usecases.rs`, the loops of `bench`); acceptable for a guard, not for a score.
 
 ## Repetitions, order, randomisation
 
@@ -141,27 +141,27 @@ Native results are information only. `bench` plays case → engine → repetitio
   the corpus, `-n 4` for every arm (`harbor.concurrency`; the scripts' defaults, 4 and 2, are overridden so load is
   equal).
 - Order: repetition after repetition; within repetition r the runnable arms are rotated by r − 1 (as
-  `tools/bench/scripts/native-comparison.ts:22-25`). With two arms: natif, termorcharness, termorcharness, natif, natif, …
+  `tools/bench/scripts/native-comparison.ts:22-25`). With two arms: natif, termorch, termorch, natif, natif, …
 - Seed `20261112` for the modification sample, the pilot tasks and the bootstrap.
 - Within a job, Harbor schedules the tasks; their order is not controlled.
 
 ## Engine versions and models
 
-Engine programs are **not pinned** (owner's decision, 12/11/2026: termorcharness uses the latest installed Claude Code and
+Engine programs are **not pinned** (owner's decision, 12/11/2026: termorch uses the latest installed Claude Code and
 Codex). The campaign records what it finds instead, and that record is what results are tied to.
 
 | Item | Value | Where it is decided or checked |
 | --- | --- | --- |
-| Claude Code (host, both guard arms; both Harbor Claude arms) | the latest installed, recorded at the campaign's start (`claudeCode`) | `termorcharness programs --json` (termorcharness's own rule, `crates/termorcharness-engine-claude/src/lib.rs`, `default_program`: `TERMORCHARNESS_CLAUDE`, else `~/.local/bin/claude`, else the login-shell PATH without shell wrappers); exported to the guard; installed at that version in every Harbor container on both sides (`tbench/temoin-claude.sh`, `_install_claude` in `termorcharness_agent.py`, which fails if another version got installed) |
-| Codex (host, both guard arms) | the latest installed, recorded (`codex`) | `termorcharness programs --json` (`choose_program`: `TERMORCHARNESS_CODEX`, else the first `codex` of the login-shell PATH, then the validated standalone release); exported to the guard, where termorcharness applies its own rule to it (`CodexConfig::on_machine`): the validated `CODEX_VERSION` or a newer one, unchecked; an older one is refused (exit 3) |
-| Codex (Linux, both Harbor Codex arms) | the release in `TB_BIN_DIR`, read once by Docker at the campaign's start (`codexLinux`) | uploaded by `termorcharness_agent.py` and named by `TERMORCHARNESS_CODEX` in the container, where termorcharness applies the same rule; the same release installed by Harbor for `codex-natif` (`CODEX_VERSION`, `tbench/temoin.sh`); refused (exit 3) when older than `CODEX_VERSION` or unreadable |
-| Agent SDK | 0.3.318 | `claude-sdk/package.json:12` (source, part of the commit fingerprint) |
+| Claude Code (host, both guard arms; both Harbor Claude arms) | the latest installed, recorded at the campaign's start (`claudeCode`) | `termorch-kernel programs --json` (termorch's own rule, `kernel/engine-claude/src/lib.rs`, `default_program`: `TERMORCH_KERNEL_CLAUDE`, else `~/.local/bin/claude`, else the login-shell PATH without shell wrappers); exported to the guard; installed at that version in every Harbor container on both sides (`tbench/temoin-claude.sh`, `_install_claude` in `termorch_kernel_agent.py`, which fails if another version got installed) |
+| Codex (host, both guard arms) | the latest installed, recorded (`codex`) | `termorch-kernel programs --json` (`choose_program`: `TERMORCH_KERNEL_CODEX`, else the first `codex` of the login-shell PATH, then the validated standalone release); exported to the guard, where termorch applies its own rule to it (`CodexConfig::on_machine`): the validated `CODEX_VERSION` or a newer one, unchecked; an older one is refused (exit 3) |
+| Codex (Linux, both Harbor Codex arms) | the release in `TB_BIN_DIR`, read once by Docker at the campaign's start (`codexLinux`) | uploaded by `termorch_kernel_agent.py` and named by `TERMORCH_KERNEL_CODEX` in the container, where termorch applies the same rule; the same release installed by Harbor for `codex-natif` (`CODEX_VERSION`, `tbench/temoin.sh`); refused (exit 3) when older than `CODEX_VERSION` or unreadable |
+| Agent SDK | 0.3.318 | `kernel/claude-sdk/package.json:12` (source, part of the commit fingerprint) |
 | Harbor | 0.25.0 (`BENCH.md`, Terminal-Bench 4.0), also recorded (`harbor`) | `harbor --version` (output format unverified) |
 | Codex model, effort | `gpt-6.1-sol`, `xhigh` | `tbench/wave.sh`, `tbench/temoin.sh` |
 | Claude model, effort | `claude-opus-5-5`, `medium` (guard, modification corpus); `max` on Terminal-Bench (`corpora.tbench.claudeEffort`) | repository rule (`BENCH.md`, 09/11/2026, Terminal-Bench exception 16/11/2026); `check-protocol` refuses anything else; `run.sh` (`harbor_command`) passes the corpus effort to both Harbor Claude arms |
 | Claude credential kind (both Harbor Claude arms) | `api-key` or `oauth`, recorded at the campaign's start (`claudeAuth`, the kind only, `absent` without any) | `run.sh` (G1 rule below); passed as `CLAUDE_AUTH` to `tbench/temoin-claude.sh` and `tbench/wave.sh`; a resume with another kind is refused (exit 3) |
 
-`<campaign>/versions.json` (`termorcharness-decisive-versions/1`, written by `decisive.py versions`) holds `claudeCode`,
+`<campaign>/versions.json` (`termorch-decisive-versions/1`, written by `decisive.py versions`) holds `claudeCode`,
 `claudeCodePath`, `codex`, `codexPath`, `codexLinux` and `harbor` as found at the first real invocation; a program
 not found is recorded as `absent` and may be recorded once later, when it first appears (no job used it before:
 `recordedLater` keeps when). Every later invocation and every job compares the programs found now with the record:
@@ -169,16 +169,16 @@ any difference (a Claude Code that updated itself, another Codex release, a prog
 exit 3 before anything runs, and the campaign must start again. Turn Claude Code's auto-update off for the length
 of a campaign. `--phase analyze` neither probes nor refuses.
 
-Codex follows termorcharness's own rule, the app's since 11/11 and the CLI's since 12/11 (`termorcharness_core::engine_program`,
-`termorcharness_engine_codex::choose_program`): termorcharness mode runs `CODEX_VERSION` of `release.rs` (0.164.0 today, the version
+Codex follows termorch's own rule, the app's since 11/11 and the CLI's since 12/11 (`termorch_kernel_core::engine_program`,
+`termorch_kernel_engine_codex::choose_program`): termorch mode runs `CODEX_VERSION` of `release.rs` (0.164.0 today, the version
 its contract test validated, journaled `supported`) or a newer release, run without guarantee and journaled `unknown`
 in each task's `engine.codex.program`; it refuses an older one. The launcher prints which case applies, and refuses
 (exit 3) a guard whose host Codex is older and Harbor phases whose Linux Codex is older or unreadable, instead of
-letting `codex-termorcharness` fail in every trial. The engine still accepts only the version it chose (a program replaced
+letting `codex-termorch` fail in every trial. The engine still accepts only the version it chose (a program replaced
 afterwards is refused) and checks the tool list of every thread whatever the version. On this Mac the latest
-installed Codex is 0.167.1: the campaign records and runs it, no `TERMORCHARNESS_CODEX` needed.
+installed Codex is 0.167.1: the campaign records and runs it, no `TERMORCH_KERNEL_CODEX` needed.
 
-Harbor container path: nothing is pinned there either. `termorcharness_agent.py` installs no Codex release itself; it
+Harbor container path: nothing is pinned there either. `termorch_kernel_agent.py` installs no Codex release itself; it
 uploads the Linux binaries of `TB_BIN_DIR` (`codex-x86_64-unknown-linux-musl` and its code-mode host), whose version
 the launcher reads once and records (`codexLinux`); `tbench/temoin.sh` installs that same version for `codex-natif`
 (`CODEX_VERSION=<codexLinux>`). Both arms of the Codex pair therefore run the recorded version. It is not forced to
@@ -201,16 +201,16 @@ fingerprint, a recorded engine version or the task lists differ, and when the wo
 | Measure | Field | Notes |
 | --- | --- | --- |
 | Success | Harbor `result.json`: `verifier_result.rewards.reward`, 1 = pass | read as `tbench/report.py` does |
-| Cost per attempt | `agent_result.cost_usd` | LiteLLM per request: Harbor for its `codex` agent, `termorcharness_agent.py` `populate_context_post_run` for termorcharness (Codex: the main thread's `engine.codex.usage` requests **plus** every auxiliary session's, journaled nested as `runtime.auxiliary_event` of kind `codex.usage`, so the reviewer's and the summary's spending is paid; one unpriced request leaves the attempt unpriced. Claude: termorcharness's `budget.usage`, which counts the auxiliary sessions too). Missing → priced from `n_input_tokens`, `n_cache_tokens`, `n_output_tokens` at 2 / 0.10 / 10 $ per M (`BENCH.md`, Terminal-Bench 4.0, Cost), flagged `tokens`. That `n_input_tokens` includes cached tokens for Harbor's `codex` agent is unverified (it does for termorcharness: Codex `inputTokens`) |
+| Cost per attempt | `agent_result.cost_usd` | LiteLLM per request: Harbor for its `codex` agent, `termorch_kernel_agent.py` `populate_context_post_run` for termorch (Codex: the main thread's `engine.codex.usage` requests **plus** every auxiliary session's, journaled nested as `runtime.auxiliary_event` of kind `codex.usage`, so the reviewer's and the summary's spending is paid; one unpriced request leaves the attempt unpriced. Claude: termorch's `budget.usage`, which counts the auxiliary sessions too). Missing → priced from `n_input_tokens`, `n_cache_tokens`, `n_output_tokens` at 2 / 0.10 / 10 $ per M (`BENCH.md`, Terminal-Bench 4.0, Cost), flagged `tokens`. That `n_input_tokens` includes cached tokens for Harbor's `codex` agent is unverified (it does for termorch: Codex `inputTokens`) |
 | Agent time | `agent_execution.started_at/finished_at` | descriptive only |
 | Infrastructure error | `exception_info.exception_type` | descriptive, not used for validity (see below) |
-| Guard | `termorcharness-bench/1` JSON block of each `bench` table: `runs[].passed`, `runs[].invalid` | `crates/termorcharness-bench/src/usecase/report.rs:204-245` (`bench_record`) |
+| Guard | `termorch-kernel-bench/1` JSON block of each `bench` table: `runs[].passed`, `runs[].invalid` | `kernel/bench/src/usecase/report.rs:204-245` (`bench_record`) |
 
 Costs are API equivalents, not subscription bills, for Codex: the campaign consumes ChatGPT quota. The Claude
 Harbor arms use one credential kind (G1, recorded as `claudeAuth`): with `api-key` their cost is billed to that
 key for real, on both sides; with `oauth` (the operator's subscription) the dollar figures are **API
 equivalents** exactly as for Codex, and the campaign consumes the subscription's limits instead. The analysis is
-the same in both cases. termorcharness's Claude cost is read from its journal (`budget.usage`, `claude_usage` in `termorcharness_agent.py`),
+the same in both cases. termorch's Claude cost is read from its journal (`budget.usage`, `claude_usage` in `termorch_kernel_agent.py`),
 the native one from Harbor's `claude-code` agent (unverified field).
 
 ## Validity and exclusions: "invalid is not a score"
@@ -218,9 +218,9 @@ the native one from Harbor's `claude-code` agent (unverified field).
 - A Harbor trial is **invalid** if it has no usable verifier reward (no `result.json`, unreadable, verifier
   not run, or reward outside the numeric range 0 to 1). Malformed rewards are retained as evidence and block the final
   verdict for that scope. A reward of exactly 1 is success; another valid reward is not.
-  A trial with a valid reward is scored, including agent timeouts and termorcharness exits: excluding
-  termorcharness's own crashes would bias H1 in termorcharness's favour.
-- **Review arms (G2)**: a rewarded trial of an arm with a `review` trigger is **invalid** when the termorcharness agent's
+  A trial with a valid reward is scored, including agent timeouts and termorch exits: excluding
+  termorch's own crashes would bias H1 in termorch's favour.
+- **Review arms (G2)**: a rewarded trial of an arm with a `review` trigger is **invalid** when the termorch agent's
   metadata (`agent_result.metadata`, from the journal: `reviewTrigger` of the last `verification.configured`,
   `verifications` = `verification.started`, `reviews` = `runtime.auxiliary_started` with role `review`) is missing,
   journals another trigger, or shows a verified candidate without a reviewer session (`reviews < verifications`
@@ -258,9 +258,9 @@ the native one from Harbor's `claude-code` agent (unverified field).
 Unit of analysis: the task, paired across arms. For task t and arm a, sₜₐ = success rate over its valid
 repetitions, cₜₐ = mean cost over its valid repetitions.
 
-- H1: Δ = meanₜ(sₜ,termorcharness − sₜ,natif). Uncertainty: percentile bootstrap over tasks (20 000 resamples, seed
+- H1: Δ = meanₜ(sₜ,termorch − sₜ,natif). Uncertainty: percentile bootstrap over tasks (20 000 resamples, seed
   20261112), one-sided 95 % bounds (5th and 95th percentiles). Margin 10 pp.
-- H2: R = exp(meanₜ log(cₜ,termorcharness / cₜ,natif)), two-sided 95 % percentile bootstrap over tasks; cost per success
+- H2: R = exp(meanₜ log(cₜ,termorch / cₜ,natif)), two-sided 95 % percentile bootstrap over tasks; cost per success
   (Σ cost / Σ successes) reported alongside.
 - H3: as H1 on (on − off); incremental cost per extra success = (meanₜ cₜ,on − meanₜ cₜ,off) / Δ3; ceiling
   2 × meanₜ cₜ,off / meanₜ sₜ,off.
@@ -273,10 +273,10 @@ runs → no verdict; blocked arm → no verdict; RE_ENABLE, DELETE, EXTRACT; DEL
 
 ## Power analysis
 
-What `BENCH.md` gives about variance on Terminal-Bench: termorcharness failed 23 of 63 tasks on the first attempt
-(40/63 ≈ 0.63); on replay, termorcharness passed 4 of them and native Codex 5, so at least 9 tasks flip between attempts;
-"two attempts per task are not enough to distinguish termorcharness and Codex by rate". Model: F flaky tasks with p ≈ 0.5
-(Bernoulli variance 0.25), the others deterministic, plus a between-task variance τ² of the true termorcharness − native
+What `BENCH.md` gives about variance on Terminal-Bench: termorch failed 23 of 63 tasks on the first attempt
+(40/63 ≈ 0.63); on replay, termorch passed 4 of them and native Codex 5, so at least 9 tasks flip between attempts;
+"two attempts per task are not enough to distinguish termorch and Codex by rate". Model: F flaky tasks with p ≈ 0.5
+(Bernoulli variance 0.25), the others deterministic, plus a between-task variance τ² of the true termorch − native
 difference (unknown; scenarios). Var(dₜ) = τ² + 2·(F/63·0.25)/K; SE(Δ) = √(Var/T). Margin reachable with 80 %
 power when the true Δ is 0, one-sided α = 0.05: (1.645 + 0.842)·SE = 2.486·SE.
 
@@ -310,7 +310,7 @@ All from figures in `BENCH.md` or the repository; `decisive.py estimate` prints 
 - Codex per Harbor attempt, `xhigh`: low 0.29 $ (`BENCH.md`, calibration on `session-window-debug`, native Codex),
   high 1.35 $ (mean Codex cost of the 16-task external table in `tbench/report.py`: 21.53 $ / 16). No figure exists
   for SWE-bench tasks: the same range is used as a proxy (unverified).
-- `codex-natif` and `codex-termorcharness`, Terminal-Bench: 63 × 5 = 315 attempts each × [0.29, 1.35] = [91, 425] $ each.
+- `codex-natif` and `codex-termorch`, Terminal-Bench: 63 × 5 = 315 attempts each × [0.29, 1.35] = [91, 425] $ each.
 - Same, modification sample: 40 × 5 = 200 attempts each × [0.29, 1.35] = [58, 270] $ each.
 - H3 Codex arms (version 2), modification sample, with the `tools/bench/runtime` multipliers (low effort): context
   ×1.50 → 200 × [0.29, 1.35] × 1.50 = [87, 405] $; review ×3.18 → [184, 859] $ (that multiplier was measured
@@ -319,7 +319,7 @@ All from figures in `BENCH.md` or the repository; `decisive.py estimate` prints 
   1 030 attempts).
 - Claude arms, runnable with `ANTHROPIC_API_KEY` (billed to it for real) or `CLAUDE_CODE_OAUTH_TOKEN` (API
   equivalent, the subscription's limits are consumed): on `modif` with the `pnl`
-  proxy (`BENCH.md`, 2026-10-31_00-20-33) 200 × 0.45 = 90 $ (termorcharness), 200 × 0.83 = 166 $ (native); on
+  proxy (`BENCH.md`, 2026-10-31_00-20-33) 200 × 0.45 = 90 $ (termorch), 200 × 0.83 = 166 $ (native); on
   Terminal-Bench (630 attempts): no figure. Claude review over context, for planning only: ×3.05 →
   274.50 $ (G4, lifted in version 4); workers: the local pilot does not provide a SWE-bench cost estimate.
 - Guard: 5 × 267 s ≈ 22 min and 5 × 0.52 $ = 2.60 $ of Claude (`sandbox` reworded 2026-11-08_20-10-22 plus
@@ -327,29 +327,29 @@ All from figures in `BENCH.md` or the repository; `decisive.py estimate` prints 
 - **Wall-clock of the Harbor arms is not estimable from `BENCH.md`**: the 1/11 raw jobs, the only source of
   per-task agent time, were deleted. Formula: attempts × mean agent time / 4. For illustration only (not a measured
   figure): 10 min per attempt gives 1 430 × 10 / 4 ≈ 60 h. `run.sh` prints each job's duration; project the rest
-  after the first repetition. Each attempt is bounded by the task's own timeout and termorcharness's 8 h turn timeout
-  (`turn_timeout` of `TermorcharnessAgent.__init__`).
+  after the first repetition. Each attempt is bounded by the task's own timeout and termorch's 8 h turn timeout
+  (`turn_timeout` of `TermorchAgent.__init__`).
 
 ## Tooling gaps
 
 Status after the work of 12/11/2026, with G5 updated on 15/11/2026. The CLI worker option is off by default.
 The Harbor worktree runner is activated by the registered benchmark arms.
 
-**G3, workers from the CLI: lifted.** `termorcharness run|usecase|bench
---workers` (`parse_from`, `src/bin/termorcharness/cli.rs`) gives the coordinating task `spawn_task`, `plan_tasks`, `wait` and
-`result`. The CLI now has its own `WorkerSource`, `CliWorkers` (`src/bin/termorcharness/workers.rs`, `attach` at
+**G3, workers from the CLI: lifted.** `termorch-kernel run|usecase|bench
+--workers` (`parse_from`, `kernel/cli/src/bin/termorch-kernel/cli.rs`) gives the coordinating task `spawn_task`, `plan_tasks`, `wait` and
+`result`. The CLI now has its own `WorkerSource`, `CliWorkers` (`kernel/cli/src/bin/termorch-kernel/workers.rs`, `attach` at
 `:224`, `finish` at `:262`): each worker is a plain task of the same harness, on its own worktree and thread, run
 on the coordinator's engine only (`engines` at `:31`, so an arm never mixes providers) with the command's model,
 effort and account (a different `model`, `effort` or fast tier is refused at `:134`); its cards go through the
 command's approver (`--yes`, or one question at a time in the terminal); at the end of the command
 `Harness::stop_workers` stops the open ones and the command waits until each worker's task is closed. Wired in
-`run` (`src/bin/termorcharness/runs.rs:85-109`) and `usecase`/`bench` (`src/bin/termorcharness/usecases.rs:64-85`).
+`run` (`kernel/cli/src/bin/termorch-kernel/runs.rs:85-109`) and `usecase`/`bench` (`kernel/cli/src/bin/termorch-kernel/usecases.rs:64-85`).
 Off by default; refused with `--in-place` (no worktree, `Task::can_run_workers`,
-`crates/termorcharness-core/src/harness/task.rs:306`), without the `orchestration` feature, and for native engines
-(`check_bench_options`, `check_workers`); journaled in `task.created` as `runOptions: {"workers": true}`. The `termorcharness-bench/1` record of
-`bench` gains `workers` per run (count of `worker.spawned`, `crates/termorcharness-bench/src/usecase/report.rs:232`, so
+`kernel/core/src/harness/task.rs:306`), without the `orchestration` feature, and for native engines
+(`check_bench_options`, `check_workers`); journaled in `task.created` as `runOptions: {"workers": true}`. The `termorch-kernel-bench/1` record of
+`bench` gains `workers` per run (count of `worker.spawned`, `kernel/bench/src/usecase/report.rs:232`, so
 "offered but never used" is visible) and `meta.workers`; the workers' tokens and cost are added to the run's
-(`usecase::add_workers`, `crates/termorcharness-bench/src/usecase/runner.rs:149`). What the host does and the CLI does not:
+(`usecase::add_workers`, `kernel/bench/src/usecase/runner.rs:149`). What the host does and the CLI does not:
 a window to answer cards, resuming workers after a restart, "Appliquer au projet". The last one matters for the
 arm: **what workers change stays in their worktrees, and the checks read the coordinator's worktree**, so a
 coordinator that does not bring a worker's diff into its own gets no credit for it; this is the frozen layer as it
@@ -371,7 +371,7 @@ decision, 12/11/2026).**
   environment (`docker compose exec -e NAME=value`, `environments/docker/docker.py:1418-1420`) and redacts it in
   its own logs (`is_sensitive_env_key`); its `CLAUDE_CONFIG_DIR` is an empty `/logs/agent/sessions`. It copies no
   login file.
-- **One credential kind per campaign, by a fixed rule** (`run.sh`, the same in `termorcharness_agent.py`,
+- **One credential kind per campaign, by a fixed rule** (`run.sh`, the same in `termorch_kernel_agent.py`,
   `claude_auth_kind`): `CLAUDE_FORCE_OAUTH=1` chooses `oauth`, `CLAUDE_FORCE_OAUTH=0` chooses `api-key`; unset, the
   only credential exported decides; both exported without the switch are **refused** (never a silent pick); the
   chosen one missing, an OAuth token in `ANTHROPIC_API_KEY` or anything but a `sk-ant-oat…` token in
@@ -381,7 +381,7 @@ decision, 12/11/2026).**
   passes it as `CLAUDE_AUTH` to both runners, which drop the other credential from Harbor's environment
   (`temoin-claude.sh` exports `CLAUDE_FORCE_OAUTH=1` for `oauth`, `wave.sh` passes `--ak claude_auth=`), so both
   arms run on the same identity.
-- termorcharness arm, same documented path: `tbench/termorcharness_agent.py --ak engine=claude` installs Claude Code with the very
+- termorch arm, same documented path: `tbench/termorch_kernel_agent.py --ak engine=claude` installs Claude Code with the very
   command of Harbor's agent (`claude_install_command`) at `claude_version` and fails if
   another version got installed; uploads no Codex binary and no login; reads the chosen credential with Harbor's
   own resolution (`_get_env`): `ANTHROPIC_API_KEY` (or the kwarg `api_key_env`'s variable; `api_key_env`) or
@@ -390,36 +390,36 @@ decision, 12/11/2026).**
   command line (Harbor turns `env` into `docker compose exec -e` arguments); scrubs every Claude
   credential of the operator's environment, used or not (`claude_secrets`), same length,
   from every file of `/logs/agent`, the journal included, before reading the journal (`scrub`); records the kind in the trial's metadata (`claudeAuth`). In the container,
-  `termorcharness --claude-api-key-file` or `--claude-oauth-token-file` (bench binary only) reads the value once and
+  `termorch --claude-api-key-file` or `--claude-oauth-token-file` (bench binary only) reads the value once and
   **deletes the file** before any kernel starts (a container-mode kernel inherits the harness's environment and
   runs as its user, the `sandbox::unwrapped()` branch of `launch` in
-  `crates/termorcharness-kernel/src/spawn.rs`, so a cell could otherwise read it; the confined read-only kernel of an
+  `kernel/python/src/spawn.rs`, so a cell could otherwise read it; the confined read-only kernel of an
   auxiliary session started later also drops every `ANTHROPIC*`/`CLAUDE*` variable itself, tested by
-  `runtime::in_the_bench_container_the_reviewer_kernel_never_sees_a_claude_credential`), masks it in the task (`mask_api_key`, `src/bin/termorcharness/engines.rs`), and
+  `runtime::in_the_bench_container_the_reviewer_kernel_never_sees_a_claude_credential`), masks it in the task (`mask_api_key`, `kernel/cli/src/bin/termorch-kernel/engines.rs`), and
   hands it to Claude Code under the same name through `ClaudeConfig::secret_env`, set last after every inherited
-  `CLAUDE*`/`ANTHROPIC*` is removed (`ClaudeConfig::base_command`, `crates/termorcharness-engine-claude/src/lib.rs`). Cost comes from termorcharness's
+  `CLAUDE*`/`ANTHROPIC*` is removed (`ClaudeConfig::base_command`, `kernel/engine-claude/src/lib.rs`). Cost comes from termorch's
   `budget.usage`.
 - **The product rule is unchanged outside the bench binary.** The OAuth path exists only under the Cargo feature
-  `tbench` (root `tbench = ["termorcharness-sandbox/container", "termorcharness-engine-claude/tbench"]`): `OAUTH_TOKEN_ENV` and the
+  `tbench` (root `tbench = ["termorch-kernel-sandbox/container", "termorch-kernel-engine-claude/tbench"]`): `OAUTH_TOKEN_ENV` and the
   allowed list that contains it are `#[cfg(feature = "tbench")]` (`OAUTH_TOKEN_ENV`, `CREDENTIAL_ENV` in `lib.rs`); a default build allows
   `ANTHROPIC_API_KEY` only, refuses `--claude-oauth-token-file` before reading the file, and its tests prove it
   (`the_default_build_never_hands_claude_code_an_oauth_token`, `the_default_cli_never_takes_a_bench_secret_file`).
-- What Claude Code needs with only a token in a fresh container: nothing else that termorcharness does not already do.
+- What Claude Code needs with only a token in a fresh container: nothing else that termorch does not already do.
   `claude -p` in stream-json skips the workspace trust dialog and onboarding (non-interactive), the isolated
   `CLAUDE_CONFIG_DIR` may be empty (Harbor's reference arm runs on an empty one too), and `--bare` is never passed
   (it disables subscription authentication, `docs/agents/claude-runtime-context.md`). `ClaudeEngine::connect`
   refuses to start unless `claude auth status --json` reports `loggedIn`
-  (`crates/termorcharness-engine-claude/src/engine/mod.rs:116`); read in the bundle of Claude Code 2.1.322 (macOS binary,
+  (`kernel/engine-claude/src/engine/mod.rs:116`); read in the bundle of Claude Code 2.1.322 (macOS binary,
   not run): `auth status` counts `CLAUDE_CODE_OAUTH_TOKEN` as a token source, `loggedIn` true, `authMethod`
   `oauth_token`. Only a real container run can confirm it on Linux.
-- Can `claude@termorcharness` start in `container` mode? By reading, yes: `engine.sandbox` is off whenever the backend is
-  unwrapped (`crates/termorcharness-core/src/engine.rs:29-31`), so the CLI-account and OpenCode refusals of
+- Can `claude@termorch` start in `container` mode? By reading, yes: `engine.sandbox` is off whenever the backend is
+  unwrapped (`kernel/core/src/engine.rs:29-31`), so the CLI-account and OpenCode refusals of
   `docs/agents/linux.md` (they apply under `engine.sandbox` with Landlock) do not apply; the default isolated
-  account is used, not `cli`; termorcharness mode runs `--permission-mode default`, so root is no obstacle. Unverified:
+  account is used, not `cli`; termorch mode runs `--permission-mode default`, so root is no obstacle. Unverified:
   the whole path on Linux under Harbor, with either credential.
 - **Limits of the exception**, the same for the reference arm: the value is on the host's `docker compose exec`
   command line for each exec, and in the initial environment block of the container's top shell and of
-  termorcharness (`/proc/<pid>/environ`), which a cell running as the same user, or as root, can still read on
+  termorch (`/proc/<pid>/environ`), which a cell running as the same user, or as root, can still read on
   purpose; the removal guards against a kernel that inherits it (`os.environ`, `env`), not against a deliberate
   read. Using a subscription token in third-party tooling is the operator's own account and responsibility
   (`BENCH.md`, "Benchmark-specific exceptions"; [`docs/agents/claude-runtime-context.md`](../../../docs/agents/claude-runtime-context.md)).
@@ -435,18 +435,18 @@ lecture seule : <why>`), before its engine or kernel starts. The main task kerne
   seccomp profile refuses (`unshare(CLONE_NEWUSER)`: `EPERM`, measured), whereas Landlock needs no privilege once
   `no_new_privs` is set and that profile lets its syscalls through (measured: ABI 10 in a default-profile
   container, OrbStack, Linux 7.2).
-- How: `termorcharness-sandbox`'s launcher gains a mode without namespaces (`--landlock-only`,
-  `crates/termorcharness-sandbox/src/linux/landlock_only.rs`; since 02/12/2026 also the product's fallback where user
+- How: `termorch-kernel-sandbox`'s launcher gains a mode without namespaces (`--landlock-only`,
+  `kernel/sandbox/src/linux/landlock_only.rs`; since 02/12/2026 also the product's fallback where user
   namespaces are refused, `docs/agents/linux.md`), reached through
-  `termorcharness_sandbox::container_read_only_command` from `termorcharness-kernel` when the kernel's config says
+  `termorch_kernel_sandbox::container_read_only_command` from `termorch-kernel-python` when the kernel's config says
   `confined_in_container` (set by `runtime/auxiliary.rs` only) and the backend is `container`. Same plan and same
   Landlock rules as the product (`linux/rules.rs`, every right of ABI 6 required), the same read-only profile as
-  the product's Plan kernel (`termorcharness-kernel/src/spawn.rs`: the scratch directory writable; the task directory,
+  the product's Plan kernel (`termorch-kernel-python/src/spawn.rs`: the scratch directory writable; the task directory,
   the kernel script, the Python prefix and the toolchains readable; the default denied roots `/root`, `/home`,
   `/tmp`, `$HOME`… unreadable; no network), `HOME` and `TMPDIR` in the scratch directory, the engines' variables
   removed, the image's `PATH` kept. A probe of the whole confinement runs once per process.
 - What it prevents, tested in Docker's default profile as root and as uid 1000
-  (`crates/termorcharness-sandbox/tests/landlock_only.rs`, `tests/end_to_end/runtime.rs`): creating, writing, appending,
+  (`kernel/sandbox/tests/landlock_only.rs`, `kernel/cli/tests/end_to_end/runtime.rs`): creating, writing, appending,
   truncating, deleting, renaming or linking any file of the task directory or its git directory, by relative or
   absolute path, through a symbolic link made in the scratch directory, by a hard link (`EXDEV`), with a
   descriptor opened for reading, and from child and grandchild processes (Landlock is inherited); renaming or
@@ -466,7 +466,7 @@ lecture seule : <why>`), before its engine or kernel starts. The main task kerne
   a read-only kernel); the reviewer shares the container's PID space (it sees the other processes in `/proc`
   but can neither signal, trace nor read them); a descendant left behind is killed with the kernel's process
   group, not by a PID namespace; `chmod` and friends are refused in the scratch directory too (`shutil.copy2`
-  into the scratch fails; `shutil.copyfile` works). termorcharness's data directory (`/installed-agent/termorcharness`: journal;
+  into the scratch fails; `shutil.copyfile` works). termorch's data directory (`/installed-agent/termorch`: journal;
   no Codex `auth.json`, and the secret file is deleted before any kernel starts) is outside the default denied roots and readable by the reviewer, as by the main kernel;
   with no network and no socket it cannot send it anywhere but its own report. The reviewer's **engine** process
   runs unwrapped like the main engine (native tools are refused to a reviewer, `auxiliary.rs`).
@@ -484,10 +484,10 @@ lecture seule : <why>`), before its engine or kernel starts. The main task kerne
 
 **G4, the Claude review and context arms: lifted (tooling 18/11/2026, protocol version 4 on 21/11/2026), never run in
 the campaign.** `claude.sdk=on` needs the
-Claude Agent SDK bridge (`termorcharness-claude-sdk`, found through `TERMORCHARNESS_CLAUDE_SDK`, `<data>/runtime/claude-sdk` or next to
-the harness binary, `crates/termorcharness-engine-claude/src/sdk.rs`). With `--ak flags=…,claude.sdk=on`, `termorcharness_agent.py`
-installs it next to termorcharness in the task container, built for the image's libc
-(`termorcharness-claude-sdk-x86_64-unknown-linux-<gnu|musl>` in `bin_dir`, chosen by the loader the image has) with the
+Claude Agent SDK bridge (`termorch-kernel-claude-sdk`, found through `TERMORCH_KERNEL_CLAUDE_SDK`, `<data>/runtime/claude-sdk` or next to
+the harness binary, `kernel/engine-claude/src/sdk.rs`). With `--ak flags=…,claude.sdk=on`, `termorch_kernel_agent.py`
+installs it next to termorch in the task container, built for the image's libc
+(`termorch-kernel-claude-sdk-x86_64-unknown-linux-<gnu|musl>` in `bin_dir`, chosen by the loader the image has) with the
 `bridge.json` its build wrote (kept beside it as `<bridge name>.bridge.json`, refused unless it gives that binary's
 sha256 and says the harness's `PROTOCOL_VERSION`; without it the harness passes the bridge over), and records
 `claudeTransport` (`sdk-gnu`, `sdk-musl` or `cli`). A Claude review arm without `claude.sdk=on` is still refused at
@@ -522,12 +522,12 @@ Other findings while preparing (no change made):
   guarantee (see "Engine versions"); its contract suite passed against it on 12/11/2026 (no validation recorded).
 - Harbor is not installed (`tbench/clean.sh` uninstalls it), and the Linux binaries and `poc-testing-tmp/` are
   absent: rebuild with `CARGO_TARGET_DIR=target/linux cargo zigbuild --release --target x86_64-unknown-linux-musl
-  --features tbench` and the Codex release binaries (`termorcharness_agent.py` docstring).
+  --features tbench` and the Codex release binaries (`termorch_kernel_agent.py` docstring).
 - `BENCH.md` says `wave.sh` runs under `caffeinate`; the script does not. `run.sh` wraps both scripts with
   `caffeinate -i -s` when it exists.
 - `bench`'s default `--bench-dir` points outside this repository (`Options::bench_dir`, `cli.rs`); `run.sh` always passes one.
-- Only the ChatGPT access token and account id of `~/.codex/auth.json` reach the termorcharness containers, in the
-  trial's secret file (`codex_login` and `_upload_secret` in `tbench/termorcharness_agent.py`, bench-only exception);
+- Only the ChatGPT access token and account id of `~/.codex/auth.json` reach the termorch containers, in the
+  trial's secret file (`codex_login` and `_upload_secret` in `tbench/termorch_kernel_agent.py`, bench-only exception);
   the refresh token and the file stay on the operator's machine. Nothing renews the token: a trial whose token expired
   before its run ended is marked `credentialExpired` in its metadata, and `collect` counts it invalid ("credential
   expired during the trial"), whatever the verifier's reward. Run `codex` once on the operator's machine before a
@@ -535,7 +535,7 @@ Other findings while preparing (no change made):
   `CODEX_AUTH_JSON_PATH` by `tbench/temoin.sh`: this exception does not cover it.
 
 **G6, Claude workers: blocked.** The H3 workers contrast compares matched worktree arms (G5), and only the Codex
-wave runner has the worktree transfer. `claude-termorcharness-workers` runs through `usecase` without one, so it stays blocked
+wave runner has the worktree transfer. `claude-termorch-workers` runs through `usecase` without one, so it stays blocked
 and its contrast gives `NO_VERDICT` until a Claude worktree runner exists.
 
 ## Threats to validity
@@ -554,12 +554,12 @@ equivalence of model settings or platforms; those remain campaign evidence.
 - **Provider drift**: models, classifiers and server caches change between days (`BENCH.md`: the `cyber`
   classifier varied between campaigns). Mitigation: rotation per repetition, one campaign, models pinned by name;
   not eliminable.
-- **Cache asymmetry**: native Codex starts from a prefix cached for all its users, termorcharness from zero (`BENCH.md`,
+- **Cache asymmetry**: native Codex starts from a prefix cached for all its users, termorch from zero (`BENCH.md`,
   "ChatGPT-side cache"). It is part of what H2 measures, not a bias to remove; it depends on provider state.
 - **Machine load and emulation**: amd64 images are emulated on a Mac; time is descriptive only, and the same
   concurrency is imposed on every arm. A Linux host (as on 1/11) is preferred; the host is part of the fingerprint.
 - **Verifier noise** on both arms (the reason to consider a re-graded 4.1).
-- **Different agent plumbing**: Harbor's `codex` agent and `termorcharness_agent.py` install different tools (termorcharness adds
+- **Different agent plumbing**: Harbor's `codex` agent and `termorch_kernel_agent.py` install different tools (termorch adds
   `ripgrep` as Harbor does for Codex) and give different instructions; that is the harness under test.
 - **Contamination**: SWE-bench Verified is public and probably seen in training; it affects both arms of a
   provider alike, but inflates absolute rates.
@@ -568,7 +568,7 @@ equivalence of model settings or platforms; those remain campaign evidence.
 - **Cost semantics**: native token fields are taken from Harbor's agent (unverified internals); the reported
   LiteLLM cost is preferred for that reason.
 - **One model and one effort per provider**: conclusions do not transfer to other models or efforts.
-- **Container sandbox**: Harbor runs measure the harness and kernel, not termorcharness's sandbox (`BENCH.md`,
+- **Container sandbox**: Harbor runs measure the harness and kernel, not termorch's sandbox (`BENCH.md`,
   benchmark-specific exceptions); the guard covers isolation on macOS.
 
 ## Commands
@@ -579,16 +579,16 @@ Nothing below has been run with a model; only `--dry-run` and the tests ran whil
 # Read-only: checks, plan, every command, estimate, blockers (exit 3 protocol or version, 4 missing prerequisite)
 tools/bench/decisive/run.sh --dry-run
 python3 -I -B tools/bench/decisive/test_decisive.py
-python3.12 -I -B tbench/test_termorcharness_agent.py
+python3.12 -I -B tbench/test_termorch_kernel_agent.py
 
 # Build the Linux binary and download the datasets at the versions in protocol.json
-cargo build --release --locked --bin termorcharness
+cargo build --release --locked --bin termorch
 CARGO_TARGET_DIR=target/linux cargo zigbuild --release --target x86_64-unknown-linux-musl --features tbench
 
 # Claude arms (optional), ONE of the two, in the launcher's shell only, the same for every invocation of a campaign:
 # (a) the operator's Anthropic API key, billed per token
 export ANTHROPIC_API_KEY=…
-# (b) the operator's Claude subscription: he runs `claude setup-token` HIMSELF (termorcharness never runs it nor stores the
+# (b) the operator's Claude subscription: he runs `claude setup-token` HIMSELF (termorch never runs it nor stores the
 #     token), then exports what it prints; costs are reported as API equivalents. Both exported: add
 #     CLAUDE_FORCE_OAUTH=1 (subscription) or CLAUDE_FORCE_OAUTH=0 (key), otherwise the launcher refuses.
 export CLAUDE_CODE_OAUTH_TOKEN=…
@@ -599,9 +599,9 @@ TB_TASKS=… MODIF_TASKS=… MODIF_METADATA=… tools/bench/decisive/run.sh --ph
 
 # The campaign: guard on macOS, then the Harbor phases (same commit, same programs; resumable with --campaign)
 tools/bench/decisive/run.sh --phase guard
-TB_TASKS=… tools/bench/decisive/run.sh --phase tbench --campaign ~/termorcharness-decisive/<stamp>
-MODIF_TASKS=… MODIF_METADATA=… tools/bench/decisive/run.sh --phase modif --campaign ~/termorcharness-decisive/<stamp>
-tools/bench/decisive/run.sh --phase analyze --campaign ~/termorcharness-decisive/<stamp>
+TB_TASKS=… tools/bench/decisive/run.sh --phase tbench --campaign ~/termorch-decisive/<stamp>
+MODIF_TASKS=… MODIF_METADATA=… tools/bench/decisive/run.sh --phase modif --campaign ~/termorch-decisive/<stamp>
+tools/bench/decisive/run.sh --phase analyze --campaign ~/termorch-decisive/<stamp>
 ```
 
 The Harbor jobs the launcher starts, per (corpus, arm, repetition), as `--dry-run` prints them (`<v>` from
@@ -617,7 +617,7 @@ env DATASET=… TASK_PREFIX=… JOBS=<campaign>/jobs K=1 N=4 FLAGS=search.grep,r
 env DATASET=… TASK_PREFIX=… JOBS=<campaign>/jobs K=1 N=4 FLAGS=search.grep,runtime.context=on,runtime.verify=on REVIEW=always BIN=$TB_BIN_DIR tbench/wave.sh <job>
 ```
 
-A campaign lives in `${DECISIVE_HOME:-~/termorcharness-decisive}/<stamp>/`: `campaign.lock` (protocol, scripts, commit,
+A campaign lives in `${DECISIVE_HOME:-~/termorch-decisive}/<stamp>/`: `campaign.lock` (protocol, scripts, commit,
 working-tree digest), `versions.json` (engine programs found at the start), `state/*.lock` (binaries and host per
 phase group), `state/jobs.tsv` (every job start, end, continuation), `tasks/` (the lists and their order), `jobs/`
 (Harbor), `guard/` (bench tables), `logs/`, `analysis.md|json`. Rerun with
@@ -639,7 +639,7 @@ verdict and the versions of `versions.json`.
 | `test_decisive.py`, `fixtures/synthetic.json` | tests of the rules on a synthetic campaign |
 | `../../../tbench/wave.sh`, `../../../tbench/temoin.sh` | take `DATASET`, `TASK_PREFIX`, `TASKS`, `JOBS` from the environment, `wave.sh` also `ENGINE=claude` with `CLAUDE_*`, `temoin.sh` `CODEX_VERSION`; defaults unchanged |
 | `../../../tbench/temoin-claude.sh` | native Claude Code through Harbor's `claude-code` agent (G1) |
-| `../../../tbench/termorcharness_agent.py`, `../../../tbench/test_termorcharness_agent.py` | the termorcharness Harbor agent (Codex, or Claude with `--ak engine=claude`) and its tests without Harbor (Python 3.12) |
+| `../../../tbench/termorch_kernel_agent.py`, `../../../tbench/test_termorch_kernel_agent.py` | the termorch Harbor agent (Codex, or Claude with `--ak engine=claude`) and its tests without Harbor (Python 3.12) |
 
 ## Unverified
 
@@ -649,11 +649,11 @@ verdict and the versions of `versions.json`.
   `run --in-place` with `runtime.verify=on` and `runtime.context=on` behaves under Harbor as in the scripted
   tests, and the review arm's real cost, are unverified.
 - A Terminal-Bench 4.1 with re-graded verifiers.
-- `swe-bench/swe-bench-verified` working with `termorcharness_agent.py` and Harbor's `codex` agent; its pinned version; the
+- `swe-bench/swe-bench-verified` working with `termorch_kernel_agent.py` and Harbor's `codex` agent; its pinned version; the
   mapping of SWE-bench `instance_id` to Harbor task names; the number of eligible instances.
 - Harbor 0.25.0's `--version` output and how it handles a reused `--job-name` (`run.sh` never reuses one). Its
   `claude-code` agent was read in the 0.25.0 wheel, never run; `--ae` reaching the Claude process is read, not run.
-- Everything Claude on Harbor (G1): the install in task images, `claude@termorcharness` starting in container mode with an
+- Everything Claude on Harbor (G1): the install in task images, `claude@termorch` starting in container mode with an
   API key only or an OAuth token only (`claude auth status` reporting `loggedIn` on Linux, the token's first turn in
   `-p` stream-json with an empty config directory, no onboarding or trust prompt), Harbor's `CLAUDE_FORCE_OAUTH`
   reaching the native arm as read, the cost fields of Harbor's `claude-code` agent with either credential, the
@@ -664,6 +664,6 @@ verdict and the versions of `versions.json`.
 - That `n_input_tokens` includes cached tokens for Harbor's `codex` agent.
 - Codex cost per attempt on SWE-bench tasks, Claude cost on any external task, and any per-task wall-clock.
 - `--codex-home ~/.codex` for `codex@natif` in the guard (taken from `tools/bench/scripts/runtime.ts:24`, which ran only
-  `codex@termorcharness`).
+  `codex@termorch`).
 - The resume and continuation paths of `run.sh` were checked by reading and by `bash -n`, not by a run against a
   fake Harbor.

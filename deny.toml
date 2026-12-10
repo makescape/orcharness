@@ -1,4 +1,4 @@
-# cargo-deny configuration for the Termorcharness workspace.
+# cargo-deny configuration for the Termorch workspace.
 # Run locally: `cargo deny check advisories bans sources`.
 
 [graph]
@@ -13,7 +13,7 @@ yanked = "deny"
 # and the date it was reviewed. Remove the entry as soon as a fixed release lands.
 ignore = [
   # chrono is declared unmaintained; no vulnerability is reported and no release fixes it.
-  # Only termorcharness-host uses it (schedules, Windows account dates). Replacing it with jiff
+  # Only termorch-kernel-host uses it (schedules, Windows account dates). Replacing it with jiff
   # or time is its own change. Reviewed 2026-11-28; revisit on any chrono advisory or by 2027-02-28.
   { id = "RUSTSEC-2026-0543", reason = "unmaintained notice, not a vulnerability; migration off chrono not done yet (reviewed 2026-11-28)" },
 ]

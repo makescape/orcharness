@@ -1,9 +1,9 @@
 {
-  "name": "@termorcharness/harness-client",
+  "name": "@termorch/harness-client",
   "private": true,
   "license": "Apache-2.0",
   "version": "0.1.0",
-  "description": "TypeScript of the contract between a client and the termorcharness, generated from harness/host/termorcharness-rpc.",
+  "description": "TypeScript of the contract between a client and the termorch, generated from harness/rpc.",
   "type": "module",
   "exports": {
     ".": "./index.ts"

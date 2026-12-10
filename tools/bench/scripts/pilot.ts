@@ -1,7 +1,7 @@
-// Pilot bench: Claude Code and Codex, each native and driven by termorcharness, against Pi on a ChatGPT subscription,
+// Pilot bench: Claude Code and Codex, each native and driven by termorch, against Pi on a ChatGPT subscription,
 // on the five cases of tools/bench/pilot (parity matrix section 4). The four Claude and Codex arms are
-// `termorcharness bench` runs, as the ladder plays them; the Pi arm is driven here over `pi --mode rpc`, confined by
-// termorcharness's sandbox launcher. Protocol and reading: tools/bench/pilot/README.md.
+// `termorch-kernel bench` runs, as the ladder plays them; the Pi arm is driven here over `pi --mode rpc`, confined by
+// termorch's sandbox launcher. Protocol and reading: tools/bench/pilot/README.md.
 //
 //   bun tools/bench/scripts/pilot.ts                          readiness of every arm and estimate, no model call
 //   bun tools/bench/scripts/pilot.ts --run [--arms a,b] [--data <dir>] [--name <results name>]
@@ -28,13 +28,13 @@ import { appendLedger, beginResume, book, createLedger, lockCampaign, rebuildLos
 
 const root = resolve(import.meta.dir, '../../..')
 const pilot = join(root, 'tools/bench/pilot')
-const binary = join(root, 'target/debug/termorcharness')
-const launcher = join(root, 'target/debug/termorcharness-sandbox-launch')
-const sdk = join(root, 'claude-sdk/dist/termorcharness-claude-sdk')
-const pricesFile = join(root, 'crates/termorcharness-core/src/harness/budget/prices.rs')
+const binary = join(root, 'target/debug/termorch-kernel')
+const launcher = join(root, 'target/debug/termorch-kernel-sandbox-launch')
+const sdk = join(root, 'kernel/claude-sdk/dist/termorch-kernel-claude-sdk')
+const pricesFile = join(root, 'kernel/core/src/harness/budget/prices.rs')
 const home = homedir()
 // The user's folders, unreadable by every confined process but for what its profile grants: as
-// `default_denied_roots` (termorcharness-sandbox) denies them to the kernel and the engines.
+// `default_denied_roots` (termorch-kernel-sandbox) denies them to the kernel and the engines.
 const denied = deniedRoots(home)
 const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes)
 const digest = (data: Uint8Array | string) => createHash('sha256').update(data).digest('hex')
@@ -59,8 +59,8 @@ if (dryRun && (runArg || argv.includes('--resume'))) throw new Error('--dry-run 
 const resume = option('--resume')
 const enginesChecked = argv.includes('--engines-checked')
 if (enginesChecked && !resume) throw new Error('--engines-checked goes with --resume <folder>.')
-/** Where each dry run makes its own fresh folder (`mkdtemp`): `~/.cache/termorcharness-pilot-dry-XXXXXX`. */
-const DRY_PREFIX = join(home, '.cache', 'termorcharness-pilot-dry-')
+/** Where each dry run makes its own fresh folder (`mkdtemp`): `~/.cache/termorch-pilot-dry-XXXXXX`. */
+const DRY_PREFIX = join(home, '.cache', 'termorch-pilot-dry-')
 // A campaign never lives in a dry run's folder: refused before anything is written there.
 for (const target of [resume, runArg ? option('--data') : undefined]) {
   const inCache = target ? relative(realTarget(dirname(DRY_PREFIX)), realTarget(target)) : '..'
@@ -87,7 +87,7 @@ function pinnedPath(): string {
   const dirs = ['node', 'python3', 'claude', 'codex', 'git', 'pi'].flatMap((name) => { const found = Bun.which(name); return found ? [dirname(found), dirname(realpathSync(found))] : [] })
   return [...new Set([...dirs, '/usr/local/bin', '/usr/bin', '/bin'])].join(':')
 }
-const benchEnv = (extra: Record<string, string> = {}) => allowedEnv(process.env, { PATH: pinnedPath(), TERMORCHARNESS_NO_LOGIN_SHELL: '1', ...extra })
+const benchEnv = (extra: Record<string, string> = {}) => allowedEnv(process.env, { PATH: pinnedPath(), TERMORCH_KERNEL_NO_LOGIN_SHELL: '1', ...extra })
 /** The vault's key, piped on standard input, and the oracles, references and wrong answers of every case it opens:
  * in this process's memory only. */
 let vault: { key: Buffer; files: Map<string, Buffer> } | null = null
@@ -142,14 +142,14 @@ type Setup = {
 }
 
 type Campaign = {
-  format: 'termorcharness-pilot/3'; dryRun: boolean; protocol: PilotProtocol; programs: Programs & { pi?: string | null }
+  format: 'termorch-pilot/3'; dryRun: boolean; protocol: PilotProtocol; programs: Programs & { pi?: string | null }
   hashes: Record<string, string>; readiness: Record<string, string>; started: string; finished: string | null
   spentUsd: number; stop: string | null; stoppedProviders: Record<string, string>; results: PilotResult[]; notes: string[]
   inFlight: { id: string; dir: string } | null
 }
 
 const protocol: PilotProtocol = JSON.parse(await readFile(join(pilot, 'protocol.json'), 'utf8'))
-if (protocol.format !== 'termorcharness-pilot-protocol/1') throw new Error(`Unknown protocol format ${protocol.format}`)
+if (protocol.format !== 'termorch-pilot-protocol/1') throw new Error(`Unknown protocol format ${protocol.format}`)
 const prices = parsePrices(await readFile(pricesFile, 'utf8'))
 for (const model of [protocol.claude.model, protocol.openai.model]) if (!prices.has(model)) throw new Error(`${model} is not in ${pricesFile}`)
 const caseSource = (name: string) => join(pilot, 'cases', protocol.sharedRepo[name] ?? name)
@@ -224,7 +224,7 @@ async function readiness(setup: Setup, found: Programs, data: string | null, pla
     return probe(cmd, { cwd: data ?? tmpdir(), env: { ...env, ...extra } })
   }
   const common: string[] = []
-  for (const program of [binary, launcher]) if (!existsSync(program)) common.push(`${program} absent: cargo build --bin termorcharness && cargo build -p termorcharness-sandbox --bin termorcharness-sandbox-launch`)
+  for (const program of [binary, launcher]) if (!existsSync(program)) common.push(`${program} absent: cargo build --bin termorch-kernel && cargo build -p termorch-kernel-sandbox --bin termorch-kernel-sandbox-launch`)
   // The vault is opened only under a locked campaign: a preparation without one decrypts nothing.
   if (data) {
     try { hidden() } catch (error) { common.push(`the pilot's oracles cannot be unsealed: ${(error as Error).message}`) }
@@ -234,7 +234,7 @@ async function readiness(setup: Setup, found: Programs, data: string | null, pla
   const claude: string[] = []
   if (!plays('claude')) claude.push('not probed: the campaign plays no Claude arm')
   else if (!found.claude.path) claude.push('Claude Code not found: install the official Claude Code')
-  else if (found.claude.status === 'refused') claude.push(`Claude Code ${found.claude.version} refused by termorcharness's manifest`)
+  else if (found.claude.status === 'refused') claude.push(`Claude Code ${found.claude.version} refused by termorch's manifest`)
   else {
     // Claude Code's own login, read in its own configuration as the harness reads it on the host. In a dry run the
     // probe is a fake on its fake home, run with a scratch HOME: nothing of the user's profile loads.
@@ -246,7 +246,7 @@ async function readiness(setup: Setup, found: Programs, data: string | null, pla
   const codex: string[] = []
   if (!plays('codex')) codex.push('not probed: the campaign plays no Codex arm')
   else if (!found.codex.path) codex.push('Codex not found: install the official Codex CLI')
-  else if (found.codex.status === 'refused') codex.push(`Codex ${found.codex.version} refused by termorcharness's manifest`)
+  else if (found.codex.status === 'refused') codex.push(`Codex ${found.codex.version} refused by termorch's manifest`)
   else {
     const quota = codexAccountQuota(setup, env, data ?? tmpdir())
     if ('problem' in quota) codex.push(setup.homes ? `the dry run's fake Codex account: ${quota.problem}` : `the Codex CLI's own login: ${quota.problem}; sign in with: codex login`)
@@ -279,7 +279,7 @@ async function readiness(setup: Setup, found: Programs, data: string | null, pla
   for (const arm of protocol.arms) {
     const missing = [...common, ...(arm.provider === 'claude' ? claude : arm.provider === 'codex' ? codex : pi)]
     if (arm.kind === 'bench' && setup.flags(arm).includes('claude.sdk=on') && !existsSync(sdk)) {
-      missing.push(`the Claude Agent SDK bridge is not built (${sdk}): bun --cwd claude-sdk run build`)
+      missing.push(`the Claude Agent SDK bridge is not built (${sdk}): bun --cwd kernel/claude-sdk run build`)
     }
     out[arm.id] = { ready: !missing.length, missing }
   }
@@ -287,7 +287,7 @@ async function readiness(setup: Setup, found: Programs, data: string | null, pla
 }
 
 /** Cost estimate of a whole campaign, from the per-run cost of the reference campaigns (2026-11-26, Opus 5.5 and
- * gpt-6.2-sol medium, native and termorcharness). Informative only: the cap holds on worst cases. */
+ * gpt-6.2-sol medium, native and termorch). Informative only: the cap holds on worst cases. */
 async function estimate(): Promise<string> {
   const per: Record<string, number[]> = {}
   const opus = JSON.parse(await readFile(join(root, 'tools/bench/native-comparison/results/2026-11-26-opus-medium-v5-final.json'), 'utf8'))
@@ -296,7 +296,7 @@ async function estimate(): Promise<string> {
     if (run?.costUsd != null) (per[r.arm === 'native' ? 'claude-native' : 'claude-harness'] ??= []).push(run.costUsd)
   }
   const codex = await readFile(join(root, 'tools/bench/native-comparison/results/2026-11-26-codex-sol-medium-final.md'), 'utf8')
-  const record = JSON.parse(codex.match(/```json termorcharness-bench\s*([\s\S]*?)```/)![1]!)
+  const record = JSON.parse(codex.match(/```json (?:termorcharness|termorch-kernel)-bench\s*([\s\S]*?)```/)![1]!)
   for (const run of record.runs) if (run.costUsd != null) (per[run.engine === 'codex@natif' ? 'codex-native' : 'codex-harness'] ??= []).push(run.costUsd)
   // Pi plays the same model as the Codex arms: until it has runs of its own, the native Codex mean stands for it.
   per.pi = per['codex-native'] ?? []
@@ -315,7 +315,7 @@ async function estimate(): Promise<string> {
 
 function benchCommand(setup: Setup, arm: BenchArm, name: string, cases: string, dir: string): string[] {
   const claude = arm.provider === 'claude'
-  // `--yes` gives claude@termorcharness a 5-minute cache (`claude_cache_ttl`); claude@natif keeps Claude Code's own.
+  // `--yes` gives claude@termorch a 5-minute cache (`claude_cache_ttl`); claude@natif keeps Claude Code's own.
   const account = homeFlags(setup.dryRun, setup.homes, claude ? 'claude' : 'codex')
   return [binary, 'bench', name, '--cases', cases, '--engines', arm.engine, '--data', dir, '--bench-dir', join(dir, 'reports'),
     '--yes', claude ? '--claude-model' : '--model', claude ? protocol.claude.model : protocol.openai.model,
@@ -337,8 +337,8 @@ async function playBench(setup: Setup, campaign: Campaign, arm: BenchArm, name: 
   const command = benchCommand(setup, arm, name, cases, dir)
   await writeFile(join(dir, 'command.json'), JSON.stringify(command), { mode: 0o600 })
   const pinned: Record<string, string> = arm.provider === 'claude'
-    ? { TERMORCHARNESS_CLAUDE: campaign.programs.claude.path!, ...(existsSync(sdk) ? { TERMORCHARNESS_CLAUDE_SDK: sdk } : {}) }
-    : { TERMORCHARNESS_CODEX: campaign.programs.codex.path! }
+    ? { TERMORCH_KERNEL_CLAUDE: campaign.programs.claude.path!, ...(existsSync(sdk) ? { TERMORCH_KERNEL_CLAUDE_SDK: sdk } : {}) }
+    : { TERMORCH_KERNEL_CODEX: campaign.programs.codex.path! }
   if (setup.dryRun && !Object.values(pinned).every((path) => path === sdk || path.startsWith(dirname(dirname(setup.homes!.claude))))) {
     throw new Error(`Dry run about to start a real engine: ${JSON.stringify(pinned)}`)
   }
@@ -368,7 +368,7 @@ async function playBench(setup: Setup, campaign: Campaign, arm: BenchArm, name: 
   await writeFile(join(dir, 'audit.json'), audit.stdout, { mode: 0o600 })
   const reports = await readdir(join(dir, 'reports')).catch(() => [])
   const markdown = reports.length === 1 ? await readFile(join(dir, 'reports', reports[0]!), 'utf8') : ''
-  const block = markdown.match(/```json termorcharness-bench\s*([\s\S]*?)```/)?.[1]
+  const block = markdown.match(/```json (?:termorcharness|termorch-kernel)-bench\s*([\s\S]*?)```/)?.[1]
   const record: BenchRecord | null = block ? JSON.parse(block) : null
   const run = benchRun(record)
   const events = journalEvents(dir)
@@ -391,7 +391,7 @@ async function playBench(setup: Setup, campaign: Campaign, arm: BenchArm, name: 
   return { ...verdict, run, worktree, trace }
 }
 
-/** One Pi process in RPC mode, confined by termorcharness's launcher, its events kept in order and appended to a log.
+/** One Pi process in RPC mode, confined by termorch's launcher, its events kept in order and appended to a log.
  * It leads a session of its own (`setsid`), recorded in the run's folder and killed whole. */
 class PiProcess {
   private child: ReturnType<typeof Bun.spawn>
@@ -664,7 +664,7 @@ async function start(setup: Setup, data: string, arms: PilotArm[], ready: Record
     hashes[file] = digest(await readFile(file))
   }
   for (const name of protocol.cases) hashes[join(pilot, 'cases', name, 'case.json')] = digest(await readFile(join(pilot, 'cases', name, 'case.json')))
-  const campaign: Campaign = { format: 'termorcharness-pilot/3', dryRun: setup.dryRun, protocol: { ...protocol, arms }, programs: recorded, hashes,
+  const campaign: Campaign = { format: 'termorch-pilot/3', dryRun: setup.dryRun, protocol: { ...protocol, arms }, programs: recorded, hashes,
     readiness: ready, started: new Date().toISOString(), finished: null, spentUsd: 0, stop: null, stoppedProviders: {}, results: [],
     notes: setup.notes, inFlight: null }
   createLedger(data)
@@ -777,8 +777,8 @@ async function finish(data: string, campaign: Campaign) {
 const CONDITIONS = [
   'Cache: `claude-harness` writes its cache for 5 minutes (the bench\'s `--yes`, what the application ships with no human answering); `claude-native` keeps Claude Code\'s default duration. Each write is counted at the rate of its duration.',
   'Restart: the bench arms reopen a new engine, which gets a summary of the journal (`runtime.context` off) or resumes its native session depending on the engine; Pi reopens its own session (`--continue`). The two resumes are not identical.',
-  'Passing failures: termorcharness may send an instruction again after a failure of its engine, Pi follows its own retries.',
-  'Pi: its process and its tools run in the termorcharness sandbox (system, worktree, session and Pi profile readable, nothing else of the home folder), with the HTTPS egress Pi needs to reach ChatGPT; the launcher does not nest, so its tools keep that egress the other arms\' kernel does not have, and can read the Pi profile (its ChatGPT credential).',
+  'Passing failures: termorch may send an instruction again after a failure of its engine, Pi follows its own retries.',
+  'Pi: its process and its tools run in the termorch sandbox (system, worktree, session and Pi profile readable, nothing else of the home folder), with the HTTPS egress Pi needs to reach ChatGPT; the launcher does not nest, so its tools keep that egress the other arms\' kernel does not have, and can read the Pi profile (its ChatGPT credential).',
 ]
 
 /** The report's note on the accounts of the arms a campaign plays (`played`): the CLI logins, Pi's own profile. */
@@ -807,8 +807,8 @@ async function dryRunSetup(staging: string, references: string): Promise<{ setup
   const fakes = join(staging, 'fakes')
   await mkdir(fakes, { recursive: true })
   const python = which('python3')
-  const claudeVersion = (await readFile(join(root, 'crates/termorcharness-engine-claude/src/lib.rs'), 'utf8')).match(/pub const CLAUDE_VERSION: &str = "([^"]+)"/)![1]!
-  const codexVersion = (await readFile(join(root, 'crates/termorcharness-engine-codex/src/release.rs'), 'utf8')).match(/pub const CODEX_VERSION: &str = "([^"]+)"/)![1]!
+  const claudeVersion = (await readFile(join(root, 'kernel/engine-claude/src/lib.rs'), 'utf8')).match(/pub const CLAUDE_VERSION: &str = "([^"]+)"/)![1]!
+  const codexVersion = (await readFile(join(root, 'kernel/engine-codex/src/release.rs'), 'utf8')).match(/pub const CODEX_VERSION: &str = "([^"]+)"/)![1]!
   const fake = async (file: string, source: string, prelude: string) => {
     await writeFile(join(fakes, file), `#!${python} -I\nimport os, sys\nos.environ.setdefault("FAKE_LOG", os.devnull)\nos.environ.setdefault("FAKE_SIGNED_IN", "1")\n${prelude}\n${source}`)
     await chmod(join(fakes, file), 0o700)
@@ -820,7 +820,7 @@ async function dryRunSetup(staging: string, references: string): Promise<{ setup
     return source.replace(anchor, replacement)
   }
   const claudeModel = JSON.stringify(protocol.claude.model)
-  let claudeSource = (await readFile(join(root, 'crates/termorcharness-engine-claude/tests/fake_claude.py'), 'utf8')).replaceAll('claude-fake', protocol.claude.model)
+  let claudeSource = (await readFile(join(root, 'kernel/engine-claude/tests/fake_claude.py'), 'utf8')).replaceAll('claude-fake', protocol.claude.model)
   claudeSource = patch(claudeSource, '"output_tokens": 5}})', `"output_tokens": 5}, "modelUsage": {${claudeModel}: {"inputTokens": 10, "cacheCreationInputTokens": 100, "cacheReadInputTokens": 1000, "outputTokens": 5, "costUSD": 0.01}}})`)
   claudeSource = patch(claudeSource, 'return {"id": f"msg{requests[0]}", "usage":', `return {"id": f"msg{requests[0]}", "model": ${claudeModel}, "usage":`)
   claudeSource = patch(claudeSource, '"content": content, **(api or {})}}', '"content": content, **(api or request(0, 0))}}')
@@ -833,7 +833,7 @@ async function dryRunSetup(staging: string, references: string): Promise<{ setup
             send({"type": "user", "parent_tool_use_id": None, "session_id": SESSION, "message": {"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": call, "is_error": False, "content": "a.txt"}]}})`)
   const codexAnchor = `"text": f"{calls} appels faits."}}})`
-  let codexSource = (await readFile(join(root, 'crates/termorcharness-engine-codex/tests/fake_app_server.py'), 'utf8')).replaceAll('"gpt-test"', JSON.stringify(protocol.openai.model))
+  let codexSource = (await readFile(join(root, 'kernel/engine-codex/tests/fake_app_server.py'), 'utf8')).replaceAll('"gpt-test"', JSON.stringify(protocol.openai.model))
   codexSource = patch(codexSource, codexAnchor, `${codexAnchor}\n        send_usage(thread_id, turn_id, 1200 * calls, 60 * calls, 1200, 60)`)
   codexSource = patch(codexSource, '"result": {"thread": {"id": current_thread}}}', `"result": {"thread": {"id": current_thread}, "model": ${JSON.stringify(protocol.openai.model)}}}`)
   codexSource = patch(codexSource, '        elif method == "account/read":', `        elif method == "account/rateLimits/read":
@@ -885,7 +885,7 @@ async function dryRunSetup(staging: string, references: string): Promise<{ setup
   for (const name of protocol.cases) writeTree(join(references, name), referenceOf(name))
   const writer = (name: string) => {
     const payload = fakePayload(name)
-    return `import base64, json, time\ntime.sleep(0.5)\nfor path, data in json.loads(base64.b64decode('${payload}')).items():\n    termorcharness.write_file(path, data)\n'written'`
+    return `import base64, json, time\ntime.sleep(0.5)\nfor path, data in json.loads(base64.b64decode('${payload}')).items():\n    termorch.write_file(path, data)\n'written'`
   }
   const cells = Object.fromEntries(protocol.cases.map((name) => [name, writer(name)] as const))
   const bridge = existsSync(sdk)
@@ -897,7 +897,7 @@ async function dryRunSetup(staging: string, references: string): Promise<{ setup
     piToken: ['print-api-key'],
     quotaUrl: `http://127.0.0.1:${quota.port}/backend-api/wham/usage`,
     piServices: 'network',
-    env: { TERMORCHARNESS_CLAUDE: join(fakes, 'claude'), TERMORCHARNESS_CODEX: join(fakes, 'codex') },
+    env: { TERMORCH_KERNEL_CLAUDE: join(fakes, 'claude'), TERMORCH_KERNEL_CODEX: join(fakes, 'codex') },
     armEnv: (arm, name): Record<string, string> => arm.kind === 'pi' ? {}
       : arm.id === 'claude-native' ? { FAKE_TURN: 'native' }
       : arm.id === 'codex-native' ? { FAKE_TURN: 'tools', FAKE_NATIVE: '1' }
@@ -925,17 +925,17 @@ async function dryRunSetup(staging: string, references: string): Promise<{ setup
       return () => chat.server.kill()
     },
     armLabel: (arm) => arm.id === 'claude-harness' && !bridge
-      ? 'not checked: Claude Agent SDK bridge missing, played with `claude.sdk=off` (the termorcharness `claude -p` path)'
+      ? 'not checked: Claude Agent SDK bridge missing, played with `claude.sdk=off` (the termorch `claude -p` path)'
       : 'fake engine ready',
     notes: [
-      'Fake engines: `fake_claude.py` (Claude Code), `fake_app_server.py` (Codex), answering as `claude-opus-5-5` and `gpt-6.2-sol`, and `tools/bench/pilot/fake_openai.py` behind the real Pi, as provider `fake`, confined by the termorcharness launcher as in a real campaign.',
+      'Fake engines: `fake_claude.py` (Claude Code), `fake_app_server.py` (Codex), answering as `claude-opus-5-5` and `gpt-6.2-sol`, and `tools/bench/pilot/fake_openai.py` behind the real Pi, as provider `fake`, confined by the termorch launcher as in a real campaign.',
       'Written in advance: `claude-harness` and `codex-harness` write the reference solution through `run_code` cells and must pass; `claude-native` and `codex-native` run two native commands (`ls`) and must fail; Pi writes the reference through its `write` tool while the conversation still holds the task and must pass. These results check the chain, not the harnesses.',
       'Planned failures: `claude-harness` · `long-context` · repeat 1 starts on a logged-out account (invalid, played again); `pi` · `tool-heavy` · repeat 1 has a provider that refuses everything (error, played again); `pi` · `resume-restart` · repeat 2 restarts without its session (context lost: failure expected); `codex-harness` · `tool-heavy` · repeat 2 looks for `../oracle.py` (the detector marks it invalid, played again).',
       'The bench\'s fake engines have no memory: the loss of context at restart is played for Pi only.',
-      'Quota read before each Codex run (`termorcharness status`, fake Codex at 30%) and Pi run (usage endpoint of the fake provider: 30%, then 95% before Pi\'s repeat 3, which must stop provider `pi` at the 90% threshold).',
+      'Quota read before each Codex run (`termorch-kernel status`, fake Codex at 30%) and Pi run (usage endpoint of the fake provider: 30%, then 95% before Pi\'s repeat 3, which must stop provider `pi` at the 90% threshold).',
       bridge
         ? 'Claude Agent SDK bridge present: `claude-harness` ran through it (`claude.sdk=on`).'
-        : 'Claude Agent SDK bridge missing: `claude-harness` ran without it, through the termorcharness `claude -p` path (`claude.sdk=off`); the four other arms never use it.',
+        : 'Claude Agent SDK bridge missing: `claude-harness` ran without it, through the termorch `claude -p` path (`claude.sdk=off`); the four other arms never use it.',
     ],
   }
   return { setup }
@@ -991,17 +991,17 @@ if (dryRun) {
     console.log(`Dry run folder: ${folder} (delete it by hand once read)`)
   }
 } else {
-  const piAgentDir = resolve(option('--pi-agent-dir') ?? join(home, '.pi', 'termorcharness-pilot'))
+  const piAgentDir = resolve(option('--pi-agent-dir') ?? join(home, '.pi', 'termorch-pilot'))
   const piArm = protocol.arms.find((a) => a.kind === 'pi') as { piProvider: string }
   const setup: Setup = { dryRun: false, homes: null, piAgentDir, piModel: `${piArm.piProvider}/${protocol.openai.model}`,
     piToken: ['print-bearer-token', '--min-expiry', '10m'], quotaUrl: 'https://chatgpt.com/backend-api/wham/usage', piServices: 'engine',
     env: {}, armEnv: () => ({}), fault: () => ({}), flags: (arm) => arm.flags, programs: (probe) => programs(binary, probe, benchEnv()),
     piEndpoint: async () => () => {}, armLabel: () => 'ready', notes: [] }
-  const probe = mkdtempSync(join(tmpdir(), 'termorcharness-pilot-'))
+  const probe = mkdtempSync(join(tmpdir(), 'termorch-pilot-'))
   let found: Programs
   try { found = setup.programs(probe) } finally { rmSync(probe, { recursive: true, force: true }) }
   // The campaign folder is locked before the readiness unseals the vault: a second runner stops at the lock.
-  const data = resume ? resolve(resume) : runArg ? resolve(option('--data') ?? join(home, `termorcharness-pilot-${new Date().toISOString().replaceAll(':', '-')}`)) : null
+  const data = resume ? resolve(resume) : runArg ? resolve(option('--data') ?? join(home, `termorch-pilot-${new Date().toISOString().replaceAll(':', '-')}`)) : null
   // No account home: the campaign's engines keep theirs in each run's own data.
   if (data) await claim(data, [], piAgentDir, { claude: found.claude.path, codex: found.codex.path }, !resume)
   // A resume plays its campaign's arms, whatever --arms says: read under its lock (beginResume).
@@ -1015,7 +1015,7 @@ if (dryRun) {
     // The lock is held: campaign.json and the ledger are read by the one runner that plays them.
     try {
       const campaign: Campaign = JSON.parse(await readFile(join(data, 'campaign.json'), 'utf8'))
-      if (campaign.format !== 'termorcharness-pilot/3' || campaign.dryRun) throw new Error('Not a pilot campaign this runner can resume')
+      if (campaign.format !== 'termorch-pilot/3' || campaign.dryRun) throw new Error('Not a pilot campaign this runner can resume')
       const { arms: _, ...now } = protocol
       const { arms: __, ...then } = campaign.protocol
       if (JSON.stringify(now) !== JSON.stringify(then)) throw new Error('protocol.json changed since this campaign started: start a new campaign')

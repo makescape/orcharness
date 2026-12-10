@@ -1,15 +1,15 @@
 <p align="center">
-  <img src="docs/images/termorcharness.svg" alt="Termorcharness icon" width="120" height="120">
+  <img src="docs/images/termorch.svg" alt="Termorch icon" width="120" height="120">
 </p>
 
-<h1 align="center">Termorcharness</h1>
+<h1 align="center">Termorch</h1>
 
 <p align="center">
   A sandboxed execution harness for coding agents: one task loop for Claude Code, Codex, ACP agents and OpenRouter models.
 </p>
 
 <p align="center">
-  <a href="https://github.com/makescape/termorcharness/releases"><img alt="Version" src="https://img.shields.io/github/v/tag/makescape/termorcharness?label=version"></a>
+  <a href="https://github.com/makescape/termorch/releases"><img alt="Version" src="https://img.shields.io/github/v/tag/makescape/termorch?label=version"></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg"></a>
   <img alt="Rust" src="https://img.shields.io/badge/rust-stable-orange">
   <img alt="CI: none" src="https://img.shields.io/badge/CI-none%20(local%20checks)-inactive">
@@ -31,19 +31,19 @@
 - [Documentation](#documentation)
 - [Licence](#licence)
 
-Termorcharness is a Rust harness that drives coding engines (Claude Code, the Codex CLI, Agent Client Protocol agents such as OpenCode, and OpenRouter models) through one task loop. A task in a Git repository with a commit gets its own worktree; a plain folder is worked in place, and a folder once worked in place stays so even after it becomes a repository with a commit ([session placement](docs/agents/session-placement.md)). In a kernel session (the default, `<engine>@termorcharness`) the model runs code through one tool, `run_code` (beside it, delegation and worker tools where those are on), and what it writes runs in a Python kernel. Where a confining backend exists (Seatbelt, Landlock, AppContainer), that kernel is confined in the Plan, Ask and Auto permission modes and not in Full access; on an SSH host that falls back to the `host` backend there is no confinement in any mode. A native session (an engine's own tools: the native ACP agent `agy`, on trial and on standby, built only with the cargo feature `agy`: [native ACP agents](docs/agents/acp-native-agents.md#standby-the-cargo-feature-agy)) does not go through that kernel: its tools act outside the kernel, under what the engine itself enforces ([SECURITY.md](SECURITY.md) says what is and is not covered there). The task's events are recorded in a SQLite journal (live text deltas are shown while the model writes and are not journaled: [streaming](docs/agents/streaming.md)). It is the execution backend of the desktop app Codescape (private), and part of it can be run on its own through the `termorcharness` CLI.
+Termorch is a Rust harness that drives coding engines (Claude Code, the Codex CLI, Agent Client Protocol agents such as OpenCode, and OpenRouter models) through one task loop. A task in a Git repository with a commit gets its own worktree; a plain folder is worked in place, and a folder once worked in place stays so even after it becomes a repository with a commit ([session placement](docs/agents/session-placement.md)). In a kernel session (the default, `<engine>@termorch`) the model runs code through one tool, `run_code` (beside it, delegation and worker tools where those are on), and what it writes runs in a Python kernel. Where a confining backend exists (Seatbelt, Landlock, AppContainer), that kernel is confined in the Plan, Ask and Auto permission modes and not in Full access; on an SSH host that falls back to the `host` backend there is no confinement in any mode. A native session (an engine's own tools: the native ACP agent `agy`, on trial and on standby, built only with the cargo feature `agy`: [native ACP agents](docs/agents/acp-native-agents.md#standby-the-cargo-feature-agy)) does not go through that kernel: its tools act outside the kernel, under what the engine itself enforces ([SECURITY.md](SECURITY.md) says what is and is not covered there). The task's events are recorded in a SQLite journal (live text deltas are shown while the model writes and are not journaled: [streaming](docs/agents/streaming.md)). It is the execution backend of the desktop app Codescape (private), and part of it can be run on its own through the `termorch` CLI.
 
 ## Platforms
 
 - **macOS on Apple Silicon**: packaged (`scripts-package.ts`), sandboxed with Seatbelt.
-- **Linux**: packaged for x86_64 (the package termorcli installs); its sandbox (Landlock and user namespaces) has its own tests (`crates/termorcharness-sandbox/tests/linux.rs`, `tests/linux_fallback.rs`). The kernel must have Landlock ABI 4 (Linux 6.7). Where the launcher may not make unprivileged user namespaces (Ubuntu 23.10 and later by default) but `/usr/bin/bwrap` may (an AppArmor profile for bwrap, as Flatpak, Codex CLI and Claude Code ask for), it confines fully the same way through bubblewrap. Where both are refused, it starts with no root step under a partial confinement, Landlock and seccomp alone, which needs Landlock ABI 6 (Linux 6.12) and reports what it loses; see [Linux](docs/agents/linux.md) for the requirements, bubblewrap, the partial confinement and what to do when the sandbox cannot start.
+- **Linux**: packaged for x86_64 (the package termorcli installs); its sandbox (Landlock and user namespaces) has its own tests (`kernel/sandbox/tests/linux.rs`, `tests/linux_fallback.rs`). The kernel must have Landlock ABI 4 (Linux 6.7). Where the launcher may not make unprivileged user namespaces (Ubuntu 23.10 and later by default) but `/usr/bin/bwrap` may (an AppArmor profile for bwrap, as Flatpak, Codex CLI and Claude Code ask for), it confines fully the same way through bubblewrap. Where both are refused, it starts with no root step under a partial confinement, Landlock and seccomp alone, which needs Landlock ABI 6 (Linux 6.12) and reports what it loses; see [Linux](docs/agents/linux.md) for the requirements, bubblewrap, the partial confinement and what to do when the sandbox cannot start.
 - **Windows**: there is a backend (AppContainer), but it has not been verified on a Windows machine ([Windows](docs/agents/windows.md)).
 
 ## Requirements
 
 - The program of each engine you want to drive: Claude Code (`claude`), the Codex CLI (`codex`) or OpenCode (`opencode`). Which program is picked and which versions are known to work: [engine programs](docs/agents/engine-programs.md); how accounts are signed in: [engine accounts](docs/agents/engine-accounts.md).
-- For Claude with termorcharness's kernel (`claude@termorcharness`), the Claude SDK bridge as well: the `claude.sdk` flag is on by default and routes those turns through `termorcharness-claude-sdk`. A package carries it beside `termorcharnessd`; a source checkout builds it with `(cd claude-sdk && bun run build)` into `claude-sdk/dist/`, and the standalone CLI finds it through `TERMORCHARNESS_CLAUDE_SDK`, `runtime/claude-sdk/` in the data directory, or beside its own executable. Without it such a turn fails with an error naming where it looked; `claude.sdk=off` goes back to driving `claude -p` directly (`crates/termorcharness-engine-claude/src/sdk.rs`).
-- OpenRouter models need an OpenRouter key and go through the host (Codescape); the standalone CLI has no OpenRouter engine and rejects any engine name outside its list (`termorcharness --help`).
+- For Claude with termorch's kernel (`claude@termorch`), the Claude SDK bridge as well: the `claude.sdk` flag is on by default and routes those turns through `termorch-kernel-claude-sdk`. A package carries it beside `termorch-kerneld`; a source checkout builds it with `(cd kernel/claude-sdk && bun run build)` into `kernel/claude-sdk/dist/`, and the standalone CLI finds it through `TERMORCH_KERNEL_CLAUDE_SDK`, `runtime/claude-sdk/` in the data directory, or beside its own executable. Without it such a turn fails with an error naming where it looked; `claude.sdk=off` goes back to driving `claude -p` directly (`kernel/engine-claude/src/sdk.rs`).
+- OpenRouter models need an OpenRouter key and go through the host (Codescape); the standalone CLI has no OpenRouter engine and rejects any engine name outside its list (`termorch --help`).
 - Platform limits under the engine sandbox (on by default): on Linux and Windows, the Claude CLI account runs with its access token alone, and on Linux OpenCode runs in a network namespace of its own, refused where the kernel cannot give it one ([Linux](docs/agents/linux.md)); on macOS OpenCode gets the machine's loopback; on Windows OpenCode is refused. `agy` runs outside the engine sandbox, with the user's rights. Which engines start on Windows has not been verified on a Windows machine.
 - Python 3.11 or later for the kernel.
 - To build from source: stable Rust, Git, and [Bun](https://bun.sh) for the Claude bridge, the package script and the TypeScript tooling.
@@ -53,38 +53,38 @@ Termorcharness is a Rust harness that drives coding engines (Claude Code, the Co
 ### Install in Codescape
 
 1. Build an archive on an Apple Silicon Mac (below).
-2. In Codescape (its interface is in French), open **Réglages → Extensions → Choisir un paquet…** and select the `termorcharness-*.tar.gz` it printed. [Codescape installation guide](https://github.com/makescape/codescape/blob/main/docs/harness-plugin.md#build-and-install-termorcharness) (private repository)
+2. In Codescape (its interface is in French), open **Réglages → Extensions → Choisir un paquet…** and select the `termorch-*.tar.gz` it printed. [Codescape installation guide](https://github.com/makescape/codescape/blob/main/docs/harness-plugin.md#build-and-install-termorch) (private repository)
 
 There is no CI: archives are built locally. To build one, clone the repository and run:
 
 ```sh
-git clone https://github.com/makescape/termorcharness.git
-cd termorcharness
-(cd claude-sdk && bun install --frozen-lockfile && bun run build)
+git clone https://github.com/makescape/termorch.git
+cd termorch
+(cd kernel/claude-sdk && bun install --frozen-lockfile && bun run build)
 bun scripts-package.ts --archive
 ```
 
 ### Build for Windows
 
-On Windows 11, the same two steps build `termorcharnessd.exe` and the Claude bridge with the MSVC toolchain. The daemon has no socket there: a client starts `bin\termorcharnessd.exe --stdio --data <directory>` and exchanges JSON lines with it on its standard streams. [Daemon guide](docs/agents/termorcharnessd-daemon.md)
+On Windows 11, the same two steps build `termorch-kerneld.exe` and the Claude bridge with the MSVC toolchain. The daemon has no socket there: a client starts `bin\termorch-kerneld.exe --stdio --data <directory>` and exchanges JSON lines with it on its standard streams. [Daemon guide](docs/agents/termorch-kerneld-daemon.md)
 
 ```powershell
-cd claude-sdk; bun install --frozen-lockfile; bun run build; cd ..
+cd kernel/claude-sdk; bun install --frozen-lockfile; bun run build; cd ../..
 bun scripts-package.ts --archive
 ```
 
 ### Install the standalone CLI
 
-Run these commands from the Termorcharness checkout.
+Run these commands from the Termorch checkout.
 
 ```sh
-cargo install --path . --bin termorcharness --locked --root "$HOME/.local"
-"$HOME/.local/bin/termorcharness" --version
+cargo install --path kernel/cli --bin termorch-kernel --locked --root "$HOME/.local"
+"$HOME/.local/bin/termorch-kernel" --version
 ```
 
-To remove the CLI, run `cargo uninstall --root "$HOME/.local" termorcharness`. The install prefix and the harness data directory are independent.
+To remove the CLI, run `cargo uninstall --root "$HOME/.local" termorch`. The install prefix and the harness data directory are independent.
 
-The data directory (journal, worktrees, logins, `flags.json`) is `~/Library/Application Support/termorcharness`, on Linux too, where this macOS-style path is a known limit ([Linux](docs/agents/linux.md#known-limits)). The CLI takes another with `--data <directory>`, the host and `termorcharnessd` with `TERMORCHARNESS_DATA`.
+The data directory (journal, worktrees, logins, `flags.json`) is `~/Library/Application Support/termorch`, on Linux too, where this macOS-style path is a known limit ([Linux](docs/agents/linux.md#known-limits)). The CLI takes another with `--data <directory>`, the host and `termorch-kerneld` with `TERMORCH_KERNEL_DATA`.
 
 ## Development
 
@@ -93,37 +93,37 @@ The data directory (journal, worktrees, logins, `flags.json`) is `~/Library/Appl
 | `cargo fmt --all --check` | Check Rust formatting. |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Lint all Rust targets. |
 | `cargo test --workspace` | Run the Rust workspace tests. |
-| `(cd claude-sdk && bun run check && bun test && bun run build)` | Type-check, test, and build the Claude bridge. |
-| `cargo test -p termorcharness-rpc` | Verify the generated TypeScript contract. |
-| `TERMORCHARNESS_WRITE_CONTRACT=1 cargo test -p termorcharness-rpc typescript` | Regenerate the TypeScript contract. |
+| `(cd kernel/claude-sdk && bun run check && bun test && bun run build)` | Type-check, test, and build the Claude bridge. |
+| `cargo test -p termorch-rpc` | Verify the generated TypeScript contract. |
+| `TERMORCH_KERNEL_WRITE_CONTRACT=1 cargo test -p termorch-rpc typescript` | Regenerate the TypeScript contract. |
 
-The full workspace suite requires the pinned Claude Code and OpenCode binaries listed in [engine programs](docs/agents/engine-programs.md). OpenCode's contract tests use a local fake provider. CLI contract tests that allow skips fail when a required binary is missing if `TERMORCHARNESS_CONTRACT_REQUIRED=1` is set.
+The full workspace suite requires the pinned Claude Code and OpenCode binaries listed in [engine programs](docs/agents/engine-programs.md). OpenCode's contract tests use a local fake provider. CLI contract tests that allow skips fail when a required binary is missing if `TERMORCH_KERNEL_CONTRACT_REQUIRED=1` is set.
 
 Use an explicit data directory when inspecting a development profile. `cargo run -- status --data <directory>` shows the profile status. `cargo run -- api get "/v1/outcomes?since=24h" --data <directory>` reads recent failures from a running host.
 
 ### Feature flags
 
-[`crates/termorcharness-core/src/flags.rs`](crates/termorcharness-core/src/flags.rs) defines 22 flags, each with a short description. All are Experimental (16) or Beta (6); five are on by default: `claude.sdk`, `engine.sandbox`, `kernel.jobs`, `kernel.python_env` and `web.access`. A flag never switches off the sandbox's floor, the permission policy or the tool checks.
+[`kernel/core/src/flags.rs`](kernel/core/src/flags.rs) defines 22 flags, each with a short description. All are Experimental (16) or Beta (6); five are on by default: `claude.sdk`, `engine.sandbox`, `kernel.jobs`, `kernel.python_env` and `web.access`. A flag never switches off the sandbox's floor, the permission policy or the tool checks.
 
-Each value comes from the last of these that sets it: the default, then `flags.json` in the data directory, then `TERMORCHARNESS_FLAGS` (comma-separated, `name=on`, `name=off`, or a bare `name` for on), then `--flag name=on` on the CLI. An unknown name or value is an error. The name of a deleted flag (`RETIRED_FLAGS`) in `flags.json` or `TERMORCHARNESS_FLAGS` is ignored with one log line and dropped at the next write of the file; on the CLI, or required by an orchestration package, it is refused ("retired flag"). `termorcharness flags` lists every flag with its value and source; `termorcharness flags set <flag> on|off|default` writes or removes it in `flags.json`.
+Each value comes from the last of these that sets it: the default, then `flags.json` in the data directory, then `TERMORCH_KERNEL_FLAGS` (comma-separated, `name=on`, `name=off`, or a bare `name` for on), then `--flag name=on` on the CLI. An unknown name or value is an error. The name of a deleted flag (`RETIRED_FLAGS`) in `flags.json` or `TERMORCH_KERNEL_FLAGS` is ignored with one log line and dropped at the next write of the file; on the CLI, or required by an orchestration package, it is refused ("retired flag"). `termorch-kernel flags` lists every flag with its value and source; `termorch-kernel flags set <flag> on|off|default` writes or removes it in `flags.json`.
 
 ## Client integration
 
-Rust clients pin `termorcharness-host`, `termorcharness-rpc`, `termorcharness-platform`, and the launcher crates to an immutable Git revision and maintain their own Cargo lockfile. Desktop builds leave the host's `server` feature disabled. Install [the generated TypeScript client](packages/harness-client/README.md) with Bun from that same revision.
+Rust clients pin `termorch-kernel-host`, `termorch-rpc`, `termorch-kernel-platform`, and the launcher crates to an immutable Git revision and maintain their own Cargo lockfile. Desktop builds leave the host's `server` feature disabled. Install [the generated TypeScript client](packages/harness-client/README.md) with Bun from that same revision.
 
-Codescape pins the repository, version, and revision in [`harness.lock`](https://github.com/makescape/codescape/blob/main/harness.lock) (private repository). Its `make harness` target builds the pinned revision and installs the package. The native Claude bridge can also be supplied separately as `claude-sdk/dist/termorcharness-claude-sdk` with its `manifest.json`. [Bridge packaging](claude-sdk/README.md)
+Codescape pins the repository, version, and revision in [`harness.lock`](https://github.com/makescape/codescape/blob/main/harness.lock) (private repository). Its `make harness` target builds the pinned revision and installs the package. The native Claude bridge can also be supplied separately as `kernel/claude-sdk/dist/termorch-kernel-claude-sdk` with its `manifest.json`. [Bridge packaging](kernel/claude-sdk/README.md)
 
 ## Security
 
-[Security model](SECURITY.md) states what is protected, what is not, and links each guarantee to its detail page. In short, under a confining backend: the kernel is confined in Plan, Ask and Auto, and runs outside the sandbox in Full access; Codex, Claude Code and OpenCode run under their own sandbox profile unless `engine.sandbox` is turned off (OpenCode is refused on Windows); the native agent `agy` does not, nor do stdio MCP servers, which run as plain processes with the user's rights (owner decision, 08/12/2026). On an SSH machine without a sandbox backend, `termorcharness-server` falls back to `host`, where the kernel in every mode, the other children and the engine run with the account's rights. `cargo deny check advisories bans sources` audits dependencies against [`deny.toml`](deny.toml).
+[Security model](SECURITY.md) states what is protected, what is not, and links each guarantee to its detail page. In short, under a confining backend: the kernel is confined in Plan, Ask and Auto, and runs outside the sandbox in Full access; Codex, Claude Code and OpenCode run under their own sandbox profile unless `engine.sandbox` is turned off (OpenCode is refused on Windows); the native agent `agy` does not, nor do stdio MCP servers, which run as plain processes with the user's rights (owner decision, 08/12/2026). On an SSH machine without a sandbox backend, `termorch-kernel-server` falls back to `host`, where the kernel in every mode, the other children and the engine run with the account's rights. `cargo deny check advisories bans sources` audits dependencies against [`deny.toml`](deny.toml).
 
 ## Repository layout
 
-- Core runtime, engines, kernels, containment, Git, and storage. [crates/](crates/)
-- Machine host and versioned RPC contract. [host/termorcharness-host/](host/termorcharness-host/) · [host/termorcharness-rpc/](host/termorcharness-rpc/)
-- Claude Agent SDK bridge and generated TypeScript client. [claude-sdk/](claude-sdk/) · [packages/harness-client/](packages/harness-client/)
-- Standalone CLI and integration tests. [src/](src/) · [tests/](tests/)
-- Bundled use cases, benchmark tools, and Terminal-Bench runners. [Case fixtures](crates/termorcharness-bench/fixtures/) · [Benchmark tools](tools/bench/) · [Terminal-Bench](tbench/)
+- RPC contract shared by the two harnesses, and its generated TypeScript client. [rpc/](rpc/) · [packages/harness-client/](packages/harness-client/)
+- termorch-kernel, the full harness: core runtime, engines, Python kernel, containment, Git and storage. [kernel/](kernel/)
+- Its machine host (`termorch-kerneld`, `termorch-kernel-server`), its CLI with the integration tests, and its Claude Agent SDK bridge. [kernel/host/](kernel/host/) · [kernel/cli/](kernel/cli/) · [kernel/claude-sdk/](kernel/claude-sdk/)
+- termorch-bash, the minimal harness with a single `bash` tool. [bash/](bash/)
+- Bundled use cases, benchmark tools, and Terminal-Bench runners. [Case fixtures](kernel/bench/fixtures/) · [Benchmark tools](tools/bench/) · [Terminal-Bench](tbench/)
 
 ## Documentation
 
@@ -131,4 +131,4 @@ Topic guides are in [docs/agents/](docs/agents/), starting with [the architectur
 
 ## Licence
 
-Termorcharness is under the [Apache License, Version 2.0](LICENSE); [NOTICE](NOTICE) names what it bundles under another licence.
+Termorch is under the [Apache License, Version 2.0](LICENSE); [NOTICE](NOTICE) names what it bundles under another licence.

@@ -1,21 +1,21 @@
 # Publish a task's change as a pull request (`changes.publish`, 13/11/2026)
 
-Experimental, off by default. Owner: `crates/termorcharness-core/src/harness/publish/` (decision, journal, platform), Git
-plumbing in `crates/termorcharness-git/src/publish.rs`. Spec: termorcharness `docs/agents/module-roadmap.md`, section 5.
+Experimental, off by default. Owner: `kernel/core/src/harness/publish/` (decision, journal, platform), Git
+plumbing in `kernel/git/src/publish.rs`. Spec: termorch `docs/agents/module-roadmap.md`, section 5.
 
 ## Contract
 
-A human publishes a task's change, beside "Appliquer au projet": ONE commit on a new branch `termorcharness/<slug>` pushed
+A human publishes a task's change, beside "Appliquer au projet": ONE commit on a new branch `termorch/<slug>` pushed
 to the project's `origin`, then a draft pull request or the address to open one. The platform's review is the gate.
 
 - Entry points: `Harness::publish_changes(task, &PublishRequest)` (and `publish_changes_with` for an injected `gh`
-  and timeout), `HarnessHost::publish_changes`, CLI `termorcharness task publish <task> [--branch n] [--message m]
+  and timeout), `HarnessHost::publish_changes`, CLI `termorch-kernel task publish <task> [--branch n] [--message m]
   [--allow-tainted]`.
-  Phase 1: no RPC method, no card, no change to `packages/harness-client`. No model tool, no `termorcharness.*` call.
+  Phase 1: no RPC method, no card, no change to `packages/harness-client`. No model tool, no `termorch.*` call.
 - `PublishRequest { branch, message, title, allow_tainted }`: the slug is `branch`, else the task id lowercased (`slug_for_task`).
   A given name is validated, never rewritten: `[A-Za-z0-9._-]`, at most 64, no `..`, no leading `.`/`-`, no
   trailing `.`/`.lock`. The message is `message`, else the first line of `title` (72 characters at most), else
-  `Changes of termorcharness task <task>`.
+  `Changes of termorch-kernel task <task>`.
 - The commit: `git commit-tree -p <base> -m <message> <tree of the latest checkpoint>`. Author and committer come
   from the user's Git configuration (system file included, for identity and credential helpers). It is not signed:
   `commit-tree` signs only with `-S` and ignores `commit.gpgSign` (measured with git 2.55 on 30/11/2026).
@@ -35,11 +35,11 @@ to the project's `origin`, then a draft pull request or the address to open one.
   host also refuses a session `Running`/`Starting` or held (restore, deletion), as for apply.
 - `inPlace` task (a folder worked in place, or a session without project).
 - No checkpoint, or a checkpoint whose tree equals the base's: nothing to publish.
-- Invalid branch name; `termorcharness/<slug>` already a local branch, or present on `origin` (`ls-remote`).
+- Invalid branch name; `termorch/<slug>` already a local branch, or present on `origin` (`ls-remote`).
 - No `origin`; `origin` unreachable; commit, branch or push failure. A failed push removes the local branch it
   just created (only if it still points at the new commit) and the refusal says so: a retry starts clean.
 - The repository's own configuration (`.git/config`, `config.worktree`, and the files they include) names a program
-  git would start on the network (`PROGRAM_KEYS` of `termorcharness-git`: `core.sshCommand`, `core.gitProxy`,
+  git would start on the network (`PROGRAM_KEYS` of `termorch-kernel-git`: `core.sshCommand`, `core.gitProxy`,
   `core.alternateRefsCommand`, a `credential.*helper`, `remote.*.receivepack`, `uploadpack` or `vcs`, a
   `protocol.*allow`). Checked before anything is written, then again before `ls-remote` and `push`. A task working
   in place on a folder around the project can write that file, and the program would run outside the sandbox
@@ -68,7 +68,7 @@ Checked after the empty-change check and before any commit, branch or network co
   One case passes (13/11/2026, `guard::held_at_base`): a file the task **modified** whose blob at the base already
   held every known value found in the published blob, each in the same form (both blobs read to their end, the
   published patterns a subset of the base's), when the base commit is on `origin` as far as the repository knows
-  (`termorcharness_git::publish::on_origin`: a remote-tracking branch of `origin` contains it; nothing is asked of the
+  (`termorch_kernel_git::publish::on_origin`: a remote-tracking branch of `origin` contains it; nothing is asked of the
   network). The remote shows those bytes already, so nothing new is readable there. Journaled and returned as
   `secretScan.alreadyPublished` / `alreadyPublishedCount`. An added file, a value new to the file or written in a
   new form, a blob read in part, or a base `origin` is not known to have stays refused; in that last case the
@@ -84,21 +84,21 @@ without override first.
 
 ## What is touched, and what is not
 
-- Written: one new ref `refs/heads/termorcharness/<slug>` (and its reflog) in the project, objects of one commit, the
+- Written: one new ref `refs/heads/termorch/<slug>` (and its reflog) in the project, objects of one commit, the
   same ref on `origin`. Read: the task's journal, its checkpoint ref, `origin`'s configuration.
 - Never touched: the working copy, the index, HEAD, the current branch, existing branches and tags. Checkpoint
-  commits (`refs/termorcharness/checkpoints/<task>`) are never pushed. Hooks never run (`core.hooksPath` names no
+  commits (`refs/termorch/checkpoints/<task>`) are never pushed. Hooks never run (`core.hooksPath` names no
   folder: `/dev/null`, `//./NUL` on Windows).
-- An `origin` on this machine (a path or `file://`, after `insteadOf`) is reached with termorcharness's own
+- An `origin` on this machine (a path or `file://`, after `insteadOf`) is reached with termorch's own
   `--receive-pack` and `--upload-pack` (`hardened_remote`): git runs them in that repository, which a task can make
   and name `origin`. Its hooks, fsmonitor, automatic gc and alternates command do not run, and a push to the branch
   it has checked out is refused rather than written through its working copy and filters.
-- Git runs in the project (never from a worktree), with the filter overrides of `termorcharness-git` and
+- Git runs in the project (never from a worktree), with the filter overrides of `termorch-kernel-git` and
   `--end-of-options` before user-influenced refs; object ids are checked hexadecimal before use.
 
 ## Credentials and prompts
 
-termorcharness never reads, stores, logs or passes a token: Git uses the user's credential helpers and SSH agent, `gh` its
+termorch never reads, stores, logs or passes a token: Git uses the user's credential helpers and SSH agent, `gh` its
 own login. Network commands are non-interactive: `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=""`, no `SSH_ASKPASS`,
 `SSH_ASKPASS_REQUIRE=never`, `GCM_INTERACTIVE=never`, `GH_PROMPT_DISABLED=1`, stdin closed, and on Unix a new
 session without a controlling terminal (ssh cannot prompt). Each command has a deadline (120 s by default); past

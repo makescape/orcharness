@@ -163,7 +163,7 @@ class ResumedTokens(unittest.TestCase):
                 f.write(json.dumps(first) + "\n" + json.dumps(second) + "\n")
             m = run.parse_lean(out, [])
             self.assertEqual((m["input_tokens"], m["output_tokens"], m["cache_read_tokens"], m["cache_write_tokens"]), (14, 2700, 20800, 5000))
-            self.assertEqual((m["turns"], m["tool_calls"]), (6, 5))  # leanharness's own counts, per process
+            self.assertEqual((m["turns"], m["tool_calls"]), (6, 5))  # termorch-bash's own counts, per process
         finally:
             shutil.rmtree(root)
 
@@ -265,7 +265,7 @@ print(json.dumps(dict(turns=1, input_tokens=100000, cache_read_tokens=0, cache_w
         self.assertFalse(invalid["pass"])
         self.assertTrue(replacement["pass"])
         self.assertEqual(replacement["replaces"], invalid["attempt_dir"])
-        self.assertIn("| leanharness API | 2 | 1 | 1 | 1 | 0.8000 | - | 0.8000 |", (out / "rapport.md").read_text())
+        self.assertIn("| termorch-bash API | 2 | 1 | 1 | 1 | 0.8000 | - | 0.8000 |", (out / "rapport.md").read_text())
         self.assertTrue((out / invalid["attempt_dir"] / "journal.jsonl").is_file())
         a.effort = "high"
         with self.assertRaisesRegex(SystemExit, "Different campaign contract"):
@@ -369,7 +369,7 @@ print(json.dumps(dict(turns=1, tool_calls=2, input_tokens=5, output_tokens=5, ca
                      for argv in run.pricing.read_jsonl(log)}
             self.assertEqual(flags, {(), ("--no-view-media",), ("--no-background",)})
             report = (root / "out" / "rapport.md").read_text()
-            for label in ("leanharness", "leanharness without view_media", "leanharness without background"):
+            for label in ("termorch-bash", "termorch-bash without view_media", "termorch-bash without background"):
                 self.assertIn(f"| {label} | 100 | 0.667 | 1 | 3.00 | 4000 |", report)
 
 
@@ -378,12 +378,12 @@ if __name__ == "__main__":
 
 
 REPO = os.path.dirname(os.path.dirname(HERE))
-LEAN = os.path.join(os.path.dirname(REPO), "target", "debug", "leanharness")
+LEAN = os.path.join(os.path.dirname(REPO), "target", "debug", "termorch-bash")
 
 
-@unittest.skipUnless(os.path.exists(LEAN), "cargo build first (target/debug/leanharness)")
+@unittest.skipUnless(os.path.exists(LEAN), "cargo build first (target/debug/termorch-bash)")
 class TwoTurnLean(unittest.TestCase):
-    """The real debug leanharness, its bash in bwrap, with tests/fake_claude.py as `claude`."""
+    """The real debug termorch-bash, its bash in bwrap, with tests/fake_claude.py as `claude`."""
 
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix="lh-test-run-")
@@ -393,7 +393,7 @@ class TwoTurnLean(unittest.TestCase):
         for d in (self.fake, self.work, self.rd, os.path.join(self.root, "home")):
             os.makedirs(d)
         shutil.copy(os.path.join(REPO, "tests", "fake_claude.py"), os.path.join(self.fake, "claude"))
-        self.env = dict(os.environ, HOME=os.path.join(self.root, "home"), LEANHARNESS_CLAUDE=os.path.join(self.fake, "claude"))
+        self.env = dict(os.environ, HOME=os.path.join(self.root, "home"), TERMORCH_BASH_CLAUDE=os.path.join(self.fake, "claude"))
         for k in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"):
             self.env.pop(k, None)
 

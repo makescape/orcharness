@@ -1,0 +1,25 @@
+[package]
+name = "termorch-kernel-bench"
+description = "termorch use cases and bench: case repositories, probes, checks, and reports."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+termorch-kernel-core.workspace = true
+termorch-kernel-engine-codex.workspace = true
+termorch-kernel-git.workspace = true
+termorch-kernel-python.workspace = true
+termorch-kernel-mcp.workspace = true
+termorch-kernel-platform.workspace = true
+termorch-kernel-frames.workspace = true
+termorch-kernel-store.workspace = true
+globset.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

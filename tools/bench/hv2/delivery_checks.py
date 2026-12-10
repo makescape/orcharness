@@ -1,4 +1,4 @@
-"""Public delivery checks, run inside termorcharness's existing verification kernel."""
+"""Public delivery checks, run inside termorch's existing verification kernel."""
 import re
 from textwrap import indent
 

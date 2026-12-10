@@ -13,8 +13,8 @@
     python3 -I -B tools/bench/decisive/decisive.py analyze <protocol.json> <campaign dir> [--out <prefix>]
 
 Standard library only, Python 3.9 (the macOS system interpreter). Reads Harbor trials the way
-tbench/report.py does (`<job>/<trial>/result.json`) and `termorcharness bench` tables through their
-```json termorcharness-bench``` block. The decision rules are the ones in README.md; changing a number
+tbench/report.py does (`<job>/<trial>/result.json`) and `termorch-kernel bench` tables through their
+```json termorch-kernel-bench``` block. The decision rules are the ones in README.md; changing a number
 here or in protocol.json after the first model run invalidates the pre-registration.
 """
 
@@ -29,12 +29,12 @@ from collections import defaultdict
 from pathlib import Path, PurePosixPath
 
 RUNNERS = {"temoin", "wave", "harbor-claude-code", "wave-claude", "usecase"}
-# termorcharness's review policy (`ReviewConfig.trigger`, crates/termorcharness-core/src/harness/runtime/review.rs).
+# termorch's review policy (`ReviewConfig.trigger`, kernel/core/src/harness/runtime/review.rs).
 REVIEW_TRIGGERS = ("always", "on_failure", "manual")
-# Runners that pass an arm's flags and review policy to tbench/termorcharness_agent.py (wave.sh).
+# Runners that pass an arm's flags and review policy to tbench/termorch_kernel_agent.py (wave.sh).
 AGENT_RUNNERS = {"wave", "wave-claude"}
 CORPORA = ("tbench", "modif")
-TERMORCHARNESS_ENGINES = ("codex@termorcharness", "claude@termorcharness")
+TERMORCH_KERNEL_ENGINES = ("codex@termorch", "claude@termorch")
 
 
 class ProtocolError(Exception):
@@ -53,8 +53,8 @@ def load_protocol(path: str | Path) -> dict:
 
 def protocol_problems(p: dict) -> list:
     problems = []
-    if p.get("format") != "termorcharness-decisive/1":
-        problems.append("format is not termorcharness-decisive/1")
+    if p.get("format") != "termorch-decisive/1":
+        problems.append("format is not termorch-decisive/1")
     claude = (p.get("models") or {}).get("claude") or {}
     # Repository rule (BENCH.md (historical report, out of the tree since 23/11/2026: `git show 0ec8fec^:BENCH.md`), 09/11/2026): Claude benchmarks use Opus at medium effort, except
     # Terminal-Bench, which runs Opus at max effort (owner's decision, 16/11/2026).
@@ -117,7 +117,7 @@ def protocol_problems(p: dict) -> list:
 
 
 def agent_option_problems(arm: dict) -> list:
-    """An arm's flags and review policy, as wave.sh hands them to termorcharness_agent.py."""
+    """An arm's flags and review policy, as wave.sh hands them to termorch_kernel_agent.py."""
     problems = []
     flags, review = arm.get("flags", []), arm.get("review")
     if not arm.get("blocked") and arm.get("workers") and not arm.get("worktree"):
@@ -215,7 +215,7 @@ def plan(p: dict, phase: str, unavailable: dict | None = None, *, codex_baseline
     for corpus in corpora:
         arms = [a for a in p["arms"] if corpus in a.get("corpora", [])]
         if codex_baseline:
-            arms = [a for a in arms if a["id"] in ("codex-natif", "codex-termorcharness")]
+            arms = [a for a in arms if a["id"] in ("codex-natif", "codex-termorch")]
         if workers_only:
             arms = [a for a in arms if a.get("worktree")]
         blocked += [(corpus, a["id"], a["blocked"]) for a in arms if not runnable(a)]
@@ -553,7 +553,7 @@ def collect(p: dict, campaign: Path) -> dict:
             meta = trial.get("meta")
             if trial["valid"] and not worktree_confirmed(trial, settings):
                 trial.update(valid=False, error="worktree handoff or worker configuration unconfirmed")
-            # The bench's ChatGPT token expired during the trial (termorcharness_agent.py): never renewed.
+            # The bench's ChatGPT token expired during the trial (termorch_kernel_agent.py): never renewed.
             if trial["valid"] and isinstance(meta, dict) and meta.get("credentialExpired"):
                 trial.update(valid=False, error="credential expired during the trial")
             problem = review_invalid(settings, meta) if trial["valid"] else None
@@ -760,7 +760,7 @@ def component_decision(results: list, providers: list) -> str:
 # ---------------------------------------------------------------- engine versions
 
 
-VERSIONS_FORMAT = "termorcharness-decisive-versions/1"
+VERSIONS_FORMAT = "termorch-decisive-versions/1"
 
 
 def parse_versions(pairs: list) -> dict:
@@ -814,14 +814,14 @@ def versions(path: Path, values: dict, stamp: str) -> list:
 def bench_records(directory: Path) -> list:
     records = []
     for path in sorted(directory.glob("*.md")):
-        block = re.search(r"```json termorcharness-bench\n(.*?)\n```", path.read_text(), re.S)
+        block = re.search(r"```json (?:termorcharness|termorch-kernel)-bench\n(.*?)\n```", path.read_text(), re.S)
         if not block:
             continue
         try:
             record = json.loads(block.group(1))
         except ValueError:
             continue
-        if record.get("format") == "termorcharness-bench/1":
+        if record.get("format") == "termorch-kernel-bench/1":
             record["file"] = path.name
             records.append(record)
     return records
@@ -834,14 +834,14 @@ def guard(p: dict, campaign: Path) -> dict:
     verdict = "PASS" if runs else "NOT_RUN"
     for case in g["cases"] + [g["probe"]]:
         configured = g["probeEngines"] if case == g["probe"] else g["engines"]
-        required = set(configured.split(",")) & set(TERMORCHARNESS_ENGINES)
+        required = set(configured.split(",")) & set(TERMORCH_KERNEL_ENGINES)
         observed = {r["engine"] for r in runs if r["case"] == case}
         for engine in sorted(required | observed):
             mine = [r for r in runs if r["case"] == case and r["engine"] == engine]
             valid = [r for r in mine if r.get("invalid") is False and isinstance(r.get("passed"), bool)]
             passed = sum(1 for r in valid if r["passed"] is True)
             row = {"case": case, "engine": engine, "runs": len(mine), "valid": len(valid), "passed": passed,
-                   "role": "guard" if engine in TERMORCHARNESS_ENGINES else "information"}
+                   "role": "guard" if engine in TERMORCH_KERNEL_ENGINES else "information"}
             if row["role"] == "guard":
                 minimum = 1 if case == g["probe"] else g["minValidPerEngine"]
                 if passed < len(valid):
@@ -949,7 +949,7 @@ def coverage(p: dict, campaign: Path, cells: dict, corpora: list, arms: list) ->
 def analyze(p: dict, campaign: Path) -> dict:
     cells = collect(p, campaign)
     arms = arms_by_id(p)
-    out = {"format": "termorcharness-decisive-analysis/1", "protocolVersion": p["version"], "arms": [], "trials": [], "unattributedAttempts": [], "H1": [], "H3": []}
+    out = {"format": "termorch-decisive-analysis/1", "protocolVersion": p["version"], "arms": [], "trials": [], "unattributedAttempts": [], "H1": [], "H3": []}
     # A launcher or result anomaly must not disappear from accounting simply because
     # the task was outside this attempt's declared scope.
     seen_jobs = set()
@@ -1101,7 +1101,7 @@ def markdown(result: dict) -> str:
             lines.append(f"| {_table_text(attempt['corpus'])} | {_table_text(attempt['arm'])} | {attempt['rep']} | "
                          f"{_table_text(attempt['job'])} | {_table_text(attempt['task'])} | {_usd(attempt['usd'])} |")
     lines += ["", "## H1 non-inferiority and H2 cost", "",
-              "| Provider | Scope | Tasks (excluded) | termorcharness rate | Native rate | Δ [one-sided 95 % bounds] | H1 | Cost ratio [95 %] | H2 |",
+              "| Provider | Scope | Tasks (excluded) | termorch rate | Native rate | Δ [one-sided 95 % bounds] | H1 | Cost ratio [95 %] | H2 |",
               "| --- | --- | ---: | ---: | ---: | --- | --- | --- | --- |"]
     for e in result["H1"]:
         if "effect" not in e:
@@ -1163,7 +1163,7 @@ def estimate(p: dict) -> str:
                         totals[1] += b
             else:
                 if corpus == "modif" and not arm.get("workers"):
-                    base = ref["claudeUsdPerTrialModif"]["natif" if arm["harness"] == "natif" else "termorcharness"]
+                    base = ref["claudeUsdPerTrialModif"]["natif" if arm["harness"] == "natif" else "termorch"]
                     factor = mult["claudeReviewOverContext"] if "runtime.verify=on" in arm.get("flags", []) else 1.0
                     usd = trials * base * factor
                     line = f"{head} x {base} $ (pnl proxy){' x ' + str(factor) if factor != 1 else ''} = {usd:.2f} $"

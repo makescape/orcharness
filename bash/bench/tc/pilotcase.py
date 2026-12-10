@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verifier of the termorcharness pilot cases (t24..t28): the hidden oracle is unsealed only for the time of a verdict.
+"""Verifier of the termorch-kernel pilot cases (t24..t28): the hidden oracle is unsealed only for the time of a verdict.
 
 usage: pilotcase.py verify CASE WORKDIR | ref CASE WORKDIR | mutants CASE
 - verify: replays the checks of case.json (tcverify.py) on a private copy of WORKDIR, with the oracle unsealed in
@@ -8,9 +8,9 @@ usage: pilotcase.py verify CASE WORKDIR | ref CASE WORKDIR | mutants CASE
 - ref: puts the unsealed reference solution on WORKDIR (selfcheck only);
 - mutants: each planned wrong answer (repository, reference, then mutant) must fail; prints the count.
 The private folder is removed whatever happens (exception, SIGTERM, SIGINT, SIGHUP; not a SIGKILL).
-Unsealing goes through pilot_unseal.ts, so through termorcharness's pilot-vault.ts:
-- LH_TERMORCH_DIR: termorcharness checkout that provides tools/bench/scripts/pilot-vault.ts (required);
-- LH_PILOT_KEY_FILE: the vault key file (default ~/.config/termorcharness-pilot/vault.key), opened here
+Unsealing goes through pilot_unseal.ts, so through termorch-kernel's pilot-vault.ts:
+- LH_TERMORCH_DIR: termorch-kernel checkout that provides tools/bench/scripts/pilot-vault.ts (required);
+- LH_PILOT_KEY_FILE: the vault key file (default ~/.config/termorch-pilot/vault.key), opened here
   as bun's standard input and never read by this script.
 """
 import json, os, shutil, signal, subprocess, sys, tempfile
@@ -31,8 +31,8 @@ def source(name):
 def unseal(name, out, *parts):
     repo = os.environ.get("LH_TERMORCH_DIR", "")
     if not os.path.isfile(os.path.join(repo, "tools", "bench", "scripts", "pilot-vault.ts")):
-        fail("LH_TERMORCH_DIR doit nommer un checkout termorcharness (tools/bench/scripts/pilot-vault.ts)")
-    key = os.path.expanduser(os.environ.get("LH_PILOT_KEY_FILE") or "~/.config/termorcharness-pilot/vault.key")
+        fail("LH_TERMORCH_DIR doit nommer un checkout termorch-kernel (tools/bench/scripts/pilot-vault.ts)")
+    key = os.path.expanduser(os.environ.get("LH_PILOT_KEY_FILE") or "~/.config/termorch-pilot/vault.key")
     try:
         k = open(key, "rb")
     except OSError as e:

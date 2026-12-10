@@ -1,0 +1,539 @@
+//! Every request goes through the policy; `ask` becomes a card, journaled
+//! before anyone can answer it. Decisions are journaled too, including those
+//! taken by a grant (an earlier answer for the turn or the task). A request
+//! that leaves the machine from a tainted task is asked on its own card.
+use super::grants::Grant;
+use super::project_grants::Candidate;
+use super::{Harness, HarnessError};
+use crate::permissions::{
+    Card, CardPayload, Decision, Evaluation, PermissionMode, PermissionRequest, RequestKind, Rule,
+    Scope,
+};
+use crate::taint::TaintSource;
+use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
+
+const JOURNAL_TEXT_PREVIEW: usize = 2000;
+
+impl Harness {
+    /// `taint`: the sources of the task's contamination; an exit of a tainted
+    /// task is asked card by card, and the card and a refusal name them.
+    pub(super) fn authorize(
+        &self,
+        task_id: &str,
+        turn: u32,
+        mode: PermissionMode,
+        taint: &[TaintSource],
+        request: PermissionRequest,
+    ) -> Result<Decision, HarnessError> {
+        let grouping = Some(request.key());
+        // A method behind a flag that is off is no exit: it does not exist.
+        let exit = crate::taint::is_exit(&request) && !self.unknown_host_method(&request);
+        self.authorize_grouped(task_id, turn, mode, taint, request, grouping, exit, false)
+    }
+
+    /// [`Self::authorize`] for an `mcp.call`, decided by the user's rules then the mode
+    /// ([`PermissionMode::apply_mcp`]). The task's taint plays no part: an MCP call is no
+    /// exit (owner decision, 08/12/2026, as OpenCode does). A grant covers the same tool
+    /// only, by its exact server and tool: two tools of one OpenCode name never share one.
+    pub(super) fn authorize_mcp_call(
+        &self,
+        task_id: &str,
+        turn: u32,
+        mode: PermissionMode,
+        request: PermissionRequest,
+        verdict: McpVerdict,
+        project_rule: Option<Candidate>,
+    ) -> Result<Decision, HarnessError> {
+        let pair = json!([verdict.server, verdict.tool]);
+        let grouping = Some(format!("{}:{pair}", request.key()));
+        self.decide(
+            task_id,
+            turn,
+            mode,
+            &[],
+            request,
+            grouping,
+            false,
+            false,
+            Some(verdict),
+            None,
+            project_rule,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn authorize_write(
+        &self,
+        task_id: &str,
+        turn: u32,
+        mode: PermissionMode,
+        taint: &[TaintSource],
+        request: PermissionRequest,
+        worktree: &std::path::Path,
+    ) -> Result<Decision, HarnessError> {
+        let grouping = Some(request.key());
+        self.decide(
+            task_id,
+            turn,
+            mode,
+            taint,
+            request,
+            grouping,
+            false,
+            false,
+            None,
+            Some(worktree),
+            None,
+        )
+    }
+
+    /// `grouping`: what a turn or task grant covers. The policy still matches
+    /// the request's key; a request whose reach cannot be named (`None`) is
+    /// asked card by card, whatever the answer's scope. `exit`: the request may
+    /// carry data out of the machine ([`crate::taint::guard`]).
+    /// `engine_prompt`: an engine has already requested a human decision.
+    // One argument per thing a decision depends on.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn authorize_grouped(
+        &self,
+        task_id: &str,
+        turn: u32,
+        mode: PermissionMode,
+        taint: &[TaintSource],
+        request: PermissionRequest,
+        grouping: Option<String>,
+        exit: bool,
+        engine_prompt: bool,
+    ) -> Result<Decision, HarnessError> {
+        self.decide(
+            task_id,
+            turn,
+            mode,
+            taint,
+            request,
+            grouping,
+            exit,
+            engine_prompt,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// [`Self::authorize_grouped`]; `mcp`: what decides an `mcp.call`.
+    #[allow(clippy::too_many_arguments)]
+    fn decide(
+        &self,
+        task_id: &str,
+        turn: u32,
+        mode: PermissionMode,
+        taint: &[TaintSource],
+        request: PermissionRequest,
+        grouping: Option<String>,
+        exit: bool,
+        engine_prompt: bool,
+        mcp: Option<McpVerdict>,
+        write_root: Option<&std::path::Path>,
+        project_rule: Option<Candidate>,
+    ) -> Result<Decision, HarnessError> {
+        let key = request.key();
+        let tainted = !taint.is_empty() && exit;
+        let mut evaluation = if self.unknown_host_method(&request) {
+            // Refused as the policy refuses a method it does not know, word for word.
+            Evaluation {
+                rule: Rule::Deny,
+                reason: Some(format!("unknown host method: {}", request.name)),
+                groupable: false,
+            }
+        } else if let Some(verdict) = &mcp {
+            let policy = self.config.policy.evaluate(&request);
+            mode.apply_mcp(policy, verdict.rule.as_ref())
+        } else {
+            let guarded = crate::taint::guard(exit, self.config.policy.evaluate(&request), taint);
+            mode.apply(&request, guarded)
+        };
+        // Who decides when no human does: for an MCP call, the user's rule or the mode's
+        // default; otherwise the policy.
+        let by = mcp_decider(&mcp, &self.config.policy.evaluate(&request), mode);
+        if evaluation.rule != Rule::Deny && engine_prompt {
+            evaluation.rule = Rule::Ask;
+            evaluation.groupable = false;
+        }
+        evaluation.groupable &= grouping.is_some();
+        let grouping = grouping.unwrap_or_else(|| key.clone());
+        // Journaled with every decision of an exit of a tainted task.
+        let label = tainted.then(|| crate::taint::card_label(taint));
+        // A native exit has no key of `EXITS`: its decisions carry the mark
+        // `journal check` reads (`nativeExit`).
+        let native_exit = exit && !crate::taint::is_exit(&request);
+        let (kind, name, input) = (request.kind, request.name.as_str(), &request.input);
+        let decision = match evaluation.rule {
+            Rule::Allow => Decision::Allow,
+            Rule::Deny => Decision::Deny {
+                reason: evaluation
+                    .reason
+                    .unwrap_or_else(|| format!("refused by policy ({key})")),
+            },
+            Rule::Ask => {
+                let values = self.secret_values(task_id);
+                let sanitize = |text: &str| match &values {
+                    Some(values) => values.sanitize(text).text,
+                    None => termorch_kernel_store::redact::redact(text),
+                };
+                let project_rule = project_rule.filter(|candidate| {
+                    evaluation.groupable
+                        && !tainted
+                        && sanitize(&candidate.rule.server) == candidate.rule.server
+                        && sanitize(&candidate.rule.tool) == candidate.rule.tool
+                });
+                // Why an `allow` did not decide this call, journaled whoever decides it.
+                let ambiguous = mcp.as_ref().and_then(|v| v.ambiguous.as_deref());
+                if let Some(candidate) = &project_rule {
+                    if self.use_project_grant(task_id, turn, candidate, ambiguous)? {
+                        return Ok(Decision::Allow);
+                    }
+                }
+                let covering = evaluation
+                    .groupable
+                    .then(|| self.grants().covering(task_id, turn, &grouping).cloned())
+                    .flatten();
+                if let Some(grant) = covering {
+                    let mut receipt = json!({
+                        "key": key, "by": "grant", "decision": Decision::Allow,
+                        "grant": { "cardId": grant.card_id, "scope": grant.scope, "turn": grant.turn },
+                    });
+                    if let Some(reason) = ambiguous {
+                        receipt["ambiguous"] = json!(reason);
+                    }
+                    self.record(
+                        task_id,
+                        Some(turn),
+                        "permission.decided",
+                        marked(receipt, &None, native_exit),
+                    )?;
+                    return Ok(Decision::Allow);
+                }
+                let mut full_input = input.clone();
+                redact_card_input(&mut full_input, &sanitize);
+                let summary = evaluation.reason.map_or_else(
+                    || summarize(kind, name, &full_input),
+                    |reason| sanitize(&reason),
+                );
+                let mut payload = CardPayload::from_redacted(&full_input);
+                payload.write_diff =
+                    write_root.map(|root| super::write_diff::preview(root, input, &sanitize));
+                payload.project_rule = project_rule
+                    .as_ref()
+                    .map(|candidate| candidate.rule.clone());
+                let card = Card {
+                    id: format!("card-{}", self.next_card.fetch_add(1, Ordering::SeqCst) + 1),
+                    task_id: task_id.into(),
+                    turn,
+                    kind,
+                    name: name.into(),
+                    summary,
+                    input: journal_preview(&full_input),
+                    groupable: evaluation.groupable,
+                    taint: label.clone(),
+                    secret_request: self.secret_request(&request),
+                };
+                // The card is on disk before anyone can answer it.
+                self.record(
+                    task_id,
+                    Some(turn),
+                    "permission.card",
+                    serde_json::to_value(&card).unwrap_or(Value::Null),
+                )?;
+                let answer = self.approver.decide_with_payload(&card, payload);
+                // A refusal, or a card that cannot be grouped, covers this card only.
+                let scope = if card.groupable
+                    && answer.decision == Decision::Allow
+                    && (answer.scope != Scope::Project || project_rule.is_some())
+                {
+                    answer.scope
+                } else {
+                    Scope::Once
+                };
+                // The model learns why this one was asked, whoever refused it.
+                let decision = match answer.decision {
+                    Decision::Deny { reason } => {
+                        let reason = sanitize(&reason);
+                        Decision::Deny {
+                            reason: if tainted {
+                                format!("{reason} ({})", crate::taint::model_note(taint))
+                            } else {
+                                reason
+                            },
+                        }
+                    }
+                    decision => decision,
+                };
+                let mut receipt = json!({ "cardId": card.id, "by": "human", "decision": decision, "scope": scope });
+                if let Some(reason) = ambiguous {
+                    receipt["ambiguous"] = json!(reason);
+                }
+                if card.name == crate::engine_tools::PLAN_TOOL && engine_prompt && !card.groupable {
+                    if let Some(proposal) = card.input["proposalId"].as_str() {
+                        receipt["proposalId"] = json!(proposal);
+                    }
+                }
+                self.record(
+                    task_id,
+                    Some(turn),
+                    "permission.decided",
+                    marked(receipt, &label, native_exit),
+                )?;
+                if let Some(candidate) = project_rule.filter(|_| scope == Scope::Project) {
+                    self.create_project_grant(task_id, &card.id, candidate)?;
+                }
+                // Kept only once journaled: a grant never covers anything unrecorded.
+                self.grants().add(
+                    task_id,
+                    Grant {
+                        key: grouping,
+                        card_id: card.id,
+                        scope,
+                        turn,
+                    },
+                );
+                return Ok(decision);
+            }
+        };
+        let mut receipt = json!({ "key": key, "by": by.0, "decision": decision });
+        if let Some((name, value)) = by.1 {
+            receipt[name] = value;
+        }
+        self.record(
+            task_id,
+            Some(turn),
+            "permission.decided",
+            marked(receipt, &label, native_exit),
+        )?;
+        Ok(decision)
+    }
+}
+
+/// What decides an `mcp.call` besides its card: its permission action
+/// ([`crate::mcp_permissions::tool_name`]) and the user's rule that matches it; the exact
+/// tool, which keys a grant.
+pub(super) struct McpVerdict {
+    pub server: String,
+    pub tool: String,
+    pub action: String,
+    pub rule: Option<crate::mcp_permissions::McpRule>,
+    /// Why another declared server could bear the same action, which then takes no
+    /// `allow` ([`crate::mcp_permissions::ambiguous`]); journaled with the decision.
+    pub ambiguous: Option<String>,
+}
+
+/// `by` of a decision no human took, and what names it: `rule` (the rule), `default`
+/// (the mode) for an `mcp.call`; `policy` otherwise, and for a refusal of the policy.
+fn mcp_decider(
+    mcp: &Option<McpVerdict>,
+    policy: &Evaluation,
+    mode: PermissionMode,
+) -> (&'static str, Option<(&'static str, Value)>) {
+    let (by, mut named) = match mcp {
+        Some(_) if policy.rule == Rule::Deny => return ("policy", None),
+        None => return ("policy", None),
+        Some(McpVerdict {
+            rule: Some(rule), ..
+        }) => ("rule", ("rule", json!(rule))),
+        Some(verdict) => (
+            "default",
+            ("default", json!({ "mode": mode, "action": verdict.action })),
+        ),
+    };
+    if let Some(reason) = mcp.as_ref().and_then(|v| v.ambiguous.as_ref()) {
+        named.1["ambiguous"] = json!(reason);
+    }
+    (by, Some(named))
+}
+
+impl Harness {
+    /// A host method whose module is off on this machine: the policy gets it as a method
+    /// it does not know, so a flag that is off leaves the refusal and its journal as they
+    /// were before the method existed (`secret.call` without `secrets.broker`).
+    pub(super) fn unknown_host_method(&self, request: &PermissionRequest) -> bool {
+        request.kind == RequestKind::HostCall
+            && match request.name.as_str() {
+                super::secret_broker::METHOD => {
+                    !self.config.flags.on(crate::flags::Flag::SecretsBroker)
+                }
+                method if super::is_web_method(method) => {
+                    !self.config.flags.on(crate::flags::Flag::WebAccess)
+                }
+                _ => false,
+            }
+    }
+}
+
+/// `taint` in a decision about an exit of a tainted task, `nativeExit` in one
+/// about a native action that may leave the machine; absent otherwise.
+fn marked(mut payload: Value, label: &Option<String>, native_exit: bool) -> Value {
+    if let Some(label) = label {
+        payload["taint"] = json!(label);
+    }
+    if native_exit {
+        payload["nativeExit"] = json!(true);
+    }
+    payload
+}
+
+fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
+    match (kind, name) {
+        (RequestKind::Tool, "run_code") => {
+            let code = input.get("code").and_then(Value::as_str).unwrap_or("");
+            let lines = code.lines().count();
+            format!(
+                "Run {lines} line{} of Python in the kernel",
+                if lines > 1 { "s" } else { "" }
+            )
+        }
+        (RequestKind::Tool, "delegate") => {
+            // Each entry names a declared agent, an engine, or neither (the task's own engine).
+            let agents: &[Value] = input
+                .get("agents")
+                .and_then(Value::as_array)
+                .map_or(&[], Vec::as_slice);
+            let names: Vec<&str> = agents
+                .iter()
+                .map(|agent| {
+                    ["agent", "engine"]
+                        .into_iter()
+                        .find_map(|key| agent.get(key).and_then(Value::as_str))
+                        .unwrap_or("the task's engine")
+                })
+                .collect();
+            format!(
+                "Start {} read-only sub-agent{} ({})",
+                agents.len(),
+                if agents.len() > 1 { "s" } else { "" },
+                names.join(", ")
+            )
+        }
+        (RequestKind::HostCall, "fs.write") => format!(
+            "Write {} in the worktree",
+            input.get("path").and_then(Value::as_str).unwrap_or("?")
+        ),
+        (RequestKind::HostCall, "command.once") => format!(
+            "Run once on the host in {}: {}. Reason: {}",
+            input["cwd"], input["argv"], input["reason"]
+        ),
+        (RequestKind::HostCall, "rlm.job_start") => {
+            let command = super::rlm::shown_command(input);
+            let short: String = command.chars().take(120).collect();
+            let more = if short.len() < command.len() {
+                "…"
+            } else {
+                ""
+            };
+            if short.is_empty() {
+                "Start a background command".into()
+            } else {
+                format!("Start in the background: {short}{more}")
+            }
+        }
+        // On one line, as every text a server or the kernel wrote (the host refused one
+        // that needed escaping: this holds whatever calls it).
+        (RequestKind::HostCall, "mcp.call") => format!(
+            "Call MCP tool {} of server {}",
+            termorch_kernel_mcp::redact::printable(
+                input.get("tool").and_then(Value::as_str).unwrap_or("?")
+            ),
+            termorch_kernel_mcp::redact::printable(
+                input.get("server").and_then(Value::as_str).unwrap_or("?")
+            )
+        ),
+        (RequestKind::HostCall, "mcp.read") => format!(
+            "Read MCP resource {} of server {}",
+            termorch_kernel_mcp::redact::printable(
+                input.get("uri").and_then(Value::as_str).unwrap_or("?")
+            ),
+            termorch_kernel_mcp::redact::printable(
+                input.get("server").and_then(Value::as_str).unwrap_or("?")
+            )
+        ),
+        (RequestKind::HostCall, "web.fetch") => {
+            format!("Fetch {}", input["url"].as_str().unwrap_or("?"),)
+        }
+        (RequestKind::HostCall, "web.search") => format!(
+            "Search the web for \"{}\"",
+            input["query"].as_str().unwrap_or("?"),
+        ),
+        (RequestKind::HostCall, "secret.call") => format!(
+            "Call {} {} as {}",
+            input
+                .get("http_method")
+                .and_then(Value::as_str)
+                .unwrap_or("GET"),
+            input.get("url").and_then(Value::as_str).unwrap_or("?"),
+            input.get("identity").and_then(Value::as_str).unwrap_or("?")
+        ),
+        _ => format!("{name} requested"),
+    }
+}
+
+/// Unlike a journal event's fixed keys, an approval input can have arbitrary keys.
+fn redact_card_input(value: &mut Value, sanitize: &impl Fn(&str) -> String) {
+    match value {
+        Value::String(text) => *text = sanitize(text),
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| redact_card_input(value, sanitize)),
+        Value::Object(object) => {
+            *object = std::mem::take(object)
+                .into_iter()
+                .map(|(key, mut value)| {
+                    redact_card_input(&mut value, sanitize);
+                    (sanitize(&key), value)
+                })
+                .collect();
+        }
+        _ => {}
+    }
+}
+
+/// Long `text`/`code` fields are cut for the journal and cards; the file itself is complete.
+pub(super) fn journal_preview(input: &Value) -> Value {
+    let mut value = input.clone();
+    if let Value::Object(map) = &mut value {
+        for (_, field) in map.iter_mut() {
+            if let Value::String(text) = field {
+                if text.len() > JOURNAL_TEXT_PREVIEW {
+                    let cut = (0..=JOURNAL_TEXT_PREVIEW)
+                        .rev()
+                        .find(|i| text.is_char_boundary(*i))
+                        .unwrap_or(0);
+                    *text = format!("{}… [{} octets au total]", &text[..cut], text.len());
+                }
+            }
+        }
+    }
+    value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An entry names a declared agent, an engine, or neither: each one is counted.
+    #[test]
+    fn a_delegate_card_counts_every_sub_agent() {
+        let summary = |input: Value| summarize(RequestKind::Tool, "delegate", &input);
+        assert_eq!(
+            summary(
+                json!({ "agents": [{ "agent": "codex-review", "title": "T", "prompt": "P" }] })
+            ),
+            "Start 1 read-only sub-agent (codex-review)"
+        );
+        assert_eq!(
+            summary(json!({ "agents": [
+                { "engine": "claude", "title": "T", "prompt": "P" },
+                { "title": "T", "prompt": "P" },
+            ] })),
+            "Start 2 read-only sub-agents (claude, the task's engine)"
+        );
+    }
+}

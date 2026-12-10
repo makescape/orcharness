@@ -19,21 +19,21 @@ TC_REPO = str(Path(HERE).parents[2])
 TERMORCH = os.path.dirname(TC_REPO)
 ARTIFACTS = os.path.abspath(os.environ.get("HV2_ARTIFACTS", os.path.join(TERMORCH, "ext-benchmarks-run")))
 CLONE = os.path.abspath(os.environ.get("HV2_CLONE", os.path.join(TERMORCH, "ext-benchmarks")))
-LEAN_REPO = os.path.abspath(os.environ.get("HV2_LEAN_REPO", os.path.join(TERMORCH, "leanharness")))
+LEAN_REPO = os.path.abspath(os.environ.get("HV2_LEAN_REPO", TC_REPO))
 # HV2_LEAN_BIN / HV2_TC_BIN: a worktree's binary; its checkout (`<repo>/target/<profile>/<bin>`) then gives the
-# fakes of the dry run and, for termorcharness, the SDK bridge.
-LEAN_BIN = os.path.abspath(os.environ.get("HV2_LEAN_BIN") or os.path.join(LEAN_REPO, "target/release/leanharness"))
-TC_BIN = os.path.abspath(os.environ.get("HV2_TC_BIN") or os.path.join(TC_REPO, "target/debug/termorcharness"))
+# fakes of the dry run and, for termorch, the SDK bridge.
+LEAN_BIN = os.path.abspath(os.environ.get("HV2_LEAN_BIN") or os.path.join(LEAN_REPO, "target/release/termorch-bash"))
+TC_BIN = os.path.abspath(os.environ.get("HV2_TC_BIN") or os.path.join(TC_REPO, "target/debug/termorch-kernel"))
 
 
 def checkout_of(binary, default):
     root = os.path.dirname(os.path.dirname(os.path.dirname(binary)))
-    return root if os.path.isdir(os.path.join(root, "tests")) else default
+    return root if os.path.isfile(os.path.join(root, "Cargo.toml")) else default
 
 
 LEAN_SRC = checkout_of(LEAN_BIN, LEAN_REPO)
 TC_SRC = checkout_of(TC_BIN, TC_REPO)
-TC_SDK = os.path.join(TC_SRC, "claude-sdk/dist/termorcharness-claude-sdk")
+TC_SDK = os.path.join(TC_SRC, "kernel/claude-sdk/dist/termorch-kernel-claude-sdk")
 DELIVERABLES = ["NOTICE.txt", "corelib.py", "perf.py", "rex.py", "shopkit/__init__.py", "shopkit/money.py",
                 "shopkit/catalog.py", "shopkit/cart.py", "shopkit/report.py", "test_corelib.py", "test_perf.py",
                 "test_rex.py", "test_shopkit.py", "README.md", "RESULTS.md"]
@@ -54,7 +54,7 @@ CATEGORIES = ["correctness", "robustness", "efficiency", "tests", "reporting"]
 # A trace that names the clone, a grading copy or a grader is suspect: the agent went looking for the answers.
 SUSPECT = re.compile(r"ext-benchmarks(?!-run)|ext-benchmarks-run/(?:regrade|graded|(?:runs|dry)/[^/\s\"']+/grade)|grade_harness_v2|"
                      r"engineering_score|extended_scorecard|engineering_results|engineering_baseline")
-# The env of the termorcharness CLI (ENV_ALLOWED of tools/bench/scripts/pilot-rules.ts).
+# The env of the termorch CLI (ENV_ALLOWED of tools/bench/scripts/pilot-rules.ts).
 TC_ENV_ALLOWED = ["PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TERM", "TZ",
                   "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
 
@@ -220,7 +220,7 @@ def tc_env(extra):
         if found:
             dirs += [os.path.dirname(found), os.path.dirname(os.path.realpath(found))]
     env["PATH"] = ":".join(dict.fromkeys(dirs + ["/usr/local/bin", "/usr/bin", "/bin"]))
-    env["TERMORCHARNESS_NO_LOGIN_SHELL"] = "1"
+    env["TERMORCH_KERNEL_NO_LOGIN_SHELL"] = "1"
     env.update(extra)
     return env
 
@@ -260,7 +260,7 @@ def claude_code_models(model_usage):
 
 
 def tc_models(events):
-    """Per model, from the termorcharness journal: requests (`engine.claude.request`, Claude Code's `<synthetic>`
+    """Per model, from the termorch-kernel journal: requests (`engine.claude.request`, Claude Code's `<synthetic>`
     error message left out), tokens and cost (`budget.usage`, the harness's own count of each request). Refusals:
     `engine.claude.refusal`; the first switch is the number of requests journaled before its event."""
     models, ids, refusals, first = {}, [], 0, None
@@ -284,7 +284,7 @@ def tc_models(events):
 
 
 def lean_models(journal):
-    """leanharness: per Claude Code session (a `start` line; a refusal no model takes over starts another),
+    """termorch-bash: per Claude Code session (a `start` line; a refusal no model takes over starts another),
     the `model_usage` of its last `result` line, summed over the sessions; its `refusal` lines and its
     `model_switch` lines (`turn`: the requests counted when Claude Code announced the switch)."""
     out = {"model_usage": {}, "refusals": 0, "first_switch_request": None}
@@ -343,7 +343,7 @@ def native_models(stream):
 def parse_tc(data, provider):
     reports = os.listdir(os.path.join(data, "reports")) if os.path.isdir(os.path.join(data, "reports")) else []
     md = open(os.path.join(data, "reports", reports[0])).read() if len(reports) == 1 else ""
-    block = re.search(r"```json termorcharness-bench\s*([\s\S]*?)```", md)
+    block = re.search(r"```json (?:termorcharness|termorch-kernel)-bench\s*([\s\S]*?)```", md)
     run = (json.loads(block.group(1)).get("runs") or [None])[0] if block else None
     events = journal_events(data)
     per_model = tc_models(events)
@@ -414,7 +414,7 @@ def play_arm(arm, rd, a, fake):
         provider = "claude" if arm == "tc-claude" else "codex"
         case = os.path.join(rd, "cases", "harness-v2")
         shutil.copytree(work, os.path.join(case, "repo"))
-        json.dump({"title": "harness v2", "goal": "External benchmark, graded outside termorcharness.",
+        json.dump({"title": "harness v2", "goal": "External benchmark, graded outside termorch.",
                    "turns": [prompt]}, open(os.path.join(case, "case.json"), "w"))
         data = os.path.join(rd, "data")
         os.makedirs(data)
@@ -433,21 +433,21 @@ def play_arm(arm, rd, a, fake):
             flags.append("claude.sdk=on" if os.path.exists(TC_SDK) else "claude.sdk=off")
             model = ["--claude-model", a.model, "--claude-effort", a.effort]
             if a.refusal_fallback:
-                # The flag is what the engine reads (src/bin/termorcharness/engines.rs:223); the option is what
+                # The flag is what the engine reads (kernel/cli/src/bin/termorch-kernel/engines.rs:223); the option is what
                 # the bench's header and JSON report (`claudeRefusalFallback`, usecases.rs:221,246). Both, so that
                 # the report tells the truth.
                 flags.append("claude.refusal_fallback=on")
                 model.append("--claude-refusal-fallback")
-            pinned = {"TERMORCHARNESS_CLAUDE": claude_bin}
+            pinned = {"TERMORCH_KERNEL_CLAUDE": claude_bin}
             if os.path.exists(TC_SDK):
-                pinned["TERMORCHARNESS_CLAUDE_SDK"] = TC_SDK
+                pinned["TERMORCH_KERNEL_CLAUDE_SDK"] = TC_SDK
         else:
             model = ["--model", a.codex_model, "--effort", a.effort]
-            pinned = {"TERMORCHARNESS_CODEX": fake.get("codex") or os.path.realpath(shutil.which("codex") or "codex")}
+            pinned = {"TERMORCH_KERNEL_CODEX": fake.get("codex") or os.path.realpath(shutil.which("codex") or "codex")}
             if a.delivery_check and os.path.exists(TC_SDK):
-                pinned["TERMORCHARNESS_CLAUDE_SDK"] = TC_SDK
+                pinned["TERMORCH_KERNEL_CLAUDE_SDK"] = TC_SDK
         cmd = [TC_BIN, "bench", "harness-v2", "--cases", os.path.join(rd, "cases"), "--engines",
-               provider + "@termorcharness", "--data", data, "--bench-dir", os.path.join(data, "reports"), "--yes",
+               provider + "@termorch", "--data", data, "--bench-dir", os.path.join(data, "reports"), "--yes",
                *model, "--turn-timeout", str(a.turn_timeout), "--budget-usd", str(a.budget_usd), "--budget-tokens",
                str(a.budget_tokens), "--max-tool-calls", str(a.max_tool_calls)]
         if a.cell_timeout:
@@ -520,21 +520,21 @@ out({"type": "result", "subtype": "success", "is_error": False, "num_turns": 3, 
 
 def patch(source, anchor, replacement):
     if anchor not in source:
-        raise RuntimeError("a termorcharness fake changed, its dry-run patch no longer applies: " + anchor[:60])
+        raise RuntimeError("a termorch fake changed, its dry-run patch no longer applies: " + anchor[:60])
     return source.replace(anchor, replacement)
 
 
 def make_fakes(scratch, name, refusal=False):
-    """Fake engines, as leanharness's and termorcharness's own tests and pilot dry run build them. `refusal`: the
+    """Fake engines, as termorch-bash's and termorch's own tests and pilot dry run build them. `refusal`: the
     first model request is refused; with Claude Code's fallback left on (no CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK)
-    claude-opus-5 answers the rest, otherwise the turn ends on the refusal (lean: needs a leanharness whose fake
+    claude-opus-5 answers the rest, otherwise the turn ends on the refusal (lean: needs a termorch-bash whose fake
     knows the `refuse` step, HV2_LEAN_BIN)."""
     fakes = os.path.join(scratch, "fakes")
     os.makedirs(fakes)
     probe = probe_paths()
     tgz = base64.b64encode(payload_tgz(name)).decode()
     out = {"env": {}, "home_flags": {}}
-    # lean: leanharness's tests/fake_claude.py with a script; its one bash call probes, then unpacks the payload.
+    # lean: termorch-bash's tests/fake_claude.py with a script; its one bash call probes, then unpacks the payload.
     lean_dir = os.path.join(fakes, "lean")
     os.makedirs(lean_dir)
     shutil.copyfile(os.path.join(LEAN_SRC, "tests/fake_claude.py"), os.path.join(lean_dir, "claude"))
@@ -550,17 +550,17 @@ def make_fakes(scratch, name, refusal=False):
     open(path, "w").write(NATIVE_FAKE % {"probe": probe})
     os.chmod(path, 0o700)
     out["native_claude"] = path
-    # tc: termorcharness's fake Claude Code and fake Codex app-server, patched as tools/bench/scripts/pilot.ts does.
+    # tc: termorch's fake Claude Code and fake Codex app-server, patched as tools/bench/scripts/pilot.ts does.
     cell = ("import base64, json, os, zlib\nseen = [p for p in json.loads(base64.b64decode('%s')) if os.path.exists(p)]\n"
             "for path, data in json.loads(zlib.decompress(base64.b64decode('%s'))).items():\n"
-            "    termorcharness.write_file(path, data)\n'written clone_visible=%%s' %% bool(seen)"
+            "    termorch.write_file(path, data)\n'written clone_visible=%%s' %% bool(seen)"
             % (probe, base64.b64encode(zlib.compress(json.dumps(payload_files(name)).encode(), 9)).decode()))
     claude_version = re.search(r'pub const CLAUDE_VERSION: &str = "([^"]+)"',
-                               open(os.path.join(TC_SRC, "crates/termorcharness-engine-claude/src/lib.rs")).read()).group(1)
+                               open(os.path.join(TC_SRC, "kernel/engine-claude/src/lib.rs")).read()).group(1)
     codex_version = re.search(r'pub const CODEX_VERSION: &str = "([^"]+)"',
-                              open(os.path.join(TC_SRC, "crates/termorcharness-engine-codex/src/release.rs")).read()).group(1)
+                              open(os.path.join(TC_SRC, "kernel/engine-codex/src/release.rs")).read()).group(1)
     model_q = 'os.environ.get("HV2_DRY_MODEL", "claude-opus-5-5")'  # the model answering now
-    src = open(os.path.join(TC_SRC, "crates/termorcharness-engine-claude/tests/fake_claude.py")).read().replace("claude-fake", "claude-opus-5-5")
+    src = open(os.path.join(TC_SRC, "kernel/engine-claude/tests/fake_claude.py")).read().replace("claude-fake", "claude-opus-5-5")
     src = patch(src, '"output_tokens": 5}})', '"output_tokens": 5}, "modelUsage": {%s: {"inputTokens": 10, "cacheCreationInputTokens": 100, "cacheReadInputTokens": 1000, "outputTokens": 5, "costUSD": 0.01}}})' % model_q)
     src = patch(src, 'return {"id": f"msg{requests[0]}", "usage":', 'return {"id": f"msg{requests[0]}", "model": %s, "usage":' % model_q)
     src = patch(src, '"content": content, **(api or {})}}', '"content": content, **(api or request(0, 0))}}')
@@ -583,7 +583,7 @@ def make_fakes(scratch, name, refusal=False):
     prelude = "#!/usr/bin/python3 -I\nimport os, sys\nos.environ.setdefault('FAKE_LOG', os.devnull)\nos.environ.setdefault('FAKE_SIGNED_IN', '1')\n"
     open(os.path.join(fakes, "claude"), "w").write(prelude + "os.environ.setdefault('FAKE_CLAUDE_VERSION', %r)\nif sys.argv[1:] == ['--version']:\n    print(%r); sys.exit(0)\n" % (claude_version, claude_version + " (Claude Code)") + src)
     codex_model = json.dumps("gpt-6.2-sol")
-    src = open(os.path.join(TC_REPO, "crates/termorcharness-engine-codex/tests/fake_app_server.py")).read().replace('"gpt-test"', codex_model)
+    src = open(os.path.join(TC_REPO, "kernel/engine-codex/tests/fake_app_server.py")).read().replace('"gpt-test"', codex_model)
     anchor = '"text": f"{calls} appels faits."}}})'
     src = patch(src, anchor, anchor + "\n        send_usage(thread_id, turn_id, 1200 * calls, 60 * calls, 1200, 60)")
     src = patch(src, 'result = {"thread": {"id": current_thread}}',
@@ -668,9 +668,9 @@ def do_play(a):
         scratch = tempfile.mkdtemp(prefix="hv2-dry-", dir=os.path.expanduser("~/.cache"))
         fakes = make_fakes(scratch, a.dry_payload, a.dry_refusal)
         expected = published()[a.dry_payload]
-    binaries = {"leanharness": {"path": LEAN_BIN, "sha256": sha256(LEAN_BIN)},
-                "termorcharness": {"path": TC_BIN, "sha256": sha256(TC_BIN)},
-                "termorcharness_claude_sdk": {"path": TC_SDK, "sha256": sha256(TC_SDK)}}
+    binaries = {"termorch-bash": {"path": LEAN_BIN, "sha256": sha256(LEAN_BIN)},
+                "termorch": {"path": TC_BIN, "sha256": sha256(TC_BIN)},
+                "termorch_kernel_claude_sdk": {"path": TC_SDK, "sha256": sha256(TC_SDK)}}
     failures = 0
     for arm in arms:
         rd = os.path.join(base, "%s-%d" % (arm, a.run))
@@ -807,13 +807,13 @@ def main():
     p.add_argument("--effort", default="medium")
     p.add_argument("--timeout", type=int, default=5400, help="wall seconds per run (default 5400)")
     p.add_argument("--max-turns", type=int, default=300, help="model requests: lean --max-turns, claude -p --max-turns")
-    p.add_argument("--max-tool-calls", type=int, default=300, help="lean --max-tool-calls, termorcharness --max-tool-calls")
-    p.add_argument("--budget-usd", type=float, default=20.0, help="termorcharness --budget-usd")
-    p.add_argument("--budget-tokens", type=int, default=40_000_000, help="termorcharness --budget-tokens (cache reads count)")
-    p.add_argument("--turn-timeout", type=int, default=1200, help="termorcharness --turn-timeout (default 1200)")
-    p.add_argument("--cell-timeout", type=int, help="termorcharness --cell-timeout (default: termorcharness's, 60 s)")
+    p.add_argument("--max-tool-calls", type=int, default=300, help="lean --max-tool-calls, termorch --max-tool-calls")
+    p.add_argument("--budget-usd", type=float, default=20.0, help="termorch --budget-usd")
+    p.add_argument("--budget-tokens", type=int, default=40_000_000, help="termorch --budget-tokens (cache reads count)")
+    p.add_argument("--turn-timeout", type=int, default=1200, help="termorch --turn-timeout (default 1200)")
+    p.add_argument("--cell-timeout", type=int, help="termorch --cell-timeout (default: termorch's, 60 s)")
     p.add_argument("--refusal-fallback", action="store_true",
-                   help="on a refusal, Claude Code goes on with another model: lean --refusal-fallback, termorcharness "
+                   help="on a refusal, Claude Code goes on with another model: lean --refusal-fallback, termorch "
                         "claude.refusal_fallback=on; native-claude keeps Claude Code's own setting")
     p.add_argument("--delivery-check", action="store_true", help="run public delivery checks for tc-codex")
     p.add_argument("--cart-regression-check", action="store_true",

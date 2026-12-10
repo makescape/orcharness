@@ -1,6 +1,6 @@
 """Common result format (PRD 00) and comparison report (PRD 04).
 
-    python3 -I bench/bench_results.py collect <leanharness|termorcharness|termorcharness-verify|freehand> <harbor job dir> > results.jsonl
+    python3 -I bench/bench_results.py collect <termorch-bash|termorch-kernel|termorch-kernel-verify|freehand> <harbor job dir> > results.jsonl
     python3 -I bench/bench_results.py report [--exit-points <n>] <a.jsonl> <b.jsonl> [<c.jsonl>] > rapport.md
     python3 -I bench/bench_results.py repro <run1.jsonl> <run2.jsonl>
     python3 -I bench/bench_results.py check <harbor job dir> <other arm's job dir> <config.path>=<value>...
@@ -10,7 +10,7 @@ One JSON line per trial: harness, task_id, success, turns, input_tokens, output_
 cache_read_tokens, cache_write_tokens, cost_usd, duration_s, tool_errors, plus `journal`
 (path of the trial's journal), `infra_error` (Harbor exception, ApiError, ClaudeError, ToolCheck
 or NoJournal, null
-when none) and `stop` (leanharness's stop reason, null for termorcharness).
+when none) and `stop` (termorch-bash's stop reason, null for termorch-kernel).
 `input_tokens` counts uncached input only, as the Messages API reports it.
 Standard library only: runs with any Python 3.10+.
 """
@@ -28,8 +28,8 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
-# The bench's arms: the `harness` field of a line. Both termorcharness arms read its journal.
-HARNESSES = ("leanharness", "termorcharness", "termorcharness-verify")
+# The bench's arms: the `harness` field of a line. Both termorch-kernel arms read its journal.
+HARNESSES = ("termorch-bash", "termorch-kernel", "termorch-kernel-verify")
 FREEHAND_REV = "608160a91accf4c7c445c4a6c0e793cf3388a59a"
 WITNESS_TASKS = {"t01-bugfix-stats", "t03-csv-summary"}
 # The files actually uploaded by the pinned Harbor adapter, relative to agent/harness/.
@@ -48,11 +48,11 @@ FREEHAND_PAYLOAD = {
     "src/wsclient.py": "fd24c9e236e3ffc841ce02cdf85473a56d2e3a212c88fd365bbb4024ae2e5821",
 }
 # The exit rule (owner's decision): the verify arm against the product-defaults arm.
-BASE_ARM, VERIFY_ARM = "termorcharness", "termorcharness-verify"
+BASE_ARM, VERIFY_ARM = "termorch-kernel", "termorch-kernel-verify"
 FIELDS = ("harness", "task_id", "success", "turns", "input_tokens", "output_tokens",
           "cache_read_tokens", "cache_write_tokens", "cost_usd", "duration_s", "tool_errors")
 # $ per million tokens: (input, cache read, cache write 5 min, output, cache write 1 h). Same
-# figures as termorcharness (crates/termorcharness-core/src/harness/budget/prices.rs at
+# figures as termorch-kernel (kernel/core/src/harness/budget/prices.rs at
 # TERMORCH_COMMIT, its Claude rows), so both harnesses are priced alike: the models Claude Code
 # may fall back to are there. An unknown model (Haiku, left out there too) is never guessed: cost null.
 PRICES = {
@@ -84,20 +84,20 @@ def freehand_usage(calls, totals):
     if min(uncached, read, written, output) < 0:
         raise ValueError("inconsistent FreeHand counters")
     return dict(input_tokens=uncached, cache_read_tokens=read, cache_write_tokens=written, output_tokens=output)
-LEAN_JOURNAL = "leanharness.jsonl"
+LEAN_JOURNAL = "termorch-bash.jsonl"
 # Harbor's exceptions that say the infrastructure, not the harness, ended a trial (the list of
 # codeharness-tbench/bilan.py), plus any exception without a verifier reward. A time limit
 # (AgentTimeoutError) is the harness's: its trial keeps its verifier reward and stays in.
 INFRASTRUCTURE = {"AgentSetupTimeoutError", "EnvironmentStartTimeoutError", "NonZeroAgentExitCodeError"}
 TERMORCH_JOURNAL = "journal.sqlite3"
-# Stops of leanharness's claude backend that are not the model's: Claude Code ended in error
+# Stops of termorch-bash's claude backend that are not the model's: Claude Code ended in error
 # (signed out, API unreachable...; its `result` line says which), or its session exposed
 # another tool than `bash` (another Claude Code version).
 CLAUDE_STOPS = {"claude_error": "ClaudeError", "tool_check": "ToolCheck"}
 
 
 def requests(lines: list[dict]) -> list[dict]:
-    """The request lines of a leanharness journal, the last one of each `message_id`: the claude
+    """The request lines of a termorch-bash journal, the last one of each `message_id`: the claude
     backend journals a request before its tool call runs, then again if later frames add to it."""
     last = {}
     for i, r in enumerate(lines):
@@ -115,12 +115,12 @@ RESULT_USAGE = {"input_tokens": "input_tokens", "cache_read_tokens": "cache_read
 
 
 def lean_cost(lines: list[dict], default_model: str | None) -> float | None:
-    """Cost of a leanharness journal at each model's price: the model of each request
+    """Cost of a termorch-bash journal at each model's price: the model of each request
     (`default_model` for a line without one, the api backend's), raised per kind to Claude
     Code's `modelUsage` when it counted more (frames not seen, another model's requests), and
     for a single model to the `result`'s `usage`. The 5 min writes the `result` counts beyond
     the frames' go to the writes the frames did not split; the rest is priced at the journal's
-    `cache_ttl` (its `start` line), else at 1 h as termorcharness does (`split` in
+    `cache_ttl` (its `start` line), else at 1 h as termorch-kernel does (`split` in
     engine/usage.rs), except the api backend's, which asks 5 min writes only. A model without a
     price leaves the cost unknown."""
     ttl = next((r.get("cache_ttl") for r in lines if r.get("role") == "start"), None)
@@ -169,7 +169,7 @@ def lean_cost(lines: list[dict], default_model: str | None) -> float | None:
 
 
 def lean_totals(lines: list[dict]) -> dict:
-    """Totals of a leanharness journal: its `summary` line (the claude backend reconciles it
+    """Totals of a termorch-bash journal: its `summary` line (the claude backend reconciles it
     with Claude Code's `result`), else its request lines: a trial cut by the time limit has
     no `summary` line, its requests still count."""
     turns = requests(lines)
@@ -213,7 +213,7 @@ def read_jsonl(path: Path) -> list[dict]:
 
 
 def termorch_totals(journal: Path) -> dict:
-    """termorcharness's own count (budget.usage, as its Harbor agent reads it), its API
+    """termorch-kernel's own count (budget.usage, as its Harbor agent reads it), its API
     requests (engine.claude.request) and its failed kernel cells (run_code)."""
     with closing(sqlite3.connect(journal.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         rows = lambda kind: [json.loads(r[0]) for r in db.execute(  # noqa: E731
@@ -313,7 +313,7 @@ def collect(harness: str, job: Path) -> list[dict]:
             "duration_s": seconds(result.get("agent_execution")),
             "tool_errors": None,
             "journal": None,
-            # leanharness's stop reason (end_turn, max_tool_calls, api_error...); null for termorcharness.
+            # termorch-bash's stop reason (end_turn, max_tool_calls, api_error...); null for termorch-kernel.
             "stop": None,
             # Without a verifier reward (Docker failure, cancelled job), the harness was not judged.
             "infra_error": exception if exception in INFRASTRUCTURE or (exception and reward is None) else None,
@@ -327,7 +327,7 @@ def collect(harness: str, job: Path) -> list[dict]:
             totals = freehand_harbor(agent_dir, line["task_id"], model)
             line["infra_error"] = line["infra_error"] or totals.pop("infra_error", None)
             line.update(totals)
-        elif harness == "leanharness" and (agent_dir / LEAN_JOURNAL).is_file():
+        elif harness == "termorch-bash" and (agent_dir / LEAN_JOURNAL).is_file():
             journal = agent_dir / LEAN_JOURNAL
             records = read_jsonl(journal)
             totals = lean_totals(records)
@@ -339,9 +339,9 @@ def collect(harness: str, job: Path) -> list[dict]:
             line["effort"] = start.get("effort", line["effort"])
             if start.get("backend") == "api":
                 line["transport"] = "anthropic-messages"
-        elif harness == "leanharness":
-            # leanharness never started (usage error 2, no container found, binary not runnable):
-            # not a model failure. Its reason is in agent/leanharness.txt.
+        elif harness == "termorch-bash":
+            # termorch-bash never started (usage error 2, no container found, binary not runnable):
+            # not a model failure. Its reason is in agent/termorch-bash.txt.
             line["infra_error"] = line["infra_error"] or "NoJournal"
         elif (agent_dir / TERMORCH_JOURNAL).is_file():
             journal = agent_dir / TERMORCH_JOURNAL
@@ -468,7 +468,7 @@ def duplicates(lines: list[dict]) -> list[str]:
 
 def exit_rule(by: dict, points: int) -> list[str]:
     """The owner's rule: the verify arm is kept only if its success rate beats the product-defaults
-    arm by `points` at least, on the tasks both judged (leanharness's exclusions do not enter it),
+    arm by `points` at least, on the tasks both judged (termorch-bash's exclusions do not enter it),
     with what it spent more in tokens and in cost."""
     base, verify = by[BASE_ARM], by[VERIFY_ARM]
     common = sorted(t for t in base if t in verify and not base[t]["infra_error"] and not verify[t]["infra_error"])
@@ -519,11 +519,11 @@ def report(runs: list[list[dict]], exit_points: int | None = None) -> str:
                          "infrastructure error or not played by every arm)")
     stats = {h: summary([by[h][t] for t in shared]) for h in arms}
     out = [
-        "# leanharness / termorcharness comparison bench",
+        "# termorch-bash / termorch-kernel comparison bench",
         "",
         f"Tasks compared: {len(shared)} (played by every arm without an infrastructure error).",
         "Common limit: tool calls (bash command / `run_code` cell) and time; the number of requests "
-        "to the model is not capped the same way (termorcharness v0.2.4 has no such cap).",
+        "to the model is not capped the same way (termorch-kernel v0.2.4 has no such cap).",
     ]
     for arm in arms:
         attempts = list(by[arm].values())
@@ -533,7 +533,7 @@ def report(runs: list[list[dict]], exit_points: int | None = None) -> str:
         out.append(f"{arm}: {delivered}/{len(attempts)} tasks delivered over all attempts, "
                    f"total cost {fmt(cost, 2)} $, cost per delivery {fmt(per_delivery, 2)} $.")
     if VERIFY_ARM in arms:
-        out.append(f"{VERIFY_ARM}: termorcharness counts the tool call limit per turn and its goal "
+        out.append(f"{VERIFY_ARM}: termorch-kernel counts the tool call limit per turn and its goal "
                    "loop opens a turn per restart; for this arm, the effective common limit is time.")
     if excluded:
         out.append(f"Tasks excluded: {len(excluded)} ({', '.join(excluded)}).")
@@ -552,8 +552,8 @@ def report(runs: list[list[dict]], exit_points: int | None = None) -> str:
     if exit_points is not None and BASE_ARM in arms and VERIFY_ARM in arms:
         out += exit_rule(by, exit_points)
     names = " / ".join(arms)
-    out += ["", "Tool errors: not comparable from one harness to the other. leanharness counts each bash command "
-            "that exited in error or was cut (a `grep` without a result counts); termorcharness, each "
+    out += ["", "Tool errors: not comparable from one harness to the other. termorch-bash counts each bash command "
+            "that exited in error or was cut (a `grep` without a result counts); termorch-kernel, each "
             "`run_code` cell whose Python code raised an exception.",
             "", "## The 5 tasks with the largest gap", "",
             "Order: different verdict first, then largest gap in total tokens.", "",

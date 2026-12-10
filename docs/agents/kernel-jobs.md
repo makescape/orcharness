@@ -3,10 +3,10 @@
 `kernel.jobs` lets a cell start commands that outlive it. It is on by default since 21/11/2026; reopen the session
 after changing machine flags.
 
-`termorcharness.run(command, timeout=600)` starts a command and returns a handle at once. `command` is a shell command line
-(run as `/bin/sh -c command`) or a list of arguments; `termorcharness.start_job(argv, timeout=600)` remains for argument
+`termorch.run(command, timeout=600)` starts a command and returns a handle at once. `command` is a shell command line
+(run as `/bin/sh -c command`) or a list of arguments; `termorch.start_job(argv, timeout=600)` remains for argument
 lists. The handle has `id`, `running`, `status()`, `tail(lines=50)`, `output()` (the last 200 lines retained),
-`wait(timeout=None)` and `cancel()`. `termorcharness.job(id)` rebuilds a handle. Use `handle.wait()` in the main thread
+`wait(timeout=None)` and `cancel()`. `termorch.job(id)` rebuilds a handle. Use `handle.wait()` in the main thread
 of a cell to wait for the command. The host returns its final status as soon as it ends, subject to the command's
 own limit. An explicit wait timeout returns the current status, which may still be `running`. The cell's wall time
 limit pauses while waiting and resumes when the call returns. Interrupting the cell or stopping the turn ends the wait.
@@ -18,7 +18,7 @@ When a refresh reaches the harness, an unchanged status reuses the previous auth
 **Rights.** A command runs in its own kernel process with the task kernel's profile: the same sandbox, the worktree
 writable as it is to a cell, read-only in Plan mode, protected paths denied, unconfined in Full access like the
 kernel. It can do nothing a cell could not, so it needs no extra confinement; in Ask mode its start is a card of its
-own (« Lancer en arrière-plan : … »). Its `HOME` is its own scratch directory, also in `TERMORCHARNESS_JOB_SCRATCH`. Before
+own (« Lancer en arrière-plan : … »). Its `HOME` is its own scratch directory, also in `TERMORCH_KERNEL_JOB_SCRATCH`. Before
 21/11/2026 a job was always read-only: a build or a test run that writes could not run as one.
 
 **Limits.** Eight commands at once; a timeout from 1 s to 24 h (`timeout=None`); at most the latest 1 MiB of combined output
@@ -32,15 +32,15 @@ cleanup is the kernel's own). Windows waits for AppContainer validation and the 
 **Ending.** Close, a mode change (profile change), Git restore, rebase and task revocation cancel running
 commands. A cancelled or timed-out command first gets SIGTERM, sent to its kernel's process group, and up to 3 s to clean
 up (git's `index.lock`, a half-written file); then the group is killed, 4 s after the stop at the latest. Reopen reconciles unfinished entries to interrupted without replaying them. On macOS, cleanup
-covers the process group; a program that deliberately calls `setsid` can termorcharness it while remaining sandboxed. Linux
+covers the process group; a program that deliberately calls `setsid` can termorch it while remaining sandboxed. Linux
 Landlock uses the normal PID-namespace launcher, which also bounds detached descendants.
 
 **Telling the model.** The journal has `kernel.job_started` (`id`, `command` cut at 2000 characters, `timeout`) and
 `kernel.job_finished` (`id`, `status`, `exitCode`, `durationMs`, and `limit` as in `kernel.result` when the status
 is `cpu_limit` or `memory_limit`, [kernel limits](kernel-limits.md)). The line the model reads then names the cap and
 its value. A command that ended before or during a cell is
-told with that cell's result (`[termorcharness] Background commands finished:` and one line per command), recorded as
-`kernel.jobs_noticed`; the others open the next turn's prompt (`[termorcharness background commands finished]`, `rlmJobs` of
+told with that cell's result (`[termorch] Background commands finished:` and one line per command), recorded as
+`kernel.jobs_noticed`; the others open the next turn's prompt (`[termorch background commands finished]`, `rlmJobs` of
 `turn.started`). Each is told once. A command whose end a `wait()` or a status read already returned (the `status` of
 that call's `host.result` summary, recorded since 04/12/2026) is not told again: before, every command a cell had
 waited for came back in a notice after that cell. The first cell result after a command starts also reminds the model, in English,

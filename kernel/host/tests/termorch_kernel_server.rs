@@ -1,0 +1,318 @@
+//! `termorch-kernel-server` from the outside (DEV-ESC-86): the binary as `ssh` starts it, on a
+//! HOME of its own, reached on its socket as `attach` reaches it, with the scripted ACP
+//! agent of `termorch-kernel-engine-acp` standing in for OpenCode (`TERMORCH_KERNEL_OPENCODE`), so no
+//! model runs. On a kernel with Landlock it keeps the machine's sandbox: a canary in a
+//! secret store of the home (`.ssh`) reads as missing, while the rest of the home stays
+//! readable (owner decision of 09/12/2026, #179), and Plan makes the kernel read-only.
+//! Without it, or with `TERMORCH_KERNEL_SANDBOX=host`, it falls back to the account's rights,
+//! says why, and refuses Plan.
+//!
+//! Linux only, built with `--features server`. In Docker, as a user who is not root,
+//! with `--security-opt seccomp=unconfined --security-opt systempaths=unconfined` for
+//! Landlock, or without them for the fallback (`docs/agents/remote-hosts.md`).
+#![cfg(target_os = "linux")]
+#[path = "../../cli/tests/support/executable.rs"]
+mod executable_fixture;
+
+use serde_json::{json, Value};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+use termorch_kernel_host::daemon::local::Connection;
+
+const SERVER: &str = env!("CARGO_BIN_EXE_termorch-kernel-server");
+const FAKE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../engine-acp/tests/fake_acp.py"
+);
+const WAIT: Duration = Duration::from_secs(60);
+
+/// What the kernel tries: a canary in a secret store of the home, then a write in its folder. Each line
+/// it prints is joined at run time, so the cell's source in the transcript never
+/// matches what the test looks for.
+const CELL: &str = "\
+try:
+    open(CANARY).read()
+    print('CANARY', 'READ')
+except OSError as error:
+    print('CANARY', type(error).__name__)
+try:
+    open('written.txt', 'w').write('x')
+    print('WROTE', 'OK')
+except OSError as error:
+    print('WRITE', type(error).__name__)
+";
+
+/// `termorch-kernel-server daemon` on its HOME, killed if the test ends early.
+struct Server {
+    child: Child,
+    home: PathBuf,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Server {
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.home.join("server.log")).unwrap_or_default()
+    }
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A HOME with termorch's data: no Python environment to download, and the engine
+/// sandbox as `engine_sandbox` says.
+fn home(dir: &Path, name: &str, engine_sandbox: bool) -> PathBuf {
+    use termorch_kernel_core::flags::{write_file, Flag};
+    let home = dir.join(name);
+    let data = home.join(".termorch").join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    write_file(&data, Flag::PythonEnv, Some(false)).unwrap();
+    write_file(&data, Flag::EngineSandbox, Some(engine_sandbox)).unwrap();
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(canary(&home), "secret\n").unwrap();
+    home
+}
+
+/// The canary: in `.ssh`, a secret store the kernel never reads, whatever it may read of
+/// the rest of the home (#179, #217).
+fn canary(home: &Path) -> PathBuf {
+    home.join(".ssh").join("canary.txt")
+}
+
+/// The scripted agent as OpenCode, running `CELL` once per turn.
+fn agent(dir: &Path, python: &Path, canary: &Path) -> PathBuf {
+    let code = dir.join("cell.py");
+    std::fs::write(
+        &code,
+        format!("CANARY = {:?}\n{CELL}", canary.display().to_string()),
+    )
+    .unwrap();
+    let script = dir.join("opencode");
+    executable_fixture::write(
+        &script,
+        format!(
+            "#!/bin/sh\nexec '{}' '{FAKE}' FAKE_NAME=OpenCode FAKE_VERSION={} FAKE_TURN=code '{}' \"$@\"\n",
+            python.display(),
+            termorch_kernel_engine_acp::opencode::OPENCODE_VERSION,
+            format_args!("FAKE_CODE={}", code.display()),
+        ),
+        0o755,
+    );
+    script
+}
+
+fn spawn(home: &Path, agent: &Path, sandbox: Option<&str>) -> Server {
+    let log = std::fs::File::create(home.join("server.log")).unwrap();
+    let mut command = Command::new(SERVER);
+    command
+        .arg("daemon")
+        .env("HOME", home)
+        .env("TERMORCH_KERNEL_OPENCODE", agent)
+        .env_remove("TERMORCH_KERNEL_SANDBOX")
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log);
+    if let Some(sandbox) = sandbox {
+        command.env("TERMORCH_KERNEL_SANDBOX", sandbox);
+    }
+    let server = Server {
+        child: command.spawn().unwrap(),
+        home: home.to_path_buf(),
+    };
+    let socket = home.join(".termorch").join("server.sock");
+    until("termorch-kernel-server did not open its socket", || {
+        UnixStream::connect(&socket).is_ok()
+    });
+    server
+}
+
+fn connect(server: &Server) -> Connection {
+    let socket = server.home.join(".termorch").join("server.sock");
+    Connection::open(UnixStream::connect(socket).unwrap(), |_| {}, || {}).unwrap()
+}
+
+fn folder(dir: &Path, name: &str) -> PathBuf {
+    let folder = dir.join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("a.txt"), "a\n").unwrap();
+    folder
+}
+
+fn start(window: &Connection, task: &str, folder: &Path, mode: &str) -> Result<Value, String> {
+    window.call(
+        "harness_start",
+        json!({
+            "taskId": task,
+            "repo": folder,
+            "engine": "opencode",
+            "placement": "folder",
+            "permissionMode": mode,
+            "consigne": "Work.",
+            "attachments": [],
+        }),
+    )
+}
+
+/// The reply of the task's first turn, once it is over.
+fn reply(window: &Connection, task: &str) -> String {
+    until("the turn did not end", || {
+        let snapshot = window.call("subscribe", Value::Null).unwrap();
+        snapshot["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["taskId"] == task && t["state"] == "idle")
+    });
+    window
+        .call("harness_transcript", json!({ "taskId": task }))
+        .unwrap()
+        .to_string()
+}
+
+fn ready() -> Option<PathBuf> {
+    let python = termorch_kernel_python::find_python();
+    if python.is_none() {
+        termorch_kernel_sandbox::testing::skip(
+            "the scripted agent is a Python 3 script, not found here",
+        );
+    }
+    python
+}
+
+#[test]
+fn termorch_kernel_server_keeps_landlock_or_says_why_it_runs_without_sandbox() {
+    let Some(python) = ready() else { return };
+    let dir = tempfile::tempdir().unwrap();
+
+    // The engine sandbox follows `engine_sandboxed`, as in the Linux app.
+    let home = home(dir.path(), "home", true);
+    let agent = agent(dir.path(), &python, &canary(&home));
+    let server = spawn(&home, &agent, None);
+    let window = connect(&server);
+    let status = window.call("harness_status", Value::Null).unwrap();
+    assert_eq!(status["available"], true, "{status}");
+    if status["sandbox"] == "host" {
+        // No Landlock here: the account's rights, and the Linux app's diagnosis.
+        let reason = status["sandboxReason"].as_str().unwrap_or_default();
+        assert!(reason.starts_with("Linux"), "{status}");
+        assert_eq!(status["engineSandbox"], false, "{status}");
+        assert!(server.log().contains(reason), "{}", server.log());
+        let refused = start(
+            &window,
+            "desk-esc86-plan-host",
+            &folder(dir.path(), "plan"),
+            "plan",
+        );
+        assert!(refused.is_err_and(|e| e.contains("Plan")));
+        termorch_kernel_sandbox::testing::skip(format_args!(
+            "Landlock missing, fallback checked ({reason}): confinement not checked"
+        ));
+        return;
+    }
+    assert_eq!(status["sandbox"], "landlock", "{status}");
+    // Without user namespaces, Landlock alone: said partial, with its cause. A secret
+    // store is then unreadable rather than hidden.
+    let partial = status["sandboxReason"].as_str().map(str::to_owned);
+    match &partial {
+        Some(reason) => {
+            assert!(reason.contains("partial confinement"), "{status}");
+            assert!(server.log().contains(reason.as_str()), "{}", server.log());
+        }
+        None => assert!(
+            server.log().contains("(sandbox: landlock)"),
+            "{}",
+            server.log()
+        ),
+    }
+    let canary = if partial.is_some() {
+        "CANARY PermissionError"
+    } else {
+        "CANARY FileNotFoundError"
+    };
+    assert_eq!(status["engineSandbox"], true, "{status}");
+    window.call("server_shutdown", Value::Null).unwrap();
+    drop((window, server));
+
+    // What follows checks the kernel's confinement alone: the engine sandbox off for the
+    // scripted agent, the kernel still isolated.
+    let data = home.join(".termorch").join("data");
+    termorch_kernel_core::flags::write_file(
+        &data,
+        termorch_kernel_core::flags::Flag::EngineSandbox,
+        Some(false),
+    )
+    .unwrap();
+    let server = spawn(&home, &agent, None);
+    let window = connect(&server);
+
+    // Auto: the kernel writes in its folder and cannot see outside it.
+    let work = folder(dir.path(), "auto");
+    start(&window, "desk-esc86-auto", &work, "auto").unwrap();
+    let auto = reply(&window, "desk-esc86-auto");
+    assert!(auto.contains(canary), "{auto}");
+    assert!(auto.contains("WROTE OK"), "{auto}");
+    assert!(work.join("written.txt").exists());
+
+    // Plan, refused on `host`: here the kernel is read-only.
+    let plan = folder(dir.path(), "plan");
+    start(&window, "desk-esc86-plan", &plan, "plan").unwrap();
+    let read_only = reply(&window, "desk-esc86-plan");
+    assert!(read_only.contains(canary), "{read_only}");
+    assert!(read_only.contains("WRITE PermissionError"), "{read_only}");
+    assert!(!plan.join("written.txt").exists());
+
+    window.call("server_shutdown", Value::Null).unwrap();
+}
+
+#[test]
+fn termorch_kernel_server_asked_for_host_runs_with_the_account_rights_and_refuses_plan() {
+    let Some(python) = ready() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let home = home(dir.path(), "home", true);
+    let agent = agent(dir.path(), &python, &canary(&home));
+    let server = spawn(&home, &agent, Some("host"));
+    let window = connect(&server);
+    let status = window.call("harness_status", Value::Null).unwrap();
+    assert_eq!(status["sandbox"], "host", "{status}");
+    assert!(
+        status["sandboxReason"]
+            .as_str()
+            .is_some_and(|r| r.contains("TERMORCH_KERNEL_SANDBOX=host")),
+        "{status}"
+    );
+    assert_eq!(status["engineSandbox"], false, "{status}");
+    assert!(
+        server
+            .log()
+            .contains("(sandbox: host, TERMORCH_KERNEL_SANDBOX=host"),
+        "{}",
+        server.log()
+    );
+
+    let refused = start(
+        &window,
+        "desk-esc86-plan-asked",
+        &folder(dir.path(), "plan"),
+        "plan",
+    );
+    assert!(refused.is_err_and(|e| e.contains("Plan")));
+
+    // Nothing confines the kernel: it reads the canary, as the account would.
+    let work = folder(dir.path(), "auto");
+    start(&window, "desk-esc86-host", &work, "auto").unwrap();
+    let auto = reply(&window, "desk-esc86-host");
+    assert!(auto.contains("CANARY READ"), "{auto}");
+    window.call("server_shutdown", Value::Null).unwrap();
+}

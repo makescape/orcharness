@@ -15,7 +15,7 @@ with `taskId` and `kind` together, `harness_journal` reads all events of that ki
 ## Engine compaction
 
 Outside `runtime.context` (where the harness compacts, `runtime.compacted`, see [task runtime](task-runtime.md)), the
-engine compacts its own context when it fills. Termorcharness does not start or prevent it: it only records what the engine
+engine compacts its own context when it fills. Termorch does not start or prevent it: it only records what the engine
 reports (28/11/2026), as a journal event and a thread notice (`projection/engines.rs`), and the bench counts it apart
 (`engineCompactions` in the run's `runtime` block, next to the harness's `compactions`). An auxiliary session
 (reviewer, context summary) journals its engine events nested in `runtime.auxiliary_event` (`role`, `kind` without
@@ -28,7 +28,7 @@ summary · …"), its other events stay out of it. `engineCompactions` adds the 
   `engine.claude.compacted` with `trigger` (`auto` or `manual`), `preTokens`, and `postTokens` and `durationMs` when
   given (optional in the type). A `system/status` frame with `compact_result: "failed"` journals
   `engine.claude.compaction_failed` with `compact_error`. The start (`status: "compacting"`) is not journaled. The
-  persistent session of `runtime.context` turns Claude Code's automatic compaction off (`claude-sdk/src/main.ts`).
+  persistent session of `runtime.context` turns Claude Code's automatic compaction off (`kernel/claude-sdk/src/main.ts`).
   The frames of the test (`FAKE_TURN=compaction` in `tests/fake_claude.py`) follow those types; no real compaction has
   been recorded yet.
 - **Codex**: `item/completed` with a `contextCompaction` item journals `engine.codex.compacted` (`id`, `turnId`). The
@@ -39,4 +39,4 @@ summary · …"), its other events stay out of it. `engineCompactions` adds the 
   compaction (`FAKE_TURN=compaction` in `tests/fake_app_server.py`). With `runtime.context`, the thread starts with
   `model_auto_compact_token_limit` at its maximum.
 - **ACP agents** (OpenCode): no compaction signal is read; OpenCode compacts through its hidden `compaction` agent and
-  termorcharness journals nothing for it.
+  termorch journals nothing for it.

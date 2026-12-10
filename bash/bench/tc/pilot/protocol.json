@@ -1,7 +1,7 @@
 {
-  "format": "termorcharness-pilot-protocol/1",
+  "format": "termorch-kernel-pilot-protocol/1",
   "version": 3,
-  "comment": "Pilot bench: Claude Code and Codex, native and through termorcharness, against Pi on a ChatGPT subscription. README.md says what each field means and what the pilot can conclude.",
+  "comment": "Pilot bench: Claude Code and Codex, native and through termorch-kernel, against Pi on a ChatGPT subscription. README.md says what each field means and what the pilot can conclude.",
   "repeat": 3,
   "cases": [
     "multifile",
@@ -29,7 +29,7 @@
   },
   "unseenRequests": {
     "claude-native": { "count": 2, "source": "Claude Code native keeps its Agent tool, whose agent can run in the background (sdk-tools.d.ts, Agent run_in_background) while the main loop's request is under way" },
-    "claude-harness": { "count": 1, "source": "termorcharness's Claude arm allows its own tools only (--allowedTools, engine-claude lib.rs): one request at a time" },
+    "claude-harness": { "count": 1, "source": "termorch-kernel's Claude arm allows its own tools only (--allowedTools, engine-claude lib.rs): one request at a time" },
     "codex-native": { "count": 1, "source": "one turn of the Codex app server at a time, its usage reported per turn" },
     "codex-harness": { "count": 1, "source": "one turn of the Codex app server at a time, its usage reported per turn" },
     "pi": { "count": 4, "source": "Pi 1.7.0 settings defaults, retry.maxRetries 3, plus the first attempt (a lost answer is tried again unseen); a compaction's two calls fit inside" }
@@ -50,9 +50,9 @@
   "providerErrorStreak": 3,
   "arms": [
     {"id": "claude-native", "kind": "bench", "provider": "claude", "engine": "claude@natif", "flags": ["claude.sdk=off", "runtime.context=off", "runtime.verify=off"]},
-    {"id": "claude-harness", "kind": "bench", "provider": "claude", "engine": "claude@termorcharness", "flags": ["claude.sdk=on", "runtime.context=off", "runtime.verify=off"]},
+    {"id": "claude-harness", "kind": "bench", "provider": "claude", "engine": "claude@termorch-kernel", "flags": ["claude.sdk=on", "runtime.context=off", "runtime.verify=off"]},
     {"id": "codex-native", "kind": "bench", "provider": "codex", "engine": "codex@natif", "flags": ["runtime.context=off", "runtime.verify=off"]},
-    {"id": "codex-harness", "kind": "bench", "provider": "codex", "engine": "codex@termorcharness", "flags": ["runtime.context=off", "runtime.verify=off"]},
+    {"id": "codex-harness", "kind": "bench", "provider": "codex", "engine": "codex@termorch-kernel", "flags": ["runtime.context=off", "runtime.verify=off"]},
     {"id": "pi", "kind": "pi", "provider": "pi", "piProvider": "openai-codex"}
   ]
 }

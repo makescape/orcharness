@@ -1,0 +1,327 @@
+//! The harness: drives the engine, checks every effect against the policy,
+//! executes code in the sandboxed kernel, checkpoints the worktree and
+//! journals each step before publishing it.
+//!
+//! Turn: consigne → engine → tool request → policy / card → kernel run(code)
+//! → HostCall checks → checkpoint → journal. A refusal goes back to the
+//! engine and nothing runs.
+//!
+//! - [`config`]: configuration, status and errors
+//! - [`sink`]: where committed events are published (UI, terminal)
+//! - [`task`]: a task from its worktree and kernel to its closing
+//! - [`delete`]: a task deleted by the user, from its data to its journal
+//! - [`checkpoints`]: back to a checkpoint, or a new task forked from one
+//! - [`rebase`]: a task's change replayed on the project's current commit (`changes.rebase`)
+//! - [`publish`]: a task's change pushed as one commit on a new branch (flag `changes.publish`)
+//! - [`turn`]: one turn, the engine loop and its checkpoint
+//! - [`authorize`]: policy, cards and decisions, all journaled
+//! - [`grants`]: answers that cover a request for the turn or the task
+//! - [`budget`]: tokens and API-equivalent dollars a task may spend
+//! - [`places`]: how many turns of an engine run at once, the others in line
+//! - [`taint`]: what made a task tainted, so that what leaves the machine takes a card
+//! - [`secrets`]: the values of the task's secret files, masked in what the model and the journal get
+//! - [`secret_watch`]: a secret file a running cell writes, read before its output is published
+//! - [`cell`]: `run_code` in the task kernel, and what the engine gets back
+//! - [`agents`]: `delegate`, read-only sub-agents on the task's worktree
+//! - [`declared_agents`]: agents declared once (`agents/*.md`), run by `delegate(agent=…)`
+//! - [`workers`]: `spawn_task`, `wait`, `result`: workers that write, each a task of its own
+//! - [`plan`]: `plan_tasks`: a graph of workers, journaled, started as their dependencies end
+//! - [`host`]: host calls made by a running cell (`termorch.*` in Python)
+//! - [`images`]: images a cell shows the model, kept by their sha256 and bounded
+//! - [`search`]: `termorch.grep`, the worktree search (flags `search.*`)
+//! - [`fs`]: reads, writes and listings beneath the worktree that never follow a link
+//! - [`rules`]: the project rules (`AGENTS.md`), read by termorch for every engine
+//! - [`trust`]: the user's trust in what a project declares, skills and MCP servers
+//! - [`skills`]: skills (`SKILL.md`) of the user and of a trusted project, for every engine
+//! - [`mcp_servers`]: MCP servers declared by the user and by a trusted project
+//! - [`python`]: which Python runs a kernel, and termorch's own environment (DEV-ESC-83)
+mod agent_interrupt;
+mod agents;
+mod apply;
+mod assembly_recovery;
+pub use assembly_recovery::assembly_recovery_needed;
+mod authorize;
+mod budget;
+mod catalog;
+mod cell;
+mod checkpoints;
+mod config;
+mod declared_agents;
+mod delete;
+mod engine_restart;
+mod fs;
+mod goal;
+mod grants;
+mod project_grants;
+pub use project_grants::ProjectRule;
+mod hooks;
+mod host;
+mod host_command;
+mod images;
+pub mod mail;
+mod mcp_servers;
+mod messages;
+mod outputs;
+pub mod placement;
+mod places;
+#[cfg(feature = "orchestration")]
+mod plan;
+mod publish;
+mod python;
+mod rebase;
+mod resume;
+mod rlm;
+mod rules;
+mod runtime;
+mod web;
+pub(crate) use web::is_web_method;
+pub use web::WebPage;
+mod search;
+mod secret_broker;
+mod secret_watch;
+mod secrets;
+mod session_metadata;
+mod shown;
+mod sink;
+mod steering;
+pub use steering::Steering;
+pub use turn::UserShellResult;
+mod skills;
+pub mod systems;
+mod taint;
+mod task;
+mod trust;
+mod turn;
+pub mod usage_summary;
+mod workers;
+mod write_diff;
+
+pub use agents::{AgentDeadline, AgentSource};
+pub use apply::{last_applied, pending_apply, Applied};
+pub use budget::{
+    cost, price, Budget, Cost, Crossing, Limit, Price, Rates, Spend, Tier, PRICES_AS_OF,
+    WARNING_RATIO,
+};
+pub use catalog::{CatalogAgent, CatalogSkill, FolderCatalog};
+pub use checkpoints::{CheckpointRestored, Forked, TurnEdit};
+pub use config::{toolchain, HarnessConfig, HarnessError, HarnessStatus, LimitCheckpoint};
+pub use declared_agents::{
+    user_agents_path, AgentOrigin, AgentWarning, DeclaredAgent, DeclaredAgents, Resolved, Role,
+    AGENTS_LIMIT,
+};
+pub use fs::{
+    list_beneath, read_beneath, write_attachment, write_attachment_new, write_beneath, Entry,
+    EntryKind,
+};
+pub use goal::{GoalAction, GoalLimits, GoalMessage, GoalSpec, GoalState, GoalStatus, GoalStep};
+pub use hooks::user_hooks_path;
+pub use mcp_servers::{
+    native_mcp_files, opencode_mcp_files, McpFileView, McpLoginView, McpProbe, McpPromptArgument,
+    McpPromptView, McpServerStatus, McpServerView, McpSettings, McpTool, McpVariables, NativeMcp,
+    ProjectMcpServer, ProjectMcpServers,
+};
+pub use places::{EnginePlaces, QueuedTurn};
+#[cfg(feature = "orchestration")]
+pub use plan::{
+    recap_line, replay as replay_plans, worker_node_state, NodeState, NodeView, PlanNode, PlanView,
+    RETIRED_PLAN,
+};
+pub use publish::{GhProgram, PublishRequest, PublishTools, Published, PullRequest, SecretScan};
+pub use python::{KernelPython, PythonEnvOutcome, PythonSource};
+pub use rebase::{moves_base, task_base, unresolved_rebase, Bases, Conflicted, Rebased};
+pub use resume::{
+    left_behind, native_resume_barred, native_session, recap, renewed_recap, restart_recap,
+    switched_recap, unfinished_turn, NativeSession, Reopened,
+};
+pub use rules::{
+    native_user_rules, read_user, user_rules_path, Audience, NativeUserRules, Origin, RuleFile,
+    Rules, RulesError, RulesFor, Skipped, UserRules, RULES_LIMIT,
+};
+pub use runtime::{
+    runtime_session_key, CompletionStatus, ReviewConfig, ReviewTrigger, Reviewer, RuntimeOptions,
+    VerificationCheck,
+};
+pub use secret_broker::{
+    reference as secret_identity_reference, Identities as SecretIdentities, SecretStore,
+    FILE as SECRET_IDENTITIES_FILE,
+};
+pub use session_metadata::SessionMetadata;
+pub use sink::{EventSink, NullSink};
+pub use skills::{
+    is_skill_path, native_user_skills, user_skills_path, NativeUserSkills, Skill, SkillOrigin,
+    SkillWarning, Skills, SKILLS_LIMIT,
+};
+pub use task::{
+    folder_history, written_by_a_task, AdmittedTurn, Identity, Task, TurnControl, Written,
+};
+pub use trust::{
+    project_of, Declaration, DeclarationKind, Declarations, ProjectTrust, Settled,
+    SkippedDeclaration, TrustRecord, TrustState,
+};
+pub use turn::TurnSummary;
+pub use workers::{WorkerRecord, WorkerSource, WorkerStart, WorkerState};
+#[cfg(feature = "orchestration")]
+pub use workers::{WorkerStatus, WorkerStep};
+
+use crate::permissions::Approver;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::{Arc, Mutex, MutexGuard};
+use termorch_kernel_sandbox as sandbox;
+use termorch_kernel_store::journal::{Event, Journal};
+use termorch_kernel_store::transcript::{self, Transcripts};
+
+pub struct Harness {
+    config: HarnessConfig,
+    /// Shared with a rebuild of the Python environment on its own thread.
+    journal: Arc<Journal>,
+    transcripts: Transcripts,
+    approver: Arc<dyn Approver>,
+    sink: Arc<dyn EventSink>,
+    next_card: AtomicU64,
+    grants: Mutex<grants::Grants>,
+    project_grants: Mutex<()>,
+    places: places::Places,
+    /// The secret values of each open task that has some ([`secrets`]).
+    secrets: Mutex<HashMap<String, Arc<crate::secret_values::SecretValues>>>,
+    /// Set once an altered Python environment is being made again: once per
+    /// process, never in a loop ([`python`]).
+    python_env_rebuild: AtomicBool,
+    /// Serializes wake decisions and their ceiling (`mail.wake`).
+    mail: Mutex<()>,
+    session_metadata: Mutex<()>,
+    /// The prompt cache of each task's conversations, for `cache.miss`.
+    cache_watch: Mutex<usage_summary::cache::CacheWatch>,
+    /// The MCP connections of open tasks and the logins under way ([`mcp_servers`]).
+    mcp: mcp_servers::McpRuntime,
+}
+
+impl Harness {
+    pub fn open(
+        mut config: HarnessConfig,
+        approver: Arc<dyn Approver>,
+        sink: Arc<dyn EventSink>,
+    ) -> Result<Self, HarnessError> {
+        std::fs::create_dir_all(&config.data_dir)?;
+        termorch_kernel_platform::restrict_dir(&config.data_dir)?;
+        // Checked here whoever built the config: a too wide directory never reaches a kernel.
+        config.toolchains = config
+            .toolchains
+            .iter()
+            .map(|dir| config::toolchain(dir, &config.data_dir))
+            .collect::<Result<_, _>>()
+            .map_err(HarnessError::Toolchain)?;
+        let journal = Arc::new(Journal::open(config.data_dir.join("journal.sqlite3"))?);
+        let transcripts = Transcripts::new(config.data_dir.join(transcript::DIR));
+        // Card ids stay unique across restarts of the app.
+        let next_card = AtomicU64::new(journal.last_seq()?.unwrap_or(0) as u64);
+        config.budget.check().map_err(HarnessError::InvalidBudget)?;
+        let places = places::Places::new(config.max_agents.clone());
+        Ok(Self {
+            config,
+            journal,
+            transcripts,
+            approver,
+            sink,
+            next_card,
+            grants: Mutex::default(),
+            project_grants: Mutex::default(),
+            places,
+            secrets: Mutex::default(),
+            python_env_rebuild: AtomicBool::new(false),
+            mail: Mutex::default(),
+            session_metadata: Mutex::default(),
+            cache_watch: Mutex::default(),
+            mcp: mcp_servers::McpRuntime::default(),
+        })
+    }
+
+    pub fn journal(&self) -> &Journal {
+        &self.journal
+    }
+
+    /// One JSONL file per task, projected from the journal as it is written.
+    pub fn transcripts(&self) -> &Transcripts {
+        &self.transcripts
+    }
+
+    pub fn status(&self) -> HarnessStatus {
+        HarnessStatus {
+            // Shown, not chosen: no digest of the managed environment per status.
+            python: self
+                .shown_python()
+                .map(|python| python.display().to_string()),
+            sandbox: sandbox::backend(),
+            data_dir: self.config.data_dir.display().to_string(),
+        }
+    }
+
+    /// A panic while the lock was held cannot leave a half-added grant: the
+    /// list is still usable.
+    fn grants(&self) -> MutexGuard<'_, grants::Grants> {
+        self.grants
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Write-before-publish: an event that failed to commit is never shown.
+    /// The transcript follows the journal; its failures never fail the turn.
+    /// A value of the task's secret files is masked in every event, whatever its kind.
+    fn record(
+        &self,
+        task_id: &str,
+        turn: Option<u32>,
+        kind: &str,
+        mut payload: Value,
+    ) -> Result<Event, HarnessError> {
+        // Images leave first, as the journal does it: the base64 of one may look like a
+        // known token format, and redacting it would keep it from being seen as an image.
+        termorch_kernel_store::redact::strip_images(&mut payload);
+        // The redaction with the masking, in one pass over the payload as it is: the
+        // journal redacts again what it writes, and finds nothing left.
+        if let Some(values) = self.secret_values(task_id) {
+            values.sanitize_value(&mut payload);
+        }
+        let event = self.journal.append(task_id, turn, kind, payload)?;
+        self.transcripts.append(&self.journal, &event);
+        self.sink.publish(&event);
+        // A request of an engine that missed the prompt cache, as it happens.
+        if usage_summary::cache::CacheWatch::watches(kind) {
+            let miss = self
+                .cache_watch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .observe(&event);
+            if let Some(miss) = miss {
+                self.record(task_id, turn, "cache.miss", miss.payload())?;
+            }
+        }
+        Ok(event)
+    }
+
+    /// A fact the host learns about a task's engine before it starts, such as the program
+    /// that runs it (DEV-ESC-82), journaled as `engine.<engine>.<what>` beside the
+    /// engine's own events. Both names are ids: lowercase letters, digits, `-` and `_`.
+    pub fn record_engine_fact(
+        &self,
+        task_id: &str,
+        engine: &str,
+        what: &str,
+        payload: Value,
+    ) -> Result<(), HarnessError> {
+        let id = |name: &str| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_".contains(c))
+        };
+        if !id(engine) || !id(what) {
+            return Err(HarnessError::Engine(crate::engine::EngineError(format!(
+                "invalid engine event: engine.{engine}.{what}"
+            ))));
+        }
+        self.record(task_id, None, &format!("engine.{engine}.{what}"), payload)
+            .map(|_| ())
+    }
+}

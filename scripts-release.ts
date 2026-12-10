@@ -1,14 +1,14 @@
 #!/usr/bin/env bun
-// Publishes termorcharness packages to `makescape/termorcharness-releases`, in two channels that
-// inser reads from `main` of that repository: `termorcharness-catalog-latest.json` (latest) and
-// `termorcharness-catalog.json` (stable).
+// Publishes termorch packages to `makescape/termorch-releases`, in two channels that
+// inser reads from `main` of that repository: `termorch-catalog-latest.json` (latest) and
+// `termorch-catalog.json` (stable).
 //
 //   bun scripts-release.ts publish [vX.Y.Z] [--add <archive>]... [--dry-run]
 //   bun scripts-release.ts promote vX.Y.Z [--dry-run]
 //
 // `publish` (by default the most recent `vX.Y.Z` tag) builds the host target's package from a clean
 // worktree of the tag, runs the package smoke test on it, adds archives built elsewhere (`--add`,
-// their `harness.json` must carry the tag's build id), uploads them as `termorcharness-<target>.tar.gz`
+// their `harness.json` must carry the tag's build id), uploads them as `termorch-<target>.tar.gz`
 // assets of the GitHub release `vX.Y.Z` (created, or completed), then adds their entries to the
 // latest catalog. `promote` copies one version's entries from the latest catalog to the stable one,
 // without rebuilding. Before promoting, run one real turn per engine through the package itself.
@@ -19,21 +19,21 @@
 // the 8 most recent versions at most and stays under 64 KiB; the existing one's signature is
 // checked before it is rewritten, and the new one's before it is sent.
 //
-// Key: `TERMORCHARNESS_RELEASE_KEY`, else `~/.config/codeharness/release-signing-key.pem` (Ed25519,
+// Key: `TERMORCH_KERNEL_RELEASE_KEY`, else `~/.config/codeharness/release-signing-key.pem` (Ed25519,
 // PKCS8 PEM). It lives on the owner's Mac only: publish from there. `--dry-run` builds, checks and
 // signs, writes the files under `dist/release/<tag>/`, and changes nothing on GitHub.
-// `TERMORCHARNESS_RELEASES_GIT` replaces the releases repository's git address (tests only).
+// `TERMORCH_KERNEL_RELEASES_GIT` replaces the releases repository's git address (tests only).
 import { createHash, createPrivateKey, createPublicKey, sign, verify, type KeyObject } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 
-export const REPOSITORY = 'makescape/termorcharness-releases'
+export const REPOSITORY = 'makescape/termorch-releases'
 /** Where inser accepts an archive from: this repository's releases, nothing else. */
 export const RELEASES = `https://github.com/${REPOSITORY}/releases/download/`
 export const CHANNELS = {
-  stable: 'termorcharness-catalog.json',
-  latest: 'termorcharness-catalog-latest.json',
+  stable: 'termorch-catalog.json',
+  latest: 'termorch-catalog-latest.json',
 } as const
 export type Channel = keyof typeof CHANNELS
 export const SCHEMA = 1
@@ -114,7 +114,7 @@ export function checkEntry(entry: Entry): void {
   if (!RPC_PROTOCOLS.includes(entry.rpcProtocol)) throw say(`protocole RPC ${entry.rpcProtocol} inconnu d'inser`)
   if (!(entry.size > 0 && entry.size <= ARCHIVE_LIMIT)) throw say(`taille ${entry.size} hors limites`)
   if (!/^[0-9a-f]{64}$/.test(entry.sha256)) throw say('sha256 invalide')
-  if (entry.url !== `${RELEASES}v${entry.version}/termorcharness-${entry.target}.tar.gz`) throw say(`adresse inattendue ${entry.url}`)
+  if (entry.url !== `${RELEASES}v${entry.version}/termorch-${entry.target}.tar.gz`) throw say(`adresse inattendue ${entry.url}`)
   if (entry.notes !== undefined) {
     if (!Array.isArray(entry.notes) || entry.notes.length > NOTES_KEPT) throw say('notes : 20 chaînes au plus')
     for (const note of entry.notes) {
@@ -229,9 +229,9 @@ function say(line: string) {
 }
 
 function loadKey(): { privateKey: KeyObject; publicHex: string } {
-  const path = process.env.TERMORCHARNESS_RELEASE_KEY || DEFAULT_KEY
+  const path = process.env.TERMORCH_KERNEL_RELEASE_KEY || DEFAULT_KEY
   if (!existsSync(path)) {
-    throw new Error(`clé de release introuvable (${path}) : publier depuis la machine qui la détient, ou TERMORCHARNESS_RELEASE_KEY`)
+    throw new Error(`clé de release introuvable (${path}) : publier depuis la machine qui la détient, ou TERMORCH_KERNEL_RELEASE_KEY`)
   }
   const privateKey = createPrivateKey(readFileSync(path))
   if (privateKey.asymmetricKeyType !== 'ed25519') throw new Error('la clé de release doit être Ed25519')
@@ -256,8 +256,8 @@ function readPackage(archive: string, build: string): Package {
     target?: string
     rpcProtocol?: number
   }
-  if (manifest.id !== 'termorcharness' || manifest.format !== 1 || typeof manifest.target !== 'string') {
-    throw new Error(`${archive} : paquet termorcharness inattendu`)
+  if (manifest.id !== 'termorch' || manifest.format !== 1 || typeof manifest.target !== 'string') {
+    throw new Error(`${archive} : paquet termorch inattendu`)
   }
   if (manifest.version !== build) {
     throw new Error(`${archive} annonce ${manifest.version}, le tag est ${build} : reconstruire depuis un arbre propre du tag`)
@@ -268,7 +268,7 @@ function readPackage(archive: string, build: string): Package {
 /** A shallow clone of the releases repository, where the catalogs are read and committed. */
 function cloneReleases(work: string): string {
   const dir = join(work, 'releases')
-  const address = process.env.TERMORCHARNESS_RELEASES_GIT || `https://github.com/${REPOSITORY}.git`
+  const address = process.env.TERMORCH_KERNEL_RELEASES_GIT || `https://github.com/${REPOSITORY}.git`
   run(['git', 'clone', '--quiet', '--depth', '1', '--branch', 'main', address, dir])
   return dir
 }
@@ -322,8 +322,8 @@ function buildHost(commit: string, build: string, work: string, out: string): Pa
   run(['git', 'worktree', 'add', '--quiet', '--detach', tree, commit])
   try {
     const shown = { cwd: tree, stdout: 'inherit', stderr: 'inherit' } as const
-    run([bun, 'install', '--frozen-lockfile'], { ...shown, cwd: join(tree, 'claude-sdk') })
-    run([bun, 'run', 'build'], { ...shown, cwd: join(tree, 'claude-sdk') })
+    run([bun, 'install', '--frozen-lockfile'], { ...shown, cwd: join(tree, 'kernel/claude-sdk') })
+    run([bun, 'run', 'build'], { ...shown, cwd: join(tree, 'kernel/claude-sdk') })
     const archive = run([bun, 'scripts-package.ts', '--archive', '--out', join(out, 'packages')], { cwd: tree, stderr: 'inherit' })
       .trim()
       .split('\n')
@@ -335,11 +335,11 @@ function buildHost(commit: string, build: string, work: string, out: string): Pa
     // On Linux a test binary confines through the launcher beside `target/debug/deps`, which a
     // fresh worktree has not built yet.
     if (built.target.includes('linux')) {
-      run(['cargo', 'build', '-p', 'termorcharness-sandbox', '--bin', 'termorcharness-sandbox-launch'], shown)
+      run(['cargo', 'build', '-p', 'termorch-kernel-sandbox', '--bin', 'termorch-kernel-sandbox-launch'], shown)
     }
-    run(['cargo', 'test', '-p', 'termorcharness-host', '--test', 'package_smoke'], {
+    run(['cargo', 'test', '-p', 'termorch-kernel-host', '--test', 'package_smoke'], {
       ...shown,
-      env: { TERMORCHARNESS_PACKAGE: archive, TERMORCHARNESS_CONTRACT_REQUIRED: '1' },
+      env: { TERMORCH_KERNEL_PACKAGE: archive, TERMORCH_KERNEL_CONTRACT_REQUIRED: '1' },
     })
     return built
   } finally {
@@ -355,9 +355,9 @@ function gh(args: string[], options: Spawn = {}): string {
 /** Creates or completes the GitHub release, checks every asset it now serves, publishes it. */
 function uploadRelease(tag: string, assets: string[], notes: string[], work: string) {
   const notesFile = join(work, 'notes.md')
-  writeFileSync(notesFile, notes.length ? `${notes.map(note => `- ${note}`).join('\n')}\n` : `termorcharness ${tag}\n`)
+  writeFileSync(notesFile, notes.length ? `${notes.map(note => `- ${note}`).join('\n')}\n` : `termorch ${tag}\n`)
   if (!succeeds(['gh', 'release', 'view', tag, '--repo', REPOSITORY])) {
-    gh(['release', 'create', tag, '--draft', '--target', 'main', '--title', `termorcharness ${tag}`, '--notes-file', notesFile])
+    gh(['release', 'create', tag, '--draft', '--target', 'main', '--title', `termorch ${tag}`, '--notes-file', notesFile])
   }
   // An asset of this tag that no catalog lists yet (an interrupted run) is replaced.
   gh(['release', 'upload', tag, ...assets, '--clobber'], { stderr: 'inherit' })
@@ -409,7 +409,7 @@ async function publish(args: string[], dryRun: boolean) {
   if (new Set(targets).size !== targets.length) throw new Error(`deux archives pour une même cible : ${targets.join(', ')}`)
 
   const out = join(root, 'dist', 'release', tag)
-  const work = mkdtempSync(join(tmpdir(), `termorcharness-release-${tag}-`))
+  const work = mkdtempSync(join(tmpdir(), `termorch-release-${tag}-`))
   try {
     const clone = cloneReleases(work)
     const latest = readChannel(clone, 'latest', createPublicKey(privateKey))
@@ -423,7 +423,7 @@ async function publish(args: string[], dryRun: boolean) {
     const publishedAt = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')
     const assets: string[] = []
     const entries: Entry[] = packages.map(pkg => {
-      const name = `termorcharness-${pkg.target}.tar.gz`
+      const name = `termorch-${pkg.target}.tar.gz`
       const asset = join(out, name)
       copyFileSync(pkg.archive, asset)
       if (sha256(asset) !== pkg.sha256) throw new Error(`${name} : copie altérée`)
@@ -454,7 +454,7 @@ async function publish(args: string[], dryRun: boolean) {
     }
     uploadRelease(tag, assets, notes, work)
     for (const entry of entries) await reachable(entry.url)
-    commitChannel(clone, 'latest', file, `Publish termorcharness ${tag} to the latest channel`)
+    commitChannel(clone, 'latest', file, `Publish termorch ${tag} to the latest channel`)
     say(`${tag} publiée dans le canal dernière ; la promouvoir après un vrai tour par moteur : bun scripts-release.ts promote ${tag}`)
   } finally {
     rmSync(work, { recursive: true, force: true })
@@ -471,7 +471,7 @@ async function promote(args: string[], dryRun: boolean) {
   const { privateKey, publicHex } = loadKey()
   say(`promotion de ${tag}, clé publique ${publicHex}${dryRun ? ', à blanc' : ''}`)
   say('règle : un vrai tour par moteur à travers ce paquet avant de le promouvoir')
-  const work = mkdtempSync(join(tmpdir(), `termorcharness-promote-${tag}-`))
+  const work = mkdtempSync(join(tmpdir(), `termorch-promote-${tag}-`))
   try {
     const clone = cloneReleases(work)
     const key = createPublicKey(privateKey)
@@ -503,7 +503,7 @@ async function promote(args: string[], dryRun: boolean) {
       say(`à blanc : ${join(out, CHANNELS.stable)} écrit, rien d'envoyé`)
       return
     }
-    commitChannel(clone, 'stable', file, `Promote termorcharness ${tag} to the stable channel`)
+    commitChannel(clone, 'stable', file, `Promote termorch ${tag} to the stable channel`)
     say(`${tag} promue dans le canal stable`)
   } finally {
     rmSync(work, { recursive: true, force: true })

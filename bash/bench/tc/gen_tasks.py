@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Generates bench/local/tasks/t13..t20 and t24..t28 from bench/tc/cases, code-mode and pilot (cases of the
-termorcharness bench)."""
+termorch-kernel bench)."""
 import json, os
 
 H = os.path.dirname(os.path.abspath(__file__))

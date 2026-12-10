@@ -1,5 +1,5 @@
 {
-  "format": "termorcharness-ladder-protocol/1",
+  "format": "termorch-ladder-protocol/1",
   "version": 1,
   "tiers": [
     { "id": "L1", "cases": ["slug", "wordfreq"], "maxRunUsd": 1 },
@@ -9,8 +9,8 @@
     { "id": "L5", "cases": ["exprcalc", "orders"], "maxRunUsd": 4 }
   ],
   "caseSources": {
-    "bug": "crates/termorcharness-bench/fixtures/bug",
-    "ventes": "crates/termorcharness-bench/fixtures/ventes",
+    "bug": "kernel/bench/fixtures/bug",
+    "ventes": "kernel/bench/fixtures/ventes",
     "inventory": "tools/bench/native-comparison/cases/inventory"
   },
   "rounds": { "saturated": 1, "discriminating": 3 },

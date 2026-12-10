@@ -8,8 +8,8 @@ import { join, resolve } from 'node:path'
 import protocol from '../runtime/protocol.json'
 import { armArgs, armProblems, programChanges, programs, reviewFile, reviewPolicy, runProblem, selectArms, type Arm } from './runtime-rules'
 const root = resolve(import.meta.dir, '../../..')
-const binary = join(root, 'target/debug/termorcharness')
-const sdk = join(root, 'claude-sdk/dist/termorcharness-claude-sdk')
+const binary = join(root, 'target/debug/termorch-kernel')
+const sdk = join(root, 'kernel/claude-sdk/dist/termorch-kernel-claude-sdk')
 const stamp = new Date().toISOString().replaceAll(':', '-').replaceAll('.', '-')
 const option = (name: string) => {
   const index = process.argv.indexOf(name)
@@ -18,7 +18,7 @@ const option = (name: string) => {
   if (!value || value.startsWith('--')) throw new Error(`Missing ${name} value`)
   return value
 }
-const data = resolve(option('--data') ?? `/tmp/termorcharness-runtime-${stamp}`)
+const data = resolve(option('--data') ?? `/tmp/termorch-runtime-${stamp}`)
 const provider = option('--provider')
 const run = process.argv.includes('--run')
 if (!protocol.models.claude.startsWith('claude-opus-') || protocol.claudeEffort !== 'medium') throw new Error('Claude reference benchmarks require Opus medium')
@@ -69,16 +69,16 @@ console.info(`Example command: ${JSON.stringify(jobs[0]?.command)}`)
 const engines = [...new Set(arms.map((a) => a.engine.split('@')[0]!))]
 if (!run) {
   if (existsSync(binary)) {
-    const probe = mkdtempSync(join(tmpdir(), 'termorcharness-runtime-programs-'))
+    const probe = mkdtempSync(join(tmpdir(), 'termorch-runtime-programs-'))
     try {
       const found = programs(binary, probe)
       for (const engine of engines) {
         const p = engine === 'claude' ? found.claude : found.codex
-        console.info(`${engine} program termorcharness would start: ${p.path ?? 'not found'} ${p.version ?? 'unreadable version'}`)
+        console.info(`${engine} program termorch would start: ${p.path ?? 'not found'} ${p.version ?? 'unreadable version'}`)
       }
-      if (engines.includes('claude')) console.info(`Claude SDK: ${existsSync(sdk) ? sdk : 'missing (bun --cwd claude-sdk run build)'}`)
+      if (engines.includes('claude')) console.info(`Claude SDK: ${existsSync(sdk) ? sdk : 'missing (bun --cwd kernel/claude-sdk run build)'}`)
     } finally { rmSync(probe, { recursive: true, force: true }) }
-  } else console.info(`termorcharness missing (${binary}): cargo build --bin termorcharness`)
+  } else console.info(`termorch missing (${binary}): cargo build --bin termorch`)
   process.exit(0)
 }
 // Never mixes into an earlier campaign, even an interrupted one.
@@ -94,12 +94,12 @@ async function hashTree(dir: string) {
 }
 await hashTree(join(root, 'tools/bench/runtime/cases'))
 for (const trigger of new Set(arms.flatMap((a) => a.review ?? []))) await writeFile(reviewFile(data, trigger), reviewPolicy(trigger), { mode: 0o600 })
-// The programs termorcharness runs, recorded once and fixed for the campaign: both arms run this very program.
+// The programs termorch runs, recorded once and fixed for the campaign: both arms run this very program.
 const probeData = join(data, 'programs-probe')
 const recorded = programs(binary, probeData)
 for (const engine of engines) {
   const p = engine === 'claude' ? recorded.claude : recorded.codex
-  if (!p.path || !p.version) throw new Error(`${engine}: no program termorcharness would run`)
+  if (!p.path || !p.version) throw new Error(`${engine}: no program termorch would run`)
 }
 const claude = recorded.claude.path ?? ''
 const codex = recorded.codex.path ?? ''
@@ -125,7 +125,7 @@ for (const [index, job] of jobs.entries()) {
   if (changes.length) throw new Error(`Engine program changed during campaign: ${changes.join('; ')}`)
   await mkdir(job.dir, { recursive: true, mode: 0o700 })
   console.info(`[${index + 1}/${jobs.length}] ${job.arm.id} · ${job.name} · ${job.repeat}`)
-  const child = Bun.spawn(job.command, { cwd: root, env: { ...process.env, TERMORCHARNESS_CLAUDE_SDK: sdk, TERMORCHARNESS_CODEX: codex, TERMORCHARNESS_CLAUDE: claude }, stdout: Bun.file(join(job.dir, 'run.log')), stderr: 'pipe' })
+  const child = Bun.spawn(job.command, { cwd: root, env: { ...process.env, TERMORCH_KERNEL_CLAUDE_SDK: sdk, TERMORCH_KERNEL_CODEX: codex, TERMORCH_KERNEL_CLAUDE: claude }, stdout: Bun.file(join(job.dir, 'run.log')), stderr: 'pipe' })
   const stderr = await new Response(child.stderr).text()
   const exit = await child.exited
   await writeFile(join(job.dir, 'stderr.log'), stderr, { mode: 0o600 })
@@ -134,9 +134,9 @@ for (const [index, job] of jobs.entries()) {
   if (audit.exitCode!==0) throw new Error(`Journal audit failed: ${job.dir}`)
   const reports = await readdir(join(job.dir, 'reports')).catch(() => [])
   const markdown = reports.length === 1 ? await readFile(join(job.dir, 'reports', reports[0]!), 'utf8') : ''
-  const block = markdown.match(/```json(?: termorcharness-bench)?\s*([\s\S]*?)```/g)?.map(text => text.replace(/^```json(?: termorcharness-bench)?\s*/, '').replace(/```$/, '')).map(text => JSON.parse(text)).find(value => value.format === 'termorcharness-bench/1' || value.schema === 'termorcharness-bench/1')
+  const block = markdown.match(/```json(?: termorch-kernel-bench)?\s*([\s\S]*?)```/g)?.map(text => text.replace(/^```json(?: termorch-kernel-bench)?\s*/, '').replace(/```$/, '')).map(text => JSON.parse(text)).find(value => value.format === 'termorch-kernel-bench/1' || value.schema === 'termorch-kernel-bench/1')
   // A review configuration in which no reviewer session ran measured nothing of the review: invalid, never a score.
-  const problem = !block ? 'no termorcharness-bench record' : block.runs.map((r: Parameters<typeof runProblem>[1]) => runProblem(job.arm, r)).find((p: string | null) => p) ?? null
+  const problem = !block ? 'no termorch-kernel-bench record' : block.runs.map((r: Parameters<typeof runProblem>[1]) => runProblem(job.arm, r)).find((p: string | null) => p) ?? null
   metadata.results.push({ repeat: job.repeat, case: job.name, arm: job.arm.id, exit, problem, record: block ?? null })
   await writeFile(join(data, 'campaign.json'), JSON.stringify(metadata, null, 2), { mode: 0o600 })
   if (exit !== 0 || problem) throw new Error(`Campaign invalid: ${job.arm.id}/${job.name} exited ${exit}${problem ? ` (${problem})` : ''}. See ${job.dir}`)

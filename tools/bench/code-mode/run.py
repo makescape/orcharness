@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the interactive Claude Code and termorcharness SDK comparison on macOS."""
+"""Run the interactive Claude Code and termorch SDK comparison on macOS."""
 
 import argparse
 import collections
@@ -29,7 +29,7 @@ from workload import PROMPT, check, expected, fixture, snapshot
 
 ROOT = Path(__file__).resolve().parents[3]
 MODEL, EFFORT = "claude-opus-5-5", "medium"
-ARMS = ("native-off", "native-on", "termorcharness-sdk")
+ARMS = ("native-off", "native-on", "termorch-sdk")
 LIMIT = 120
 ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*?(?:\x07|\x1b\\)")
 
@@ -170,29 +170,29 @@ def rpc(connection, reader):
     return call
 
 
-def termorcharness_sdk(termorcharnessd, sdk, claude, case, env, started):
+def termorch_kernel_sdk(termorch-kerneld, sdk, claude, case, env, started):
     data = case.parent / "data"
     data.mkdir(mode=0o700)
     task = {"taskId": "desk-code-mode-bench"}
-    config = dict(env, TERMORCHARNESS_CLAUDE=str(claude), TERMORCHARNESS_CLAUDE_SDK=str(sdk), TERMORCHARNESS_COMPAT_URL="off",
-                  TERMORCHARNESS_FLAGS="claude.sdk=on,kernel.python_env=off,engine.sandbox=on",
+    config = dict(env, TERMORCH_KERNEL_CLAUDE=str(claude), TERMORCH_KERNEL_CLAUDE_SDK=str(sdk), TERMORCH_KERNEL_COMPAT_URL="off",
+                  TERMORCH_KERNEL_FLAGS="claude.sdk=on,kernel.python_env=off,engine.sandbox=on",
                   CLAUDE_CODE_EXPERIMENTAL_CODE_MODE="0")
-    with (case.parent / "termorcharnessd.log").open("w", encoding="utf-8") as log, subprocess.Popen(
-        [termorcharnessd, "--data", data], stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=config,
+    with (case.parent / "termorch-kerneld.log").open("w", encoding="utf-8") as log, subprocess.Popen(
+        [termorch-kerneld, "--data", data], stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=config,
     ) as daemon:
         try:
             with socket.socket(socket.AF_UNIX) as connection:
                 connection.settimeout(25)
                 for _ in range(150):
                     if daemon.poll() is not None:
-                        raise RuntimeError("termorcharnessd exited at startup")
+                        raise RuntimeError("termorch-kerneld exited at startup")
                     try:
-                        connection.connect(str(data / "termorcharnessd.sock"))
+                        connection.connect(str(data / "termorch-kerneld.sock"))
                         break
                     except (FileNotFoundError, ConnectionRefusedError):
                         time.sleep(0.08)
                 else:
-                    raise RuntimeError("termorcharnessd did not create its socket")
+                    raise RuntimeError("termorch-kerneld did not create its socket")
                 with connection.makefile("rb") as reader:
                     call = rpc(connection, reader)
                     call("harness_start", dict(task, repo=str(case), engine="claude", account="cli",
@@ -214,7 +214,7 @@ def termorcharness_sdk(termorcharnessd, sdk, claude, case, env, started):
                             time.sleep(0.12)
                         else:
                             call("harness_interrupt", task)
-                            raise TimeoutError("termorcharness did not finish before the deadline")
+                            raise TimeoutError("termorch did not finish before the deadline")
                     duration = time.monotonic() - started
                     transcript = call("harness_transcript", task)
                     blocks = [b for entry in transcript if entry["role"] == "assistant" for b in entry["content"]]
@@ -229,10 +229,10 @@ def termorcharness_sdk(termorcharnessd, sdk, claude, case, env, started):
                         raise RuntimeError("No successful Python cell")
                     if not any(k == "engine.claude.isolation" and p.get("isolation") == "kernel"
                                for k, p in events):
-                        raise RuntimeError("termorcharness did not report kernel isolation")
+                        raise RuntimeError("termorch did not report kernel isolation")
                     program = next(p for k, p in events if k == "engine.claude.program")
                     if Path(program["path"]).resolve() != claude.resolve():
-                        raise RuntimeError("termorcharness ran a different Claude binary")
+                        raise RuntimeError("termorch ran a different Claude binary")
                     models = [p["model"] for k, p in events if k == "engine.claude.model"]
                     approvals = sum(k == "permission.decided" and p.get("by") == "human"
                                     for k, p in events)
@@ -265,18 +265,18 @@ def main():
     parser.add_argument("--repeat", type=int, choices=range(1, 7), default=3)
     parser.add_argument("--arm", choices=ARMS, action="append", help="Run a subset for diagnosis")
     parser.add_argument("--out", type=Path, required=True, help="Write compact JSON evidence here")
-    parser.add_argument("--termorcharnessd", type=Path, default=ROOT / "target/debug/termorcharnessd")
-    parser.add_argument("--sdk", type=Path, default=ROOT / "claude-sdk/dist/termorcharness-claude-sdk")
+    parser.add_argument("--termorch-kerneld", type=Path, default=ROOT / "target/debug/termorch-kerneld")
+    parser.add_argument("--sdk", type=Path, default=ROOT / "kernel/claude-sdk/dist/termorch-kernel-claude-sdk")
     args = parser.parse_args()
     claude = shutil.which("claude")
     if not claude:
         parser.error("claude is missing from PATH")
     claude = Path(claude).absolute()
-    termorcharnessd, sdk = args.termorcharnessd.resolve(), args.sdk.resolve()
+    termorch-kerneld, sdk = args.termorch-kerneld.resolve(), args.sdk.resolve()
     arms = tuple(dict.fromkeys(args.arm)) if args.arm else ARMS
     binaries = {"claude": claude}
-    if "termorcharness-sdk" in arms:
-        binaries.update(termorcharnessd=termorcharnessd, sdk=sdk)
+    if "termorch-sdk" in arms:
+        binaries.update(termorch-kerneld=termorch-kerneld, sdk=sdk)
     for binary in binaries.values():
         if not os.access(binary, os.X_OK):
             parser.error(f"Missing executable {binary}")
@@ -307,7 +307,7 @@ def main():
                 if any(digest(path) != digests[name] for name, path in binaries.items()):
                     raise RuntimeError("Benchmark executable changed during the campaign")
                 started = time.monotonic()
-                run.update(termorcharness_sdk(termorcharnessd, sdk, claude, case, env, started) if arm == "termorcharness-sdk"
+                run.update(termorch_kernel_sdk(termorch-kerneld, sdk, claude, case, env, started) if arm == "termorch-sdk"
                            else native(claude, case, arm == "native-on", env, started))
                 if run["model"] != MODEL:
                     raise RuntimeError(f"Model mismatch: {run['model']}")

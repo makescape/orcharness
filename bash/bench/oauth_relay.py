@@ -1,13 +1,13 @@
-"""Host-side OAuth relay for the termorcharness arm (PRD 05): the real token stays on the host.
+"""Host-side OAuth relay for the termorch-kernel arm (PRD 05): the real token stays on the host.
 
-    CLAUDE_CODE_OAUTH_TOKEN=<real> LEANHARNESS_FAKE_TOKEN=sk-ant-oat01-<random> \\
-    LEANHARNESS_PROXY_AUTH=<user>:<password> [LEANHARNESS_CERT_DAYS=<n>] \\
+    CLAUDE_CODE_OAUTH_TOKEN=<real> TERMORCH_BASH_FAKE_TOKEN=sk-ant-oat01-<random> \\
+    TERMORCH_BASH_PROXY_AUTH=<user>:<password> [TERMORCH_BASH_CERT_DAYS=<n>] \\
     python3 -I bench/oauth_relay.py <host:port> <ca dir> [upstream]
 
 The task container runs Claude Code with the fake token, `HTTPS_PROXY` pointing here (with
 the proxy credential) and `NODE_EXTRA_CA_CERTS` naming this session's CA. At start, a CA and a
 certificate for api.anthropic.com are made with `openssl` in a private directory, removed at
-exit, valid LEANHARNESS_CERT_DAYS days (2 by default; compare.sh sizes it to the whole arm); only the CA certificate (public) is written to `<ca dir>/ca.pem`. A `CONNECT` to
+exit, valid TERMORCH_BASH_CERT_DAYS days (2 by default; compare.sh sizes it to the whole arm); only the CA certificate (public) is written to `<ca dir>/ca.pem`. A `CONNECT` to
 api.anthropic.com:443 is answered here: TLS ends here, each request must be one of ROUTES (the
 inference calls; any other method or path is refused) and carry
 `Authorization: Bearer <fake token>`, which becomes the real token, and goes to `upstream`
@@ -43,9 +43,9 @@ from pathlib import Path
 
 API_HOST = "api.anthropic.com"
 TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
-FAKE_ENV = "LEANHARNESS_FAKE_TOKEN"
-AUTH_ENV = "LEANHARNESS_PROXY_AUTH"
-DAYS_ENV = "LEANHARNESS_CERT_DAYS"
+FAKE_ENV = "TERMORCH_BASH_FAKE_TOKEN"
+AUTH_ENV = "TERMORCH_BASH_PROXY_AUTH"
+DAYS_ENV = "TERMORCH_BASH_CERT_DAYS"
 FAKE_PREFIX = "sk-ant-oat01-"
 MAX_BODY = 32 * 1024 * 1024
 READ_TIMEOUT = 60
@@ -66,7 +66,7 @@ def make_certs(directory: Path, days: int = 2) -> None:
     run = lambda *args: subprocess.run(["openssl", *args], cwd=directory, check=True,  # noqa: E731
                                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     run("req", "-x509", *ec, "-keyout", "ca.key", "-out", "ca.pem", "-days", str(days),
-        "-subj", "/CN=leanharness bench session CA",
+        "-subj", "/CN=termorch-bash bench session CA",
         "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
     run("req", *ec, "-keyout", "leaf.key", "-out", "leaf.csr", "-subj", f"/CN={API_HOST}")
     (directory / "leaf.ext").write_text(
@@ -209,7 +209,7 @@ def handler(real: str, fake: str, proxy_auth: str, context: ssl.SSLContext, upst
             given = (self.headers.get("Proxy-Authorization") or "").encode()
             if not hmac.compare_digest(given, expected_proxy.encode()):
                 return self.refuse(407, "relay: proxy credential required",
-                                   [("Proxy-Authenticate", 'Basic realm="leanharness"')])
+                                   [("Proxy-Authenticate", 'Basic realm="termorch-bash"')])
             host, _, port = self.path.rpartition(":")
             if not host or not port.isdigit():
                 return self.refuse(400, "relay: CONNECT host:port")
