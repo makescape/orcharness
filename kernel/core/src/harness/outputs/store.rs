@@ -1,3 +1,5 @@
+//! Where full copies of cut outputs are kept for a task: numbered files under one private
+//! folder, opened without following links, 64 MiB per task at most.
 use super::{status, KEEP_FROM};
 use serde_json::{json, Value};
 use std::ffi::{CStr, CString};

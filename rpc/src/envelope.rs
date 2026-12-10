@@ -4,11 +4,15 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// One call from the client, on its own line.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct Request {
+    /// Chosen by the client; the response carries it back.
     pub id: u64,
+    /// A name of [`crate::METHODS`].
     pub method: String,
+    /// The method's parameters; `null` when absent.
     #[serde(default)]
     #[cfg_attr(test, ts(type = "unknown"))]
     pub params: Value,
@@ -18,16 +22,20 @@ pub struct Request {
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct Response {
+    /// The `id` of the request answered.
     pub id: u64,
+    /// The method's result, on success.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional, type = "unknown"))]
     pub result: Option<Value>,
+    /// Why the call failed, in words a user can read.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub error: Option<String>,
 }
 
 impl Response {
+    /// The response of request `id` to its outcome.
     pub fn of(id: u64, outcome: Result<Value, String>) -> Self {
         match outcome {
             Ok(result) => Self {
@@ -48,6 +56,7 @@ impl Response {
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct Event<T> {
+    /// The pushed value: a task update, a card, a progress.
     pub event: T,
 }
 

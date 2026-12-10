@@ -7,17 +7,48 @@
 /** The version of the wire this build speaks (`rpcProtocol` of `harness_status`). */
 export const PROTOCOL_VERSION = 3;
 
-export type Request = { id: number, method: string, params: unknown, };
+/**
+ * One call from the client, on its own line.
+ */
+export type Request = {
+/**
+ * Chosen by the client; the response carries it back.
+ */
+id: number,
+/**
+ * A name of [`crate::METHODS`].
+ */
+method: string,
+/**
+ * The method's parameters; `null` when absent.
+ */
+params: unknown, };
 
 /**
  * `error` or `result`, never both.
  */
-export type Response = { id: number, result?: unknown, error?: string, };
+export type Response = {
+/**
+ * The `id` of the request answered.
+ */
+id: number,
+/**
+ * The method's result, on success.
+ */
+result?: unknown,
+/**
+ * Why the call failed, in words a user can read.
+ */
+error?: string, };
 
 /**
  * What the server pushes to a subscribed client between answers: `{"event": …}`.
  */
-export type Event<T> = { event: T, };
+export type Event<T> = {
+/**
+ * The pushed value: a task update, a card, a progress.
+ */
+event: T, };
 
 // ---------- methods ----------
 
@@ -32,7 +63,11 @@ export type ConnectionMethod = "subscribe" | "server_version" | "server_shutdown
 /**
  * Optional request key for `harness_send` and `harness_resume`.
  */
-export type Idempotency = { idempotencyKey?: string | null, };
+export type Idempotency = {
+/**
+ * A key of the client's choice: the same key sent twice runs the message once.
+ */
+idempotencyKey?: string | null, };
 
 /**
  * The engine a message of `harness_send` goes on with, optional: the same session (its id,
@@ -58,23 +93,82 @@ account?: string | null,
  */
 instance?: string | null, };
 
+/**
+ * The request of `harness_factory_reset`.
+ */
 export type FactoryReset = {
 /**
  * Must name the directory this host opened.
  */
 dataDir: string, };
 
-export type ResetReport = { dataDir: string, quarantine: string, phasesDone: Array<string>,
+/**
+ * Where a factory reset stands; a reset interrupted halfway resumes from it.
+ */
+export type ResetReport = {
+/**
+ * The data directory that is reset.
+ */
+dataDir: string,
+/**
+ * Where its content was moved before being purged.
+ */
+quarantine: string,
+/**
+ * The phases done, in order (`gate`, `sessions`, `claude_logout`, `keychain`, `git`, `quarantine`, `purge`).
+ */
+phasesDone: Array<string>,
 /**
  * Named resources requiring manual cleanup; completion can be partial.
  */
 leftovers: Array<string>, };
 
-export type SystemImport = { path: string, };
+/**
+ * The request that imports a declarative orchestration package from a folder.
+ */
+export type SystemImport = {
+/**
+ * The package's folder on this machine.
+ */
+path: string, };
 
-export type SystemRef = { id: string, };
+/**
+ * Names one imported package.
+ */
+export type SystemRef = {
+/**
+ * The package identifier.
+ */
+id: string, };
 
-export type SystemView = { id: string, version: string, digest: string, name: string, importedAtMs: number, revoked: boolean, };
+/**
+ * One imported orchestration package, as the catalog lists it.
+ */
+export type SystemView = {
+/**
+ * The package identifier.
+ */
+id: string,
+/**
+ * Its declared version.
+ */
+version: string,
+/**
+ * Digest of its content: a trust is bound to it.
+ */
+digest: string,
+/**
+ * Display name.
+ */
+name: string,
+/**
+ * When it was imported, in Unix milliseconds.
+ */
+importedAtMs: number,
+/**
+ * `true` once revoked: bound executions stop.
+ */
+revoked: boolean, };
 
 /**
  * Life of a desktop task, as the window shows it.
@@ -91,7 +185,19 @@ export type Isolation = "kernel" | "native";
 /**
  * State of a task as the window lists it after a reload.
  */
-export type TaskView = { taskId: string, repo: string, engine: string,
+export type TaskView = {
+/**
+ * The task.
+ */
+taskId: string,
+/**
+ * The repository, or the folder of a session without a project.
+ */
+repo: string,
+/**
+ * Its engine id (`claude@termorch`, `codex`…).
+ */
+engine: string,
 /**
  * The Claude account it runs on; absent for Codex.
  */
@@ -104,43 +210,198 @@ instance: string,
  * Where its model acts. Absent from an older server: a client never reads its
  * absence as `kernel`, and claims no kernel, sandbox or taint protection then.
  */
-isolation?: Isolation, state: TaskState, error: string | null, };
+isolation?: Isolation,
+/**
+ * Where its life stands.
+ */
+state: TaskState,
+/**
+ * Why it failed, when it did.
+ */
+error: string | null, };
 
 /**
  * Task argument of `harness_undo_turn`, `harness_redo_turn` and `harness_compact`.
  */
-export type TurnTask = { taskId: string, };
+export type TurnTask = {
+/**
+ * The task.
+ */
+taskId: string, };
 
-export type SteerTurn = { taskId: string, expectedTurn: number, text: string, };
+/**
+ * `harness_steer`: a message added to the running turn, without waiting for its end.
+ */
+export type SteerTurn = {
+/**
+ * The task.
+ */
+taskId: string,
+/**
+ * The turn the user saw running; a later turn refuses the message.
+ */
+expectedTurn: number,
+/**
+ * The message.
+ */
+text: string, };
 
+/**
+ * What became of a steering message.
+ */
 export type SteerStatus = "steered" | "unsupported" | "unavailable" | "busy" | "rejected" | "uncertain";
 
-export type SteerResult = { status: SteerStatus, };
+/**
+ * The answer of `harness_steer`.
+ */
+export type SteerResult = {
+/**
+ * What became of the message.
+ */
+status: SteerStatus, };
 
-export type SteeringCapabilities = { steerProtocol: number, steeringEngines: Array<string>, };
+/**
+ * Steering support, announced in `harness_status`.
+ */
+export type SteeringCapabilities = {
+/**
+ * The version of `harness_steer` this host speaks.
+ */
+steerProtocol: number,
+/**
+ * The engines that accept a message during a turn.
+ */
+steeringEngines: Array<string>, };
 
-export type UserShellCall = { taskId: string, command: string, };
+/**
+ * `harness_user_shell`: a command the user runs in the task's kernel, outside any turn.
+ */
+export type UserShellCall = {
+/**
+ * The task.
+ */
+taskId: string,
+/**
+ * The shell command.
+ */
+command: string, };
 
-export type UserShellView = { status: "ok" | "error" | "interrupted" | "timed_out" | "crashed" | "memory_limit" | "cpu_limit" | "denied", output: string, error: string | null, exitCode: number | null, };
+/**
+ * What the user's command did.
+ */
+export type UserShellView = {
+/**
+ * How the command ended.
+ */
+status: "ok" | "error" | "interrupted" | "timed_out" | "crashed" | "memory_limit" | "cpu_limit" | "denied",
+/**
+ * What it printed, masked.
+ */
+output: string,
+/**
+ * Why it could not run, when it could not.
+ */
+error: string | null,
+/**
+ * Its exit code, when it exited.
+ */
+exitCode: number | null, };
 
-export type ShellCapabilities = { userShellProtocol: number, };
+/**
+ * User shell support, announced in `harness_status`.
+ */
+export type ShellCapabilities = {
+/**
+ * The version of `harness_user_shell` this host speaks.
+ */
+userShellProtocol: number, };
 
-export type AgentCapabilities = { codexChecklistProtocol: number, agentInterruptProtocol: number, };
+/**
+ * Sub-agent support, announced in `harness_status`.
+ */
+export type AgentCapabilities = {
+/**
+ * The version of Codex's checklist events this host speaks.
+ */
+codexChecklistProtocol: number,
+/**
+ * The version of `harness_interrupt_agent` this host speaks.
+ */
+agentInterruptProtocol: number, };
 
-export type InterruptAgent = { taskId: string, expectedTurn: number, agentId: string, };
+/**
+ * `harness_interrupt_agent`: stops one sub-agent of the running turn.
+ */
+export type InterruptAgent = {
+/**
+ * The task.
+ */
+taskId: string,
+/**
+ * The turn the user saw running.
+ */
+expectedTurn: number,
+/**
+ * The sub-agent, as the engine named it.
+ */
+agentId: string, };
 
+/**
+ * What became of an interrupt.
+ */
 export type InterruptAgentStatus = "interrupted" | "not_running" | "unsupported";
 
-export type InterruptAgentResult = { status: InterruptAgentStatus, reason: string | null, };
+/**
+ * The answer of `harness_interrupt_agent`.
+ */
+export type InterruptAgentResult = {
+/**
+ * What happened.
+ */
+status: InterruptAgentStatus,
+/**
+ * Why, when it was not interrupted.
+ */
+reason: string | null, };
 
-export type CodexTodoInput = { todos: Array<CodexTodo>, };
+/**
+ * A checklist Codex shows, as its plan update sends it.
+ */
+export type CodexTodoInput = {
+/**
+ * The items, in order.
+ */
+todos: Array<CodexTodo>, };
 
-export type CodexTodo = { content: string, activeForm: string, status: "pending" | "in_progress" | "completed", };
+/**
+ * One item of a Codex checklist.
+ */
+export type CodexTodo = {
+/**
+ * What the item is.
+ */
+content: string,
+/**
+ * The same in the present continuous, shown while it runs.
+ */
+activeForm: string,
+/**
+ * `pending`, `in_progress` or `completed`.
+ */
+status: "pending" | "in_progress" | "completed", };
 
 /**
  * A turn whose files and conversation visibility changed.
  */
-export type TurnEdit = { turn: number, prompt: string, };
+export type TurnEdit = {
+/**
+ * The turn.
+ */
+turn: number,
+/**
+ * The message that started it.
+ */
+prompt: string, };
 
 /**
  * Listing options for `harness_sessions` and `subscribe`.
@@ -151,19 +412,97 @@ export type SessionList = {
  */
 includeArchived?: boolean | null, };
 
-export type SessionTitleSet = { taskId: string, title: string, };
+/**
+ * `harness_session_title`: renames a session.
+ */
+export type SessionTitleSet = {
+/**
+ * The task.
+ */
+taskId: string,
+/**
+ * The new title.
+ */
+title: string, };
 
-export type SessionArchiveSet = { taskId: string, archived: boolean, };
+/**
+ * `harness_session_archive`: archives or brings back a session.
+ */
+export type SessionArchiveSet = {
+/**
+ * The task.
+ */
+taskId: string,
+/**
+ * `true` archives it.
+ */
+archived: boolean, };
 
 /**
  * A durable session, whether or not its engine is currently open.
  */
-export type SessionListing = { taskId: string, repo: string | null, engine: string | null, instance: string | null, account: string | null, title: string | null, archived: boolean, createdAtMs: number, updatedAtMs: number, };
+export type SessionListing = {
+/**
+ * The task.
+ */
+taskId: string,
+/**
+ * Its repository or folder, when known.
+ */
+repo: string | null,
+/**
+ * Its engine id, when known.
+ */
+engine: string | null,
+/**
+ * Its provider instance, when known.
+ */
+instance: string | null,
+/**
+ * Its account, when known.
+ */
+account: string | null,
+/**
+ * Its title, when it has one.
+ */
+title: string | null,
+/**
+ * `true` when archived.
+ */
+archived: boolean,
+/**
+ * When it was created, in Unix milliseconds.
+ */
+createdAtMs: number,
+/**
+ * When it last changed, in Unix milliseconds.
+ */
+updatedAtMs: number, };
 
 /**
  * A live task with the same metadata as its durable session listing.
  */
-export type SubscribedTask = { title: string | null, archived: boolean, taskId: string, repo: string, engine: string,
+export type SubscribedTask = {
+/**
+ * Its title, when it has one.
+ */
+title: string | null,
+/**
+ * `true` when archived.
+ */
+archived: boolean,
+/**
+ * The task.
+ */
+taskId: string,
+/**
+ * The repository, or the folder of a session without a project.
+ */
+repo: string,
+/**
+ * Its engine id (`claude@termorch`, `codex`…).
+ */
+engine: string,
 /**
  * The Claude account it runs on; absent for Codex.
  */
@@ -176,7 +515,15 @@ instance: string,
  * Where its model acts. Absent from an older server: a client never reads its
  * absence as `kernel`, and claims no kernel, sandbox or taint protection then.
  */
-isolation?: Isolation, state: TaskState, error: string | null, };
+isolation?: Isolation,
+/**
+ * Where its life stands.
+ */
+state: TaskState,
+/**
+ * Why it failed, when it did.
+ */
+error: string | null, };
 
 export type SessionMetadataChanged = { type: "sessionMetadataChanged", taskId: string, seq: number, title: string } | { type: "sessionMetadataChanged", taskId: string, seq: number, archived: boolean };
 
@@ -188,7 +535,23 @@ export type TranscriptChanged = { type: "transcriptChanged", taskId: string, seq
  * same `taskId` then finds the task and its engine ready. A host announces it by
  * `prepareProtocol` in `harness_status`; an older one answers "unknown method".
  */
-export type Prepare = { taskId: string, repo: string, engine: string, account?: string,
+export type Prepare = {
+/**
+ * The task to prepare, as `harness_start` will name it.
+ */
+taskId: string,
+/**
+ * The repository or folder.
+ */
+repo: string,
+/**
+ * The engine id.
+ */
+engine: string,
+/**
+ * Its account.
+ */
+account?: string,
 /**
  * The provider instance, which wins over `account`.
  */
@@ -201,7 +564,19 @@ placement: "worktree" | "folder",
  * The mode the composer shows. `harness_start` may name another: it then comes
  * with the first message, the prepared task is kept.
  */
-permissionMode: "plan" | "ask" | "auto" | "full", workers?: boolean, system?: string, systemDigest?: string,
+permissionMode: "plan" | "ask" | "auto" | "full",
+/**
+ * Whether the coordinator may start workers.
+ */
+workers?: boolean,
+/**
+ * The orchestration package to bind, by identifier.
+ */
+system?: string,
+/**
+ * The package's digest the user trusted.
+ */
+systemDigest?: string,
 /**
  * The `runtime` options the first message will bring, when it brings any.
  */
@@ -210,43 +585,149 @@ runtime?: unknown,
  * The model, effort and speed the composer shows: the engine starts on them. A
  * first message that names others sets them for its turn, as any message does.
  */
-model?: string, effort?: string, fast?: string, };
+model?: string,
+/**
+ * See `model`.
+ */
+effort?: string,
+/**
+ * See `model`.
+ */
+fast?: string, };
 
 /**
  * Per-session coordinator wake permission, off until explicitly enabled.
  */
-export type WakeSet = { taskId: string, on: boolean, };
+export type WakeSet = {
+/**
+ * The coordinating task.
+ */
+taskId: string,
+/**
+ * `true` lets its workers wake it when they end.
+ */
+on: boolean, };
 
 /**
  * A goal for the session (`runtime.goal`): the harness starts turns until it is reached.
  */
-export type GoalSet = { taskId: string, objective: string,
+export type GoalSet = {
+/**
+ * The task.
+ */
+taskId: string,
+/**
+ * What the session must reach, in the user's words.
+ */
+objective: string,
 /**
  * Commands run when the model claims the goal done; it ends only if they pass.
  */
-checks?: Array<string>, limits?: GoalLimits, };
+checks?: Array<string>,
+/**
+ * Bounds of the loop; the harness's defaults when absent.
+ */
+limits?: GoalLimits, };
 
 /**
  * Every field absent takes the harness's default (40 continuations, 4 hours, no token cap).
  */
-export type GoalLimits = { continuations?: number, seconds?: number, tokens?: number, };
+export type GoalLimits = {
+/**
+ * Most turns started after the first one.
+ */
+continuations?: number,
+/**
+ * Most seconds of work.
+ */
+seconds?: number,
+/**
+ * Most tokens.
+ */
+tokens?: number, };
 
-export type GoalControl = { taskId: string, action: GoalAction, };
+/**
+ * `harness_goal_control`: pauses, resumes or clears the session's goal.
+ */
+export type GoalControl = {
+/**
+ * The task.
+ */
+taskId: string,
+/**
+ * What to do.
+ */
+action: GoalAction, };
 
+/**
+ * What `harness_goal_control` does.
+ */
 export type GoalAction = "pause" | "resume" | "clear";
 
+/**
+ * What `harness_plan_control` does.
+ */
 export type PlanAction = "pause" | "resume" | "stop";
 
-export type PlanHold = { plan: string, node: string, state: string, reason: string, action: string, };
+/**
+ * One step of a plan held back.
+ */
+export type PlanHold = {
+/**
+ * The plan.
+ */
+plan: string,
+/**
+ * The step.
+ */
+node: string,
+/**
+ * Its state.
+ */
+state: string,
+/**
+ * Why it is held, in a sentence.
+ */
+reason: string,
+/**
+ * What the user can do, in a sentence.
+ */
+action: string, };
 
-export type PlanControl = { taskId: string, action: PlanAction, };
+/**
+ * `harness_plan_control`: pauses, resumes or stops the session's plan.
+ */
+export type PlanControl = {
+/**
+ * The task.
+ */
+taskId: string,
+/**
+ * What to do.
+ */
+action: PlanAction, };
 
-export type PlanControlState = { paused: boolean, holds?: Array<PlanHold>, };
+/**
+ * Where a plan stands after `harness_plan_control`.
+ */
+export type PlanControlState = {
+/**
+ * `true` while paused.
+ */
+paused: boolean,
+/**
+ * The steps held back, and why.
+ */
+holds?: Array<PlanHold>, };
 
 /**
  * A task forked from a checkpoint of another (DEV-ESC-81), closed until its first message.
  */
-export type ForkView = { taskId: string,
+export type ForkView = {
+/**
+ * The new task.
+ */
+taskId: string,
 /**
  * The task it was forked from.
  */
@@ -273,7 +754,15 @@ worktree: boolean, };
 /**
  * As the window sends it: `content` is the data URL of a `FileReader`.
  */
-export type AttachmentInput = { name: string, content: string, };
+export type AttachmentInput = {
+/**
+ * The file's name.
+ */
+name: string,
+/**
+ * Its content, as a data URL.
+ */
+content: string, };
 
 /**
  * An image joined to a message (`images` of `harness_start`, `harness_resume` and
@@ -286,38 +775,177 @@ export type ImageInput = {
 /**
  * What the journal and the model call it; absent: `image <n>`.
  */
-name?: string, content: string, };
+name?: string,
+/**
+ * The image, as a data URL.
+ */
+content: string, };
 
 // ---------- approvals ----------
 
-export type ApprovalCapabilities = { cardPayloadProtocol: number, cardWriteDiffProtocol: number, denialNoteProtocol: number, projectRuleProtocol: number, };
+/**
+ * The versions of the card features this host speaks, announced in `harness_status`.
+ */
+export type ApprovalCapabilities = {
+/**
+ * `harness_card_payload`.
+ */
+cardPayloadProtocol: number,
+/**
+ * The write diff of `CardPayloadView`.
+ */
+cardWriteDiffProtocol: number,
+/**
+ * The `note` of a refusal.
+ */
+denialNoteProtocol: number,
+/**
+ * Project rules for MCP tools.
+ */
+projectRuleProtocol: number, };
 
-export type CardPayloadCall = { cardId: string, };
+/**
+ * `harness_card_payload`: the full request behind a permission card.
+ */
+export type CardPayloadCall = {
+/**
+ * The card, as the `card` event named it.
+ */
+cardId: string, };
 
+/**
+ * What the card asks to do, in full, for a client that shows its detail.
+ */
 export type CardPayloadView = {
 /**
  * JSON text, possibly a prefix when truncated.
  */
-payload: string, truncated: boolean, writeDiff?: CardWriteDiffView, projectRule?: ProjectRuleMatchView, };
+payload: string,
+/**
+ * `payload` was cut at the host's limit.
+ */
+truncated: boolean,
+/**
+ * For a card that writes a file: the change it would make.
+ */
+writeDiff?: CardWriteDiffView,
+/**
+ * For an MCP tool card: what a project rule would match.
+ */
+projectRule?: ProjectRuleMatchView, };
 
-export type CardWriteDiffView = { "status": "text", diff: string, truncated: boolean, } | { "status": "binary" } | { "status": "unavailable", truncated: boolean, };
+/**
+ * The change a write card would make to its file.
+ */
+export type CardWriteDiffView = { "status": "text",
+/**
+ * The unified diff.
+ */
+diff: string,
+/**
+ * The diff was cut at the host's limit.
+ */
+truncated: boolean, } | { "status": "binary" } | { "status": "unavailable",
+/**
+ * The file was larger than the host reads for a diff.
+ */
+truncated: boolean, };
 
-export type AnswerCard = { cardId: string, decision: "allow" | "deny", scope: "once" | "turn" | "task" | "project", note?: string | null, };
+/**
+ * `harness_answer_card`: the user's answer to a permission card.
+ */
+export type AnswerCard = {
+/**
+ * The card answered.
+ */
+cardId: string,
+/**
+ * `allow` or `deny`.
+ */
+decision: "allow" | "deny",
+/**
+ * How long the answer holds: `once`, `turn`, `task` or `project`.
+ */
+scope: "once" | "turn" | "task" | "project",
+/**
+ * With `deny` only: what the user tells the model, 1 to 2,000 characters.
+ */
+note?: string | null, };
 
-export type ProjectRulesCall = { project: string, };
+/**
+ * `harness_project_rules`: the rules kept for one project.
+ */
+export type ProjectRulesCall = {
+/**
+ * The project's folder.
+ */
+project: string, };
 
-export type ProjectRuleRevoke = { project: string, ruleId: string, };
+/**
+ * `harness_project_rule_revoke`: removes one rule of a project.
+ */
+export type ProjectRuleRevoke = {
+/**
+ * The project's folder.
+ */
+project: string,
+/**
+ * The rule, as `harness_project_rules` lists it.
+ */
+ruleId: string, };
 
-export type ProjectRuleMatchView = { server: string, tool: string, endpointSha256: string, };
+/**
+ * What a project rule for an MCP tool matches.
+ */
+export type ProjectRuleMatchView = {
+/**
+ * The MCP server.
+ */
+server: string,
+/**
+ * The tool of that server.
+ */
+tool: string,
+/**
+ * Digest of the server's endpoint: the rule no longer holds if it changes.
+ */
+endpointSha256: string, };
 
-export type ProjectRuleView = { id: string, server: string, tool: string, endpointSha256: string, };
+/**
+ * One project rule.
+ */
+export type ProjectRuleView = {
+/**
+ * Its identifier.
+ */
+id: string,
+/**
+ * The MCP server.
+ */
+server: string,
+/**
+ * The tool of that server.
+ */
+tool: string,
+/**
+ * Digest of the server's endpoint: the rule no longer holds if it changes.
+ */
+endpointSha256: string, };
 
 // ---------- questions and plans ----------
 
 /**
  * Answers a pending engine question. An empty map dismisses it.
  */
-export type AnswerQuestion = { questionId: string, answers?: { [key in string]: Array<string> }, };
+export type AnswerQuestion = {
+/**
+ * The question, as the `question` event named it.
+ */
+questionId: string,
+/**
+ * The chosen options per question header; empty dismisses the question.
+ */
+answers?: { [key in string]: Array<string> }, };
 
 export type QuestionOption = { label: string, description: string };
 
@@ -331,24 +959,56 @@ export type PlanBlock = { type: "plan", text: string };
 
 // ---------- files ----------
 
+/**
+ * One file of a task's folder, read for a preview.
+ */
 export type TaskFile = {
 /**
  * Relative to the task's folder.
  */
-path: string, content: string, binary: boolean, truncated: boolean, };
+path: string,
+/**
+ * The text read; empty for a binary file.
+ */
+content: string,
+/**
+ * `true` when the file is not text.
+ */
+binary: boolean,
+/**
+ * The file is larger than 1 MiB: `content` holds its start only.
+ */
+truncated: boolean, };
 
+/**
+ * What a folder entry is.
+ */
 export type DirEntryKind = "dir" | "file" | "symlink";
 
-export type DirEntry = { name: string,
+/**
+ * One entry of a task's folder.
+ */
+export type DirEntry = {
+/**
+ * The entry's name.
+ */
+name: string,
 /**
  * Relative to the task's folder, with `/`.
  */
-path: string, kind: DirEntryKind,
+path: string,
+/**
+ * What the entry is.
+ */
+kind: DirEntryKind,
 /**
  * Left out of git by a `.gitignore` or the user's global excludes.
  */
 ignored: boolean, };
 
+/**
+ * One folder of a task, for the explorer.
+ */
 export type TaskDir = {
 /**
  * Relative to the task's folder, `""` for the folder itself.
@@ -363,31 +1023,87 @@ entries: Array<DirEntry>,
  */
 truncated: boolean, };
 
-export type BrowseEntry = { name: string, path: string, git: boolean, };
+/**
+ * One folder of a remote machine, offered as a project.
+ */
+export type BrowseEntry = {
+/**
+ * The folder's name.
+ */
+name: string,
+/**
+ * Its absolute path.
+ */
+path: string,
+/**
+ * `true` when it is a Git repository.
+ */
+git: boolean, };
 
+/**
+ * The answer of `harness_browse`: the folders of one folder of a remote machine.
+ */
 export type Browse = {
 /**
  * The folder read, an absolute path.
  */
-parent: string, entries: Array<BrowseEntry>, };
+parent: string,
+/**
+ * Its subfolders.
+ */
+entries: Array<BrowseEntry>, };
 
 // ---------- changes ----------
 
+/**
+ * One line of a file's diff.
+ */
 export type DiffLine = {
 /**
  * Line number before / after; `None` on the side where it does not exist.
  */
-a: number | null, b: number | null,
+a: number | null,
+/**
+ * See `a`.
+ */
+b: number | null,
 /**
  * ` `, `+` or `-`.
  */
-kind: " " | "+" | "-", text: string, };
+kind: " " | "+" | "-",
+/**
+ * The line's text, without its end-of-line.
+ */
+text: string, };
 
-export type FileChange = { path: string,
+/**
+ * One file the task changed.
+ */
+export type FileChange = {
+/**
+ * Relative to the repository root, with `/`.
+ */
+path: string,
 /**
  * `A`, `M`, `D` or `R`.
  */
-status: "A" | "M" | "D" | "R", add: number, del: number, binary: boolean, lines: Array<DiffLine>, };
+status: "A" | "M" | "D" | "R",
+/**
+ * Lines added.
+ */
+add: number,
+/**
+ * Lines removed.
+ */
+del: number,
+/**
+ * `true` for a binary file: `lines` is empty.
+ */
+binary: boolean,
+/**
+ * The diff's lines, with their context.
+ */
+lines: Array<DiffLine>, };
 
 /**
  * Whether the changes could be read. The two others are not errors: the window
@@ -402,9 +1118,36 @@ export type ApplyRecovery = {
 /**
  * `before`, `after`, or `uncertain`; observation only, no patch is applied.
  */
-state: "before" | "after" | "uncertain", reason: string, action: string, checkpoint: string | null, };
+state: "before" | "after" | "uncertain",
+/**
+ * What the files on disk show, in a sentence.
+ */
+reason: string,
+/**
+ * What the user should do next, in a sentence.
+ */
+action: string,
+/**
+ * The checkpoint the interrupted apply was bringing in.
+ */
+checkpoint: string | null, };
 
-export type Changes = { state: ChangesState, repo: string, base: string,
+/**
+ * The answer of `harness_changes`: what a task changed against its base.
+ */
+export type Changes = {
+/**
+ * Whether the changes could be read.
+ */
+state: ChangesState,
+/**
+ * The repository the task works on.
+ */
+repo: string,
+/**
+ * The commit the task started from.
+ */
+base: string,
 /**
  * `None` until the first checkpoint: nothing changed yet.
  */
@@ -412,21 +1155,59 @@ checkpoint: string | null,
 /**
  * The last checkpoint brought into the repository, if any.
  */
-applied: string | null, applyRecovery?: ApplyRecovery, files: Array<FileChange>, truncated: boolean, };
+applied: string | null,
+/**
+ * Present when an apply was interrupted and must be reconciled first.
+ */
+applyRecovery?: ApplyRecovery,
+/**
+ * The changed files.
+ */
+files: Array<FileChange>,
+/**
+ * More diff lines than the host sends (4,000): the last files are cut.
+ */
+truncated: boolean, };
 
 // ---------- accounts ----------
 
-export type UsageWindow = { id: string,
+/**
+ * One quota window of an engine account, as its provider reports it.
+ */
+export type UsageWindow = {
+/**
+ * Stable key of the window in the view: `<limit>-<slot>` (`codex-primary`…).
+ */
+id: string,
 /**
  * Limit name as the provider gives it (`codex`, `five_hour`…).
  */
-limit: string, minutes: number | null,
+limit: string,
+/**
+ * Length of the window in minutes, when the provider gives it.
+ */
+minutes: number | null,
 /**
  * Percent of the window used; `None` once the window has reset since.
  */
-used: number | null, resetsAtMs: number | null, };
+used: number | null,
+/**
+ * When the window resets, in Unix milliseconds.
+ */
+resetsAtMs: number | null, };
 
-export type ConfiguredView = { providers: Array<string>, file: string, };
+/**
+ * Providers declared in the agent's own configuration file but not connected yet.
+ */
+export type ConfiguredView = {
+/**
+ * Identifiers of those providers.
+ */
+providers: Array<string>,
+/**
+ * The configuration file that declares them, as a path.
+ */
+file: string, };
 
 /**
  * How a sign-in from the window ended. A cancel is the user's choice, not an error.
@@ -436,7 +1217,15 @@ export type LoginEnd = "connected" | "cancelled";
 /**
  * A ChatGPT sign-in by device code (Linux): open `url` on any device and type `code`.
  */
-export type DeviceCode = { url: string, code: string, };
+export type DeviceCode = {
+/**
+ * The page to open.
+ */
+url: string,
+/**
+ * The code to type on that page.
+ */
+code: string, };
 
 /**
  * A login opened in a terminal, or the command to run it by hand.
@@ -463,17 +1252,51 @@ script: string, };
 /**
  * Where an installation stands; `total` is unknown without `Content-Length`.
  */
-export type InstallProgress = { received: number, total: number | null, };
+export type InstallProgress = {
+/**
+ * Bytes received so far.
+ */
+received: number,
+/**
+ * Size of the download, when the server announced it.
+ */
+total: number | null, };
 
 // ---------- activity ----------
 
+/**
+ * Work of one local day.
+ */
 export type DayActivity = {
 /**
  * Local day, counted from 1970-01-01.
  */
-day: number, turns: number, tokens: number, };
+day: number,
+/**
+ * Turns started that day.
+ */
+turns: number,
+/**
+ * Tokens those turns used.
+ */
+tokens: number, };
 
-export type ProviderActivity = { provider: string, tasks: number, days: Array<DayActivity>,
+/**
+ * Past work of one engine account over the selected period.
+ */
+export type ProviderActivity = {
+/**
+ * The engine's provider (`claude`, `codex`…).
+ */
+provider: string,
+/**
+ * Tasks that ran at least one turn on it.
+ */
+tasks: number,
+/**
+ * One entry per local day with work, oldest first.
+ */
+days: Array<DayActivity>,
 /**
  * Turns started at each local hour, 0 to 23.
  */
@@ -481,14 +1304,26 @@ hours: [number, number, number, number, number, number, number, number, number, 
 /**
  * API-equivalent cost recorded in the selected period, never subscription billing.
  */
-costUsd: number | null, costComplete: boolean, };
+costUsd: number | null,
+/**
+ * `false` when some turns had no known price, so `cost_usd` counts only the priced ones.
+ */
+costComplete: boolean, };
 
 // ---------- usage ----------
 
 /**
  * A period `[sinceMs, untilMs)`, each bound a multiple of 15 minutes, 100 days at most.
  */
-export type UsageSummaryCall = { sinceMs: number, untilMs: number, };
+export type UsageSummaryCall = {
+/**
+ * Start of the period, inclusive, in Unix milliseconds.
+ */
+sinceMs: number,
+/**
+ * End of the period, exclusive, in Unix milliseconds.
+ */
+untilMs: number, };
 
 /**
  * Tokens and cost of one provider and one model in one slot.
@@ -497,7 +1332,35 @@ export type UsageBucket = {
 /**
  * Start of the slot, a multiple of 15 minutes UTC.
  */
-slotStartMs: number, provider: string | null, model: string | null, input: number, cacheRead: number, cacheWrite: number, cacheWriteLong: number, output: number,
+slotStartMs: number,
+/**
+ * The provider (`anthropic`, `openai`…); `None` when the report named none.
+ */
+provider: string | null,
+/**
+ * The model; `None` when the report named none.
+ */
+model: string | null,
+/**
+ * Input tokens read without the cache.
+ */
+input: number,
+/**
+ * Input tokens read from the cache.
+ */
+cacheRead: number,
+/**
+ * Tokens written to the short-lived cache (5 minutes).
+ */
+cacheWrite: number,
+/**
+ * Tokens written to the long-lived cache (1 hour).
+ */
+cacheWriteLong: number,
+/**
+ * Output tokens.
+ */
+output: number,
 /**
  * API-equivalent cost as the budget counted it; null: without a price.
  */
@@ -506,27 +1369,92 @@ costUsd: number | null,
  * `proportional`: an older report of several models, its total exact, its split
  * between them in proportion to their prices.
  */
-costSplit: "exact" | "proportional", reports: number, };
+costSplit: "exact" | "proportional",
+/**
+ * Usage reports summed into this bucket.
+ */
+reports: number, };
 
-export type UsageSummary = { sinceMs: number, untilMs: number, readAtMs: number,
+/**
+ * The answer of `harness_usage_summary`.
+ */
+export type UsageSummary = {
+/**
+ * The period asked, echoed.
+ */
+sinceMs: number,
+/**
+ * See `since_ms`.
+ */
+untilMs: number,
+/**
+ * When the journal was read, in Unix milliseconds.
+ */
+readAtMs: number,
 /**
  * The date of the price table the costs were counted with.
  */
-pricesAsOf: string, buckets: Array<UsageBucket>,
+pricesAsOf: string,
+/**
+ * One bucket per slot, provider and model that had usage.
+ */
+buckets: Array<UsageBucket>,
 /**
  * Distinct tasks that used each provider in the period, deleted tasks included.
  */
-providers: Array<{ provider: string | null, tasks: number, }>, };
+providers: Array<{
+/**
+ * The provider; `None` for reports that named none.
+ */
+provider: string | null,
+/**
+ * Distinct tasks that used it.
+ */
+tasks: number, }>, };
 
 // ---------- models ----------
 
-export type CatalogModel = { id: string, name: string, context: number | null,
+/**
+ * One model of a provider's public catalog.
+ */
+export type CatalogModel = {
+/**
+ * Model identifier as the engine takes it.
+ */
+id: string,
+/**
+ * Display name.
+ */
+name: string,
+/**
+ * Context window in tokens, when the catalog gives it.
+ */
+context: number | null,
 /**
  * Engine capability only, never an account access check. Unknown for direct APIs.
  */
 compatible: boolean | null, };
 
-export type ModelCatalogView = { source: string, fetchedAtMs: number, error: string | null, models: Array<CatalogModel>, };
+/**
+ * The answer of `harness_model_catalog`.
+ */
+export type ModelCatalogView = {
+/**
+ * Where the catalog comes from: `models.dev` (embedded, refreshed online) or `OpenRouter`.
+ */
+source: string,
+/**
+ * When it was fetched, in Unix milliseconds.
+ */
+fetchedAtMs: number,
+/**
+ * Why the refresh failed; the models are then those of the last good copy.
+ */
+error: string | null,
+/**
+ * The models, sorted by name.
+ */
+models: Array<CatalogModel>, };
 
 // ---------- modules ----------
 
@@ -538,11 +1466,19 @@ export type ModuleFileState = "absent" | "ready" | "refused";
 /**
  * A flag of the machine (`harness_flags`).
  */
-export type FlagView = { name: string,
+export type FlagView = {
+/**
+ * The flag's name (`runtime.verify`…).
+ */
+name: string,
 /**
  * In French, what turning it on does.
  */
-summary: string, stage: "experimental" | "beta",
+summary: string,
+/**
+ * Its maturity: `stable`, `beta` or `experimental`.
+ */
+stage: "experimental" | "beta",
 /**
  * As the running harness applies it, read when it opened.
  */
@@ -563,12 +1499,24 @@ settable: boolean, };
 /**
  * `harness_flag_set`: `on` absent or `null` puts the flag back to its default.
  */
-export type FlagSet = { name: string, on?: boolean | null, };
+export type FlagSet = {
+/**
+ * The flag to set.
+ */
+name: string,
+/**
+ * The new value; `None` puts the default back.
+ */
+on?: boolean | null, };
 
 /**
  * One identity of the secret broker as `secret-identities.json` writes it: never a value.
  */
-export type SecretIdentityEntry = { name: string,
+export type SecretIdentityEntry = {
+/**
+ * The name the model's code uses to ask for it.
+ */
+name: string,
 /**
  * Exact host names, `:port` when not 443.
  */
@@ -578,7 +1526,14 @@ hosts: Array<string>,
  */
 header: string, };
 
-export type SecretIdentityView = { entry: SecretIdentityEntry,
+/**
+ * One identity, and whether its value is in the vault.
+ */
+export type SecretIdentityView = {
+/**
+ * The identity as the file writes it.
+ */
+entry: SecretIdentityEntry,
 /**
  * Whether the machine's vault holds its value; never the value.
  */
@@ -591,7 +1546,23 @@ vaultError: string | null, };
 /**
  * The identities and whether each has its value (`harness_secret_identities`).
  */
-export type SecretIdentities = { file: string, state: ModuleFileState, reason: string | null, identities: Array<SecretIdentityView>,
+export type SecretIdentities = {
+/**
+ * The settings file, as a path.
+ */
+file: string,
+/**
+ * Whether it reads.
+ */
+state: ModuleFileState,
+/**
+ * Why it does not, when `state` is `refused`.
+ */
+reason: string | null,
+/**
+ * Its identities, in file order.
+ */
+identities: Array<SecretIdentityView>,
 /**
  * Where values are kept on this machine.
  */
@@ -600,29 +1571,93 @@ vault: "keychain" | "file", };
 /**
  * `harness_secret_identities_save`: every identity, replacing the file.
  */
-export type SecretIdentitiesSave = { identities: Array<SecretIdentityEntry>, };
+export type SecretIdentitiesSave = {
+/**
+ * The new content of the file.
+ */
+identities: Array<SecretIdentityEntry>, };
 
 /**
  * `harness_secret_value_set`: the value goes to the machine's vault and nowhere else.
  */
-export type SecretValueSet = { name: string, value: string, };
+export type SecretValueSet = {
+/**
+ * The identity whose value it is.
+ */
+name: string,
+/**
+ * The secret value; never logged nor echoed.
+ */
+value: string, };
 
 /**
  * A model a declarative instance declares.
  */
-export type EndpointModel = { id: string, name?: string | null, contextTokens?: number | null, maxOutputTokens?: number | null, images?: boolean | null, };
+export type EndpointModel = {
+/**
+ * The model identifier sent to the endpoint.
+ */
+id: string,
+/**
+ * Display name; the identifier when absent.
+ */
+name?: string | null,
+/**
+ * Context window in tokens, when known.
+ */
+contextTokens?: number | null,
+/**
+ * Most output tokens per answer, when known.
+ */
+maxOutputTokens?: number | null,
+/**
+ * Whether the model reads images.
+ */
+images?: boolean | null, };
 
 /**
  * `harness_provider_endpoint_add`: an instance of the OpenAI-compatible driver. HTTPS
  * only; `models` absent or `null` asks the endpoint for its list at each use.
  */
-export type EndpointAdd = { label: string, baseUrl: string, models?: Array<EndpointModel> | null, apiKey: string, };
+export type EndpointAdd = {
+/**
+ * Its name on screen.
+ */
+label: string,
+/**
+ * The endpoint's base URL, `https://` only.
+ */
+baseUrl: string,
+/**
+ * The models it serves; `None` asks the endpoint at each use.
+ */
+models?: Array<EndpointModel> | null,
+/**
+ * Its API key, kept in the vault.
+ */
+apiKey: string, };
 
 /**
  * `harness_publish_changes`: what is absent is chosen by the harness (branch from the
  * task id, message from the session).
  */
-export type PublishCall = { taskId: string, branch?: string | null, message?: string | null, title?: string | null,
+export type PublishCall = {
+/**
+ * The task to publish.
+ */
+taskId: string,
+/**
+ * The branch to push to; from the task id when absent.
+ */
+branch?: string | null,
+/**
+ * The commit message; from the session when absent.
+ */
+message?: string | null,
+/**
+ * The title of the draft pull request; from the message when absent.
+ */
+title?: string | null,
 /**
  * The human read the diff of a tainted task and publishes it all the same.
  */
@@ -631,7 +1666,11 @@ allowTainted: boolean, };
 /**
  * `harness_rebase_task`.
  */
-export type RebaseCall = { taskId: string,
+export type RebaseCall = {
+/**
+ * The task to rebase on its repository's current head.
+ */
+taskId: string,
 /**
  * Lay a conflict out in the task's folder (markers) instead of changing nothing.
  */
@@ -643,7 +1682,15 @@ withConflicts: boolean, };
  * `harness_mcp_login`, `harness_mcp_logout`: a server of the task `taskId` when given,
  * else one of the user's (its file's, else OpenCode's, else an agent's own).
  */
-export type McpServerRef = { name: string, taskId?: string | null,
+export type McpServerRef = {
+/**
+ * The server's name.
+ */
+name: string,
+/**
+ * The task whose server it is; without it, one of the user's servers.
+ */
+taskId?: string | null,
 /**
  * Without `taskId` only: the `source` of one row of `harness_mcp_servers`
  * (`claude`, `codex`, `opencode`, `user`), needed when two agents declare the name
@@ -654,43 +1701,95 @@ source?: string | null, };
 /**
  * `harness_mcp_connect`, `harness_mcp_disconnect`: one server of an open task.
  */
-export type McpTaskServer = { taskId: string, name: string, };
+export type McpTaskServer = {
+/**
+ * The open task.
+ */
+taskId: string,
+/**
+ * The server's name in that task.
+ */
+name: string, };
 
 /**
  * `harness_mcp_statuses`: the servers of an open task.
  */
-export type McpTaskServers = { taskId: string, };
+export type McpTaskServers = {
+/**
+ * The open task.
+ */
+taskId: string, };
 
 /**
  * `harness_mcp_login_status`, `harness_mcp_login_cancel`.
  */
-export type McpLoginRef = { login: number, };
+export type McpLoginRef = {
+/**
+ * The login, as `harness_mcp_login` numbered it.
+ */
+login: number, };
 
 /**
  * `harness_mcp_login_paste`: the URL the browser landed on, pasted by the user when it
  * could not reach this machine.
  */
-export type McpLoginPaste = { login: number, url: string, };
+export type McpLoginPaste = {
+/**
+ * The login, as `harness_mcp_login` numbered it.
+ */
+login: number,
+/**
+ * The full URL of the browser's address bar.
+ */
+url: string, };
 
 /**
  * A server's status, as OpenCode names them.
  */
-export type McpStatus = { "status": "connected" } | { "status": "pending" } | { "status": "disabled" } | { "status": "failed", error: string, } | { "status": "needs_auth", error: string, };
+export type McpStatus = { "status": "connected" } | { "status": "pending" } | { "status": "disabled" } | { "status": "failed",
+/**
+ * Why, in a sentence.
+ */
+error: string, } | { "status": "needs_auth",
+/**
+ * Why the server refused, in a sentence.
+ */
+error: string, };
 
 /**
  * One server of a task (`harness_mcp_statuses`).
  */
-export type McpServerStatus = { name: string, status: McpStatus, };
+export type McpServerStatus = {
+/**
+ * The server's name.
+ */
+name: string,
+/**
+ * Where it stands.
+ */
+status: McpStatus, };
 
 /**
  * Where a login stands.
  */
-export type McpLoginState = { "status": "waiting" } | { "status": "done" } | { "status": "failed", error: string, };
+export type McpLoginState = { "status": "waiting" } | { "status": "done" } | { "status": "failed",
+/**
+ * Why, in a sentence.
+ */
+error: string, };
 
 /**
  * A login (`harness_mcp_login` and the methods that follow it).
  */
-export type McpLogin = { login: number, server: string,
+export type McpLogin = {
+/**
+ * Its number, to follow, finish or cancel it.
+ */
+login: number,
+/**
+ * The server signing in.
+ */
+server: string,
 /**
  * The authorization URL: the client opens or shows it, the harness never does.
  */
@@ -702,41 +1801,97 @@ redirectUri: string,
 /**
  * How the OAuth client was chosen, in OpenCode's order.
  */
-registration: "static" | "document" | "reused" | "registered", state: McpLoginState, };
+registration: "static" | "document" | "reused" | "registered",
+/**
+ * Where it stands.
+ */
+state: McpLoginState, };
 
 /**
  * `harness_mcp_logout`: whether a credential was stored.
  */
-export type McpLogout = { removed: boolean, };
+export type McpLogout = {
+/**
+ * `true` when a credential was removed.
+ */
+removed: boolean, };
 
 /**
  * `harness_mcp_prompt`: one prompt of a server of an open task (`server` and `name` as
  * `harness_mcp_prompts` lists them), with its arguments by name; an optional one left
  * out is not sent.
  */
-export type McpPromptCall = { taskId: string, server: string, name: string, arguments?: { [key in string]: string } | null, };
+export type McpPromptCall = {
+/**
+ * The open task.
+ */
+taskId: string,
+/**
+ * The server, as `harness_mcp_prompts` lists it.
+ */
+server: string,
+/**
+ * The prompt's name.
+ */
+name: string,
+/**
+ * The arguments by name; `None` when the prompt takes none.
+ */
+arguments?: { [key in string]: string } | null, };
 
 /**
  * One argument of a prompt.
  */
-export type McpPromptArgument = { name: string, description: string | null, required: boolean, };
+export type McpPromptArgument = {
+/**
+ * The argument's name.
+ */
+name: string,
+/**
+ * What the server says it is, masked and on one line.
+ */
+description: string | null,
+/**
+ * `true` when the prompt cannot run without it.
+ */
+required: boolean, };
 
 /**
  * One prompt of a server of a task (`harness_mcp_prompts`, which answers a list of
  * them). What the server wrote comes masked and on one line.
  */
-export type McpPrompt = { server: string, name: string,
+export type McpPrompt = {
+/**
+ * The server's name.
+ */
+server: string,
+/**
+ * The prompt's name.
+ */
+name: string,
 /**
  * OpenCode's command name, `server:prompt`, each part's characters other than ASCII
  * letters, digits, `_` and `-` turned into `_`.
  */
-command: string, description: string | null, arguments: Array<McpPromptArgument>, };
+command: string,
+/**
+ * What the server says it does, masked and on one line.
+ */
+description: string | null,
+/**
+ * Its arguments, in the server's order.
+ */
+arguments: Array<McpPromptArgument>, };
 
 /**
  * `harness_mcp_prompt`: the prompt's messages joined, text parts and embedded text
  * resources only, to send as the user's message.
  */
-export type McpPromptText = { text: string, };
+export type McpPromptText = {
+/**
+ * The text to send as the user's message.
+ */
+text: string, };
 
 // ---------- providers ----------
 
@@ -760,21 +1915,65 @@ export type InstanceAvailability = { "state": "ready" } | { "state": "disabled" 
  * An endpoint a driver reaches with an API key: its id, its name on screen, the
  * variable its key is kept under, and the one its engine reads it from.
  */
-export type ApiEndpoint = { id: ApiEndpointId, name: string, variable: string, };
+export type ApiEndpoint = {
+/**
+ * Which endpoint.
+ */
+id: ApiEndpointId,
+/**
+ * Its name on screen.
+ */
+name: string,
+/**
+ * The vault variable its key is kept under.
+ */
+variable: string, };
 
 /**
  * `harness_provider_instance_add`.
  */
-export type InstanceAdd = { driver: string, label: string, auth: AuthMethod,
+export type InstanceAdd = {
+/**
+ * The driver the instance runs (`claude`, `codex`, an ACP agent…).
+ */
+driver: string,
+/**
+ * Its name on screen.
+ */
+label: string,
+/**
+ * How it signs in.
+ */
+auth: AuthMethod,
 /**
  * For an API key: where it sends requests, its driver's direct API when absent.
  */
-endpoint?: ApiEndpointId | null, apiKey?: string | null, };
+endpoint?: ApiEndpointId | null,
+/**
+ * The key, for an API key instance; stored in the vault, never echoed.
+ */
+apiKey?: string | null, };
 
 /**
  * `harness_provider_instance_update`: what is absent stays as it is.
  */
-export type InstanceUpdate = { instance: string, label?: string | null, enabled?: boolean | null, apiKey?: string | null, };
+export type InstanceUpdate = {
+/**
+ * The instance to change.
+ */
+instance: string,
+/**
+ * A new name on screen.
+ */
+label?: string | null,
+/**
+ * Turns the instance on or off.
+ */
+enabled?: boolean | null,
+/**
+ * A new key, for an API key instance.
+ */
+apiKey?: string | null, };
 
 // ---------- programs ----------
 
@@ -786,11 +1985,23 @@ export type CompatibilityStatus = "supported" | "graceful" | "unsupported" | "br
 /**
  * What the window reads of a program's version.
  */
-export type Compatibility = { status: CompatibilityStatus,
+export type Compatibility = {
+/**
+ * How the version stands.
+ */
+status: CompatibilityStatus,
 /**
  * Said to the user, in French; `None` for a supported version.
  */
-message: string | null, recommendedVersion: string | null, recommendedRange: string | null, };
+message: string | null,
+/**
+ * The version to install for a supported run, when known.
+ */
+recommendedVersion: string | null,
+/**
+ * The range of versions this termorch supports, as a semver range.
+ */
+recommendedRange: string | null, };
 
 /**
  * Where the manifest in use comes from.
@@ -805,7 +2016,19 @@ export type ProgramSource = "machine" | "termorch" | "missing";
 /**
  * A program seen on the machine.
  */
-export type ProgramView = { path: string, version: string | null, compatibility: Compatibility, };
+export type ProgramView = {
+/**
+ * Where the program is.
+ */
+path: string,
+/**
+ * Its version as it reports it; `None` when it gave none.
+ */
+version: string | null,
+/**
+ * How that version stands with this termorch.
+ */
+compatibility: Compatibility, };
 
 /**
  * termorch's copy of the engine's validated version.
@@ -814,7 +2037,11 @@ export type ManagedView = {
 /**
  * termorch installs this engine here (Codex, OpenCode); never Claude Code.
  */
-available: boolean, installed: boolean,
+available: boolean,
+/**
+ * The copy is on disk.
+ */
+installed: boolean,
 /**
  * The version of the copy, installed or to install.
  */
@@ -824,7 +2051,22 @@ version: string | null,
  */
 path: string | null, };
 
-export type ManifestView = { version: number, updatedAt: string | null, origin: ManifestOrigin, };
+/**
+ * The compatibility manifest in use.
+ */
+export type ManifestView = {
+/**
+ * Its format version.
+ */
+version: number,
+/**
+ * When it was last updated, as written in it.
+ */
+updatedAt: string | null,
+/**
+ * Where it comes from.
+ */
+origin: ManifestOrigin, };
 
 /**
  * What termorch runs of the engine once the update is over.
@@ -842,7 +2084,11 @@ version: string | null,
 /**
  * The installer is asked for [`Self::version`], the recommended one, not for the latest.
  */
-pinned: boolean, afterwards: Afterwards,
+pinned: boolean,
+/**
+ * What termorch runs of the engine afterwards.
+ */
+afterwards: Afterwards,
 /**
  * Said before the click, in French; `None` when there is nothing to say.
  */
@@ -864,11 +2110,19 @@ ok: boolean,
 /**
  * `x.y.z` read by `--version` before and after; `None` when it said none.
  */
-before: string | null, after: string | null,
+before: string | null,
+/**
+ * See `before`.
+ */
+after: string | null,
 /**
  * The end of what it printed, errors first, without colors nor secrets.
  */
-output: string, error: string | null, };
+output: string,
+/**
+ * Why the update failed, when it did.
+ */
+error: string | null, };
 
 /**
  * Where an installed version stands against the last published one.

@@ -2,24 +2,31 @@
 //! the end of a sign-in, a terminal login, an installation's progress.
 use serde::Serialize;
 
+/// One quota window of an engine account, as its provider reports it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct UsageWindow {
+    /// Stable key of the window in the view: `<limit>-<slot>` (`codex-primary`…).
     pub id: String,
     /// Limit name as the provider gives it (`codex`, `five_hour`…).
     pub limit: String,
+    /// Length of the window in minutes, when the provider gives it.
     pub minutes: Option<i64>,
     /// Percent of the window used; `None` once the window has reset since.
     pub used: Option<f64>,
+    /// When the window resets, in Unix milliseconds.
     pub resets_at_ms: Option<i64>,
 }
 
+/// Providers declared in the agent's own configuration file but not connected yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ConfiguredView {
+    /// Identifiers of those providers.
     pub providers: Vec<String>,
+    /// The configuration file that declares them, as a path.
     pub file: String,
 }
 
@@ -28,7 +35,9 @@ pub struct ConfiguredView {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub enum LoginEnd {
+    /// The account is signed in.
     Connected,
+    /// The user closed the sign-in before it ended.
     Cancelled,
 }
 
@@ -36,7 +45,9 @@ pub enum LoginEnd {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct DeviceCode {
+    /// The page to open.
     pub url: String,
+    /// The code to type on that page.
     pub code: String,
 }
 
@@ -60,6 +71,8 @@ pub struct TerminalLogin {
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct InstallProgress {
+    /// Bytes received so far.
     pub received: u64,
+    /// Size of the download, when the server announced it.
     pub total: Option<u64>,
 }

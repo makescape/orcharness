@@ -1,3 +1,5 @@
+//! `harness_model_catalog`: the models of a provider's catalog, marked compatible with the
+//! engine when the host can tell.
 use super::*;
 use crate::api::{CatalogModel, ModelCatalogView};
 use crate::engines::EngineChoice;

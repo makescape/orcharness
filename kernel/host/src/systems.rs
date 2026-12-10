@@ -1,3 +1,4 @@
+//! The RPC methods of the orchestration package catalog: import, list and revoke.
 use crate::HarnessHost;
 use std::path::Path;
 use termorch_kernel_core::harness::systems::CatalogEntry;

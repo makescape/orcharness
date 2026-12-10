@@ -5,7 +5,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Top-level documents that must exist and are always checked.
-const ROOT_DOCS: &[&str] = &["README.md", "AGENTS.md"];
+const ROOT_DOCS: &[&str] = &[
+    "README.md",
+    "AGENTS.md",
+    "rpc/README.md",
+    "kernel/README.md",
+    "bash/README.md",
+    "bash/AGENTS.md",
+    "bash/bench/README.md",
+    "bash/bench/local/README.md",
+    "bash/bench/tc/PROVENANCE.md",
+];
 
 #[test]
 fn relative_markdown_links_resolve() {
@@ -18,6 +28,11 @@ fn relative_markdown_links_resolve() {
         files.push(path);
     }
     for entry in read_dir(&root.join("docs/agents")) {
+        if entry.extension().is_some_and(|ext| ext == "md") {
+            files.push(entry);
+        }
+    }
+    for entry in read_dir(&root.join("bash/docs/prd")) {
         if entry.extension().is_some_and(|ext| ext == "md") {
             files.push(entry);
         }

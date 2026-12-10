@@ -1,3 +1,5 @@
+//! The sub-agents running in a turn, by turn and tool call, so that `harness_interrupt_agent`
+//! can stop one of them without stopping the turn.
 use super::{Harness, HarnessError, TurnControl};
 use serde_json::json;
 use std::collections::HashMap;

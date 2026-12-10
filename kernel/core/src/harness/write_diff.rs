@@ -1,3 +1,5 @@
+//! The diff a write card shows: one unified hunk between the file on disk and what the model
+//! would write, both bounded so a card stays small.
 use super::fs::read_package_file;
 use crate::permissions::CardWriteDiff;
 use serde_json::Value;

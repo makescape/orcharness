@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 pub enum FileState {
     /// No file: the module applies nothing.
     Absent,
+    /// The file reads: the module applies it.
     Ready,
     /// The file does not read: nothing of it applies, `reason` says why.
     Refused,
@@ -23,9 +24,11 @@ pub enum FileState {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct FlagView {
+    /// The flag's name (`runtime.verify`…).
     pub name: String,
     /// In French, what turning it on does.
     pub summary: String,
+    /// Its maturity: `stable`, `beta` or `experimental`.
     #[cfg_attr(test, ts(type = r#""experimental" | "beta""#))]
     pub stage: String,
     /// As the running harness applies it, read when it opened.
@@ -44,7 +47,9 @@ pub struct FlagView {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct FlagSet {
+    /// The flag to set.
     pub name: String,
+    /// The new value; `None` puts the default back.
     #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub on: Option<bool>,
@@ -55,6 +60,7 @@ pub struct FlagSet {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SecretIdentityEntry {
+    /// The name the model's code uses to ask for it.
     pub name: String,
     /// Exact host names, `:port` when not 443.
     pub hosts: Vec<String>,
@@ -62,10 +68,12 @@ pub struct SecretIdentityEntry {
     pub header: String,
 }
 
+/// One identity, and whether its value is in the vault.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SecretIdentityView {
+    /// The identity as the file writes it.
     pub entry: SecretIdentityEntry,
     /// Whether the machine's vault holds its value; never the value.
     pub stored: bool,
@@ -78,9 +86,13 @@ pub struct SecretIdentityView {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SecretIdentities {
+    /// The settings file, as a path.
     pub file: String,
+    /// Whether it reads.
     pub state: FileState,
+    /// Why it does not, when `state` is `refused`.
     pub reason: Option<String>,
+    /// Its identities, in file order.
     pub identities: Vec<SecretIdentityView>,
     /// Where values are kept on this machine.
     #[cfg_attr(test, ts(type = r#""keychain" | "file""#))]
@@ -92,6 +104,7 @@ pub struct SecretIdentities {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SecretIdentitiesSave {
+    /// The new content of the file.
     pub identities: Vec<SecretIdentityEntry>,
 }
 
@@ -100,7 +113,9 @@ pub struct SecretIdentitiesSave {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SecretValueSet {
+    /// The identity whose value it is.
     pub name: String,
+    /// The secret value; never logged nor echoed.
     pub value: String,
 }
 
@@ -118,16 +133,21 @@ impl std::fmt::Debug for SecretValueSet {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EndpointModel {
+    /// The model identifier sent to the endpoint.
     pub id: String,
+    /// Display name; the identifier when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional = nullable))]
     pub name: Option<String>,
+    /// Context window in tokens, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional = nullable))]
     pub context_tokens: Option<u64>,
+    /// Most output tokens per answer, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional = nullable))]
     pub max_output_tokens: Option<u64>,
+    /// Whether the model reads images.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional = nullable))]
     pub images: Option<bool>,
@@ -139,11 +159,15 @@ pub struct EndpointModel {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EndpointAdd {
+    /// Its name on screen.
     pub label: String,
+    /// The endpoint's base URL, `https://` only.
     pub base_url: String,
+    /// The models it serves; `None` asks the endpoint at each use.
     #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub models: Option<Vec<EndpointModel>>,
+    /// Its API key, kept in the vault.
     pub api_key: String,
 }
 
@@ -163,13 +187,17 @@ impl std::fmt::Debug for EndpointAdd {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PublishCall {
+    /// The task to publish.
     pub task_id: String,
+    /// The branch to push to; from the task id when absent.
     #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub branch: Option<String>,
+    /// The commit message; from the session when absent.
     #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub message: Option<String>,
+    /// The title of the draft pull request; from the message when absent.
     #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub title: Option<String>,
@@ -183,6 +211,7 @@ pub struct PublishCall {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RebaseCall {
+    /// The task to rebase on its repository's current head.
     pub task_id: String,
     /// Lay a conflict out in the task's folder (markers) instead of changing nothing.
     #[serde(default)]

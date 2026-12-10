@@ -1,3 +1,5 @@
+//! The manifest of a declarative orchestration package: its agents, their delegation, review
+//! and memory rules, validated whole before the package is imported.
 use super::Snapshot;
 use crate::engine_tools::{MAX_RUNNING_WORKERS, MAX_WORKERS};
 use crate::flags::Flag;

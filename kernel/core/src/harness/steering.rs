@@ -1,3 +1,6 @@
+//! Steering: a message the user adds to the running turn (`harness_steer`). One message may
+//! wait at a time; the turn's loop hands it to the engine between two steps and journals the
+//! outcome.
 use crate::engine::{EngineError, SteeringResult};
 use serde_json::json;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};

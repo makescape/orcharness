@@ -1,3 +1,5 @@
+//! The orchestration package a task is bound to: read back from its `task.created` event, and
+//! checked against the catalog (same digest, not revoked) before each use.
 use super::{Manifest, Snapshot, SystemBinding};
 use crate::flags::Flag;
 use crate::harness::{Declaration, DeclarationKind, Harness, HarnessError, Task};

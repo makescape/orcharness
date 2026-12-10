@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpServerRef {
+    /// The server's name.
     pub name: String,
+    /// The task whose server it is; without it, one of the user's servers.
     #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub task_id: Option<String>,
@@ -27,7 +29,9 @@ pub struct McpServerRef {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpTaskServer {
+    /// The open task.
     pub task_id: String,
+    /// The server's name in that task.
     pub name: String,
 }
 
@@ -36,6 +40,7 @@ pub struct McpTaskServer {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpTaskServers {
+    /// The open task.
     pub task_id: String,
 }
 
@@ -44,6 +49,7 @@ pub struct McpTaskServers {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpLoginRef {
+    /// The login, as `harness_mcp_login` numbered it.
     pub login: u64,
 }
 
@@ -53,7 +59,9 @@ pub struct McpLoginRef {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpLoginPaste {
+    /// The login, as `harness_mcp_login` numbered it.
     pub login: u64,
+    /// The full URL of the browser's address bar.
     pub url: String,
 }
 
@@ -62,16 +70,20 @@ pub struct McpLoginPaste {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum McpStatus {
+    /// Connected: its tools are offered.
     Connected,
     /// Not connected yet: the next call connects it.
     Pending,
     /// Turned off for the task (`harness_mcp_disconnect`).
     Disabled,
+    /// The connection failed.
     Failed {
+        /// Why, in a sentence.
         error: String,
     },
     /// Only a login (`harness_mcp_login`) helps.
     NeedsAuth {
+        /// Why the server refused, in a sentence.
         error: String,
     },
 }
@@ -81,7 +93,9 @@ pub enum McpStatus {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerStatus {
+    /// The server's name.
     pub name: String,
+    /// Where it stands.
     pub status: McpStatus,
 }
 
@@ -92,8 +106,11 @@ pub struct McpServerStatus {
 pub enum McpLoginState {
     /// The URL is to open; the browser's return, or a pasted URL, ends it.
     Waiting,
+    /// The server holds a credential now.
     Done,
+    /// The login failed.
     Failed {
+        /// Why, in a sentence.
         error: String,
     },
 }
@@ -103,7 +120,9 @@ pub enum McpLoginState {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct McpLogin {
+    /// Its number, to follow, finish or cancel it.
     pub login: u64,
+    /// The server signing in.
     pub server: String,
     /// The authorization URL: the client opens or shows it, the harness never does.
     pub url: String,
@@ -112,6 +131,7 @@ pub struct McpLogin {
     /// How the OAuth client was chosen, in OpenCode's order.
     #[cfg_attr(test, ts(type = r#""static" | "document" | "reused" | "registered""#))]
     pub registration: String,
+    /// Where it stands.
     pub state: McpLoginState,
 }
 
@@ -122,9 +142,13 @@ pub struct McpLogin {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpPromptCall {
+    /// The open task.
     pub task_id: String,
+    /// The server, as `harness_mcp_prompts` lists it.
     pub server: String,
+    /// The prompt's name.
     pub name: String,
+    /// The arguments by name; `None` when the prompt takes none.
     #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub arguments: Option<std::collections::BTreeMap<String, String>>,
@@ -135,8 +159,11 @@ pub struct McpPromptCall {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct McpPromptArgument {
+    /// The argument's name.
     pub name: String,
+    /// What the server says it is, masked and on one line.
     pub description: Option<String>,
+    /// `true` when the prompt cannot run without it.
     pub required: bool,
 }
 
@@ -146,12 +173,16 @@ pub struct McpPromptArgument {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct McpPrompt {
+    /// The server's name.
     pub server: String,
+    /// The prompt's name.
     pub name: String,
     /// OpenCode's command name, `server:prompt`, each part's characters other than ASCII
     /// letters, digits, `_` and `-` turned into `_`.
     pub command: String,
+    /// What the server says it does, masked and on one line.
     pub description: Option<String>,
+    /// Its arguments, in the server's order.
     pub arguments: Vec<McpPromptArgument>,
 }
 
@@ -161,6 +192,7 @@ pub struct McpPrompt {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct McpPromptText {
+    /// The text to send as the user's message.
     pub text: String,
 }
 
@@ -169,5 +201,6 @@ pub struct McpPromptText {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct McpLogout {
+    /// `true` when a credential was removed.
     pub removed: bool,
 }

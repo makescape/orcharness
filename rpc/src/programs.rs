@@ -26,10 +26,13 @@ pub enum Status {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct Compatibility {
+    /// How the version stands.
     pub status: Status,
     /// Said to the user, in French; `None` for a supported version.
     pub message: Option<String>,
+    /// The version to install for a supported run, when known.
     pub recommended_version: Option<String>,
+    /// The range of versions this termorch supports, as a semver range.
     pub recommended_range: Option<String>,
 }
 
@@ -66,8 +69,11 @@ pub enum Source {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ProgramView {
+    /// Where the program is.
     pub path: String,
+    /// Its version as it reports it; `None` when it gave none.
     pub version: Option<String>,
+    /// How that version stands with this termorch.
     pub compatibility: Compatibility,
 }
 
@@ -78,6 +84,7 @@ pub struct ProgramView {
 pub struct ManagedView {
     /// termorch installs this engine here (Codex, OpenCode); never Claude Code.
     pub available: bool,
+    /// The copy is on disk.
     pub installed: bool,
     /// The version of the copy, installed or to install.
     pub version: Option<String>,
@@ -85,12 +92,16 @@ pub struct ManagedView {
     pub path: Option<String>,
 }
 
+/// The compatibility manifest in use.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ManifestView {
+    /// Its format version.
     pub version: u64,
+    /// When it was last updated, as written in it.
     pub updated_at: Option<String>,
+    /// Where it comes from.
     pub origin: Origin,
 }
 
@@ -119,6 +130,7 @@ pub struct Target {
     pub version: Option<String>,
     /// The installer is asked for [`Self::version`], the recommended one, not for the latest.
     pub pinned: bool,
+    /// What termorch runs of the engine afterwards.
     pub afterwards: Afterwards,
     /// Said before the click, in French; `None` when there is nothing to say.
     pub note: Option<String>,
@@ -136,9 +148,11 @@ pub struct UpdateOutcome {
     pub ok: bool,
     /// `x.y.z` read by `--version` before and after; `None` when it said none.
     pub before: Option<String>,
+    /// See `before`.
     pub after: Option<String>,
     /// The end of what it printed, errors first, without colors nor secrets.
     pub output: String,
+    /// Why the update failed, when it did.
     pub error: Option<String>,
 }
 
@@ -148,8 +162,11 @@ pub struct UpdateOutcome {
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(test, ts(rename = "UpdateAdvisory"))]
 pub enum Advisory {
+    /// A newer version is published.
     BehindLatest,
+    /// The installed version is the last published one.
     Current,
+    /// The last published version could not be read.
     Unknown,
 }
 

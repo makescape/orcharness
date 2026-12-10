@@ -3,10 +3,13 @@
 //! The harness writes on the kernel's fd 3 and reads its fd 4. Each frame is a
 //! big-endian `u32` length followed by that many bytes of UTF-8 JSON. The
 //! channels are created at spawn: the kernel never listens on a socket.
+#![deny(missing_docs)]
+
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, Read, Write};
 
+/// The version of these frames; `init` and `ready` carry it and must agree.
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Upper bound shared with `kernel/termorch_kernel_python.py`; larger frames are a protocol error.
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -19,38 +22,56 @@ pub const MAX_IMAGE_EDGE: u32 = 1568;
 pub const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const _: () = assert!(MAX_IMAGE_BYTES.div_ceil(3) * 4 + 1024 < MAX_FRAME_BYTES);
 
+/// A frame the harness sends to the kernel (fd 3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToKernel {
+    /// First frame: binds the kernel to its task.
     Init {
+        /// [`PROTOCOL_VERSION`] of the harness.
         protocol: u32,
+        /// The task the kernel serves.
         task_id: String,
+        /// The task's folder, the kernel's working directory.
         worktree: String,
         /// Optional `termorch` helpers this task has (`service`: flag `secrets.broker`).
         /// Left out when empty, so a kernel without one gets the frame it always got.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         helpers: Vec<String>,
     },
+    /// Runs one cell of Python.
     Exec {
+        /// The cell's number, echoed by its output and result.
         id: u64,
+        /// The Python source.
         code: String,
     },
+    /// Interrupts the running cell (`KeyboardInterrupt`).
     Interrupt {
+        /// The cell to interrupt; ignored if another runs.
         id: u64,
     },
+    /// The harness's answer to a [`FromKernel::HostCall`].
     HostReply {
+        /// The host call answered.
         id: u64,
+        /// `true` with `result`, `false` with `error`.
         ok: bool,
+        /// The call's result, on success.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result: Option<Value>,
+        /// Why the harness refused or failed it, as the cell will raise it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
     /// Between cells: pickle the namespace into `path` (a file of the kernel's own
     /// scratch directory), at most `limit` bytes of values. Answered by [`FromKernel::Saved`].
     Snapshot {
+        /// The request's number, echoed by the answer.
         id: u64,
+        /// The file to write.
         path: String,
+        /// Most bytes of pickled values.
         limit: u64,
         /// How long the harness waits for it: a snapshot that took longer is not
         /// tried again by the kernel until a name is bound to another object.
@@ -59,11 +80,16 @@ pub enum ToKernel {
     /// Right after `ready`: load the snapshot the harness copied to `path`, only if its
     /// bytes hash to `sha256`. Answered by [`FromKernel::Restored`].
     Restore {
+        /// The request's number, echoed by the answer.
         id: u64,
+        /// The file to load.
         path: String,
+        /// The SHA-256 its bytes must have, in hex.
         sha256: String,
+        /// Most bytes the file may hold.
         limit: u64,
     },
+    /// Asks the kernel to exit cleanly.
     Shutdown,
 }
 
@@ -71,10 +97,13 @@ pub enum ToKernel {
 /// harness composes the sentence itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateSkip {
+    /// The Python name.
     pub name: String,
+    /// Why it was left out.
     pub reason: SkipReason,
 }
 
+/// Why a name was left out of a snapshot or a restore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkipReason {
@@ -91,61 +120,94 @@ pub enum SkipReason {
     LoadFailed,
 }
 
+/// Which output stream a text came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stream {
+    /// Standard output.
     Stdout,
+    /// Standard error.
     Stderr,
 }
 
+/// How a cell ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecStatus {
+    /// It ran to its end.
     Ok,
+    /// It raised an exception.
     Error,
+    /// It was interrupted.
     Interrupted,
 }
 
+/// A frame the kernel sends to the harness (fd 4).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromKernel {
+    /// First frame: the kernel is ready for cells.
     Ready {
+        /// [`PROTOCOL_VERSION`] of the kernel.
         protocol: u32,
+        /// The Python version.
         python: String,
+        /// The kernel's process id.
         pid: u32,
     },
+    /// Text a running cell printed.
     Output {
+        /// The cell.
         exec_id: u64,
+        /// Which stream.
         stream: Stream,
+        /// The text, as printed.
         text: String,
     },
+    /// A request of the cell's code to the harness (`termorch.write_file`, `termorch.grep`…).
     HostCall {
+        /// The call's number, echoed by [`ToKernel::HostReply`].
         id: u64,
+        /// The cell that makes it.
         exec_id: u64,
+        /// The host method.
         method: String,
+        /// Its parameters.
         #[serde(default)]
         params: Value,
     },
+    /// A cell ended.
     Result {
+        /// The cell.
         exec_id: u64,
+        /// How it ended.
         status: ExecStatus,
+        /// The `repr` of its last expression, when it had one.
         #[serde(default)]
         value: Option<String>,
+        /// The exception's traceback, when it raised one.
         #[serde(default)]
         error: Option<String>,
+        /// How long it ran.
         duration_ms: u64,
     },
     /// The answer to [`ToKernel::Snapshot`]. `failed`: nothing was written.
     Saved {
+        /// The request answered.
         id: u64,
+        /// The names saved.
         #[serde(default)]
         saved: Vec<String>,
+        /// The names left out, with their reason.
         #[serde(default)]
         skipped: Vec<StateSkip>,
+        /// Size of the file written.
         #[serde(default)]
         bytes: u64,
+        /// SHA-256 of the file written, in hex.
         #[serde(default)]
         sha256: String,
+        /// `true` when nothing was written.
         #[serde(default)]
         failed: bool,
         /// Not tried: the same namespace as a snapshot that went past `budget_ms`.
@@ -155,28 +217,38 @@ pub enum FromKernel {
     /// The answer to [`ToKernel::Restore`]. `refused`: the file did not match its
     /// hash, or was larger than the limit; nothing was loaded.
     Restored {
+        /// The request answered.
         id: u64,
+        /// The names loaded.
         #[serde(default)]
         restored: Vec<String>,
+        /// The names that could not load, with their reason.
         #[serde(default)]
         failed: Vec<StateSkip>,
+        /// `true` when nothing was loaded.
         #[serde(default)]
         refused: bool,
     },
 }
 
+/// Why a frame could not be read or written.
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {
+    /// The channel failed.
     #[error("channel I/O: {0}")]
     Io(#[from] io::Error),
+    /// The stream ended inside a frame.
     #[error("truncated frame (end of stream in the middle of a frame)")]
     Truncated,
+    /// The frame is larger than [`MAX_FRAME_BYTES`].
     #[error("frame of {0} bytes, limit {MAX_FRAME_BYTES}")]
     TooLarge(usize),
+    /// The payload is not the JSON expected.
     #[error("invalid JSON: {0}")]
     Json(#[from] serde_json::Error),
 }
 
+/// Writes one frame: its length, then its JSON, in a single write.
 pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, message: &T) -> Result<(), FrameError> {
     let payload = serde_json::to_vec(message)?;
     if payload.len() > MAX_FRAME_BYTES {

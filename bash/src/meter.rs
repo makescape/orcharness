@@ -1,3 +1,5 @@
+//! `--meter`: the tokens, cache share and API-equivalent cost of a run so far, added to one
+//! bash result per request so the model can pace itself. Prices are the bench's fixed tariff.
 use crate::agent::Totals;
 use serde_json::{Value, json};
 use std::time::Instant;

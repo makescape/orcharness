@@ -1,3 +1,5 @@
+//! The user's own shell command in a task's kernel (`harness_user_shell`), run outside any turn
+//! under the same sandbox and journal as a cell.
 use super::{Harness, HarnessError, Task};
 use crate::permissions::{Decision, PermissionRequest, RequestKind};
 use serde::Serialize;

@@ -1,3 +1,5 @@
+//! Refreshing a public model catalog (models.dev or OpenRouter) in the background, with its
+//! ETag, and keeping the last good copy in the data directory.
 use super::*;
 use std::io::{Read, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

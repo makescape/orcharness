@@ -35,6 +35,7 @@ pub fn declared() -> serde_json::Value {
 /// One method of the harness surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Method {
+    /// The name a request gives in `method`.
     pub name: &'static str,
     /// May start or change work on disk: refused while a shutdown is reserved.
     pub starts_work: bool,
@@ -54,6 +55,7 @@ const fn works(name: &'static str) -> Method {
     }
 }
 
+/// Every method of the surface, in the order `server_methods` lists them.
 pub const METHODS: &[Method] = &[
     works("harness_factory_reset"),
     works("harness_system_import"),

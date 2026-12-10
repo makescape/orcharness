@@ -1,3 +1,5 @@
+//! The copy of an orchestration package taken at import: its files, bounded in count, depth
+//! and size, and the digest a trust is bound to.
 use super::Manifest;
 use crate::harness::fs::{list_beneath, read_package_file, EntryKind};
 use crate::harness::trust::declare::{listing_digest, sha256};

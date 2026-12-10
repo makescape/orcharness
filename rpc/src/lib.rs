@@ -12,6 +12,8 @@
 //! - the DTOs by domain: [`session`], [`files`], [`changes`], [`accounts`], [`programs`],
 //!   [`providers`], [`models`], [`activity`], [`usage`], [`modules`], [`mcp`]
 
+#![deny(missing_docs)]
+
 pub mod accounts;
 pub mod activity;
 pub mod changes;

@@ -1,3 +1,5 @@
+//! The catalog of imported orchestration packages in the data directory: an index of at most
+//! 256 entries, each with its digest, and their revocation.
 use super::{manifest::slug, Snapshot};
 use crate::flags::Flag;
 use crate::harness::{read_beneath, write_beneath, Harness, HarnessError};

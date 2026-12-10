@@ -1,3 +1,5 @@
+//! The direct API engines (OpenRouter, an OpenAI-compatible endpoint): the chat loop the host
+//! drives itself, without an engine CLI, with `run_code` and the session's capability tools.
 use super::{
     openrouter::Model,
     response::Response,

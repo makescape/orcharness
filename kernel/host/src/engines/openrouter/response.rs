@@ -1,3 +1,5 @@
+//! Reading a streamed answer of a direct API engine: text, reasoning, tool calls and the token
+//! usage of the request.
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use termorch_kernel_core::engine::{Capabilities, DeltaKind, EngineError, EngineStep, TokenUsage};

@@ -1,3 +1,5 @@
+//! The manifest of a factory reset, written before it starts: what it will remove and the
+//! phases done, so an interrupted reset resumes where it stopped.
 use super::fs;
 use serde::{Deserialize, Serialize};
 use std::io::Write;

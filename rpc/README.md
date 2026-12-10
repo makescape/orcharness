@@ -1,0 +1,44 @@
+# termorch-rpc
+
+The contract between a client of a harness (termorcli, an SSH link, a window) and the harness itself: how a call travels,
+which methods exist, and the plain data of their requests and answers. It holds only `serde` types: anything with
+behaviour, or that holds a type of the harness, stays in `kernel/host`.
+
+## On the wire
+
+One JSON value per line, in both directions, on the daemon's socket, on `--stdio`, or behind `ssh`:
+
+```text
+-> {"id": 7, "method": "harness_status", "params": {}}
+<- {"id": 7, "result": {...}}        or  {"id": 7, "error": "a sentence a user can read"}
+<- {"event": {...}}                  pushed between answers to a subscribed client
+```
+
+- [`src/envelope.rs`](src/envelope.rs): `Request`, `Response`, `Event`.
+- [`src/methods.rs`](src/methods.rs): every method, and whether it starts work (refused once a shutdown is reserved).
+- The other modules hold the requests and answers by domain: sessions and cards, files and changes, accounts,
+  programs, providers, models, usage, MCP, the experimental modules.
+
+Every public item is documented; `#![deny(missing_docs)]` in [`src/lib.rs`](src/lib.rs) keeps it so.
+
+## Versions
+
+`PROTOCOL_VERSION` in [`src/lib.rs`](src/lib.rs) is the version of the wire. A harness announces it in its package
+manifest (`harness.json`, `rpcProtocol`) and in `harness_status`; termorcli refuses a package or a daemon of another
+version and says which side to update.
+
+Raise it only for an incompatible change: a method or a field removed or renamed, a field whose meaning or type
+changes, a new required parameter, a change of the envelope or of the event frame. A new method, or a new field an
+older peer can ignore, keeps it; the host then announces the feature with its own number in `harness_status`
+(`steerProtocol`, `prepareProtocol`...). The history of each raise is written above the constant.
+
+## TypeScript
+
+[`packages/harness-client/src/contract.ts`](../packages/harness-client/src/contract.ts) is generated from these types
+(`ts-rs`), their documentation included. The test `typescript::the_typescript_contract_is_current` fails when it is out
+of date:
+
+```sh
+cargo test -p termorch-rpc
+TERMORCH_KERNEL_WRITE_CONTRACT=1 cargo test -p termorch-rpc typescript   # regenerate it
+```

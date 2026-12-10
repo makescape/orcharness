@@ -1,135 +1,195 @@
 //! A task as the window lists it, a fork of one, and the files joined to a consigne.
 use serde::{Deserialize, Serialize};
 
+/// `harness_card_payload`: the full request behind a permission card.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CardPayloadCall {
+    /// The card, as the `card` event named it.
     pub card_id: String,
 }
 
+/// What the card asks to do, in full, for a client that shows its detail.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CardPayloadView {
     /// JSON text, possibly a prefix when truncated.
     pub payload: String,
+    /// `payload` was cut at the host's limit.
     pub truncated: bool,
+    /// For a card that writes a file: the change it would make.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub write_diff: Option<CardWriteDiffView>,
+    /// For an MCP tool card: what a project rule would match.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub project_rule: Option<ProjectRuleMatchView>,
 }
 
+/// The change a write card would make to its file.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum CardWriteDiffView {
-    Text { diff: String, truncated: bool },
+    /// A text file: its unified diff.
+    Text {
+        /// The unified diff.
+        diff: String,
+        /// The diff was cut at the host's limit.
+        truncated: bool,
+    },
+    /// A binary file: no diff to show.
     Binary,
-    Unavailable { truncated: bool },
+    /// The diff could not be computed (the file changed, or it is too large).
+    Unavailable {
+        /// The file was larger than the host reads for a diff.
+        truncated: bool,
+    },
 }
 
+/// `harness_answer_card`: the user's answer to a permission card.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct AnswerCard {
+    /// The card answered.
     pub card_id: String,
+    /// `allow` or `deny`.
     #[cfg_attr(test, ts(type = "\"allow\" | \"deny\""))]
     pub decision: String,
+    /// How long the answer holds: `once`, `turn`, `task` or `project`.
     #[cfg_attr(test, ts(type = "\"once\" | \"turn\" | \"task\" | \"project\""))]
     pub scope: String,
+    /// With `deny` only: what the user tells the model, 1 to 2,000 characters.
     #[cfg_attr(test, ts(optional = nullable))]
     pub note: Option<String>,
 }
 
+/// The versions of the card features this host speaks, announced in `harness_status`.
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalCapabilities {
+    /// `harness_card_payload`.
     pub card_payload_protocol: u32,
+    /// The write diff of `CardPayloadView`.
     pub card_write_diff_protocol: u32,
+    /// The `note` of a refusal.
     pub denial_note_protocol: u32,
+    /// Project rules for MCP tools.
     pub project_rule_protocol: u32,
 }
 
+/// `harness_project_rules`: the rules kept for one project.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectRulesCall {
+    /// The project's folder.
     pub project: String,
 }
 
+/// `harness_project_rule_revoke`: removes one rule of a project.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectRuleRevoke {
+    /// The project's folder.
     pub project: String,
+    /// The rule, as `harness_project_rules` lists it.
     pub rule_id: String,
 }
 
+/// What a project rule for an MCP tool matches.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectRuleMatchView {
+    /// The MCP server.
     pub server: String,
+    /// The tool of that server.
     pub tool: String,
+    /// Digest of the server's endpoint: the rule no longer holds if it changes.
     pub endpoint_sha256: String,
 }
 
+/// One project rule.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct ProjectRuleView {
+    /// Its identifier.
     pub id: String,
+    /// What it matches.
     #[serde(flatten)]
     pub rule: ProjectRuleMatchView,
 }
 
+/// `harness_steer`: a message added to the running turn, without waiting for its end.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SteerTurn {
+    /// The task.
     pub task_id: String,
+    /// The turn the user saw running; a later turn refuses the message.
     pub expected_turn: u32,
+    /// The message.
     pub text: String,
 }
 
+/// What became of a steering message.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum SteerStatus {
+    /// The engine received it in the running turn.
     Steered,
+    /// The engine cannot take a message during a turn.
     Unsupported,
+    /// No turn of that number runs any more.
     Unavailable,
+    /// Another steering message is still waiting to be sent.
     Busy,
+    /// The journal could not record it: nothing was sent.
     Rejected,
+    /// Sent, but its outcome could not be recorded.
     Uncertain,
 }
 
+/// The answer of `harness_steer`.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct SteerResult {
+    /// What became of the message.
     pub status: SteerStatus,
 }
 
+/// Steering support, announced in `harness_status`.
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SteeringCapabilities {
+    /// The version of `harness_steer` this host speaks.
     pub steer_protocol: u32,
+    /// The engines that accept a message during a turn.
     pub steering_engines: Vec<&'static str>,
 }
 
+/// `harness_user_shell`: a command the user runs in the task's kernel, outside any turn.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct UserShellCall {
+    /// The task.
     pub task_id: String,
+    /// The shell command.
     pub command: String,
 }
 
+/// What the user's command did.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -140,64 +200,90 @@ pub struct UserShellView {
             type = "\"ok\" | \"error\" | \"interrupted\" | \"timed_out\" | \"crashed\" | \"memory_limit\" | \"cpu_limit\" | \"denied\""
         )
     )]
+    /// How the command ended.
     pub status: String,
+    /// What it printed, masked.
     pub output: String,
+    /// Why it could not run, when it could not.
     pub error: Option<String>,
+    /// Its exit code, when it exited.
     pub exit_code: Option<i32>,
 }
 
+/// User shell support, announced in `harness_status`.
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ShellCapabilities {
+    /// The version of `harness_user_shell` this host speaks.
     pub user_shell_protocol: u32,
 }
 
+/// `harness_interrupt_agent`: stops one sub-agent of the running turn.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct InterruptAgent {
+    /// The task.
     pub task_id: String,
+    /// The turn the user saw running.
     pub expected_turn: u32,
+    /// The sub-agent, as the engine named it.
     pub agent_id: String,
 }
 
+/// What became of an interrupt.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum InterruptAgentStatus {
+    /// The sub-agent was stopped.
     Interrupted,
+    /// It had already ended, or the turn is over.
     NotRunning,
+    /// The engine cannot stop one sub-agent.
     Unsupported,
 }
 
+/// The answer of `harness_interrupt_agent`.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct InterruptAgentResult {
+    /// What happened.
     pub status: InterruptAgentStatus,
+    /// Why, when it was not interrupted.
     pub reason: Option<String>,
 }
 
+/// Sub-agent support, announced in `harness_status`.
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct AgentCapabilities {
+    /// The version of Codex's checklist events this host speaks.
     pub codex_checklist_protocol: u32,
+    /// The version of `harness_interrupt_agent` this host speaks.
     pub agent_interrupt_protocol: u32,
 }
 
+/// A checklist Codex shows, as its plan update sends it.
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct CodexTodoInput {
+    /// The items, in order.
     pub todos: Vec<CodexTodo>,
 }
 
+/// One item of a Codex checklist.
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CodexTodo {
+    /// What the item is.
     pub content: String,
+    /// The same in the present continuous, shown while it runs.
     pub active_form: String,
+    /// `pending`, `in_progress` or `completed`.
     #[cfg_attr(test, ts(type = "\"pending\" | \"in_progress\" | \"completed\""))]
     pub status: String,
 }
@@ -242,8 +328,11 @@ pub enum Isolation {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct TaskView {
+    /// The task.
     pub task_id: String,
+    /// The repository, or the folder of a session without a project.
     pub repo: String,
+    /// Its engine id (`claude@termorch`, `codex`…).
     pub engine: &'static str,
     /// The Claude account it runs on; absent for Codex.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -255,7 +344,9 @@ pub struct TaskView {
     /// absence as `kernel`, and claims no kernel, sandbox or taint protection then.
     #[cfg_attr(test, ts(as = "Option<Isolation>", optional))]
     pub isolation: Isolation,
+    /// Where its life stands.
     pub state: TaskState,
+    /// Why it failed, when it did.
     pub error: Option<String>,
 }
 
@@ -264,6 +355,7 @@ pub struct TaskView {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ForkView {
+    /// The new task.
     pub task_id: String,
     /// The task it was forked from.
     pub source: String,
@@ -283,7 +375,9 @@ pub struct ForkView {
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct AttachmentInput {
+    /// The file's name.
     pub name: String,
+    /// Its content, as a data URL.
     pub content: String,
 }
 
@@ -299,6 +393,7 @@ pub struct ImageInput {
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub name: Option<String>,
+    /// The image, as a data URL.
     pub content: String,
 }
 
@@ -307,6 +402,7 @@ pub struct ImageInput {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct Idempotency {
+    /// A key of the client's choice: the same key sent twice runs the message once.
     #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub idempotency_key: Option<String>,
@@ -346,9 +442,13 @@ pub struct SendEngine {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct Prepare {
+    /// The task to prepare, as `harness_start` will name it.
     pub task_id: String,
+    /// The repository or folder.
     pub repo: String,
+    /// The engine id.
     pub engine: String,
+    /// Its account.
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub account: Option<String>,
@@ -363,12 +463,15 @@ pub struct Prepare {
     /// with the first message, the prepared task is kept.
     #[cfg_attr(test, ts(type = "\"plan\" | \"ask\" | \"auto\" | \"full\""))]
     pub permission_mode: String,
+    /// Whether the coordinator may start workers.
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub workers: Option<bool>,
+    /// The orchestration package to bind, by identifier.
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub system: Option<String>,
+    /// The package's digest the user trusted.
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub system_digest: Option<String>,
@@ -381,9 +484,11 @@ pub struct Prepare {
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub model: Option<String>,
+    /// See `model`.
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub effort: Option<String>,
+    /// See `model`.
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub fast: Option<String>,
@@ -394,7 +499,9 @@ pub struct Prepare {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WakeSet {
+    /// The coordinating task.
     pub task_id: String,
+    /// `true` lets its workers wake it when they end.
     pub on: bool,
 }
 
@@ -403,12 +510,15 @@ pub struct WakeSet {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GoalSet {
+    /// The task.
     pub task_id: String,
+    /// What the session must reach, in the user's words.
     pub objective: String,
     /// Commands run when the model claims the goal done; it ends only if they pass.
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub checks: Option<Vec<String>>,
+    /// Bounds of the loop; the harness's defaults when absent.
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub limits: Option<GoalLimits>,
@@ -419,69 +529,95 @@ pub struct GoalSet {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GoalLimits {
+    /// Most turns started after the first one.
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub continuations: Option<u32>,
+    /// Most seconds of work.
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub seconds: Option<u64>,
+    /// Most tokens.
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub tokens: Option<u64>,
 }
 
+/// `harness_goal_control`: pauses, resumes or clears the session's goal.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GoalControl {
+    /// The task.
     pub task_id: String,
+    /// What to do.
     pub action: GoalAction,
 }
 
+/// What `harness_goal_control` does.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum GoalAction {
+    /// No new turn starts until resumed.
     Pause,
+    /// Turns start again.
     Resume,
+    /// The goal is removed.
     Clear,
 }
 
+/// `harness_plan_control`: pauses, resumes or stops the session's plan.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PlanControl {
+    /// The task.
     pub task_id: String,
+    /// What to do.
     pub action: PlanAction,
 }
 
+/// What `harness_plan_control` does.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum PlanAction {
+    /// No new step starts until resumed.
     Pause,
+    /// Steps start again.
     Resume,
+    /// The plan ends; running steps finish.
     Stop,
 }
 
+/// Where a plan stands after `harness_plan_control`.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct PlanControlState {
+    /// `true` while paused.
     pub paused: bool,
+    /// The steps held back, and why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub holds: Option<Vec<PlanHold>>,
 }
 
+/// One step of a plan held back.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct PlanHold {
+    /// The plan.
     pub plan: String,
+    /// The step.
     pub node: String,
+    /// Its state.
     pub state: String,
+    /// Why it is held, in a sentence.
     pub reason: String,
+    /// What the user can do, in a sentence.
     pub action: String,
 }
 
@@ -490,6 +626,7 @@ pub struct PlanHold {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct AnswerQuestion {
+    /// The question, as the `question` event named it.
     pub question_id: String,
     #[serde(default)]
     #[cfg_attr(
@@ -499,6 +636,7 @@ pub struct AnswerQuestion {
             optional
         )
     )]
+    /// The chosen options per question header; empty dismisses the question.
     pub answers: std::collections::BTreeMap<String, Vec<String>>,
 }
 
@@ -507,6 +645,7 @@ pub struct AnswerQuestion {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TurnTask {
+    /// The task.
     pub task_id: String,
 }
 
@@ -515,7 +654,9 @@ pub struct TurnTask {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct TurnEdit {
+    /// The turn.
     pub turn: u32,
+    /// The message that started it.
     pub prompt: String,
 }
 
@@ -530,19 +671,25 @@ pub struct SessionList {
     pub include_archived: Option<bool>,
 }
 
+/// `harness_session_title`: renames a session.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionTitleSet {
+    /// The task.
     pub task_id: String,
+    /// The new title.
     pub title: String,
 }
 
+/// `harness_session_archive`: archives or brings back a session.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionArchiveSet {
+    /// The task.
     pub task_id: String,
+    /// `true` archives it.
     pub archived: bool,
 }
 
@@ -551,14 +698,23 @@ pub struct SessionArchiveSet {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionListing {
+    /// The task.
     pub task_id: String,
+    /// Its repository or folder, when known.
     pub repo: Option<String>,
+    /// Its engine id, when known.
     pub engine: Option<String>,
+    /// Its provider instance, when known.
     pub instance: Option<String>,
+    /// Its account, when known.
     pub account: Option<String>,
+    /// Its title, when it has one.
     pub title: Option<String>,
+    /// `true` when archived.
     pub archived: bool,
+    /// When it was created, in Unix milliseconds.
     pub created_at_ms: i64,
+    /// When it last changed, in Unix milliseconds.
     pub updated_at_ms: i64,
 }
 
@@ -567,8 +723,11 @@ pub struct SessionListing {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SubscribedTask {
+    /// The task as listed.
     #[serde(flatten)]
     pub task: TaskView,
+    /// Its title, when it has one.
     pub title: Option<String>,
+    /// `true` when archived.
     pub archived: bool,
 }

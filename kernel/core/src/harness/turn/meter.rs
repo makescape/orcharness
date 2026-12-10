@@ -1,3 +1,5 @@
+//! The note a kernel result carries once per model reply: elapsed time always, and with
+//! `runtime.meter` the context used, cache reads, the task's usage and its cost.
 use super::Spend;
 use serde_json::Value;
 use std::time::Instant;

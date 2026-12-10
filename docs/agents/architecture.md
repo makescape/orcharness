@@ -1,13 +1,20 @@
-# Standalone harness architecture
+# Repository architecture
 
-This repository owns execution independently of its consumers. No app checkout or desktop lockfile is required.
+This repository holds two harnesses and the contract they share. It owns execution independently of its consumers: no
+client checkout is required to build or test it.
 
-- `crates/`: platform, protocol, MCP, containment, journal, Git, kernel, search, orchestration, engines and benchmarks.
-- `kernel/host`: machine host, provider registry, RPC dispatch, local daemon and SSH-server binaries.
-- `rpc`: serde-only contract and generated TypeScript contract tests.
-- `packages/harness-client`: installable TypeScript contract, generated from `termorch-rpc`.
-- `kernel/claude-sdk`: bridge sources and native/musl artifact build, with versioned manifests and checksums.
-- `src/`: the CLI facade. `tests/`: end-to-end verification.
+- `rpc/` (`termorch-rpc`): the serde-only wire contract, its version, and the test that keeps the generated TypeScript
+  contract current ([rpc/README.md](../../rpc/README.md)).
+- `packages/harness-client`: the installable TypeScript contract, generated from `termorch-rpc`.
+- `kernel/`: termorch-kernel, the full harness ([kernel/README.md](../../kernel/README.md) maps its crates):
+  platform, frames, MCP, containment, journal, Git, Python kernel, search and orchestration (`kernel/<crate>`), the engines,
+  `kernel/host` (machine host, provider registry, RPC dispatch, local daemon and SSH-server binaries), `kernel/cli` (the
+  CLI facade and the end-to-end tests) and `kernel/claude-sdk` (the bridge sources and its native/musl build, with
+  versioned manifests and checksums).
+- `bash/`: termorch-bash, the minimal harness with a single `bash` tool, and the bench that compares both
+  ([bash/README.md](../../bash/README.md)). It may depend on no crate of `kernel/` but `termorch-rpc`
+  (`bash/tests/workspace_guard.rs`).
+- `tbench/`, `tools/bench/`: Terminal-Bench runners and the local benches.
 
 Dependencies flow from platform/protocol/MCP through kernel/storage/Git to core, engines and host. Core has no concrete
 engine dependency. No desktop UI code enters this workspace. Only the host uses reqwest.
@@ -31,7 +38,7 @@ and the relevant engine adapter and bridge sources. Removing the former desktop 
 previous local compatibility validations. The validation runner builds against this repository's own Cargo manifest.
 
 Consumers pin an immutable Git revision and lock their own dependency resolution. The desktop UI and its SQLite workspace
-remain in `makescape/makescape`; its adapters depend on host, RPC, platform and launcher crates.
+remained in the desktop app Codescape (archived on 10/12/2026); a client's adapters depend on host, RPC, platform and launcher crates.
 
 Use `cargo test -p termorch-rpc` to verify the generated contract; regenerate with
 `TERMORCH_KERNEL_WRITE_CONTRACT=1 cargo test -p termorch-rpc typescript`. TypeScript consumers install `packages/harness-client`.

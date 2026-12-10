@@ -1,3 +1,6 @@
+//! Background commands of a kernel cell (`termorch.run(command)`, which returns a handle at once): at most eight
+//! at once, a day at most each, their output bounded, stopped with SIGTERM then SIGKILL, and
+//! kept for the model to read back.
 use super::{Harness, HarnessError, Task};
 use crate::secret_values::{stream, Hit, SecretValues};
 use crate::taint::TaintSource;
