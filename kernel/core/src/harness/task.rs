@@ -1451,14 +1451,13 @@ impl Harness {
         // On Linux a sandboxed kernel reads the user's home, as Codex's workspace-write
         // sandbox does, but for the secret stores in it and the data above (issue #179).
         // Seatbelt and AppContainer keep hiding it: neither was run with it.
-        let user_home = cfg!(target_os = "linux")
-            .then(orcharness_kernel_platform::home_dir)
-            .flatten();
-        let legacy_data = user_home
-            .as_deref()
-            .map(|home| legacy_data_dirs(home, |key| std::env::var_os(key)))
-            .unwrap_or_default();
-        let home = kernel_home(user_home, &self.config.data_dir, &legacy_data);
+        let user_home = orcharness_kernel_platform::home_dir();
+        let legacy_data = legacy_data_dirs(user_home.as_deref(), |key| std::env::var_os(key));
+        let home = kernel_home(
+            user_home.filter(|_| cfg!(target_os = "linux")),
+            &self.config.data_dir,
+            &legacy_data,
+        );
         if let Some(home) = &home {
             denied_roots
                 .retain(|root| sandbox::resolve_existing(root).ok() != Some(home.path.clone()));
@@ -1695,22 +1694,32 @@ impl Harness {
 // The rename leaves earlier installs on disk. A new task must not expose their data
 // just because the old folders now sit outside its own data directory.
 fn legacy_data_dirs(
-    home: &Path,
+    home: Option<&Path>,
     setting: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Vec<PathBuf> {
-    let mut dirs: Vec<_> = [
-        ".local/share/termorcli/data",
-        "Library/Application Support/termorch",
-        "Library/Application Support/termorcharness",
-        ".termorch/data",
-        ".termorcharness/data",
-    ]
-    .into_iter()
-    .map(|path| home.join(path))
-    .collect();
+    let mut dirs: Vec<_> = home
+        .into_iter()
+        .flat_map(|home| {
+            [
+                ".local/share/termorcli/data",
+                "Library/Application Support/termorcli/data",
+                "Library/Application Support/termorch",
+                "Library/Application Support/termorcharness",
+                ".termorch/data",
+                ".termorcharness/data",
+            ]
+            .into_iter()
+            .map(|path| home.join(path))
+        })
+        .collect();
+    if cfg!(windows) {
+        let drive = PathBuf::from(setting("SystemDrive").unwrap_or_else(|| "C:".into()));
+        dirs.extend([drive.join(r"	ermorch"), drive.join(r"	ermorcharness")]);
+    }
     dirs.extend(
         [
             ("XDG_DATA_HOME", "termorcli/data"),
+            ("LOCALAPPDATA", "termorcli/data"),
             ("TERMORCLI_HOME", "data"),
             ("TERMORCH_KERNEL_DATA", ""),
             ("TERMORCHARNESS_DATA", ""),
@@ -1780,7 +1789,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let old_install = home.path().join("old-custom-install");
-        let legacy_data = legacy_data_dirs(home.path(), |key| {
+        let legacy_data = legacy_data_dirs(None, |key| {
             (key == "TERMORCLI_HOME").then(|| old_install.clone().into_os_string())
         });
         let old_accounts = old_install.join("data/codex-home");
