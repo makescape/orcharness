@@ -1,0 +1,816 @@
+//! What every backend shares: the sandboxed `bash` tool with its limits, the
+//! context, the redacted JSONL journal and the run's totals. A backend talks
+//! to the model and calls `Harness::bash` for each tool call.
+
+use crate::sandbox::{self, Sandbox};
+use crate::{bash, context, meter::Meter, proxy};
+use serde_json::{Value, json};
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BackendKind {
+    /// `claude -p` driven over stream-json: the host's Claude login (PRD 05).
+    Claude,
+    /// Direct Messages API calls with `x-api-key` (feature `api`).
+    Api,
+}
+
+pub struct Config {
+    pub task: String,
+    pub workdir: PathBuf,
+    pub skills_dir: PathBuf,
+    pub journal: PathBuf,
+    pub backend: BackendKind,
+    pub model: String,
+    pub max_turns: u32,
+    /// Bash calls run at most; the call past it is not run and the run stops.
+    pub max_tool_calls: Option<u32>,
+    /// Max output tokens per request; `None`: the backend's default.
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f64>,
+    pub cache: bool,
+    /// Prompt cache lifetime: `5m` or `1h` (PRD 06).
+    pub cache_ttl: String,
+    /// `claude --effort` level; `None`: Claude Code's default.
+    pub effort: Option<String>,
+    pub max_output_bytes: usize,
+    pub default_timeout: u64,
+    pub max_timeout: u64,
+    /// Longest `async_after` granted: `default_timeout` with the background on (PRD 07, decision 3).
+    pub max_async_after: u64,
+    pub sandbox: sandbox::Backend,
+    pub policy: Arc<proxy::Policy>,
+    /// claude only (PRD 05): `--session-id` (new kept session) or, with `resume`, `--resume`.
+    pub session: Option<String>,
+    pub resume: bool,
+    /// The Stop: when this file appears, the turn is interrupted (and the file removed).
+    pub stop_file: Option<PathBuf>,
+    /// A second user message, sent in the same process once the first turn has ended.
+    pub then: Option<String>,
+    /// claude only: Claude Code's refusal fallback left active (another model takes over).
+    pub refusal_fallback: bool,
+    pub meter: bool,
+    pub cache_history: bool,
+    pub editable_context: bool,
+    pub keep_outputs: bool,
+    /// PRD 07: a command still running after `async_after` goes on in the background (off: killed at the delay).
+    pub background: bool,
+    /// PRD 07: the second tool, `view_media`, is offered to the model.
+    pub view_media: bool,
+    pub trace: bool,
+    pub python_rule: bool,
+}
+
+/// A model provider. It gets the task (`h.cfg.task`) and the system prompt,
+/// runs `h.bash` for each tool call, journals each request with
+/// `h.log_request` (its turn from `h.next_turn`), and returns the stop reason (`end_turn`, `max_turns`,
+/// `max_tool_calls`, or an error reason).
+pub trait Backend {
+    fn run(&mut self, h: &mut Harness, system: &str) -> Result<String, String>;
+}
+
+#[derive(Default)]
+pub struct Totals {
+    pub turns: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub tool_calls: u32,
+    pub tool_errors: u32,
+    proxy_denied: u32,
+    /// claude only: tokens per model that answered, from the `result` event.
+    pub models: Value,
+}
+
+/// Replaces every known secret value with a marker before text reaches the
+/// model or the journal.
+pub struct Redactor(Vec<String>);
+
+impl Redactor {
+    /// Mask each raw secret and its JSON-escaped form, which an API error
+    /// body echoing the key would contain.
+    pub fn new(secrets: &[&str]) -> Self {
+        let mut out = Vec::new();
+        for secret in secrets.iter().filter(|s| !s.is_empty()) {
+            let escaped = serde_json::to_string(secret).unwrap_or_default();
+            let escaped = escaped.trim_matches('"').to_string();
+            if escaped != *secret {
+                out.push(escaped);
+            }
+            out.push(secret.to_string());
+        }
+        Redactor(out)
+    }
+
+    pub fn apply(&self, text: &str) -> String {
+        self.0
+            .iter()
+            .fold(text.to_string(), |acc, s| acc.replace(s, "[REDACTED]"))
+    }
+
+    /// Redact every string of `value` before it is serialized: JSON escaping
+    /// (quotes, backslashes) would hide the raw secret from `apply`.
+    pub fn apply_json(&self, value: &mut Value) {
+        match value {
+            Value::String(s) => *s = self.apply(s),
+            Value::Array(items) => items.iter_mut().for_each(|v| self.apply_json(v)),
+            Value::Object(map) => map.values_mut().for_each(|v| self.apply_json(v)),
+            _ => {}
+        }
+    }
+
+    #[cfg(feature = "api")]
+    pub fn clean_payload(&self, value: &mut Value) {
+        match value {
+            Value::Array(values) => values.iter_mut().for_each(|v| self.clean_payload(v)),
+            Value::Object(map) => {
+                for (key, mut v) in std::mem::take(map) {
+                    self.clean_payload(&mut v);
+                    map.insert(self.apply(&key), v);
+                }
+            }
+            _ => self.apply_json(value),
+        }
+    }
+}
+
+pub struct RunDir(pub PathBuf);
+
+impl Drop for RunDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Shared with the proxy, which writes its decisions here before forwarding.
+struct Journal {
+    out: BufWriter<File>,
+    redactor: Redactor,
+    /// Turn stamped on proxy lines.
+    turn: u32,
+    proxy_denied: u32,
+}
+
+impl Journal {
+    /// Redacted and stamped in place: the summary printed is its journal line.
+    fn write(&mut self, record: &mut Value) -> std::io::Result<()> {
+        self.redactor.apply_json(record);
+        // Unix time in milliseconds (UTC).
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        record["ts_ms"] = json!(now.map_or(0, |d| d.as_millis() as u64));
+        let line = record.to_string();
+        writeln!(self.out, "{line}")?;
+        self.out.flush()
+    }
+}
+
+/// Kept outputs and background logs of a run, at most.
+const OUTPUT_QUOTA: usize = 64 * 1024 * 1024;
+
+pub fn tool_description(cfg: &Config) -> String {
+    let after = if cfg.background {
+        "A command still running after `async_after` seconds goes on in the background: \
+         you get its pid and log file."
+    } else {
+        "A command still running after `async_after` seconds is killed."
+    };
+    format!(
+        "Run a bash command in the working directory and return its output \
+         (stdout and stderr merged) and exit code. Each call starts a fresh shell: \
+         chain steps with && in one command. {after} Processes started with & keep \
+         running until the task ends. Output longer than {} bytes is cut \
+         in the middle (head and tail kept).",
+        cfg.max_output_bytes
+    )
+}
+
+pub fn input_schema(cfg: &Config) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "command": {"type": "string", "description": "Bash command to run."},
+            "description": {"type": "string", "description": "What it does, in a few words."},
+            "async_after": {
+                "type": "integer",
+                "description": format!(
+                    "Seconds (default {}, max {}).",
+                    cfg.default_timeout,
+                    cfg.max_async_after
+                )
+            }
+        },
+        "required": ["command", "description"]
+    })
+}
+
+pub struct Harness<'a> {
+    pub cfg: &'a Config,
+    pub redactor: Redactor,
+    pub totals: Totals,
+    /// Private directory of the run (proxy socket, backend files).
+    pub run_dir: PathBuf,
+    outputs: Option<File>,
+    saved_bytes: usize,
+    started: Instant,
+    pub meter: Option<Meter>,
+    metered_turn: Option<u32>,
+    pub(crate) sandbox: Sandbox,
+    journal: Arc<Mutex<Journal>>,
+}
+
+impl Harness<'_> {
+    pub fn write(&self, mut record: Value) -> Result<(), String> {
+        let written = self.journal.lock().unwrap().write(&mut record);
+        written.map_err(|e| format!("journal write failed: {e}"))
+    }
+
+    /// Open the next turn: tool and proxy lines from here carry its number.
+    pub fn next_turn(&mut self) -> u32 {
+        self.totals.turns += 1;
+        self.journal.lock().unwrap().turn = self.totals.turns;
+        self.totals.turns
+    }
+
+    /// Journal the request of `turn` (from `next_turn`). `replaces`: the usage of
+    /// this request's previous line (`Null` for its first), whose tokens the
+    /// totals already hold: a request journaled again counts once.
+    pub fn log_request(
+        &mut self,
+        turn: u32,
+        usage: &Value,
+        replaces: &Value,
+        extra: Value,
+    ) -> Result<(), String> {
+        let tokens = |k: &str| usage[k].as_u64().unwrap_or(0);
+        let delta = |k: &str| tokens(k).saturating_sub(replaces[k].as_u64().unwrap_or(0));
+        if let Some(meter) = &mut self.meter {
+            let model = extra["model"].as_str().unwrap_or(&self.cfg.model);
+            meter.request(turn, model, usage, replaces, &self.cfg.cache_ttl);
+        }
+        let t = &mut self.totals;
+        t.input_tokens += delta("input_tokens");
+        t.output_tokens += delta("output_tokens");
+        t.cache_read_tokens += delta("cache_read_input_tokens");
+        t.cache_write_tokens += delta("cache_creation_input_tokens");
+        let mut record = json!({
+            "turn": turn,
+            "role": "assistant",
+            "input_tokens": tokens("input_tokens"),
+            "output_tokens": tokens("output_tokens"),
+            "cache_read_tokens": tokens("cache_read_input_tokens"),
+            "cache_write_tokens": tokens("cache_creation_input_tokens"),
+        });
+        if let Value::Object(map) = extra {
+            record.as_object_mut().unwrap().extend(map);
+        }
+        self.write(record)
+    }
+
+    pub fn append_meter(&mut self, text: &mut String) {
+        if let Some(meter) = &self.meter
+            && self.metered_turn != Some(self.totals.turns)
+        {
+            text.push_str(&meter.text(&self.totals, self.started));
+            self.metered_turn = Some(self.totals.turns);
+        }
+    }
+
+    fn keep_local_output(&self, text: &str) -> Option<PathBuf> {
+        let dir = self.outputs.as_ref()?;
+        let name = format!("{}.txt", self.totals.tool_calls);
+        // Pin the original parent in the unconfined sandbox. Never overwrite an entry.
+        let target = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(&name);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(target)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .ok()?;
+        let host_path = self.run_dir.join("outputs");
+        let fixed = dir.metadata().ok()?;
+        let visible = host_path.symlink_metadata().ok()?;
+        if fixed.dev() != visible.dev() || fixed.ino() != visible.ino() {
+            return None;
+        }
+        let path = if self.cfg.sandbox == sandbox::Backend::None {
+            host_path
+        } else {
+            PathBuf::from("/run/lh/outputs")
+        };
+        Some(path.join(name))
+    }
+
+    /// One tool call. `None`: past `--max-tool-calls`, not run nor counted,
+    /// the backend stops the run. `refuse`: counted and journaled as an error
+    /// without running (unknown tool, call cut by the output limit).
+    /// Otherwise the text for the model and whether it is an error.
+    pub fn bash(
+        &mut self,
+        input: &Value,
+        refuse: Option<&str>,
+    ) -> Result<Option<(String, bool)>, String> {
+        let cfg = self.cfg;
+        if cfg
+            .max_tool_calls
+            .is_some_and(|max| self.totals.tool_calls >= max)
+        {
+            return Ok(None);
+        }
+        self.totals.tool_calls += 1;
+        // With a Stop file, a runner sees each action start (the pilot's Stop point).
+        if cfg.stop_file.is_some() {
+            let turn = self.totals.turns;
+            let (command, description) = (&input["command"], &input["description"]);
+            self.write(json!({"turn": turn, "role": "tool_start", "command": command, "description": description}))?;
+        }
+        let (mut output, is_error, mut record, retained) = match refuse {
+            Some(msg) => (format!("error: {msg}"), true, json!({"error": msg}), None),
+            None => {
+                // Half of what is left: background logs never overrun the quota.
+                let cap = OUTPUT_QUOTA.saturating_sub(self.saved_bytes) / 2048;
+                let ran = run_tool(cfg, &mut self.sandbox, input, &self.redactor, cap);
+                self.saved_bytes += cap * 1024 * (ran.2["backgrounded"] == true) as usize;
+                ran
+            }
+        };
+        if let Some(text) = retained {
+            if self.saved_bytes + text.len() <= OUTPUT_QUOTA {
+                // A failed write can still have left a partial file.
+                self.saved_bytes += text.len();
+                let path = if matches!(cfg.sandbox, sandbox::Backend::Docker(_)) {
+                    self.sandbox.keep_docker_output(text)
+                } else {
+                    self.keep_local_output(&text)
+                };
+                if let Some(path) = path {
+                    let access = if cfg.sandbox == sandbox::Backend::Bwrap {
+                        "read-only copy"
+                    } else {
+                        "modifiable copy"
+                    };
+                    output.push_str(&format!(
+                        "\n[captured output ({access}): {}]",
+                        path.display()
+                    ));
+                    record["retained_output"] = json!(path);
+                } else {
+                    output.push_str("\n[captured output unavailable]");
+                    record["retained_output_error"] = json!("copy unavailable");
+                }
+            } else {
+                output.push_str("\n[session output quota reached]");
+            }
+        }
+        self.totals.tool_errors += is_error as u32;
+        record["description"] = input["description"].clone();
+        record["turn"] = json!(self.totals.turns);
+        record["role"] = json!("tool");
+        record["is_error"] = json!(is_error);
+        self.write(record)?;
+        Ok(Some((output, is_error)))
+    }
+}
+
+fn run_tool(
+    cfg: &Config,
+    sandbox: &mut Sandbox,
+    input: &Value,
+    redactor: &Redactor,
+    cap_kib: usize,
+) -> (String, bool, Value, Option<String>) {
+    let Some(command) = input["command"].as_str() else {
+        let msg = "error: missing string field `command`".to_string();
+        return (msg, true, json!({"error": "missing command"}), None);
+    };
+    if !input["description"]
+        .as_str()
+        .is_some_and(|d| !d.trim().is_empty())
+    {
+        let msg = "error: missing string field `description`".to_string();
+        return (
+            msg,
+            true,
+            json!({"command": command, "error": "missing description"}),
+            None,
+        );
+    }
+    let asked = &input["async_after"];
+    let secs = asked
+        .as_u64()
+        .unwrap_or(cfg.default_timeout)
+        .clamp(1, cfg.max_async_after);
+    let ran = if cfg.background {
+        sandbox.exec_background(command, secs, cfg.max_timeout, cap_kib)
+    } else {
+        sandbox
+            .exec(command, Duration::from_secs(secs))
+            .map(|out| (out, None))
+    };
+    match ran {
+        Ok((out, job)) => {
+            let (head, tail) = out.text.split_at(if out.dropped > 0 {
+                out.gap
+            } else {
+                out.text.len()
+            });
+            let retained = cfg.keep_outputs && (out.dropped > 0 || !out.complete);
+            let mut clean = redactor.apply(head);
+            let gap = clean.len();
+            if out.dropped > 0 {
+                clean.push_str(&redactor.apply(tail));
+            }
+            let mut text = bash::truncate(&clean, out.dropped, cfg.max_output_bytes);
+            let incomplete = "\n[capture ended before the output stream closed]";
+            if !out.complete {
+                text.push_str(incomplete);
+            }
+            // Said after the cut, so never lost; how to get more time when there is any.
+            if out.timed_out {
+                text.push_str(&format!("\n[timed out after {secs}s"));
+                if secs < cfg.max_timeout {
+                    let max = cfg.max_timeout;
+                    text.push_str(&format!(
+                        ": rerun with a larger `async_after`, up to {max}s"
+                    ));
+                }
+                text.push(']');
+            }
+            let code = out.exit_code.map_or("none".into(), |c| c.to_string());
+            let mut record = json!({
+                "command": command,
+                "exit_code": out.exit_code,
+                "timed_out": out.timed_out,
+                "duration_ms": out.duration.as_millis() as u64,
+                "output_bytes": out.text.len() + out.dropped,
+                "capture_dropped_bytes": out.dropped,
+                "capture_complete": out.complete,
+                "async_after": secs,
+                "async_after_asked": asked,
+            });
+            if let Some((pid, log)) = job {
+                text.push_str(&format!(
+                    "\n[still running after {secs}s, in the background: pid {pid}, log {log}. \
+                     Read it with `tail {log}`, stop it with `kill -- -{pid}`]"
+                ));
+                (record["backgrounded"], record["pid"]) = (json!(true), json!(pid));
+                record["log"] = json!(log);
+                return (text, false, record, None);
+            }
+            let retained = (retained || (cfg.keep_outputs && clean.len() > cfg.max_output_bytes))
+                .then(|| {
+                    if out.dropped > 0 {
+                        clean.insert_str(gap, &bash::omission(out.dropped));
+                    }
+                    if !out.complete {
+                        clean.push_str(incomplete);
+                    }
+                    clean
+                });
+            (
+                format!("{text}\n[exit code: {code}]"),
+                out.timed_out || out.exit_code != Some(0),
+                record,
+                retained,
+            )
+        }
+        Err(e) => (
+            format!("error: could not run bash in the sandbox: {e}"),
+            true,
+            json!({"command": command, "error": e.to_string()}),
+            None,
+        ),
+    }
+}
+
+/// Run the task with `backend`. `secrets` (API key, OAuth token) are masked
+/// everywhere. Returns the stop reason and the summary, also the last
+/// journal line.
+pub fn run(
+    cfg: &Config,
+    backend: &mut dyn Backend,
+    credential: &str,
+) -> Result<(String, Value), String> {
+    let started = Instant::now();
+    let mut secrets: Vec<&str> = cfg
+        .policy
+        .secrets
+        .iter()
+        .map(|s| s.value.as_str())
+        .collect();
+    secrets.push(credential);
+
+    // Private directory for the proxy socket, removed on every exit path.
+    let run_dir = RunDir(std::env::temp_dir().join(format!(
+        "leanharness-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    )));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&run_dir.0)
+        .map_err(|e| format!("cannot create {}: {e}", run_dir.0.display()))?;
+    let socket = run_dir.0.join("proxy.sock");
+    // Empty until the journal exists: the proxy forwards nothing before.
+    let events: proxy::Events = Arc::new(Mutex::new(None));
+    let credential = proxy::start(&socket, Arc::clone(&cfg.policy), Arc::clone(&events))
+        .map_err(|e| format!("proxy: {e}"))?;
+    secrets.push(&credential);
+    let names = cfg.policy.secrets.iter().map(|s| s.name.clone()).collect();
+    let (w, s) = (&cfg.workdir, &cfg.skills_dir);
+    let mut sandbox = Sandbox::new(cfg.sandbox.clone(), w, s, &socket, &credential, names)
+        .map_err(|e| format!("sandbox: {e}"))?;
+    let outputs = if cfg.keep_outputs && !matches!(cfg.sandbox, sandbox::Backend::Docker(_)) {
+        let path = run_dir.0.join("outputs");
+        std::fs::create_dir(&path).map_err(|e| e.to_string())?;
+        sandbox.outputs = Some(path.clone());
+        Some(File::open(path).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    if cfg.editable_context {
+        let path = run_dir.0.join("context.json");
+        std::fs::write(&path, "[]").map_err(|e| e.to_string())?;
+        sandbox.context_file = Some(path);
+    }
+    sandbox.stop_file = cfg.stop_file.clone();
+    // Fail before the first model call rather than burn every turn on errors.
+    match sandbox.exec("true", Duration::from_secs(30)) {
+        Ok(out) if out.exit_code == Some(0) => {}
+        Ok(out) => return Err(format!("sandbox check failed: {}", out.text)),
+        Err(e) => {
+            return Err(format!(
+                "sandbox unusable ({e}): install bubblewrap with user namespaces allowed, \
+                 or pass --sandbox none (no isolation)"
+            ));
+        }
+    }
+
+    // 0600 from creation: the journal holds commands and outputs.
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&cfg.journal)
+        .map_err(|e| format!("cannot create journal {}: {e}", cfg.journal.display()))?;
+    let journal = Arc::new(Mutex::new(Journal {
+        out: BufWriter::new(file),
+        redactor: Redactor::new(&secrets),
+        turn: 0,
+        proxy_denied: 0,
+    }));
+    let shared = Arc::clone(&journal);
+    *events.lock().unwrap() = Some(Box::new(move |mut ev: Value| {
+        let mut journal = shared.lock().unwrap();
+        journal.proxy_denied += (ev["decision"] == "denied") as u32;
+        ev["turn"] = json!(journal.turn);
+        journal.write(&mut ev)
+    }));
+
+    let mut note = cfg.policy.prompt_note();
+    if note.is_empty() && cfg.sandbox == sandbox::Backend::Bwrap {
+        note = "The sandbox has no network access.\n".into();
+    }
+    // AGENTS.md and the skills index are read where bash runs.
+    let system = context::system_prompt(
+        &mut sandbox,
+        &cfg.workdir,
+        &cfg.skills_dir,
+        &note,
+        cfg.python_rule,
+    );
+    let mut h = Harness {
+        cfg,
+        redactor: Redactor::new(&secrets),
+        totals: Totals::default(),
+        run_dir: run_dir.0.clone(),
+        outputs,
+        saved_bytes: 0,
+        started,
+        meter: cfg.meter.then(Meter::default),
+        metered_turn: None,
+        sandbox,
+        journal,
+    };
+    let stop = backend.run(&mut h, &system);
+    let Harness {
+        sandbox,
+        journal,
+        mut totals,
+        meter,
+        ..
+    } = h;
+    let stop = stop?;
+    // Background processes of the task die with the sandbox, on every exit path.
+    drop(sandbox);
+    // From here the proxy forwards nothing; every request it let out is already journaled.
+    events.lock().unwrap().take();
+    totals.proxy_denied = journal.lock().unwrap().proxy_denied;
+    let mut summary = json!({
+            "role": "summary",
+            "stop": stop,
+            "turns": totals.turns,
+            "input_tokens": totals.input_tokens,
+            "output_tokens": totals.output_tokens,
+            "cache_read_tokens": totals.cache_read_tokens,
+            "cache_write_tokens": totals.cache_write_tokens,
+            "tool_calls": totals.tool_calls,
+            "tool_errors": totals.tool_errors,
+            "proxy_denied": totals.proxy_denied,
+            "duration_s": started.elapsed().as_secs_f64(),
+    });
+    if !totals.models.is_null() {
+        summary["models"] = totals.models;
+    }
+    if let Some(meter) = meter {
+        summary["meter"] = meter.summary(started);
+    }
+    let written = journal.lock().unwrap().write(&mut summary);
+    written.map_err(|e| format!("journal write failed: {e}"))?;
+    Ok((stop, summary))
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn cfg(cache: bool) -> Config {
+        Config {
+            task: "t".into(),
+            workdir: std::env::temp_dir(),
+            skills_dir: std::env::temp_dir(),
+            journal: std::env::temp_dir().join("unused.jsonl"),
+            backend: BackendKind::Api,
+            model: "m".into(),
+            max_turns: 1,
+            max_tool_calls: None,
+            max_tokens: Some(10),
+            temperature: None,
+            cache,
+            cache_ttl: "5m".into(),
+            effort: None,
+            max_output_bytes: 100,
+            default_timeout: 5,
+            max_timeout: 10,
+            max_async_after: 5,
+            sandbox: sandbox::Backend::None,
+            policy: Arc::default(),
+            session: None,
+            resume: false,
+            stop_file: None,
+            then: None,
+            refusal_fallback: false,
+            meter: false,
+            cache_history: false,
+            editable_context: false,
+            keep_outputs: false,
+            background: true,
+            view_media: true,
+            trace: false,
+            python_rule: true,
+        }
+    }
+
+    fn none_sandbox() -> Sandbox {
+        let tmp = std::env::temp_dir();
+        Sandbox::new(
+            sandbox::Backend::None,
+            &tmp,
+            &tmp,
+            &tmp.join("none.sock"),
+            "c",
+            vec![],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn redactor_masks_secret() {
+        let r = Redactor(vec!["sk-abc".into()]);
+        assert_eq!(r.apply("key=sk-abc!"), "key=[REDACTED]!");
+    }
+
+    #[test]
+    fn journal_redacts_secret_needing_json_escape() {
+        let secret = "sk-\"q\\b";
+        let r = Redactor::new(&[secret, "", "tok-2"]);
+        // The second string is an API error body echoing the key, already escaped.
+        let echoed = format!("HTTP 400: {}", json!({"key": secret}));
+        let mut v = json!({"error": format!("bad key {secret}"), "list": [echoed, "tok-2"]});
+        r.apply_json(&mut v);
+        let line = v.to_string();
+        assert!(!line.contains("sk-") && !line.contains("tok-2"));
+        assert_eq!(line.matches("[REDACTED]").count(), 3);
+    }
+
+    fn tool(cfg: &Config, input: Value) -> (String, bool, Value, Option<String>) {
+        run_tool(cfg, &mut none_sandbox(), &input, &Redactor(vec![]), 1024)
+    }
+
+    #[test]
+    fn nonzero_exit_is_an_error() {
+        let (out, is_error, _, _) = tool(
+            &cfg(false),
+            json!({"command": "exit 4", "description": "d"}),
+        );
+        assert!(is_error && out.ends_with("[exit code: 4]"));
+    }
+
+    #[test]
+    fn without_background_a_delay_says_how_much_longer_can_be_asked() {
+        let cfg = Config {
+            background: false,
+            ..cfg(false)
+        };
+        let cmd = json!({"command": "sleep 5", "description": "d", "async_after": 1});
+        let (out, is_error, rec, _) = tool(&cfg, cmd);
+        assert!(is_error && rec["timed_out"] == true, "{out}");
+        let hint =
+            "[timed out after 1s: rerun with a larger `async_after`, up to 10s]\n[exit code: none]";
+        assert!(out.ends_with(hint), "{out}");
+    }
+
+    #[test]
+    fn a_cut_output_is_kept_whole_unless_no_keep_outputs() {
+        let input = json!({"command": "head -c 100000 /dev/zero | tr '\\0' x", "description": "d"});
+        let (out, _, _, kept) = tool(
+            &Config {
+                keep_outputs: true,
+                ..cfg(false)
+            },
+            input.clone(),
+        );
+        assert!(out.contains("bytes omitted") && kept.unwrap() == "x".repeat(100_000));
+        assert!(tool(&cfg(false), input).3.is_none());
+    }
+
+    #[test]
+    fn schema_requires_command_and_description() {
+        let schema = input_schema(&cfg(false));
+        assert_eq!(schema["required"], json!(["command", "description"]));
+        assert!(
+            schema["properties"]["async_after"]["description"] == "Seconds (default 5, max 5)."
+        );
+        assert!(schema["properties"].get("timeout").is_none());
+    }
+
+    #[test]
+    fn tool_rejects_missing_command_or_description_and_clamps_async_after() {
+        let (out, is_error, _, _) = tool(&cfg(false), json!({"description": "d"}));
+        assert!(is_error && out.contains("`command`"));
+        for description in [json!(null), json!(""), json!(3)] {
+            let (out, is_error, rec, _) = tool(
+                &cfg(false),
+                json!({"command": "echo hi", "description": description}),
+            );
+            assert!(is_error && out.contains("`description`") && rec["exit_code"].is_null());
+        }
+        let cmd = json!({"command": "echo hi", "description": "d", "async_after": 0});
+        let (out, is_error, rec, _) = tool(&cfg(false), cmd);
+        assert!(!is_error && out == "hi\n\n[exit code: 0]", "{out:?}");
+        // The delay asked and the one applied are journaled, the output's size too.
+        let asked = (
+            &rec["async_after_asked"],
+            &rec["async_after"],
+            &rec["output_bytes"],
+        );
+        assert_eq!(asked, (&json!(0), &json!(1), &json!(3)));
+        // With the background on, a longer delay than the default is not granted.
+        let cmd = json!({"command": "true", "description": "d", "async_after": 600});
+        let (_, _, rec, _) = tool(&cfg(false), cmd);
+        assert_eq!(rec["async_after"], json!(5));
+    }
+
+    #[test]
+    fn a_command_past_async_after_goes_on_in_the_background() {
+        let input = json!({"command": "echo start; sleep 3; echo fin", "description": "d", "async_after": 1});
+        let (mut sb, start) = (none_sandbox(), Instant::now());
+        let (out, is_error, rec, kept) =
+            run_tool(&cfg(true), &mut sb, &input, &Redactor(vec![]), 1024);
+        assert!(start.elapsed() < Duration::from_secs(3) && !is_error && kept.is_none());
+        let log = rec["log"].as_str().unwrap();
+        let hint = format!(
+            "Read it with `tail {log}`, stop it with `kill -- -{}`]",
+            rec["pid"]
+        );
+        assert!(out.starts_with("start\n") && out.ends_with(&hint), "{out}");
+        assert_eq!(rec["backgrounded"], true);
+        std::thread::sleep(Duration::from_secs(3));
+        let text = std::fs::read_to_string(log).unwrap();
+        assert!(text.ends_with("fin\n[exit code: 0]\n"), "{text}");
+        drop(sb);
+        assert!(
+            !std::path::Path::new(log).exists(),
+            "log kept after the task"
+        );
+    }
+}

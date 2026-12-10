@@ -1,0 +1,1168 @@
+//! Default backend (PRD 05): the official `claude -p` CLI, which keeps the
+//! Claude login (OAuth) to itself; leanharness only drives it over stream-json.
+//! No native tool (`--tools ""`), no settings, plugins, hooks, skills nor
+//! slash commands of Claude Code. The model sees `bash` and, unless
+//! `--no-view-media`, `view_media`, served by
+//! leanharness as an MCP server of type `sdk` on the same stdio: Claude Code
+//! relays each MCP message as a `control_request` (`mcp_message`), and each
+//! `tools/call` runs through `Harness::bash` or `Harness::view_media`.
+//! Closed by default: the session stops unless `system/init` lists exactly
+//! these tools, and a success without that check is `tool_check`; any
+//! other permission or control request is refused.
+//! A `claude` that cannot start, stays silent too long, or ends on a failure
+//! of its login, the API or the network ends the run as `claude_error`,
+//! journaled: the bench tells it from a failure of the model (`model_error`,
+//! an output limit for instance), which stays a judged trial.
+
+use crate::agent::{Backend, Config, Harness};
+use crate::{context, sandbox};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+/// A `claude setup-token` token, passed to `claude` only.
+pub const TOKEN_VAR: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+const SERVER: &str = "lean";
+const TOOL: &str = "mcp__lean__bash";
+const MEDIA_TOOL: &str = "mcp__lean__view_media";
+/// The only host variables `claude` gets (plus `DISABLE_AUTOUPDATER` and the
+/// settings below): an inherited `CLAUDE*` or `ANTHROPIC*` never reaches it.
+const ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "LANG", "TERM", "TMPDIR"];
+/// After an interrupt, how long Claude Code gets to end its turn.
+const INTERRUPT_GRACE: Duration = Duration::from_secs(30);
+/// Time without progress that ends the session: until `system/init`, then
+/// between two messages (stream events included: a long thinking block may
+/// send none for minutes); a `keep_alive` is no progress. `LEANHARNESS_CLAUDE_STALL_S` sets both (tests).
+const INIT_STALL: Duration = Duration::from_secs(120);
+const TURN_STALL: Duration = Duration::from_secs(1800);
+const STDERR_TAIL: usize = 4096;
+
+pub struct Claude {
+    /// Empty: the host's login (`claude auth login`), read by Claude Code alone.
+    pub token: String,
+}
+
+/// The system prompt goes in a file: AGENTS.md and the skills index may
+/// exceed what one argument can hold (128 KiB on Linux).
+/// `session`: a kept session (`--session-id`), or with `true` its resume (`--resume`); `None`:
+/// `--no-session-persistence` (PRD 05).
+pub fn args(
+    model: &str,
+    system_file: &Path,
+    max_turns: u32,
+    effort: Option<&str>,
+    session: Option<(&str, bool)>,
+    view_media: bool,
+) -> Vec<String> {
+    let mcp = json!({"mcpServers": {SERVER: {"type": "sdk", "name": SERVER}}});
+    let mut args: Vec<String> = [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        // `message_start` opens a request as soon as the model gets it: a run
+        // killed before its first block keeps its input and cache tokens.
+        "--include-partial-messages",
+        "--input-format",
+        "stream-json",
+        "--no-session-persistence",
+        "--disable-slash-commands",
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--mcp-config",
+    ]
+    .map(String::from)
+    .to_vec();
+    args.push(mcp.to_string());
+    for a in [
+        "--allowedTools",
+        &allowed(view_media).join(","),
+        "--setting-sources=",
+        "--safe-mode",
+        "--no-chrome",
+        "--permission-mode",
+        "default",
+        "--permission-prompt-tool",
+        "stdio",
+        "--system-prompt-file",
+        system_file.to_string_lossy().as_ref(),
+        // Claude Code stops before the request past it: no extra request billed.
+        "--max-turns",
+        max_turns.to_string().as_str(),
+        "--model",
+        model,
+    ] {
+        args.push(a.to_string());
+    }
+    if let Some((id, resume)) = session {
+        let flag = if resume { "--resume" } else { "--session-id" };
+        // In place of --no-session-persistence (index 7 of the fixed flags).
+        args.splice(7..8, [flag, id].map(String::from));
+    }
+    if let Some(level) = effort {
+        args.extend(["--effort".to_string(), level.to_string()]);
+    }
+    args
+}
+
+/// Field by field maximum: Claude Code repeats one request's usage on each of
+/// its frames, growing as the reply streams.
+fn merge_max(into: &mut Value, from: &Value) {
+    match (into, from) {
+        (Value::Object(a), Value::Object(b)) => {
+            for (k, v) in b {
+                merge_max(a.entry(k.clone()).or_insert(Value::Null), v);
+            }
+        }
+        (a, Value::Number(n)) => {
+            if a.as_u64().is_none_or(|x| n.as_u64().is_some_and(|y| y > x)) {
+                *a = Value::Number(n.clone());
+            }
+        }
+        (a @ Value::Null, b) => *a = b.clone(),
+        _ => {}
+    }
+}
+
+/// One request to the model, as seen across its frames.
+struct Request {
+    id: String,
+    turn: u32,
+    usage: Value,
+    text: String,
+    stop_reason: Value,
+    model: Value,
+    /// Time to its first frame.
+    duration_ms: u64,
+    /// When its prompt was sent, and the time to its last usage frame.
+    sent: Instant,
+    wall_ms: u64,
+    /// Usage and details of its last journal line (`Null`: none yet).
+    logged: (Value, Value),
+}
+
+struct Session {
+    child: Child,
+    /// Lines for Claude Code, written by a thread of their own: a Claude Code
+    /// that stops reading blocks that thread, never the loop and its stall
+    /// timer. `None`: stdin closed.
+    stdin: Option<mpsc::Sender<String>>,
+    lines: mpsc::Receiver<Value>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    next_id: u32,
+}
+
+impl Session {
+    fn spawn(mut cmd: Command) -> std::io::Result<Self> {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let (tx, lines) = mpsc::channel();
+        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                if let Ok(v) = serde_json::from_str(&line)
+                    && tx.send(v).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let tail = Arc::clone(&stderr);
+        let mut err = child.stderr.take().expect("piped stderr");
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n @ 1..) = err.read(&mut chunk) {
+                let mut t = tail.lock().unwrap();
+                t.extend_from_slice(&chunk[..n]);
+                let excess = t.len().saturating_sub(STDERR_TAIL);
+                t.drain(..excess);
+            }
+        });
+        let mut pipe = child.stdin.take().expect("piped stdin");
+        let (stdin, queue) = mpsc::channel::<String>();
+        // Ends, closing the pipe, once the session drops its sender or a
+        // write fails (Claude Code gone, or killed by `Drop`).
+        std::thread::spawn(move || {
+            for line in queue {
+                if writeln!(pipe, "{line}").and_then(|_| pipe.flush()).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Session {
+            child,
+            stdin: Some(stdin),
+            lines,
+            stderr,
+            next_id: 0,
+        })
+    }
+
+    /// Never blocks. A failed write means Claude Code is gone: the read loop
+    /// sees it end.
+    fn send(&mut self, message: &Value) {
+        if let Some(stdin) = &self.stdin
+            && stdin.send(message.to_string()).is_err()
+        {
+            self.stdin = None;
+        }
+    }
+
+    fn respond(&mut self, id: &Value, response: Value) {
+        self.send(&json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": id, "response": response}}));
+    }
+
+    fn mcp_reply(&mut self, id: &Value, reply: Value) {
+        self.respond(id, json!({"mcp_response": reply}));
+    }
+
+    fn request(&mut self, request: Value) -> String {
+        self.next_id += 1;
+        let id = format!("lh-{}", self.next_id);
+        self.send(&json!({"type": "control_request", "request_id": id, "request": request}));
+        id
+    }
+
+    fn stderr_tail(&self) -> String {
+        String::from_utf8_lossy(&self.stderr.lock().unwrap()).into_owned()
+    }
+}
+
+impl Drop for Session {
+    /// Closes stdin, gives Claude Code a moment to exit, then kills it.
+    fn drop(&mut self) {
+        self.stdin = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The tools `system/init` must list, and the only ones allowed.
+fn allowed(view_media: bool) -> Vec<&'static str> {
+    if view_media {
+        vec![TOOL, MEDIA_TOOL]
+    } else {
+        vec![TOOL]
+    }
+}
+
+/// The definitions `tools/list` serves.
+fn mcp_tools(cfg: &Config) -> Value {
+    let mut tools = vec![json!({
+        "name": "bash",
+        "description": crate::agent::tool_description(cfg),
+        "inputSchema": crate::agent::input_schema(cfg),
+    })];
+    if cfg.view_media {
+        tools.push(json!({
+            "name": "view_media",
+            "description": crate::media::description(),
+            "inputSchema": crate::media::input_schema(),
+        }));
+    }
+    json!(tools)
+}
+
+/// `tools` lists exactly `expected`, in any order.
+fn same_tools(tools: &Value, expected: &[&str]) -> bool {
+    let mut listed: Vec<&str> = tools
+        .as_array()
+        .map_or(vec![], |t| t.iter().filter_map(Value::as_str).collect());
+    listed.sort_unstable();
+    let mut expected = expected.to_vec();
+    expected.sort_unstable();
+    tools.as_array().is_some_and(|t| t.len() == listed.len()) && listed == expected
+}
+
+fn tool_result(rpc_id: &Value, text: &str, is_error: bool) -> Value {
+    tool_content(rpc_id, json!([{"type": "text", "text": text}]), is_error)
+}
+
+fn tool_content(rpc_id: &Value, content: Value, is_error: bool) -> Value {
+    json!({"jsonrpc": "2.0", "id": rpc_id, "result": {"content": content, "isError": is_error}})
+}
+
+/// JSON-RPC answer of the `lean` server to everything but `tools/call`.
+fn mcp_answer(cfg: &Config, message: &Value) -> Value {
+    let id = message.get("id").cloned();
+    let method = message["method"].as_str().unwrap_or_default();
+    let result = match method {
+        "initialize" => json!({
+            "protocolVersion": message["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": SERVER, "version": env!("CARGO_PKG_VERSION")},
+        }),
+        "tools/list" => json!({"tools": mcp_tools(cfg)}),
+        "ping" => json!({}),
+        _ if id.is_none() => json!({}),
+        _ => {
+            return json!({"jsonrpc": "2.0", "id": id, "error": {
+                "code": -32601, "message": format!("{method} not supported by this server")}});
+        }
+    };
+    // Notifications get the acknowledgement the Agent SDK sends (id 0).
+    json!({"jsonrpc": "2.0", "id": id.unwrap_or(json!(0)), "result": result})
+}
+
+/// `$LEANHARNESS_CLAUDE`, else `claude` in the PATH, made absolute from the
+/// harness's own directory: `claude` starts in the workdir, where a relative
+/// path (or a relative PATH entry) would name another program, given the token.
+fn program() -> std::io::Result<PathBuf> {
+    let name = PathBuf::from(std::env::var_os("LEANHARNESS_CLAUDE").unwrap_or("claude".into()));
+    if name.to_string_lossy().contains('/') {
+        return std::path::absolute(&name);
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let executable = |p: &PathBuf| {
+        p.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    match std::env::split_paths(&path)
+        .map(|dir| dir.join(&name))
+        .find(executable)
+    {
+        Some(found) => std::path::absolute(found),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{} not found in PATH", name.display()),
+        )),
+    }
+}
+
+impl Claude {
+    /// `restarted`: a new session after a refusal (`REFUSAL_RESTARTS`), never the
+    /// `--session-id` or `--resume` one, with the requests the run has left.
+    fn command(
+        &self,
+        h: &Harness,
+        system_file: &Path,
+        restarted: bool,
+    ) -> std::io::Result<Command> {
+        let mut cmd = Command::new(program()?);
+        let cfg = h.cfg;
+        let session = cfg.session.as_deref().filter(|_| !restarted);
+        let args = args(
+            &cfg.model,
+            system_file,
+            cfg.max_turns.saturating_sub(h.totals.turns),
+            cfg.effort.as_deref(),
+            session.map(|id| (id, cfg.resume)),
+            cfg.view_media,
+        );
+        cmd.args(args).env_clear();
+        for key in ENV_ALLOWLIST {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.env("DISABLE_AUTOUPDATER", "1");
+        // By default a refused answer is not retried on another model: the run
+        // stays on `--model`, as termorcharness's Claude engine does by default.
+        // `--refusal-fallback`: Claude Code 2.1.336 routes a refusal by its category
+        // (bio, cyber, frontier_llm for claude-opus-5-5); any other category, such as
+        // `reasoning_extraction`, falls back only with the catch-all route.
+        if cfg.refusal_fallback {
+            cmd.env("CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL", "1");
+        } else {
+            cmd.env("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1");
+        }
+        if !self.token.is_empty() {
+            cmd.env(TOKEN_VAR, &self.token);
+        }
+        if let Some(n) = h.cfg.max_tokens {
+            cmd.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", n.to_string());
+        }
+        if !h.cfg.cache {
+            cmd.env("DISABLE_PROMPT_CACHING", "1");
+        }
+        // 5m writes cost 5 $/M, 1h ones 8 $/M (measured on the subscription, PRD 06).
+        cmd.env("CLAUDE_CODE_PROMPT_CACHE_TTL", &h.cfg.cache_ttl);
+        // With docker the workdir is a container path: `claude`, which has no
+        // tool, starts in the run's private directory instead.
+        let cwd = match h.cfg.sandbox {
+            sandbox::Backend::Docker(_) => &h.run_dir,
+            _ => &h.cfg.workdir,
+        };
+        cmd.current_dir(cwd);
+        Ok(cmd)
+    }
+}
+
+/// Journal a request as known so far, unless its last line already says it:
+/// on each frame that changes its usage, before each of its tool calls (a run
+/// killed meanwhile keeps the billed request) and when it is over. A later line of the same
+/// `message_id` replaces the earlier one, and the totals count it once.
+fn log(h: &mut Harness, r: &mut Request) -> Result<(), String> {
+    let created = &r.usage["cache_creation"];
+    let mut extra = json!({
+        "message_id": r.id,
+        "model": r.model,
+        "stop_reason": r.stop_reason,
+        "duration_ms": r.duration_ms,
+        "wall_ms": r.wall_ms,
+        "text": r.text,
+    });
+    for (field, key) in [
+        ("cache_write_5m_tokens", "ephemeral_5m_input_tokens"),
+        ("cache_write_1h_tokens", "ephemeral_1h_input_tokens"),
+    ] {
+        if let Some(n) = created[key].as_u64() {
+            extra[field] = json!(n);
+        }
+    }
+    if r.logged == (r.usage.clone(), extra.clone()) {
+        return Ok(());
+    }
+    let replaces = std::mem::replace(&mut r.logged, (r.usage.clone(), extra.clone())).0;
+    h.log_request(r.turn, &r.usage, &replaces, extra)
+}
+
+/// Journal the open request and keep it with the finished ones (`done`).
+fn flush(
+    h: &mut Harness,
+    current: &mut Option<Request>,
+    done: &mut Vec<Request>,
+) -> Result<(), String> {
+    if let Some(mut r) = current.take() {
+        log(h, &mut r)?;
+        done.push(r);
+    }
+    Ok(())
+}
+
+/// `error` of an assistant message that says the login, the account or the
+/// service failed, not the model.
+const INFRA_ERRORS: &[&str] = &[
+    "authentication_failed",
+    "billing_error",
+    "rate_limit",
+    "overloaded",
+    "server_error",
+];
+
+/// Stop reason of a `result`. A failure is Claude Code's (`claude_error`, out
+/// of the comparison) only on a sign of the login, the account, the network
+/// or the service: an `error` of `INFRA_ERRORS` on an assistant message, an
+/// HTTP 401, 403, 429 or 5xx, or such words in the text. Any other failure is
+/// the model's (an output limit, a refusal), judged as such.
+fn result_stop(result: &Value, assistant_error: Option<&str>, checked: bool) -> &'static str {
+    if result["subtype"] == "success" && result["is_error"] != true {
+        return if checked { "end_turn" } else { "tool_check" };
+    }
+    if result["subtype"] == "error_max_turns" {
+        return "max_turns";
+    }
+    let status = result["api_error_status"].as_u64().unwrap_or(0);
+    let text = format!("{} {}", result["result"], result["errors"]);
+    let server = text
+        .split("API Error: ")
+        .skip(1)
+        .any(|rest| rest.starts_with('5'));
+    let infra = assistant_error.is_some_and(|e| INFRA_ERRORS.contains(&e))
+        || matches!(status, 401 | 403 | 429 | 500..=599)
+        || server
+        || ["Connection error", "/login", "Not logged in"]
+            .iter()
+            .any(|w| text.contains(w));
+    if infra { "claude_error" } else { "model_error" }
+}
+
+/// Token kinds: their key in `usage`, then in Claude Code's `modelUsage`.
+const KINDS: [(&str, &str); 4] = [
+    ("input_tokens", "inputTokens"),
+    ("output_tokens", "outputTokens"),
+    ("cache_read_input_tokens", "cacheReadInputTokens"),
+    ("cache_creation_input_tokens", "cacheCreationInputTokens"),
+];
+
+/// The `result` event. Per model, the requests seen are raised to its
+/// `modelUsage` when it counts more (frames not seen); with one model, the
+/// sum is raised to the `result`'s `usage` too. These totals win when larger,
+/// the ones bench/bench_results.py prices; any gap is journaled.
+fn reconcile(h: &mut Harness, result: &Value, done: &[Request]) -> Result<(), String> {
+    if let Some(meter) = &mut h.meter {
+        meter.sdk_result(result);
+    }
+    let usage = &result["usage"];
+    let mut per: std::collections::BTreeMap<String, [u64; 4]> = Default::default();
+    for r in done {
+        let n = per
+            .entry(r.model.as_str().unwrap_or_default().into())
+            .or_default();
+        for (i, (key, _)) in KINDS.iter().enumerate() {
+            n[i] += r.usage[key].as_u64().unwrap_or(0);
+        }
+    }
+    for (model, counted) in result["modelUsage"].as_object().into_iter().flatten() {
+        let n = per.entry(model.clone()).or_default();
+        for (i, (_, key)) in KINDS.iter().enumerate() {
+            n[i] = n[i].max(counted[key].as_u64().unwrap_or(0));
+        }
+    }
+    per.retain(|_, n| n.iter().any(|&x| x > 0));
+    let mut sums = [0u64; 4];
+    for (i, (key, _)) in KINDS.iter().enumerate() {
+        sums[i] = per.values().map(|n| n[i]).sum();
+        if per.len() <= 1 {
+            sums[i] = sums[i].max(usage[key].as_u64().unwrap_or(0));
+        }
+    }
+    if per.len() == 1
+        && let Some(n) = per.values_mut().next()
+    {
+        *n = sums;
+    }
+    // The models that answered, with the summary's token fields.
+    let fields = [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+    ];
+    h.totals.models = Value::Object(
+        per.iter()
+            .map(|(model, n)| {
+                let tokens = fields.iter().zip(n).map(|(f, v)| (f.to_string(), json!(v)));
+                (model.clone(), Value::Object(tokens.collect()))
+            })
+            .collect(),
+    );
+    let t = &mut h.totals;
+    let seen = [
+        &mut t.input_tokens,
+        &mut t.output_tokens,
+        &mut t.cache_read_tokens,
+        &mut t.cache_write_tokens,
+    ];
+    let mut gaps = serde_json::Map::new();
+    for ((key, _), (seen, n)) in KINDS.iter().zip(seen.into_iter().zip(sums)) {
+        if n != *seen {
+            gaps.insert((*key).into(), json!({"requests": *seen, "result": n}));
+            *seen = (*seen).max(n);
+        }
+    }
+    h.write(json!({
+        "role": "result",
+        "subtype": result["subtype"],
+        "is_error": result["is_error"],
+        "text": result["result"],
+        "errors": result["errors"],
+        "num_turns": result["num_turns"],
+        "total_cost_usd": result["total_cost_usd"],
+        "usage": usage,
+        "model_usage": result["modelUsage"],
+        "permission_denials": result["permission_denials"],
+        "safety_stops": result["safety_stops"],
+        "terminal_reason": result["terminal_reason"],
+    }))?;
+    if !gaps.is_empty() {
+        h.write(json!({"role": "reconcile", "gaps": gaps}))?;
+    }
+    Ok(())
+}
+
+/// New sessions after a refusal no other model takes over (`--refusal-fallback`):
+/// that session's context keeps the text that set the refusal off, a new one does
+/// not until the model reads it again.
+const REFUSAL_RESTARTS: u32 = 2;
+
+/// The first message of a session started again after a refusal.
+const RESTART_NOTE: &str = "A previous session on this task ended on a model refusal. Its work is \
+already in the working directory: check what is done, then finish the task without redoing it.";
+
+impl Backend for Claude {
+    fn run(&mut self, h: &mut Harness, system: &str) -> Result<String, String> {
+        // No request at all: Claude Code would still send the task once.
+        if h.cfg.max_turns == 0 {
+            return Ok("max_turns".into());
+        }
+        // In the run's private directory, mounted in no sandbox.
+        let system_file = h.run_dir.join("system-prompt.md");
+        std::fs::write(&system_file, system)
+            .map_err(|e| format!("cannot write {}: {e}", system_file.display()))?;
+        let mut then = h.cfg.then.clone();
+        let mut restarts = 0;
+        loop {
+            let stop = self.session(h, &system_file, restarts > 0, &mut then)?;
+            if stop != "refusal"
+                || !h.cfg.refusal_fallback
+                || restarts == REFUSAL_RESTARTS
+                || h.totals.turns >= h.cfg.max_turns
+            {
+                return Ok(stop);
+            }
+            restarts += 1;
+            h.write(
+                json!({"role": "restart", "reason": "refusal", "turn": h.totals.turns,
+                "restart": restarts}),
+            )?;
+        }
+    }
+}
+
+impl Claude {
+    /// One Claude Code process and its session; `then` is sent once, by the session
+    /// whose turn ends first.
+    fn session(
+        &mut self,
+        h: &mut Harness,
+        system_file: &Path,
+        restarted: bool,
+        then: &mut Option<String>,
+    ) -> Result<String, String> {
+        // Not the model's failure: the bench reads `claude_error` as infrastructure.
+        let mut s = match self
+            .command(h, system_file, restarted)
+            .and_then(Session::spawn)
+        {
+            Ok(s) => s,
+            Err(e) => {
+                h.write(json!({"role": "error", "error": format!("cannot start claude: {e}")}))?;
+                return Ok("claude_error".into());
+            }
+        };
+        let stall = std::env::var("LEANHARNESS_CLAUDE_STALL_S")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .map(Duration::from_secs);
+        let init_id = s.request(json!({"subtype": "initialize", "sdkMcpServers": [SERVER]}));
+        let (mut checked, mut seen) = (false, Vec::<String>::new());
+        let mut current: Option<Request> = None;
+        let mut done: Vec<Request> = Vec::new();
+        let mut stop: Option<String> = None;
+        let mut interrupted: Option<Instant> = None;
+        let mut last_sent = Instant::now();
+        let mut progress = Instant::now();
+        let mut assistant_error: Option<String> = None;
+        // The model of the last request, the last switch and refusal journaled.
+        let mut answering: Option<Value> = None;
+        let mut switched: Option<(Value, Value)> = None;
+        let mut refused: Option<u32> = None;
+        let cfg = h.cfg;
+        // Stop for `why`: Claude Code ends its turn and sends its result.
+        let interrupt =
+            |s: &mut Session, stop: &mut Option<String>, at: &mut Option<Instant>, why| {
+                if stop.is_none() {
+                    *stop = Some(String::from(why));
+                    s.request(json!({"subtype": "interrupt"}));
+                    *at = Some(Instant::now());
+                }
+            };
+        loop {
+            // The Stop: the file is consumed, the turn interrupted (`stopped`), its lag journaled.
+            if let Some(file) = cfg.stop_file.as_ref().filter(|f| f.exists()) {
+                let age = file.metadata().and_then(|m| m.modified()).ok();
+                let lag = age
+                    .and_then(|t| t.elapsed().ok())
+                    .map_or(0, |d| d.as_millis());
+                let _ = std::fs::remove_file(file);
+                // Between two calls, jobs left in the background stop with the turn.
+                h.sandbox.end_background(false);
+                h.write(json!({"role": "stop", "turn": h.totals.turns, "lag_ms": lag as u64}))?;
+                interrupt(&mut s, &mut stop, &mut interrupted, "stopped");
+            }
+            let silence = stall.unwrap_or(if checked { TURN_STALL } else { INIT_STALL });
+            let deadline = interrupted.map_or(progress + silence, |t| t + INTERRUPT_GRACE);
+            let mut wait = deadline.saturating_duration_since(Instant::now());
+            if cfg.stop_file.is_some() {
+                wait = wait.min(Duration::from_millis(20));
+            }
+            let msg = match s.lines.recv_timeout(wait) {
+                Ok(msg) => msg,
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) if interrupted.is_none() => {
+                    let phase = if checked { "turn" } else { "initialize" };
+                    let error =
+                        format!("claude sent nothing for {} s ({phase})", silence.as_secs());
+                    let tail = s.stderr_tail();
+                    h.write(json!({"role": "error", "error": error, "stderr": tail}))?;
+                    stop = Some("claude_error".into());
+                    break;
+                }
+                Err(_) => {
+                    if stop.is_none() {
+                        let tail = s.stderr_tail();
+                        h.write(json!({"role": "error", "error": "claude ended without a result", "stderr": tail}))?;
+                    }
+                    break;
+                }
+            };
+            let kind = msg["type"].as_str().unwrap_or_default();
+            // A `keep_alive`, or any message not handled below, is no progress.
+            let handled = [
+                "control_response",
+                "control_request",
+                "system",
+                "assistant",
+                "stream_event",
+                "user",
+                "result",
+            ];
+            if handled.contains(&kind) {
+                progress = Instant::now();
+            }
+            match kind {
+                "control_response" if msg["response"]["request_id"] == init_id.as_str() => {
+                    if msg["response"]["subtype"] != "success" {
+                        let error = &msg["response"]["error"];
+                        h.write(json!({"role": "error", "error": "initialize refused", "detail": error}))?;
+                        stop = Some("claude_error".into());
+                        break;
+                    }
+                    let mut text =
+                        context::first_message(&h.cfg.workdir, &h.cfg.skills_dir, &h.cfg.task);
+                    if restarted {
+                        text = format!("{RESTART_NOTE}\n\n{text}");
+                    }
+                    s.send(
+                        &json!({"type": "user", "session_id": "", "parent_tool_use_id": null,
+                        "message": {"role": "user", "content": [{"type": "text", "text": text}]}}),
+                    );
+                    last_sent = Instant::now();
+                }
+                "system" if msg["subtype"] == "init" => {
+                    let tools = &msg["tools"];
+                    let system_bytes = std::fs::metadata(system_file).map_or(0, |m| m.len());
+                    h.write(json!({
+                        "role": "start",
+                        "backend": "claude",
+                        "claude_code_version": msg["claude_code_version"],
+                        "model": msg["model"],
+                        "api_key_source": msg["apiKeySource"],
+                        "session_id": msg["session_id"],
+                        "tools": tools,
+                        "cache_ttl": h.cfg.cache_ttl,
+                        "effort": h.cfg.effort,
+                        "system_bytes": system_bytes,
+                        "tools_bytes": mcp_tools(cfg).to_string().len(),
+                    }))?;
+                    let expected = allowed(cfg.view_media);
+                    if !same_tools(tools, &expected) {
+                        let error = format!("system/init lists {tools}, expected {expected:?}");
+                        h.write(json!({"role": "error", "error": error}))?;
+                        stop = Some("tool_check".into());
+                        break;
+                    }
+                    checked = true;
+                }
+                // Claude Code's refusal notices (recorded with 2.1.336): the switch to
+                // another model, or a refusal no other model takes over.
+                "system"
+                    if matches!(
+                        msg["subtype"].as_str(),
+                        Some("model_refusal_fallback" | "model_fallback")
+                    ) =>
+                {
+                    let pair = (msg["original_model"].clone(), msg["fallback_model"].clone());
+                    // A notice after the switch it announces was seen: already journaled.
+                    if switched.take() == Some(pair) {
+                        continue;
+                    }
+                    h.write(json!({
+                        "role": "model_switch",
+                        "turn": h.totals.turns,
+                        "from": msg["original_model"],
+                        "to": msg["fallback_model"],
+                        "trigger": msg["trigger"],
+                        "direction": msg["direction"],
+                        "scope": msg["scope"],
+                        "request_id": msg["request_id"],
+                        "category": msg["api_refusal_category"],
+                    }))?;
+                    answering = Some(msg["fallback_model"].clone());
+                }
+                "system" if msg["subtype"] == "model_refusal_no_fallback" => {
+                    if refused != Some(h.totals.turns) {
+                        refused = Some(h.totals.turns);
+                        h.write(json!({"role": "refusal", "turn": h.totals.turns,
+                            "model": msg["original_model"], "request_id": msg["request_id"],
+                            "category": msg["api_refusal_category"]}))?;
+                    }
+                }
+                "assistant" | "stream_event" => {
+                    if let Some(e) = msg["error"].as_str() {
+                        assistant_error = Some(e.to_string());
+                    }
+                    // A request's frames: `message_start` (id, model, input and
+                    // cache usage), its `assistant` messages, then `message_delta`
+                    // (final usage, stop reason), all merged in one request.
+                    let event = &msg["event"];
+                    let m = match (kind, event["type"].as_str()) {
+                        ("assistant", _) => msg["message"].clone(),
+                        (_, Some("message_start")) => event["message"].clone(),
+                        (_, Some("message_delta")) => match &current {
+                            Some(r) => json!({"id": r.id, "usage": event["usage"],
+                                "stop_reason": event["delta"]["stop_reason"],
+                                "stop_details": event["delta"]["stop_details"]}),
+                            None => continue,
+                        },
+                        _ => continue,
+                    };
+                    let id = m["id"].as_str().unwrap_or_default().to_string();
+                    if m["model"] == "<synthetic>" || id.is_empty() {
+                        continue;
+                    }
+                    if current.as_ref().is_none_or(|r| r.id != id) && !seen.contains(&id) {
+                        flush(h, &mut current, &mut done)?;
+                        seen.push(id.clone());
+                        let turn = h.next_turn();
+                        // Another model answers, no notice said so: journaled as seen.
+                        if let Some(from) = answering.replace(m["model"].clone())
+                            && from != m["model"]
+                        {
+                            switched = Some((from.clone(), m["model"].clone()));
+                            h.write(json!({"role": "model_switch", "turn": turn,
+                                "from": from, "to": m["model"], "trigger": "observed"}))?;
+                        }
+                        current = Some(Request {
+                            id,
+                            turn,
+                            usage: json!({}),
+                            text: String::new(),
+                            stop_reason: Value::Null,
+                            model: m["model"].clone(),
+                            duration_ms: last_sent.elapsed().as_millis() as u64,
+                            sent: last_sent,
+                            wall_ms: last_sent.elapsed().as_millis() as u64,
+                            logged: (Value::Null, Value::Null),
+                        });
+                        // Counted over the run's sessions.
+                        if turn > h.cfg.max_turns {
+                            interrupt(&mut s, &mut stop, &mut interrupted, "max_turns");
+                        }
+                    }
+                    if let Some(r) = current.as_mut().filter(|r| r.id == m["id"]) {
+                        merge_max(&mut r.usage, &m["usage"]);
+                        for block in m["content"].as_array().into_iter().flatten() {
+                            if let Some(t) = block["text"].as_str() {
+                                r.text.push_str(t);
+                            }
+                        }
+                        if !m["stop_reason"].is_null() {
+                            r.stop_reason = m["stop_reason"].clone();
+                        }
+                        if r.stop_reason == "refusal" && refused != Some(r.turn) {
+                            refused = Some(r.turn);
+                            h.write(json!({"role": "refusal", "turn": r.turn,
+                                "model": r.model, "message_id": r.id,
+                                "category": m["stop_details"]["category"]}))?;
+                        }
+                        // A run killed before the next event keeps the tokens seen.
+                        if r.logged.0 != r.usage {
+                            r.wall_ms = r.sent.elapsed().as_millis() as u64;
+                            log(h, r)?;
+                        }
+                    }
+                }
+                "control_request" => {
+                    let id = msg["request_id"].clone();
+                    let req = &msg["request"];
+                    match req["subtype"].as_str().unwrap_or_default() {
+                        "mcp_message" if req["message"]["method"] == "tools/call" => {
+                            let call = &req["message"];
+                            let rpc_id = call.get("id").cloned().unwrap_or(json!(0));
+                            if stop.is_some() {
+                                s.mcp_reply(&id, tool_result(&rpc_id, "Operation aborted", true));
+                                continue;
+                            }
+                            let name = call["params"]["name"].as_str().unwrap_or_default();
+                            let mut input = call["params"]["arguments"].clone();
+                            if let Value::String(raw) = &input {
+                                input = serde_json::from_str(raw).unwrap_or(Value::Null);
+                            }
+                            let media = name == "view_media" && cfg.view_media;
+                            let unknown = format!(
+                                "unknown tool {name}; only {:?} exist",
+                                allowed(cfg.view_media)
+                            );
+                            let refuse =
+                                if req["server_name"] != SERVER || !(name == "bash" || media) {
+                                    Some(unknown.as_str())
+                                } else if !checked {
+                                    Some("the session's tools are not checked yet")
+                                } else {
+                                    None
+                                };
+                            // Journaled before the command runs; the request stays
+                            // open: later frames of its message journal it again.
+                            if let Some(r) = current.as_mut() {
+                                log(h, r)?;
+                            }
+                            let answer = if media && refuse.is_none() {
+                                h.view_media(&input)?.map(|viewed| match viewed {
+                                    Ok(image) => (
+                                        json!([{"type": "image", "data": image.data,
+                                        "mimeType": image.media_type}]),
+                                        false,
+                                    ),
+                                    Err(e) => (
+                                        json!([{"type": "text", "text": format!("error: {e}")}]),
+                                        true,
+                                    ),
+                                })
+                            } else {
+                                h.bash(&input, refuse)?
+                                    .map(|(text, e)| (json!([{"type": "text", "text": text}]), e))
+                            };
+                            match answer {
+                                Some((mut content, is_error)) => {
+                                    let mut meter = String::new();
+                                    h.append_meter(&mut meter);
+                                    if !meter.is_empty() {
+                                        let blocks = content.as_array_mut().unwrap();
+                                        match blocks[0]["text"].as_str() {
+                                            Some(text) => {
+                                                blocks[0]["text"] = json!(text.to_owned() + &meter)
+                                            }
+                                            None => {
+                                                blocks.push(json!({"type": "text", "text": meter}))
+                                            }
+                                        }
+                                    }
+                                    if h.cfg.trace {
+                                        // A text as is; an image's bytes never reach the journal.
+                                        let mut traced = content.clone();
+                                        for block in traced.as_array_mut().unwrap() {
+                                            block.as_object_mut().unwrap().remove("data");
+                                        }
+                                        if let [only] = &content.as_array().unwrap()[..]
+                                            && let Some(text) = only["text"].as_str()
+                                        {
+                                            traced = json!(text);
+                                        }
+                                        h.write(json!({"role":"sdk_tool_result","turn":h.totals.turns,"id":rpc_id,"content":traced,"is_error":is_error}))?;
+                                    }
+                                    s.mcp_reply(&id, tool_content(&rpc_id, content, is_error))
+                                }
+                                None => {
+                                    let text = "error: not run, the tool-call limit is reached";
+                                    s.mcp_reply(&id, tool_result(&rpc_id, text, true));
+                                    interrupt(
+                                        &mut s,
+                                        &mut stop,
+                                        &mut interrupted,
+                                        "max_tool_calls",
+                                    );
+                                }
+                            }
+                            // The command's time is not Claude Code's silence.
+                            last_sent = Instant::now();
+                            progress = last_sent;
+                        }
+                        "mcp_message" if req["server_name"] == SERVER => {
+                            let reply = mcp_answer(cfg, &req["message"]);
+                            s.mcp_reply(&id, reply);
+                        }
+                        "can_use_tool"
+                            if allowed(cfg.view_media)
+                                .contains(&req["tool_name"].as_str().unwrap_or_default())
+                                && checked
+                                && stop.is_none() =>
+                        {
+                            s.respond(
+                                &id,
+                                json!({"behavior": "allow",
+                                "updatedInput": req["input"], "toolUseID": req["tool_use_id"]}),
+                            );
+                        }
+                        "can_use_tool" => {
+                            s.respond(
+                                &id,
+                                json!({"behavior": "deny",
+                                "message": "Only the tools of the lean server are allowed in this harness.",
+                                "toolUseID": req["tool_use_id"]}),
+                            );
+                            h.write(json!({"role": "denied", "tool": req["tool_name"]}))?;
+                        }
+                        other => {
+                            let error = format!("{other} refused by leanharness");
+                            s.send(&json!({"type": "control_response", "response": {
+                                "subtype": "error", "request_id": id, "error": error}}));
+                            h.write(json!({"role": "refused", "request": other,
+                                "server": req["server_name"]}))?;
+                        }
+                    }
+                }
+                "result" => {
+                    flush(h, &mut current, &mut done)?;
+                    reconcile(h, &msg, &done)?;
+                    // An error result: its line says which.
+                    if stop.is_none() {
+                        let mut why = result_stop(&msg, assistant_error.as_deref(), checked);
+                        // The model's failure was a refusal no other model took over.
+                        if why == "model_error" && refused == Some(h.totals.turns) {
+                            why = "refusal";
+                        }
+                        if why == "tool_check" {
+                            let error = "a success without system/init: tools never checked";
+                            h.write(json!({"role": "error", "error": error}))?;
+                        }
+                        stop = Some(why.into());
+                    }
+                    // `--then`: the second message, in the same session, after a finished or stopped turn.
+                    if let Some(text) = then
+                        .take()
+                        .filter(|_| matches!(stop.as_deref(), Some("end_turn" | "stopped")))
+                    {
+                        s.send(&json!({"type": "user", "session_id": "", "parent_tool_use_id": null,
+                            "message": {"role": "user", "content": [{"type": "text", "text": text}]}}));
+                        (stop, interrupted, assistant_error, refused) = (None, None, None, None);
+                        last_sent = Instant::now();
+                        progress = last_sent;
+                        continue;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        flush(h, &mut current, &mut done)?;
+        Ok(stop.unwrap_or_else(|| "claude_error".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_of_repeated_frames_is_merged_field_by_field() {
+        let mut usage = json!({});
+        merge_max(
+            &mut usage,
+            &json!({"input_tokens": 5, "output_tokens": 1, "cache_creation": {"ephemeral_5m_input_tokens": 9}}),
+        );
+        merge_max(
+            &mut usage,
+            &json!({"input_tokens": 5, "output_tokens": 40, "cache_creation": {"ephemeral_1h_input_tokens": 2}}),
+        );
+        assert_eq!(
+            usage,
+            json!({"input_tokens": 5, "output_tokens": 40,
+                   "cache_creation": {"ephemeral_5m_input_tokens": 9, "ephemeral_1h_input_tokens": 2}})
+        );
+    }
+
+    #[test]
+    fn only_signs_of_the_login_account_or_service_make_a_claude_error() {
+        let failed = |extra: Value| {
+            let mut r = json!({"type": "result", "subtype": "success", "is_error": true});
+            r.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            r
+        };
+        let limit = failed(
+            json!({"result": "API Error: Claude's response exceeded the 32000 output token maximum."}),
+        );
+        assert_eq!(result_stop(&limit, None, true), "model_error");
+        assert_eq!(result_stop(&failed(json!({})), None, true), "model_error");
+        for (result, error) in [
+            (failed(json!({})), Some("authentication_failed")),
+            (failed(json!({"api_error_status": 529})), None),
+            (failed(json!({"api_error_status": 401})), None),
+            (
+                failed(json!({"result": "API Error: 500 {\"type\":\"error\"}"})),
+                None,
+            ),
+            (
+                failed(json!({"result": "API Error: Connection error."})),
+                None,
+            ),
+            (
+                failed(json!({"result": "Invalid API key · Please run /login"})),
+                None,
+            ),
+        ] {
+            assert_eq!(
+                result_stop(&result, error, true),
+                "claude_error",
+                "{result}"
+            );
+        }
+        let max = json!({"subtype": "error_max_turns", "is_error": true});
+        assert_eq!(result_stop(&max, None, true), "max_turns");
+        let ok = json!({"subtype": "success", "is_error": false});
+        assert_eq!(result_stop(&ok, None, true), "end_turn");
+        assert_eq!(result_stop(&ok, None, false), "tool_check");
+    }
+
+    #[test]
+    fn flags_never_include_bare_and_keep_one_tool() {
+        let plain = args("m", Path::new("/s"), 1, None, None, false);
+        assert!(!plain.contains(&"--effort".to_string()));
+        assert!(plain.contains(&"--no-session-persistence".to_string()));
+        let kept = args("m", Path::new("/s"), 1, None, Some(("id", false)), false);
+        assert!(!kept.contains(&"--no-session-persistence".to_string()));
+        assert!(kept.windows(2).any(|w| w == ["--session-id", "id"]));
+        let resumed = args("m", Path::new("/s"), 1, None, Some(("id", true)), false);
+        assert!(resumed.windows(2).any(|w| w == ["--resume", "id"]));
+        let a = args("m", Path::new("/run/sys.md"), 7, Some("low"), None, false);
+        assert!(!a.contains(&"--bare".to_string()));
+        assert_eq!(a[a.len() - 2..], ["--effort", "low"]);
+        let at = |flag: &str| a[a.iter().position(|x| x == flag).unwrap() + 1].clone();
+        assert_eq!(at("--tools"), "");
+        assert_eq!(at("--allowedTools"), TOOL);
+        assert_eq!(at("--system-prompt-file"), "/run/sys.md");
+        assert_eq!(at("--max-turns"), "7");
+        assert_eq!(
+            serde_json::from_str::<Value>(&at("--mcp-config")).unwrap(),
+            json!({"mcpServers": {"lean": {"type": "sdk", "name": "lean"}}})
+        );
+    }
+
+    #[test]
+    fn view_media_is_listed_allowed_and_checked_only_when_enabled() {
+        let a = args("m", Path::new("/s"), 1, None, None, true);
+        let at = a.iter().position(|x| x == "--allowedTools").unwrap() + 1;
+        assert_eq!(a[at], "mcp__lean__bash,mcp__lean__view_media");
+        let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+        let mut cfg = crate::agent::tests::cfg(false);
+        let names = |cfg: &Config| {
+            let tools = mcp_answer(cfg, &list)["result"]["tools"].clone();
+            tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&cfg), [json!("bash"), json!("view_media")]);
+        let both = json!([MEDIA_TOOL, TOOL]);
+        assert!(same_tools(&both, &allowed(true)));
+        assert!(!same_tools(&json!([TOOL]), &allowed(true)));
+        cfg.view_media = false;
+        assert_eq!(names(&cfg), [json!("bash")]);
+        assert!(!same_tools(&both, &allowed(false)));
+        assert!(same_tools(&json!([TOOL]), &allowed(false)));
+        assert!(!same_tools(&json!([TOOL, TOOL]), &allowed(true)));
+    }
+
+    #[test]
+    fn an_image_is_an_mcp_image_block() {
+        let reply = tool_content(
+            &json!(3),
+            json!([{"type": "image", "data": "AA==", "mimeType": "image/png"}]),
+            false,
+        );
+        assert_eq!(reply["result"]["content"][0]["mimeType"], "image/png");
+        assert_eq!(reply["result"]["isError"], false);
+    }
+}

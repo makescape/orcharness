@@ -1,0 +1,1 @@
+Implement apply_batch and summarize in inventory.py following README.md exactly. Keep README.md and test_inventory.py unchanged. Add useful boundary tests in test_extra.py and run all tests. Use only the Python standard library. Keep the final answer concise.
