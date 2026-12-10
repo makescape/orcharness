@@ -1,13 +1,42 @@
-<img src="docs/images/termorcharness.svg" alt="Termorcharness icon" width="120" height="120">
+<p align="center">
+  <img src="docs/images/termorcharness.svg" alt="Termorcharness icon" width="120" height="120">
+</p>
 
-# Termorcharness
+<h1 align="center">Termorcharness</h1>
 
-Termorcharness is a Rust harness that drives coding engines (Claude Code, the Codex CLI, Agent Client Protocol agents such as OpenCode, and OpenRouter models) through one task loop. A task in a Git repository with a commit gets its own worktree; a plain folder is worked in place, and a folder once worked in place stays so even after it becomes a repository with a commit ([session placement](docs/agents/session-placement.md)). In a kernel session (the default, `<engine>@termorcharness`) the model runs code through one tool, `run_code` (beside it, delegation and worker tools where those are on), and what it writes runs in a Python kernel. Where a confining backend exists (Seatbelt, Landlock, AppContainer), that kernel is confined in the Plan, Ask and Auto permission modes and not in Full access; on an SSH host that falls back to the `host` backend there is no confinement in any mode. A native session (an engine's own tools: the native ACP agent `agy`, on trial and on standby, built only with the cargo feature `agy`: [native ACP agents](docs/agents/acp-native-agents.md#standby-the-cargo-feature-agy)) does not go through that kernel: its tools act outside the kernel, under what the engine itself enforces ([SECURITY.md](SECURITY.md) says what is and is not covered there). The task's events are recorded in a SQLite journal (live text deltas are shown while the model writes and are not journaled: [streaming](docs/agents/streaming.md)). It is the execution backend of the desktop app [Codescape](https://github.com/makescape/codescape), and part of it can be run on its own through the `termorcharness` CLI.
+<p align="center">
+  A sandboxed execution harness for coding agents: one task loop for Claude Code, Codex, ACP agents and OpenRouter models.
+</p>
+
+<p align="center">
+  <a href="https://github.com/makescape/termorcharness/releases"><img alt="Version" src="https://img.shields.io/github/v/tag/makescape/termorcharness?label=version"></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg"></a>
+  <img alt="Rust" src="https://img.shields.io/badge/rust-stable-orange">
+  <img alt="CI: none" src="https://img.shields.io/badge/CI-none%20(local%20checks)-inactive">
+</p>
+
+> [!NOTE]
+> The easiest way to use the harness is [termorcli](https://github.com/makescape/termorcli), the terminal client
+> that installs a published package of it (open beta, Linux x86_64). This repository is the harness itself.
+
+## Contents
+
+- [Platforms](#platforms)
+- [Requirements](#requirements)
+- [Getting started](#getting-started)
+- [Development](#development)
+- [Client integration](#client-integration)
+- [Security](#security)
+- [Repository layout](#repository-layout)
+- [Documentation](#documentation)
+- [Licence](#licence)
+
+Termorcharness is a Rust harness that drives coding engines (Claude Code, the Codex CLI, Agent Client Protocol agents such as OpenCode, and OpenRouter models) through one task loop. A task in a Git repository with a commit gets its own worktree; a plain folder is worked in place, and a folder once worked in place stays so even after it becomes a repository with a commit ([session placement](docs/agents/session-placement.md)). In a kernel session (the default, `<engine>@termorcharness`) the model runs code through one tool, `run_code` (beside it, delegation and worker tools where those are on), and what it writes runs in a Python kernel. Where a confining backend exists (Seatbelt, Landlock, AppContainer), that kernel is confined in the Plan, Ask and Auto permission modes and not in Full access; on an SSH host that falls back to the `host` backend there is no confinement in any mode. A native session (an engine's own tools: the native ACP agent `agy`, on trial and on standby, built only with the cargo feature `agy`: [native ACP agents](docs/agents/acp-native-agents.md#standby-the-cargo-feature-agy)) does not go through that kernel: its tools act outside the kernel, under what the engine itself enforces ([SECURITY.md](SECURITY.md) says what is and is not covered there). The task's events are recorded in a SQLite journal (live text deltas are shown while the model writes and are not journaled: [streaming](docs/agents/streaming.md)). It is the execution backend of the desktop app Codescape (private), and part of it can be run on its own through the `termorcharness` CLI.
 
 ## Platforms
 
-- **macOS on Apple Silicon**: the only packaged target (`scripts-package.ts`), sandboxed with Seatbelt.
-- **Linux**: the backend builds and its sandbox (Landlock and user namespaces) has its own tests (`crates/termorcharness-sandbox/tests/linux.rs`, `tests/linux_fallback.rs`), but there is no package. The kernel must have Landlock ABI 4 (Linux 6.7). Where the launcher may not make unprivileged user namespaces (Ubuntu 23.10 and later by default) but `/usr/bin/bwrap` may (an AppArmor profile for bwrap, as Flatpak, Codex CLI and Claude Code ask for), it confines fully the same way through bubblewrap. Where both are refused, it starts with no root step under a partial confinement, Landlock and seccomp alone, which needs Landlock ABI 6 (Linux 6.12) and reports what it loses; see [Linux](docs/agents/linux.md) for the requirements, bubblewrap, the partial confinement and what to do when the sandbox cannot start.
+- **macOS on Apple Silicon**: packaged (`scripts-package.ts`), sandboxed with Seatbelt.
+- **Linux**: packaged for x86_64 (the package termorcli installs); its sandbox (Landlock and user namespaces) has its own tests (`crates/termorcharness-sandbox/tests/linux.rs`, `tests/linux_fallback.rs`). The kernel must have Landlock ABI 4 (Linux 6.7). Where the launcher may not make unprivileged user namespaces (Ubuntu 23.10 and later by default) but `/usr/bin/bwrap` may (an AppArmor profile for bwrap, as Flatpak, Codex CLI and Claude Code ask for), it confines fully the same way through bubblewrap. Where both are refused, it starts with no root step under a partial confinement, Landlock and seccomp alone, which needs Landlock ABI 6 (Linux 6.12) and reports what it loses; see [Linux](docs/agents/linux.md) for the requirements, bubblewrap, the partial confinement and what to do when the sandbox cannot start.
 - **Windows**: there is a backend (AppContainer), but it has not been verified on a Windows machine ([Windows](docs/agents/windows.md)).
 
 ## Requirements
@@ -24,7 +53,7 @@ Termorcharness is a Rust harness that drives coding engines (Claude Code, the Co
 ### Install in Codescape
 
 1. Build an archive on an Apple Silicon Mac (below).
-2. In Codescape (its interface is in French), open **Réglages → Extensions → Choisir un paquet…** and select the `termorcharness-*.tar.gz` it printed. [Codescape installation guide](https://github.com/makescape/codescape/blob/main/docs/harness-plugin.md#build-and-install-termorcharness)
+2. In Codescape (its interface is in French), open **Réglages → Extensions → Choisir un paquet…** and select the `termorcharness-*.tar.gz` it printed. [Codescape installation guide](https://github.com/makescape/codescape/blob/main/docs/harness-plugin.md#build-and-install-termorcharness) (private repository)
 
 There is no CI: archives are built locally. To build one, clone the repository and run:
 
@@ -82,7 +111,7 @@ Each value comes from the last of these that sets it: the default, then `flags.j
 
 Rust clients pin `termorcharness-host`, `termorcharness-rpc`, `termorcharness-platform`, and the launcher crates to an immutable Git revision and maintain their own Cargo lockfile. Desktop builds leave the host's `server` feature disabled. Install [the generated TypeScript client](packages/harness-client/README.md) with Bun from that same revision.
 
-Codescape pins the repository, version, and revision in [`harness.lock`](https://github.com/makescape/codescape/blob/main/harness.lock). Its `make harness` target builds the pinned revision and installs the package. The native Claude bridge can also be supplied separately as `claude-sdk/dist/termorcharness-claude-sdk` with its `manifest.json`. [Bridge packaging](claude-sdk/README.md)
+Codescape pins the repository, version, and revision in [`harness.lock`](https://github.com/makescape/codescape/blob/main/harness.lock) (private repository). Its `make harness` target builds the pinned revision and installs the package. The native Claude bridge can also be supplied separately as `claude-sdk/dist/termorcharness-claude-sdk` with its `manifest.json`. [Bridge packaging](claude-sdk/README.md)
 
 ## Security
 
