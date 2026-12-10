@@ -193,3 +193,17 @@ Claude Code 2.1.334 : un témoin du même jour rejoue t10 à t23 avec le binaire
 Constat hors périmètre : dans 24 runs témoins sur 28 (18 sur 28 avec le PRD 07), la première commande finit par
 `ls ~/.claude/skills`, absent du sandbox, et l'appel compte comme une erreur (code 2).
 
+## Banc complet (10/12/2026)
+Toutes les tâches (t01 à t32), bras `lean`, `lean-nomedia` et `lean-nobg`, un passage, Opus 5.5, effort medium,
+cache 5m, Claude Code 2.1.341, résultats `.work/bench-prd07-full`. Les vérificateurs de t24 à t28 ont été rejoués
+avec `LH_TERMORCH_DIR` (oublié au lancement, `bench/local/README.md:115`), sans relancer d'agent.
+
+| bras | réussites | coût par run |
+|---|---|---|
+| `lean` (PRD 07 complet) | 31/32 | 0,0976 $ |
+| `lean-nomedia` | 32/32 | 0,1038 $ |
+| `lean-nobg` | 32/32 | 0,1032 $ |
+
+Seul échec : t08 dans le bras `lean` ; le modèle a laissé l'ancien nom dans un texte de `render()` et l'a dit dans
+sa réponse finale (t08 a réussi 3 fois sur 3 dans les bancs précédents).
+
