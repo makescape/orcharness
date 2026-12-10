@@ -2133,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "termorch-kernel"
-version = "0.2.44"
+version = "0.3.0"
 dependencies = [
  "libc",
  "rcgen",
@@ -2162,7 +2162,7 @@ dependencies = [
 
 [[package]]
 name = "termorch-kernel-api"
-version = "0.2.44"
+version = "0.3.0"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -2181,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "termorch-kernel-bench"
-version = "0.2.44"
+version = "0.3.0"
 dependencies = [
  "globset",
  "libc",
@@ -2201,7 +2201,7 @@ dependencies = [
 
 [[package]]
 name = "termorch-kernel-core"
-version = "0.2.44"
+version = "0.3.0"
 dependencies = [
  "aho-corasick",
  "core-foundation-sys",
@@ -2230,7 +2230,7 @@ dependencies = [
 
 [[package]]
 name = "termorch-kernel-engine-acp"
-version = "0.2.44"
+version = "0.3.0"
 dependencies = [
  "libc",
  "serde",
@@ -2246,7 +2246,7 @@ dependencies = [
 
 [[package]]
 name = "termorch-kernel-engine-claude"
-version = "0.2.44"
+version = "0.3.0"
 dependencies = [
  "libc",
  "serde",
@@ -2263,7 +2263,7 @@ dependencies = [
 
 [[package]]
 name = "termorch-kernel-engine-codex"
-version = "0.2.44"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2278,7 +2278,7 @@ dependencies = [
 
 [[package]]
 name = "termorch-kernel-frames"
-version = "0.2.44"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2287,7 +2287,7 @@ dependencies = [
 
 [[package]]
 name = "termorch-kernel-git"
-version = "0.2.44"
+version = "0.3.0"
 dependencies = [
  "libc",
  "serde",
@@ -2299,7 +2299,7 @@ dependencies = [
 
 [[package]]
 name = "termorch-kernel-host"
-version = "0.2.44"
+version = "0.3.0"
 dependencies = [
  "base64",
  "chrono",
@@ -2333,7 +2333,7 @@ dependencies = [
 
 [[package]]
 name = "termorch-kernel-mcp"
-version = "0.2.44"
+version = "0.3.0"
 dependencies = [
  "base64",
  "libc",
@@ -2349,7 +2349,7 @@ dependencies = [
 
 [[package]]
 name = "termorch-kernel-platform"
-version = "0.2.44"
+version = "0.3.0"
 dependencies = [
  "dunce",
  "libc",
@@ -2359,7 +2359,7 @@ dependencies = [
 
 [[package]]
 name = "termorch-kernel-python"
-version = "0.2.44"
+version = "0.3.0"
 dependencies = [
  "libc",
  "serde",
@@ -2374,7 +2374,7 @@ dependencies = [
 
 [[package]]
 name = "termorch-kernel-sandbox"
-version = "0.2.44"
+version = "0.3.0"
 dependencies = [
  "landlock",
  "libc",
@@ -2388,7 +2388,7 @@ dependencies = [
 
 [[package]]
 name = "termorch-kernel-search"
-version = "0.2.44"
+version = "0.3.0"
 dependencies = [
  "globset",
  "libc",
@@ -2407,7 +2407,7 @@ dependencies = [
 
 [[package]]
 name = "termorch-kernel-store"
-version = "0.2.44"
+version = "0.3.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -2419,7 +2419,7 @@ dependencies = [
 
 [[package]]
 name = "termorch-rpc"
-version = "0.2.44"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
