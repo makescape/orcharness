@@ -1064,6 +1064,19 @@ impl TurnHandler<'_> {
         if matches!(method, "mcp.call" | "mcp.read") {
             result = result.and_then(|reply| self.mcp_reply(method, reply));
         }
+        // A server's own text (a listing's errors, its stderr in a refusal) is masked here,
+        // on its real lines: the kernel quotes it on one line, which hides a private key's
+        // line breaks from the journal's redaction (#134).
+        if method.starts_with("mcp.") {
+            match &mut result {
+                // `mcp_reply` masked a call's or a read's result, base64 parts aside.
+                Ok(_) if matches!(method, "mcp.call" | "mcp.read") => {}
+                Ok(reply) => {
+                    self.secrets.values().sanitize_value(&mut reply.value);
+                }
+                Err(error) => *error = self.secrets.values().sanitize(error).text,
+            }
+        }
         if method == "command.once" {
             if let Ok(reply) = &mut result {
                 self.secrets.values().sanitize_value(&mut reply.value);
