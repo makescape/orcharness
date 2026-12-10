@@ -7,10 +7,12 @@ leanharness gives `claude` an allowlisted environment only, so the scenario come
 `script.json` next to this file, and every message is logged to `log.jsonl` there.
 
 script.json:
-  tools         tools listed in system/init (default ["mcp__lean__bash"])
+  tools         tools listed in system/init (default: the --allowedTools list, as
+                Claude Code lists the tools the lean server serves)
   steps         in order, each one request to the "model" unless said otherwise:
                 {"command": "..."}   2 frames of one message id (the second with the full usage),
                                      can_use_tool for mcp__lean__bash, then tools/call `bash`;
+                                     with "input": more tool input fields (async_after);
                                      with "late": a third frame of that id after the call;
                                      with "snapshot": log the harness journal that many
                                      seconds after the call is sent
@@ -248,7 +250,7 @@ def play(prompt):
         steps = SCRIPT.get("steps_next", steps)
     if not SCRIPT.get("no_init"):
         send({"type": "system", "subtype": "init", "session_id": SESSION, "model": MODEL,
-              "tools": SCRIPT.get("tools", ["mcp__lean__bash"]), "apiKeySource": "none",
+              "tools": SCRIPT.get("tools", ARGV[ARGV.index("--allowedTools") + 1].split(",")), "apiKeySource": "none",
               "mcp_servers": [{"name": "lean", "status": "connected"}], "claude_code_version": "9.9.9"})
     for step in steps:
         if step.get("wait_interrupt"):
@@ -261,7 +263,7 @@ def play(prompt):
             result("error_max_turns")
             return
         if "command" in step:
-            arguments = {"command": step["command"]}
+            arguments = {"command": step["command"], "description": "step", **step.get("input", {})}
             frame = assistant([{"type": "tool_use", "id": "tu", "name": "mcp__lean__bash", "input": arguments}], 20)
             answer = ask({"subtype": "can_use_tool", "tool_name": "mcp__lean__bash", "input": arguments,
                           "tool_use_id": "tu"})

@@ -55,8 +55,3 @@ Réduire la taille maximale des sorties d'outil (16 000 octets, tête + queue, d
   unitaire vérifie que le fichier système est octet pour octet identique pour deux workdirs différents.
 - `--cache-ttl`, `--effort` visibles dans les arguments/env du processus `claude` (tests sur `args()` et l'env).
 - Le banc local donne un coût moyen par run inférieur au précédent (écritures de cache 5m).
-
-## Prompt /speckit.specify
-```
-/speckit.specify Réduire le coût de leanharness : préfixe de prompt stable (workdir dans le premier message utilisateur), TTL de cache configurable (défaut 5m), option --effort pour le backend claude, consignes courtes pour moins de tours.
-```

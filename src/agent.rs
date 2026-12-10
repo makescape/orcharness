@@ -42,6 +42,8 @@ pub struct Config {
     pub max_output_bytes: usize,
     pub default_timeout: u64,
     pub max_timeout: u64,
+    /// Longest `async_after` granted: `default_timeout` with the background on (PRD 07, decision 3).
+    pub max_async_after: u64,
     pub sandbox: sandbox::Backend,
     pub policy: Arc<proxy::Policy>,
     /// claude only (PRD 05): `--session-id` (new kept session) or, with `resume`, `--resume`.
@@ -57,6 +59,10 @@ pub struct Config {
     pub cache_history: bool,
     pub editable_context: bool,
     pub keep_outputs: bool,
+    /// PRD 07: a command still running after `async_after` goes on in the background (off: killed at the delay).
+    pub background: bool,
+    /// PRD 07: the second tool, `view_media`, is offered to the model.
+    pub view_media: bool,
     pub trace: bool,
     pub python_rule: bool,
 }
@@ -165,12 +171,21 @@ impl Journal {
     }
 }
 
+/// Kept outputs and background logs of a run, at most.
+const OUTPUT_QUOTA: usize = 64 * 1024 * 1024;
+
 pub fn tool_description(cfg: &Config) -> String {
+    let after = if cfg.background {
+        "A command still running after `async_after` seconds goes on in the background: \
+         you get its pid and log file."
+    } else {
+        "A command still running after `async_after` seconds is killed."
+    };
     format!(
         "Run a bash command in the working directory and return its output \
          (stdout and stderr merged) and exit code. Each call starts a fresh shell: \
-         chain steps with && in one command. Background processes keep running \
-         after the call until the task ends: redirect their output to a file. Output longer than {} bytes is cut \
+         chain steps with && in one command. {after} Processes started with & keep \
+         running until the task ends. Output longer than {} bytes is cut \
          in the middle (head and tail kept).",
         cfg.max_output_bytes
     )
@@ -181,15 +196,17 @@ pub fn input_schema(cfg: &Config) -> Value {
         "type": "object",
         "properties": {
             "command": {"type": "string", "description": "Bash command to run."},
-            "timeout": {
+            "description": {"type": "string", "description": "What it does, in a few words."},
+            "async_after": {
                 "type": "integer",
                 "description": format!(
-                    "Timeout in seconds (default {}, max {}).",
-                    cfg.default_timeout, cfg.max_timeout
+                    "Seconds (default {}, max {}).",
+                    cfg.default_timeout,
+                    cfg.max_async_after
                 )
             }
         },
-        "required": ["command"]
+        "required": ["command", "description"]
     })
 }
 
@@ -204,7 +221,7 @@ pub struct Harness<'a> {
     started: Instant,
     pub meter: Option<Meter>,
     metered_turn: Option<u32>,
-    sandbox: Sandbox,
+    pub(crate) sandbox: Sandbox,
     journal: Arc<Mutex<Journal>>,
 }
 
@@ -311,14 +328,21 @@ impl Harness<'_> {
         // With a Stop file, a runner sees each action start (the pilot's Stop point).
         if cfg.stop_file.is_some() {
             let turn = self.totals.turns;
-            self.write(json!({"turn": turn, "role": "tool_start", "command": input["command"]}))?;
+            let (command, description) = (&input["command"], &input["description"]);
+            self.write(json!({"turn": turn, "role": "tool_start", "command": command, "description": description}))?;
         }
         let (mut output, is_error, mut record, retained) = match refuse {
             Some(msg) => (format!("error: {msg}"), true, json!({"error": msg}), None),
-            None => run_tool(cfg, &mut self.sandbox, input, &self.redactor),
+            None => {
+                // Half of what is left: background logs never overrun the quota.
+                let cap = OUTPUT_QUOTA.saturating_sub(self.saved_bytes) / 2048;
+                let ran = run_tool(cfg, &mut self.sandbox, input, &self.redactor, cap);
+                self.saved_bytes += cap * 1024 * (ran.2["backgrounded"] == true) as usize;
+                ran
+            }
         };
         if let Some(text) = retained {
-            if self.saved_bytes + text.len() <= 64 * 1024 * 1024 {
+            if self.saved_bytes + text.len() <= OUTPUT_QUOTA {
                 // A failed write can still have left a partial file.
                 self.saved_bytes += text.len();
                 let path = if matches!(cfg.sandbox, sandbox::Backend::Docker(_)) {
@@ -346,6 +370,7 @@ impl Harness<'_> {
             }
         }
         self.totals.tool_errors += is_error as u32;
+        record["description"] = input["description"].clone();
         record["turn"] = json!(self.totals.turns);
         record["role"] = json!("tool");
         record["is_error"] = json!(is_error);
@@ -359,17 +384,38 @@ fn run_tool(
     sandbox: &mut Sandbox,
     input: &Value,
     redactor: &Redactor,
+    cap_kib: usize,
 ) -> (String, bool, Value, Option<String>) {
     let Some(command) = input["command"].as_str() else {
         let msg = "error: missing string field `command`".to_string();
         return (msg, true, json!({"error": "missing command"}), None);
     };
-    let secs = input["timeout"]
+    if !input["description"]
+        .as_str()
+        .is_some_and(|d| !d.trim().is_empty())
+    {
+        let msg = "error: missing string field `description`".to_string();
+        return (
+            msg,
+            true,
+            json!({"command": command, "error": "missing description"}),
+            None,
+        );
+    }
+    let asked = &input["async_after"];
+    let secs = asked
         .as_u64()
         .unwrap_or(cfg.default_timeout)
-        .clamp(1, cfg.max_timeout);
-    match sandbox.exec(command, Duration::from_secs(secs)) {
-        Ok(out) => {
+        .clamp(1, cfg.max_async_after);
+    let ran = if cfg.background {
+        sandbox.exec_background(command, secs, cfg.max_timeout, cap_kib)
+    } else {
+        sandbox
+            .exec(command, Duration::from_secs(secs))
+            .map(|out| (out, None))
+    };
+    match ran {
+        Ok((out, job)) => {
             let (head, tail) = out.text.split_at(if out.dropped > 0 {
                 out.gap
             } else {
@@ -391,12 +437,14 @@ fn run_tool(
                 text.push_str(&format!("\n[timed out after {secs}s"));
                 if secs < cfg.max_timeout {
                     let max = cfg.max_timeout;
-                    text.push_str(&format!(": rerun with a larger `timeout`, up to {max}s"));
+                    text.push_str(&format!(
+                        ": rerun with a larger `async_after`, up to {max}s"
+                    ));
                 }
                 text.push(']');
             }
             let code = out.exit_code.map_or("none".into(), |c| c.to_string());
-            let record = json!({
+            let mut record = json!({
                 "command": command,
                 "exit_code": out.exit_code,
                 "timed_out": out.timed_out,
@@ -404,9 +452,18 @@ fn run_tool(
                 "output_bytes": out.text.len() + out.dropped,
                 "capture_dropped_bytes": out.dropped,
                 "capture_complete": out.complete,
-                "timeout_s": secs,
-                "timeout_asked": input["timeout"],
+                "async_after": secs,
+                "async_after_asked": asked,
             });
+            if let Some((pid, log)) = job {
+                text.push_str(&format!(
+                    "\n[still running after {secs}s, in the background: pid {pid}, log {log}. \
+                     Read it with `tail {log}`, stop it with `kill -- -{pid}`]"
+                ));
+                (record["backgrounded"], record["pid"]) = (json!(true), json!(pid));
+                record["log"] = json!(log);
+                return (text, false, record, None);
+            }
             let retained = (retained || (cfg.keep_outputs && clean.len() > cfg.max_output_bytes))
                 .then(|| {
                     if out.dropped > 0 {
@@ -604,6 +661,7 @@ pub mod tests {
             max_output_bytes: 100,
             default_timeout: 5,
             max_timeout: 10,
+            max_async_after: 5,
             sandbox: sandbox::Backend::None,
             policy: Arc::default(),
             session: None,
@@ -615,6 +673,8 @@ pub mod tests {
             cache_history: false,
             editable_context: false,
             keep_outputs: false,
+            background: true,
+            view_media: true,
             trace: false,
             python_rule: true,
         }
@@ -652,49 +712,105 @@ pub mod tests {
         assert_eq!(line.matches("[REDACTED]").count(), 3);
     }
 
+    fn tool(cfg: &Config, input: Value) -> (String, bool, Value, Option<String>) {
+        run_tool(cfg, &mut none_sandbox(), &input, &Redactor(vec![]), 1024)
+    }
+
     #[test]
     fn nonzero_exit_is_an_error() {
-        let r = Redactor(vec![]);
-        let mut sb = none_sandbox();
-        let (out, is_error, _, _) =
-            run_tool(&cfg(false), &mut sb, &json!({"command": "exit 4"}), &r);
+        let (out, is_error, _, _) = tool(
+            &cfg(false),
+            json!({"command": "exit 4", "description": "d"}),
+        );
         assert!(is_error && out.ends_with("[exit code: 4]"));
     }
 
     #[test]
-    fn a_timeout_says_how_much_longer_can_be_asked() {
-        let r = Redactor(vec![]);
-        let mut sb = none_sandbox();
-        let cmd = |t| json!({"command": "sleep 5", "timeout": t});
-        let (out, is_error, rec, _) = run_tool(&cfg(false), &mut sb, &cmd(1), &r);
+    fn without_background_a_delay_says_how_much_longer_can_be_asked() {
+        let cfg = Config {
+            background: false,
+            ..cfg(false)
+        };
+        let cmd = json!({"command": "sleep 5", "description": "d", "async_after": 1});
+        let (out, is_error, rec, _) = tool(&cfg, cmd);
         assert!(is_error && rec["timed_out"] == true, "{out}");
         let hint =
-            "[timed out after 1s: rerun with a larger `timeout`, up to 10s]\n[exit code: none]";
+            "[timed out after 1s: rerun with a larger `async_after`, up to 10s]\n[exit code: none]";
         assert!(out.ends_with(hint), "{out}");
-        let schema = input_schema(&cfg(false)).to_string();
-        assert!(schema.contains("Timeout in seconds (default 5, max 10)."));
     }
 
     #[test]
-    fn tool_rejects_missing_command_and_clamps_timeout() {
-        let r = Redactor(vec![]);
-        let mut sb = none_sandbox();
-        let (out, is_error, _, _) = run_tool(&cfg(false), &mut sb, &json!({}), &r);
-        assert!(is_error && out.contains("command"));
-        let (out, is_error, rec, _) = run_tool(
-            &cfg(false),
-            &mut sb,
-            &json!({"command": "echo hi", "timeout": 0}),
-            &r,
+    fn a_cut_output_is_kept_whole_unless_no_keep_outputs() {
+        let input = json!({"command": "head -c 100000 /dev/zero | tr '\\0' x", "description": "d"});
+        let (out, _, _, kept) = tool(
+            &Config {
+                keep_outputs: true,
+                ..cfg(false)
+            },
+            input.clone(),
         );
-        assert!(!is_error && out.contains("hi") && out.ends_with("[exit code: 0]"));
-        assert_eq!(rec["exit_code"], 0);
-        // The timeout asked and the one applied are journaled, the output's size too.
+        assert!(out.contains("bytes omitted") && kept.unwrap() == "x".repeat(100_000));
+        assert!(tool(&cfg(false), input).3.is_none());
+    }
+
+    #[test]
+    fn schema_requires_command_and_description() {
+        let schema = input_schema(&cfg(false));
+        assert_eq!(schema["required"], json!(["command", "description"]));
+        assert!(
+            schema["properties"]["async_after"]["description"] == "Seconds (default 5, max 5)."
+        );
+        assert!(schema["properties"].get("timeout").is_none());
+    }
+
+    #[test]
+    fn tool_rejects_missing_command_or_description_and_clamps_async_after() {
+        let (out, is_error, _, _) = tool(&cfg(false), json!({"description": "d"}));
+        assert!(is_error && out.contains("`command`"));
+        for description in [json!(null), json!(""), json!(3)] {
+            let (out, is_error, rec, _) = tool(
+                &cfg(false),
+                json!({"command": "echo hi", "description": description}),
+            );
+            assert!(is_error && out.contains("`description`") && rec["exit_code"].is_null());
+        }
+        let cmd = json!({"command": "echo hi", "description": "d", "async_after": 0});
+        let (out, is_error, rec, _) = tool(&cfg(false), cmd);
+        assert!(!is_error && out == "hi\n\n[exit code: 0]", "{out:?}");
+        // The delay asked and the one applied are journaled, the output's size too.
         let asked = (
-            &rec["timeout_asked"],
-            &rec["timeout_s"],
+            &rec["async_after_asked"],
+            &rec["async_after"],
             &rec["output_bytes"],
         );
         assert_eq!(asked, (&json!(0), &json!(1), &json!(3)));
+        // With the background on, a longer delay than the default is not granted.
+        let cmd = json!({"command": "true", "description": "d", "async_after": 600});
+        let (_, _, rec, _) = tool(&cfg(false), cmd);
+        assert_eq!(rec["async_after"], json!(5));
+    }
+
+    #[test]
+    fn a_command_past_async_after_goes_on_in_the_background() {
+        let input = json!({"command": "echo start; sleep 3; echo fin", "description": "d", "async_after": 1});
+        let (mut sb, start) = (none_sandbox(), Instant::now());
+        let (out, is_error, rec, kept) =
+            run_tool(&cfg(true), &mut sb, &input, &Redactor(vec![]), 1024);
+        assert!(start.elapsed() < Duration::from_secs(3) && !is_error && kept.is_none());
+        let log = rec["log"].as_str().unwrap();
+        let hint = format!(
+            "Read it with `tail {log}`, stop it with `kill -- -{}`]",
+            rec["pid"]
+        );
+        assert!(out.starts_with("start\n") && out.ends_with(&hint), "{out}");
+        assert_eq!(rec["backgrounded"], true);
+        std::thread::sleep(Duration::from_secs(3));
+        let text = std::fs::read_to_string(log).unwrap();
+        assert!(text.ends_with("fin\n[exit code: 0]\n"), "{text}");
+        drop(sb);
+        assert!(
+            !std::path::Path::new(log).exists(),
+            "log kept after the task"
+        );
     }
 }

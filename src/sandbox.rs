@@ -61,6 +61,35 @@ const DOCKER_GRACE: Duration = Duration::from_secs(10);
 /// Host variables the `docker` client may need; the container never sees them.
 const DOCKER_ENV: &[&str] = &["DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"];
 
+/// PRD 07: `$1` runs with its output in a log under `$TMPDIR`, in the
+/// process group of the call (killed by the Stop and at the end of the task),
+/// killed with it `$3` seconds after launch; writes past `$4` KiB fail
+/// (SIGXFSZ ignored). Over within `$2` seconds: its log is printed and
+/// removed, the exit code kept. Still running: the log so far is printed and
+/// the job stays in the background, its log ending with its exit code. The
+/// last line is always `\x1flh-bg <group> <log>`, log `-` when it is over.
+const BACKGROUND: &str = r#"d=${TMPDIR:-/tmp}/lh-bg-$(id -u)
+mkdir -p "$d" && log=$(mktemp "$d/XXXXXX.log") || exit 125
+(
+  (ulimit -f "$4"; trap '' XFSZ; exec timeout --foreground -s KILL "$3" bash -c "$1")
+  s=$?
+  [ "$(wc -c <"$log")" -ge $(($4 * 1024)) ] && echo "[log cut at $(($4 * 1024)) bytes]"
+  kill -0 $$ 2>/dev/null && exit "$s"
+  if [ "$s" = 124 ] && [ "$SECONDS" -ge "$3" ]; then echo "[killed after ${3}s: --max-timeout reached]"; kill -KILL 0; fi
+  echo "[exit code: $s]"
+) </dev/null >"$log" 2>&1 &
+job=$!
+sleep "$2" &
+timer=$!
+wait -n
+kill "$timer" 2>/dev/null
+group=$(cut -d' ' -f5 /proc/$$/stat)
+if kill -0 "$job" 2>/dev/null; then cat "$log"; printf '\n\037lh-bg %s %s\n' "$group" "$log"; exit 0; fi
+wait "$job"; s=$?
+cat "$log"; rm -f "$log"
+printf '\n\037lh-bg %s -\n' "$group"
+exit "$s""#;
+
 /// Single-quoted for bash.
 pub fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -96,6 +125,9 @@ pub struct Sandbox {
     pub outputs: Option<PathBuf>,
     docker_outputs: Option<DockerOutputs>,
     pub context_file: Option<PathBuf>,
+    /// Process groups of the commands run, and logs of those backgrounded.
+    jobs: Vec<u32>,
+    logs: Vec<String>,
 }
 
 struct DockerOutputs {
@@ -389,7 +421,53 @@ impl Sandbox {
             outputs: None,
             docker_outputs: None,
             context_file: None,
+            jobs: Vec::new(),
+            logs: Vec::new(),
         })
+    }
+
+    /// `command` through `BACKGROUND`: its output without the marker, and
+    /// `(group, log)` when it still runs after `after` seconds.
+    pub fn exec_background(
+        &mut self,
+        command: &str,
+        after: u64,
+        max: u64,
+        cap_kib: usize,
+    ) -> std::io::Result<(bash::Output, Option<(u32, String)>)> {
+        let line = format!(
+            "bash -c {} lh {} {after} {max} {cap_kib}",
+            quote(BACKGROUND),
+            quote(command)
+        );
+        let mut out = self.exec(&line, Duration::from_secs(after + 5))?;
+        let Some(at) = out.text.rfind("\n\x1flh-bg ") else {
+            return Ok((out, None));
+        };
+        let marker = out.text.split_off(at);
+        let (group, log) = marker[8..].trim_end().split_once(' ').unwrap_or(("0", "-"));
+        let group = group.parse().ok().filter(|&g: &u32| g > 1);
+        self.jobs.extend(group);
+        let log = (log != "-").then(|| log.to_string());
+        self.logs.extend(log.clone());
+        Ok((out, group.zip(log)))
+    }
+
+    /// Kill the process groups left running (the Stop, end of task);
+    /// `remove_logs` also deletes the background logs.
+    pub fn end_background(&mut self, remove_logs: bool) {
+        let mut script: String = self.jobs.drain(..).map(|g| format!(" -{g}")).collect();
+        if !script.is_empty() {
+            script = format!("kill -KILL --{script} 2>/dev/null;");
+        }
+        if remove_logs {
+            for log in self.logs.drain(..) {
+                script.push_str(&format!(" rm -f -- {};", quote(&log)));
+            }
+        }
+        if !script.is_empty() {
+            let _ = self.exec(&format!("{script} true"), Duration::from_secs(10));
+        }
     }
 
     pub fn keep_docker_output(&mut self, text: String) -> Option<PathBuf> {
@@ -563,6 +641,9 @@ exit "$status""#;
             .as_ref()
             .is_none_or(|s| !matches!(s.child.lock().unwrap().try_wait(), Ok(None)) || exposed(s))
         {
+            // Background jobs died with the previous session, if any.
+            self.jobs.clear();
+            self.logs.clear();
             self.session = Some(self.spawn()?);
         }
         let s = self.session.as_mut().expect("session");
@@ -643,6 +724,10 @@ exit "$status""#;
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
+        // A bwrap session takes its processes and its /tmp with it.
+        if self.backend != Backend::Bwrap {
+            self.end_background(true);
+        }
         if let (Backend::Docker(spec), Some(outputs)) = (&self.backend, self.docker_outputs.take())
         {
             outputs.clean(spec, &self.env);
@@ -738,5 +823,81 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         assert!(!still_socket(&path));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn host() -> Sandbox {
+        let tmp = std::env::temp_dir();
+        Sandbox::new(
+            Backend::None,
+            &tmp,
+            &tmp,
+            &tmp.join("none.sock"),
+            "c",
+            vec![],
+        )
+        .unwrap()
+    }
+
+    fn alive(group: u32) -> bool {
+        Command::new("kill")
+            .args(["-0", "--", &format!("-{group}")])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    #[test]
+    fn a_command_over_in_time_returns_as_without_background() {
+        let mut sb = host();
+        let cmd = "printf 'out\\n'; echo err >&2; exit 3";
+        let (out, job) = sb.exec_background(cmd, 5, 10, 1024).unwrap();
+        assert_eq!(
+            (out.text.as_str(), out.exit_code, job),
+            ("out\nerr\n", Some(3), None)
+        );
+        assert!(sb.logs.is_empty());
+    }
+
+    #[test]
+    fn background_jobs_die_at_the_stop_and_their_logs_at_the_end_of_the_task() {
+        let mut sb = host();
+        let (_, job) = sb.exec_background("sleep 300", 1, 600, 1024).unwrap();
+        let (group, log) = job.unwrap();
+        // A process left by a command over in time is tracked too.
+        let (out, job) = sb
+            .exec_background("sleep 300 & echo hi", 5, 600, 1024)
+            .unwrap();
+        assert_eq!((out.text.as_str(), job), ("hi\n", None));
+        let left = sb.jobs[1];
+        assert!(alive(group) && alive(left));
+        sb.end_background(false);
+        assert!(!alive(group) && !alive(left) && Path::new(&log).exists());
+        drop(sb);
+        assert!(!Path::new(&log).exists());
+    }
+
+    #[test]
+    fn a_background_job_is_killed_at_max_timeout_and_its_log_says_so() {
+        let mut sb = host();
+        let (out, job) = sb.exec_background("echo go; sleep 30", 1, 2, 1024).unwrap();
+        let (group, log) = job.unwrap();
+        assert_eq!(out.text, "go\n");
+        std::thread::sleep(Duration::from_millis(2500));
+        assert!(!alive(group));
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            text.ends_with("[killed after 2s: --max-timeout reached]\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_log_is_cut_at_its_quota() {
+        let mut sb = host();
+        let cmd = "head -c 5000 /dev/zero | tr '\\0' x; echo; echo after";
+        let (out, _) = sb.exec_background(cmd, 5, 10, 1).unwrap();
+        let expected = format!("{}[log cut at 1024 bytes]\n", "x".repeat(1024));
+        assert_eq!(out.text, expected);
     }
 }

@@ -20,8 +20,13 @@ assert spec is not None and spec.loader is not None
 pricing = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pricing)
 
-TRANSPORT = {"lean": "claude-code-oauth", "native": "claude-code-oauth", "lean-api": "anthropic-messages"}
-LABEL = {"lean": "leanharness", "native": "claude -p", "lean-api": "leanharness API"}
+TRANSPORT = {"lean": "claude-code-oauth", "lean-nomedia": "claude-code-oauth", "lean-nobg": "claude-code-oauth",
+             "native": "claude-code-oauth", "lean-api": "anthropic-messages"}
+LABEL = {"lean": "leanharness", "lean-nomedia": "leanharness sans view_media",
+         "lean-nobg": "leanharness sans arrière-plan", "native": "claude -p", "lean-api": "leanharness API"}
+# PRD 07 ablations: the lean arm with one feature off (bash alone; a command killed at its delay).
+ABLATIONS = {"lean-nomedia": ["--no-view-media"], "lean-nobg": ["--no-background"]}
+LEAN_OAUTH = ("lean", *ABLATIONS)
 FACTORS = {"meter": "--meter", "context": "--editable-context", "cache": "--cache-history", "prompt": "--no-python-rule"}
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
 RATE = re.compile(r"rate.?limit|usage limit|quota|overloaded|\b429\b", re.I)
@@ -379,7 +384,7 @@ def campaign_arms(a):
         if not os.environ.get("ANTHROPIC_API_KEY"):
             raise SystemExit("Configurer ANTHROPIC_API_KEY pour les bras API")
     axes = [axis for axis in FACTORS if axis in axes]
-    arms = {arm: [] for arm in TRANSPORT if arm in selected}
+    arms = {arm: ABLATIONS.get(arm, []) for arm in TRANSPORT if arm in selected}
     for size in range(1, len(axes) + 1):
         for subset in itertools.combinations(axes, size):
             arms["lean-api+" + "+".join(subset)] = [FACTORS[axis] for axis in subset]
@@ -414,12 +419,13 @@ def run_campaign(a, out, scratch):
             for task in tasks}
     files = {str(f.relative_to(TASKS)): digest(f) for task in tasks
              for f in sorted((Path(TASKS) / task).rglob("*")) if f.is_file() and "__pycache__" not in f.parts}
+    files["../pngdraw.py"] = digest(os.path.join(HERE, "pngdraw.py"))  # draws the PNGs of the image tasks
     contract = {k: getattr(a, k) for k in ("model", "effort", "cache_ttl", "max_turns", "timeout", "offset")}
     contract.update(tasks=tasks, arms=arms, arm_order=list(arms), fixtures=files, runner=digest(__file__),
                     pricing=digest(PRICING_PATH), capability_gaps=gaps)
-    if "lean" in arms or "native" in arms:
+    if any(arm in arms for arm in LEAN_OAUTH + ("native",)):
         contract["claude"] = digest(a.claude)
-    if "lean" in arms or "lean-api" in arms:
+    if any(arm in arms for arm in LEAN_OAUTH + ("lean-api",)):
         contract["lean"] = digest(a.lean)
     if "lean-api" in arms:
         contract["api_base"] = a.api_base
@@ -482,10 +488,10 @@ def run_campaign(a, out, scratch):
                 m = parse_lean(so, journal)
                 if not os.path.isfile(journal):
                     m["invalid"] = "journal leanharness absent"
-            elif arm == "lean" and len(turns) > 1:
+            elif arm in LEAN_OAUTH and len(turns) > 1:
                 def lean_cmd(text, journal, extra):
                     c = [a.lean, "run", "--task", text, "--workdir", work, "--model", a.model, "--max-turns", str(t_turns),
-                         "--journal", journal, "--sandbox", "bwrap"] + extra
+                         "--journal", journal, "--sandbox", "bwrap"] + arms[arm] + extra
                     return c + (["--cache-ttl", a.cache_ttl] if a.cache_ttl else []) + (["--effort", a.effort] if a.effort else [])
                 rc, wall, to, info, journals = play_lean(lean_cmd, turns, actions, work, env, t_timeout, rd,
                                                          os.path.join(os.path.dirname(work), "stop"))
@@ -493,12 +499,12 @@ def run_campaign(a, out, scratch):
                 m.update(info)
                 if info["stops_fired"] < info["stops_planned"]:
                     m["invalid"] = "stop never fired"
-            elif arm == "lean":
+            elif arm in LEAN_OAUTH:
                 journal = os.path.join(rd, "journal.jsonl")
                 if os.path.exists(journal):
                     os.remove(journal)
                 cmd = [a.lean, "run", "--task", prompt, "--workdir", work, "--model", a.model, "--max-turns", str(t_turns),
-                       "--journal", journal, "--sandbox", "bwrap"]
+                       "--journal", journal, "--sandbox", "bwrap"] + arms[arm]
                 if a.cache_ttl:
                     cmd += ["--cache-ttl", a.cache_ttl]
                 if a.effort:  # leanharness gives claude an allowlisted env: the variable never reaches it
@@ -574,10 +580,105 @@ def total(rows, field):
     return sum(values) if values and all(value is not None for value in values) else None
 
 
+def split_commands(script):
+    """The commands of a bash script, cut on `&&`, `||`, `;`, `|` and newlines; quoted strings, comments, `$((...))`
+    and heredoc bodies stay whole. A count of commands per call, not a parser: `$(a; b)` counts two."""
+    parts, cur, heredocs, i, n = [], [], [], 0, len(script)
+
+    def cut():
+        text = "".join(cur).strip()
+        if text:
+            parts.append(text)
+        cur.clear()
+
+    while i < n:
+        c = script[i]
+        if c == "\\":
+            if script[i + 1:i + 2] != "\n":  # a backslash-newline joins two lines
+                cur.append(script[i:i + 2])
+            i += 2
+        elif c == "'":
+            end = script.find("'", i + 1)
+            end = n if end < 0 else end + 1
+            cur.append(script[i:end]); i = end
+        elif c == '"':
+            end = i + 1
+            while end < n and script[end] != '"':
+                end += 2 if script[end] == "\\" else 1
+            cur.append(script[i:end + 1]); i = end + 1
+        elif script.startswith("$((", i):
+            end = script.find("))", i)
+            end = n if end < 0 else end + 2
+            cur.append(script[i:end]); i = end
+        elif c == "#" and (i == 0 or script[i - 1] in " \t\n;&|("):
+            end = script.find("\n", i)
+            i = n if end < 0 else end
+        elif script.startswith("<<", i) and not script.startswith("<<<", i):
+            m = re.compile(r"<<(-?)[ \t]*(?:'([^']*)'|\"([^\"]*)\"|([^\s;&|<>()]+))").match(script, i)
+            if not m:
+                cur.append("<<"); i += 2
+                continue
+            word = m.group(2) if m.group(2) is not None else m.group(3) if m.group(3) is not None else m.group(4)
+            heredocs.append((word.replace("\\", ""), m.group(1) == "-"))
+            cur.append(m.group(0)); i = m.end()
+        elif script.startswith(("&&", "||"), i):
+            cut(); i += 2
+        elif c in ";|\n":
+            cut(); i += 2 if script.startswith("|&", i) else 1
+            if c == "\n":
+                for word, tabs in heredocs:  # skip each body up to its delimiter line
+                    while i < n:
+                        end = script.find("\n", i)
+                        end = n if end < 0 else end
+                        line = script[i:end]
+                        i = end + 1
+                        if (line.lstrip("\t") if tabs else line) == word:
+                            break
+                heredocs.clear()
+        else:
+            cur.append(c); i += 1
+    cut()
+    return parts
+
+
+def trace_metrics(out, row):
+    """What the saved traces of an attempt say: bash calls and the commands they hold, and the prefix sent at turn 0
+    (`system_bytes` + `tools_bytes` of the first `start` line; None on traces that lack them, as the native arm's)."""
+    rd = Path(out, row.get("attempt_dir") or Path("runs", row["task"], row["arm"]))
+    commands, prefix = [], None
+    for journal in sorted(rd.glob("journal*.jsonl"), key=lambda p: (p.name != "journal.jsonl", p.name)):  # play order
+        for d in pricing.read_jsonl(journal):
+            if d.get("role") == "start" and prefix is None:
+                sizes = d.get("system_bytes"), d.get("tools_bytes")
+                prefix = sum(sizes) if None not in sizes else None
+            if d.get("role") == "tool" and d.get("tool", "bash") == "bash" and isinstance(d.get("command"), str):
+                commands.append(d["command"])
+    stream, seen = rd / "stream.jsonl", set()
+    for e in pricing.read_jsonl(stream) if stream.is_file() else []:
+        for b in ((e.get("message") or {}).get("content") or []) if e.get("type") == "assistant" else []:
+            if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "Bash" \
+                    and b.get("id") not in seen and isinstance((b.get("input") or {}).get("command"), str):
+                seen.add(b.get("id")); commands.append(b["input"]["command"])
+    return {"bash_calls": len(commands), "bash_commands": sum(len(split_commands(c)) for c in commands),
+            "prefix_bytes": prefix}
+
+
+def arm_metrics(measured, delivered):
+    """Per arm: tokens per delivered task (all attempts' tokens), cache read share, commands per bash call, prefix."""
+    tokens = [sum(r.get(k) or 0 for k in TOKEN_FIELDS) for r in measured if any(r.get(k) is not None for k in TOKEN_FIELDS)]
+    read, write = total(measured, "cache_read_tokens"), total(measured, "cache_write_tokens")
+    calls, commands = sum(r["bash_calls"] for r in measured), sum(r["bash_commands"] for r in measured)
+    prefixes = sorted({r["prefix_bytes"] for r in measured if r["prefix_bytes"] is not None})
+    return {"tokens_per_pass": sum(tokens) / delivered if tokens and delivered else None,
+            "cache_read_share": read / (read + write) if read is not None and write is not None and read + write else None,
+            "commands_per_call": commands / calls if calls else None,
+            "prefix": "-" if not prefixes else str(prefixes[0]) if len(prefixes) == 1 else "%d à %d" % (prefixes[0], prefixes[-1])}
+
+
 def do_report(a):
     out = Path(a.out).resolve()
     data, contract = out / "results.jsonl", out / "campaign.json"
-    attempts = pricing.read_jsonl(data) if data.is_file() else []
+    attempts = [dict(r, **trace_metrics(out, r)) for r in (pricing.read_jsonl(data) if data.is_file() else [])]
     manifest = json.loads(contract.read_text()) if contract.is_file() else {}
     names = list(manifest.get("arm_order") or dict.fromkeys(r["arm"] for r in attempts))
     labels = {arm: LABEL[arm.split("+")[0]] + arm.removeprefix(arm.split("+")[0]) for arm in names}
@@ -626,6 +727,17 @@ def do_report(a):
                 labels[arm], len(measured), sum(bool(r.get("invalid")) for r in measured), len(judged), delivered,
                 f(cost, 4), f(total(measured, "cost_usd"), 4),
                 f(cost / delivered if cost is not None and delivered else None, 4)))
+        L += ["", "Jetons par tâche livrée : les quatre catégories, toutes tentatives comprises. Part de cache lu : "
+              "lu / (lu + écrit). Commandes par appel bash : découpe sur `&&`, `||`, `;`, `|` et fin de ligne, hors "
+              "chaînes, commentaires et heredocs. Préfixe : prompt système et définitions d'outils du tour 0, en octets.", "",
+              "| bras | jetons / livraison | part de cache lu | appels bash | commandes / appel | préfixe octets |",
+              "|---|---|---|---|---|---|"]
+        for arm in group:
+            measured = [r for r in attempts if r["arm"] == arm]
+            m = arm_metrics(measured, sum(r["pass"] for (task, ar), r in valid.items() if ar == arm))
+            L.append("| %s | %s | %s | %d | %s | %s |" % (
+                labels[arm], f(m["tokens_per_pass"]), f(m["cache_read_share"], 3), sum(r["bash_calls"] for r in measured),
+                f(m["commands_per_call"], 2), m["prefix"]))
         if len(group) < 2:
             continue
         baseline = group[0]
@@ -723,7 +835,7 @@ if __name__ == "__main__":
     ap.add_argument("--status-log")
     ap.add_argument("--effort", help="low|medium|high|...: CLAUDE_CODE_EFFORT_LEVEL for both arms")
     ap.add_argument("--cache-ttl", choices=["5m", "1h"], help="same prompt-cache TTL for both arms (default: each arm's own)")
-    ap.add_argument("--arms", default="lean,native", help="lean,native,lean-api")
+    ap.add_argument("--arms", default="lean,native", help="lean,lean-nomedia,lean-nobg,native,lean-api")
     ap.add_argument("--api-base", default="https://api.anthropic.com", help="endpoint commun des bras Anthropic Messages")
     ap.add_argument("--factorial", metavar="AXES", help="axes à croiser sur lean-api : meter,context,cache,prompt")
     ap.add_argument("--offset", type=int, default=0, help="shift the alternation of the arm order (1 for a second pass)")

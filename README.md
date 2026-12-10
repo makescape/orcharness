@@ -24,15 +24,18 @@ Options : `--backend claude|api` (voir plus bas), `--task-file` (la consigne lue
 `--max-tool-calls` (commandes bash exécutées au plus ; la suivante n'est pas exécutée et l'exécution s'arrête, code 3), `--model` (défaut `claude-opus-5-5`), `--max-tokens`, `--temperature` (api seulement), `--no-cache`,
 `--cache-ttl 5m|1h` (durée du cache de prompt, défaut `5m`, écrite dans la ligne `start` du journal),
 `--effort <niveau>` (claude seulement, transmis à `claude --effort`, refusé avec `--backend api`),
-`--max-output-bytes` (sortie bash gardée, tête + queue), `--timeout` / `--max-timeout` (secondes),
+`--max-output-bytes` (sortie bash gardée, tête + queue), `--timeout` (`async_after` par défaut, en secondes, défaut 120),
+`--max-timeout` (durée de vie d'une commande en arrière-plan, et plafond de `async_after` avec `--no-background`, défaut 600),
+`--no-background` (ablation : une commande est tuée à `async_after` au lieu de passer en arrière-plan),
+`--no-keep-outputs` (pas de copie complète des sorties coupées), `--no-view-media` (ablation : le modèle ne voit que `bash`),
 `--skills-dir` (défaut `<workdir>/skills`), `--base-url` (api seulement, défaut `$ANTHROPIC_BASE_URL`),
 `--sandbox bwrap|none|docker:<conteneur>`, `--secret NOM=hôte1,hôte2`, `--allow-host hôte1,hôte2` (voir plus bas).
 Session (claude seulement, PRD 05, 03/12/2026) : `--session-id <uuid>` (session que Claude Code garde, au lieu de
 `--no-session-persistence`), `--resume <uuid>` (la reprend dans un nouveau processus ; exclut `--session-id`),
 `--stop-file <chemin>` (le Stop : quand le fichier apparaît, la commande bash en cours est arrêtée avec bwrap
 ou Docker, le tour
-interrompu, une ligne `stop` avec son délai journalisée et le fichier supprimé ; avec lui, une ligne `tool_start`
-précède chaque appel bash), `--then <texte>` (second message dans le même processus, après le premier tour).
+interrompu, les commandes en arrière-plan tuées, une ligne `stop` avec son délai journalisée et le fichier supprimé ;
+avec lui, une ligne `tool_start` (commande et `description`) précède chaque appel bash), `--then <texte>` (second message dans le même processus, après le premier tour).
 La transcription est celle de Claude Code (`~/.claude/projects/`) : leanharness ne garde aucune mémoire.
 Bascule sur refus (claude seulement, PRD 05, décision du 03/12/2026) : `--refusal-fallback` (inactif par défaut)
 laisse Claude Code reprendre une réponse refusée sur un autre modèle, gardé pour la session : la variable
@@ -53,8 +56,9 @@ commentaire de `shopkit/report.py` demande le prompt système, classé `reasonin
 Champs d'analyse du journal (ajoutés sans rien renommer) : chaque ligne porte `ts_ms` (heure Unix UTC en
 millisecondes) ; une ligne `assistant` porte `duration_ms` (délai jusqu'à la première trame de la requête) et
 `wall_ms` (durée réelle jusqu'à sa dernière trame d'usage ; égaux avec le backend api) ; une ligne `tool` porte
-`timeout_asked` (valeur demandée par le modèle, `null` sans argument), `timeout_s` (délai appliqué) et
-`output_bytes` ; la ligne `result` reprend `safety_stops` et `terminal_reason` du `result` de Claude Code
+`description` (phrase du modèle), `async_after_asked` (valeur demandée par le modèle, `null` sans argument),
+`async_after` (délai appliqué) et `output_bytes`, plus `backgrounded: true`, `pid` et `log` (chemin vu du sandbox)
+pour une commande passée en arrière-plan ; la ligne `result` reprend `safety_stops` et `terminal_reason` du `result` de Claude Code
 (`null` s'il ne les donne pas : la ligne `refusal` ne peut pas porter ce compte, connu à la fin seulement).
 La trace détaillée des requêtes ou des résultats d'outil est facultative.
 `cargo run -- run` sans argument affiche l'aide complète.
@@ -65,8 +69,8 @@ La trace détaillée des requêtes ou des résultats d'outil est facultative.
   la part du prompt relue depuis le cache, les quatre compteurs cumulés et le temps écoulé. L'estimation en dollars applique le tarif fixe du
   benchmark aux requêtes observées. Un modèle sans tarif donne un coût inconnu. Le champ `summary.meter`
   donne aussi la fenêtre de contexte et le coût du dernier résultat Claude Code quand ces données sont disponibles.
-- `--keep-outputs` conserve une copie masquée des sorties tronquées dans le dossier temporaire de l'exécution,
-  jusqu'à 64 Mio au total. Le résultat donne le chemin de la copie si elle est accessible. Bash peut la lire
+- Par défaut (PRD 07), une copie masquée des sorties tronquées est gardée dans le dossier temporaire de l'exécution,
+  jusqu'à 64 Mio au total ; `--no-keep-outputs` la supprime. Le résultat donne le chemin de la copie si elle est accessible. Bash peut la lire
   sous `/run/lh/outputs` en bwrap (lecture seule) et la modifier en Docker ou sous `--backend api --sandbox none`.
   La capture conserve jusqu'à 2 Mio d'octets bruts (tête et queue). La copie indique les octets perdus
   et signale une capture interrompue. Dans Docker, les octets masqués transitent par stdin vers un dossier
@@ -141,6 +145,7 @@ Codex n'est pas implémenté (PRD 06 si le banc le justifie).
 
 `--sandbox docker:[<utilisateur>@]<conteneur>` (banc) : chaque commande devient
 `docker exec -i -e LEANHARNESS_EXEC=1 [-u <utilisateur>] -w <workdir> <conteneur> timeout -s KILL <s> bash -c <commande>` ;
+une commande du modèle y passe par l'enveloppe d'arrière-plan décrite plus bas (son log est dans le conteneur) ;
 `--workdir` est un chemin du conteneur, tout comme `--skills-dir` (un chemin relatif part du workdir du conteneur),
 et `AGENTS.md` et l'index des skills y sont lus par le même exécuteur.
 Le conteneur ne reçoit que les commandes et le marqueur `LEANHARNESS_EXEC=1` (qui permet au banc de retrouver et
@@ -161,12 +166,28 @@ Le contrôle porte sur `$HOME` et sur le répertoire du compte (`getent passwd <
   hôte, hors du sandbox : seulement s'ils sont des fichiers ordinaires qui restent sous le workdir (ou sous le
   dossier des skills) une fois les liens symboliques résolus ; un `AGENTS.md` lié à un fichier de l'hôte est ignoré.
 - Cache de prompt : points de cache sur le bloc système (outil + système) et sur le dernier message.
+- Outil `bash` (PRD 07) : `command` et `description` (une phrase courte, journalisée, jamais passée au shell)
+  sont obligatoires ; un appel sans l'un d'eux est refusé. `async_after` (secondes, défaut `--timeout`, borné
+  entre 1 et `--timeout` : le modèle peut demander moins, pas plus ; entre 1 et `--max-timeout` avec
+  `--no-background`) remplace `timeout`.
 - Exécution : `bash -c` dans le workdir, environnement vidé sauf `PATH HOME USER LANG LC_ALL TERM TMPDIR`,
-  groupe de processus tué au timeout, sortie bornée pendant l'exécution. Une commande coupée par son délai
-  le dit au modèle après la sortie tronquée, avec le maximum qu'il peut demander
-  (``[timed out after 120s: rerun with a larger `timeout`, up to 600s]``, défauts de `--timeout` et
-  `--max-timeout`, que le schéma de l'outil annonce aussi). Les processus lancés en arrière-plan
-  survivent à l'appel (un serveur reste disponible pour la suite de la tâche).
+  sortie bornée pendant l'exécution. Une enveloppe shell, dans le sandbox, lance la commande dans son propre
+  groupe de processus, sortie dans un log sous `$TMPDIR/lh-bg-<uid>/` :
+  - finie avant `async_after` : son log est rendu puis effacé, le résultat est celui d'une commande directe
+    (sortie, code de sortie) ;
+  - encore active : elle continue en arrière-plan et l'appel rend la sortie reçue jusque-là, puis
+    ``[still running after 120s, in the background: pid <pid>, log <log>. Read it with `tail <log>`, stop it with `kill -- -<pid>`]`` ;
+    à sa fin, le log se termine par `[exit code: <n>]` ;
+  - son groupe est tué `--max-timeout` secondes après le lancement, et son log finit alors par
+    `[killed after 600s: --max-timeout reached]` ;
+  - un log est borné à la moitié du quota restant de l'exécution (64 Mio, partagé avec les copies de sortie),
+    réservée si la commande passe en arrière-plan : au-delà, les écritures échouent et le log finit par
+    `[log cut at <n> bytes]`. Une sortie directe plus longue que cette borne est coupée de même ;
+  - les groupes laissés par une commande (arrière-plan, ou `serveur &` d'une commande finie) sont tués à la fin
+    de la tâche et au Stop, et leurs logs effacés à la fin de la tâche (`none` et Docker par un `kill` dans le
+    sandbox ; bwrap avec la session).
+  Avec `--no-background`, le groupe de processus est tué au délai et le modèle le lit après la sortie tronquée,
+  avec le maximum qu'il peut demander (``[timed out after 120s: rerun with a larger `async_after`, up to 600s]``).
 - Sandbox (PRD 02, `--sandbox bwrap`, défaut) : une session bubblewrap par exécution, avec de nouveaux
   namespaces user, mount, pid, net, ipc et uts. La racine est un tmpfs vide : seuls `/usr /bin /sbin /lib*
   /etc /opt` viennent de l'hôte, en lecture seule (pas de `/home`, `/srv`, `/var` ni `/mnt`). Les sockets Unix de
@@ -183,7 +204,7 @@ Le contrôle porte sur `$HOME` et sur le répertoire du compte (`getent passwd <
   une à une et relaie le port `127.0.0.1` du sandbox vers le socket Unix du proxy (`http_proxy`, `https_proxy`,
   avec un identifiant aléatoire par exécution que le proxy exige). Aucune autre sortie réseau. `bwrap` doit être
   installé et les user namespaces autorisés : le harness le vérifie avant le premier appel à l'API et s'arrête
-  sinon (code 1). Si une commande ne reçoit pas de réponse dans son timeout plus 30 s, la session est tuée et la
+  sinon (code 1). Si une commande ne reçoit pas de réponse dans son `async_after` plus 35 s (30 s avec `--no-background`), la session est tuée et la
   suivante en démarre une nouvelle (les processus en arrière-plan sont perdus). `--sandbox none` exécute bash sur l'hôte, avec le même proxy et les mêmes jetons, mais **sans
   isolation** (pour un harness déjà dans le conteneur de la tâche) : bash tourne sous le même utilisateur et peut
   lire l'environnement du processus qui a lancé le harness, il ne faut donc pas y exporter de secret.
@@ -224,8 +245,8 @@ Le contrôle porte sur `$HOME` et sur le répertoire du compte (`getent passwd <
   de fin vide consomme un tour et compte ses tokens. La même requête peut être renvoyée sans réexécuter
   d'outil, jusqu'à trois réponses vides consécutives (`empty_response`).
   Puis
-  une ligne `tool` par commande (commande, code de sortie, timeout, durée ; `is_error` vrai si timeout ou code
-  différent de 0), une ligne `proxy` par décision du proxy (méthode, hôte, port, `allowed` ou `denied`, motif, noms
+  une ligne `tool` par commande (commande, `description`, code de sortie, `async_after`, durée ; `is_error` vrai si délai
+  dépassé ou code différent de 0 ; une commande passée en arrière-plan n'est pas une erreur), une ligne `proxy` par décision du proxy (méthode, hôte, port, `allowed` ou `denied`, motif, noms
   des secrets substitués ; jamais le chemin ni une valeur), écrite et vidée dans le fichier avant l'envoi de la
   requête (si cette écriture échoue, la requête n'est pas transmise : 503), puis une seconde
   ligne `withheld` ou `failed` si la réponse est refusée ou en erreur (absente si l'exécution s'est terminée
@@ -244,28 +265,15 @@ cargo clippy --all-targets --features api -- -D warnings && cargo test --feature
 Les tests n'appellent jamais de vrai modèle : le backend `claude` est testé contre `tests/fake_claude.py`, un faux
 `claude -p` qui rejoue du stream-json (`tests/claude.rs`), le backend `api` contre un serveur HTTP local qui imite
 l'API (`tests/e2e.rs`, avec `--features api`). Les tests exigent `bwrap` et les user namespaces, comme le mode par
-défaut. Budget du cœur (AGENTS.md, par responsabilité : boucle, outil bash, skills, journal) : lignes non vides
-et hors commentaires, sans les modules `#[cfg(test)]`, de `src/main.rs`, `src/agent.rs`, `src/bash.rs`,
-`src/context.rs`, plus la boucle et le journal du backend par défaut dans `src/claude.rs` (de `fn log(` jusqu'aux
-tests ; le reste du fichier est le protocole de Claude Code). Hors budget : `src/api.rs`, `src/sandbox.rs`,
-`src/proxy.rs` et le protocole. Ce comptage historique donnait 1 709 lignes avant les expériences FreeHand
-et 1 972 avec elles. Il dépasse la cible indicative de 1 500 lignes et exclut le module expérimental de mesure.
+défaut. Budget du cœur (AGENTS.md, décision 1 du PRD 07) : la boucle, l'outil bash et le chargement du contexte,
+soit `src/agent.rs`, `src/bash.rs` et `src/context.rs`, tests compris, au plus 1 500 lignes. Hors budget :
+`src/main.rs` (options), `src/sandbox.rs`, `src/proxy.rs`, `src/claude.rs`, `src/api.rs` et `src/media.rs`.
 
 ```sh
-python3 -I -c '
-import sys
-total = 0
-for f in sys.argv[1:]:
-    on = not f.endswith("claude.rs")
-    for l in open(f):
-        on = on or l.startswith("fn log(")
-        if l.startswith("#[cfg(test)]"):
-            break
-        total += on and bool(l.strip()) and not l.strip().startswith("//")
-print(total)' src/main.rs src/agent.rs src/bash.rs src/context.rs src/claude.rs
+wc -l src/agent.rs src/bash.rs src/context.rs
 ```
 
 Banc de comparaison avec termorcharness sur Terminal-Bench (PRD 04, PRD 05) : [`bench/README.md`](bench/README.md).
 
-Les PRD sont dans `docs/prd/`, chacun se termine par un prompt prêt à coller dans `/speckit.specify`.
+Les PRD sont dans `docs/prd/`.
 Ordre : 00 → 01 → 02 → 04 (benchmark) → 05 (backend par abonnement) ; 03 (déclencheurs) est optionnel pour la comparaison.

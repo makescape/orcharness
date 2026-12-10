@@ -61,8 +61,8 @@ puis `ref.sh` puis `verify.sh` doit afficher `PASS`.
 Trois tâches longues (plusieurs fichiers, exploration, nombreux allers-retours avec les tests). Le dépôt de
 départ est dans `repo/`, la solution de référence dans `ref/`, les tests cachés dans `hidden/` (jamais copiés
 dans le workdir) ; `verify.sh` lance les tests sur une copie privée du workdir et ne le modifie pas.
-`meta.json` donne le budget prévu (`timeout` 2400 s, `max_turns` 100) ; `run.py` ne le lit pas encore :
-passer `--timeout 2400 --max-turns 100` à la main.
+`meta.json` donne le budget prévu (`timeout` 2400 s, `max_turns` 100) ; `run.py` le lit pour chaque tâche
+(`bench/local/run.py`, boucle de `run_campaign`).
 
 - `t21-big-refactor` : migration du paquet `shopkit` (singleton `CONFIG` remplacé par `Settings` injecté,
   `get_item` renommé `find_item`, journal d'audit, export CSV), spécifiée par la section 2.0 de son README.
@@ -80,11 +80,11 @@ depuis une copie de travail ; `compare_tc.py` met en regard leurs résultats (`c
 (leanharness avant/après, `claude -p` natif). Les coûts des deux harnais ne sont comparables qu'à cache de prompt
 comparable : leur bras natif a un préfixe de prompt différent du nôtre (instructions ajoutées, réglages) et son coût dépend de l'état du cache au moment du run (premier run à froid).
 
-## Lot t10–t23 (cas termorcharness + trois grosses tâches)
+## Lot t10 à t23 (cas termorcharness + trois grosses tâches)
 
 `compare_big.py` agrège deux répétitions de `run.py` (bras leanharness et `claude -p`) et une campagne
 termorcharness sdk-only (`campaign.json`). Les cas ladder et le workload code-mode sont dans `bench/tc/`
-(voir `PROVENANCE.md`). t21–t23 sont des tâches maison plus longues (`meta.json` : 2400 s, 100 tours).
+(voir `PROVENANCE.md`). t21 à t23 sont des tâches maison plus longues (`meta.json` : 2400 s, 100 tours).
 
 ## Cas du pilote termorcharness (t24 à t28)
 
@@ -161,3 +161,66 @@ python3 bench/local/compare_pilot.py "$LH_TERMORCH_DIR/tools/bench/pilot/results
 
 Trois répétitions comme le pilote (Opus 5.5, effort `medium`) : 3 × (5 runs leanharness + 5 runs `claude -p`), soit
 30 runs payants, dont 12 à deux tours (plus un rejeu par run invalide).
+
+## Métriques de Schmid, ablations et tâches image et longues (PRD 07)
+
+### Métriques par bras
+
+Le rapport ajoute, pour chaque transport, un tableau par bras :
+
+- jetons par tâche livrée : entrée non cachée, sortie, cache lu et cache écrit de toutes les tentatives (invalides
+  comprises), divisés par le nombre de tâches réussies ;
+- part de cache lu : cache lu / (cache lu + cache écrit), sur toutes les tentatives ;
+- appels bash et commandes par appel : chaque commande d'un appel `bash` est découpée sur `&&`, `||`, `;`, `|` et
+  les fins de ligne (`split_commands` de `run.py`), sans couper les chaînes entre guillemets, les commentaires, les
+  `$((...))` ni le corps d'un heredoc. Les lignes `tool` du journal leanharness comptent si elles n'ont pas de clé
+  `tool` ou ont `tool: "bash"` (un appel `view_media` ne compte pas) ; pour `claude -p`, ce sont les blocs
+  `tool_use` de l'outil `Bash` du flux ;
+- préfixe en octets : `system_bytes + tools_bytes` de la première ligne `start` du journal, soit le prompt système et
+  les définitions d'outils envoyés au tour 0. Un tiret quand la ligne ne les porte pas (bras `claude -p`, anciens
+  runs) ; deux valeurs `min à max` si elles varient d'une tentative à l'autre.
+
+Ces métriques sont relues dans les traces de chaque tentative (`journal*.jsonl`, `stream.jsonl`) au moment du
+rapport : `run.py report --out DIR` les donne aussi pour un dossier de résultats antérieur.
+
+### Bras d'ablation
+
+- `lean-nomedia` : le bras `lean` avec `--no-view-media` (le modèle n'a que `bash`) ;
+- `lean-nobg` : le bras `lean` avec `--no-background` (une commande est tuée à son délai au lieu de passer en
+  arrière-plan).
+
+Ils passent par le même transport OAuth que `lean`, avec le même contrat de campagne, et jouent aussi les cas à deux
+tours. Exemple :
+
+```sh
+python3 bench/local/run.py run --out .work/prd07-media-1 --arms lean,lean-nomedia \
+  --tasks t29-media-chart,t30-media-screenshot --effort medium
+python3 bench/local/run.py run --out .work/prd07-long-1 --arms lean,lean-nobg \
+  --tasks t31-long-build,t32-long-server --effort medium
+```
+
+Le premier bras sélectionné sert de référence aux comparaisons appariées : mettre `lean` en tête.
+
+### Tâches image (t29, t30)
+
+`setup.sh` dessine les PNG avec `pngdraw.py` (bibliothèque standard seule : `zlib` et `struct`, police bitmap 5 x 7).
+Le texte n'existe qu'en pixels compressés : `strings` ou `grep` sur le fichier ne le trouvent pas. L'empreinte de
+`pngdraw.py` fait partie du contrat de campagne.
+
+- `t29-media-chart` : `chart.png`, histogramme des inscriptions mensuelles ; la réponse (mois de la barre la plus
+  haute et valeur imprimée au-dessus) n'est lisible que sur l'image ;
+- `t30-media-screenshot` : `mockup.png`, maquette approuvée d'une barre d'outils ; `toolbar.json` a une couleur et un
+  libellé qui ne lui correspondent pas, et rien dans les fichiers texte ne dit lesquels.
+
+### Tâches longues (t31, t32)
+
+Chacune exige une commande de plus de 120 s, le délai par défaut d'un appel `bash` :
+
+- `t31-long-build` : `./build.sh` dure environ 150 s et écrit `dist/app.bin`, qui contient des octets tirés au
+  moment du build ; la réponse est sa somme de contrôle. Le vérificateur contrôle aussi que le build a duré au moins
+  145 s (`dist/build.log`) ;
+- `t32-long-server` : `server.py` met environ 130 s à démarrer, puis répond sur un port local libre (affiché et
+  écrit dans `server.port`). Le vérificateur exige la bonne réponse et la requête dans `server.log`, le journal
+  d'accès du serveur. Le serveur s'arrête seul 15 min après son démarrage s'il a été oublié.
+
+`ref.sh` joue la vraie durée : `selfcheck.sh` prend donc environ cinq minutes de plus.

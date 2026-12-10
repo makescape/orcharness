@@ -1,19 +1,20 @@
 //! Default backend (PRD 05): the official `claude -p` CLI, which keeps the
 //! Claude login (OAuth) to itself; leanharness only drives it over stream-json.
 //! No native tool (`--tools ""`), no settings, plugins, hooks, skills nor
-//! slash commands of Claude Code. The model sees one tool, `bash`, served by
+//! slash commands of Claude Code. The model sees `bash` and, unless
+//! `--no-view-media`, `view_media`, served by
 //! leanharness as an MCP server of type `sdk` on the same stdio: Claude Code
 //! relays each MCP message as a `control_request` (`mcp_message`), and each
-//! `tools/call` runs through `Harness::bash` (sandbox, proxy, journal).
+//! `tools/call` runs through `Harness::bash` or `Harness::view_media`.
 //! Closed by default: the session stops unless `system/init` lists exactly
-//! `mcp__lean__bash`, and a success without that check is `tool_check`; any
+//! these tools, and a success without that check is `tool_check`; any
 //! other permission or control request is refused.
 //! A `claude` that cannot start, stays silent too long, or ends on a failure
 //! of its login, the API or the network ends the run as `claude_error`,
 //! journaled: the bench tells it from a failure of the model (`model_error`,
 //! an output limit for instance), which stays a judged trial.
 
-use crate::agent::{Backend, Harness};
+use crate::agent::{Backend, Config, Harness};
 use crate::{context, sandbox};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -27,6 +28,7 @@ use std::time::{Duration, Instant};
 pub const TOKEN_VAR: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 const SERVER: &str = "lean";
 const TOOL: &str = "mcp__lean__bash";
+const MEDIA_TOOL: &str = "mcp__lean__view_media";
 /// The only host variables `claude` gets (plus `DISABLE_AUTOUPDATER` and the
 /// settings below): an inherited `CLAUDE*` or `ANTHROPIC*` never reaches it.
 const ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "LANG", "TERM", "TMPDIR"];
@@ -54,6 +56,7 @@ pub fn args(
     max_turns: u32,
     effort: Option<&str>,
     session: Option<(&str, bool)>,
+    view_media: bool,
 ) -> Vec<String> {
     let mcp = json!({"mcpServers": {SERVER: {"type": "sdk", "name": SERVER}}});
     let mut args: Vec<String> = [
@@ -78,7 +81,7 @@ pub fn args(
     args.push(mcp.to_string());
     for a in [
         "--allowedTools",
-        TOOL,
+        &allowed(view_media).join(","),
         "--setting-sources=",
         "--safe-mode",
         "--no-chrome",
@@ -251,13 +254,53 @@ impl Drop for Session {
     }
 }
 
+/// The tools `system/init` must list, and the only ones allowed.
+fn allowed(view_media: bool) -> Vec<&'static str> {
+    if view_media {
+        vec![TOOL, MEDIA_TOOL]
+    } else {
+        vec![TOOL]
+    }
+}
+
+/// The definitions `tools/list` serves.
+fn mcp_tools(cfg: &Config) -> Value {
+    let mut tools = vec![json!({
+        "name": "bash",
+        "description": crate::agent::tool_description(cfg),
+        "inputSchema": crate::agent::input_schema(cfg),
+    })];
+    if cfg.view_media {
+        tools.push(json!({
+            "name": "view_media",
+            "description": crate::media::description(),
+            "inputSchema": crate::media::input_schema(),
+        }));
+    }
+    json!(tools)
+}
+
+/// `tools` lists exactly `expected`, in any order.
+fn same_tools(tools: &Value, expected: &[&str]) -> bool {
+    let mut listed: Vec<&str> = tools
+        .as_array()
+        .map_or(vec![], |t| t.iter().filter_map(Value::as_str).collect());
+    listed.sort_unstable();
+    let mut expected = expected.to_vec();
+    expected.sort_unstable();
+    tools.as_array().is_some_and(|t| t.len() == listed.len()) && listed == expected
+}
+
 fn tool_result(rpc_id: &Value, text: &str, is_error: bool) -> Value {
-    json!({"jsonrpc": "2.0", "id": rpc_id, "result": {
-        "content": [{"type": "text", "text": text}], "isError": is_error}})
+    tool_content(rpc_id, json!([{"type": "text", "text": text}]), is_error)
+}
+
+fn tool_content(rpc_id: &Value, content: Value, is_error: bool) -> Value {
+    json!({"jsonrpc": "2.0", "id": rpc_id, "result": {"content": content, "isError": is_error}})
 }
 
 /// JSON-RPC answer of the `lean` server to everything but `tools/call`.
-fn mcp_answer(h: &Harness, message: &Value) -> Value {
+fn mcp_answer(cfg: &Config, message: &Value) -> Value {
     let id = message.get("id").cloned();
     let method = message["method"].as_str().unwrap_or_default();
     let result = match method {
@@ -266,11 +309,7 @@ fn mcp_answer(h: &Harness, message: &Value) -> Value {
             "capabilities": {"tools": {}},
             "serverInfo": {"name": SERVER, "version": env!("CARGO_PKG_VERSION")},
         }),
-        "tools/list" => json!({"tools": [{
-            "name": "bash",
-            "description": crate::agent::tool_description(h.cfg),
-            "inputSchema": crate::agent::input_schema(h.cfg),
-        }]}),
+        "tools/list" => json!({"tools": mcp_tools(cfg)}),
         "ping" => json!({}),
         _ if id.is_none() => json!({}),
         _ => {
@@ -325,6 +364,7 @@ impl Claude {
             cfg.max_turns.saturating_sub(h.totals.turns),
             cfg.effort.as_deref(),
             session.map(|id| (id, cfg.resume)),
+            cfg.view_media,
         );
         cmd.args(args).env_clear();
         for key in ENV_ALLOWLIST {
@@ -633,6 +673,8 @@ impl Claude {
                     .and_then(|t| t.elapsed().ok())
                     .map_or(0, |d| d.as_millis());
                 let _ = std::fs::remove_file(file);
+                // Between two calls, jobs left in the background stop with the turn.
+                h.sandbox.end_background(false);
                 h.write(json!({"role": "stop", "turn": h.totals.turns, "lag_ms": lag as u64}))?;
                 interrupt(&mut s, &mut stop, &mut interrupted, "stopped");
             }
@@ -697,6 +739,7 @@ impl Claude {
                 }
                 "system" if msg["subtype"] == "init" => {
                     let tools = &msg["tools"];
+                    let system_bytes = std::fs::metadata(system_file).map_or(0, |m| m.len());
                     h.write(json!({
                         "role": "start",
                         "backend": "claude",
@@ -707,9 +750,12 @@ impl Claude {
                         "tools": tools,
                         "cache_ttl": h.cfg.cache_ttl,
                         "effort": h.cfg.effort,
+                        "system_bytes": system_bytes,
+                        "tools_bytes": mcp_tools(cfg).to_string().len(),
                     }))?;
-                    if *tools != json!([TOOL]) {
-                        let error = format!("system/init lists {tools}, expected [\"{TOOL}\"]");
+                    let expected = allowed(cfg.view_media);
+                    if !same_tools(tools, &expected) {
+                        let error = format!("system/init lists {tools}, expected {expected:?}");
                         h.write(json!({"role": "error", "error": error}))?;
                         stop = Some("tool_check".into());
                         break;
@@ -841,26 +887,69 @@ impl Claude {
                             if let Value::String(raw) = &input {
                                 input = serde_json::from_str(raw).unwrap_or(Value::Null);
                             }
-                            let unknown = format!("unknown tool {name}; only `bash` exists");
-                            let refuse = if req["server_name"] != SERVER || name != "bash" {
-                                Some(unknown.as_str())
-                            } else if !checked {
-                                Some("the session's tools are not checked yet")
-                            } else {
-                                None
-                            };
+                            let media = name == "view_media" && cfg.view_media;
+                            let unknown = format!(
+                                "unknown tool {name}; only {:?} exist",
+                                allowed(cfg.view_media)
+                            );
+                            let refuse =
+                                if req["server_name"] != SERVER || !(name == "bash" || media) {
+                                    Some(unknown.as_str())
+                                } else if !checked {
+                                    Some("the session's tools are not checked yet")
+                                } else {
+                                    None
+                                };
                             // Journaled before the command runs; the request stays
                             // open: later frames of its message journal it again.
                             if let Some(r) = current.as_mut() {
                                 log(h, r)?;
                             }
-                            match h.bash(&input, refuse)? {
-                                Some((mut text, is_error)) => {
-                                    h.append_meter(&mut text);
-                                    if h.cfg.trace {
-                                        h.write(json!({"role":"sdk_tool_result","turn":h.totals.turns,"id":rpc_id,"content":text,"is_error":is_error}))?;
+                            let answer = if media && refuse.is_none() {
+                                h.view_media(&input)?.map(|viewed| match viewed {
+                                    Ok(image) => (
+                                        json!([{"type": "image", "data": image.data,
+                                        "mimeType": image.media_type}]),
+                                        false,
+                                    ),
+                                    Err(e) => (
+                                        json!([{"type": "text", "text": format!("error: {e}")}]),
+                                        true,
+                                    ),
+                                })
+                            } else {
+                                h.bash(&input, refuse)?
+                                    .map(|(text, e)| (json!([{"type": "text", "text": text}]), e))
+                            };
+                            match answer {
+                                Some((mut content, is_error)) => {
+                                    let mut meter = String::new();
+                                    h.append_meter(&mut meter);
+                                    if !meter.is_empty() {
+                                        let blocks = content.as_array_mut().unwrap();
+                                        match blocks[0]["text"].as_str() {
+                                            Some(text) => {
+                                                blocks[0]["text"] = json!(text.to_owned() + &meter)
+                                            }
+                                            None => {
+                                                blocks.push(json!({"type": "text", "text": meter}))
+                                            }
+                                        }
                                     }
-                                    s.mcp_reply(&id, tool_result(&rpc_id, &text, is_error))
+                                    if h.cfg.trace {
+                                        // A text as is; an image's bytes never reach the journal.
+                                        let mut traced = content.clone();
+                                        for block in traced.as_array_mut().unwrap() {
+                                            block.as_object_mut().unwrap().remove("data");
+                                        }
+                                        if let [only] = &content.as_array().unwrap()[..]
+                                            && let Some(text) = only["text"].as_str()
+                                        {
+                                            traced = json!(text);
+                                        }
+                                        h.write(json!({"role":"sdk_tool_result","turn":h.totals.turns,"id":rpc_id,"content":traced,"is_error":is_error}))?;
+                                    }
+                                    s.mcp_reply(&id, tool_content(&rpc_id, content, is_error))
                                 }
                                 None => {
                                     let text = "error: not run, the tool-call limit is reached";
@@ -878,10 +967,15 @@ impl Claude {
                             progress = last_sent;
                         }
                         "mcp_message" if req["server_name"] == SERVER => {
-                            let reply = mcp_answer(h, &req["message"]);
+                            let reply = mcp_answer(cfg, &req["message"]);
                             s.mcp_reply(&id, reply);
                         }
-                        "can_use_tool" if req["tool_name"] == TOOL && checked && stop.is_none() => {
+                        "can_use_tool"
+                            if allowed(cfg.view_media)
+                                .contains(&req["tool_name"].as_str().unwrap_or_default())
+                                && checked
+                                && stop.is_none() =>
+                        {
                             s.respond(
                                 &id,
                                 json!({"behavior": "allow",
@@ -892,7 +986,7 @@ impl Claude {
                             s.respond(
                                 &id,
                                 json!({"behavior": "deny",
-                                "message": "Only bash is allowed in this harness.",
+                                "message": "Only the tools of the lean server are allowed in this harness.",
                                 "toolUseID": req["tool_use_id"]}),
                             );
                             h.write(json!({"role": "denied", "tool": req["tool_name"]}))?;
@@ -1012,15 +1106,15 @@ mod tests {
 
     #[test]
     fn flags_never_include_bare_and_keep_one_tool() {
-        let plain = args("m", Path::new("/s"), 1, None, None);
+        let plain = args("m", Path::new("/s"), 1, None, None, false);
         assert!(!plain.contains(&"--effort".to_string()));
         assert!(plain.contains(&"--no-session-persistence".to_string()));
-        let kept = args("m", Path::new("/s"), 1, None, Some(("id", false)));
+        let kept = args("m", Path::new("/s"), 1, None, Some(("id", false)), false);
         assert!(!kept.contains(&"--no-session-persistence".to_string()));
         assert!(kept.windows(2).any(|w| w == ["--session-id", "id"]));
-        let resumed = args("m", Path::new("/s"), 1, None, Some(("id", true)));
+        let resumed = args("m", Path::new("/s"), 1, None, Some(("id", true)), false);
         assert!(resumed.windows(2).any(|w| w == ["--resume", "id"]));
-        let a = args("m", Path::new("/run/sys.md"), 7, Some("low"), None);
+        let a = args("m", Path::new("/run/sys.md"), 7, Some("low"), None, false);
         assert!(!a.contains(&"--bare".to_string()));
         assert_eq!(a[a.len() - 2..], ["--effort", "low"]);
         let at = |flag: &str| a[a.iter().position(|x| x == flag).unwrap() + 1].clone();
@@ -1032,5 +1126,43 @@ mod tests {
             serde_json::from_str::<Value>(&at("--mcp-config")).unwrap(),
             json!({"mcpServers": {"lean": {"type": "sdk", "name": "lean"}}})
         );
+    }
+
+    #[test]
+    fn view_media_is_listed_allowed_and_checked_only_when_enabled() {
+        let a = args("m", Path::new("/s"), 1, None, None, true);
+        let at = a.iter().position(|x| x == "--allowedTools").unwrap() + 1;
+        assert_eq!(a[at], "mcp__lean__bash,mcp__lean__view_media");
+        let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+        let mut cfg = crate::agent::tests::cfg(false);
+        let names = |cfg: &Config| {
+            let tools = mcp_answer(cfg, &list)["result"]["tools"].clone();
+            tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&cfg), [json!("bash"), json!("view_media")]);
+        let both = json!([MEDIA_TOOL, TOOL]);
+        assert!(same_tools(&both, &allowed(true)));
+        assert!(!same_tools(&json!([TOOL]), &allowed(true)));
+        cfg.view_media = false;
+        assert_eq!(names(&cfg), [json!("bash")]);
+        assert!(!same_tools(&both, &allowed(false)));
+        assert!(same_tools(&json!([TOOL]), &allowed(false)));
+        assert!(!same_tools(&json!([TOOL, TOOL]), &allowed(true)));
+    }
+
+    #[test]
+    fn an_image_is_an_mcp_image_block() {
+        let reply = tool_content(
+            &json!(3),
+            json!([{"type": "image", "data": "AA==", "mimeType": "image/png"}]),
+            false,
+        );
+        assert_eq!(reply["result"]["content"][0]["mimeType"], "image/png");
+        assert_eq!(reply["result"]["isError"], false);
     }
 }

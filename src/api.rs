@@ -112,17 +112,53 @@ fn direct_route(base_url: &str) -> Result<bool, String> {
     }
 }
 
-fn tool_definition(cfg: &Config) -> Value {
-    json!({
+fn tool_definitions(cfg: &Config) -> Value {
+    let mut tools = vec![json!({
         "name": "bash",
         "description": agent::tool_description(cfg),
         "input_schema": agent::input_schema(cfg),
-    })
+    })];
+    if cfg.view_media {
+        tools.push(json!({
+            "name": "view_media",
+            "description": crate::media::description(),
+            "input_schema": crate::media::input_schema(),
+        }));
+    }
+    json!(tools)
+}
+
+/// `messages` as `context.json` shows them: each image of a tool result is
+/// replaced by `[image: <path>]`, the path its `view_media` call asked.
+fn without_images(messages: &[Value]) -> Vec<Value> {
+    let mut out = messages.to_vec();
+    for i in 1..out.len() {
+        let (before, after) = out.split_at_mut(i);
+        let calls = before[i - 1]["content"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let Some(results) = after[0]["content"].as_array_mut() else {
+            continue;
+        };
+        for result in results {
+            let id = &result["tool_use_id"];
+            let call = calls.iter().find(|c| c["id"] == *id);
+            let path = call.map_or(&Value::Null, |c| &c["input"]["path"]);
+            for block in result["content"].as_array_mut().into_iter().flatten() {
+                if block["type"] == "image" {
+                    let text = format!("[image: {}]", path.as_str().unwrap_or_default());
+                    *block = json!({"type": "text", "text": text});
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Build one request. The prefix (tools, system) is byte-identical on every
 /// turn; cache breakpoints sit on the system block and the newest message.
-fn request(cfg: &Config, tool: &Value, system: &str, messages: &[Value]) -> Value {
+fn request(cfg: &Config, tools: &Value, system: &str, messages: &[Value]) -> Value {
     let mut system = json!([{"type": "text", "text": system}]);
     let mut messages = messages.to_vec();
     if cfg.cache {
@@ -148,7 +184,7 @@ fn request(cfg: &Config, tool: &Value, system: &str, messages: &[Value]) -> Valu
         "model": cfg.model,
         "max_tokens": cfg.max_tokens.unwrap_or(8192),
         "system": system,
-        "tools": [tool],
+        "tools": tools,
         "messages": messages,
     });
     if let Some(t) = cfg.temperature {
@@ -199,6 +235,10 @@ fn edited_history(
         let mut checked = old[1].clone();
         let mut updated = authentic[1].clone();
         for (i, result) in results.iter().enumerate() {
+            // An image result is kept whole or the edit is rejected.
+            if *result == originals[i] {
+                continue;
+            }
             let text = result["content"].as_str()?;
             let before = originals[i]["content"].as_str()?;
             if text == before {
@@ -242,8 +282,9 @@ impl Backend for Client {
             })
             .transpose()
             .map_err(|e| format!("open editable context: {e}"))?;
-        let tool = tool_definition(cfg);
-        h.write(json!({"role": "start", "backend": "api", "model": cfg.model, "cache_ttl": cfg.cache_ttl}))?;
+        let tools = tool_definitions(cfg);
+        h.write(json!({"role": "start", "backend": "api", "model": cfg.model, "cache_ttl": cfg.cache_ttl,
+            "system_bytes": system.len(), "tools_bytes": tools.to_string().len()}))?;
         let text = context::first_message(&cfg.workdir, &cfg.skills_dir, &cfg.task);
         let mut messages =
             vec![json!({"role": "user", "content": [{"type": "text", "text": text}]})];
@@ -256,7 +297,7 @@ impl Backend for Client {
             let published = context_file
                 .as_mut()
                 .map(|file| {
-                    let mut visible = json!(messages[1..]);
+                    let mut visible = json!(without_images(&messages[1..]));
                     h.redactor.clean_payload(&mut visible);
                     let mut bytes = serde_json::to_vec(&visible).map_err(std::io::Error::other)?;
                     if bytes.len() > CONTEXT_FILE_LIMIT {
@@ -270,7 +311,7 @@ impl Backend for Client {
                 })
                 .transpose()
                 .map_err(|e| format!("publish editable context: {e}"))?;
-            let body = request(cfg, &tool, system, &messages);
+            let body = request(cfg, &tools, system, &messages);
             if cfg.trace {
                 let mut frame = body.clone();
                 let mut items = frame.as_object_mut().unwrap().remove("messages").unwrap();
@@ -331,23 +372,42 @@ impl Backend for Client {
                 }
                 // The last block of a reply cut by max_tokens may be a partial command.
                 let cut = stop_reason == "max_tokens" && i + 1 == blocks.len();
-                let unknown = format!("unknown tool {}; only `bash` exists", block["name"]);
+                let media = block["name"] == "view_media" && cfg.view_media;
+                let names = if cfg.view_media {
+                    "`bash` and `view_media` exist"
+                } else {
+                    "`bash` exists"
+                };
+                let unknown = format!("unknown tool {}; only {names}", block["name"]);
                 let refuse = if cut {
                     Some("not run, the reply was cut by max_tokens; send a shorter command")
-                } else if block["name"] != "bash" {
+                } else if block["name"] != "bash" && !media {
                     Some(unknown.as_str())
                 } else {
                     None
                 };
                 // Same event and rule as termorcharness's --max-tool-calls: the call past
                 // the limit is not run and the run ends.
-                let Some((output, is_error)) = h.bash(&block["input"], refuse)? else {
+                let answer = if media && refuse.is_none() {
+                    h.view_media(&block["input"])?.map(|viewed| match viewed {
+                        Ok(image) => (
+                            json!([{"type": "image", "source": {"type": "base64",
+                            "media_type": image.media_type, "data": image.data}}]),
+                            false,
+                        ),
+                        Err(e) => (json!(format!("error: {e}")), true),
+                    })
+                } else {
+                    h.bash(&block["input"], refuse)?
+                        .map(|(text, e)| (json!(text), e))
+                };
+                let Some((content, is_error)) = answer else {
                     return Ok("max_tool_calls".into());
                 };
                 results.push(json!({
                     "type": "tool_result",
                     "tool_use_id": block["id"],
-                    "content": output,
+                    "content": content,
                     "is_error": is_error,
                 }));
             }
@@ -384,12 +444,18 @@ impl Backend for Client {
                 }
             }
             if let Some(last) = results.last_mut() {
-                let mut text = last["content"].as_str().unwrap_or_default().to_owned();
+                let mut text = String::new();
                 if let Some(note) = edit_note {
                     text.push_str(&format!("\n[harness] {note}"));
                 }
                 h.append_meter(&mut text);
-                last["content"] = json!(text);
+                match &mut last["content"] {
+                    Value::String(output) => output.push_str(&text),
+                    Value::Array(blocks) if !text.is_empty() => {
+                        blocks.push(json!({"type": "text", "text": text}));
+                    }
+                    _ => {}
+                }
             }
             messages.push(json!({"role": "assistant", "content": content}));
             messages.push(json!({"role": "user", "content": results}));
@@ -410,7 +476,7 @@ mod tests {
             json!({"role": "assistant", "content": [{"type": "text", "text": "b"}]}),
             json!({"role": "user", "content": [{"type": "text", "text": "c"}]}),
         ];
-        let body = request(&c, &tool_definition(&c), "sys", &msgs);
+        let body = request(&c, &tool_definitions(&c), "sys", &msgs);
         assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
         assert!(
             body["messages"][0]["content"][0]
@@ -421,12 +487,16 @@ mod tests {
             body["messages"][2]["content"][0]["cache_control"]["type"],
             "ephemeral"
         );
-        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 2);
+        let mut bash_only = agent::tests::cfg(true);
+        bash_only.view_media = false;
+        let body_bash = request(&bash_only, &tool_definitions(&bash_only), "sys", &msgs);
+        assert_eq!(body_bash["tools"], json!([tool_definitions(&c)[0]]));
 
         assert!(body["system"][0]["cache_control"].get("ttl").is_none());
         let mut hour = agent::tests::cfg(true);
         hour.cache_ttl = "1h".into();
-        let body = request(&hour, &tool_definition(&c), "sys", &msgs);
+        let body = request(&hour, &tool_definitions(&c), "sys", &msgs);
         assert_eq!(body["system"][0]["cache_control"]["ttl"], "1h");
         assert_eq!(
             body["messages"][2]["content"][0]["cache_control"]["ttl"],
@@ -434,7 +504,7 @@ mod tests {
         );
 
         let no_cache = agent::tests::cfg(false);
-        let body = request(&no_cache, &tool_definition(&c), "sys", &msgs);
+        let body = request(&no_cache, &tool_definitions(&c), "sys", &msgs);
         assert!(!body.to_string().contains("cache_control"));
     }
 
@@ -459,5 +529,31 @@ mod tests {
         ] {
             assert!(direct_route(url).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn an_image_result_reaches_the_request_but_context_json_gets_its_path() {
+        let image = json!({"type": "image", "source": {"type": "base64",
+            "media_type": "image/png", "data": "iVBORw0KGgo="}});
+        let history = vec![
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "t1",
+                "name": "view_media", "input": {"path": "chart.png"}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+                "content": [image], "is_error": false}]}),
+        ];
+        let c = agent::tests::cfg(false);
+        let body = request(&c, &tool_definitions(&c), "sys", &history);
+        assert_eq!(body["messages"][1]["content"][0]["content"][0], image);
+        let visible = without_images(&history);
+        let shown = json!(visible).to_string();
+        assert!(!shown.contains("iVBORw0KGgo") && shown.contains("[image: chart.png]"));
+        // Kept as published, the image pair is accepted and the request keeps the image.
+        let redactor = agent::Redactor::new(&[]);
+        let kept = edited_history(&history, &visible, json!(visible), &redactor).unwrap();
+        assert_eq!(kept, history);
+        // Its placeholder turned into a string: rejected.
+        let mut edited = visible.clone();
+        edited[1]["content"][0]["content"] = json!("x");
+        assert!(edited_history(&history, &visible, json!(edited), &redactor).is_none());
     }
 }

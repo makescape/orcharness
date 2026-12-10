@@ -180,7 +180,7 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
         "--mcp-config",
         r#"{"mcpServers":{"lean":{"name":"lean","type":"sdk"}}}"#,
         "--allowedTools",
-        "mcp__lean__bash",
+        "mcp__lean__bash,mcp__lean__view_media",
         "--setting-sources=",
         "--safe-mode",
         "--no-chrome",
@@ -219,9 +219,13 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
     let init = &t.find("mcp_initialize")[0]["response"]["mcp_response"]["result"];
     assert_eq!(init["serverInfo"]["name"], "lean");
     let tools = &t.find("tools_list")[0]["response"]["mcp_response"]["result"]["tools"];
-    assert_eq!(tools.as_array().unwrap().len(), 1);
+    assert_eq!(tools.as_array().unwrap().len(), 2);
     assert_eq!(tools[0]["name"], "bash");
-    assert_eq!(tools[0]["inputSchema"]["required"], json!(["command"]));
+    assert_eq!(tools[1]["name"], "view_media");
+    assert_eq!(
+        tools[0]["inputSchema"]["required"],
+        json!(["command", "description"])
+    );
 
     // Permissions: Claude Code's Bash refused, ours allowed; the other tool never runs.
     let permissions = t.find("permission_answer");
@@ -262,7 +266,13 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
     );
     assert_eq!(journal[0]["claude_code_version"], "9.9.9");
     assert_eq!(journal[0]["api_key_source"], "none");
-    assert_eq!(journal[0]["tools"], json!(["mcp__lean__bash"]));
+    assert_eq!(
+        journal[0]["tools"],
+        json!(["mcp__lean__bash", "mcp__lean__view_media"])
+    );
+    // FR-010: the sizes of the system prompt and of the tool definitions served.
+    assert_eq!(journal[0]["system_bytes"], system.len());
+    assert_eq!(journal[0]["tools_bytes"], tools.to_string().len());
     // A request's line comes before its first tool call runs, which carries its turn.
     assert_eq!(
         (&journal[4]["turn"], &journal[8]["turn"]),
@@ -666,13 +676,19 @@ fn the_docker_executor_runs_commands_and_reads_the_context_in_the_container() {
     assert!(t.work.join("in-container.txt").exists());
     assert!(t.results()[0].starts_with(t.work.to_str().unwrap()));
     let calls = std::fs::read_to_string(calls).unwrap();
-    // The sandbox check, AGENTS.md, the skills listing and SKILL.md, then the command.
+    // The sandbox check, AGENTS.md, the skills listing and SKILL.md, the command through
+    // the background wrapper (a multi-line script), then the kill of its process group at
+    // the end of the task, each under `timeout`.
+    let execs: Vec<_> = calls.lines().filter(|l| l.starts_with("exec ")).collect();
+    assert_eq!(execs.len(), 6, "{calls}");
     assert!(
-        calls
-            .lines()
+        execs
+            .iter()
             .all(|l| l.contains(" trial-1 timeout -s KILL ")),
         "{calls}"
     );
+    assert!(execs[4].ends_with("bash -c bash -c 'd=${TMPDIR:-/tmp}/lh-bg-$(id -u)"));
+    assert!(execs[5].contains(" bash -c kill -KILL -- -"), "{calls}");
     assert!(
         calls.contains("AGENTS.md") && calls.contains("SKILL.md"),
         "{calls}"
@@ -681,6 +697,39 @@ fn the_docker_executor_runs_commands_and_reads_the_context_in_the_container() {
     assert!(system.contains("Always write tests.") && system.contains("- deploy: How to deploy."));
     // claude starts outside the container path.
     assert_ne!(t.find("cwd")[0], json!(t.work.to_str().unwrap()));
+}
+
+#[test]
+fn a_long_command_goes_on_in_the_background_of_the_bwrap_session() {
+    let t = Trial::new(
+        "background",
+        json!({"steps": [
+            {"command": "echo up; sleep 2; echo fin", "input": {"async_after": 1}},
+            {"command": "sleep 3; cat /tmp/lh-bg-*/*.log"},
+            {"text": "Done."}
+        ]}),
+    );
+    let out = t.run(&[], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let results = t.results();
+    assert!(results[0].starts_with("up\n\n[still running after 1s, in the background: pid "));
+    assert!(results[0].contains(", log /tmp/lh-bg-"), "{results:?}");
+    assert!(
+        results[1].starts_with("up\nfin\n[exit code: 0]\n"),
+        "{results:?}"
+    );
+    let tool = t
+        .journal()
+        .into_iter()
+        .find(|l| l["role"] == "tool")
+        .unwrap();
+    assert_eq!(
+        (&tool["backgrounded"], &tool["description"]),
+        (&json!(true), &json!("step"))
+    );
+    assert!(
+        tool["pid"].as_u64().is_some() && tool["log"].as_str().unwrap().starts_with("/tmp/lh-bg-")
+    );
 }
 
 #[test]
@@ -1174,6 +1223,36 @@ fn a_stop_file_cuts_the_command_interrupts_the_turn_and_then_continues_in_the_sa
     assert_eq!(journal.last().unwrap()["stop"], "end_turn");
 }
 
+#[test]
+fn a_stop_between_two_calls_kills_the_background_jobs() {
+    let t = Trial::new("stop-background", json!({}));
+    let stop = t.work.join("stop");
+    let script = json!({
+        "steps": [
+            // The job itself plays the runner: the Stop comes while no call runs.
+            {"command": format!("sleep 2; touch {}; sleep 2; touch late", stop.display()),
+             "input": {"async_after": 1}},
+            {"wait_interrupt": true},
+            {"text": "not reached"}
+        ],
+        "steps2": [{"command": "sleep 5"}, {"text": "Done."}]
+    });
+    std::fs::write(t.fake.join("script.json"), script.to_string()).unwrap();
+    let out = t.run(
+        &["--stop-file", stop.to_str().unwrap(), "--then", "continue"],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        t.results()[0].contains("in the background"),
+        "{:?}",
+        t.results()
+    );
+    assert_eq!(t.find("interrupt").len(), 1);
+    // The job would have written `late` 2 s after the Stop; the second turn waited 5 s.
+    assert!(!t.work.join("late").exists());
+}
+
 struct TestDocker(String);
 
 impl Drop for TestDocker {
@@ -1205,6 +1284,42 @@ fn test_docker(t: &Trial) -> Option<TestDocker> {
     Some(TestDocker(
         String::from_utf8(start.stdout).unwrap().trim().into(),
     ))
+}
+
+#[test]
+fn a_docker_background_command_has_its_log_in_the_container_and_dies_with_the_task() {
+    let t = Trial::new(
+        "docker-background",
+        json!({"steps": [
+            {"command": "echo up; sleep 2; echo fin; sleep 300", "input": {"async_after": 1}},
+            {"command": "sleep 3; cat /tmp/lh-bg-*/*.log"},
+            {"text": "Done."}
+        ]}),
+    );
+    let Some(container) = test_docker(&t) else {
+        eprintln!("skipped Docker background: set LEANHARNESS_TEST_DOCKER_IMAGE");
+        return;
+    };
+    let out = t.run(&["--sandbox", &format!("docker:{}", container.0)], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let results = t.results();
+    assert!(
+        results[0].contains("in the background: pid "),
+        "{results:?}"
+    );
+    assert!(results[1].starts_with("up\nfin\n"), "{results:?}");
+    // At the end of the task: no live `sleep 300` (the container's init reaps no zombie), no log.
+    let probe = "for p in /proc/[0-9]*; do [ \"$(cut -d' ' -f3 $p/stat)\" = Z ] || \
+                 { tr '\\0' ' ' < $p/cmdline; echo; }; done | grep -x 'sleep 300 '; ls /tmp/lh-bg-*/; true";
+    let left = Command::new("docker")
+        .args(["exec", &container.0, "bash", "-c", probe])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&left.stdout),
+        "",
+        "left in the container"
+    );
 }
 
 #[test]
@@ -1267,13 +1382,7 @@ printf 'untouched' > "${1%/*}/unrelated"
     std::fs::write(t.work.join("fake-secret.txt"), FAKE_TOKEN).unwrap();
     let sandbox = format!("docker:{}", container.0);
     let out = t.run(
-        &[
-            "--sandbox",
-            &sandbox,
-            "--keep-outputs",
-            "--max-output-bytes",
-            "256",
-        ],
+        &["--sandbox", &sandbox, "--max-output-bytes", "256"],
         &[("CLAUDE_CODE_OAUTH_TOKEN", FAKE_TOKEN)],
     );
     assert!(out.status.success(), "{}", stderr(&out));

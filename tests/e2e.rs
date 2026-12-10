@@ -78,11 +78,16 @@ fn serve(responses: Vec<String>) -> (String, Arc<Mutex<Captured>>) {
     (url, captured)
 }
 
+/// Bash setting `h` to the harness pid: an ancestor of the command (the background
+/// wrapper sits between), re-executed with this marker in its environment.
+const HARNESS_PID: &str = "h=$PPID; while [ \"$h\" -gt 1 ] && ! grep -qa LEANHARNESS_KEY_ON_STDIN /proc/$h/environ; \
+     do h=$(cut -d' ' -f4 /proc/$h/stat); done; ";
+
 fn tool_use(id: &str, command: &str) -> Value {
     json!({
         "content": [
             {"type": "text", "text": "Running."},
-            {"type": "tool_use", "id": id, "name": "bash", "input": {"command": command}}
+            {"type": "tool_use", "id": id, "name": "bash", "input": {"command": command, "description": "d"}}
         ],
         "stop_reason": "tool_use",
         "usage": {"input_tokens": 100, "output_tokens": 20,
@@ -173,8 +178,10 @@ fn solves_simple_task_end_to_end() {
     // A file holding the key simulates a leak path the model could read.
     std::fs::write(dir.join("leak.txt"), FAKE_KEY).unwrap();
     // `rev` defeats redaction: the key must not be readable from the harness environ.
-    let cmd = "echo hello > out.txt && echo \"KEY=$ANTHROPIC_API_KEY\" && rev /proc/$PPID/environ; cat leak.txt";
-    let (url, cap) = mock(vec![tool_use("tu_1", cmd), end_turn()]);
+    let cmd = format!(
+        "{HARNESS_PID}echo hello > out.txt && echo \"KEY=$ANTHROPIC_API_KEY\" && rev /proc/$h/environ; cat leak.txt"
+    );
+    let (url, cap) = mock(vec![tool_use("tu_1", &cmd), end_turn()]);
     // Host mode: checks the re-exec that keeps the key out of the harness environ.
     let (out, journal) = run(&url, &dir, &["--sandbox", "none"]);
     assert!(
@@ -196,8 +203,9 @@ fn solves_simple_task_end_to_end() {
 
     // Request shape: one tool, stable cached prefix with AGENTS.md and skills index.
     let first = &cap.bodies[0];
-    assert_eq!(first["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(first["tools"].as_array().unwrap().len(), 2);
     assert_eq!(first["tools"][0]["name"], "bash");
+    assert_eq!(first["tools"][1]["name"], "view_media");
     let system = first["system"][0]["text"].as_str().unwrap();
     assert!(system.contains("Always write tests."));
     assert!(system.contains("- deploy: How to deploy."));
@@ -248,6 +256,9 @@ fn solves_simple_task_end_to_end() {
         ["start", "assistant", "tool", "assistant", "summary"]
     );
     assert_eq!(journal[0]["cache_ttl"], "5m");
+    // FR-010: the sizes of the system prompt and of the tool definitions sent.
+    assert_eq!(journal[0]["system_bytes"], system.len());
+    assert_eq!(journal[0]["tools_bytes"], first["tools"].to_string().len());
     let journal = &journal[1..];
     assert_eq!(journal[0]["input_tokens"], 100);
     assert_eq!(journal[0]["output_tokens"], 20);
@@ -297,11 +308,13 @@ fn stops_at_max_turns_and_truncates_output() {
         .as_str()
         .unwrap();
     assert!(content.starts_with("1\n2\n") && content.contains("bytes omitted"));
-    assert!(content.contains("5000\n") && content.ends_with("[exit code: 7]"));
+    // The whole output is kept by default (PRD 07, US3).
+    let end = "\n[exit code: 7]\n[captured output (read-only copy): /run/lh/outputs/1.txt]";
     assert!(
-        content.len() <= 200 + "\n[exit code: 7]".len(),
-        "output over budget"
+        content.contains("5000\n") && content.ends_with(end),
+        "{content}"
     );
+    assert!(content.len() <= 200 + end.len(), "output over budget");
     let summary = journal.last().unwrap();
     assert_eq!(summary["stop"], "max_turns");
     assert_eq!(summary["turns"], 2);
@@ -318,8 +331,8 @@ fn stops_at_max_tool_calls_without_running_the_call_past_it() {
     let two = |a: &str, b: &str| {
         json!({
             "content": [
-                {"type": "tool_use", "id": a, "name": "bash", "input": {"command": format!("echo {a} >> calls.txt")}},
-                {"type": "tool_use", "id": b, "name": "bash", "input": {"command": format!("echo {b} >> calls.txt")}}
+                {"type": "tool_use", "id": a, "name": "bash", "input": {"command": format!("echo {a} >> calls.txt"), "description": "d"}},
+                {"type": "tool_use", "id": b, "name": "bash", "input": {"command": format!("echo {b} >> calls.txt"), "description": "d"}}
             ],
             "stop_reason": "tool_use",
             "usage": {"input_tokens": 1, "output_tokens": 1}
@@ -480,7 +493,6 @@ PYTHON"#;
             "--editable-context",
             "--meter",
             "--trace",
-            "--keep-outputs",
             "--max-output-bytes",
             "128",
         ],
@@ -578,7 +590,8 @@ fn writable_retained_output_records_capture_loss_and_never_follows_a_symlink() {
     let dir = workdir("retained-output-none");
     std::fs::write(dir.join("fake-secret.txt"), FAKE_KEY).unwrap();
     std::fs::write(dir.join("sentinel"), "unchanged").unwrap();
-    let inspect = r#"set -- "${TMPDIR:-/tmp}"/leanharness-"$PPID"-*/outputs
+    let inspect = HARNESS_PID.to_string()
+        + r#"set -- "${TMPDIR:-/tmp}"/leanharness-"$h"-*/outputs
 set -e
 grep -q '^\[REDACTED\]$' "$1/1.txt"
 grep -q 'bytes omitted' "$1/1.txt"
@@ -591,19 +604,13 @@ seq 500"#;
             "capture",
             "cat fake-secret.txt; echo; head -c 3145728 /dev/zero | tr '\\0' A; echo TAIL-END",
         ),
-        tool_use("inspect", inspect),
+        tool_use("inspect", &inspect),
         end_turn(),
     ]);
     let (out, journal) = run(
         &url,
         &dir,
-        &[
-            "--sandbox",
-            "none",
-            "--keep-outputs",
-            "--max-output-bytes",
-            "128",
-        ],
+        &["--sandbox", "none", "--max-output-bytes", "128"],
     );
     assert!(
         out.status.success(),
@@ -809,10 +816,11 @@ fn secrets_stay_out_of_sandbox_journal_and_model() {
     const SECRET: &str = "real-secret-0xC0FFEE-value";
     let dir = workdir("secret");
     let (port, seen) = upstream();
-    // Everything the sandbox can read, reversed so redaction cannot hide a leak.
+    // Everything the sandbox can read, reversed so redaction cannot hide a leak, but
+    // the command's own log under /tmp/lh-bg-*, which echoes this very output.
     let dump = concat!(
         "{ env; for f in /proc/[0-9]*/environ /proc/[0-9]*/cmdline; do tr '\\0' '\\n' < $f; echo; done; ",
-        "find \"$PWD\" /tmp \"$HOME\" /run -type f ! -name leanharness -exec cat {} + ; } 2>/dev/null | rev"
+        "find \"$PWD\" /tmp \"$HOME\" /run -type f ! -name leanharness ! -path '/tmp/lh-bg-*' -exec cat {} + ; } 2>/dev/null | rev"
     );
     let call =
         format!("curl -s -H \"Authorization: Bearer $LH_TEST_TOKEN\" http://127.0.0.1:{port}/ok");
@@ -856,7 +864,10 @@ fn secrets_stay_out_of_sandbox_journal_and_model() {
     let context = cap.bodies[3].to_string();
     let reversed: String = SECRET.chars().rev().collect();
     for needle in [SECRET, &reversed, "[REDACTED]", "]DETCADER["] {
-        assert!(!context.contains(needle), "{needle} in model context");
+        assert!(
+            !context.contains(needle),
+            "{needle} in model context: {context}"
+        );
     }
     let system = cap.bodies[0]["system"][0]["text"].as_str().unwrap();
     assert!(system.contains("- LH_TEST_TOKEN: 127.0.0.1"));
@@ -944,7 +955,7 @@ fn sandbox_writes_only_the_workdir() {
     );
     let (url, cap) = mock(vec![
         tool_use("tu_1", &cmd),
-        tool_use("tu_2", "pgrep -c sleep"),
+        tool_use("tu_2", "pgrep -cf '^sleep 30$'"),
         end_turn(),
     ]);
     let (out, _) = run(&url, &dir, &[]);
@@ -1063,9 +1074,9 @@ fn host_sockets_are_hidden_in_the_sandbox() {
 #[test]
 fn stuck_sandbox_is_killed_and_replaced() {
     let dir = workdir("stuck");
-    // Stop sandbox-init (the parent of bash): it never answers.
+    // Stop sandbox-init (an ancestor of bash): it never answers.
     let (url, cap) = mock(vec![
-        tool_use("tu_1", "kill -STOP $PPID"),
+        tool_use("tu_1", "pkill -STOP -f '[l]eanharness sandbox-init'"),
         tool_use("tu_2", "echo again"),
         end_turn(),
     ]);
@@ -1076,7 +1087,7 @@ fn stuck_sandbox_is_killed_and_replaced() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    // 1 s command timeout + 30 s grace, not forever.
+    // 1 s async_after + 5 s for the wrapper + 30 s grace, not forever.
     assert!(started.elapsed() < std::time::Duration::from_secs(60));
     let cap = cap.lock().unwrap();
     let result = |body: usize, msg: usize| {
@@ -1086,7 +1097,7 @@ fn stuck_sandbox_is_killed_and_replaced() {
             .to_string()
     };
     assert!(
-        result(1, 2).contains("did not answer within 31 s"),
+        result(1, 2).contains("did not answer within 36 s"),
         "{}",
         result(1, 2)
     );
