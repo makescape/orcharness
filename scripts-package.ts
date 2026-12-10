@@ -59,7 +59,7 @@ const executables = build.split('\n')
       : []
   })
 if (executables.length !== 1) throw new Error(`cargo reported ${executables.length} termorch-kerneld executables, expected one`)
-const [termorch-kerneld] = executables
+const [kerneld] = executables
 
 const sdkDir = resolve(option('--sdk') ?? join(root, 'kernel/claude-sdk', 'dist'))
 const sdkManifest = JSON.parse(readFileSync(join(sdkDir, 'manifest.json'), 'utf8')) as { harnessVersion: string; target: string; executable: string; sha256: string; sdkVersion: string; protocolVersion?: number }
@@ -85,7 +85,7 @@ const windows = target.includes('windows')
 const suffix = windows ? '.exe' : ''
 const program = `bin/termorch-kerneld${suffix}`
 const files: Record<string, { sha256: string; executable: boolean }> = {}
-for (const [source, path] of [[termorch-kerneld, program], [sdk, `bin/termorch-kernel-claude-sdk${suffix}`]] as const) {
+for (const [source, path] of [[kerneld, program], [sdk, `bin/termorch-kernel-claude-sdk${suffix}`]] as const) {
   const destination = join(staging, path)
   copyFileSync(source, destination)
   chmodSync(destination, 0o755)

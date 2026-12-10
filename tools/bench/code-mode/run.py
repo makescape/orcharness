@@ -170,7 +170,7 @@ def rpc(connection, reader):
     return call
 
 
-def termorch_kernel_sdk(termorch-kerneld, sdk, claude, case, env, started):
+def termorch_kernel_sdk(kerneld, sdk, claude, case, env, started):
     data = case.parent / "data"
     data.mkdir(mode=0o700)
     task = {"taskId": "desk-code-mode-bench"}
@@ -178,7 +178,7 @@ def termorch_kernel_sdk(termorch-kerneld, sdk, claude, case, env, started):
                   TERMORCH_KERNEL_FLAGS="claude.sdk=on,kernel.python_env=off,engine.sandbox=on",
                   CLAUDE_CODE_EXPERIMENTAL_CODE_MODE="0")
     with (case.parent / "termorch-kerneld.log").open("w", encoding="utf-8") as log, subprocess.Popen(
-        [termorch-kerneld, "--data", data], stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=config,
+        [kerneld, "--data", data], stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=config,
     ) as daemon:
         try:
             with socket.socket(socket.AF_UNIX) as connection:
@@ -272,11 +272,11 @@ def main():
     if not claude:
         parser.error("claude is missing from PATH")
     claude = Path(claude).absolute()
-    termorch-kerneld, sdk = args.termorch-kerneld.resolve(), args.sdk.resolve()
+    kerneld, sdk = args.termorch_kerneld.resolve(), args.sdk.resolve()
     arms = tuple(dict.fromkeys(args.arm)) if args.arm else ARMS
     binaries = {"claude": claude}
     if "termorch-sdk" in arms:
-        binaries.update(termorch-kerneld=termorch-kerneld, sdk=sdk)
+        binaries.update(termorch_kerneld=kerneld, sdk=sdk)
     for binary in binaries.values():
         if not os.access(binary, os.X_OK):
             parser.error(f"Missing executable {binary}")
@@ -307,7 +307,7 @@ def main():
                 if any(digest(path) != digests[name] for name, path in binaries.items()):
                     raise RuntimeError("Benchmark executable changed during the campaign")
                 started = time.monotonic()
-                run.update(termorch_kernel_sdk(termorch-kerneld, sdk, claude, case, env, started) if arm == "termorch-sdk"
+                run.update(termorch_kernel_sdk(kerneld, sdk, claude, case, env, started) if arm == "termorch-sdk"
                            else native(claude, case, arm == "native-on", env, started))
                 if run["model"] != MODEL:
                     raise RuntimeError(f"Model mismatch: {run['model']}")
