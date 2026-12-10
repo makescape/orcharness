@@ -231,10 +231,8 @@ fn solves_simple_task_end_to_end() {
         !second.contains(&reversed),
         "key readable from /proc/$PPID/environ"
     );
-    assert!(
-        second.contains("1=NIDTS_NO_YEK_SSENRAHNAEL"),
-        "environ was not read"
-    );
+    let marker: String = "ORCHARNESS_BASH_KEY_ON_STDIN=1".chars().rev().collect();
+    assert!(second.contains(&marker), "environ was not read");
     let result = &cap.bodies[1]["messages"][2]["content"][0];
     assert_eq!(result["type"], "tool_result");
     assert_eq!(result["tool_use_id"], "tu_1");
@@ -1076,7 +1074,7 @@ fn stuck_sandbox_is_killed_and_replaced() {
     let dir = workdir("stuck");
     // Stop sandbox-init (an ancestor of bash): it never answers.
     let (url, cap) = mock(vec![
-        tool_use("tu_1", "pkill -STOP -f '[l]eanharness sandbox-init'"),
+        tool_use("tu_1", "pkill -STOP -f '[o]rcharness-bash sandbox-init'"),
         tool_use("tu_2", "echo again"),
         end_turn(),
     ]);
