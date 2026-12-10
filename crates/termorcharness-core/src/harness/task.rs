@@ -1451,26 +1451,12 @@ impl Harness {
         // On Linux a sandboxed kernel reads the user's home, as Codex's workspace-write
         // sandbox does, but for the secret stores in it and the data above (issue #179).
         // Seatbelt and AppContainer keep hiding it: neither was run with it.
-        let home = cfg!(target_os = "linux")
-            .then(termorcharness_platform::home_dir)
-            .flatten()
-            .and_then(|home| sandbox::resolve_existing(&home).ok())
-            .filter(|home| home.is_dir())
-            .map(|home| kernel::HomeAccess {
-                hidden: crate::taint::SECRET_STORES
-                    .iter()
-                    .map(|store| home.join(store))
-                    .chain(
-                        DATA_SECRETS
-                            .iter()
-                            .map(|name| self.config.data_dir.join(name)),
-                    )
-                    .collect(),
-                path: home,
-            })
-            // A hidden file with another name (a hard link) keeps the home hidden, and
-            // the kernel sentence says so; the kernel checks again at each launch.
-            .filter(|home| home.check().is_some());
+        let home = kernel_home(
+            cfg!(target_os = "linux")
+                .then(termorcharness_platform::home_dir)
+                .flatten(),
+            &self.config.data_dir,
+        );
         if let Some(home) = &home {
             denied_roots
                 .retain(|root| sandbox::resolve_existing(root).ok() != Some(home.path.clone()));
@@ -1703,9 +1689,47 @@ impl Harness {
     }
 }
 
+/// The home a sandboxed kernel reads, around the secret stores and the data directory's
+/// secrets; `None` when it must stay hidden.
+fn kernel_home(home: Option<PathBuf>, data_dir: &Path) -> Option<kernel::HomeAccess> {
+    home.and_then(|home| sandbox::resolve_existing(&home).ok())
+        .filter(|home| home.is_dir())
+        .map(|home| kernel::HomeAccess {
+            hidden: crate::taint::SECRET_STORES
+                .iter()
+                .map(|store| home.join(store))
+                .chain(DATA_SECRETS.iter().map(|name| data_dir.join(name)))
+                .collect(),
+            path: home,
+        })
+        // A data directory that is the home or holds it keeps the home hidden: the
+        // home's grant would otherwise lift the data directory's denial (#180).
+        .filter(|home| {
+            sandbox::resolve_existing(data_dir).is_ok_and(|data| !home.path.starts_with(data))
+        })
+        // A hidden file with another name (a hard link) keeps the home hidden, and the
+        // kernel sentence says so; the kernel checks again at each launch.
+        .filter(|home| home.check().is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_data_directory_that_is_the_home_or_holds_it_keeps_the_home_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join("lab")).unwrap();
+        let elsewhere = dir.path().join("data");
+        std::fs::create_dir(&elsewhere).unwrap();
+        assert!(kernel_home(Some(home.clone()), &elsewhere).is_some());
+        assert!(kernel_home(Some(home.clone()), &home).is_none());
+        assert!(kernel_home(Some(home.clone()), dir.path()).is_none());
+        // Inside the home, the data directory stays denied on its own.
+        assert!(kernel_home(Some(home.clone()), &home.join("lab")).is_some());
+    }
 
     /// A fork checks its history before its folder is made, and opens it once made: one
     /// name for both, its folder's way through a link resolved.

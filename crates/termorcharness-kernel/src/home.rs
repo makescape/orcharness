@@ -48,10 +48,19 @@ fn walk(
     };
     let kind = meta.file_type();
     if kind.is_symlink() {
-        // Where it leads, judged where it will be when it leads nowhere yet.
-        let target = termorcharness_sandbox::resolve_existing(path).ok()?;
-        targets.insert(target.clone());
-        return walk(&target, targets, walked);
+        // One link at a time, each denied at its own path: a chain's middle link
+        // (`~/aliases/current` between `auth.json` and `~/vault/token`) stays hidden even
+        // once replaced by a regular file (#182). Where it leads is judged where it will
+        // be when it leads nowhere yet.
+        let hop = path.parent()?.join(std::fs::read_link(path).ok()?);
+        let hop = match (hop.parent(), hop.file_name()) {
+            (Some(parent), Some(name)) => termorcharness_sandbox::resolve_existing(parent)
+                .ok()?
+                .join(name),
+            _ => termorcharness_sandbox::resolve_existing(&hop).ok()?,
+        };
+        targets.insert(hop.clone());
+        return walk(&hop, targets, walked);
     }
     if kind.is_dir() {
         for entry in std::fs::read_dir(path).ok()? {
@@ -59,7 +68,9 @@ fn walk(
         }
         return Some(());
     }
-    (!kind.is_file() || meta.nlink() == 1).then_some(())
+    // Any other name of a hidden entry, a FIFO or a socket as much as a file, keeps the
+    // home hidden (#184).
+    (meta.nlink() == 1).then_some(())
 }
 
 /// Never asked: only Linux lets a kernel read the home.
@@ -89,6 +100,48 @@ mod tests {
         let config = termorcharness_platform::canonicalize(home.join("dotfiles/config")).unwrap();
         assert_eq!(access.check(), Some(vec![config]));
         std::fs::hard_link(home.join(".ssh/id_ed25519"), home.join("lab/session")).unwrap();
+        assert_eq!(access.check(), None);
+    }
+
+    #[test]
+    fn every_link_of_a_chain_is_hidden_at_its_own_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = termorcharness_platform::canonicalize(dir.path()).unwrap();
+        for folder in [".codex", "aliases", "vault"] {
+            std::fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        std::fs::write(home.join("vault/token"), "token").unwrap();
+        std::os::unix::fs::symlink(home.join("vault/token"), home.join("aliases/current")).unwrap();
+        std::os::unix::fs::symlink("../aliases/current", home.join(".codex/auth.json")).unwrap();
+        let access = HomeAccess {
+            path: home.clone(),
+            hidden: vec![home.join(".codex")],
+        };
+        assert_eq!(
+            access.check(),
+            Some(vec![home.join("aliases/current"), home.join("vault/token")])
+        );
+    }
+
+    #[test]
+    fn a_hidden_fifo_with_another_name_keeps_the_home_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        for folder in [".config/secrets", "lab"] {
+            std::fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        let fifo = home.join(".config/secrets/pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let access = HomeAccess {
+            path: home.clone(),
+            hidden: vec![home.join(".config/secrets")],
+        };
+        assert_eq!(access.check(), Some(vec![]));
+        std::fs::hard_link(&fifo, home.join("lab/pipe")).unwrap();
         assert_eq!(access.check(), None);
     }
 }
