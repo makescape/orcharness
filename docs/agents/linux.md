@@ -44,9 +44,10 @@ task opened in one project can read the user's other projects (`find ~/lab -inam
   a secret store looks empty (`FileNotFoundError` for its files), a hidden file is refused (`PermissionError`).
   Without namespaces (partial confinement), the names in a hidden folder can be listed, never read.
 - **Other names of a hidden file** (from the review of 09/12/2026): a walk by name cannot see a hard link, so
-  `HomeAccess::check` (`termorcharness-kernel/src/home.rs`) walks the hidden paths, links not followed but their
-  targets walked and denied too, at task creation and again at each kernel launch. A regular file there with more
-  than one name keeps the home hidden for that launch, as before issue #179 (`HOME` the scratch directory); found
+  `HomeAccess::check` (`termorcharness-kernel/src/home.rs`) walks the hidden paths, links not followed but each
+  link of a chain denied at its own path and walked in turn (#182), at task creation and again at each kernel
+  launch. Any entry there but a folder (a file, a FIFO, a socket, #184) with more than one name keeps the home
+  hidden for that launch, as before issue #179 (`HOME` the scratch directory); found
   at task creation, the kernel sentence says the home is hidden (`kernel_note(_, home)`). A hidden path that cannot
   be walked counts as one. Walked in the data directory: only the folders of logins and secrets (`DATA_SECRETS`,
   `harness/task.rs`); its worktrees, histories and Python environments, where hard links of ordinary files are
@@ -55,6 +56,13 @@ task opened in one project can read the user's other projects (`find ~/lab -inam
   by a file during the launch does not make the new file readable. Tests:
   `a_hard_link_to_a_hidden_file_keeps_the_home_hidden` (`tests/end_to_end/kernel.rs`),
   `a_hidden_link_replaced_by_a_file_during_the_launch_stays_unreadable` (`tests/linux.rs`).
+- **A data directory that is the home or holds it** (`--data $HOME`) keeps the home hidden: the home's grant
+  would lift the data directory's denial (#180, `kernel_home` in `harness/task.rs`).
+- **Known limits.** The check runs at each launch, not in between: an alias of a hidden file that a host process
+  creates under a readable folder while the kernel runs is readable until the next launch (#183; the kernel
+  itself cannot create it, the home being read-only to it). And when a hard link keeps the home hidden, the
+  explicit grants stay: a hard link of a key made earlier inside the task's own worktree stays readable there
+  (#181); nothing walks the worktree for it.
 - **Writes**: the home is not writable (`PermissionError`). The kernel writes the worktree (not in Plan) and its scratch
   directory, `$TMPDIR`. `HOME` is the real home, so `~` resolves; what writes under `HOME` by default is pointed at the
   scratch directory by its own variable: `XDG_CACHE_HOME` (pip, uv, fontconfig), `MPLCONFIGDIR` (matplotlib) and
