@@ -4,6 +4,7 @@ mod api;
 mod bash;
 mod claude;
 mod context;
+mod media;
 mod meter;
 mod proxy;
 mod sandbox;
@@ -30,7 +31,9 @@ options:
   --meter                  add context, elapsed time and available costs to results and journal
   --cache-history          keep recent cache breakpoints (direct API only)
   --editable-context       let bash edit prior exchanges (direct API and bwrap)
-  --keep-outputs           keep bounded, sanitized bash output (bwrap, Docker or api + none)
+  --no-keep-outputs        do not keep a copy of cut bash output (kept by default: bwrap, Docker or api + none)
+  --no-background          kill a command at its delay instead of moving it to the background (ablation)
+  --no-view-media          offer only the bash tool, not view_media (ablation)
   --trace                  journal the sanitized API request changes or SDK tool results
   --no-python-rule         omit the Python large-integer rule from the system prompt
   --no-cache              disable prompt caching
@@ -38,8 +41,9 @@ options:
   --effort <level>        claude only: passed to `claude --effort` (low, medium, high, xhigh, max;
                           default: Claude Code's)
   --max-output-bytes <n>  bash output kept per call, head + tail (default 16000, max 2097152)
-  --timeout <s>           default bash timeout in seconds (default 120)
-  --max-timeout <s>       upper bound for a timeout asked by the model (default 600)
+  --timeout <s>           default and upper bound of `async_after` in seconds (default 120)
+  --max-timeout <s>       lifetime of a background command; with --no-background, upper bound for
+                          `async_after` (default 600)
   --skills-dir <dir>      skills directory (default <workdir>/skills)
   --journal <file>        new JSONL journal, outside the workdir (default ./leanharness-<unix time>-<pid>.jsonl,
                           or in the temp dir when . is inside the workdir)
@@ -228,6 +232,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         max_output_bytes: 16_000,
         default_timeout: 120,
         max_timeout: 600,
+        max_async_after: 0,
         sandbox: sandbox::Backend::Bwrap,
         policy: Arc::default(),
         session: None,
@@ -238,7 +243,9 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         meter: false,
         cache_history: false,
         editable_context: false,
-        keep_outputs: false,
+        keep_outputs: true,
+        background: true,
+        view_media: true,
         trace: false,
         python_rule: true,
     };
@@ -253,8 +260,16 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 cfg.editable_context = true;
                 continue;
             }
-            "--keep-outputs" => {
-                cfg.keep_outputs = true;
+            "--no-keep-outputs" => {
+                cfg.keep_outputs = false;
+                continue;
+            }
+            "--no-background" => {
+                cfg.background = false;
+                continue;
+            }
+            "--no-view-media" => {
+                cfg.view_media = false;
                 continue;
             }
             "--meter" => {
@@ -395,6 +410,12 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     if cfg.max_timeout == 0 {
         return Err("--max-timeout must be at least 1".into());
     }
+    // The model may ask a shorter delay than --timeout, never a longer one (PRD 07, decision 3).
+    cfg.max_async_after = if cfg.background {
+        cfg.default_timeout.min(cfg.max_timeout)
+    } else {
+        cfg.max_timeout
+    };
     if cfg.max_output_bytes > bash::MAX_OUTPUT_BYTES {
         return Err(format!(
             "--max-output-bytes must be at most {} (bash output capture)",
@@ -652,6 +673,23 @@ mod tests {
         let tmp = std::env::temp_dir();
         let base = ["run", "--task", "t", "--workdir", tmp.to_str().unwrap()];
         base.iter().chain(extra).map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn outputs_background_and_view_media_are_on_unless_turned_off() {
+        let on = |c: &agent::Config| (c.keep_outputs, c.background, c.view_media);
+        assert_eq!(on(&parse(&args(&[])).unwrap().0), (true, true, true));
+        let off = ["--no-keep-outputs", "--no-background", "--no-view-media"];
+        assert_eq!(on(&parse(&args(&off)).unwrap().0), (false, false, false));
+        assert!(parse(&args(&["--keep-outputs"])).is_err());
+    }
+
+    #[test]
+    fn async_after_is_capped_at_the_default_unless_no_background() {
+        let cap = |a: &[&str]| parse(&args(a)).unwrap().0.max_async_after;
+        assert_eq!(cap(&[]), 120);
+        assert_eq!(cap(&["--timeout", "30"]), 30);
+        assert_eq!(cap(&["--no-background"]), 600);
     }
 
     #[test]
