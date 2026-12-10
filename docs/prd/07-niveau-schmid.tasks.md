@@ -127,7 +127,7 @@ Format : `- [ ] TNNN [P] [USn] <verbe> <chemin exact> (check : <commande>)`
 - [x] T091 Mesurer `wc -l src/agent.rs src/bash.rs src/context.rs` (SC-005)
 - [x] T092 Lancer un run réel court par backend disponible avec une image et une commande longue (check :
   journal)
-- [ ] T093 Banc complet SC-001 à SC-004 : `python3 bench/local/run.py run --out .work/bench-prd07 ...` (check :
+- [x] T093 Banc complet SC-001 à SC-004 : `python3 bench/local/run.py run --out .work/bench-prd07 ...` (check :
   rapport ; s'il n'est pas lancé, le dire)
 
 ## Dépendances et parallélisme
@@ -174,4 +174,22 @@ Constats après intégration, contre le PRD :
 - [x] T102 [US1] Borner `async_after` au défaut quand l'arrière-plan est actif : `max_async_after` calculé dans
   `src/main.rs`, appliqué dans `src/agent.rs` (décision 3 du PRD ; check :
   `cargo test async_after_is_capped` et `cargo test agent::`)
+
+## Résultats du banc (10/12/2026)
+Contrat de `.work/compare-big.md` (Opus 5.5, effort medium, cache 5m, 2 passes, ordre alterné), Claude Code
+2.1.341, script `.work/run-prd07.sh`, résultats `.work/bench-prd07-*`. La référence de `compare-big.md` date de
+Claude Code 2.1.334 : un témoin du même jour rejoue t10 à t23 avec le binaire de `main` d'avant le PRD 07
+(7f7dac7, `.work/bench-prd07-control-*`).
+
+| critère | mesure | verdict |
+|---|---|---|
+| SC-001 | t10 à t23 : 28/28 (témoin 28/28) | atteint |
+| SC-002 | 0,1576 $ par run contre 0,1541 $ pour le témoin du même jour, soit +2,3 % (0,124 $ en 2.1.334 : la hausse touche aussi le témoin) | atteint |
+| SC-003 | t29 et t30 : 4/4 dans les deux bras ; 0,0201 $ et 9 339 tokens par tâche réussie avec `view_media`, 0,1175 $ et 48 469 sans (le modèle décode le PNG en Python) | atteint |
+| SC-004 | t31 et t32 : 4/4 dans les deux bras, aucun délai dépassé ; un passage en arrière-plan avec le PRD 07, et 4 demandes de plus de 120 s sans lui | atteint, mais peu discriminant |
+| SC-005 | 1 500 lignes | atteint |
+| SC-006 | fmt, clippy et test, avec et sans `api` | atteint |
+
+Constat hors périmètre : dans 24 runs témoins sur 28 (18 sur 28 avec le PRD 07), la première commande finit par
+`ls ~/.claude/skills`, absent du sandbox, et l'appel compte comme une erreur (code 2).
 
