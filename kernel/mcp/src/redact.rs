@@ -270,7 +270,7 @@ const COMBINING_RUN: usize = 2;
 /// different texts never show the same (a real U+200B and the six characters
 /// `\u{200b}` stay apart) and two keys never merge. Not idempotent, by design: a value
 /// is projected once, where it leaves for a display or the journal, after every
-/// masking (`harness::shown` in `termorch-kernel-core`), never again. Only for what is
+/// masking (`harness::shown` in `orcharness-kernel-core`), never again. Only for what is
 /// shown: what runs keeps its text as written.
 pub fn printable(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());

@@ -305,14 +305,14 @@ pub enum TaskState {
     Closed,
 }
 
-/// Where the model of a session acts, and so which of termorch's guarantees hold for it.
+/// Where the model of a session acts, and so which of orcharness's guarantees hold for it.
 /// The host derives it from the engine's registry entry alone, and refuses an engine
 /// whose tools are not where its entry says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum Isolation {
-    /// Only through `run_code` in termorch's isolated kernel: its sandbox, the permission
+    /// Only through `run_code` in orcharness's isolated kernel: its sandbox, the permission
     /// mode's cards, the journal of each cell and the task's taint apply, and the engine
     /// process runs under `engine.sandbox` when the machine turns it on.
     Kernel,
@@ -332,7 +332,7 @@ pub struct TaskView {
     pub task_id: String,
     /// The repository, or the folder of a session without a project.
     pub repo: String,
-    /// Its engine id (`claude@termorch`, `codex`…).
+    /// Its engine id (`claude@orcharness`, `codex`…).
     pub engine: &'static str,
     /// The Claude account it runs on; absent for Codex.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -41,8 +41,8 @@
 //! after it, so the delay is not bounded by the interval when deltas are sparse.
 use super::{sanitize_ranges, stream::ready_end, SecretValues};
 use crate::engine::DeltaKind;
+use orcharness_kernel_store::redact;
 use std::time::{Duration, Instant};
-use termorch_kernel_store::redact;
 
 /// The longest end a stream keeps back for a token of a known format, and the context it
 /// keeps behind what it showed: longer than the tokens the redaction knows (an Anthropic
@@ -338,7 +338,7 @@ fn floor_boundary(text: &str, at: usize) -> usize {
 mod tests {
     use super::*;
     use crate::secret_values::{sanitize_all, Form};
-    use termorch_kernel_store::redact::REDACTED;
+    use orcharness_kernel_store::redact::REDACTED;
 
     const VALUE: &str = "Zx9-s3cr3t-Value-0123";
     /// A token of a known format (`sk-ant-` and 16 or more token characters), fake.

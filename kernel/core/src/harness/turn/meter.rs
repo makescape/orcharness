@@ -83,7 +83,7 @@ impl Meter {
         self.reported.clone_from(&self.response);
         let elapsed = self.started.elapsed().as_secs();
         if !self.full {
-            return Some(format!("[termorch] Turn elapsed: {elapsed}s."));
+            return Some(format!("[orcharness] Turn elapsed: {elapsed}s."));
         }
         let context = self
             .context
@@ -111,7 +111,7 @@ impl Meter {
             .usd()
             .filter(|_| measured)
             .map_or_else(|| "unknown".into(), |usd| format!("{usd:.4} USD"));
-        Some(format!("[termorch] Latest measured context: {context} tokens. Latest cache read: {cache}. Task total: {tokens} tokens. Estimated task cost: {cost}. Turn elapsed: {elapsed}s."))
+        Some(format!("[orcharness] Latest measured context: {context} tokens. Latest cache read: {cache}. Task total: {tokens} tokens. Estimated task cost: {cost}. Turn elapsed: {elapsed}s."))
     }
 }
 

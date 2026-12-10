@@ -1,11 +1,11 @@
 //! Which Python runs a task's kernel, and what its engine is told of it
 //! (DEV-ESC-83). In order: `HarnessConfig::python`, then what `locate_python`
-//! finds when it is not the machine's own (`TERMORCH_KERNEL_PYTHON`, an activated
-//! environment, a container's), then termorch's environment once it is prepared
+//! finds when it is not the machine's own (`ORCHARNESS_KERNEL_PYTHON`, an activated
+//! environment, a container's), then orcharness's environment once it is prepared
 //! (flag `kernel.python_env`), else the machine's Python as found.
 //!
 //! The environment is prepared out of any turn ([`Harness::prepare_python_env`]):
-//! by the host when it opens, in the background, and by `termorch
+//! by the host when it opens, in the background, and by `orcharness
 //! python-env prepare`. A task created meanwhile keeps the machine's Python for
 //! its life, and its engine is told so: never a package list that is not there.
 //!
@@ -15,14 +15,14 @@
 
 use super::{Harness, HarnessError};
 use crate::flags::Flag;
+use orcharness_kernel_python::python_env::{self, EnvError, Lookup, ManagedEnv, Prepared};
+use orcharness_kernel_python::{KernelError, Located};
+use orcharness_kernel_store::journal::{Journal, JournalError};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
-use termorch_kernel_python::python_env::{self, EnvError, Lookup, ManagedEnv, Prepared};
-use termorch_kernel_python::{KernelError, Located};
-use termorch_kernel_store::journal::{Journal, JournalError};
 
 type Rebuild = Box<dyn FnOnce() + Send>;
 type RebuildScheduler = Arc<dyn Fn(Rebuild) -> Result<(), String> + Send + Sync>;
@@ -33,15 +33,15 @@ static REBUILD_SCHEDULERS: Mutex<Vec<(Weak<Harness>, RebuildScheduler)>> = Mutex
 pub enum PythonSource {
     /// `HarnessConfig::python`, set by the driver.
     Configured,
-    /// `TERMORCH_KERNEL_PYTHON`.
+    /// `ORCHARNESS_KERNEL_PYTHON`.
     Explicit,
     /// An activated virtual or conda environment.
     Environment,
     /// The container made for the run (bench): its prompt stays as it is.
     Container,
-    /// termorch's environment, prepared from the machine's Python.
+    /// orcharness's environment, prepared from the machine's Python.
     Managed,
-    /// The machine's Python, termorch's environment being off, not ready or impossible.
+    /// The machine's Python, orcharness's environment being off, not ready or impossible.
     Machine,
 }
 
@@ -138,7 +138,7 @@ impl Harness {
         if let Some(path) = &self.config.python {
             return Some(path.clone());
         }
-        match termorch_kernel_python::locate_python()? {
+        match orcharness_kernel_python::locate_python()? {
             Located::Explicit(path) | Located::Environment(path) | Located::Container(path) => {
                 Some(path)
             }
@@ -162,7 +162,7 @@ impl Harness {
         if let Some(path) = &self.config.python {
             return Ok(self.described(path.clone(), PythonSource::Configured, None));
         }
-        let located = termorch_kernel_python::locate_python().ok_or(KernelError::NoPython)?;
+        let located = orcharness_kernel_python::locate_python().ok_or(KernelError::NoPython)?;
         let base = match located {
             Located::Explicit(path) => {
                 return Ok(self.described(path, PythonSource::Explicit, None));
@@ -242,7 +242,7 @@ impl Harness {
             json!({ "outcome": "altered", "env": dir, "reason": reason }),
         );
         if let Err(error) = journaled {
-            eprintln!("[termorch] python.env not journaled: {error}");
+            eprintln!("[orcharness] python.env not journaled: {error}");
         }
         let journal = Arc::clone(&self.journal);
         let (data, base, recipe) = (
@@ -253,7 +253,7 @@ impl Harness {
         let rebuild = move || {
             let prepared = python_env::prepare(&data, &base, &recipe);
             if let Err(error) = journal_prepared(&journal, &base, &prepared) {
-                eprintln!("[termorch] python.env not journaled: {error}");
+                eprintln!("[orcharness] python.env not journaled: {error}");
             }
         };
         let scheduler = REBUILD_SCHEDULERS
@@ -272,11 +272,11 @@ impl Harness {
         };
         if let Err(error) = spawned {
             self.python_env_rebuild.store(false, Ordering::SeqCst);
-            eprintln!("[termorch] Python environment not rebuilt: {error}");
+            eprintln!("[orcharness] Python environment not rebuilt: {error}");
         }
     }
 
-    /// Makes termorch's environment from the machine's Python when kernels may take
+    /// Makes orcharness's environment from the machine's Python when kernels may take
     /// it, out of any turn: it downloads and installs (about 30 s). One at a time
     /// per data directory; a new, replaced or failed installation is journaled
     /// (`python.env`, without a task), an environment already there is not, unless
@@ -346,7 +346,7 @@ fn journal_prepared(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use termorch_kernel_python::python_env::{Manifest, Package, Probe};
+    use orcharness_kernel_python::python_env::{Manifest, Package, Probe};
 
     fn env() -> ManagedEnv {
         let base = Probe {
@@ -414,10 +414,10 @@ mod tests {
             for env in [None, Some(env())] {
                 let note = chosen(source, env).note().unwrap();
                 assert!(
-                    crate::engine::termorch_kernel_beside_sandbox(&note).is_empty(),
+                    crate::engine::orcharness_kernel_beside_sandbox(&note).is_empty(),
                     "{note}"
                 );
-                assert!(!note.to_lowercase().contains("termorch"), "{note}");
+                assert!(!note.to_lowercase().contains("orcharness"), "{note}");
             }
         }
     }

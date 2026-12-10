@@ -15,7 +15,7 @@ pub enum AuthMethod {
     AgentProviders,
 }
 
-/// Where an instance billed to the API sends its requests: an address of termorch's,
+/// Where an instance billed to the API sends its requests: an address of orcharness's,
 /// never one a user or `providers.json` gives (`ApiEndpoint`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]

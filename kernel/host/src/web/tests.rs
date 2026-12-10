@@ -9,7 +9,7 @@ fn server(
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(listener) => listener,
         Err(error) if error.kind() == ErrorKind::PermissionDenied => {
-            termorch_kernel_sandbox::testing::skip(format!(
+            orcharness_kernel_sandbox::testing::skip(format!(
                 "the runner forbids the local socket: {error}"
             ));
             return None;

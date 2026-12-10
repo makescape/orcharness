@@ -42,7 +42,7 @@ fn inherited_stdout_is_bounded(escape: bool) {
     let mut command = Command::new("/bin/sh");
     command.args([
         "-c",
-        r#"printf '%s' "$$" > "$1/shell"; python3 "$1/holder.py" "$1" "$2" & read ready < "$1/ready"; test "$ready" = ready || exit 2; printf '__TERMORCH_KERNEL_ENV_PATH_START__/nominal__TERMORCH_KERNEL_ENV_PATH_END__'; exit 0"#,
+        r#"printf '%s' "$$" > "$1/shell"; python3 "$1/holder.py" "$1" "$2" & read ready < "$1/ready"; test "$ready" = ready || exit 2; printf '__ORCHARNESS_KERNEL_ENV_PATH_START__/nominal__ORCHARNESS_KERNEL_ENV_PATH_END__'; exit 0"#,
         "path-probe-fixture",
     ]);
     command

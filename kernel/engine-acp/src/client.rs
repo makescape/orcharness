@@ -1,20 +1,20 @@
-//! `fs/*` and `terminal/*`, the client methods termorch declares: each request that does
-//! something becomes a `run_code` cell termorch writes, so the policy, the cards of the
+//! `fs/*` and `terminal/*`, the client methods orcharness declares: each request that does
+//! something becomes a `run_code` cell orcharness writes, so the policy, the cards of the
 //! mode, the kernel's sandbox (read-only in Plan, protected paths) and the journal apply
-//! as to the model's own cells. A file is written by `termorch.write_file`, whose policy
+//! as to the model's own cells. A file is written by `orcharness.write_file`, whose policy
 //! gives protected paths their card. Paths are the task folder's only, never `.git`.
 //!
 //! A terminal runs its command to the end in its cell, within the cell's time limit:
 //! `terminal/create` answers once the command is over, and `terminal/output`,
 //! `wait_for_exit`, `kill` and `release` read what it left. No command runs in the
 //! background between two requests.
+use orcharness_kernel_core::engine::ToolResult;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Component, Path};
-use termorch_kernel_core::engine::ToolResult;
 
 /// Line of the cell's output that carries the answer, after this mark.
-const MARK: &str = "\u{1e}termorch-acp ";
+const MARK: &str = "\u{1e}orcharness-acp ";
 /// Largest file read: the cell's output reaches the engine up to 256 Kio, escaped.
 const READ_LIMIT: usize = 128 * 1024;
 /// Output kept of a command.
@@ -52,7 +52,7 @@ pub struct Terminals {
     done: HashMap<String, Value>,
 }
 
-/// Every client method termorch declares.
+/// Every client method orcharness declares.
 pub fn handles(method: &str) -> bool {
     method.starts_with("fs/") || method.starts_with("terminal/")
 }
@@ -149,7 +149,9 @@ fn plan_or_refuse(
 /// The answer to the request once its cell has run: `Err` with the reason otherwise.
 pub fn finish(op: Op, result: &ToolResult, terminals: &mut Terminals) -> Result<Value, String> {
     let output = match result {
-        ToolResult::Denied { reason, .. } => return Err(format!("refused by termorch: {reason}")),
+        ToolResult::Denied { reason, .. } => {
+            return Err(format!("refused by orcharness: {reason}"))
+        }
         ToolResult::Completed { output, .. } => output,
     };
     let answer = output["stdout"]
@@ -194,7 +196,7 @@ fn relative_dir(root: &Path, path: &str) -> Result<String, String> {
     if !given.is_absolute() {
         return Err(format!("{path}: path not absolute"));
     }
-    let canonical = termorch_kernel_platform::canonicalize(root).ok();
+    let canonical = orcharness_kernel_platform::canonicalize(root).ok();
     let rest = given
         .strip_prefix(root)
         .ok()
@@ -228,7 +230,7 @@ fn py(value: Value) -> String {
 }
 
 const READ_CELL: &str = r#"# fs/read_text_file {PATH}
-def _termorch_kernel_acp(path, line, limit):
+def _orcharness_kernel_acp(path, line, limit):
     try:
         with open(path, 'rb') as f:
             data = f.read({LIMIT} + 1)
@@ -242,17 +244,17 @@ def _termorch_kernel_acp(path, line, limit):
         start = max((line or 1) - 1, 0)
         text = ''.join(lines[start:] if limit is None else lines[start:start + limit])
     return {'content': text}
-print({MARK} + __import__('json').dumps(_termorch_kernel_acp({PATH_PY}, {LINE}, {LINES}), ensure_ascii=False))
-del _termorch_kernel_acp
+print({MARK} + __import__('json').dumps(_orcharness_kernel_acp({PATH_PY}, {LINE}, {LINES}), ensure_ascii=False))
+del _orcharness_kernel_acp
 "#;
 
 const WRITE_CELL: &str = r#"# fs/write_text_file {PATH}
-termorch.write_file({PATH_PY}, {CONTENT})
+orcharness.write_file({PATH_PY}, {CONTENT})
 print({MARK} + '{}')
 "#;
 
 const TERMINAL_CELL: &str = r#"# terminal/create: {SHOWN}
-def _termorch_kernel_acp(argv, env, cwd):
+def _orcharness_kernel_acp(argv, env, cwd):
     import os, signal, subprocess
     merged = dict(os.environ)
     merged.update(env)
@@ -275,8 +277,8 @@ def _termorch_kernel_acp(argv, env, cwd):
         kept = kept[1:]
     return {'output': kept.decode('utf-8', 'replace'), 'truncated': len(kept) < len(out),
             'exitCode': code, 'signal': sig}
-print({MARK} + __import__('json').dumps(_termorch_kernel_acp({ARGV}, {ENV}, {CWD}), ensure_ascii=False))
-del _termorch_kernel_acp
+print({MARK} + __import__('json').dumps(_orcharness_kernel_acp({ARGV}, {ENV}, {CWD}), ensure_ascii=False))
+del _orcharness_kernel_acp
 "#;
 
 /// The first line says what the cell does: the thread and the card show it. Values go
@@ -392,14 +394,14 @@ mod tests {
             panic!("a write is a cell");
         };
         assert!(code.starts_with("# fs/write_text_file a.txt\n"));
-        assert!(code.contains("termorch.write_file(\"a.txt\", \"x\\\"\\n\")"));
+        assert!(code.contains("orcharness.write_file(\"a.txt\", \"x\\\"\\n\")"));
         let run =
             json!({ "sessionId": "s", "command": "ls", "args": ["-l"], "cwd": "/w/task/src" });
         let Plan::Cell { code, .. } = plan("terminal/create", &run, root, &mut terminals) else {
             panic!("a command is a cell");
         };
         assert!(code.starts_with("# terminal/create: ls -l\n"));
-        assert!(code.contains("_termorch_kernel_acp([\"ls\",\"-l\"], {}, \"src\")"));
+        assert!(code.contains("_orcharness_kernel_acp([\"ls\",\"-l\"], {}, \"src\")"));
         let outside = json!({ "sessionId": "s", "path": "/etc/passwd" });
         assert!(matches!(
             plan("fs/read_text_file", &outside, root, &mut terminals),
@@ -419,8 +421,8 @@ mod tests {
         assert_eq!(
             code,
             "# fs/write_text_file a{CONTENT} b\n\
-             termorch.write_file(\"a{CONTENT}\\nb\", \"{PATH_PY}\\\"); import os #\")\n\
-             print(\"\\u001etermorch-acp \" + '{}')\n"
+             orcharness.write_file(\"a{CONTENT}\\nb\", \"{PATH_PY}\\\"); import os #\")\n\
+             print(\"\\u001eorcharness-acp \" + '{}')\n"
         );
     }
 

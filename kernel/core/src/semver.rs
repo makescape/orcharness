@@ -8,8 +8,8 @@
 //! `=1.2` as `1.2.*` where T3 Code reads `1.2.0`. A manifest written for one would mean
 //! something else to the other.
 //!
-//! Read by [`crate::compat`], the manifest of termorch-kernel-host and of the CLI and the bench, and
-//! by [`crate::engine_program`], the rule of which program version termorch runs.
+//! Read by [`crate::compat`], the manifest of orcharness-kernel-host and of the CLI and the bench, and
+//! by [`crate::engine_program`], the rule of which program version orcharness runs.
 
 /// A stable version: three numbers, nothing after. A prerelease or a build is unknown to
 /// the manifest, as in T3 Code.

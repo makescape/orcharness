@@ -1,5 +1,5 @@
 [package]
-name = "termorch-kernel-core"
+name = "orcharness-kernel-core"
 description = "Harness: turn orchestration, Engine trait, permissions, and cards."
 version.workspace = true
 edition.workspace = true
@@ -16,14 +16,14 @@ orchestration = []
 
 [dependencies]
 aho-corasick.workspace = true
-termorch-kernel-platform.workspace = true
-termorch-kernel-git.workspace = true
-termorch-kernel-python.workspace = true
-termorch-kernel-mcp.workspace = true
-termorch-kernel-frames.workspace = true
-termorch-kernel-sandbox.workspace = true
-termorch-kernel-search.workspace = true
-termorch-kernel-store.workspace = true
+orcharness-kernel-platform.workspace = true
+orcharness-kernel-git.workspace = true
+orcharness-kernel-python.workspace = true
+orcharness-kernel-mcp.workspace = true
+orcharness-kernel-frames.workspace = true
+orcharness-kernel-sandbox.workspace = true
+orcharness-kernel-search.workspace = true
+orcharness-kernel-store.workspace = true
 ignore.workspace = true
 libc.workspace = true
 serde.workspace = true

@@ -24,14 +24,14 @@ pub use base::{moves_base, task_base, Bases, Conflicted};
 use super::resume::unfinished_turn;
 use super::{Harness, HarnessError, Reopened, Task};
 use crate::flags::Flag;
-use serde::Serialize;
-use serde_json::{json, Value};
-use std::path::Path;
-use termorch_kernel_git::{
+use orcharness_kernel_git::{
     check_merge_tree, dirty_files, files_with_markers, merge_trees, project_head, read_history,
     FileChange, GitError,
 };
-use termorch_kernel_store::journal::Event;
+use orcharness_kernel_store::journal::Event;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::path::Path;
 
 /// Paths a refusal names before "and N others".
 const NAMED: usize = 10;
@@ -179,7 +179,7 @@ impl Harness {
         }
         // The folder as it is, on no ref: a conflict leaves the checkpoints as they were.
         let theirs = task.worktree.freeze_now(
-            &format!("termorch {} · folder before the replay", task.id),
+            &format!("orcharness {} · folder before the replay", task.id),
             &task.scratch,
         )?;
         let merged = merge_trees(&repo, &old, &head, &theirs)?;
@@ -189,7 +189,7 @@ impl Harness {
                 format!(
                     "conflicts between the task and the project's commit {} in: {}. Nothing changed. \
                      To put them in the task's folder and have a turn resolve them: \
-                     termorch-kernel task rebase {} --with-conflicts",
+                     orcharness-kernel task rebase {} --with-conflicts",
                     short(&head),
                     named(&merged.conflicts),
                     task.id
@@ -203,7 +203,7 @@ impl Harness {
         let project_dirty = dirty_files(&repo)?;
         let backup = task.worktree.checkpoint(
             &format!(
-                "termorch {} · before the replay on {}",
+                "orcharness {} · before the replay on {}",
                 task.id,
                 short(&head)
             ),
@@ -220,7 +220,7 @@ impl Harness {
             ));
         }
         let message = format!(
-            "termorch {} · replay on the project's commit {}",
+            "orcharness {} · replay on the project's commit {}",
             task.id,
             short(&head)
         );
@@ -303,7 +303,7 @@ impl Harness {
         rebased
     }
 
-    /// The open task's `termorch.grep` index and overlay start again from its base
+    /// The open task's `orcharness.grep` index and overlay start again from its base
     /// now (`task.worktree.base`): the index of that commit is built (or opened, it
     /// is shared by commit) in the background, as when a task opens; until it is
     /// ready, a search reads the files. Without the index (flag off) nothing changes.
@@ -366,8 +366,8 @@ impl Harness {
     fn in_sessions(&self, p: &Value) -> bool {
         let folder = Path::new(p["worktree"].as_str().unwrap_or_default());
         let folder =
-            termorch_kernel_platform::canonicalize(folder).unwrap_or_else(|_| folder.into());
-        termorch_kernel_platform::canonicalize(self.config.data_dir.join("sessions"))
+            orcharness_kernel_platform::canonicalize(folder).unwrap_or_else(|_| folder.into());
+        orcharness_kernel_platform::canonicalize(self.config.data_dir.join("sessions"))
             .is_ok_and(|root| folder.starts_with(root))
     }
 

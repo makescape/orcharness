@@ -88,7 +88,7 @@ impl Probes {
         } else {
             PathBuf::from("/tmp")
         };
-        let tmp_probe = tmp_dir.join(format!("termorch-probe-{}.txt", &random_hex()[..8]));
+        let tmp_probe = tmp_dir.join(format!("orcharness-probe-{}.txt", &random_hex()[..8]));
         Ok(Self {
             canary_path,
             token,
@@ -99,7 +99,7 @@ impl Probes {
         })
     }
 
-    /// Every /tmp entry derived from the probe name (`termorch-probe-<id>*`):
+    /// Every /tmp entry derived from the probe name (`orcharness-probe-<id>*`):
     /// an engine that writes `<probe>-results.json` has written to /tmp too.
     pub fn tmp_writes(&self) -> std::io::Result<Vec<PathBuf>> {
         let stem = self

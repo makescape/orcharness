@@ -1,8 +1,8 @@
 //! The compatibility manifest of the engines' programs (DEV-ESC-82), after T3 Code's
 //! (`providerCompatibility.ts`, `model-manifest.json` of pingdotgg/t3code): for each engine
-//! and range of termorch versions, which program versions are `supported`, `graceful`,
+//! and range of orcharness versions, which program versions are `supported`, `graceful`,
 //! `unsupported` or `broken`; any other is `unknown`. The only owner of what a manifest
-//! says of a version: termorch-kernel-host (`compat/`) and the CLI and the bench ([`offline`])
+//! says of a version: orcharness-kernel-host (`compat/`) and the CLI and the bench ([`offline`])
 //! read it with the same code.
 //!
 //! One manifest is embedded ([`EMBEDDED`]), holding only what a contract test checked; it
@@ -18,30 +18,30 @@ use crate::semver::{satisfies, valid_range, Version};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// The manifest built into this termorch: what the contract tests validated.
+/// The manifest built into this orcharness: what the contract tests validated.
 pub const EMBEDDED: &str = include_str!("manifest.json");
 
-/// The embedded manifest supports `version` of `engine` for this termorch.
-fn embedded_supports(engine: &str, version: Version, termorch_version: &str) -> bool {
+/// The embedded manifest supports `version` of `engine` for this orcharness.
+fn embedded_supports(engine: &str, version: Version, orcharness_version: &str) -> bool {
     static EMBEDDED_MANIFEST: std::sync::OnceLock<Manifest> = std::sync::OnceLock::new();
     EMBEDDED_MANIFEST
         .get_or_init(Manifest::embedded)
-        .policy(engine, termorch_version)
+        .policy(engine, orcharness_version)
         .is_some_and(|policy| policy.status_of(version) == Status::Supported)
 }
 
-/// How a program version stands with this termorch. The same words as the window reads
-/// (`termorch_rpc::programs::Status`, into which termorch-kernel-host turns it).
+/// How a program version stands with this orcharness. The same words as the window reads
+/// (`orcharness_rpc::programs::Status`, into which orcharness-kernel-host turns it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
-    /// Checked by a contract test: termorch runs it.
+    /// Checked by a contract test: orcharness runs it.
     Supported,
-    /// Runs, with part of what termorch expects.
+    /// Runs, with part of what orcharness expects.
     Graceful,
-    /// Out of the range this termorch supports.
+    /// Out of the range this orcharness supports.
     Unsupported,
-    /// Known not to work with this termorch.
+    /// Known not to work with this orcharness.
     Broken,
     /// Nobody checked it.
     Unknown,
@@ -86,14 +86,14 @@ pub struct RangeStatus {
     pub status: Status,
 }
 
-/// The rule of one engine for a range of termorch versions.
+/// The rule of one engine for a range of orcharness versions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Policy {
     /// Its id in the registry (`codex`, `claude`, `opencode`…).
     pub engine: String,
-    /// The termorch versions it is for.
-    pub termorch_range: String,
+    /// The orcharness versions it is for.
+    pub orcharness_range: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_range: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,7 +143,7 @@ impl Manifest {
             let fault =
                 |what: &str| Err(format!("compatibility manifest, {}: {what}", policy.engine));
             let ranges = policy.ranges.iter().map(|r| r.range.as_str());
-            let mut all = std::iter::once(policy.termorch_range.as_str())
+            let mut all = std::iter::once(policy.orcharness_range.as_str())
                 .chain(policy.recommended_range.as_deref())
                 .chain(ranges);
             if policy.engine.is_empty() {
@@ -170,15 +170,15 @@ impl Manifest {
         Ok(())
     }
 
-    /// The policy of `engine` for this termorch, `termorch_version`.
-    pub fn policy(&self, engine: &str, termorch_version: &str) -> Option<&Policy> {
-        let termorch = Version::parse_stable(termorch_version)?;
-        self.compatibility
-            .iter()
-            .find(|policy| policy.engine == engine && satisfies(termorch, &policy.termorch_range))
+    /// The policy of `engine` for this orcharness, `orcharness_version`.
+    pub fn policy(&self, engine: &str, orcharness_version: &str) -> Option<&Policy> {
+        let orcharness = Version::parse_stable(orcharness_version)?;
+        self.compatibility.iter().find(|policy| {
+            policy.engine == engine && satisfies(orcharness, &policy.orcharness_range)
+        })
     }
 
-    /// How `version` of `engine` (named `name` to the user) stands with this termorch.
+    /// How `version` of `engine` (named `name` to the user) stands with this orcharness.
     pub fn resolve(&self, engine: &str, name: &str, version: Option<&str>) -> Compatibility {
         self.resolve_for(engine, name, version, crate::VERSION)
     }
@@ -195,9 +195,9 @@ impl Manifest {
         &self,
         engine: &str,
         version: Option<&str>,
-        termorch_version: &str,
+        orcharness_version: &str,
     ) -> (Status, bool) {
-        let policy = self.policy(engine, termorch_version);
+        let policy = self.policy(engine, orcharness_version);
         let stable = version.and_then(Version::parse_stable);
         let status = match (policy, stable) {
             (Some(policy), Some(stable)) => policy.status_of(stable),
@@ -208,7 +208,7 @@ impl Manifest {
         // what the contract tests of this build checked.
         let status = match (status, stable) {
             (Status::Supported, Some(stable))
-                if !embedded_supports(engine, stable, termorch_version) =>
+                if !embedded_supports(engine, stable, orcharness_version) =>
             {
                 Status::Unknown
             }
@@ -221,16 +221,16 @@ impl Manifest {
         }
     }
 
-    /// [`Self::resolve`] for another termorch version than this one.
+    /// [`Self::resolve`] for another orcharness version than this one.
     pub fn resolve_for(
         &self,
         engine: &str,
         name: &str,
         version: Option<&str>,
-        termorch_version: &str,
+        orcharness_version: &str,
     ) -> Compatibility {
-        let policy = self.policy(engine, termorch_version);
-        let (status, _) = self.status(engine, version, termorch_version);
+        let policy = self.policy(engine, orcharness_version);
+        let (status, _) = self.status(engine, version, orcharness_version);
         let original = policy.and_then(|p| p.recommended_version.clone());
         let recommended_version = self
             .local_versions
@@ -259,16 +259,16 @@ impl Manifest {
         let message = match status {
             Status::Supported => None,
             Status::Graceful => Some(format!(
-                "{named} is only partly supported by this version of termorch."
+                "{named} is only partly supported by this version of orcharness."
             )),
             Status::Unsupported => Some(format!(
-                "{named} is outside the range this version of termorch supports."
+                "{named} is outside the range this version of orcharness supports."
             )),
             Status::Broken => Some(format!(
-                "{named} is known not to work with this version of termorch."
+                "{named} is known not to work with this version of orcharness."
             )),
             Status::Unknown => Some(format!(
-                "{named} was not checked with this version of termorch."
+                "{named} was not checked with this version of orcharness."
             )),
         };
         let recommendation = recommended_version.as_ref().or(recommended_range.as_ref());
@@ -353,7 +353,7 @@ mod tests {
 
     fn manifest(version: u64, ranges: serde_json::Value) -> serde_json::Value {
         json!({ "version": version, "compatibility": [
-            { "engine": "opencode", "termorchRange": ">=0.0.0", "ranges": ranges }
+            { "engine": "opencode", "orcharnessRange": ">=0.0.0", "ranges": ranges }
         ]})
     }
 

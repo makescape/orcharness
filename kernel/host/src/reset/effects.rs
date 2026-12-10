@@ -17,7 +17,7 @@ pub(super) struct System;
 
 impl Effects for System {
     fn logout(&self, original: &Path, account: &str) -> Result<(), String> {
-        use termorch_kernel_engine_claude::{
+        use orcharness_kernel_engine_claude::{
             accounts::{account_dir, AccountId},
             ClaudeConfig,
         };
@@ -39,7 +39,7 @@ impl Effects for System {
         }
         let mut config = ClaudeConfig::for_account(original, &id);
         config.request_timeout = std::time::Duration::from_secs(30);
-        termorch_kernel_engine_claude::auth::logout(&config).map_err(|e| e.to_string())
+        orcharness_kernel_engine_claude::auth::logout(&config).map_err(|e| e.to_string())
     }
 
     fn remove_key(&self, original: &Path, reference: &str) -> Result<(), String> {
@@ -53,7 +53,7 @@ impl Effects for System {
         tasks: &std::collections::BTreeSet<String>,
     ) -> Result<(), String> {
         fs::protect(common)?;
-        termorch_kernel_git::reset_repository(common, worktrees, tasks).map_err(|e| e.to_string())
+        orcharness_kernel_git::reset_repository(common, worktrees, tasks).map_err(|e| e.to_string())
     }
 }
 

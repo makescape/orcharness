@@ -1,9 +1,9 @@
 //! Sum only journaled cost increments. Cumulative task totals would count earlier
 //! turns again and include work outside the requested time window.
 use crate::engines::Entry;
+use orcharness_kernel_store::journal::Event;
 use serde_json::Value;
 use std::collections::HashMap;
-use termorch_kernel_store::journal::Event;
 
 pub(super) struct Cost {
     pub usd: Option<f64>,
@@ -94,7 +94,12 @@ mod tests {
     #[test]
     fn increments_include_agents_without_summing_task_totals() {
         let events = [
-            event("a", 1, "turn.started", json!({"engine": "termorch-codex"})),
+            event(
+                "a",
+                1,
+                "turn.started",
+                json!({"engine": "orcharness-codex"}),
+            ),
             event("a", 1, "engine.codex.usage", json!({})),
             event(
                 "a",
@@ -108,7 +113,12 @@ mod tests {
                 "budget.usage",
                 json!({"source": "agent", "usd": 21, "added": {"usd": 0.5}}),
             ),
-            event("a", 2, "turn.started", json!({"engine": "termorch-claude"})),
+            event(
+                "a",
+                2,
+                "turn.started",
+                json!({"engine": "orcharness-claude"}),
+            ),
             event(
                 "a",
                 2,
@@ -182,7 +192,12 @@ mod tests {
                 payload["models"][0]["estimated"] = json!(false);
             }
             [
-                event("a", 1, "turn.started", json!({"engine": "termorch-codex"})),
+                event(
+                    "a",
+                    1,
+                    "turn.started",
+                    json!({"engine": "orcharness-codex"}),
+                ),
                 event("a", 1, "budget.usage", payload),
             ]
         };

@@ -6,11 +6,11 @@ use super::usage::{
 };
 use super::{is_ours, ClaudeEngine, DELEGATE_ID, PROPOSE_PLAN_ID};
 use crate::Mode;
+use orcharness_kernel_core::engine::{DeltaKind, EngineError, EngineStep, TokenUsage};
 use serde_json::{json, Value};
-use termorch_kernel_core::engine::{DeltaKind, EngineError, EngineStep, TokenUsage};
 
 /// Cuts of one turn left to Claude Code's own thinking resumption (`resumable: true`),
-/// including across follow-up prompts; past them termorch interrupts, as for a cut without
+/// including across follow-up prompts; past them orcharness interrupts, as for a cut without
 /// the signal. Set with commit d66e0cb (24/11/2026) without a measurement: the server flag
 /// behind the signal was off on both of the owner's accounts, so no real resumption was seen.
 const MAX_THINKING_RESUMPTIONS: u8 = 3;
@@ -44,7 +44,7 @@ pub(super) fn foreground_progress(message: &Value) -> bool {
     }
 }
 
-/// The closed list of what extends the turn timeout ([`termorch_kernel_core::engine::turn_deadline`]):
+/// The closed list of what extends the turn timeout ([`orcharness_kernel_core::engine::turn_deadline`]):
 /// new content of the model for the current request, a main-thread `stream_event` delta of text
 /// (`text_delta`) or reasoning (`thinking_delta`) that is not empty. Nothing else: no block or
 /// message start or stop, no complete `assistant` frame, no tool call's arguments, no ping,
@@ -81,7 +81,7 @@ pub(super) fn was_interrupted(message: &Value) -> bool {
 
 impl ClaudeEngine {
     fn tracks_cell_refusals(&self) -> bool {
-        self.config.mode == Mode::Termorch
+        self.config.mode == Mode::Orcharness
             && self.permission_mode == super::ClaudePermissionMode::Auto
     }
 
@@ -146,7 +146,7 @@ impl ClaudeEngine {
                 });
                 self.check_init(&message)?;
             }
-            // Claude Code's own compaction (`SDKCompactBoundaryMessage`): termorch neither
+            // Claude Code's own compaction (`SDKCompactBoundaryMessage`): orcharness neither
             // starts nor prevents it here, it only records each one with what the SDK says of it.
             Some("system") if message["subtype"] == "compact_boundary" => {
                 let meta = &message["compact_metadata"];
@@ -304,7 +304,7 @@ impl ClaudeEngine {
                 match event["type"].as_str() {
                     Some("message_start") => {
                         self.end_streamed_request();
-                        self.awaiting_answer = self.config.mode == Mode::Termorch;
+                        self.awaiting_answer = self.config.mode == Mode::Orcharness;
                         self.streaming_request = event["message"]["id"].as_str().map(str::to_owned);
                         if let Some((id, tokens)) = request_tokens(event) {
                             let model = event["message"]["model"].clone();
@@ -450,7 +450,7 @@ impl ClaudeEngine {
                             payload: Value::Null,
                         });
                     }
-                    if block["type"] == "tool_result" && self.config.mode != Mode::Termorch {
+                    if block["type"] == "tool_result" && self.config.mode != Mode::Orcharness {
                         self.steps.push_back(EngineStep::Event {
                             kind: "claude.tool_result".into(),
                             payload: json!({

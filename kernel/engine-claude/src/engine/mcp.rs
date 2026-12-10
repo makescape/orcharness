@@ -1,9 +1,9 @@
-//! Termorch's MCP server, as far as it answers outside a tool call.
+//! Orcharness's MCP server, as far as it answers outside a tool call.
 use super::TOOL_NAME;
 use crate::stream::{ClaudeProcess, StreamError};
 use crate::MCP_SERVER;
+use orcharness_kernel_core::engine::{render_result, turn_limit_note, Capabilities, ToolResult};
 use serde_json::{json, Value};
-use termorch_kernel_core::engine::{render_result, turn_limit_note, Capabilities, ToolResult};
 
 /// `CallToolResult` of `run_code`: its text, then each image it showed as an
 /// MCP `ImageContent` (`type`, base64 `data`, `mimeType`), which Claude Code
@@ -22,7 +22,7 @@ pub fn tool_result(result: &ToolResult) -> Value {
     json!({ "content": content, "isError": !success })
 }
 
-/// JSON-RPC answer of termorch's MCP server to everything except `tools/call`.
+/// JSON-RPC answer of orcharness's MCP server to everything except `tools/call`.
 pub fn mcp_reply(message: &Value, capabilities: &Capabilities) -> Value {
     let id = message.get("id").cloned();
     let method = message["method"].as_str().unwrap_or_default();
@@ -36,7 +36,7 @@ pub fn mcp_reply(message: &Value, capabilities: &Capabilities) -> Value {
             let mut tools = vec![json!({
                 "name": TOOL_NAME,
                 "description": capabilities.tool_description(),
-                "inputSchema": termorch_kernel_core::engine::tool_input_schema(),
+                "inputSchema": orcharness_kernel_core::engine::tool_input_schema(),
             })];
             // `delegate`, then the worker tools, as the task has them.
             for tool in capabilities.tools() {

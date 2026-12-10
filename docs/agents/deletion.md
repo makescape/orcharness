@@ -14,6 +14,6 @@ retried. Usage read from the journal loses those turns. The deleted events leave
 `secure_delete` zeroes the pages they free, the search index is rewritten without them (`optimize`) and the write-ahead log
 is checkpointed and emptied; a reader of another connection can keep old pages in that log until the next checkpoint.
 
-Run `termorch-kernel task delete <task>` to permanently remove a CLI task. Use the same `--data`
-directory as `termorch-kernel run` if it was overridden. The command reports what was removed and
+Run `orcharness-kernel task delete <task>` to permanently remove a CLI task. Use the same `--data`
+directory as `orcharness-kernel run` if it was overridden. The command reports what was removed and
 returns an error for an unknown task or when the journal still has an unfinished turn for it.

@@ -1,6 +1,6 @@
 //! The command that updates a program, from who installed it. `command` is only shown,
 //! quoted as a terminal would read it: the program's name (`codex update`), never the
-//! path of the binary. Termorch runs `executable` with `args`, never through a shell. A
+//! path of the binary. Orcharness runs `executable` with `args`, never through a shell. A
 //! tool that runs only through one (an npm `.cmd` shim on Windows) leaves the command
 //! to the user.
 use super::owner::{ManualVia, Os, Owner};
@@ -52,7 +52,7 @@ fn command_line(shown: &str, args: &[String], os: Os) -> String {
         .join(" ")
 }
 
-/// A script a shell must run: not termorch's to start.
+/// A script a shell must run: not orcharness's to start.
 fn runs_through_a_shell(tool: &Path) -> bool {
     tool.extension()
         .and_then(|e| e.to_str())
@@ -196,11 +196,11 @@ fn planned(owner: &Owner, version: Option<&str>) -> Option<Planned> {
                 Vec::new(),
             )
         }
-        Owner::Termorch { .. } | Owner::Manual { .. } | Owner::Missing => return None,
+        Owner::Orcharness { .. } | Owner::Manual { .. } | Owner::Missing => return None,
     })
 }
 
-/// The update termorch runs for `owner`, to `version` when its installer [`pins`] one:
+/// The update orcharness runs for `owner`, to `version` when its installer [`pins`] one:
 /// `None` for its own copy, an install nothing proves, or a tool that is missing or runs
 /// only through a shell.
 pub fn update_action(owner: &Owner, os: Os, version: Option<&str>) -> Option<UpdateAction> {
@@ -217,7 +217,7 @@ pub fn update_action(owner: &Owner, os: Os, version: Option<&str>) -> Option<Upd
     })
 }
 
-/// The command the user runs by hand when termorch cannot: the planned one when its tool
+/// The command the user runs by hand when orcharness cannot: the planned one when its tool
 /// is missing or runs through a shell, Chocolatey's own. Never executed.
 pub fn manual_command(owner: &Owner, os: Os, version: Option<&str>) -> Option<String> {
     if update_action(owner, os, version).is_some() {
@@ -317,7 +317,7 @@ mod tests {
 
     /// No command runs through a shell: a missing tool or a `.cmd` leaves it to the user.
     #[test]
-    fn a_command_termorch_kernel_cannot_run_is_shown_to_the_user() {
+    fn a_command_orcharness_kernel_cannot_run_is_shown_to_the_user() {
         let windows = Owner::Npm {
             prefix: "C:/Users/k/AppData/Roaming/npm".into(),
             package: "@anthropic-ai/claude-code".into(),
@@ -341,9 +341,9 @@ mod tests {
     }
 
     #[test]
-    fn termorch_kernel_s_copy_and_unknown_installs_have_no_command() {
+    fn orcharness_kernel_s_copy_and_unknown_installs_have_no_command() {
         for owner in [
-            Owner::Termorch {
+            Owner::Orcharness {
                 path: "/d/runtime/codex".into(),
             },
             Owner::Manual {

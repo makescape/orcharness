@@ -60,7 +60,7 @@ pub(super) fn lock(file: &std::fs::File) -> io::Result<()> {
     }
 }
 
-/// Variables kept from termorch's environment: how this machine reaches PyPI.
+/// Variables kept from orcharness's environment: how this machine reaches PyPI.
 const KEPT: &[&str] = &[
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -147,7 +147,7 @@ pub(super) fn run(mut command: Command, timeout: Duration) -> Result<String, Str
         // running them. Killing the launcher closes the job and stops the tree.
         let args: Vec<_> = command.get_args().collect();
         let mut launcher =
-            termorch_kernel_sandbox::unconfined_command(Path::new(command.get_program()), &args)
+            orcharness_kernel_sandbox::unconfined_command(Path::new(command.get_program()), &args)
                 .map_err(|error| format!("{program}: {error}"))?;
         launcher
             .env_clear()

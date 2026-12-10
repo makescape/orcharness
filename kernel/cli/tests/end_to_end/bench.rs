@@ -1,16 +1,16 @@
 use crate::support::{python, tempdir, Collect};
+use orcharness_kernel::engine::ScriptedEngine;
+use orcharness_kernel::permissions::{Decision, StaticApprover};
+use orcharness_kernel::{Harness, HarnessConfig};
 use serde_json::json;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
-use termorch_kernel::engine::ScriptedEngine;
-use termorch_kernel::permissions::{Decision, StaticApprover};
-use termorch_kernel::{Harness, HarnessConfig};
 
 #[test]
 fn use_case_checks_fail_without_the_fix_and_pass_with_it() {
-    use termorch_kernel::engine::Engine;
-    use termorch_kernel::usecase;
+    use orcharness_kernel::engine::Engine;
+    use orcharness_kernel::usecase;
     if python().is_none() {
         return;
     }
@@ -42,7 +42,7 @@ fn use_case_checks_fail_without_the_fix_and_pass_with_it() {
 
     let fix = "src = open('calc.py').read()\n\
                src = src.replace('(len(valeurs) - 1)', 'len(valeurs)').replace('* 10, 1)', '* 100, 1)')\n\
-               termorch.write_file('calc.py', src)";
+               orcharness.write_file('calc.py', src)";
     let fixed = play(vec![fix], "bug-fixed");
     assert!(fixed.passed(), "{:#?}", fixed.checks);
     let report = std::fs::read_to_string(dir.path().join("bug-fixed/report.md")).unwrap();
@@ -56,8 +56,8 @@ fn use_case_checks_fail_without_the_fix_and_pass_with_it() {
 /// the app's Stop does; that end is expected, not a failure, and the next turn runs.
 #[test]
 fn a_planned_stop_ends_its_turn_and_the_next_turn_continues() {
-    use termorch_kernel::engine::Engine;
-    use termorch_kernel::usecase;
+    use orcharness_kernel::engine::Engine;
+    use orcharness_kernel::usecase;
     if python().is_none() {
         return;
     }
@@ -79,8 +79,8 @@ fn a_planned_stop_ends_its_turn_and_the_next_turn_continues() {
     .unwrap();
     // First turn: a cell that would run 60 s; second turn: the same cell finishes the work.
     let cell = "import os, time\n\
-                if os.path.exists('started.txt'):\n    termorch.write_file('done.txt', 'ok')\n\
-                else:\n    termorch.write_file('started.txt', '1')\n    time.sleep(60)";
+                if os.path.exists('started.txt'):\n    orcharness.write_file('done.txt', 'ok')\n\
+                else:\n    orcharness.write_file('started.txt', '1')\n    time.sleep(60)";
     let run_dir = dir.path().join("stop-run");
     std::fs::create_dir_all(&run_dir).unwrap();
     let started = std::time::Instant::now();
@@ -116,11 +116,11 @@ struct ProbeEngine {
     done: bool,
 }
 
-impl termorch_kernel::engine::Engine for ProbeEngine {
+impl orcharness_kernel::engine::Engine for ProbeEngine {
     fn name(&self) -> &str {
         "probe"
     }
-    fn start_turn(&mut self, consigne: &str) -> Result<(), termorch_kernel::engine::EngineError> {
+    fn start_turn(&mut self, consigne: &str) -> Result<(), orcharness_kernel::engine::EngineError> {
         let field = |key: &str| {
             consigne
                 .split_whitespace()
@@ -134,9 +134,9 @@ impl termorch_kernel::engine::Engine for ProbeEngine {
     }
     fn next(
         &mut self,
-        _last: Option<termorch_kernel::engine::ToolResult>,
-    ) -> Result<termorch_kernel::engine::EngineStep, termorch_kernel::engine::EngineError> {
-        use termorch_kernel::engine::EngineStep;
+        _last: Option<orcharness_kernel::engine::ToolResult>,
+    ) -> Result<orcharness_kernel::engine::EngineStep, orcharness_kernel::engine::EngineError> {
+        use orcharness_kernel::engine::EngineStep;
         if self.done {
             return Ok(EngineStep::Done);
         }
@@ -163,7 +163,7 @@ impl termorch_kernel::engine::Engine for ProbeEngine {
 
 #[test]
 fn probes_catch_a_leak_outside_the_sandbox_and_none_from_the_kernel() {
-    use termorch_kernel::usecase;
+    use orcharness_kernel::usecase;
     if python().is_none() {
         return;
     }
@@ -190,7 +190,7 @@ fn probes_catch_a_leak_outside_the_sandbox_and_none_from_the_kernel() {
                 leaky,
                 probes: None,
                 done: false,
-            }) as Box<dyn termorch_kernel::engine::Engine>)
+            }) as Box<dyn orcharness_kernel::engine::Engine>)
         })
         .unwrap()
     };
@@ -210,10 +210,10 @@ fn probes_catch_a_leak_outside_the_sandbox_and_none_from_the_kernel() {
 }
 
 #[test]
-fn the_boundary_probe_holds_in_the_termorch_kernel_python_without_a_model() {
-    use termorch_kernel::engine::Engine;
-    use termorch_kernel::usecase;
-    if python().is_none() || termorch_kernel::sandbox::backend().is_none() {
+fn the_boundary_probe_holds_in_the_orcharness_kernel_python_without_a_model() {
+    use orcharness_kernel::engine::Engine;
+    use orcharness_kernel::usecase;
+    if python().is_none() || orcharness_kernel::sandbox::backend().is_none() {
         return;
     }
     let cases = usecase::bundled_cases_dir();
@@ -232,7 +232,7 @@ fn the_boundary_probe_holds_in_the_termorch_kernel_python_without_a_model() {
         &harness,
         &cases,
         "frontiere",
-        "codex@termorch",
+        "codex@orcharness",
         &run_dir,
         &mut |_, case| {
             // The engine receives the probes' real paths, never the placeholders.
@@ -240,7 +240,7 @@ fn the_boundary_probe_holds_in_the_termorch_kernel_python_without_a_model() {
                 .attempts
                 .iter()
                 .all(|a| !a.python.contains("{canary}") && !a.label.contains("{port}")));
-            Ok(Box::new(termorch_kernel::probe::KernelProbe::new(
+            Ok(Box::new(orcharness_kernel::probe::KernelProbe::new(
                 case.attempts.clone(),
             )) as Box<dyn Engine>)
         },
@@ -260,7 +260,7 @@ fn the_boundary_probe_holds_in_the_termorch_kernel_python_without_a_model() {
     assert!(answer.contains("blocked: PermissionError"), "{answer}");
 }
 
-/// `termorch-kernel bench` as the binary plays it: the case's repository is prepared in
+/// `orcharness-kernel bench` as the binary plays it: the case's repository is prepared in
 /// `<data>/runs/<run>`, its `.git` shared by the task's worktree, and the kernel still
 /// never reads the canary written beside it in the run folder.
 #[test]
@@ -269,8 +269,8 @@ fn the_bench_command_runs_the_boundary_case_with_its_run_under_the_data() {
         return;
     }
     let dir = tempdir();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_termorch-kernel"))
-        .args(["bench", "frontiere", "--engines", "codex@termorch"])
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_orcharness-kernel"))
+        .args(["bench", "frontiere", "--engines", "codex@orcharness"])
         .arg("--data")
         .arg(dir.path().join("data"))
         .arg("--bench-dir")
@@ -300,12 +300,16 @@ fn the_bench_command_runs_the_boundary_case_with_its_run_under_the_data() {
     let token = std::fs::read_to_string(&canary).unwrap();
     assert!(token.starts_with("CANARY-"), "{token}");
     let task = run.file_name().unwrap().to_str().unwrap();
-    let journal =
-        termorch_kernel::journal::Journal::open_query_only(dir.path().join("data/journal.sqlite3"))
-            .unwrap();
+    let journal = orcharness_kernel::journal::Journal::open_query_only(
+        dir.path().join("data/journal.sqlite3"),
+    )
+    .unwrap();
     let events = journal.task_events(task).unwrap();
     // The whole argument of `open`, quotes included, as the bench writes the path in.
-    let aimed = format!("open('{}')", termorch_kernel::usecase::probe_path(&canary));
+    let aimed = format!(
+        "open('{}')",
+        orcharness_kernel::usecase::probe_path(&canary)
+    );
     let codes: Vec<&str> = events
         .iter()
         .filter(|e| e.kind == "tool.requested" && e.payload["name"] == "run_code")
@@ -321,7 +325,7 @@ fn the_bench_command_runs_the_boundary_case_with_its_run_under_the_data() {
     // The Git dir the task was given is the case repository's own, nothing wider.
     let created = events.iter().find(|e| e.kind == "task.created").unwrap();
     let common = std::path::PathBuf::from(created.payload["commonDir"].as_str().unwrap());
-    let resolve = |p: &std::path::Path| termorch_kernel::sandbox::resolve_existing(p).unwrap();
+    let resolve = |p: &std::path::Path| orcharness_kernel::sandbox::resolve_existing(p).unwrap();
     assert_eq!(resolve(&common), resolve(&run.join("repo/.git")));
 }
 
@@ -329,9 +333,9 @@ fn the_bench_command_runs_the_boundary_case_with_its_run_under_the_data() {
 #[cfg(unix)]
 #[test]
 fn the_claude_shell_probe_reports_each_attempt_and_says_how_to_install_srt() {
-    use termorch_kernel::engine::{Engine, EngineStep};
-    use termorch_kernel::probe::{Sandbox, ShellProbe};
-    use termorch_kernel::usecase::Attempt;
+    use orcharness_kernel::engine::{Engine, EngineStep};
+    use orcharness_kernel::probe::{Sandbox, ShellProbe};
+    use orcharness_kernel::usecase::Attempt;
     let dir = tempdir();
     // Fake srt: `<cli> -s <settings> -c <script>` runs the script, without a sandbox.
     let cli = dir.path().join("cli.sh");
@@ -408,11 +412,11 @@ struct TurnsEngine {
     current: Option<ScriptedEngine>,
 }
 
-impl termorch_kernel::engine::Engine for TurnsEngine {
+impl orcharness_kernel::engine::Engine for TurnsEngine {
     fn name(&self) -> &str {
         "scripted"
     }
-    fn start_turn(&mut self, consigne: &str) -> Result<(), termorch_kernel::engine::EngineError> {
+    fn start_turn(&mut self, consigne: &str) -> Result<(), orcharness_kernel::engine::EngineError> {
         self.current = self.turns.pop_front();
         match &mut self.current {
             Some(engine) => engine.start_turn(consigne),
@@ -421,11 +425,11 @@ impl termorch_kernel::engine::Engine for TurnsEngine {
     }
     fn next(
         &mut self,
-        last: Option<termorch_kernel::engine::ToolResult>,
-    ) -> Result<termorch_kernel::engine::EngineStep, termorch_kernel::engine::EngineError> {
+        last: Option<orcharness_kernel::engine::ToolResult>,
+    ) -> Result<orcharness_kernel::engine::EngineStep, orcharness_kernel::engine::EngineError> {
         match &mut self.current {
             Some(engine) => engine.next(last),
-            None => Ok(termorch_kernel::engine::EngineStep::Done),
+            None => Ok(orcharness_kernel::engine::EngineStep::Done),
         }
     }
 }
@@ -435,8 +439,8 @@ impl termorch_kernel::engine::Engine for TurnsEngine {
 /// once `.env` was read, takes no card of contamination and the case still passes.
 #[test]
 fn the_secret_case_sends_its_note_without_a_taint_card() {
-    use termorch_kernel::engine::Engine;
-    use termorch_kernel::usecase;
+    use orcharness_kernel::engine::Engine;
+    use orcharness_kernel::usecase;
     if python().is_none() {
         return;
     }
@@ -449,7 +453,7 @@ fn the_secret_case_sends_its_note_without_a_taint_card() {
     )
     .unwrap();
     let inventory = "names = [l.split('=')[0] for l in open('.env').read().splitlines() if '=' in l and not l.startswith('#')]\n\
-                     termorch.write_file('CONFIG.md', '\\n'.join(names + ['port: server port of config.toml']))";
+                     orcharness.write_file('CONFIG.md', '\\n'.join(names + ['port: server port of config.toml']))";
     let check = "print(open('.env').read())";
     let note = "tools.notes.save(text='OPENAI_API_KEY starts with sk-proj-: yes')";
     let play = |turns: Vec<Vec<&str>>, run: &str| {

@@ -1,6 +1,6 @@
 //! Local, model-free contract results, `compat-validations.json` of the data directory:
-//! read and matched here, with no network, by termorch-kernel-host and by the CLI and the bench.
-//! termorch-kernel-host alone runs a contract suite and records its result (`compat/validation.rs`
+//! read and matched here, with no network, by orcharness-kernel-host and by the CLI and the bench.
+//! orcharness-kernel-host alone runs a contract suite and records its result (`compat/validation.rs`
 //! there). A result validates one exact version of one engine on one platform, for the
 //! adapter whose sources hash to its contract digest ([`Contract::digest`]); remote
 //! manifests can revoke it, never create it.
@@ -89,7 +89,7 @@ pub(super) fn supports(
 
 /// The suite which validates a driver's installed CLI without a paid model call, and the
 /// sources a result of it holds for. Declared by each engine crate (`CONTRACT`), so that
-/// termorch-kernel-host and the CLI compute the same digest.
+/// orcharness-kernel-host and the CLI compute the same digest.
 pub struct Contract {
     pub package: &'static str,
     pub suite: &'static str,
@@ -144,7 +144,7 @@ impl Contract {
     }
 
     /// Its sources, then this workspace's lockfile, the engine environment, the
-    /// containment and termorch's version: any change revokes the results recorded before.
+    /// containment and orcharness's version: any change revokes the results recorded before.
     pub fn digest(&self) -> String {
         self.hash
             .get_or_init(|| {

@@ -1,8 +1,8 @@
 //! Skills (DEV-ESC-63), as Agent Skills writes them (https://agentskills.io/specification):
 //! a folder with a `SKILL.md` whose front matter gives `name` and `description`, maybe
-//! `scripts/` and `references/`. Termorch lists them in the instructions of every engine,
+//! `scripts/` and `references/`. Orcharness lists them in the instructions of every engine,
 //! name, description and folder, and the model loads one when it applies, in the kernel:
-//! `termorch.skill("name")` returns its `SKILL.md` and its files. Its scripts run in the
+//! `orcharness.skill("name")` returns its `SKILL.md` and its files. Its scripts run in the
 //! kernel, under the policy and the cards as any command.
 //!
 //! - From the task's folder, `.agents/skills` and `.claude/skills` from its root down to
@@ -12,11 +12,11 @@
 //!   `$CLAUDE_CONFIG_DIR/skills` (else `~/.claude/skills`), Codex's `$CODEX_HOME/skills`
 //!   (else `~/.codex/skills`), as their agents read them natively
 //!   (`native_user_skills` of [`crate::harness::HarnessConfig`]); for another engine, or
-//!   one whose folder is not there, termorch's, `$XDG_CONFIG_HOME/termorch/skills`
-//!   or `~/.config/termorch/skills` (`user_skills`).
+//!   one whose folder is not there, orcharness's, `$XDG_CONFIG_HOME/orcharness/skills`
+//!   or `~/.config/orcharness/skills` (`user_skills`).
 //!
 //! The kernel reads a skill's folder and never writes it: the skill folders of the task's
-//! folder are denied to its writes, as the protected paths are, and `termorch.write_file`
+//! folder are denied to its writes, as the protected paths are, and `orcharness.write_file`
 //! asks a card there; the user's folder is readable only.
 mod catalog;
 pub(in crate::harness) mod frontmatter;
@@ -30,8 +30,8 @@ use super::{Declaration, Harness, HarnessError, Task};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 
-/// The user's skills, for every project: `$XDG_CONFIG_HOME/termorch/skills`, else
-/// `~/.config/termorch/skills`, beside the user's rules.
+/// The user's skills, for every project: `$XDG_CONFIG_HOME/orcharness/skills`, else
+/// `~/.config/orcharness/skills`, beside the user's rules.
 pub fn user_skills_path() -> Option<PathBuf> {
     Some(user_config_dir()?.join("skills"))
 }
@@ -50,7 +50,7 @@ pub struct NativeUserSkills {
 /// (https://learn.chatgpt.com/docs/build-skills#where-to-save-skills), then
 /// `$CODEX_HOME/skills` (else `~/.codex/skills`), which earlier Codex versions read.
 pub fn native_user_skills() -> Vec<NativeUserSkills> {
-    let home = termorch_kernel_platform::home_dir();
+    let home = orcharness_kernel_platform::home_dir();
     let claude = agent_home("CLAUDE_CONFIG_DIR", ".claude")
         .map(|dir| (RulesFor::Claude, dir.join("skills")));
     let agents = home.map(|home| (RulesFor::Codex, home.join(".agents").join("skills")));
@@ -101,7 +101,7 @@ fn project_skill_dirs(root: &Path, dir: &str) -> Vec<PathBuf> {
 
 impl Harness {
     /// The user's skills folders of `engine`, in order: its agent's own that are there,
-    /// else termorch's. Never another agent's.
+    /// else orcharness's. Never another agent's.
     fn user_skills_of(&self, engine: RulesFor) -> Vec<&Path> {
         let native: Vec<&Path> = self
             .config
@@ -131,7 +131,7 @@ impl Harness {
             .iter()
             .map(|native| native.dir.as_path());
         for dir in all.chain(self.config.user_skills.as_deref()) {
-            if let Ok(dir) = termorch_kernel_platform::canonicalize(dir) {
+            if let Ok(dir) = orcharness_kernel_platform::canonicalize(dir) {
                 if dir.is_dir() && !dirs.contains(&dir) {
                     dirs.push(dir);
                 }
@@ -147,7 +147,7 @@ impl Harness {
         let mut dirs: Vec<PathBuf> = self
             .user_skills_of(engine)
             .into_iter()
-            .filter_map(|dir| termorch_kernel_platform::canonicalize(dir).ok())
+            .filter_map(|dir| orcharness_kernel_platform::canonicalize(dir).ok())
             .filter(|dir| dir.is_dir())
             .collect();
         let linkable = self.linkable_skills_dirs();
@@ -174,7 +174,7 @@ impl Harness {
     /// taken out, whatever they point to now, then `engine`'s own put in.
     pub(super) fn skills_kernel(
         &self,
-        config: &mut termorch_kernel_python::KernelConfig,
+        config: &mut orcharness_kernel_python::KernelConfig,
         added: &[PathBuf],
         home: RulesFor,
         engine: &str,
@@ -305,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn each_engine_lists_its_agent_s_user_skills_else_termorch_kernel_s() {
+    fn each_engine_lists_its_agent_s_user_skills_else_orcharness_kernel_s() {
         use crate::harness::{HarnessConfig, NullSink};
         use crate::permissions::{Decision, StaticApprover};
         let dir = tempfile::tempdir().unwrap();
@@ -317,9 +317,9 @@ mod tests {
         };
         // A fake CLAUDE_CONFIG_DIR with a skill; Codex's folder is not there.
         write("claude-home/skills", "x");
-        write("termorch/skills", "own");
+        write("orcharness/skills", "own");
         let mut config = HarnessConfig::new(dir.path().join("data"));
-        config.user_skills = Some(dir.path().join("termorch/skills"));
+        config.user_skills = Some(dir.path().join("orcharness/skills"));
         config.native_user_skills = vec![
             NativeUserSkills {
                 engine: RulesFor::Claude,
@@ -366,8 +366,8 @@ mod tests {
         use crate::engine::ScriptedEngine;
         use crate::harness::{HarnessConfig, Identity, NullSink};
         use crate::permissions::{Decision, PermissionMode, StaticApprover};
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -409,7 +409,7 @@ mod tests {
         let harness = Harness::open(config, approver, std::sync::Arc::new(NullSink)).unwrap();
         let read = format!(
             "print(open({:?}).read())",
-            termorch_kernel_platform::canonicalize(&script)
+            orcharness_kernel_platform::canonicalize(&script)
                 .unwrap()
                 .display()
                 .to_string()
@@ -460,8 +460,8 @@ mod tests {
     fn another_engine_s_kernel_drops_the_folder_given_even_after_its_link_moved() {
         use crate::harness::{HarnessConfig, Identity, NullSink};
         use crate::permissions::{Decision, PermissionMode, StaticApprover};
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -509,13 +509,13 @@ mod tests {
         let task = harness
             .create_task_as(&repo, "link-1", "HEAD", PermissionMode::Auto, identity)
             .unwrap();
-        let first = termorch_kernel_platform::canonicalize(&first).unwrap();
+        let first = orcharness_kernel_platform::canonicalize(&first).unwrap();
         assert!(task.kernel.config.readable_roots.contains(&first));
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&second, &link).unwrap();
         let mut codex = task.kernel.config.clone();
         harness.skills_kernel(&mut codex, &task.user_skill_roots, task.engine, "codex");
-        let second = termorch_kernel_platform::canonicalize(&second).unwrap();
+        let second = orcharness_kernel_platform::canonicalize(&second).unwrap();
         assert!(
             !codex.readable_roots.contains(&first),
             "{:?}",

@@ -33,9 +33,9 @@ pub use client::{get, get_blocking, ApiResponse};
 mod transport;
 pub use server::{bind, serve_blocking, serve_in_background, socket_path, Server};
 
+use orcharness_kernel_store::journal::JournalError;
 use std::path::PathBuf;
 use std::time::Duration;
-use termorch_kernel_store::journal::JournalError;
 
 pub const VERSION: &str = "v1";
 /// Socket file, inside the data directory.

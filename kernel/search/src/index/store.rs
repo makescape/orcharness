@@ -26,7 +26,7 @@ fn is_commit_id(commit: &str) -> bool {
 }
 
 fn mkdir(path: &Path) -> std::io::Result<()> {
-    termorch_kernel_platform::private_dir(path)
+    orcharness_kernel_platform::private_dir(path)
 }
 
 pub struct Store {
@@ -66,7 +66,7 @@ impl Store {
     /// `None` if another process holds the lock (it is building the same index).
     pub fn try_lock(&self, repo: &Path, commit: &str) -> std::io::Result<Option<BuildLock>> {
         mkdir(repo)?;
-        let file = termorch_kernel_platform::private_file(
+        let file = orcharness_kernel_platform::private_file(
             std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)

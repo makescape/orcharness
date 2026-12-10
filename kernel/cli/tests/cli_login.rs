@@ -1,4 +1,4 @@
-//! `termorch-kernel login` on Linux, with fake Claude Code and Codex and a fake HOME: an
+//! `orcharness-kernel login` on Linux, with fake Claude Code and Codex and a fake HOME: an
 //! existing CLI login is detected, as a start would use it, before any sign-in is offered;
 //! only Claude's own `auth login` runs outside the engine sandbox (inside it the
 //! launcher's process group is not the terminal's: it was stopped by SIGTTOU, silently),
@@ -7,19 +7,19 @@
 #[path = "support/executable.rs"]
 mod executable_fixture;
 
+use orcharness_kernel::sandbox::testing;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use termorch_kernel::sandbox::testing;
 
 /// Whether the CLI can start engines here (its `login` requires the sandbox).
 fn sandbox_or_skip() -> bool {
-    let launcher = Path::new(env!("CARGO_BIN_EXE_termorch-kernel"))
-        .with_file_name("termorch-kernel-sandbox-launch");
+    let launcher = Path::new(env!("CARGO_BIN_EXE_orcharness-kernel"))
+        .with_file_name("orcharness-kernel-sandbox-launch");
     if !launcher.is_file() {
-        testing::skip("termorch-kernel-sandbox-launch missing next to the binary");
+        testing::skip("orcharness-kernel-sandbox-launch missing next to the binary");
         return false;
     }
-    std::env::set_var("TERMORCH_KERNEL_SANDBOX_LAUNCHER", launcher);
+    std::env::set_var("ORCHARNESS_KERNEL_SANDBOX_LAUNCHER", launcher);
     testing::backend_or_skip().is_some()
 }
 
@@ -95,7 +95,7 @@ esac
     }
 
     fn run(&self, args: &[&str], env: &[(&str, &Path)]) -> Output {
-        let output = Command::new(env!("CARGO_BIN_EXE_termorch-kernel"))
+        let output = Command::new(env!("CARGO_BIN_EXE_orcharness-kernel"))
             .arg("--data")
             .arg(self.dir.path().join("data"))
             .args(args)
@@ -113,7 +113,7 @@ esac
         let claude = self.claude();
         let mut args = vec!["login", "--engine", "claude"];
         args.extend_from_slice(extra);
-        stdout(&self.run(&args, &[("TERMORCH_KERNEL_CLAUDE", &claude)]))
+        stdout(&self.run(&args, &[("ORCHARNESS_KERNEL_CLAUDE", &claude)]))
     }
 }
 
@@ -159,7 +159,7 @@ fn an_expired_claude_code_login_is_not_announced_and_a_sign_in_follows() {
     assert!(machine.outside("login-ran"));
 }
 
-/// `login --account default` signs termorch's own account in even while the Claude
+/// `login --account default` signs orcharness's own account in even while the Claude
 /// Code login would serve, as Codex's does; a run on that account still borrows the CLI's
 /// login while it has none of its own (`Options::claude`).
 #[test]
@@ -205,7 +205,7 @@ fn claude_code_signs_in_outside_the_engine_sandbox_and_reads_its_status_inside()
 /// checkout): it answers `--version` (read on the host) and notes, by absolute path, any
 /// start outside the sandbox. `None` (test skipped) without Python.
 fn fake_codex(machine: &Machine) -> Option<PathBuf> {
-    let Some(python) = termorch_kernel::kernel::find_python() else {
+    let Some(python) = orcharness_kernel::kernel::find_python() else {
         testing::skip("the fake app-server is a Python 3 script, not found here");
         return None;
     };
@@ -220,7 +220,7 @@ fn fake_codex(machine: &Machine) -> Option<PathBuf> {
         format!(
             "#!{python}\nimport sys\nif sys.argv[1:2] == ['--version']:\n    print('codex-cli {version}')\n    sys.exit(0)\ntry:\n    open('{home}/codex-outside', 'a').close()\nexcept OSError:\n    pass\n{fake}",
             python = python.display(),
-            version = termorch_kernel::codex::CODEX_VERSION,
+            version = orcharness_kernel::codex::CODEX_VERSION,
             home = machine.home().display(),
         ),
         0o755,
@@ -231,11 +231,11 @@ fn fake_codex(machine: &Machine) -> Option<PathBuf> {
 const CLI_CHATGPT: &str = r#"{"auth_mode":"chatgpt","tokens":{"access_token":"fake-access","refresh_token":"fake-refresh","account_id":"acct-fake"}}"#;
 
 impl Machine {
-    /// `termorch-kernel login` on the fake Codex, `signed_in` as `FAKE_SIGNED_IN`; its
+    /// `orcharness-kernel login` on the fake Codex, `signed_in` as `FAKE_SIGNED_IN`; its
     /// output and the fake's log.
     fn login_codex(&self, codex: &Path, signed_in: &str, extra: &[&str]) -> (String, String) {
         let log = self.dir.path().join("data/codex-home/fake.log");
-        let output = Command::new(env!("CARGO_BIN_EXE_termorch-kernel"))
+        let output = Command::new(env!("CARGO_BIN_EXE_orcharness-kernel"))
             .arg("--data")
             .arg(self.dir.path().join("data"))
             .arg("login")
@@ -243,7 +243,7 @@ impl Machine {
             .env("HOME", self.home())
             .env("CODEX_HOME", self.home().join(".codex"))
             .env("NO_COLOR", "1")
-            .env("TERMORCH_KERNEL_CODEX", codex)
+            .env("ORCHARNESS_KERNEL_CODEX", codex)
             .env("FAKE_LOG", &log)
             .env("FAKE_SIGNED_IN", signed_in)
             .output()
@@ -277,7 +277,7 @@ fn a_chatgpt_login_of_the_codex_cli_is_used_from_a_sandboxed_app_server() {
     );
     assert!(log.contains("account/read"), "the fake answered: {log}");
     assert!(!log.contains("account/login/start"), "{log}");
-    // termorch's own home was asked, without the CLI's token.
+    // orcharness's own home was asked, without the CLI's token.
     assert!(!log.contains("fake-access"), "{log}");
 }
 
@@ -308,7 +308,7 @@ fn a_named_account_never_goes_with_another_codex_home() {
         return;
     }
     let machine = Machine::new();
-    let output = Command::new(env!("CARGO_BIN_EXE_termorch-kernel"))
+    let output = Command::new(env!("CARGO_BIN_EXE_orcharness-kernel"))
         .arg("--data")
         .arg(machine.dir.path().join("data"))
         .args(["login", "--account", "default", "--codex-home"])
@@ -317,7 +317,7 @@ fn a_named_account_never_goes_with_another_codex_home() {
         .env("CODEX_HOME", machine.home().join(".codex"))
         // Never the machine's Codex, whatever happens.
         .env(
-            "TERMORCH_KERNEL_CODEX",
+            "ORCHARNESS_KERNEL_CODEX",
             machine.dir.path().join("absent-codex"),
         )
         .env("NO_COLOR", "1")
@@ -339,7 +339,7 @@ fn logout_never_takes_a_named_account_to_another_codex_home() {
         return;
     }
     let machine = Machine::new();
-    let output = Command::new(env!("CARGO_BIN_EXE_termorch-kernel"))
+    let output = Command::new(env!("CARGO_BIN_EXE_orcharness-kernel"))
         .arg("--data")
         .arg(machine.dir.path().join("data"))
         .args(["logout", "--account", "default", "--codex-home"])
@@ -348,7 +348,7 @@ fn logout_never_takes_a_named_account_to_another_codex_home() {
         .env("CODEX_HOME", machine.home().join(".codex"))
         // Never the machine's Codex, whatever happens.
         .env(
-            "TERMORCH_KERNEL_CODEX",
+            "ORCHARNESS_KERNEL_CODEX",
             machine.dir.path().join("absent-codex"),
         )
         .env("NO_COLOR", "1")
@@ -407,7 +407,7 @@ fn chatgpt_signs_in_by_device_code_from_a_sandboxed_app_server() {
 }
 
 /// Bench binary: an engine diagnostic or an error that carries the bench's ChatGPT token
-/// reaches the command's output (`termorch.txt` in a trial) masked, never in clear,
+/// reaches the command's output (`orcharness.txt` in a trial) masked, never in clear,
 /// and the token's file is gone.
 #[cfg(feature = "tbench")]
 #[test]
@@ -426,14 +426,14 @@ fn the_bench_output_never_shows_the_given_chatgpt_token() {
         format!(r#"{{"access_token":"{token}","account_id":"acct-fake"}}"#),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_termorch-kernel"))
+    let output = Command::new(env!("CARGO_BIN_EXE_orcharness-kernel"))
         .arg("--data")
         .arg(machine.dir.path().join("data"))
         .args(["status", "--codex-login-file"])
         .arg(&login)
         .env("HOME", machine.home())
         .env("NO_COLOR", "1")
-        .env("TERMORCH_KERNEL_CODEX", &codex)
+        .env("ORCHARNESS_KERNEL_CODEX", &codex)
         .env(
             "FAKE_LOG",
             machine.dir.path().join("data/codex-home/fake.log"),

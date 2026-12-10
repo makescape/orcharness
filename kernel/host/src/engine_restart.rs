@@ -5,23 +5,25 @@
 //! with the cause; the next one starts a new engine, its program chosen again. An engine
 //! that keeps its sessions ([`Engine::loads_sessions`]: an ACP agent declaring
 //! `loadSession`, Claude Code) loads its own back, as a reopened task does
-//! (`termorch_kernel_core::harness::native_session`); otherwise, or when it refuses, the new
+//! (`orcharness_kernel_core::harness::native_session`); otherwise, or when it refuses, the new
 //! engine starts from a recap of the journal. Codex threads stay `ephemeral`: a resumed
 //! thread cannot have its tool list checked. The kernel stays: only the engine is new.
 //! At most [`MAX_RESTARTS`] in [`RESTART_WINDOW`]; a stop for a cap does not count. The
-//! same code runs in the app, `termorch-kerneld` and `termorch-kernel-server`, and for workers.
+//! same code runs in the app, `orcharness-kerneld` and `orcharness-kernel-server`, and for workers.
 use crate::engines::{self, EngineChoice};
 use crate::maintenance::Updates;
 use crate::providers::{self, Bound};
 use crate::session::engine_notes;
+use orcharness_kernel_core::engine::{Engine, ModelChoice};
+use orcharness_kernel_core::engine_exit::{
+    EngineExit, RestartBudget, MAX_RESTARTS, RESTART_WINDOW,
+};
+use orcharness_kernel_core::flags::Flags;
+use orcharness_kernel_core::harness::native_session;
+use orcharness_kernel_core::{Harness, Task};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use termorch_kernel_core::engine::{Engine, ModelChoice};
-use termorch_kernel_core::engine_exit::{EngineExit, RestartBudget, MAX_RESTARTS, RESTART_WINDOW};
-use termorch_kernel_core::flags::Flags;
-use termorch_kernel_core::harness::native_session;
-use termorch_kernel_core::{Harness, Task};
 
 /// Longest wait for an update of the engine's program before starting it again: an
 /// update is refused during a turn and a turn during an update, so this only covers
@@ -42,7 +44,7 @@ fn resume_natively(
     let events = match harness.journal().task_events(&task.id) {
         Ok(events) => events,
         Err(error) => {
-            eprintln!("[termorch] native resume not read: {error}");
+            eprintln!("[orcharness] native resume not read: {error}");
             return false;
         }
     };
@@ -53,7 +55,7 @@ fn resume_natively(
     if let Some(usd) = native.cost {
         engine.set_session_cost(usd);
     }
-    let left = termorch_kernel_core::harness::left_behind(&events);
+    let left = orcharness_kernel_core::harness::left_behind(&events);
     let notes = match (native.notes, left.trim()) {
         (notes, "") => notes,
         (Some(notes), left) => Some(format!("{notes}\n\n{left}")),
@@ -61,23 +63,23 @@ fn resume_natively(
     };
     engine.set_loaded_notes(notes);
     // Settled before the engine starts on its session: the SDK bridge reads whether
-    // termorch compacts (`runtime.context`) once, as it starts.
+    // orcharness compacts (`runtime.context`) once, as it starts.
     if task.runtime_options().context && engine.supports_runtime() {
         if let Err(error) = engine.enable_runtime(&task.id) {
-            eprintln!("[termorch] native resume refused: {error}");
+            eprintln!("[orcharness] native resume refused: {error}");
             return false;
         }
     }
     if let Err(error) = engine.restore_session(&native.id) {
-        eprintln!("[termorch] native resume refused: {error}");
+        eprintln!("[orcharness] native resume refused: {error}");
         return false;
     }
     if let Err(error) = harness.record_engine_session(&task.id, engine) {
-        eprintln!("[termorch] session not journaled: {error}");
+        eprintln!("[orcharness] session not journaled: {error}");
     }
     let fact = serde_json::json!({ "sessionId": native.id, "sessionUsd": native.cost });
     if let Err(error) = harness.record_engine_fact(&task.id, engine_id, "resume", fact) {
-        eprintln!("[termorch] native resume not journaled: {error}");
+        eprintln!("[orcharness] native resume not journaled: {error}");
     }
     true
 }
@@ -121,7 +123,7 @@ impl Launch {
                 .map_err(|error| error.to_string())?;
         }
         // Which program runs the engine, said before it starts (DEV-ESC-82): it may be the
-        // machine's in a version other than the validated one, or termorch's copy.
+        // machine's in a version other than the validated one, or orcharness's copy.
         let program = self.engine.program(&self.data_dir);
         if let Some(program) = &program {
             let journaled = harness.record_engine_fact(
@@ -131,7 +133,7 @@ impl Launch {
                 program.journal(),
             );
             if let Err(error) = journaled {
-                eprintln!("[termorch] engine program not journaled: {error}");
+                eprintln!("[orcharness] engine program not journaled: {error}");
             }
         }
         // `runtime.context` restores the history itself, which never holds what removed
@@ -144,7 +146,7 @@ impl Launch {
                     .map_err(|e| e.to_string())?;
                 Some(format!(
                     "Conversation history is restored separately. The Python kernel may be new: inspect its state before relying on earlier variables. Never replay past actions to recreate variables.{}",
-                    termorch_kernel_core::harness::left_behind(&events)
+                    orcharness_kernel_core::harness::left_behind(&events)
                 ))
             }
             recap => recap,
@@ -154,7 +156,7 @@ impl Launch {
             (notes, recap) => recap.or_else(|| notes.clone()),
         };
         // Each engine with the rules it reads natively (its user file, its project file).
-        let rules_for = termorch_kernel_core::harness::RulesFor::of(self.engine.id());
+        let rules_for = orcharness_kernel_core::harness::RulesFor::of(self.engine.id());
         let context = task.project_context(rules_for);
         // Servers with `codemode: false` are reached now: their tools are the engine's own.
         let mcp_tools = harness.native_mcp_tools(task).map_err(|e| e.to_string())?;
@@ -203,7 +205,7 @@ impl Launch {
 /// The model choice last journaled (`task.model_selected`) for `engine`, if any and not
 /// refused since (`engine.<id>.model_not_restored`: back to the engine's defaults).
 pub(crate) fn journaled_model(
-    events: &[termorch_kernel_store::journal::Event],
+    events: &[orcharness_kernel_store::journal::Event],
     engine: &str,
 ) -> Result<Option<ModelChoice>, String> {
     let refused = format!("engine.{engine}.model_not_restored");
@@ -361,7 +363,7 @@ impl LiveEngine {
         if reopened {
             // Its close may not have ended (the app quit first): what it barred goes now.
             if let Err(error) = harness.forget_barred_sessions(&task.id) {
-                eprintln!("[termorch] transcripts not deleted: {error}");
+                eprintln!("[orcharness] transcripts not deleted: {error}");
             }
         }
         // A session loaded again needs an engine that has started nothing yet.
@@ -399,12 +401,12 @@ impl LiveEngine {
         if let Some(engine) = self.engine.as_mut() {
             if let Err(error) = engine.warm() {
                 eprintln!(
-                    "[termorch] {} not started in advance: {error}",
+                    "[orcharness] {} not started in advance: {error}",
                     self.launch.engine.name()
                 );
             }
             if let Err(error) = harness.record_engine_session(&task.id, engine.as_ref()) {
-                eprintln!("[termorch] session not journaled: {error}");
+                eprintln!("[orcharness] session not journaled: {error}");
             }
         }
     }
@@ -488,7 +490,7 @@ impl LiveEngine {
         if warm {
             next.warm().map_err(|e| e.to_string())?;
             if let Err(error) = harness.record_engine_session(&task.id, next.as_ref()) {
-                eprintln!("[termorch] session not journaled: {error}");
+                eprintln!("[orcharness] session not journaled: {error}");
             }
         }
         if let Some(choice) = model {
@@ -544,7 +546,7 @@ impl LiveEngine {
             .journal()
             .task_events(&task.id)
             .map_err(|e| e.to_string())?;
-        let recap = termorch_kernel_core::harness::renewed_recap(&events);
+        let recap = orcharness_kernel_core::harness::renewed_recap(&events);
         self.models.applied = None;
         let mut engine = self
             .launch
@@ -633,11 +635,11 @@ impl LiveEngine {
             return error;
         };
         let summary = exit.summary();
-        // Stopped by termorch (a cap, a refusal): the turn's error already says why.
-        let by_termorch = exit.code.is_none() && exit.signal.is_none();
+        // Stopped by orcharness (a cap, a refusal): the turn's error already says why.
+        let by_orcharness = exit.code.is_none() && exit.signal.is_none();
         let loads = self.engine.as_ref().is_some_and(|e| e.loads_sessions());
         self.ended(harness, task, Some(task.turn()), exit);
-        if by_termorch {
+        if by_orcharness {
             return if self.launch.engine.is_native() {
                 format!("{error} ({summary})")
             } else {
@@ -661,7 +663,7 @@ impl LiveEngine {
     fn ended(&mut self, harness: &Harness, task: &Task, turn: Option<u32>, exit: EngineExit) {
         let engine = self.launch.engine.id();
         if let Err(error) = harness.record_engine_exit(&task.id, turn, engine, &exit) {
-            eprintln!("[termorch] engine end not journaled: {error}");
+            eprintln!("[orcharness] engine end not journaled: {error}");
         }
         self.engine = None;
         self.ended = Some(exit);
@@ -676,10 +678,10 @@ impl LiveEngine {
             Ok(restart) => restart,
             Err(recent) => {
                 if let Err(error) = harness.record_engine_restart_refusal(&task.id, id, recent) {
-                    eprintln!("[termorch] refused restart not journaled: {error}");
+                    eprintln!("[orcharness] refused restart not journaled: {error}");
                 }
                 return Err(format!(
-                    "{name} was already restarted {recent} times in {minutes} min: termorch does not \
+                    "{name} was already restarted {recent} times in {minutes} min: orcharness does not \
                      restart it for now. Try again in a few minutes, or choose another \
                      engine or account in the model picker (resume with a summary)."
                 ));
@@ -703,7 +705,7 @@ impl LiveEngine {
             Ok((engine, native)) => {
                 let recap = (!native).then_some(recap.as_str());
                 if let Err(error) = harness.record_engine_restart(&task.id, id, &restart, recap) {
-                    eprintln!("[termorch] engine restart not journaled: {error}");
+                    eprintln!("[orcharness] engine restart not journaled: {error}");
                 }
                 self.engine = Some(engine);
                 self.ended = None;
@@ -713,7 +715,7 @@ impl LiveEngine {
                 if let Err(journal) =
                     harness.record_engine_restart_failure(&task.id, id, &restart, &error)
                 {
-                    eprintln!("[termorch] failed restart not journaled: {journal}");
+                    eprintln!("[orcharness] failed restart not journaled: {journal}");
                 }
                 self.ended = Some(EngineExit::stopped(&error, false));
                 Err(format!(

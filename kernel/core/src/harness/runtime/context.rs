@@ -1,4 +1,5 @@
 //! Portable context is a projection of redacted events, never a native transcript.
+use orcharness_kernel_store::{journal::Event, turn_edits::TurnEdits};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -6,7 +7,6 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use termorch_kernel_store::{journal::Event, turn_edits::TurnEdits};
 
 pub(super) const MAX_CHECKPOINT_CHARS: usize = 96_000;
 static TEMP: AtomicU64 = AtomicU64::new(0);
@@ -45,14 +45,14 @@ pub(super) fn delete_cache(data: &Path, task_id: &str, cache: &Cache) -> std::io
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    let resolved = termorch_kernel_platform::canonicalize(path)?;
+    let resolved = orcharness_kernel_platform::canonicalize(path)?;
     let roots = std::iter::once(data.to_owned()).chain(
-        termorch_kernel_platform::home_dir()
+        orcharness_kernel_platform::home_dir()
             .into_iter()
             .flat_map(|h| [h.join(".claude/projects"), h.join(".codex/sessions")]),
     );
     let root_ok = roots
-        .filter_map(|r| termorch_kernel_platform::canonicalize(r).ok())
+        .filter_map(|r| orcharness_kernel_platform::canonicalize(r).ok())
         .any(|r| resolved.starts_with(r));
     if root_ok
         && metadata.is_dir()
@@ -146,14 +146,14 @@ pub(super) fn save(path: &Path, state: &Saved) -> std::io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| std::io::Error::other("context without a folder"))?;
-    termorch_kernel_platform::private_dir(parent)?;
+    orcharness_kernel_platform::private_dir(parent)?;
     let tmp = path.with_extension(format!(
         "part-{}-{}",
         std::process::id(),
         TEMP.fetch_add(1, Ordering::Relaxed)
     ));
     let result = (|| {
-        let mut file = termorch_kernel_platform::private_file(
+        let mut file = orcharness_kernel_platform::private_file(
             std::fs::OpenOptions::new().write(true).create_new(true),
         )
         .open(&tmp)?;
@@ -305,7 +305,7 @@ pub(super) fn project_range(events: &[Event], after: i64, before: i64) -> String
 }
 
 pub(super) fn context_usage(events: &[Event]) -> Option<(u64, u64)> {
-    let edits = termorch_kernel_store::turn_edits::TurnEdits::read(events);
+    let edits = orcharness_kernel_store::turn_edits::TurnEdits::read(events);
     events
         .iter()
         .rev()
@@ -314,7 +314,7 @@ pub(super) fn context_usage(events: &[Event]) -> Option<(u64, u64)> {
             !matches!(
                 e.kind.as_str(),
                 "runtime.compacted" | "runtime.context_edited"
-            ) && termorch_kernel_store::turn_edits::change(e).is_none()
+            ) && orcharness_kernel_store::turn_edits::change(e).is_none()
         })
         .find_map(|e| context_measurement(e.kind.strip_prefix("engine.")?, &e.payload))
 }
@@ -374,7 +374,7 @@ mod tests {
                 "tool.result",
                 json!({"toolId":"a","output":{
                     "stdout":"kept output",
-                    "turnLimit":"[termorch] By the usage the engine reported so far, wrap up.",
+                    "turnLimit":"[orcharness] By the usage the engine reported so far, wrap up.",
                 }}),
             ),
         ];

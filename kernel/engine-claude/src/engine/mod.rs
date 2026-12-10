@@ -1,7 +1,7 @@
 //! `Engine` over one long-lived `claude -p` process (stream-json both ways).
 //! One process per task: the conversation, like a Codex thread, spans turns.
 //!
-//! Termorch mode: termorch hosts the MCP server `kernel` on the control channel
+//! Orcharness mode: orcharness hosts the MCP server `kernel` on the control channel
 //! (`mcp_message` requests) and exposes `run_code`, plus `delegate` when the task
 //! can delegate. Each `tools/call`
 //! becomes a harness `UseTool`; the answer goes back as the MCP result. Any
@@ -9,7 +9,7 @@
 //! session that reports any other tool is stopped: fail closed.
 //! Dropping the engine kills the process, which ends any request in flight.
 //!
-//! - [`mcp`]: what termorch's MCP server answers outside a tool call
+//! - [`mcp`]: what orcharness's MCP server answers outside a tool call
 //! - [`control`]: the session check and the requests of Claude Code
 //! - [`events`]: what Claude Code says during a turn
 //! - [`usage`]: tokens of a turn and of a session
@@ -33,18 +33,18 @@ use crate::stream::{ClaudeProcess, StreamError};
 use crate::{accounts, auth, context, ClaudeConfig, Mode, MCP_SERVER};
 use catalog::DEFAULT_MODEL;
 use mcp::{answer_during_interrupt, answer_outside_turn, tool_result, ABORTED};
+use orcharness_kernel_core::engine::{
+    Engine, EngineError, EngineExit, EngineStep, ModelChoice, SteeringPoll, SteeringResult,
+    StoppedUsage, TokenUsage, ToolResult,
+};
+use orcharness_kernel_core::permissions::PermissionMode;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use termorch_kernel_core::engine::{
-    Engine, EngineError, EngineExit, EngineStep, ModelChoice, SteeringPoll, SteeringResult,
-    StoppedUsage, TokenUsage, ToolResult,
-};
-use termorch_kernel_core::permissions::PermissionMode;
 
 pub const TOOL_NAME: &str = "run_code";
-/// Name Claude Code gives the tool of termorch's MCP server.
+/// Name Claude Code gives the tool of orcharness's MCP server.
 pub const TOOL_ID: &str = "mcp__kernel__run_code";
 const ASK_USER_QUESTION: &str = "AskUserQuestion";
 const PROPOSE_PLAN: &str = "propose_plan";
@@ -60,15 +60,15 @@ const PLAN_INSTRUCTIONS: &str =
 /// Same, for `delegate`, present when the task can delegate.
 pub const DELEGATE_ID: &str = "mcp__kernel__delegate";
 
-/// Whether Claude Code's `id` is a tool of termorch's server that this session offers:
+/// Whether Claude Code's `id` is a tool of orcharness's server that this session offers:
 /// `run_code`, and `delegate` or the worker tools when the task has them.
-pub fn is_ours(capabilities: &termorch_kernel_core::engine::Capabilities, id: &str) -> bool {
+pub fn is_ours(capabilities: &orcharness_kernel_core::engine::Capabilities, id: &str) -> bool {
     id.strip_prefix(&format!("mcp__{}__", crate::MCP_SERVER))
         .is_some_and(|name| capabilities.offers(name))
 }
 
 /// `--allowedTools`: leave run_code for Claude's Auto classifier on every turn.
-pub fn allowed_tools(capabilities: &termorch_kernel_core::engine::Capabilities) -> String {
+pub fn allowed_tools(capabilities: &orcharness_kernel_core::engine::Capabilities) -> String {
     capabilities
         .tools()
         .iter()
@@ -95,9 +95,9 @@ fn client_uuid() -> String {
         std::process::id(),
         SERIAL.fetch_add(1, Ordering::Relaxed)
     );
-    let key = termorch_kernel_core::harness::runtime_session_key(&seed);
+    let key = orcharness_kernel_core::harness::runtime_session_key(&seed);
     // The hex digest after the key's prefix, whatever that prefix: slicing at a fixed offset broke
-    // when `escape-task-` became `termorch-task-` (0.2.0), and the SDK bridge refuses the result.
+    // when `escape-task-` became `orcharness-task-` (0.2.0), and the SDK bridge refuses the result.
     let h = key.rsplit('-').next().unwrap_or_default();
     assert!(
         h.len() >= 32 && h.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -116,7 +116,7 @@ fn client_uuid() -> String {
 const CLI_NOT_LOGGED_IN: &str =
     "the machine's Claude Code is no longer signed in: `claude auth login` in a terminal, or pick another account";
 const NOT_LOGGED_IN: &str =
-    "no Claude account signed in: sign Claude Code in on this machine (`claude auth login`), sign in under Plan and usage, or run `termorch-kernel login --engine claude`";
+    "no Claude account signed in: sign Claude Code in on this machine (`claude auth login`), sign in under Plan and usage, or run `orcharness-kernel login --engine claude`";
 /// The CLI's login was renewed on the machine while this process still ran on the access
 /// token it was started with, which the renewal revoked: the login itself is fine. A
 /// diagnostic only: the host says the restart that follows, the CLI command restarts nothing.
@@ -167,7 +167,7 @@ enum PendingCall {
 struct NativeResume {
     /// A load was tried: a refused one is never tried again by this engine.
     tried: bool,
-    /// Loaded: its first prompt says so ([`termorch_kernel_core::engine::RESUMED_NOTE`]).
+    /// Loaded: its first prompt says so ([`orcharness_kernel_core::engine::RESUMED_NOTE`]).
     pending_note: bool,
     /// The notes of the session to load ([`Engine::set_loaded_notes`]), `Some` once given.
     notes: Option<Option<String>>,
@@ -180,21 +180,21 @@ pub struct ClaudeEngine {
     native: NativeResume,
     process: Option<ClaudeProcess>,
     cwd: Option<PathBuf>,
-    web_search: Option<termorch_kernel_core::engine::WebSearchSandbox>,
+    web_search: Option<orcharness_kernel_core::engine::WebSearchSandbox>,
     web_search_version: Option<String>,
     turn_timeout: Duration,
     /// The turn timeout, counted from the prompt or the last tool result sent back.
     deadline: Option<Instant>,
-    /// [`termorch_kernel_core::engine::ACTIVITY_WINDOW`]; zero for a web search, bounded by its
+    /// [`orcharness_kernel_core::engine::ACTIVITY_WINDOW`]; zero for a web search, bounded by its
     /// own deadline.
     activity_window: Duration,
     /// The last new text or reasoning of the current request once its prompt was accepted
     /// (`events::fresh_output`), since the prompt or the last tool result: what extends the
     /// turn timeout.
     last_activity: Option<Instant>,
-    /// Foreground progress, or when termorch last gave Claude Code a prompt or tool result.
+    /// Foreground progress, or when orcharness last gave Claude Code a prompt or tool result.
     last_progress: Instant,
-    /// A main-thread response in termorch mode has started without a text or tool block.
+    /// A main-thread response in orcharness mode has started without a text or tool block.
     awaiting_answer: bool,
     /// That response hit the output limit before producing an answer: `next` interrupts
     /// Claude Code, which would otherwise retry with the reasoning dropped.
@@ -250,7 +250,7 @@ pub struct ClaudeEngine {
     /// `error` of this turn's last assistant message that had one.
     assistant_error: Option<String>,
     /// Why the provider refused the failed turn ([`refusal::classify`]).
-    refusal: Option<termorch_kernel_core::refusal::Refusal>,
+    refusal: Option<orcharness_kernel_core::refusal::Refusal>,
     /// With the refusal fallback on, the fallback model refused this turn too
     /// (`model_refusal_no_fallback`): [`Engine::refused_by_every_model`].
     refused_by_every_model: bool,
@@ -258,7 +258,7 @@ pub struct ClaudeEngine {
     applied_permission_mode: Option<ClaudePermissionMode>,
     /// The running turn's stop ([`Engine::watch_stop`]), watched once the provider took
     /// the prompt.
-    stop_probe: termorch_kernel_core::engine::StopProbe,
+    stop_probe: orcharness_kernel_core::engine::StopProbe,
     /// Joined by the user to the next prompt.
     input: input::UserInput,
     pub account: auth::Status,
@@ -339,9 +339,9 @@ fn account_signed_in(initialized: &Value) -> Option<auth::Status> {
 fn launch(
     config: &ClaudeConfig,
     cwd: &Path,
-    web_search: Option<&termorch_kernel_core::engine::WebSearchSandbox>,
+    web_search: Option<&orcharness_kernel_core::engine::WebSearchSandbox>,
     turn_timeout: Duration,
-    stop: &termorch_kernel_core::engine::StopProbe,
+    stop: &orcharness_kernel_core::engine::StopProbe,
 ) -> Result<(ClaudeProcess, Value), (EngineError, Option<EngineExit>)> {
     launch_or_shipped(
         config,
@@ -357,9 +357,9 @@ fn launch(
 fn launch_or_shipped(
     config: &ClaudeConfig,
     cwd: &Path,
-    web_search: Option<&termorch_kernel_core::engine::WebSearchSandbox>,
+    web_search: Option<&orcharness_kernel_core::engine::WebSearchSandbox>,
     turn_timeout: Duration,
-    stop: &termorch_kernel_core::engine::StopProbe,
+    stop: &orcharness_kernel_core::engine::StopProbe,
     shipped: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<(ClaudeProcess, Value), (EngineError, Option<EngineExit>)> {
     let refused = match launch_with(config, cwd, web_search, turn_timeout, stop) {
@@ -391,7 +391,7 @@ fn fallback_note(chosen: &Path, refused: &str, shipped: &Path) -> String {
         BRIDGE_ENDED
     };
     format!(
-        "[termorch] Claude SDK bridge {} refused ({kind}): falling back to the shipped bridge {}",
+        "[orcharness] Claude SDK bridge {} refused ({kind}): falling back to the shipped bridge {}",
         chosen.display(),
         shipped.display()
     )
@@ -413,9 +413,9 @@ const BRIDGE_ENDED: &str = "the Claude SDK bridge stopped before answering initi
 fn launch_with(
     config: &ClaudeConfig,
     cwd: &Path,
-    web_search: Option<&termorch_kernel_core::engine::WebSearchSandbox>,
+    web_search: Option<&orcharness_kernel_core::engine::WebSearchSandbox>,
     turn_timeout: Duration,
-    stop: &termorch_kernel_core::engine::StopProbe,
+    stop: &orcharness_kernel_core::engine::StopProbe,
 ) -> Result<(ClaudeProcess, Value), (EngineError, Option<EngineExit>)> {
     if let Some(bridge) = &config.sdk_bridge {
         if !crate::sdk::still_speaks(bridge) {
@@ -430,7 +430,7 @@ fn launch_with(
     .map_err(|error| (err(error), None))?;
     let mut process = ClaudeProcess::spawn(command).map_err(|error| (err(error), None))?;
     let mut request = json!({ "subtype": "initialize" });
-    if config.mode == Mode::Termorch && web_search.is_none() {
+    if config.mode == Mode::Orcharness && web_search.is_none() {
         request["sdkMcpServers"] = json!([MCP_SERVER]);
     }
     let initialized = process.control_watched(
@@ -465,9 +465,9 @@ fn launch_with(
 impl ClaudeEngine {
     /// Refuses to go on without a Claude sign-in. Call `set_cwd` with the
     /// task worktree before the first turn.
-    /// Without termorch's sandbox nothing is spawned, not even `claude auth status`.
+    /// Without orcharness's sandbox nothing is spawned, not even `claude auth status`.
     pub fn connect(mut config: ClaudeConfig, turn_timeout: Duration) -> Result<Self, EngineError> {
-        termorch_kernel_sandbox::require().map_err(err)?;
+        orcharness_kernel_sandbox::require().map_err(err)?;
         let account = signed_in(&mut config)?;
         Ok(Self::new(config, turn_timeout, account))
     }
@@ -487,7 +487,7 @@ impl ClaudeEngine {
         turn_timeout: Duration,
         cwd: PathBuf,
     ) -> Result<Self, EngineError> {
-        termorch_kernel_sandbox::require().map_err(err)?;
+        orcharness_kernel_sandbox::require().map_err(err)?;
         reserve_session(&mut config);
         let started = launch(&config, &cwd, None, turn_timeout, &Default::default()).ok();
         let Some((process, initialized)) = started else {
@@ -521,7 +521,7 @@ impl ClaudeEngine {
             web_search_version: None,
             turn_timeout,
             deadline: None,
-            activity_window: termorch_kernel_core::engine::ACTIVITY_WINDOW,
+            activity_window: orcharness_kernel_core::engine::ACTIVITY_WINDOW,
             last_activity: None,
             last_progress: Instant::now(),
             awaiting_answer: false,
@@ -568,7 +568,7 @@ impl ClaudeEngine {
     /// ran unconfined).
     pub(crate) fn web_search_config(
         mut config: ClaudeConfig,
-        search: &termorch_kernel_core::engine::WebSearchSandbox,
+        search: &orcharness_kernel_core::engine::WebSearchSandbox,
     ) -> Result<ClaudeConfig, EngineError> {
         if config.gateway.is_some() {
             return Err(EngineError(
@@ -584,7 +584,7 @@ impl ClaudeEngine {
         let mut sandbox = search.profile_paths();
         sandbox.denied.extend(parent);
         config.sandbox = Some(sandbox);
-        config.mode = Mode::Termorch;
+        config.mode = Mode::Orcharness;
         config.sdk_bridge = None;
         Ok(config)
     }
@@ -593,9 +593,9 @@ impl ClaudeEngine {
         config: ClaudeConfig,
         worktree: &Path,
         data_dir: &Path,
-        deadline: &termorch_kernel_core::harness::AgentDeadline,
+        deadline: &orcharness_kernel_core::harness::AgentDeadline,
     ) -> Result<Self, EngineError> {
-        let search = termorch_kernel_core::engine::WebSearchSandbox::new(worktree, data_dir)?;
+        let search = orcharness_kernel_core::engine::WebSearchSandbox::new(worktree, data_dir)?;
         let mut config = Self::web_search_config(config, &search)?;
         config.request_timeout = config
             .request_timeout
@@ -616,8 +616,8 @@ impl ClaudeEngine {
     }
 
     /// How long the spent turn timeout still waits after the model's last new output
-    /// ([`termorch_kernel_core::engine::turn_deadline`]). The host and the CLI keep
-    /// [`termorch_kernel_core::engine::ACTIVITY_WINDOW`]; tests shorten it.
+    /// ([`orcharness_kernel_core::engine::turn_deadline`]). The host and the CLI keep
+    /// [`orcharness_kernel_core::engine::ACTIVITY_WINDOW`]; tests shorten it.
     pub fn set_activity_window(&mut self, window: Duration) {
         self.activity_window = window;
     }
@@ -673,7 +673,7 @@ impl ClaudeEngine {
     fn stop_until(&mut self, reason: &str, cap: bool, until: Option<Instant>) {
         if let Some(mut process) = self.process.take() {
             let left = |until: Instant| until.saturating_duration_since(Instant::now());
-            // Ended on its own: that is the cause. Otherwise termorch stops it now.
+            // Ended on its own: that is the cause. Otherwise orcharness stops it now.
             self.exit = match until {
                 Some(until) => process.exit_within(left(until)),
                 None => process.exit(),
@@ -753,7 +753,7 @@ impl ClaudeEngine {
     /// turn timeout.
     fn turn_deadline(&self) -> Option<Instant> {
         self.deadline.map(|deadline| {
-            termorch_kernel_core::engine::turn_deadline(
+            orcharness_kernel_core::engine::turn_deadline(
                 deadline,
                 self.turn_timeout,
                 self.prompt_accepted,
@@ -929,7 +929,7 @@ impl ClaudeEngine {
         }
         // A frame that names another session than the one `system/init` announced is not this
         // turn's, whatever its echo. A frame that names none (control requests) is still
-        // matched below: without an echo, termorch relies on running one prompt at a time.
+        // matched below: without an echo, orcharness relies on running one prompt at a time.
         let init = message["type"] == "system" && message["subtype"] == "init";
         if let (false, Some(active), Some(reported)) = (
             init,
@@ -958,7 +958,7 @@ impl ClaudeEngine {
                 return echo == id;
             }
         }
-        // Older CLIs omit the prompt echo. Termorch submits only one prompt at a time.
+        // Older CLIs omit the prompt echo. Orcharness submits only one prompt at a time.
         message["type"] != "result"
             || (matches!(message["origin"]["kind"].as_str(), None | Some("human"))
                 && self
@@ -997,7 +997,7 @@ impl ClaudeEngine {
             .values()
             .filter(|usage| usage.total() > 0)
         {
-            termorch_kernel_core::usage::add_to(&mut report, usage);
+            orcharness_kernel_core::usage::add_to(&mut report, usage);
         }
         report
     }
@@ -1029,9 +1029,9 @@ impl Engine for ClaudeEngine {
         &self,
         worktree: &Path,
         data_dir: &Path,
-        deadline: &termorch_kernel_core::harness::AgentDeadline,
+        deadline: &orcharness_kernel_core::harness::AgentDeadline,
     ) -> Option<Result<Box<dyn Engine>, EngineError>> {
-        (self.config.mode == Mode::Termorch).then(|| {
+        (self.config.mode == Mode::Orcharness).then(|| {
             let mut config = self.config.clone();
             if let Some(model) = &self.model {
                 config.model = Some(model.clone());
@@ -1114,7 +1114,7 @@ impl Engine for ClaudeEngine {
             }
         }
     }
-    /// Its sessions are kept ([`ClaudeConfig::keeps_sessions`]) where termorch keeps the
+    /// Its sessions are kept ([`ClaudeConfig::keeps_sessions`]) where orcharness keeps the
     /// account's files: never for a web search nor on the CLI account.
     fn loads_sessions(&self) -> bool {
         self.config.keeps_sessions() && self.web_search.is_none()
@@ -1149,7 +1149,7 @@ impl Engine for ClaudeEngine {
         Ok(())
     }
     fn takes_rules(&self) -> bool {
-        self.config.mode == Mode::Termorch
+        self.config.mode == Mode::Orcharness
     }
 
     fn name(&self) -> &str {
@@ -1161,7 +1161,7 @@ impl Engine for ClaudeEngine {
     }
 
     fn withheld_env(&self) -> Vec<String> {
-        termorch_kernel_core::engine_env::withheld()
+        orcharness_kernel_core::engine_env::withheld()
     }
 
     /// A user's Stop, the per-turn tool-call limit, a spent budget: the request is
@@ -1181,7 +1181,7 @@ impl Engine for ClaudeEngine {
             .is_some_and(|usage| !usage.is_empty());
         let mut report = self.turn_tokens.clone().unwrap_or_default();
         for announced in self.announced_usage() {
-            termorch_kernel_core::usage::add_to(&mut report, &announced);
+            orcharness_kernel_core::usage::add_to(&mut report, &announced);
         }
         self.request_usage.clear();
         StoppedUsage { report, complete }
@@ -1292,11 +1292,11 @@ impl Engine for ClaudeEngine {
 
     fn set_mode(&mut self, mode: PermissionMode) -> Result<(), EngineError> {
         self.permission_mode = match mode {
-            PermissionMode::Plan if self.config.mode == Mode::Termorch => {
+            PermissionMode::Plan if self.config.mode == Mode::Orcharness => {
                 ClaudePermissionMode::KernelPlan
             }
             PermissionMode::Plan => ClaudePermissionMode::Plan,
-            PermissionMode::Auto if self.config.mode == Mode::Termorch => {
+            PermissionMode::Auto if self.config.mode == Mode::Orcharness => {
                 if self.config.sdk_bridge.is_some() && self.config.auto_may_skip_classifier {
                     ClaudePermissionMode::Default
                 } else {
@@ -1310,7 +1310,7 @@ impl Engine for ClaudeEngine {
 
     fn attach_images(
         &mut self,
-        images: Vec<termorch_kernel_core::image::ToolImage>,
+        images: Vec<orcharness_kernel_core::image::ToolImage>,
     ) -> Result<(), EngineError> {
         self.input.images = images;
         Ok(())
@@ -1322,7 +1322,7 @@ impl Engine for ClaudeEngine {
         let resumed = std::mem::take(&mut self.native.pending_note).then(|| {
             format!(
                 "{}\n\n{consigne}",
-                termorch_kernel_core::engine::RESUMED_NOTE
+                orcharness_kernel_core::engine::RESUMED_NOTE
             )
         });
         self.continue_turn(resumed.as_deref().unwrap_or(consigne))?;
@@ -1396,7 +1396,7 @@ impl Engine for ClaudeEngine {
         self.steps.clear();
         if !images.is_empty() {
             self.steps
-                .push_back(termorch_kernel_core::engine::user_images(&images));
+                .push_back(orcharness_kernel_core::engine::user_images(&images));
         }
         self.prompt_id = Some(prompt_id);
         self.steer_prompt = None;
@@ -1426,7 +1426,7 @@ impl Engine for ClaudeEngine {
         self.output_cut_before_answer
     }
 
-    fn refusal(&self) -> Option<termorch_kernel_core::refusal::Refusal> {
+    fn refusal(&self) -> Option<orcharness_kernel_core::refusal::Refusal> {
         self.refusal.clone()
     }
 
@@ -1434,7 +1434,7 @@ impl Engine for ClaudeEngine {
         self.refused_by_every_model
     }
 
-    fn watch_stop(&mut self, stop: termorch_kernel_core::engine::StopProbe) {
+    fn watch_stop(&mut self, stop: orcharness_kernel_core::engine::StopProbe) {
         self.stop_probe = stop;
     }
 
@@ -1526,7 +1526,7 @@ impl ClaudeEngine {
                 } => {
                     let mut answers = BTreeMap::new();
                     if let ToolResult::Completed { output, .. } = result {
-                        let given: termorch_kernel_core::questions::QuestionAnswers =
+                        let given: orcharness_kernel_core::questions::QuestionAnswers =
                             serde_json::from_value(output["answers"].clone()).unwrap_or_default();
                         for (index, question) in
                             questions.as_array().into_iter().flatten().enumerate()
@@ -1609,7 +1609,7 @@ impl ClaudeEngine {
             }
             // Only before the turn timeout, where it may act: past it, a turn its activity extended
             // waits for its frames, never a zero wait on a silence the watchdog no longer judges.
-            let watch_stall = self.config.mode == Mode::Termorch
+            let watch_stall = self.config.mode == Mode::Orcharness
                 && self.pending_call.is_none()
                 && self.deadline.is_some_and(|base| Instant::now() < base);
             let wait = if watch_stall {
@@ -1623,7 +1623,7 @@ impl ClaudeEngine {
             };
             // Sliced only once a stop is watched, so it is seen within `STOP_POLL`.
             let wait = match self.stop_probe.armed() {
-                true => wait.min(termorch_kernel_core::engine::STOP_POLL),
+                true => wait.min(orcharness_kernel_core::engine::STOP_POLL),
                 false => wait,
             };
             poll(&mut |text| self.steer(text))?;
@@ -1677,7 +1677,7 @@ impl ClaudeEngine {
                 // once the deadline the frame was waited for has passed.
                 if fresh && self.prompt_accepted {
                     if let Some(at) =
-                        termorch_kernel_core::engine::live_activity(deadline, Instant::now())
+                        orcharness_kernel_core::engine::live_activity(deadline, Instant::now())
                     {
                         self.last_activity = Some(at);
                     }

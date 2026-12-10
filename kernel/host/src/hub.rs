@@ -2,17 +2,17 @@
 //! transcript entries projected from committed journal events, task states
 //! and permission cards. Nothing reaches the window before the journal has it,
 //! except `Delta`: text as the model writes it, which the committed entry replaces.
+use orcharness_kernel_core::engine::DeltaKind;
+use orcharness_kernel_core::permissions::Card;
+use orcharness_kernel_core::questions::QuestionRequest;
+use orcharness_kernel_core::EventSink;
+use orcharness_kernel_store::journal::Event;
+use orcharness_kernel_store::transcript::{Entry, Projector};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
-use termorch_kernel_core::engine::DeltaKind;
-use termorch_kernel_core::permissions::Card;
-use termorch_kernel_core::questions::QuestionRequest;
-use termorch_kernel_core::EventSink;
-use termorch_kernel_store::journal::Event;
-use termorch_kernel_store::transcript::{Entry, Projector};
 
-pub use termorch_rpc::session::TaskState;
+pub use orcharness_rpc::session::TaskState;
 
 /// Versioned wire contract, mirrored by `src/platform/harness.ts`.
 #[derive(Debug, Clone, Serialize)]
@@ -88,14 +88,14 @@ fn is_activity(kind: &str) -> bool {
         || (kind.starts_with("engine.") && kind.ends_with(".usage"))
 }
 
-/// Where updates go: the window's channel, or the socket of `termorch-kernel-server`. False once it is gone.
+/// Where updates go: the window's channel, or the socket of `orcharness-kernel-server`. False once it is gone.
 pub type Sink = Box<dyn Fn(Update) -> bool + Send>;
 
 /// Holds the clients' channels and the per-task projection of the journal.
 #[derive(Default)]
 pub struct Hub {
     /// One channel per client, by its key: every client of a daemon's socket gets the
-    /// updates (several termorcli sessions on one data folder).
+    /// updates (several orcli sessions on one data folder).
     channels: Mutex<Vec<(usize, Sink)>>,
     projectors: Mutex<HashMap<String, Projector>>,
 }
@@ -139,7 +139,7 @@ impl EventSink for Hub {
     }
 
     fn publish(&self, event: &Event) {
-        if let Some((turn, reverted)) = termorch_kernel_store::turn_edits::change(event) {
+        if let Some((turn, reverted)) = orcharness_kernel_store::turn_edits::change(event) {
             lock(&self.projectors).remove(&event.task_id);
             self.send(Update::TranscriptChanged {
                 task_id: event.task_id.clone(),
@@ -230,7 +230,7 @@ mod tests {
         );
     }
 
-    /// Two termorcli sessions on one daemon: both get every update, a client that subscribes
+    /// Two orcli sessions on one daemon: both get every update, a client that subscribes
     /// again replaces only its own channel, and a gone one is dropped.
     #[test]
     fn every_client_gets_the_updates_and_resubscribing_replaces_only_its_own() {
@@ -285,16 +285,16 @@ mod tests {
 
     #[test]
     fn run_code_preserves_optional_titles_in_live_and_stored_tool_uses() {
+        use orcharness_kernel_core::engine::{tool_input_schema, EngineStep, ScriptedEngine};
+        use orcharness_kernel_core::permissions::{Decision, PermissionMode, StaticApprover};
+        use orcharness_kernel_core::{Harness, HarnessConfig};
+        use orcharness_kernel_store::transcript;
         use std::sync::Arc;
-        use termorch_kernel_core::engine::{tool_input_schema, EngineStep, ScriptedEngine};
-        use termorch_kernel_core::permissions::{Decision, PermissionMode, StaticApprover};
-        use termorch_kernel_core::{Harness, HarnessConfig};
-        use termorch_kernel_store::transcript;
 
         let schema = tool_input_schema();
         assert_eq!(schema["required"], json!(["code"]));
         assert_eq!(schema["properties"]["title"]["type"], "string");
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
             return;
         }
 
@@ -415,7 +415,7 @@ mod tests {
             task_id: "desk-1".into(),
             turn: Some(1),
             kind: "turn.started".into(),
-            payload: json!({ "consigne": "Hello", "engine": "termorch" }),
+            payload: json!({ "consigne": "Hello", "engine": "orcharness" }),
         });
         hub.publish(&Event {
             seq: 2,

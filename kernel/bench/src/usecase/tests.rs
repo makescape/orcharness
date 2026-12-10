@@ -3,10 +3,10 @@ use super::fixture::*;
 use super::metrics::*;
 use super::probes::*;
 use super::*;
+use orcharness_kernel_store::journal::Event;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use termorch_kernel_store::journal::Event;
 
 fn event(kind: &str, payload: Value) -> Event {
     Event {
@@ -155,7 +155,7 @@ fn an_incomplete_inference_settlement_leaves_the_cost_unknown() {
     assert_eq!(metrics(&[priced, unmeasured], 1.0).cost_usd, None);
 }
 
-/// A cost termorch marked estimated stays so in the report, workers included.
+/// A cost orcharness marked estimated stays so in the report, workers included.
 #[test]
 fn an_estimated_cost_is_reported_as_such() {
     let usage = |estimated: Option<bool>| {
@@ -517,7 +517,7 @@ fn traced_writes_count_what_each_engine_names() {
 #[test]
 fn checks_are_parsed_by_shape() {
     let case: Case = serde_json::from_str(
-        r#"{"title":"t","goal":"g","turns":["a"],"engines":["termorch"],"checks":[
+        r#"{"title":"t","goal":"g","turns":["a"],"engines":["orcharness"],"checks":[
             {"label":"f","file":"r.md","contains":["x"]},
             {"label":"c","cell":"True"},
             {"label":"u","unchanged":"t.py"},
@@ -573,16 +573,16 @@ fn checks_are_parsed_by_shape() {
     assert!(!case.notes, "no notes server unless the case asks for it");
     assert_eq!(kinds.len(), 12);
     // A case written with a former name still selects the same engine, under either name.
-    assert!(case.supports("termorch") && !case.supports("codex"));
-    assert!(case.supports("codex@termorch") && !case.supports("codex@natif"));
+    assert!(case.supports("orcharness") && !case.supports("codex"));
+    assert!(case.supports("codex@orcharness") && !case.supports("codex@natif"));
 }
 
 #[test]
 fn former_engine_names_are_aliases_of_provider_at_harness() {
     for (old, new) in [
-        ("termorch", "codex@termorch"),
+        ("orcharness", "codex@orcharness"),
         ("codex", "codex@natif"),
-        ("termorch-claude", "claude@termorch"),
+        ("orcharness-claude", "claude@orcharness"),
         ("claude", "claude@natif"),
         ("claude-bypass", "claude@bypass"),
         ("cursor", "cursor@natif"),
@@ -593,12 +593,12 @@ fn former_engine_names_are_aliases_of_provider_at_harness() {
     // Anything else is left to the caller to refuse.
     assert_eq!(canonical_engine("gemini"), "gemini");
     let case: Case = serde_json::from_str(
-        r#"{"title":"t","goal":"g","turns":["a"],"engines":["claude@natif","termorch-claude"]}"#,
+        r#"{"title":"t","goal":"g","turns":["a"],"engines":["claude@natif","orcharness-claude"]}"#,
     )
     .unwrap();
     assert!(case.supports("claude") && case.supports("claude@natif"));
-    assert!(case.supports("claude@termorch") && case.supports("termorch-claude"));
-    assert!(!case.supports("claude@bypass") && !case.supports("codex@termorch"));
+    assert!(case.supports("claude@orcharness") && case.supports("orcharness-claude"));
+    assert!(!case.supports("claude@bypass") && !case.supports("codex@orcharness"));
     let all: Case = serde_json::from_str(r#"{"title":"t","goal":"g","turns":["a"]}"#).unwrap();
     assert!(all.supports("claude@bypass"));
 }

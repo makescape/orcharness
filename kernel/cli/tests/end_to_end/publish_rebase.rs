@@ -2,14 +2,14 @@
 //! real kernel writes the change in a turn, real git moves the project, and a
 //! local bare repository plays `origin`. No account, no network, no `gh`.
 use crate::support::{git, python, repo, tempdir, Collect};
+use orcharness_kernel::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use orcharness_kernel::flags::Flags;
+use orcharness_kernel::harness::{GhProgram, PublishRequest, PublishTools, Published};
+use orcharness_kernel::permissions::{Decision, StaticApprover};
+use orcharness_kernel::{Harness, HarnessConfig, HarnessError, Task};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use termorch_kernel::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use termorch_kernel::flags::Flags;
-use termorch_kernel::harness::{GhProgram, PublishRequest, PublishTools, Published};
-use termorch_kernel::permissions::{Decision, StaticApprover};
-use termorch_kernel::{Harness, HarnessConfig, HarnessError, Task};
 
 fn open(dir: &Path, flags: &[&str]) -> Harness {
     let data = dir.join("data");
@@ -166,12 +166,12 @@ fn publish_pushes_one_commit_whose_parent_is_the_base() {
     let status_before = git(&repo, &["status", "--porcelain", "--untracked-files=all"]);
 
     let published = publish(&harness, "e2e-pub", "e2e").unwrap();
-    assert_eq!(published.branch, "termorch/e2e");
+    assert_eq!(published.branch, "orcharness/e2e");
     assert_eq!(
         published.pull_request, None,
         "a local origin is no platform"
     );
-    let pushed = git(&bare, &["rev-parse", "refs/heads/termorch/e2e"]);
+    let pushed = git(&bare, &["rev-parse", "refs/heads/orcharness/e2e"]);
     assert_eq!(pushed, published.commit);
     // One commit, its only parent the base, holding both turns' files.
     assert_eq!(
@@ -183,7 +183,7 @@ fn publish_pushes_one_commit_whose_parent_is_the_base() {
         "a.txt\nb.txt\ndata.csv"
     );
     // The checkpoint commits stayed on this machine.
-    assert!(git(&bare, &["for-each-ref", "refs/termorch"]).is_empty());
+    assert!(git(&bare, &["for-each-ref", "refs/orcharness"]).is_empty());
     assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head_before);
     assert_eq!(
         git(&repo, &["status", "--porcelain", "--untracked-files=all"]),
@@ -214,7 +214,7 @@ fn publish_after_a_rebase_counts_from_the_new_base() {
     let published = publish(&harness, "e2e-both", "both").unwrap();
     assert_eq!(published.base, head);
     assert_eq!(published.files, ["a.txt"]);
-    let pushed = git(&bare, &["rev-parse", "refs/heads/termorch/both"]);
+    let pushed = git(&bare, &["rev-parse", "refs/heads/orcharness/both"]);
     assert_eq!(
         git(&bare, &["rev-list", "--parents", "-n", "1", &pushed]),
         format!("{pushed} {head}")
@@ -280,8 +280,8 @@ fn publish_is_refused_during_a_turn() {
         !events.iter().any(|e| e.kind.starts_with("task.publish")),
         "nothing journaled into the running turn"
     );
-    assert!(git(&repo, &["branch", "--list", "termorch/*"]).is_empty());
-    assert!(git(&bare, &["for-each-ref", "refs/heads/termorch"]).is_empty());
+    assert!(git(&repo, &["branch", "--list", "orcharness/*"]).is_empty());
+    assert!(git(&bare, &["for-each-ref", "refs/heads/orcharness"]).is_empty());
     // Once the turn is over, the same request publishes both turns.
     harness.close_task(task).unwrap();
     let published = publish(&harness, "e2e-turn", "turn").unwrap();

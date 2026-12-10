@@ -1,8 +1,8 @@
-//! `termorch.grep` (host method `search.grep`, read-only): the request is
+//! `orcharness.grep` (host method `search.grep`, read-only): the request is
 //! checked, the task's worktree is searched, and the journal keeps a summary
 //! (counts, engine, index state) rather than the matching lines.
+use orcharness_kernel_search::{GrepRequest, WorktreeSearch};
 use serde_json::Value;
-use termorch_kernel_search::{GrepRequest, WorktreeSearch};
 
 /// Reply for the kernel, and its summary for the journal.
 pub(super) fn grep(search: &WorktreeSearch, params: &Value) -> Result<(Value, Value), String> {

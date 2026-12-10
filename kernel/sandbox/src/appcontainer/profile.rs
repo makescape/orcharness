@@ -28,7 +28,7 @@ pub(crate) fn container_name(writable: &[PathBuf], services: Services) -> String
         "kernel"
     };
     let scope: Vec<String> = writable.iter().map(|p| path_key(p)).collect();
-    format!("termorch.{kind}.{}", fingerprint(&scope.join("|")))
+    format!("orcharness.{kind}.{}", fingerprint(&scope.join("|")))
 }
 
 /// Forgets the AppContainer of a profile whose children are gone. The grants
@@ -37,7 +37,7 @@ pub(crate) fn release(profile: &SandboxProfile) {
     let writable: Vec<PathBuf> = profile
         .writable
         .iter()
-        .filter_map(|p| termorch_kernel_platform::canonicalize(p).ok())
+        .filter_map(|p| orcharness_kernel_platform::canonicalize(p).ok())
         .collect();
     let name = container_name(&writable, profile.services);
     let _profiles = ProfileLock::take();
@@ -66,7 +66,7 @@ pub(crate) struct ProfileLock(HANDLE);
 
 impl ProfileLock {
     pub(crate) fn take() -> io::Result<Self> {
-        let name = wide_str(r"Local\termorch.appcontainer.profiles");
+        let name = wide_str(r"Local\orcharness.appcontainer.profiles");
         // SAFETY: the name is NUL-terminated; the handle is closed on drop.
         unsafe {
             let mutex = CreateMutexW(null(), 0, name.as_ptr());
@@ -85,7 +85,7 @@ impl ProfileLock {
     /// As [`Self::take`], waiting `milliseconds` at most, and saying so when the wait
     /// ran out (`sandbox.windows_trial_launch`'s trial only, never run).
     pub(crate) fn take_within(milliseconds: u32) -> io::Result<Self> {
-        let name = wide_str(r"Local\termorch.appcontainer.profiles");
+        let name = wide_str(r"Local\orcharness.appcontainer.profiles");
         // SAFETY: the name is NUL-terminated; the handle is closed on drop.
         unsafe {
             let mutex = CreateMutexW(null(), 0, name.as_ptr());

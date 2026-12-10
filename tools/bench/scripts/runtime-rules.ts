@@ -1,6 +1,6 @@
 // Rules shared by the home runners of the task loop (runtime.ts, native-comparison.ts): which configurations a
-// campaign plays, the termorch options of a configuration, what makes a run of a review configuration invalid,
-// and which engine programs termorch would run. Pure functions except the probes; tested in runtime-rules.test.ts.
+// campaign plays, the orcharness options of a configuration, what makes a run of a review configuration invalid,
+// and which engine programs orcharness would run. Pure functions except the probes; tested in runtime-rules.test.ts.
 
 import { readdirSync, readFileSync } from 'node:fs'
 import { basename } from 'node:path'
@@ -13,9 +13,9 @@ export type Arm = {
   verify: boolean
   /** Review trigger pre-registered for a `verify` configuration (`always`, `on_failure`, `manual`). */
   review?: string
-  /** `--workers`: spawn_task, plan_tasks, wait and result for the task (termorch engines only). */
+  /** `--workers`: spawn_task, plan_tasks, wait and result for the task (orcharness engines only). */
   workers?: boolean
-  /** `--user-rules`: the user's rule files, termorch's and the agent's own, as Codescape reads them. */
+  /** `--user-rules`: the user's rule files, orcharness's and the agent's own, as Codescape reads them. */
   userRules?: boolean
 }
 
@@ -37,14 +37,14 @@ export function selectArms<T extends Arm>(arms: T[], provider: string | undefine
 
 /** The protocol's own consistency: a review trigger only with verify, always explicit with verify (the default
  * `on_failure` never reviews a run whose declared checks pass, so a review configuration would measure nothing),
- * workers only on an termorch engine. */
+ * workers only on an orcharness engine. */
 export function armProblems(arms: Arm[]): string[] {
   const problems: string[] = []
   for (const arm of arms) {
     if (arm.review !== undefined && !REVIEW_TRIGGERS.includes(arm.review)) problems.push(`${arm.id}: unknown review trigger ${arm.review}`)
     if (arm.review !== undefined && !arm.verify) problems.push(`${arm.id}: a review trigger needs verify`)
     if (arm.verify && arm.review === undefined) problems.push(`${arm.id}: verify needs an explicit review trigger`)
-    if (arm.workers && !arm.engine.endsWith('@termorch')) problems.push(`${arm.id}: workers need an termorch engine`)
+    if (arm.workers && !arm.engine.endsWith('@orcharness')) problems.push(`${arm.id}: workers need an orcharness engine`)
   }
   if (new Set(arms.map((arm) => arm.id)).size !== arms.length) problems.push('configuration ids are not unique')
   return problems
@@ -54,7 +54,7 @@ export function armProblems(arms: Arm[]): string[] {
 export const reviewFile = (data: string, trigger: string) => `${data}/review-${trigger}.json`
 export const reviewPolicy = (trigger: string) => JSON.stringify({ trigger }) + '\n'
 
-/** termorch options of a configuration: its flags, its review policy (a file of the campaign directory
+/** orcharness options of a configuration: its flags, its review policy (a file of the campaign directory
  * `data`, written by the runner with `reviewPolicy`), its workers. */
 export function armArgs(arm: Arm, data: string): string[] {
   const args = ['--flag', `claude.sdk=${arm.sdk ? 'on' : 'off'}`, '--flag', `runtime.context=${arm.context ? 'on' : 'off'}`,
@@ -73,7 +73,7 @@ export function runProblem(arm: Arm, run: Run): string | null {
   if (run.turnErrors.length) return 'turn error'
   if (arm.review === undefined) return null
   const runtime = run.runtime
-  if (!runtime || typeof runtime.reviewSessions !== 'number') return 'no review record (termorch older than the reviewSessions field)'
+  if (!runtime || typeof runtime.reviewSessions !== 'number') return 'no review record (orcharness older than the reviewSessions field)'
   if (runtime.reviewTrigger !== arm.review) return `review trigger ${runtime.reviewTrigger ?? 'none'} journaled, ${arm.review} registered`
   const verifications = runtime.verifications ?? runtime.reviews ?? 0
   if (runtime.reviewSessions === 0) return 'review configuration without any reviewer session'
@@ -126,7 +126,7 @@ export function probe(cmd: string[], options: { cwd?: string; env?: Record<strin
   return { code: r.exitCode, out: decode(r.stdout), err: decode(r.stderr) }
 }
 
-/** What termorch says it would run (`termorch-kernel programs --json`), never looked up again here; `env`
+/** What orcharness says it would run (`orcharness-kernel programs --json`), never looked up again here; `env`
  * replaces this process's environment for the probe (the pilot's allowed one). Past `PROBE_MS` it is refused. On
  * Linux it is a `probe` (its session killed with it); elsewhere (`platform`: macOS, where the home runners also
  * measure) a direct timed call, since a probe needs setsid and /proc. */
@@ -138,10 +138,10 @@ export function programs(binary: string, data: string, env?: Record<string, stri
     return { code: d.exitedDueToTimeout ? null : d.exitCode, out: d.stdout.toString(), err: d.stderr.toString() }
   }
   const r = platform === 'linux' ? probe(cmd, options) : direct()
-  if (r.code === null) throw new Error(`termorch-kernel programs gave no answer within ${PROBE_MS / 1000} s`)
-  if (r.code !== 0) throw new Error(`termorch-kernel programs failed: ${r.err}`)
+  if (r.code === null) throw new Error(`orcharness-kernel programs gave no answer within ${PROBE_MS / 1000} s`)
+  if (r.code !== 0) throw new Error(`orcharness-kernel programs failed: ${r.err}`)
   const parsed = JSON.parse(r.out)
-  if (parsed.format !== 'termorch-programs/1') throw new Error('termorch-kernel programs: unknown format')
+  if (parsed.format !== 'orcharness-programs/1') throw new Error('orcharness-kernel programs: unknown format')
   return parsed
 }
 

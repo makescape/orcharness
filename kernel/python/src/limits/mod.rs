@@ -112,7 +112,7 @@ impl KernelLimits {
 /// Half the machine's memory, at least 2 GiB, at most 32 GiB; 4 GiB when the
 /// system does not say.
 pub fn default_memory() -> u64 {
-    termorch_kernel_platform::physical_memory()
+    orcharness_kernel_platform::physical_memory()
         .map_or(4 * GIB, |total| (total / 2).clamp(2 * GIB, 32 * GIB))
 }
 
@@ -316,7 +316,7 @@ impl Setup {
     pub(crate) fn apply(&self, command: &mut std::process::Command) {
         #[cfg(windows)]
         if !self.limits.is_none() {
-            termorch_kernel_sandbox::appcontainer::limit_job(
+            orcharness_kernel_sandbox::appcontainer::limit_job(
                 command,
                 &self.job,
                 self.limits.memory,
@@ -378,7 +378,7 @@ impl Setup {
     #[cfg(windows)]
     fn meter(self, _pid: u32) -> Result<(Box<dyn Meter>, &'static str), String> {
         let job =
-            termorch_kernel_sandbox::appcontainer::JobUsage::open(&self.job).map_err(|e| {
+            orcharness_kernel_sandbox::appcontainer::JobUsage::open(&self.job).map_err(|e| {
                 format!("kernel job not found ({e}): CPU time not counted, memory held by the job")
             })?;
         Ok((Box::new(windows::JobMeter::new(job)), "job"))
@@ -451,7 +451,7 @@ mod tests {
             for text in [memory.message(after), cpu.message(after)] {
                 let lower = text.to_lowercase();
                 assert!(
-                    !lower.contains("termorch") && !lower.contains("sandbox"),
+                    !lower.contains("orcharness") && !lower.contains("sandbox"),
                     "{text}"
                 );
             }

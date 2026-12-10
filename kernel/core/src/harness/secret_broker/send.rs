@@ -1,13 +1,13 @@
 //! The network edge: one HTTPS request on a new connection, every byte under one
-//! deadline, the answer read within its bounds. TLS is `termorch-kernel-mcp`'s (rustls,
+//! deadline, the answer read within its bounds. TLS is `orcharness-kernel-mcp`'s (rustls,
 //! platform verification, no switch to turn it off). Nothing here follows a redirect:
 //! the status comes back to the caller, who refuses it.
 use super::Limits;
+use orcharness_kernel_mcp::Tls;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use termorch_kernel_mcp::Tls;
 
 const MAX_HEAD: usize = 32 * 1024;
 const MAX_RESPONSE_HEADERS: usize = 100;
@@ -146,7 +146,7 @@ fn resolve(
     let (sender, receiver) = mpsc::sync_channel(1);
     let name = host.to_owned();
     std::thread::Builder::new()
-        .name("termorch-service-dns".into())
+        .name("orcharness-service-dns".into())
         .spawn(move || {
             let _ = sender.send(lookup(name, port));
         })

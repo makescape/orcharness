@@ -1,32 +1,32 @@
-//! Contract with the installed Claude Code (`TERMORCH_KERNEL_CLAUDE`, else the validated
+//! Contract with the installed Claude Code (`ORCHARNESS_KERNEL_CLAUDE`, else the validated
 //! version kept by the native installer, else the machine's current one): the version
-//! under contract, the session termorch mode really opens (its `system/init` lists
-//! `mcp__kernel__run_code` and nothing else), and every control request termorch sends.
+//! under contract, the session orcharness mode really opens (its `system/init` lists
+//! `mcp__kernel__run_code` and nothing else), and every control request orcharness sends.
 //!
 //! The version under contract is the one the program reports itself: Claude Code
-//! updates itself and termorch runs the machine's current one, so a version newer than
+//! updates itself and orcharness runs the machine's current one, so a version newer than
 //! `CLAUDE_VERSION` is checked as it is, not failed for its number. No version is
-//! required: `TERMORCH_KERNEL_CLAUDE_CONTRACT_VERSION` names an exact one only for a caller
+//! required: `ORCHARNESS_KERNEL_CLAUDE_CONTRACT_VERSION` names an exact one only for a caller
 //! that sets it (the nightly drift and `validate-engine`, on the program they chose).
 //!
 //! Except for the ignored live web search, the session runs in an empty CLAUDE_CONFIG_DIR, so Claude Code
 //! is signed out and stops at "Not logged in" before calling a model. The
 //! test checks `tokenSource: none` before sending anything.
 //!
-//! Without Claude Code the tests are skipped, unless `TERMORCH_KERNEL_CONTRACT_REQUIRED=1`.
+//! Without Claude Code the tests are skipped, unless `ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1`.
 #![cfg(unix)]
+use orcharness_kernel_engine_claude::engine::{mcp_reply, TOOL_ID};
+use orcharness_kernel_engine_claude::stream::ClaudeProcess;
+use orcharness_kernel_engine_claude::{ClaudeConfig, CLAUDE_VERSION, MCP_SERVER};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
-use termorch_kernel_engine_claude::engine::{mcp_reply, TOOL_ID};
-use termorch_kernel_engine_claude::stream::ClaudeProcess;
-use termorch_kernel_engine_claude::{ClaudeConfig, CLAUDE_VERSION, MCP_SERVER};
 
-/// The exact version a caller named with `TERMORCH_KERNEL_CLAUDE_CONTRACT_VERSION`, if any.
+/// The exact version a caller named with `ORCHARNESS_KERNEL_CLAUDE_CONTRACT_VERSION`, if any.
 fn asked_version() -> Option<String> {
-    std::env::var("TERMORCH_KERNEL_CLAUDE_CONTRACT_VERSION")
+    std::env::var("ORCHARNESS_KERNEL_CLAUDE_CONTRACT_VERSION")
         .ok()
         .filter(|version| !version.is_empty())
 }
@@ -40,14 +40,14 @@ fn version_of(output: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The isolated config on the program under contract: `TERMORCH_KERNEL_CLAUDE`, else the
-/// asked or validated version kept by the native installer, else the one termorch
+/// The isolated config on the program under contract: `ORCHARNESS_KERNEL_CLAUDE`, else the
+/// asked or validated version kept by the native installer, else the one orcharness
 /// would run.
 fn contract_config(dir: &Path) -> ClaudeConfig {
     let mut config = ClaudeConfig::isolated(dir);
-    if std::env::var_os("TERMORCH_KERNEL_CLAUDE").is_none() {
+    if std::env::var_os("ORCHARNESS_KERNEL_CLAUDE").is_none() {
         let preferred = asked_version().unwrap_or_else(|| CLAUDE_VERSION.into());
-        if let Some(kept) = termorch_kernel_engine_claude::native_installer_version(&preferred) {
+        if let Some(kept) = orcharness_kernel_engine_claude::native_installer_version(&preferred) {
             config.program = vec![kept.into_os_string()];
         }
     }
@@ -62,8 +62,8 @@ fn claude(dir: &Path) -> Option<(ClaudeConfig, String)> {
     let program = config.program.first()?.clone();
     let output = Command::new(&program).arg("--version").output();
     let Some(output) = output.ok().filter(|o| o.status.success()) else {
-        termorch_kernel_sandbox::testing::skip(format_args!(
-            "Claude Code not found ({program:?}); give it with TERMORCH_KERNEL_CLAUDE"
+        orcharness_kernel_sandbox::testing::skip(format_args!(
+            "Claude Code not found ({program:?}); give it with ORCHARNESS_KERNEL_CLAUDE"
         ));
         return None;
     };
@@ -82,7 +82,7 @@ fn the_installed_claude_code_reports_the_version_under_contract() {
     let Some((config, expected)) = claude(dir.path()) else {
         return;
     };
-    // As termorch starts it: isolated config dir, cleaned environment.
+    // As orcharness starts it: isolated config dir, cleaned environment.
     let output = config
         .base_command()
         .unwrap()
@@ -97,7 +97,7 @@ fn the_installed_claude_code_reports_the_version_under_contract() {
     );
     if expected != CLAUDE_VERSION {
         // Passing here says nothing about the pin: name the version that was checked.
-        // One write past libtest's capture, as `termorch_kernel_sandbox::testing::skip` does.
+        // One write past libtest's capture, as `orcharness_kernel_sandbox::testing::skip` does.
         let line = format!(
             "CONTRACT Claude Code {expected} checked, not the validated version {CLAUDE_VERSION}\n"
         );
@@ -108,12 +108,12 @@ fn the_installed_claude_code_reports_the_version_under_contract() {
 #[test]
 #[ignore = "uses the Claude CLI account and a real web search"]
 fn live_web_search_through_claude() {
+    use orcharness_kernel_core::engine::{Engine, EngineError, ScriptedEngine};
+    use orcharness_kernel_core::harness::AgentDeadline;
+    use orcharness_kernel_core::permissions::{Decision, PermissionMode, StaticApprover};
+    use orcharness_kernel_core::{Harness, HarnessConfig, NullSink};
+    use orcharness_kernel_engine_claude::{accounts::AccountId, engine::ClaudeEngine};
     use std::sync::Arc;
-    use termorch_kernel_core::engine::{Engine, EngineError, ScriptedEngine};
-    use termorch_kernel_core::harness::AgentDeadline;
-    use termorch_kernel_core::permissions::{Decision, PermissionMode, StaticApprover};
-    use termorch_kernel_core::{Harness, HarnessConfig, NullSink};
-    use termorch_kernel_engine_claude::{accounts::AccountId, engine::ClaudeEngine};
 
     fn connect(
         data: &Path,
@@ -141,7 +141,7 @@ fn live_web_search_through_claude() {
         .create_task_in_folder_with(&folder, "claude-search", PermissionMode::Full, None)
         .unwrap();
     let mut parent = ScriptedEngine::from_cells(&[
-        "any(row['url'].startswith(('http://', 'https://')) for row in termorch.web_search('Python tomllib official documentation'))",
+        "any(row['url'].startswith(('http://', 'https://')) for row in orcharness.web_search('Python tomllib official documentation'))",
     ]);
     harness.run_turn(&mut task, "Search", &mut parent).unwrap();
     let events = harness.journal().task_events(&task.id).unwrap();
@@ -164,11 +164,11 @@ fn live_web_search_through_claude() {
     );
 }
 
-/// Answers the MCP handshake of termorch's `sdk` server, like the engine does.
+/// Answers the MCP handshake of orcharness's `sdk` server, like the engine does.
 fn answer(
     process: &mut ClaudeProcess,
     message: &Value,
-) -> Result<bool, termorch_kernel_engine_claude::stream::StreamError> {
+) -> Result<bool, orcharness_kernel_engine_claude::stream::StreamError> {
     let request = &message["request"];
     if request["subtype"] == "mcp_message" && request["message"]["method"] != "tools/call" {
         process.respond(
@@ -181,32 +181,32 @@ fn answer(
 }
 
 #[test]
-fn a_termorch_kernel_session_exposes_run_code_only() {
+fn a_orcharness_kernel_session_exposes_run_code_only() {
     let dir = tempfile::tempdir().unwrap();
     let Some((config, expected)) = claude(dir.path()) else {
         return;
     };
-    termorch_kernel_session(config, &expected, dir.path());
+    orcharness_kernel_session(config, &expected, dir.path());
 }
 
 #[test]
-fn a_termorch_kernel_session_starts_under_the_engine_sandbox() {
-    if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+fn a_orcharness_kernel_session_starts_under_the_engine_sandbox() {
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let Some((mut config, expected)) = claude(dir.path()) else {
         return;
     };
-    config.sandbox = Some(termorch_kernel_engine_claude::EngineSandbox {
+    config.sandbox = Some(orcharness_kernel_engine_claude::EngineSandbox {
         writable: Vec::new(),
         readable: vec![dir.path().join("worktree")],
         denied: Vec::new(),
     });
-    termorch_kernel_session(config, &expected, dir.path());
+    orcharness_kernel_session(config, &expected, dir.path());
 }
 
-fn termorch_kernel_session(config: ClaudeConfig, expected: &str, dir: &Path) {
+fn orcharness_kernel_session(config: ClaudeConfig, expected: &str, dir: &Path) {
     let cwd = dir.join("worktree");
     std::fs::create_dir_all(&cwd).unwrap();
     let command = config.agent_command(&cwd, Duration::from_secs(30)).unwrap();
@@ -272,7 +272,7 @@ fn termorch_kernel_session(config: ClaudeConfig, expected: &str, dir: &Path) {
     control_verbs(&mut process, &init);
 }
 
-/// The control requests termorch sends, as the engine words them (`engine/mod.rs`,
+/// The control requests orcharness sends, as the engine words them (`engine/mod.rs`,
 /// `account.rs`, `catalog.rs`): none calls a model. `can_use_tool` comes from Claude
 /// Code once the model calls a tool, so only a live turn checks it.
 fn control_verbs(process: &mut ClaudeProcess, init: &Value) {
@@ -311,7 +311,7 @@ fn control_verbs(process: &mut ClaudeProcess, init: &Value) {
     control(json!({ "subtype": "set_permission_mode", "mode": "default" }));
     // A verb Claude Code no longer knows is an error, not a silent success.
     let unknown = process.control(
-        json!({ "subtype": "termorch_kernel_contract_unknown" }),
+        json!({ "subtype": "orcharness_kernel_contract_unknown" }),
         Duration::from_secs(30),
         &mut answer,
     );
@@ -329,7 +329,7 @@ fn native_claude_on_the_cli_login_leaves_the_global_claude_md_out() {
     let Some((mut config, _)) = claude(dir.path()) else {
         return;
     };
-    let home = termorch_kernel_platform::canonicalize(dir.path())
+    let home = orcharness_kernel_platform::canonicalize(dir.path())
         .unwrap()
         .join("home");
     let task = home.join("runs/task/worktree");
@@ -338,9 +338,9 @@ fn native_claude_on_the_cli_login_leaves_the_global_claude_md_out() {
     std::fs::write(home.join(".claude/CLAUDE.md"), "# The user's rules\n").unwrap();
     std::fs::write(home.join(".claude/rules/style.md"), "# A user rule\n").unwrap();
     std::fs::write(task.join("CLAUDE.md"), "# The task's rules\n").unwrap();
-    config.account = termorch_kernel_engine_claude::accounts::AccountId::cli();
+    config.account = orcharness_kernel_engine_claude::accounts::AccountId::cli();
     config.config_dir = home.join(".claude");
-    config.mode = termorch_kernel_engine_claude::Mode::Native;
+    config.mode = orcharness_kernel_engine_claude::Mode::Native;
     let mut command = config
         .agent_command(&task, Duration::from_secs(30))
         .unwrap();

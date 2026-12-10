@@ -3,7 +3,7 @@
 //! harness adds the identity's credential to the request. The value never reaches
 //! the kernel process, its argv or environment, the journal, a card or an error.
 //!
-//! Path of a call, the same as an MCP call's: `termorch.service(...)` in the kernel
+//! Path of a call, the same as an MCP call's: `orcharness.service(...)` in the kernel
 //! sends the host call [`METHOD`]; [`super::host`] journals it (`host.call`), checks
 //! it here before any card ([`Broker::prepare`]: flag, identities file, identity,
 //! URL, host, headers, sizes, credential present), then asks the policy. The call is
@@ -29,15 +29,15 @@ use crate::flags::Flag;
 use crate::permissions::{PermissionRequest, RequestKind, SecretRequest};
 use crate::secret_values::{Hit, SecretValues};
 use crate::taint::TaintSource;
+use orcharness_kernel_mcp::Tls;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::time::Duration;
-use termorch_kernel_mcp::Tls;
 
 pub use identities::{Identities, Identity, FILE};
 pub use request::Call;
 
-/// The host method of `termorch.service(...)`.
+/// The host method of `orcharness.service(...)`.
 pub const METHOD: &str = "secret.call";
 /// The journal event of each call that got past its checks.
 pub const EVENT: &str = "secret.call";
@@ -130,7 +130,7 @@ impl Broker<'_> {
     fn checked(&self, params: &Value) -> Result<(Call, Identity, bool), String> {
         if !self.enabled {
             return Err(format!(
-                "termorch.service is off on this machine: it needs the flag {}",
+                "orcharness.service is off on this machine: it needs the flag {}",
                 Flag::SecretsBroker.name()
             ));
         }
@@ -299,11 +299,11 @@ fn unreadable(name: &str, why: &str) -> String {
 }
 
 impl super::Harness {
-    /// The optional helpers of a task's kernel: `termorch.service` only while the flag is
-    /// on, so that off, the `termorch` object is the one kernels always had.
+    /// The optional helpers of a task's kernel: `orcharness.service` only while the flag is
+    /// on, so that off, the `orcharness` object is the one kernels always had.
     pub(super) fn kernel_helpers(&self) -> Vec<String> {
         if self.config.flags.on(Flag::SecretsBroker) {
-            vec![termorch_kernel_python::HELPER_SERVICE.to_owned()]
+            vec![orcharness_kernel_python::HELPER_SERVICE.to_owned()]
         } else {
             Vec::new()
         }
@@ -334,7 +334,7 @@ impl super::Harness {
 }
 
 impl TurnHandler<'_> {
-    /// `termorch.service(...)` once its card was allowed: the answer for the kernel and
+    /// `orcharness.service(...)` once its card was allowed: the answer for the kernel and
     /// its summary for `host.result`. `secret.call` is journaled for every call sent
     /// or refused after its checks; a value found in the answer taints the task.
     pub(super) fn secret_call(&mut self, params: &Value) -> Result<(Value, Value), String> {

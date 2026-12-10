@@ -21,10 +21,10 @@ pub mod cache;
 
 use super::budget::cost;
 use crate::usage::TokenUsage;
+use orcharness_kernel_store::journal::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use termorch_kernel_store::journal::Event;
 
 /// The length of a slot: a quarter hour, of which every UTC offset is a multiple.
 pub const SLOT_MS: i64 = 900_000;
@@ -82,7 +82,7 @@ impl Counts {
 }
 
 /// A slot of one engine, as `usage.retained` keeps it: the engine's name, as journaled
-/// (`termorch-claude`, `codex`), so that it maps to its provider when read.
+/// (`orcharness-claude`, `codex`), so that it maps to its provider when read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineBucket {
@@ -500,13 +500,13 @@ mod tests {
     fn reports_fall_in_quarter_hours_of_utc() {
         let opus = || vec![model(Some("claude-opus-5-5"), 10, 1, Some(Some(0.5)))];
         let events = [
-            usage(HOUR - 1, "a", "termorch-claude", opus()),
-            usage(HOUR, "a", "termorch-claude", opus()),
-            usage(HOUR + SLOT_MS - 1, "a", "termorch-claude", opus()),
-            usage(HOUR + SLOT_MS, "a", "termorch-claude", opus()),
+            usage(HOUR - 1, "a", "orcharness-claude", opus()),
+            usage(HOUR, "a", "orcharness-claude", opus()),
+            usage(HOUR + SLOT_MS - 1, "a", "orcharness-claude", opus()),
+            usage(HOUR + SLOT_MS, "a", "orcharness-claude", opus()),
             // Outside `[since, until)`.
-            usage(0, "a", "termorch-claude", opus()),
-            usage(2 * HOUR, "a", "termorch-claude", opus()),
+            usage(0, "a", "orcharness-claude", opus()),
+            usage(2 * HOUR, "a", "orcharness-claude", opus()),
         ];
         let read = summary(&events, SLOT_MS, 2 * HOUR);
         let slots: Vec<(i64, u32)> = read
@@ -524,12 +524,12 @@ mod tests {
     #[test]
     fn worker_pool_copies_and_events_without_a_task_are_not_counted() {
         let opus = vec![model(Some("claude-opus-5-5"), 10, 0, Some(Some(1.0)))];
-        let mut pool = usage(0, "coordinator", "termorch-claude", opus.clone());
+        let mut pool = usage(0, "coordinator", "orcharness-claude", opus.clone());
         pool.kind = "budget.pool_usage".into();
         let events = [
-            usage(0, "worker", "termorch-claude", opus.clone()),
+            usage(0, "worker", "orcharness-claude", opus.clone()),
             pool,
-            usage(0, "", "termorch-claude", opus),
+            usage(0, "", "orcharness-claude", opus),
         ];
         let read = summary(&events, 0, HOUR);
         assert_eq!(read.buckets.len(), 1);
@@ -549,7 +549,7 @@ mod tests {
         };
         let opus = vec![model(Some("claude-opus-5-5"), 1, 1, Some(Some(0.1)))];
         let events = [
-            started(0, "a", 1, "termorch-claude"),
+            started(0, "a", 1, "orcharness-claude"),
             // Journaled with its engine.
             agent(Some("codex"), "d1-1"),
             // Older: its engine from `agent.started`, not from the turn.
@@ -561,7 +561,7 @@ mod tests {
                 json!({ "agentId": "d1-2", "engine": "codex" }),
             ),
             agent(None, "d1-2"),
-            usage(20, "a", "termorch-claude", opus),
+            usage(20, "a", "orcharness-claude", opus),
         ];
         let read = summary(&events, 0, HOUR);
         let gpt = bucket(&read, Some("chatgpt"), "gpt-6.2-sol");
@@ -582,7 +582,7 @@ mod tests {
         let in_period = [old(1)];
         assert_eq!(unresolved_tasks(&in_period, HOUR, 2 * HOUR), ["a"]);
         // What `task_kinds` adds: the turn started an hour before the period.
-        let events = [started(0, "a", 1, "termorch-claude"), old(1)];
+        let events = [started(0, "a", 1, "orcharness-claude"), old(1)];
         assert!(unresolved_tasks(&events, HOUR, 2 * HOUR).is_empty());
         let read = summary(&events, HOUR, 2 * HOUR);
         let counts = bucket(&read, Some("claude"), "claude-opus-5-5");
@@ -609,7 +609,7 @@ mod tests {
         let events = [usage(
             0,
             "a",
-            "termorch-codex",
+            "orcharness-codex",
             vec![
                 model(None, 7, 0, Some(None)),
                 model(Some("local"), 3, 4, Some(None)),
@@ -647,7 +647,7 @@ mod tests {
         let opus = model(Some("claude-opus-5-5"), 0, 1_000_000, None);
         let sonnet = model(Some("claude-sonnet-5-5"), 0, 1_000_000, None);
         let payload = json!({
-            "source": "engine", "engine": "termorch-claude", "added": { "usd": 3.0 },
+            "source": "engine", "engine": "orcharness-claude", "added": { "usd": 3.0 },
             "models": [opus, sonnet],
         });
         let events = [event(0, "a", Some(1), "budget.usage", payload)];
@@ -670,7 +670,7 @@ mod tests {
         let events = [usage(
             0,
             "a",
-            "termorch-claude",
+            "orcharness-claude",
             vec![
                 model(Some("claude-opus-5-5"), 0, 1, Some(Some(1.0))),
                 model(Some("claude-sonnet-5-5"), 0, 1, Some(Some(2.0))),
@@ -686,7 +686,7 @@ mod tests {
     #[test]
     fn an_older_report_with_a_model_no_longer_priced_splits_by_tokens() {
         let payload = json!({
-            "source": "engine", "engine": "termorch-claude", "added": { "usd": 3.0 },
+            "source": "engine", "engine": "orcharness-claude", "added": { "usd": 3.0 },
             "models": [
                 model(Some("claude-opus-5-5"), 1_000, 0, None),
                 model(Some("claude-retired-1"), 3_000, 0, None),
@@ -712,12 +712,12 @@ mod tests {
             event(HOUR + 10, "a", Some(1), "budget.usage", payload)
         };
         // The coordinator's turn in the period, its sub-agent started before it.
-        let in_period = [started(HOUR, "a", 1, "termorch-claude"), report()];
+        let in_period = [started(HOUR, "a", 1, "orcharness-claude"), report()];
         assert_eq!(unresolved_tasks(&in_period, HOUR, 2 * HOUR), ["a"]);
         let agent = json!({ "agentId": "d1-1", "engine": "codex" });
         let events = [
             event(0, "a", Some(1), "agent.started", agent),
-            started(HOUR, "a", 1, "termorch-claude"),
+            started(HOUR, "a", 1, "orcharness-claude"),
             report(),
         ];
         assert!(unresolved_tasks(&events, HOUR, 2 * HOUR).is_empty());
@@ -732,10 +732,10 @@ mod tests {
     fn distinct_tasks_per_provider() {
         let opus = || vec![model(Some("claude-opus-5-5"), 1, 0, Some(Some(0.0)))];
         let events = [
-            usage(0, "a", "termorch-claude", opus()),
-            usage(SLOT_MS, "a", "termorch-claude", opus()),
+            usage(0, "a", "orcharness-claude", opus()),
+            usage(SLOT_MS, "a", "orcharness-claude", opus()),
             usage(0, "b", "claude", opus()),
-            usage(0, "c", "termorch-codex", opus()),
+            usage(0, "c", "orcharness-codex", opus()),
         ];
         let read = summary(&events, 0, HOUR);
         assert_eq!(tasks(&read), [(Some("chatgpt"), 1), (Some("claude"), 2)]);
@@ -744,11 +744,11 @@ mod tests {
     #[test]
     fn a_deleted_task_counts_as_before_within_the_period() {
         let opus = |usd| vec![model(Some("claude-opus-5-5"), 10, 2, Some(Some(usd)))];
-        let kept = || usage(2 * HOUR + 1, "kept", "termorch-claude", opus(1.0));
+        let kept = || usage(2 * HOUR + 1, "kept", "orcharness-claude", opus(1.0));
         let task = [
-            started(0, "gone", 1, "termorch-claude"),
-            usage(10, "gone", "termorch-claude", opus(0.25)),
-            usage(2 * HOUR, "gone", "termorch-claude", opus(0.5)),
+            started(0, "gone", 1, "orcharness-claude"),
+            usage(10, "gone", "orcharness-claude", opus(0.25)),
+            usage(2 * HOUR, "gone", "orcharness-claude", opus(0.5)),
             kept(),
         ];
         let before = summary(&task, 0, 3 * HOUR);

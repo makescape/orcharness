@@ -6,8 +6,8 @@
 //! engine whose tools are not where its entry says is refused before any turn: no
 //! session acting natively ever presents itself as kernel-isolated.
 use super::{EngineChoice, Entry, DECLARATIVE, ENGINES, ENGINE_IDS};
+pub use orcharness_rpc::session::Isolation;
 use std::sync::LazyLock;
-pub use termorch_rpc::session::Isolation;
 
 /// The ids of the kernel-isolated entries: what a kernel-isolated session may start.
 static KERNEL_ENGINE_IDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
@@ -147,8 +147,8 @@ mod tests {
     /// and a refusal stays one. A native action that stays on the machine is not one.
     #[test]
     fn a_native_permission_that_may_leave_the_machine_is_a_taint_exit() {
-        use termorch_kernel_core::permissions::{Evaluation, Rule};
-        use termorch_kernel_core::taint::{guard, TaintSource};
+        use orcharness_kernel_core::permissions::{Evaluation, Rule};
+        use orcharness_kernel_core::taint::{guard, TaintSource};
         let tainted = [TaintSource::File {
             path: ".env".into(),
         }];
@@ -164,11 +164,11 @@ mod tests {
         assert!(asked(true, &[]).groupable);
         assert!(asked(false, &tainted).groupable);
         // A native tool is never one of the kernel's exits, which keep their own list.
-        let shell = termorch_kernel_core::permissions::PermissionRequest {
-            kind: termorch_kernel_core::permissions::RequestKind::Tool,
+        let shell = orcharness_kernel_core::permissions::PermissionRequest {
+            kind: orcharness_kernel_core::permissions::RequestKind::Tool,
             name: "agy.shell".into(),
             input: serde_json::json!({ "resources": ["*"] }),
         };
-        assert!(!termorch_kernel_core::taint::is_exit(&shell));
+        assert!(!orcharness_kernel_core::taint::is_exit(&shell));
     }
 }

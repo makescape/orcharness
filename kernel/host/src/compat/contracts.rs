@@ -1,12 +1,12 @@
 //! Each driver declares the suite which can validate its installed CLI without a paid model
 //! call: its engine crate does (`CONTRACT`), so that the CLI matches local results with the
-//! same digest (`termorch_kernel_core::compat::validation::Contract`).
-pub use termorch_kernel_core::compat::validation::Contract;
+//! same digest (`orcharness_kernel_core::compat::validation::Contract`).
+pub use orcharness_kernel_core::compat::validation::Contract;
 #[cfg(feature = "agy")]
-pub use termorch_kernel_engine_acp::native::agy::CONTRACT as AGY;
-pub use termorch_kernel_engine_acp::opencode::CONTRACT as OPENCODE;
-pub use termorch_kernel_engine_claude::CONTRACT as CLAUDE;
-pub use termorch_kernel_engine_codex::CONTRACT as CODEX;
+pub use orcharness_kernel_engine_acp::native::agy::CONTRACT as AGY;
+pub use orcharness_kernel_engine_acp::opencode::CONTRACT as OPENCODE;
+pub use orcharness_kernel_engine_claude::CONTRACT as CLAUDE;
+pub use orcharness_kernel_engine_codex::CONTRACT as CODEX;
 
 #[cfg(test)]
 mod tests {
@@ -44,7 +44,7 @@ mod tests {
             assert!(driver.program_env().is_some());
             let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("..")
-                .join(contract.package.trim_start_matches("termorch-kernel-"));
+                .join(contract.package.trim_start_matches("orcharness-kernel-"));
             assert!(root
                 .join("tests")
                 .join(format!("{}.rs", contract.suite))
@@ -53,8 +53,8 @@ mod tests {
             modules(&root.join("src"), &root, &mut actual);
             // The native modules are compiled, and so counted, only where the ACP crate
             // builds them (its feature `agy`, whatever the host's).
-            if contract.package == "termorch-kernel-engine-acp"
-                && !termorch_kernel_engine_acp::NATIVE
+            if contract.package == "orcharness-kernel-engine-acp"
+                && !orcharness_kernel_engine_acp::NATIVE
             {
                 actual.retain(|module| !module.starts_with("src/native/"));
             }

@@ -1,4 +1,4 @@
-//! Detached worktrees, and folders worked in place with termorch's own repository.
+//! Detached worktrees, and folders worked in place with orcharness's own repository.
 
 use crate::checkpoint::add_all;
 use crate::command::{git, git_direct, register_separate, resolved, SEPARATE};
@@ -40,9 +40,9 @@ fn linked_git_dir(repo: &Path, path: &Path) -> Result<PathBuf, GitError> {
         };
         // `<work tree>/.git`, as git wrote it when it made the worktree.
         let owner = Path::new(pointer.trim()).parent().map(Path::to_path_buf);
-        let owner = owner.and_then(|dir| termorch_kernel_platform::canonicalize(dir).ok());
+        let owner = owner.and_then(|dir| orcharness_kernel_platform::canonicalize(dir).ok());
         if owner.as_deref() == Some(path) {
-            return termorch_kernel_platform::canonicalize(entry.path()).map_err(GitError::Spawn);
+            return orcharness_kernel_platform::canonicalize(entry.path()).map_err(GitError::Spawn);
         }
     }
     Err(GitError::Failed {
@@ -83,7 +83,7 @@ pub fn has_commit(dir: &Path) -> Result<bool, GitError> {
 }
 
 /// The git dir a repository shares with its worktrees (objects, refs, configuration),
-/// where termorch runs git for a task on it. A linked worktree or a repository made
+/// where orcharness runs git for a task on it. A linked worktree or a repository made
 /// with `--separate-git-dir` keeps it outside its own folder.
 pub fn common_dir(repo: &Path) -> Result<PathBuf, GitError> {
     let dir = git_direct(
@@ -154,7 +154,7 @@ pub fn config_includes(common_dir: &Path) -> Result<Includes, GitError> {
                 continue;
             }
             let path = match value.strip_prefix("~") {
-                Ok(rest) => match termorch_kernel_platform::home_dir() {
+                Ok(rest) => match orcharness_kernel_platform::home_dir() {
                     Some(home) => home.join(rest),
                     None => continue,
                 },
@@ -259,13 +259,13 @@ impl Worktree {
             ],
             &[],
         )?;
-        let path = termorch_kernel_platform::canonicalize(path).map_err(GitError::Spawn)?;
+        let path = orcharness_kernel_platform::canonicalize(path).map_err(GitError::Spawn)?;
         register_separate(&path, linked_git_dir(&repo, &path)?, false)?;
         Ok(Self {
             path,
             repo,
             base,
-            checkpoint_ref: format!("refs/termorch/checkpoints/{task_id}"),
+            checkpoint_ref: format!("refs/orcharness/checkpoints/{task_id}"),
         })
     }
 
@@ -274,7 +274,7 @@ impl Worktree {
     /// worktree of `repo`, or when `base` is not a commit there.
     pub fn reopen(repo: &Path, path: &Path, task_id: &str, base: &str) -> Result<Self, GitError> {
         validate_task_id(task_id)?;
-        let path = termorch_kernel_platform::canonicalize(path).map_err(GitError::Spawn)?;
+        let path = orcharness_kernel_platform::canonicalize(path).map_err(GitError::Spawn)?;
         let repo = resolved(git_direct(repo, ["rev-parse", "--show-toplevel"], &[])?);
         // The task wrote in `path` before the app stopped: the repository says
         // which git dir is its own, never the folder.
@@ -293,19 +293,19 @@ impl Worktree {
             path,
             repo,
             base,
-            checkpoint_ref: format!("refs/termorch/checkpoints/{task_id}"),
+            checkpoint_ref: format!("refs/orcharness/checkpoints/{task_id}"),
         })
     }
 
     /// The task directory itself, for a container made for one run where the
-    /// task must change the files in place. Its repository is termorch's own, in
-    /// `git_dir` (termorch's data): nothing is written in the directory, which may
-    /// be read-only for termorch or have a repository of its own, left untouched.
+    /// task must change the files in place. Its repository is orcharness's own, in
+    /// `git_dir` (orcharness's data): nothing is written in the directory, which may
+    /// be read-only for orcharness or have a repository of its own, left untouched.
     /// The base commit is the directory as found (tracked, untracked, minus
     /// ignored); checkpoints use a private index and their own ref, as elsewhere.
     pub fn in_place(dir: &Path, git_dir: &Path, task_id: &str) -> Result<Self, GitError> {
         validate_task_id(task_id)?;
-        let path = termorch_kernel_platform::canonicalize(dir).map_err(GitError::Spawn)?;
+        let path = orcharness_kernel_platform::canonicalize(dir).map_err(GitError::Spawn)?;
         if !path.is_dir() {
             return Err(GitError::Spawn(std::io::Error::other(format!(
                 "{} is not a folder",
@@ -313,7 +313,7 @@ impl Worktree {
             ))));
         }
         std::fs::create_dir_all(git_dir).map_err(GitError::Spawn)?;
-        let git_dir = termorch_kernel_platform::canonicalize(git_dir).map_err(GitError::Spawn)?;
+        let git_dir = orcharness_kernel_platform::canonicalize(git_dir).map_err(GitError::Spawn)?;
         let _baseline = IN_PLACE.lock().unwrap_or_else(|p| p.into_inner());
         register_separate(&path, git_dir, true)?;
         git(&path, ["init", "-q"], &[])?;
@@ -322,9 +322,9 @@ impl Worktree {
             &path,
             [
                 "-c",
-                "user.name=termorch",
+                "user.name=orcharness",
                 "-c",
-                "user.email=termorch@localhost",
+                "user.email=orcharness@localhost",
                 "-c",
                 "commit.gpgsign=false",
                 "commit",
@@ -332,7 +332,7 @@ impl Worktree {
                 "--allow-empty",
                 "--no-verify",
                 "-m",
-                "termorch: task folder at the start",
+                "orcharness: task folder at the start",
             ],
             &[],
         )?;
@@ -345,12 +345,12 @@ impl Worktree {
             repo: path.clone(),
             path,
             base,
-            checkpoint_ref: format!("refs/termorch/checkpoints/{task_id}"),
+            checkpoint_ref: format!("refs/orcharness/checkpoints/{task_id}"),
         })
     }
 
     /// Opens again the directory `in_place` took for `task_id`, after the app
-    /// that ran it stopped. Refused when the directory or termorch's repository
+    /// that ran it stopped. Refused when the directory or orcharness's repository
     /// is gone, or when `base` is not a commit there.
     pub fn reopen_in_place(
         dir: &Path,
@@ -359,8 +359,8 @@ impl Worktree {
         base: &str,
     ) -> Result<Self, GitError> {
         validate_task_id(task_id)?;
-        let path = termorch_kernel_platform::canonicalize(dir).map_err(GitError::Spawn)?;
-        let git_dir = termorch_kernel_platform::canonicalize(git_dir).map_err(GitError::Spawn)?;
+        let path = orcharness_kernel_platform::canonicalize(dir).map_err(GitError::Spawn)?;
+        let git_dir = orcharness_kernel_platform::canonicalize(git_dir).map_err(GitError::Spawn)?;
         register_separate(&path, git_dir, true)?;
         let base = git(
             &path,
@@ -376,7 +376,7 @@ impl Worktree {
             repo: path.clone(),
             path,
             base,
-            checkpoint_ref: format!("refs/termorch/checkpoints/{task_id}"),
+            checkpoint_ref: format!("refs/orcharness/checkpoints/{task_id}"),
         })
     }
 
@@ -417,7 +417,7 @@ mod tests {
     #[test]
     fn includes_are_listed_by_the_name_git_opens_them_by() {
         let dir = tempfile::tempdir().unwrap();
-        let dir = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+        let dir = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
         let repo = crate::tests::init_repo(&dir);
         let target = dir.join("elsewhere");
         std::fs::create_dir_all(&target).unwrap();
@@ -489,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn an_in_place_directory_reopens_from_termorch_kernel_s_repository() {
+    fn an_in_place_directory_reopens_from_orcharness_kernel_s_repository() {
         let dir = tempfile::tempdir().unwrap();
         let task_dir = dir.path().join("task");
         let git_dir = dir.path().join("data/repos/t-4");
@@ -510,7 +510,7 @@ mod tests {
     fn in_place_keeps_its_repository_outside_a_read_only_task_directory() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        // The task directory has a repository of its own, and termorch may not write in it.
+        // The task directory has a repository of its own, and orcharness may not write in it.
         let task_dir = init_repo(dir.path());
         std::fs::write(task_dir.join("data.csv"), "a\n").unwrap();
         let own_head = git(&task_dir, ["rev-parse", "HEAD"], &[]).unwrap();
@@ -519,7 +519,7 @@ mod tests {
         let task = Worktree::in_place(&task_dir.join("."), &git_dir, "t-1").unwrap();
         assert_eq!(
             task.path,
-            termorch_kernel_platform::canonicalize(&task_dir).unwrap()
+            orcharness_kernel_platform::canonicalize(&task_dir).unwrap()
         );
         let scratch = dir.path().join("scratch");
         std::fs::create_dir_all(&scratch).unwrap();
@@ -528,7 +528,7 @@ mod tests {
         let first = task.checkpoint("tour 1", &scratch).unwrap();
         assert_eq!(first.changes.len(), 1, "{:?}", first.changes);
         assert_eq!(first.changes[0].path, "new.py");
-        // The task's own repository did not move and got no termorch ref.
+        // The task's own repository did not move and got no orcharness ref.
         let mut own = Command::new("git");
         own.arg("-C").arg(&task_dir).args(["rev-parse", "HEAD"]);
         assert_eq!(

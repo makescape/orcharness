@@ -2,13 +2,13 @@
 //! the session that requested the grant, and authority comes from its committed events.
 use super::{Harness, HarnessError};
 use crate::permissions::{Decision, ProjectRuleMatch};
+use orcharness_kernel_git::Worktree;
+use orcharness_kernel_mcp::{Hub, TransportKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::MutexGuard;
-use termorch_kernel_git::Worktree;
-use termorch_kernel_mcp::{Hub, TransportKind};
 
 pub(super) struct Candidate {
     project: PathBuf,
@@ -50,11 +50,11 @@ pub(super) fn candidate(worktree: &Worktree, hub: &Hub, input: &Value) -> Option
 /// A connection that sends no credential: streamable HTTP, no header, no secret, and
 /// `oauth: false` (with `oauth` absent or set, the vault may authenticate it after a
 /// login, which a grant given before it must not cover; issue #136).
-fn anonymous(spec: &termorch_kernel_mcp::ServerSpec) -> bool {
+fn anonymous(spec: &orcharness_kernel_mcp::ServerSpec) -> bool {
     spec.transport == TransportKind::StreamableHttp
         && spec.headers.is_empty()
         && spec.secrets.is_empty()
-        && spec.oauth == Some(termorch_kernel_mcp::OAuth::Off)
+        && spec.oauth == Some(orcharness_kernel_mcp::OAuth::Off)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,16 +188,16 @@ mod tests {
     /// counts as anonymous: a grant given before the login would cover the calls after it.
     #[test]
     fn only_an_oauth_false_server_is_anonymous() {
-        let mut spec = termorch_kernel_mcp::ServerSpec::remote(
+        let mut spec = orcharness_kernel_mcp::ServerSpec::remote(
             "docs",
             TransportKind::StreamableHttp,
             "https://docs.example/mcp",
         )
         .unwrap();
         assert!(!anonymous(&spec));
-        spec.oauth = Some(termorch_kernel_mcp::OAuth::Client(Default::default()));
+        spec.oauth = Some(orcharness_kernel_mcp::OAuth::Client(Default::default()));
         assert!(!anonymous(&spec));
-        spec.oauth = Some(termorch_kernel_mcp::OAuth::Off);
+        spec.oauth = Some(orcharness_kernel_mcp::OAuth::Off);
         assert!(anonymous(&spec));
     }
 

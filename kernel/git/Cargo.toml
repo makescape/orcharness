@@ -1,5 +1,5 @@
 [package]
-name = "termorch-kernel-git"
+name = "orcharness-kernel-git"
 description = "Detached worktree per task and checkpoints per turn."
 version.workspace = true
 edition.workspace = true
@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-termorch-kernel-platform.workspace = true
+orcharness-kernel-platform.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tempfile.workspace = true
@@ -18,5 +18,5 @@ libc.workspace = true
 
 [dev-dependencies]
 # `testing`: a test that needs git-lfs says it was skipped where it is missing.
-termorch-kernel-sandbox.workspace = true
+orcharness-kernel-sandbox.workspace = true
 tempfile.workspace = true

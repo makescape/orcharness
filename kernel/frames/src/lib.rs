@@ -11,10 +11,10 @@ use std::io::{self, Read, Write};
 
 /// The version of these frames; `init` and `ready` carry it and must agree.
 pub const PROTOCOL_VERSION: u32 = 1;
-/// Upper bound shared with `kernel/termorch_kernel_python.py`; larger frames are a protocol error.
+/// Upper bound shared with `kernel/orcharness_kernel_python.py`; larger frames are a protocol error.
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
-/// Longest side of an image sent to the model (`termorch.show`), in pixels: the
-/// size Claude reads without downscaling it. Shared with `kernel/termorch_kernel_python.py`,
+/// Longest side of an image sent to the model (`orcharness.show`), in pixels: the
+/// size Claude reads without downscaling it. Shared with `kernel/orcharness_kernel_python.py`,
 /// which shrinks a larger image when it can; the harness refuses one still larger.
 pub const MAX_IMAGE_EDGE: u32 = 1568;
 /// Largest encoded image sent to the model, in bytes. Shared with the kernel; in
@@ -34,7 +34,7 @@ pub enum ToKernel {
         task_id: String,
         /// The task's folder, the kernel's working directory.
         worktree: String,
-        /// Optional `termorch` helpers this task has (`service`: flag `secrets.broker`).
+        /// Optional `orcharness` helpers this task has (`service`: flag `secrets.broker`).
         /// Left out when empty, so a kernel without one gets the frame it always got.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         helpers: Vec<String>,
@@ -164,7 +164,7 @@ pub enum FromKernel {
         /// The text, as printed.
         text: String,
     },
-    /// A request of the cell's code to the harness (`termorch.write_file`, `termorch.grep`…).
+    /// A request of the cell's code to the harness (`orcharness.write_file`, `orcharness.grep`…).
     HostCall {
         /// The call's number, echoed by [`ToKernel::HostReply`].
         id: u64,

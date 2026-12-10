@@ -2,20 +2,20 @@
 //! the flags that turn them on, and each module's settings file read and replaced whole.
 //! The rule of a module stays in its own directory ([`crate::secret_identities`],
 //! [`crate::providers`],
-//! `termorch-kernel-core`'s `publish` and `rebase`); here are only the calls by the names of the
+//! `orcharness-kernel-core`'s `publish` and `rebase`); here are only the calls by the names of the
 //! console, the check of the flag before anything is read, and how a settings file is
 //! written: whole or not at all, a file that did not read kept beside it.
 //!
 //! A module whose flag is off answers nothing but why: no file is read for it, as
 //! before these calls existed.
 use crate::HarnessHost;
+use orcharness_kernel_core::flags::{self, Flag, Flags, FLAGS, FLAGS_ENV};
+use orcharness_rpc::modules::{FlagSet, FlagView};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use termorch_kernel_core::flags::{self, Flag, Flags, FLAGS, FLAGS_ENV};
-use termorch_rpc::modules::{FlagSet, FlagView};
 
 /// The flags a window may set. `engine.sandbox` stays a choice made on the machine itself.
 const SETTABLE: &[Flag] = &[
@@ -35,7 +35,7 @@ pub(crate) fn require(flags: &Flags, flag: Flag, what: &str) -> Result<(), Strin
     let name = flag.name();
     Err(format!(
         "{what}: experimental feature turned off on this machine. Turn on the flag {name} \
-         (Settings → Development, or termorch-kernel flags set {name} on), then restart termorch"
+         (Settings → Development, or orcharness-kernel flags set {name} on), then restart orcharness"
     ))
 }
 
@@ -48,7 +48,7 @@ pub(crate) fn write_whole(file: &Path, body: &[u8]) -> Result<(), String> {
     }
     let partial = partial_of(file);
     let written = (|| {
-        let mut out = termorch_kernel_platform::private_file(
+        let mut out = orcharness_kernel_platform::private_file(
             std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -165,8 +165,8 @@ pub(crate) fn rpc(host: &HarnessHost, method: &str, params: Value) -> Result<Val
         }
         "harness_provider_endpoint_add" => json(host.add_provider_endpoint(args(params)?)?),
         "harness_publish_changes" => {
-            let call: termorch_rpc::modules::PublishCall = args(params)?;
-            let request = termorch_kernel_core::harness::PublishRequest {
+            let call: orcharness_rpc::modules::PublishCall = args(params)?;
+            let request = orcharness_kernel_core::harness::PublishRequest {
                 branch: call.branch,
                 message: call.message,
                 title: call.title,
@@ -175,7 +175,7 @@ pub(crate) fn rpc(host: &HarnessHost, method: &str, params: Value) -> Result<Val
             json(host.publish_changes(&crate::api::task_id(&call.task_id)?, &request)?)
         }
         "harness_rebase_task" => {
-            let call: termorch_rpc::modules::RebaseCall = args(params)?;
+            let call: orcharness_rpc::modules::RebaseCall = args(params)?;
             json(host.rebase_task(&crate::api::task_id(&call.task_id)?, call.with_conflicts)?)
         }
         other => Err(format!("unknown method: {other}")),

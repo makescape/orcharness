@@ -8,10 +8,10 @@ use super::store::{self, Book};
 use super::{availability, implicit, import};
 use crate::engines::{AccountId, EngineChoice, EngineIdentity};
 use crate::HarnessHost;
+use orcharness_kernel_core::engine_env::{SecretEnv, SecretValue};
+use orcharness_kernel_core::{Harness, Task};
 use std::path::{Path, PathBuf};
 use std::sync::MutexGuard;
-use termorch_kernel_core::engine_env::{SecretEnv, SecretValue};
-use termorch_kernel_core::{Harness, Task};
 
 /// The instance a session runs on, as bound when it starts: no secret, its values are
 /// read from the vault at every start of its engine ([`Bound::identity`]).
@@ -240,7 +240,7 @@ impl HarnessHost {
         &self,
         engine: EngineChoice,
         instance: &InstanceId,
-    ) -> Result<Vec<termorch_kernel_core::engine::ModelInfo>, String> {
+    ) -> Result<Vec<orcharness_kernel_core::engine::ModelInfo>, String> {
         let data_dir = self.ready_ref()?.data_dir.clone();
         let bound = self.bind_instance(engine, Some(instance), &AccountId::default())?;
         let (identity, _resolved) = bound.identity(&data_dir)?;
@@ -366,7 +366,8 @@ mod tests {
         let unnamed = bind_default(dir.path(), claude()).unwrap();
         assert!(on_cli(&named) && on_cli(&by_account) && on_cli(&unnamed));
 
-        let work = termorch_kernel_engine_claude::accounts::create(dir.path(), "Travail").unwrap();
+        let work =
+            orcharness_kernel_engine_claude::accounts::create(dir.path(), "Travail").unwrap();
         let work = AccountId::parse(&work.id).unwrap();
         let other = host
             .bind_instance(
@@ -497,7 +498,7 @@ mod tests {
             .unwrap_err();
         assert!(refused.contains("unknown"), "{refused}");
         // A session start says it before anything is made.
-        if termorch_kernel_sandbox::require().is_ok() {
+        if orcharness_kernel_sandbox::require().is_ok() {
             let repo = dir.path().join("project");
             std::fs::create_dir_all(&repo).unwrap();
             let refused = host

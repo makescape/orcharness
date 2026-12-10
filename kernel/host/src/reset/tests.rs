@@ -98,7 +98,7 @@ fn daemon_drain_timeout_preserves_data_reopens_both_gates_and_can_retry() {
 #[test]
 fn populated_reset_joins_sessions_and_jobs_keeps_manifest_until_finish() {
     let root = tempfile::tempdir().unwrap();
-    let data = termorch_kernel_platform::canonicalize(root.path())
+    let data = orcharness_kernel_platform::canonicalize(root.path())
         .unwrap()
         .join("data");
     let host = populated(&data);
@@ -111,7 +111,7 @@ fn populated_reset_joins_sessions_and_jobs_keeps_manifest_until_finish() {
     let stopped = Arc::clone(&joined);
     let before = data.clone();
     let journal = Arc::clone(&ready.harness);
-    let late_repo = termorch_kernel_platform::canonicalize(root.path())
+    let late_repo = orcharness_kernel_platform::canonicalize(root.path())
         .unwrap()
         .join("known.git");
     ready
@@ -175,7 +175,7 @@ fn populated_reset_joins_sessions_and_jobs_keeps_manifest_until_finish() {
 fn purge_preserves_external_symlink_and_hardlink_targets_and_removes_readonly_python() {
     use std::os::unix::fs::{symlink, PermissionsExt};
     let root = tempfile::tempdir().unwrap();
-    let data = termorch_kernel_platform::canonicalize(root.path())
+    let data = orcharness_kernel_platform::canonicalize(root.path())
         .unwrap()
         .join("data");
     let host = populated(&data);
@@ -230,7 +230,7 @@ fn purge_preserves_external_symlink_and_hardlink_targets_and_removes_readonly_py
 #[test]
 fn failed_rename_preserves_all_data_and_resumes_without_repeating_completed_effects() {
     let root = tempfile::tempdir().unwrap();
-    let data = termorch_kernel_platform::canonicalize(root.path())
+    let data = orcharness_kernel_platform::canonicalize(root.path())
         .unwrap()
         .join("data");
     let host = populated(&data);
@@ -263,7 +263,7 @@ fn failed_rename_preserves_all_data_and_resumes_without_repeating_completed_effe
 fn every_crash_boundary_resumes_only_unfinished_phases_and_repeated_resume_is_idle() {
     for boundary in 0..=PHASES.len() {
         let root = tempfile::tempdir().unwrap();
-        let data = termorch_kernel_platform::canonicalize(root.path())
+        let data = orcharness_kernel_platform::canonicalize(root.path())
             .unwrap()
             .join("data");
         std::fs::create_dir(&data).unwrap();
@@ -313,7 +313,7 @@ fn every_crash_boundary_resumes_only_unfinished_phases_and_repeated_resume_is_id
 #[test]
 fn rename_before_manifest_mark_and_partial_purge_are_recoverable() {
     let root = tempfile::tempdir().unwrap();
-    let data = termorch_kernel_platform::canonicalize(root.path())
+    let data = orcharness_kernel_platform::canonicalize(root.path())
         .unwrap()
         .join("data");
     std::fs::create_dir(&data).unwrap();
@@ -346,13 +346,13 @@ fn rename_before_manifest_mark_and_partial_purge_are_recoverable() {
 #[test]
 fn concurrent_reset_and_every_rpc_mutation_are_refused_by_the_machine_gate() {
     let root = tempfile::tempdir().unwrap();
-    let data = termorch_kernel_platform::canonicalize(root.path())
+    let data = orcharness_kernel_platform::canonicalize(root.path())
         .unwrap()
         .join("data");
     let first = HarnessHost::open(data.clone());
     let second = HarnessHost::open(data.clone());
     let reservation = first.ready_ref().unwrap().reset.reserve().unwrap();
-    for method in termorch_rpc::METHODS
+    for method in orcharness_rpc::METHODS
         .iter()
         .filter(|m| m.starts_work && m.name != "harness_factory_reset")
     {
@@ -398,7 +398,7 @@ fn concurrent_reset_and_every_rpc_mutation_are_refused_by_the_machine_gate() {
             crate::engines::AccountId::default(),
             None,
             crate::workspace::Placement::Worktree,
-            termorch_kernel_core::permissions::PermissionMode::Auto,
+            orcharness_kernel_core::permissions::PermissionMode::Auto,
             turn(),
             false
         )
@@ -442,7 +442,7 @@ fn draining_timeout_reopens_admission_and_names_unfinished_background_jobs() {
 #[test]
 fn external_failures_are_named_and_finish_refuses_an_incomplete_manifest() {
     let root = tempfile::tempdir().unwrap();
-    let data = termorch_kernel_platform::canonicalize(root.path())
+    let data = orcharness_kernel_platform::canonicalize(root.path())
         .unwrap()
         .join("data");
     let host = populated(&data);
@@ -470,7 +470,7 @@ fn external_failures_are_named_and_finish_refuses_an_incomplete_manifest() {
 #[test]
 fn another_data_directory_and_tampered_quarantine_are_refused() {
     let root = tempfile::tempdir().unwrap();
-    let data = termorch_kernel_platform::canonicalize(root.path())
+    let data = orcharness_kernel_platform::canonicalize(root.path())
         .unwrap()
         .join("data");
     let host = populated(&data);
@@ -491,7 +491,7 @@ fn another_data_directory_and_tampered_quarantine_are_refused() {
 #[test]
 fn session_timeout_names_the_task_preserves_data_and_reopens_the_gate() {
     let root = tempfile::tempdir().unwrap();
-    let data = termorch_kernel_platform::canonicalize(root.path())
+    let data = orcharness_kernel_platform::canonicalize(root.path())
         .unwrap()
         .join("data");
     let host = populated(&data);
@@ -522,9 +522,9 @@ fn session_timeout_names_the_task_preserves_data_and_reopens_the_gate() {
 
 #[test]
 fn reset_denies_pending_cards_before_joining_sessions() {
-    use termorch_kernel_core::permissions::{Approver, Card, Decision, RequestKind};
+    use orcharness_kernel_core::permissions::{Approver, Card, Decision, RequestKind};
     let root = tempfile::tempdir().unwrap();
-    let data = termorch_kernel_platform::canonicalize(root.path())
+    let data = orcharness_kernel_platform::canonicalize(root.path())
         .unwrap()
         .join("data");
     let host = populated(&data);
@@ -564,13 +564,13 @@ fn reset_denies_pending_cards_before_joining_sessions() {
 #[test]
 fn startup_refreshes_credentials_created_by_a_call_admitted_before_the_crash() {
     let root = tempfile::tempdir().unwrap();
-    let data = termorch_kernel_platform::canonicalize(root.path())
+    let data = orcharness_kernel_platform::canonicalize(root.path())
         .unwrap()
         .join("data");
     std::fs::create_dir(&data).unwrap();
     ownership::opening(&data).unwrap();
     let journal =
-        termorch_kernel_store::journal::Journal::open(data.join("journal.sqlite3")).unwrap();
+        orcharness_kernel_store::journal::Journal::open(data.join("journal.sqlite3")).unwrap();
     let mut manifest = inventory(&data, &journal).unwrap();
     manifest.mark("gate").unwrap();
     std::fs::write(data.join("providers.json"), json!({"version":1,"instances":{"late":{"environment":[{"name":"TOKEN","secret":"provider-env-late-token"}]}}}).to_string()).unwrap();
@@ -607,7 +607,7 @@ fn a_second_real_reset_is_refused_while_the_first_is_logging_out() {
         }
     }
     let root = tempfile::tempdir().unwrap();
-    let data = termorch_kernel_platform::canonicalize(root.path())
+    let data = orcharness_kernel_platform::canonicalize(root.path())
         .unwrap()
         .join("data");
     let first = populated(&data);
@@ -631,11 +631,11 @@ fn a_second_real_reset_is_refused_while_the_first_is_logging_out() {
 }
 
 /// 09/12/2026: every host start left `<data>.reset-host-<pid>.lock` beside the data folder and
-/// none was ever removed (60 beside termorcli's). A start now removes those of gone processes.
+/// none was ever removed (60 beside orcli's). A start now removes those of gone processes.
 #[test]
 fn a_host_start_removes_the_lock_files_of_processes_that_are_gone() {
     let root = tempfile::tempdir().unwrap();
-    let data = termorch_kernel_platform::canonicalize(root.path())
+    let data = orcharness_kernel_platform::canonicalize(root.path())
         .unwrap()
         .join("data");
     let gone = || {
@@ -674,7 +674,7 @@ fn a_host_start_removes_the_lock_files_of_processes_that_are_gone() {
 #[test]
 fn another_live_process_is_refused_before_a_manifest_or_cleanup_is_created() {
     let root = tempfile::tempdir().unwrap();
-    let data = termorch_kernel_platform::canonicalize(root.path())
+    let data = orcharness_kernel_platform::canonicalize(root.path())
         .unwrap()
         .join("data");
     let host = populated(&data);
@@ -694,14 +694,16 @@ fn another_live_process_is_refused_before_a_manifest_or_cleanup_is_created() {
     let error = host
         .reset_with(request(&data), &Fake::default())
         .unwrap_err();
-    assert!(error.contains("2 other termorch process(es)"), "{error}");
+    assert!(error.contains("2 other orcharness process(es)"), "{error}");
     assert!(!pending(&data).unwrap());
     assert!(data.join("claude-home/state").exists());
     inventory(&data, host.ready_ref().unwrap().harness.journal())
         .unwrap()
         .write()
         .unwrap();
-    assert!(resume(&data).unwrap_err().contains("termorch process(es)"));
+    assert!(resume(&data)
+        .unwrap_err()
+        .contains("orcharness process(es)"));
 }
 
 #[test]
@@ -717,7 +719,7 @@ fn protected_personal_directories_cannot_be_data_roots_or_children_of_them() {
 #[test]
 fn orphan_worktrees_are_reported_without_trusting_their_git_pointer() {
     let root = tempfile::tempdir().unwrap();
-    let data = termorch_kernel_platform::canonicalize(root.path())
+    let data = orcharness_kernel_platform::canonicalize(root.path())
         .unwrap()
         .join("data");
     let host = populated(&data);
@@ -736,13 +738,13 @@ fn orphan_worktrees_are_reported_without_trusting_their_git_pointer() {
 #[test]
 fn missing_original_and_quarantine_do_not_recreate_data_or_run_external_cleanup() {
     let root = tempfile::tempdir().unwrap();
-    let data = termorch_kernel_platform::canonicalize(root.path())
+    let data = orcharness_kernel_platform::canonicalize(root.path())
         .unwrap()
         .join("data");
     std::fs::create_dir(&data).unwrap();
     ownership::opening(&data).unwrap();
     let journal =
-        termorch_kernel_store::journal::Journal::open(data.join("journal.sqlite3")).unwrap();
+        orcharness_kernel_store::journal::Journal::open(data.join("journal.sqlite3")).unwrap();
     inventory(&data, &journal).unwrap().write().unwrap();
     journal.close().unwrap();
     std::fs::remove_dir_all(&data).unwrap();
@@ -802,15 +804,15 @@ fn legacy_data_is_migrated_only_with_a_journal_and_known_entries() {
     ownership::opening(&data).unwrap();
     assert!(!data.join(ownership::MARKER).exists());
     let journal =
-        termorch_kernel_store::journal::Journal::open(data.join("journal.sqlite3")).unwrap();
+        orcharness_kernel_store::journal::Journal::open(data.join("journal.sqlite3")).unwrap();
     journal.close().unwrap();
     std::fs::write(data.join("keep.txt"), "keep").unwrap();
-    // Its journal makes it termorch's: claimed at opening, whatever else lies there.
+    // Its journal makes it orcharness's: claimed at opening, whatever else lies there.
     ownership::opening(&data).unwrap();
     assert!(data.join(ownership::MARKER).is_file());
     let host = HarnessHost::open(data.clone());
     host.ready_ref().unwrap();
-    // What termorch did not write keeps the reset from deleting anything.
+    // What orcharness did not write keeps the reset from deleting anything.
     let error = host
         .reset_with(request(&data), &Fake::default())
         .unwrap_err();
@@ -1137,7 +1139,7 @@ fn inventory_records_and_merges_exact_tasks_for_each_shared_repository() {
 #[test]
 fn filesystem_root_home_and_invalid_marker_are_never_owned_reset_targets() {
     assert!(ownership::opening(Path::new("/")).is_err());
-    if let Some(home) = termorch_kernel_platform::home_dir() {
+    if let Some(home) = orcharness_kernel_platform::home_dir() {
         assert!(ownership::opening(&home).is_err());
     }
     let root = tempfile::tempdir().unwrap();
@@ -1156,7 +1158,7 @@ fn preseeded_daemon_sentinels_and_configuration_are_claimed_at_first_host_open()
     let data = root.path().join("data");
     std::fs::create_dir(&data).unwrap();
     std::fs::write(data.join("termorch-kerneld.lock"), "").unwrap();
-    std::fs::write(data.join("termorch-kerneld.log"), "").unwrap();
+    std::fs::write(data.join("orcharness-kerneld.log"), "").unwrap();
     std::fs::write(data.join("flags.json"), "{}").unwrap();
     for name in [
         "engine-fallbacks.json",
@@ -1268,7 +1270,7 @@ fn a_read_only_parent_still_opens_and_only_refuses_a_reset() {
 }
 
 /// Plan declarations and plan commands leave their lock directories at the root: they
-/// are termorch's own, so a reset after using a plan goes through.
+/// are orcharness's own, so a reset after using a plan goes through.
 #[cfg(feature = "orchestration")]
 #[test]
 fn a_reset_after_plan_commands_owns_their_lock_directories() {
@@ -1287,7 +1289,7 @@ fn a_reset_after_plan_commands_owns_their_lock_directories() {
             serde_json::json!({"plan":"p1","nodes":[{"id":"a","title":"a","prompt":"work"}]}),
         )
         .unwrap();
-    host.plan_control("desk-plan", termorch_rpc::session::PlanAction::Pause)
+    host.plan_control("desk-plan", orcharness_rpc::session::PlanAction::Pause)
         .unwrap();
     assert!(data.join("plan-locks").is_dir() && data.join("plan-control-locks").is_dir());
     host.reset_with(request(&data), &Fake::default()).unwrap();

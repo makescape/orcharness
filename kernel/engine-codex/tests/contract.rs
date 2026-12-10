@@ -1,31 +1,31 @@
-//! Contract with the installed Codex (`TERMORCH_KERNEL_CODEX`, else `codex` on the
-//! PATH): pinned version, app-server protocol used by termorch, and the tools an
-//! termorch thread exposes to the model. Except for the ignored live web search, only
+//! Contract with the installed Codex (`ORCHARNESS_KERNEL_CODEX`, else `codex` on the
+//! PATH): pinned version, app-server protocol used by orcharness, and the tools an
+//! orcharness thread exposes to the model. Except for the ignored live web search, only
 //! `--version`, `app-server generate-json-schema`, `debug models` and
 //! `debug prompt-input`, in a temporary CODEX_HOME.
 //!
-//! The default contract is the pinned version's; TERMORCH_KERNEL_CODEX_CONTRACT_VERSION selects
+//! The default contract is the pinned version's; ORCHARNESS_KERNEL_CODEX_CONTRACT_VERSION selects
 //! an exact candidate for local validation. Without Codex, or with another
-//! version, the tests are skipped (`termorch_kernel_sandbox::testing::skip`, which names
-//! the version found), unless `TERMORCH_KERNEL_CONTRACT_REQUIRED=1` (CI): then they fail.
+//! version, the tests are skipped (`orcharness_kernel_sandbox::testing::skip`, which names
+//! the version found), unless `ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1` (CI): then they fail.
 //! The program is `CodexConfig::isolated`'s (the pinned release kept by the standalone
 //! installer, else `codex` on the PATH), never the CLI's `CodexConfig::on_machine`, which
 //! takes the machine's latest: by default a newer installed Codex is skipped, not validated.
 #![cfg(unix)]
+use orcharness_kernel_engine_codex::tools::ToolSet;
+use orcharness_kernel_engine_codex::{CodexConfig, CODEX_VERSION};
+use orcharness_kernel_sandbox::testing::skip;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
-use termorch_kernel_engine_codex::tools::ToolSet;
-use termorch_kernel_engine_codex::{CodexConfig, CODEX_VERSION};
-use termorch_kernel_sandbox::testing::skip;
 
-/// A termorch-mode config in a fresh CODEX_HOME, or `None` once the test is
+/// A orcharness-mode config in a fresh CODEX_HOME, or `None` once the test is
 /// skipped: no Codex, or not the pinned one.
 #[track_caller]
 fn codex(dir: &Path) -> Option<CodexConfig> {
     let mut config = CodexConfig::isolated(dir);
-    let expected = std::env::var("TERMORCH_KERNEL_CODEX_CONTRACT_VERSION")
+    let expected = std::env::var("ORCHARNESS_KERNEL_CODEX_CONTRACT_VERSION")
         .unwrap_or_else(|_| CODEX_VERSION.to_owned());
     config.accepted_versions = vec![expected.clone()];
     let program = config.program.first()?.clone();
@@ -36,7 +36,7 @@ fn codex(dir: &Path) -> Option<CodexConfig> {
         .filter(|o| o.status.success())
     else {
         skip(format_args!(
-            "Codex not found ({program:?}); give Codex {CODEX_VERSION} with TERMORCH_KERNEL_CODEX"
+            "Codex not found ({program:?}); give Codex {CODEX_VERSION} with ORCHARNESS_KERNEL_CODEX"
         ));
         return None;
     };
@@ -45,7 +45,7 @@ fn codex(dir: &Path) -> Option<CodexConfig> {
     let version = printed.split_whitespace().last().unwrap_or("?");
     if version != expected {
         skip(format_args!(
-            "Codex {version} found ({program:?}), contract asked for {expected}; give that Codex with TERMORCH_KERNEL_CODEX"
+            "Codex {version} found ({program:?}), contract asked for {expected}; give that Codex with ORCHARNESS_KERNEL_CODEX"
         ));
         return None;
     }
@@ -70,7 +70,7 @@ fn run(config: &CodexConfig, args: &[&str], extra: &[std::ffi::OsString]) -> Vec
 }
 
 #[test]
-fn the_installed_codex_is_the_expected_version_and_starts_with_termorch_kernel_flags() {
+fn the_installed_codex_is_the_expected_version_and_starts_with_orcharness_kernel_flags() {
     let dir = tempfile::tempdir().unwrap();
     let Some(config) = codex(dir.path()) else {
         return;
@@ -86,12 +86,12 @@ fn the_installed_codex_is_the_expected_version_and_starts_with_termorch_kernel_f
 #[test]
 #[ignore = "uses the Codex CLI account and a real web search with a declared MCP server"]
 fn live_web_search_through_codex_with_mcp_configured() {
+    use orcharness_kernel_core::engine::{Engine, EngineError, ScriptedEngine};
+    use orcharness_kernel_core::harness::AgentDeadline;
+    use orcharness_kernel_core::permissions::{Decision, PermissionMode, StaticApprover};
+    use orcharness_kernel_core::{Harness, HarnessConfig, NullSink};
+    use orcharness_kernel_engine_codex::engine::CodexEngine;
     use std::sync::Arc;
-    use termorch_kernel_core::engine::{Engine, EngineError, ScriptedEngine};
-    use termorch_kernel_core::harness::AgentDeadline;
-    use termorch_kernel_core::permissions::{Decision, PermissionMode, StaticApprover};
-    use termorch_kernel_core::{Harness, HarnessConfig, NullSink};
-    use termorch_kernel_engine_codex::engine::CodexEngine;
 
     fn connect(
         data: &Path,
@@ -129,7 +129,7 @@ fn live_web_search_through_codex_with_mcp_configured() {
         .create_task_in_folder_with(&folder, "codex-search", PermissionMode::Full, None)
         .unwrap();
     let mut parent = ScriptedEngine::from_cells(&[
-        "any(row['url'].startswith(('http://', 'https://')) for row in termorch.web_search('Python tomllib official documentation'))",
+        "any(row['url'].startswith(('http://', 'https://')) for row in orcharness.web_search('Python tomllib official documentation'))",
     ]);
     harness.run_turn(&mut task, "Search", &mut parent).unwrap();
     let events = harness.journal().task_events(&task.id).unwrap();
@@ -154,21 +154,21 @@ fn live_web_search_through_codex_with_mcp_configured() {
 
 #[test]
 fn the_installed_codex_starts_under_the_engine_sandbox() {
-    if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let Some(mut config) = codex(dir.path()) else {
         return;
     };
-    config.sandbox = Some(termorch_kernel_engine_codex::EngineSandbox::default());
+    config.sandbox = Some(orcharness_kernel_engine_codex::EngineSandbox::default());
     let (mut server, version) = config.connect_versioned().unwrap();
     assert_eq!(
         version.as_deref(),
         Some(config.accepted_versions[0].as_str())
     );
     // Signed out in this CODEX_HOME: the answer comes back without an error.
-    let account = termorch_kernel_engine_codex::auth::account(&mut server).unwrap();
+    let account = orcharness_kernel_engine_codex::auth::account(&mut server).unwrap();
     assert!(account.kind.is_none());
 }
 
@@ -218,7 +218,7 @@ fn properties(schemas: &BTreeMap<String, Value>, name: &str) -> Vec<String> {
 }
 
 #[test]
-fn the_app_server_protocol_still_has_what_termorch_kernel_uses() {
+fn the_app_server_protocol_still_has_what_orcharness_kernel_uses() {
     let dir = tempfile::tempdir().unwrap();
     let Some(config) = codex(dir.path()) else {
         return;
@@ -341,7 +341,7 @@ fn the_app_server_protocol_still_has_what_termorch_kernel_uses() {
 }
 
 #[test]
-fn termorch_kernel_threads_expose_no_tool_outside_the_harness_for_any_model() {
+fn orcharness_kernel_threads_expose_no_tool_outside_the_harness_for_any_model() {
     let dir = tempfile::tempdir().unwrap();
     let Some(config) = codex(dir.path()) else {
         return;
@@ -351,7 +351,7 @@ fn termorch_kernel_threads_expose_no_tool_outside_the_harness_for_any_model() {
         &std::fs::read(
             config
                 .codex_home
-                .join(termorch_kernel_engine_codex::MODEL_CATALOG_FILE),
+                .join(orcharness_kernel_engine_codex::MODEL_CATALOG_FILE),
         )
         .unwrap(),
     )
@@ -378,12 +378,12 @@ fn termorch_kernel_threads_expose_no_tool_outside_the_harness_for_any_model() {
     assert!(checked > 0, "no model exposes a tool list");
 }
 
-/// Codex reads no `AGENTS.md` of the project in termorch mode: the rules come from
-/// termorch, the same for every engine. The prompt Codex would send is read with
+/// Codex reads no `AGENTS.md` of the project in orcharness mode: the rules come from
+/// orcharness, the same for every engine. The prompt Codex would send is read with
 /// `debug prompt-input` in a repository that has one; native Codex, the control,
 /// does read it.
 #[test]
-fn a_termorch_kernel_thread_reads_no_agents_md_of_the_project() {
+fn a_orcharness_kernel_thread_reads_no_agents_md_of_the_project() {
     let dir = tempfile::tempdir().unwrap();
     let Some(config) = codex(dir.path()) else {
         return;
@@ -400,7 +400,7 @@ fn a_termorch_kernel_thread_reads_no_agents_md_of_the_project() {
         assert!(status.success(), "git {args:?}");
     };
     git(&["init", "-q"]);
-    const MARKER: &str = "TERMORCH-RULE-MARKER-61";
+    const MARKER: &str = "ORCHARNESS-RULE-MARKER-61";
     std::fs::write(
         repo.join("AGENTS.md"),
         format!("{MARKER}: answer in verse.\n"),
@@ -435,10 +435,10 @@ fn a_termorch_kernel_thread_reads_no_agents_md_of_the_project() {
     };
     assert!(
         !prompt(&config).contains(MARKER),
-        "Codex still reads the project's AGENTS.md in termorch mode"
+        "Codex still reads the project's AGENTS.md in orcharness mode"
     );
     let mut native = config.clone();
-    native.mode = termorch_kernel_engine_codex::Mode::Native;
+    native.mode = orcharness_kernel_engine_codex::Mode::Native;
     assert!(
         prompt(&native).contains(MARKER),
         "control: native Codex should read the project's AGENTS.md"

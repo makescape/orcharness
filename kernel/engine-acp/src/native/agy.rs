@@ -2,13 +2,13 @@
 //!
 //! Terms checked 01/12/2026 (Antigravity Additional Terms, section 6): running the unmodified
 //! `agy` through its supported interfaces, ACP included, is allowed. Forbidden, and never done
-//! here: using its credentials or entitlements outside its runtime (termorch never reads its
+//! here: using its credentials or entitlements outside its runtime (orcharness never reads its
 //! keyring or token files, not even for quotas), modifying or bypassing its runtime, using it
 //! as a raw model proxy, sharing one subscription across users.
 use crate::{program_on_path, AcpAgent, AgentEnv};
+use orcharness_kernel_core::compat::validation::Contract;
+use orcharness_kernel_core::contract_source;
 use std::path::Path;
-use termorch_kernel_core::compat::validation::Contract;
-use termorch_kernel_core::contract_source;
 
 /// `agentInfo.version` this entry was written for. Not yet validated by a run of the real
 /// binary (`docs/agents/acp-native-agents.md`): the app runs the machine's version, which
@@ -17,11 +17,11 @@ pub const AGY_VERSION: &str = "1.5.16";
 
 /// The model-free suite that validates the native driver (`tests/acp_native.rs`), over every
 /// module of this crate: a change to any of them invalidates its results. Built with the
-/// feature `agy`; its test of the candidate program reads `TERMORCH_KERNEL_AGY`.
+/// feature `agy`; its test of the candidate program reads `ORCHARNESS_KERNEL_AGY`.
 pub static CONTRACT: Contract = Contract::new(
-    "termorch-kernel-engine-acp",
+    "orcharness-kernel-engine-acp",
     "acp_native",
-    "TERMORCH_KERNEL_AGY_CONTRACT_VERSION",
+    "ORCHARNESS_KERNEL_AGY_CONTRACT_VERSION",
     &[
         contract_source!("src/bridge/fifo.rs"),
         contract_source!("src/bridge/mod.rs"),

@@ -4,12 +4,12 @@ use super::fixture::case_dir;
 use super::metrics::{is_action_end, is_action_start, metrics};
 use super::report::markdown;
 use super::{load, prepare_repo, Case, NotesServer, Probes, RunReport, TurnRecord, UseCaseError};
+use orcharness_kernel_core::engine::Engine;
+use orcharness_kernel_core::harness::{Harness, HarnessError, Task, TurnControl};
+use orcharness_kernel_python::Interrupter;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use termorch_kernel_core::engine::Engine;
-use termorch_kernel_core::harness::{Harness, HarnessError, Task, TurnControl};
-use termorch_kernel_python::Interrupter;
 
 /// Why a turn the case stopped (`stopAfterActions`) ended: the app's own reason.
 const USER_STOP: &str = "stopped by the user";
@@ -133,7 +133,7 @@ pub fn run(
         false => None,
     };
     if let Some(notes) = &notes {
-        let spec = termorch_kernel_mcp::ServerSpec::parse(&notes.spec())
+        let spec = orcharness_kernel_mcp::ServerSpec::parse(&notes.spec())
             .map_err(|e| UseCaseError::Load(name.into(), e))?;
         harness.add_task_mcp(&mut task, vec![spec])?;
     }

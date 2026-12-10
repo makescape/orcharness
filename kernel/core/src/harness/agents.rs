@@ -18,6 +18,9 @@ use crate::engine::{
 use crate::secret_values::SecretValues;
 use crate::taint::TaintSource;
 use crate::usage::TokenUsage;
+use orcharness_kernel_frames::Stream;
+use orcharness_kernel_python::{ExecHandler, KernelConfig, KernelSupervisor};
+use orcharness_kernel_search::WorktreeSearch;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -25,9 +28,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use termorch_kernel_frames::Stream;
-use termorch_kernel_python::{ExecHandler, KernelConfig, KernelSupervisor};
-use termorch_kernel_search::WorktreeSearch;
 
 /// Cells of one sub-agent, as a bound on what a run away model can spend. No reason is
 /// written for 60: it came with the extraction of this repository (commit 9e2372e,
@@ -45,7 +45,7 @@ const OUTPUT_LIMIT: usize = 256 * 1024;
 /// harness only drives what it gets. Such an engine must not announce `delegate`.
 pub trait AgentSource: Send + Sync {
     /// `engine` is an id of the driver's registry (`codex`, `claude`), refused there
-    /// if unknown; `notes` go to its instructions, and `rules`, what termorch adds of the
+    /// if unknown; `notes` go to its instructions, and `rules`, what orcharness adds of the
     /// project (its rules and its skills, [`Task::project_context`]), too: a sub-agent
     /// follows them like the agent that called it.
     fn connect(
@@ -140,7 +140,7 @@ struct Launch {
     inherited: bool,
     notes: String,
     context: Option<String>,
-    /// What `termorch.skill` may load.
+    /// What `orcharness.skill` may load.
     skills: Skills,
     /// The declared agent's profile, for `agent.started`; `None` for a bare engine.
     profile: Option<Value>,
@@ -856,7 +856,7 @@ impl ExecHandler for AgentHandler<'_> {
             "search.grep" => {
                 let search = self
                     .search
-                    .ok_or("termorch.grep is off: it needs the flag search.grep")?;
+                    .ok_or("orcharness.grep is off: it needs the flag search.grep")?;
                 grep(search, params).map(|(value, _summary)| value)
             }
             "skill.load" => load_skill(self.skills, params).map(|reply| reply.value),
@@ -1042,9 +1042,9 @@ mod tests {
         assert!(parse(&both).unwrap_err().contains("not both"));
         let named = json!({ "agents": [{ "agent": "reviewer", "title": "T", "prompt": "P" }] });
         assert!(parse(&named).unwrap_err().contains("none is declared"));
-        // What the model reads of ours never names termorch beside its sandbox (DEV-ESC-60).
+        // What the model reads of ours never names orcharness beside its sandbox (DEV-ESC-60).
         assert_eq!(
-            crate::engine::termorch_kernel_beside_sandbox(DECLARED_NOTE),
+            crate::engine::orcharness_kernel_beside_sandbox(DECLARED_NOTE),
             Vec::<String>::new()
         );
     }
@@ -1069,7 +1069,7 @@ mod tests {
             "{refused}"
         );
         assert_eq!(
-            crate::engine::termorch_kernel_beside_sandbox(&refused),
+            crate::engine::orcharness_kernel_beside_sandbox(&refused),
             Vec::<String>::new()
         );
         let codex = call(json!({ "engine": "codex", "title": "T", "prompt": "P" }));
@@ -1089,7 +1089,7 @@ mod tests {
             .unwrap_err()
             .contains("no agent named `other`"));
         assert_eq!(
-            crate::engine::termorch_kernel_beside_sandbox(&refused),
+            crate::engine::orcharness_kernel_beside_sandbox(&refused),
             Vec::<String>::new()
         );
     }

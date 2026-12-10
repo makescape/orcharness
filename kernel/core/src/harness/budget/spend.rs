@@ -2,9 +2,9 @@
 //! and the journal, without any I/O.
 use super::prices::{prompt_tokens, Prices};
 use crate::usage::TokenUsage;
+use orcharness_kernel_store::journal::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use termorch_kernel_store::journal::Event;
 
 /// Share of a limit at which `budget.warning` is journaled, once per limit.
 pub const WARNING_RATIO: f64 = 0.8;

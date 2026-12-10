@@ -1,6 +1,6 @@
 //! The skills of a task as resolved at one moment: each one read whole and checked
 //! against the digest it was found (or trusted) with, the block the model gets, what
-//! the journal keeps, and `termorch.skill(name)`.
+//! the journal keeps, and `orcharness.skill(name)`.
 use super::frontmatter;
 use crate::harness::fs::read_beneath;
 use crate::harness::trust::declare::{listing_digest, sha256, skill_listing, SKILL_DIRS};
@@ -11,16 +11,16 @@ use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 
 /// The list of skills in the engine's instructions. Beyond it the list is cut, and
-/// both the model and the user are told; `termorch.skill` still loads every skill.
+/// both the model and the user are told; `orcharness.skill` still loads every skill.
 pub const SKILLS_LIMIT: usize = 8 * 1024;
 /// A `SKILL.md` read; its folder is bounded anyway ([`skill_listing`]).
 const SKILL_MD_LIMIT: u64 = 4 * 1024 * 1024;
-/// Of a `SKILL.md`, what `termorch.skill` gives the kernel.
+/// Of a `SKILL.md`, what `orcharness.skill` gives the kernel.
 const CONTENT_LIMIT: usize = 256 * 1024;
 
 const HEADER: &str = "# Skills\n\nSkills are folders of instructions, sometimes with scripts and reference \
 files, that the user or the project wrote for specific tasks. Before a task that matches the description of a \
-skill below, load it in `run_code` with `termorch.skill(\"<name>\")`: it returns the skill's SKILL.md and lists \
+skill below, load it in `run_code` with `orcharness.skill(\"<name>\")`: it returns the skill's SKILL.md and lists \
 its files. Then follow it. Run its scripts from the kernel like any other command, with the folder given as \
 `path` (relative to the working directory, or absolute); a skill's folder is read-only. Load a skill only when \
 it applies.";
@@ -210,7 +210,7 @@ impl Skills {
                 let left: Vec<&str> = listed[index..].iter().map(|s| s.name.as_str()).collect();
                 block += &format!(
                     "\n\n[Note: the list of skills is cut here, at {SKILLS_LIMIT} bytes. Left out: {}. \
-`termorch.skill(name)` loads them all the same.]",
+`orcharness.skill(name)` loads them all the same.]",
                     left.join(", ")
                 );
                 break;
@@ -228,7 +228,7 @@ impl Skills {
     }
 
     /// Only those named in `names`, for a declared agent that lists its skills: its
-    /// instructions list them, and `termorch.skill` loads no other.
+    /// instructions list them, and `orcharness.skill` loads no other.
     pub(in crate::harness) fn subset(&self, names: &[String]) -> Self {
         let skills = self
             .skills
@@ -339,7 +339,7 @@ and only if it is still allowed"
         })
     }
 
-    /// `termorch.skill(name)`: the skill's `SKILL.md` and its files, read again beneath its
+    /// `orcharness.skill(name)`: the skill's `SKILL.md` and its files, read again beneath its
     /// folder, refused if anything in it changed since it was resolved (and so trusted).
     /// What the kernel gets, then what the journal keeps of it. Errors are for the model.
     pub fn open(&self, name: &str) -> Result<(Value, Value), String> {
@@ -377,7 +377,7 @@ pub(super) fn followed_link(
     {
         return None;
     }
-    let target = termorch_kernel_platform::canonicalize(&link).ok()?;
+    let target = orcharness_kernel_platform::canonicalize(&link).ok()?;
     let parent = target.parent()?;
     let folder = target.file_name()?.to_str()?.to_owned();
     (target.is_dir() && linkable.iter().any(|dir| dir == parent))
@@ -392,7 +392,7 @@ fn user_candidates(
     linkable: &[PathBuf],
     warnings: &mut Vec<SkillWarning>,
 ) -> Vec<Candidate> {
-    let root = match termorch_kernel_platform::canonicalize(dir) {
+    let root = match orcharness_kernel_platform::canonicalize(dir) {
         Ok(root) => root,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(e) => {
@@ -554,7 +554,7 @@ mod tests {
         );
         let trusted = Declarations::read_down(&root, "app").items;
         let skills = Skills::resolve(&root, &trusted, &[&user], &[]);
-        let user_root = termorch_kernel_platform::canonicalize(&user).unwrap();
+        let user_root = orcharness_kernel_platform::canonicalize(&user).unwrap();
         let notes = user_root.join("notes").display().to_string();
         assert_eq!(
             names(&skills),
@@ -598,10 +598,10 @@ mod tests {
             64
         );
         assert_eq!(skills.journal()["skills"][1]["origin"], "user");
-        // What the model reads of ours never names termorch beside its sandbox (DEV-ESC-60).
+        // What the model reads of ours never names orcharness beside its sandbox (DEV-ESC-60).
         for text in [HEADER, CHANGED, REMOVED, block] {
             assert_eq!(
-                crate::engine::termorch_kernel_beside_sandbox(text),
+                crate::engine::orcharness_kernel_beside_sandbox(text),
                 Vec::<String>::new()
             );
         }
@@ -692,7 +692,7 @@ mod tests {
         write(&elsewhere, "stray/SKILL.md", &skill_md("stray", "Stray."));
         std::os::unix::fs::symlink(claude.join("shared"), codex.join("shared")).unwrap();
         std::os::unix::fs::symlink(elsewhere.join("stray"), codex.join("stray")).unwrap();
-        let canonical = |path: &Path| termorch_kernel_platform::canonicalize(path).unwrap();
+        let canonical = |path: &Path| orcharness_kernel_platform::canonicalize(path).unwrap();
         let linkable = [canonical(&claude), canonical(&codex)];
         let root = dir.path().join("project");
         std::fs::create_dir_all(&root).unwrap();

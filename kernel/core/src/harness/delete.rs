@@ -6,10 +6,10 @@
 //! share a private history: it goes with the last of them.
 use super::task::{mark_worked, FOLDER_HISTORY};
 use super::{Harness, HarnessError};
+use orcharness_kernel_git as git;
+use orcharness_kernel_store::journal::Event;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use termorch_kernel_git as git;
-use termorch_kernel_store::journal::Event;
 
 fn remove_dir(path: &Path) -> Result<(), HarnessError> {
     match std::fs::remove_dir_all(path) {
@@ -131,10 +131,10 @@ mod tests {
     use crate::harness::usage_summary;
     use crate::harness::{HarnessConfig, NullSink};
     use crate::permissions::{Decision, StaticApprover};
+    use orcharness_kernel_git::Worktree;
     use serde_json::json;
     use std::process::Command;
     use std::sync::Arc;
-    use termorch_kernel_git::Worktree;
 
     fn git(repo: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
@@ -187,8 +187,8 @@ mod tests {
 
     #[test]
     fn a_deleted_task_leaves_nothing_and_its_repository_as_it_was() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -204,7 +204,7 @@ mod tests {
             .path()
             .join("data/kernel-state/gone-1/snapshot")
             .is_file());
-        let reference = "refs/termorch/checkpoints/gone-1";
+        let reference = "refs/orcharness/checkpoints/gone-1";
         assert!(git(&repo, &["for-each-ref", reference]).contains(reference));
 
         harness.delete_task("gone-1").unwrap();
@@ -221,8 +221,8 @@ mod tests {
 
     #[test]
     fn a_folder_task_is_deleted_without_touching_the_folder() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -247,7 +247,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("folder");
         std::fs::create_dir_all(folder.join("src")).unwrap();
-        let folder = termorch_kernel_platform::canonicalize(&folder).unwrap();
+        let folder = orcharness_kernel_platform::canonicalize(&folder).unwrap();
         let harness = harness(dir.path());
         let data = dir.path().join("data");
         let git_dir = folder_history(&data, &folder).unwrap();
@@ -272,7 +272,7 @@ mod tests {
         let data = dir.path().join("data");
         let folder = data.join("sessions/gone-6");
         std::fs::create_dir_all(&folder).unwrap();
-        let folder = termorch_kernel_platform::canonicalize(&folder).unwrap();
+        let folder = orcharness_kernel_platform::canonicalize(&folder).unwrap();
         let harness = harness(dir.path());
         let git_dir = folder_history(&data, &folder).unwrap();
         Worktree::in_place(&folder, &git_dir, "gone-6").unwrap();
@@ -313,7 +313,7 @@ mod tests {
         folder_task(&harness, dir.path(), &folder, "gone-4");
         let kept = folder_task(&harness, dir.path(), &folder, "kept-4");
         let history = dir.path().join("data/repos/folder-0123456789abcdef");
-        let refs = || git(&history, &["for-each-ref", "refs/termorch"]);
+        let refs = || git(&history, &["for-each-ref", "refs/orcharness"]);
         assert!(refs().contains("gone-4") && refs().contains("kept-4"));
 
         harness.delete_task("gone-4").unwrap();
@@ -341,8 +341,8 @@ mod tests {
         folder_task(&harness, dir.path(), &folder, "gone");
         folder_task(&harness, dir.path(), &folder, "kept");
         let history = dir.path().join("data/repos/folder-0123456789abcdef");
-        let apply_ref = "refs/termorch/apply/gone/before";
-        let plan_ref = "refs/termorch/plans/gone/base";
+        let apply_ref = "refs/orcharness/apply/gone/before";
+        let plan_ref = "refs/orcharness/plans/gone/base";
         git(&history, &["update-ref", apply_ref, "HEAD"]);
         git(&history, &["update-ref", plan_ref, "HEAD"]);
         let refs = || {
@@ -353,13 +353,13 @@ mod tests {
                     "--work-tree=.",
                     "for-each-ref",
                     "--format=%(refname)",
-                    "refs/termorch",
+                    "refs/orcharness",
                 ],
             )
         };
         let before = refs();
-        assert!(before.contains("refs/termorch/checkpoints/gone"));
-        assert!(before.contains("refs/termorch/checkpoints/kept"));
+        assert!(before.contains("refs/orcharness/checkpoints/gone"));
+        assert!(before.contains("refs/orcharness/checkpoints/kept"));
         assert!(before.contains(apply_ref) && before.contains(plan_ref));
         let moved = dir.path().join("moved");
         std::fs::rename(&project, &moved).unwrap();
@@ -367,7 +367,7 @@ mod tests {
         harness.delete_task("gone").unwrap();
         harness.delete_task("gone").unwrap();
 
-        assert_eq!(refs().trim(), "refs/termorch/checkpoints/kept");
+        assert_eq!(refs().trim(), "refs/orcharness/checkpoints/kept");
         assert!(harness.journal().task_events("gone").unwrap().is_empty());
         assert!(!harness.journal().task_events("kept").unwrap().is_empty());
 
@@ -442,7 +442,7 @@ mod tests {
     fn worked(harness: &Harness, dir: &Path, task: &str, usd: f64) {
         let created = json!({ "repo": dir.join("moved"), "inPlace": false });
         harness.record(task, None, "task.created", created).unwrap();
-        let started = json!({ "engine": "termorch-claude", "consigne": "secret" });
+        let started = json!({ "engine": "orcharness-claude", "consigne": "secret" });
         harness
             .record(task, Some(1), "turn.started", started)
             .unwrap();
@@ -450,7 +450,7 @@ mod tests {
             "model": "claude-opus-5-5", "input": 10, "cacheRead": 0, "cacheWrite": 0,
             "cacheWriteLong": 0, "output": 1, "usd": usd, "estimated": false,
         });
-        let usage = json!({ "source": "engine", "engine": "termorch-claude", "models": [model] });
+        let usage = json!({ "source": "engine", "engine": "orcharness-claude", "models": [model] });
         harness
             .record(task, Some(1), "budget.usage", usage)
             .unwrap();

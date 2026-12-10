@@ -4,7 +4,7 @@
 //!
 //! Each driver has a default instance named after it (`claude`, `codex`) and, when it
 //! borrows the machine's CLI login, `<driver>-cli`: neither needs an entry in the file.
-//! The accounts termorch had before (`claude-accounts/<id>/`) become `claude-<id>`, in
+//! The accounts orcharness had before (`claude-accounts/<id>/`) become `claude-<id>`, in
 //! the same folder, imported again at every read until the window and the journal
 //! speak of instances: the old account calls stay the way to create, rename and
 //! remove them, and the book follows. Nothing is moved, nothing is erased here.
@@ -243,7 +243,7 @@ fn views(data_dir: &Path, book: &Book) -> Vec<InstanceView> {
         let reason = match &instance {
             Err(e) => e.clone(),
             Ok(i) => format!(
-                "engine \"{}\" unknown to this version of termorch",
+                "engine \"{}\" unknown to this version of orcharness",
                 i.driver
             ),
         };

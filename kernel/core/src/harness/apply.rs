@@ -1,20 +1,20 @@
 //! A task's work comes back to its repository only by this decision of the user.
 
 use super::{Harness, HarnessError};
+use orcharness_kernel_git::{
+    apply_changes, matches_apply_image, pin_apply_commits, pin_apply_images, prepare_apply,
+    read_history, validate_apply_images, ApplyImages, GitError,
+};
+use orcharness_kernel_store::journal::Event;
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use termorch_kernel_git::{
-    apply_changes, matches_apply_image, pin_apply_commits, pin_apply_images, prepare_apply,
-    read_history, validate_apply_images, ApplyImages, GitError,
-};
-use termorch_kernel_store::journal::Event;
 
 static PROJECT_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
 
 pub(super) fn project_lock(repo: &Path) -> Result<Arc<Mutex<()>>, HarnessError> {
-    let repo = termorch_kernel_platform::canonicalize(repo)?;
+    let repo = orcharness_kernel_platform::canonicalize(repo)?;
     let locks = PROJECT_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut locks = locks
         .lock()
@@ -38,7 +38,8 @@ impl Drop for ProjectFileLock {
 }
 
 pub(super) fn project_file_lock(repo: &Path) -> Result<ProjectFileLock, HarnessError> {
-    let common = termorch_kernel_git::common_dir(repo)?;
+    let common = orcharness_kernel_git::common_dir(repo)?;
+    // Older harnesses use this same lock when they publish to the project.
     let path = common.join("termorch-apply.lock");
     if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err(HarnessError::Apply(
@@ -58,7 +59,7 @@ pub(super) fn project_file_lock(repo: &Path) -> Result<ProjectFileLock, HarnessE
         // FILE_FLAG_OPEN_REPARSE_POINT: inspect the opened object itself, not its target.
         options.custom_flags(0x0020_0000);
     }
-    let file = termorch_kernel_platform::private_file(&mut options).open(path)?;
+    let file = orcharness_kernel_platform::private_file(&mut options).open(path)?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -283,13 +284,13 @@ impl Harness {
         let base = base.as_str();
         let repo = Path::new(repo);
         if p["worker"]["project"].is_object() {
-            let current = termorch_kernel_platform::canonicalize(repo)?;
-            let common = termorch_kernel_git::common_dir(&current)?;
+            let current = orcharness_kernel_platform::canonicalize(repo)?;
+            let common = orcharness_kernel_git::common_dir(&current)?;
             if current != repo || p["commonDir"].as_str().map(Path::new) != Some(common.as_path()) {
                 return Err(refused("the mission's target repository changed"));
             }
             if p["worker"]["project"]["directoryIdentity"].as_str()
-                != Some(termorch_kernel_platform::directory_identity(&common)?.as_str())
+                != Some(orcharness_kernel_platform::directory_identity(&common)?.as_str())
             {
                 return Err(refused("the mission's target repository was replaced"));
             }
@@ -420,7 +421,7 @@ mod tests {
         git(&["add", "a.txt", "b.txt"]);
         git(&["commit", "-q", "-m", "base"]);
         let worktree =
-            termorch_kernel_git::Worktree::create(&repo, &dir.path().join("wt"), "task", "HEAD")
+            orcharness_kernel_git::Worktree::create(&repo, &dir.path().join("wt"), "task", "HEAD")
                 .unwrap();
         std::fs::write(worktree.path.join("a.txt"), "after\n").unwrap();
         std::fs::write(worktree.path.join("b.txt"), "after\n").unwrap();

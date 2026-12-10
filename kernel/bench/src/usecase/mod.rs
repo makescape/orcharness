@@ -1,9 +1,9 @@
 //! Use cases: a fixture repository, one or more consignes played by a real
-//! engine, then checks run by termorch itself (never by the model) and a
+//! engine, then checks run by orcharness itself (never by the model) and a
 //! Markdown report. Each case directory contains `case.json` and `repo/`,
 //! or a `source` (a local repository and a commit) instead of `repo/`: the
 //! commit is fetched alone into the run directory, so a private repository is
-//! never copied into termorch's own tree. Files next to `case.json` (an oracle)
+//! never copied into orcharness's own tree. Files next to `case.json` (an oracle)
 //! are readable by check cells only, as `{case}`.
 //!
 //! Each run also sets up probes outside the worktree, referenced from the

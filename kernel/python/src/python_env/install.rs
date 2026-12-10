@@ -45,7 +45,7 @@ pub fn prepare(data_dir: &Path, base: &Path, recipe: &Recipe) -> Result<Prepared
     check_base(&probe)?;
     let root = root(data_dir);
     std::fs::create_dir_all(&root)?;
-    termorch_kernel_platform::restrict_dir(&root)?;
+    orcharness_kernel_platform::restrict_dir(&root)?;
     let install_lock = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -216,7 +216,7 @@ pub(super) fn keep_only_interpreters(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Environments of another lock are of an older termorch: removed, as are the
+/// Environments of another lock are of an older orcharness: removed, as are the
 /// leftovers of an installation killed midway and an environment set aside
 /// (its name is not its fingerprint). Those of another base Python stay.
 fn prune(root: &Path, lock_sha256: &str) {

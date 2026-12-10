@@ -1,5 +1,5 @@
 [package]
-name = "termorch-kernel-engine-claude"
+name = "orcharness-kernel-engine-claude"
 description = "Claude engine through the official Claude Code CLI (stream-json)."
 version.workspace = true
 edition.workspace = true
@@ -9,13 +9,13 @@ publish.workspace = true
 [features]
 # Bench binary only (harness feature `tbench`): `ClaudeConfig::secret_env` may also carry
 # a Claude Code OAuth token (`OAUTH_TOKEN_ENV`), the operator's `claude setup-token`. The
-# default build has no such code path: termorch never collects a Claude token.
+# default build has no such code path: orcharness never collects a Claude token.
 tbench = []
 
 [dependencies]
-termorch-kernel-platform.workspace = true
-termorch-kernel-core.workspace = true
-termorch-kernel-sandbox.workspace = true
+orcharness-kernel-platform.workspace = true
+orcharness-kernel-core.workspace = true
+orcharness-kernel-sandbox.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -25,7 +25,7 @@ thiserror.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-termorch-kernel-python.workspace = true
-termorch-kernel-sandbox.workspace = true
-termorch-kernel-store.workspace = true
+orcharness-kernel-python.workspace = true
+orcharness-kernel-sandbox.workspace = true
+orcharness-kernel-store.workspace = true
 tempfile.workspace = true

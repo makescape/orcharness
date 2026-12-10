@@ -6,17 +6,17 @@ use super::{
     transport::{Request, Target, Wire},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use serde_json::{json, Value};
-use std::collections::VecDeque;
-use std::time::Duration;
-use termorch_kernel_core::engine::{
+use orcharness_kernel_core::engine::{
     compose_instructions, render_result_with_note, tool_input_schema, Capabilities, DeltaKind,
     Engine, EngineError, EngineExit, EngineStep, ModelChoice, TokenUsage, ToolResult,
     TOOL_DESCRIPTION,
 };
-use termorch_kernel_core::engine_env::SecretValue;
-use termorch_kernel_core::image::ToolImage;
-use termorch_kernel_core::permissions::PermissionMode;
+use orcharness_kernel_core::engine_env::SecretValue;
+use orcharness_kernel_core::image::ToolImage;
+use orcharness_kernel_core::permissions::PermissionMode;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::time::Duration;
 
 /// The provider a [`Direct`] engine speaks to: where, under which engine id (its events
 /// are `<id>.usage`, `<id>.reasoning`), and how its catalog names models.
@@ -42,7 +42,7 @@ impl Service {
         Self {
             target: Target::openrouter(),
             id: "openrouter",
-            engine: "termorch-openrouter",
+            engine: "orcharness-openrouter",
             prefix: "openrouter/",
             omit_unknown_output: false,
             cache_hints: true,

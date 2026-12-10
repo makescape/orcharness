@@ -10,6 +10,7 @@
 //! sandbox, loads it, after checking the hash again on the bytes it loads.
 
 use crate::{Breach, Event, Kernel, KernelConfig};
+use orcharness_kernel_frames::{FromKernel, SkipReason, StateSkip, ToKernel};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
@@ -17,7 +18,6 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
-use termorch_kernel_frames::{FromKernel, SkipReason, StateSkip, ToKernel};
 
 /// Bytes a snapshot file holds at most, enforced at every write as the kernel
 /// pickles straight to it; a value that does not fit is skipped.
@@ -27,14 +27,14 @@ const FORMAT: u32 = 1;
 const SNAPSHOT: &str = "snapshot";
 const PART: &str = "snapshot.part";
 /// Exchange files in the kernel's scratch directory, opened without following a link.
-const SAVE_EXCHANGE: &str = ".termorch-snapshot";
-const RESTORE_EXCHANGE: &str = ".termorch-restore";
+const SAVE_EXCHANGE: &str = ".orcharness-snapshot";
+const RESTORE_EXCHANGE: &str = ".orcharness-restore";
 /// Names a sentence lists; the rest are counted.
 const LISTED: usize = 30;
 const NAME_CHARS: usize = 64;
 
 /// Which kernel a snapshot may come back in: the same task, interpreter, minor
-/// version, termorch environment and mode. A value read in full access never
+/// version, orcharness environment and mode. A value read in full access never
 /// reaches a confined kernel, and code saved by a confined one never runs unconfined.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -380,12 +380,13 @@ impl KernelState {
     }
 
     fn write(&self, header: &Header, payload: &[u8]) -> io::Result<()> {
-        termorch_kernel_platform::private_dir(&self.dir)?;
+        orcharness_kernel_platform::private_dir(&self.dir)?;
         let part = self.dir.join(PART);
         remove(&part);
-        let mut file =
-            termorch_kernel_platform::private_file(OpenOptions::new().write(true).create_new(true))
-                .open(&part)?;
+        let mut file = orcharness_kernel_platform::private_file(
+            OpenOptions::new().write(true).create_new(true),
+        )
+        .open(&part)?;
         serde_json::to_writer(&mut file, header)?;
         file.write_all(b"\n")?;
         file.write_all(payload)?;
@@ -445,10 +446,11 @@ impl KernelState {
         };
         let exchange = config.scratch_dir.join(RESTORE_EXCHANGE);
         remove(&exchange);
-        let written =
-            termorch_kernel_platform::private_file(OpenOptions::new().write(true).create_new(true))
-                .open(&exchange)
-                .and_then(|mut file| file.write_all(&payload));
+        let written = orcharness_kernel_platform::private_file(
+            OpenOptions::new().write(true).create_new(true),
+        )
+        .open(&exchange)
+        .and_then(|mut file| file.write_all(&payload));
         if written.is_err() {
             remove(&exchange);
             return Some(Restored::refused(Refusal::Damaged));
@@ -526,8 +528,10 @@ impl Kernel {
         let writer = std::sync::Arc::clone(&self.writer);
         let interrupt = || {
             if let Ok(mut writer) = writer.lock() {
-                let _ =
-                    termorch_kernel_frames::write_frame(&mut *writer, &ToKernel::Interrupt { id });
+                let _ = orcharness_kernel_frames::write_frame(
+                    &mut *writer,
+                    &ToKernel::Interrupt { id },
+                );
             }
         };
         let answer = next_answer(&self.events, id, timeout, grace, interrupt);

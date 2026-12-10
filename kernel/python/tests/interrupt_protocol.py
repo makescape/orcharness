@@ -36,11 +36,11 @@ os.execv(sys.executable, [sys.executable, '-I', '-B', sys.argv[1]])
 
 class WireKernel:
     def __init__(self, policy, source=None):
-        self.dir = tempfile.TemporaryDirectory(prefix='termorch-interrupt-')
+        self.dir = tempfile.TemporaryDirectory(prefix='orcharness-interrupt-')
         incoming, self.writer = os.pipe()
         self.reader, outgoing = os.pipe()
         if source is None:
-            source = Path(__file__).resolve().parents[1] / 'kernel' / 'termorch_kernel_python.py'
+            source = Path(__file__).resolve().parents[1] / 'kernel' / 'orcharness_kernel_python.py'
         self.child = subprocess.Popen(
             [sys.executable, '-I', '-B', '-c', BOOTSTRAP, str(source),
              str(incoming), str(outgoing), policy],

@@ -14,13 +14,13 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const START: &str = "__TERMORCH_KERNEL_ENV_PATH_START__";
-const END: &str = "__TERMORCH_KERNEL_ENV_PATH_END__";
+const START: &str = "__ORCHARNESS_KERNEL_ENV_PATH_START__";
+const END: &str = "__ORCHARNESS_KERNEL_ENV_PATH_END__";
 const SHELL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Set to `1`, no login shell is started to read the PATH or the environment: the
 /// inherited ones stand. For a bench run or a probe that must not run the user's
 /// profile (which may call anything with the user's credentials).
-pub const NO_LOGIN_SHELL: &str = "TERMORCH_KERNEL_NO_LOGIN_SHELL";
+pub const NO_LOGIN_SHELL: &str = "ORCHARNESS_KERNEL_NO_LOGIN_SHELL";
 
 /// Whether [`NO_LOGIN_SHELL`]'s value lets a login shell start.
 fn login_shell_allowed(value: Option<&OsStr>) -> bool {
@@ -542,7 +542,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn login_variables_gives_only_the_names_asked() {
-        let found = login_variables(&["TERMORCH_KERNEL_NO_SUCH_VARIABLE_X", "A;touch /tmp/x"]);
+        let found = login_variables(&["ORCHARNESS_KERNEL_NO_SUCH_VARIABLE_X", "A;touch /tmp/x"]);
         assert!(found.is_empty(), "{:?}", found.keys());
         assert!(login_variables(&[]).is_empty());
     }

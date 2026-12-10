@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "termorch-kernel-srt",
+      "name": "orcharness-kernel-srt",
       "dependencies": {
         "@anthropic-ai/sandbox-runtime": "0.0.81",
       },

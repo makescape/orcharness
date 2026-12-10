@@ -76,4 +76,4 @@ impl Login {
     }
 }
 
-pub use termorch_rpc::accounts::{DeviceCode, LoginEnd};
+pub use orcharness_rpc::accounts::{DeviceCode, LoginEnd};

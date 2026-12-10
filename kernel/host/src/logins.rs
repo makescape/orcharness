@@ -31,7 +31,7 @@ pub fn open_sign_in(url: &str) -> Result<(), String> {
     if !is_claude_sign_in(url) {
         return Err("sign-in link refused".into());
     }
-    termorch_kernel_platform::open_https(url).map_err(|e| e.to_string())
+    orcharness_kernel_platform::open_https(url).map_err(|e| e.to_string())
 }
 
 /// The account a call names; absent from a window older than the accounts: the default one.
@@ -71,7 +71,7 @@ fn provider(name: &str) -> Result<&'static str, String> {
 /// on an engine's instances is found by its prefix.
 ///
 /// Every instance holds its own credentials today, so its own key is its whole
-/// group. A borrowed login (`cli`) is refused here before any key: termorch never
+/// group. A borrowed login (`cli`) is refused here before any key: orcharness never
 /// signs it in or out, nor erases it. When instances come to share a connection (an
 /// ACP agent's providers, `credentialBinding` of T3 Code), their binding goes into
 /// this key, so that one change of that connection holds the whole group.
@@ -81,11 +81,11 @@ fn login_key(provider: &str, account: &AccountId) -> Result<String, String> {
     Ok(format!("{}:{}", engine.id(), instance_of(engine, account)))
 }
 
-/// A borrowed login belongs to its CLI: termorch uses it, and never signs it in or out
+/// A borrowed login belongs to its CLI: orcharness uses it, and never signs it in or out
 /// nor removes it, whatever the engine.
 fn refuse_borrowed(account: &AccountId) -> Result<(), String> {
     if account.is_cli() {
-        return Err("the CLI account belongs to its program: termorch never signs it in, signs it out or removes it".into());
+        return Err("the CLI account belongs to its program: orcharness never signs it in, signs it out or removes it".into());
     }
     Ok(())
 }
@@ -102,7 +102,7 @@ impl HarnessHost {
         account: &AccountId,
     ) -> Result<accounts::AccountView, String> {
         let ready = self.ready_ref()?;
-        termorch_kernel_sandbox::require().map_err(|e| e.to_string())?;
+        orcharness_kernel_sandbox::require().map_err(|e| e.to_string())?;
         // An ACP agent is its own provider: its program and its providers' connections.
         if let Some(engine) = EngineChoice::of_provider(provider) {
             if let Ok(agent) = engine.agent_setup() {
@@ -160,7 +160,7 @@ impl HarnessHost {
         sign_out: impl FnOnce(&'static str, &Path) -> Result<(), String>,
     ) -> Result<(), String> {
         let ready = self.ready_ref()?;
-        termorch_kernel_sandbox::require().map_err(|e| e.to_string())?;
+        orcharness_kernel_sandbox::require().map_err(|e| e.to_string())?;
         let provider = self::provider(provider)?;
         refuse_borrowed(account)?;
         let _held = self.reserve(provider, account, AccountOp::SignOut)?;
@@ -190,7 +190,7 @@ impl HarnessHost {
             on_url(url);
         };
         let run = || {
-            termorch_kernel_sandbox::require().map_err(|e| e.to_string())?;
+            orcharness_kernel_sandbox::require().map_err(|e| e.to_string())?;
             if provider == "chatgpt" {
                 accounts::login_chatgpt(&ready.data_dir, account, &login, on_url)
                     .map(|()| LoginEnd::Connected)
@@ -347,7 +347,7 @@ impl HarnessHost {
     }
 
     /// The accounts of an engine that has several, in the order its entry lists
-    /// them (the CLI's login first, then termorch's default account).
+    /// them (the CLI's login first, then orcharness's default account).
     /// Each flagged when signed in to the same account as one listed before it
     /// (`duplicateOf`, from the identities already read: `providers::identity`).
     pub fn engine_accounts(
@@ -414,7 +414,7 @@ impl HarnessHost {
         remove: impl FnOnce(&Path) -> Result<(), String>,
     ) -> Result<(), String> {
         let ready = self.ready_ref()?;
-        termorch_kernel_sandbox::require().map_err(|e| e.to_string())?;
+        orcharness_kernel_sandbox::require().map_err(|e| e.to_string())?;
         // Checked before cancelling anything, an account in use keeps its sign-in;
         // released at once, the wait below must not hold it.
         drop(self.sessions_using(engine, account)?);
@@ -584,7 +584,7 @@ mod tests {
         drop(codex_held);
         assert!(host.login_in_progress("chatgpt", &id).is_err());
         assert!(host.login_in_progress("claude", &id).is_ok());
-        if termorch_kernel_sandbox::require().is_err() {
+        if orcharness_kernel_sandbox::require().is_err() {
             return;
         }
         // Removing the Codex account neither waits for nor cancels the Claude sign-in.
@@ -619,7 +619,7 @@ mod tests {
         assert!(works_on(&view(codex(), TaskState::Running), codex(), &id));
     }
 
-    /// The CLI's login is its program's: never signed in, out or removed by termorch,
+    /// The CLI's login is its program's: never signed in, out or removed by orcharness,
     /// on any engine, before any lock or process.
     #[test]
     fn a_borrowed_login_is_never_signed_in_out_or_removed() {
@@ -629,7 +629,7 @@ mod tests {
         for engine in [claude(), codex()] {
             let refused = host.remove_engine_account(engine, &cli).unwrap_err();
             assert!(refused.contains("CLI account"), "{refused}");
-            if termorch_kernel_sandbox::require().is_err() {
+            if orcharness_kernel_sandbox::require().is_err() {
                 continue;
             }
             let refused = host.logout(engine.provider(), &cli).unwrap_err();
@@ -684,7 +684,7 @@ mod tests {
     fn the_default_account_is_never_removed_and_a_gone_one_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let host = HarnessHost::open(dir.path().to_path_buf());
-        if termorch_kernel_sandbox::require().is_err() {
+        if orcharness_kernel_sandbox::require().is_err() {
             return;
         }
         assert!(host
@@ -704,7 +704,7 @@ mod tests {
     fn host_with_account() -> Option<(tempfile::TempDir, HarnessHost, AccountId)> {
         let dir = tempfile::tempdir().unwrap();
         let host = HarnessHost::open(dir.path().to_path_buf());
-        termorch_kernel_sandbox::require().ok()?;
+        orcharness_kernel_sandbox::require().ok()?;
         let created = host.create_engine_account(claude(), "Travail").unwrap();
         let id = AccountId::parse(&created.id).unwrap();
         Some((dir, host, id))
@@ -734,7 +734,7 @@ mod tests {
         assert!(host.reserve_sign_in("claude", &id, &sign_in()).is_ok());
     }
 
-    /// termorch's copy of an engine is not removed while one of its provider's accounts is
+    /// orcharness's copy of an engine is not removed while one of its provider's accounts is
     /// being signed in, out or removed: that operation runs its program.
     #[test]
     fn a_sign_in_holds_the_copy_of_its_engine() {

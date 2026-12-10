@@ -1,16 +1,16 @@
 use crate::workers::{answer, eventually, kinds, setup_with, tool};
+use orcharness_kernel::engine::{EngineStep, ScriptedEngine};
+use orcharness_kernel::harness::{Identity, WorkerSource, WorkerState};
+use orcharness_kernel::permissions::{Answer, Decision, PermissionMode, RequestKind, Scope};
 use serde_json::json;
 use std::path::Path;
-use termorch_kernel::engine::{EngineStep, ScriptedEngine};
-use termorch_kernel::harness::{Identity, WorkerSource, WorkerState};
-use termorch_kernel::permissions::{Answer, Decision, PermissionMode, RequestKind, Scope};
 
 const INSTRUCTIONS: &str = "Describe the mission and ask the implementation agent";
 
 #[test]
 fn a_system_cannot_bind_machine_variables_to_an_mcp_server() {
     let Some(at) = setup_with(|config| {
-        config.flags = termorch_kernel::flags::Flags::load(
+        config.flags = orcharness_kernel::flags::Flags::load(
             &config.data_dir,
             Some("orchestration.systems"),
             &[],
@@ -20,7 +20,7 @@ fn a_system_cannot_bind_machine_variables_to_an_mcp_server() {
         return;
     };
     let package_dir = tempfile::tempdir().unwrap();
-    let package = termorch_kernel_platform::canonicalize(package_dir.path()).unwrap();
+    let package = orcharness_kernel_platform::canonicalize(package_dir.path()).unwrap();
     std::fs::write(
         package.join("system.json"),
         json!({
@@ -64,7 +64,7 @@ fn a_system_cannot_bind_machine_variables_to_an_mcp_server() {
 #[test]
 fn a_trusted_example_drives_a_worker_and_keeps_its_binding_and_ceiling() {
     let Some(at) = setup_with(|config| {
-        config.flags = termorch_kernel::flags::Flags::load(
+        config.flags = orcharness_kernel::flags::Flags::load(
             &config.data_dir,
             Some("orchestration.systems"),
             &[],
@@ -89,7 +89,7 @@ fn a_trusted_example_drives_a_worker_and_keeps_its_binding_and_ceiling() {
         .unwrap();
     assert_eq!(task.mode(), PermissionMode::Ask);
     assert!(!task
-        .project_context(termorch_kernel::harness::RulesFor::Codex)
+        .project_context(orcharness_kernel::harness::RulesFor::Codex)
         .unwrap_or_default()
         .contains(INSTRUCTIONS));
     assert!(task.set_workers(at.workers.clone()));
@@ -168,7 +168,7 @@ fn a_trusted_example_drives_a_worker_and_keeps_its_binding_and_ceiling() {
         answer(&at.harness, "coord-system", "mission").contains("Worker coord-system-w1 started")
     );
     assert!(task
-        .project_context(termorch_kernel::harness::RulesFor::Codex)
+        .project_context(orcharness_kernel::harness::RulesFor::Codex)
         .unwrap()
         .contains(INSTRUCTIONS));
     let created = kinds(&at.harness, "coord-system", "task.created");
@@ -241,7 +241,7 @@ fn a_trusted_example_drives_a_worker_and_keeps_its_binding_and_ceiling() {
     let mut reopened = at.harness.reopen_task("coord-system").unwrap().task;
     at.harness.settle_trust(&mut reopened).unwrap();
     assert!(reopened
-        .project_context(termorch_kernel::harness::RulesFor::Codex)
+        .project_context(orcharness_kernel::harness::RulesFor::Codex)
         .unwrap()
         .contains(INSTRUCTIONS));
     at.harness.revoke_system("example").unwrap();
@@ -262,7 +262,7 @@ fn a_trusted_example_drives_a_worker_and_keeps_its_binding_and_ceiling() {
 
 struct TestAgents;
 
-impl termorch_kernel::harness::AgentSource for TestAgents {
+impl orcharness_kernel::harness::AgentSource for TestAgents {
     fn home_engine(&self) -> &str {
         "scripted"
     }
@@ -273,7 +273,7 @@ impl termorch_kernel::harness::AgentSource for TestAgents {
         _worktree: &Path,
         _notes: &str,
         _rules: Option<&str>,
-    ) -> Result<Box<dyn termorch_kernel::engine::Engine>, String> {
+    ) -> Result<Box<dyn orcharness_kernel::engine::Engine>, String> {
         Ok(Box::new(ScriptedEngine::new(vec![])))
     }
 }
@@ -281,7 +281,7 @@ impl termorch_kernel::harness::AgentSource for TestAgents {
 #[test]
 fn system_trust_is_scoped_to_project_and_declining_keeps_the_engine_unstarted() {
     let Some(at) = setup_with(|config| {
-        config.flags = termorch_kernel::flags::Flags::load(
+        config.flags = orcharness_kernel::flags::Flags::load(
             &config.data_dir,
             Some("orchestration.systems"),
             &[],
@@ -324,7 +324,7 @@ fn system_trust_is_scoped_to_project_and_declining_keeps_the_engine_unstarted() 
             assert_eq!(
                 Path::new(card.input["project"].as_str().unwrap()),
                 // As the harness names it: without the verbatim prefix of Windows.
-                termorch_kernel_platform::canonicalize(project).unwrap()
+                orcharness_kernel_platform::canonicalize(project).unwrap()
             );
             let decision = if accept {
                 Decision::Allow
@@ -343,7 +343,7 @@ fn system_trust_is_scoped_to_project_and_declining_keeps_the_engine_unstarted() 
             assert_eq!(running.join().unwrap().is_ok(), accept);
         });
         assert_eq!(
-            task.project_context(termorch_kernel::harness::RulesFor::Codex)
+            task.project_context(orcharness_kernel::harness::RulesFor::Codex)
                 .unwrap()
                 .contains(INSTRUCTIONS),
             accept

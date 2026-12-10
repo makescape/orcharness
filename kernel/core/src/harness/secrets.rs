@@ -453,8 +453,8 @@ mod tests {
         use crate::harness::{HarnessConfig, NullSink};
         use crate::permissions::{Decision, StaticApprover};
         use crate::taint::TaintSource;
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }

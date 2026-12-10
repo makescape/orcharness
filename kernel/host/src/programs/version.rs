@@ -22,7 +22,7 @@ static VERSIONS: LazyLock<Mutex<HashMap<Key, CachedVersion>>> = LazyLock::new(Mu
 
 /// The file a program is, and what says it changed.
 fn key(program: &Path, acp: bool) -> Option<Key> {
-    let real = termorch_kernel_platform::canonicalize(program).ok()?;
+    let real = orcharness_kernel_platform::canonicalize(program).ok()?;
     let meta = std::fs::metadata(&real).ok()?;
     meta.is_file()
         .then(|| (real, meta.len(), meta.modified().ok(), acp))
@@ -30,14 +30,14 @@ fn key(program: &Path, acp: bool) -> Option<Key> {
 
 pub(crate) fn is_acp(engine: &str) -> bool {
     #[cfg(feature = "agy")]
-    if termorch_kernel_engine_acp::native::agent(engine).is_some() {
+    if orcharness_kernel_engine_acp::native::agent(engine).is_some() {
         return true;
     }
-    termorch_kernel_engine_acp::agent(engine).is_some()
+    orcharness_kernel_engine_acp::agent(engine).is_some()
 }
 
 /// Reads the version with the engine's launch policy; `Ok(None)` when it prints none.
-/// `scratch` is a private folder of termorch's, its home for the call.
+/// `scratch` is a private folder of orcharness's, its home for the call.
 pub(crate) fn read_engine(
     engine: &str,
     program: &Path,
@@ -70,19 +70,19 @@ pub(crate) fn read_engine(
 fn run(program: &Path, scratch: &Path, acp: bool) -> Result<String, String> {
     let home = scratch.join("home");
     std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
-    termorch_kernel_platform::restrict_dir(scratch).map_err(|e| e.to_string())?;
+    orcharness_kernel_platform::restrict_dir(scratch).map_err(|e| e.to_string())?;
     let mut command = Command::new(program);
     command.arg("--version").current_dir(&home);
     if acp {
-        termorch_kernel_engine_acp::apply_inherited_env(&mut command);
+        orcharness_kernel_engine_acp::apply_inherited_env(&mut command);
     } else {
         for (name, _) in std::env::vars_os() {
-            if termorch_kernel_python::is_engine_variable(&name) {
+            if orcharness_kernel_python::is_engine_variable(&name) {
                 command.env_remove(name);
             }
         }
         // A program installed by npm needs `node` from the login shell's PATH.
-        command.env("PATH", termorch_kernel_platform::shell_path::login_path());
+        command.env("PATH", orcharness_kernel_platform::shell_path::login_path());
     }
     for name in [
         "HOME",
@@ -202,7 +202,7 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_program_runs_in_termorch_kernel_s_folders() {
+    fn the_program_runs_in_orcharness_kernel_s_folders() {
         let dir = tempfile::tempdir().unwrap();
         let scratch = dir.path().join("scratch");
         let printing = fake(
@@ -211,12 +211,12 @@ pub(crate) mod tests {
             "echo \"$HOME $TMPDIR $XDG_CONFIG_HOME $XDG_DATA_HOME $(pwd -P)\"",
         );
         let printed = run(&printing, &scratch, false).unwrap();
-        let home = termorch_kernel_platform::canonicalize(scratch.join("home")).unwrap();
+        let home = orcharness_kernel_platform::canonicalize(scratch.join("home")).unwrap();
         let words: Vec<&str> = printed.split_whitespace().collect();
         assert_eq!(words.len(), 5, "{printed}");
         for word in &words[..4] {
             assert_eq!(
-                termorch_kernel_platform::canonicalize(Path::new(word)).unwrap(),
+                orcharness_kernel_platform::canonicalize(Path::new(word)).unwrap(),
                 home,
                 "{printed}"
             );

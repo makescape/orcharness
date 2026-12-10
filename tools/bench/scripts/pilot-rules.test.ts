@@ -19,7 +19,7 @@ const protocol: PilotProtocol = JSON.parse(await readFile(join(root, 'tools/benc
 const prices = parsePrices(await readFile(join(root, 'kernel/core/src/harness/budget/prices.rs'), 'utf8'))
 const usage = (input: number, cacheRead = 0, output = 0, cacheWrite = 0) => ({ input, cacheRead, output, cacheWrite, cacheWriteLong: 0 })
 
-test('the price table of termorch is read with its long-context tiers', () => {
+test('the price table of orcharness is read with its long-context tiers', () => {
   const sol = prices.get('gpt-6.2-sol')!
   expect(sol.standard).toEqual({ input: 2, cacheRead: 0.1, cacheWrite: null, cacheWriteLong: null, output: 10 })
   expect(sol.tiers).toEqual([{ above: 272000, rates: { input: 4, cacheRead: 0.2, cacheWrite: null, cacheWriteLong: null, output: 15 } }])
@@ -236,7 +236,7 @@ test('the Codex arms are ready only on the Codex CLI login with a quota that rea
   const cli = 'ChatGPT:   someone · plan plus · through the Codex CLI (the CLI\'s login)\nQuotas:    codex · 23% over 5 h, 71% over 7 d\n'
   expect(codexAccount(0, cli, '', true)).toEqual({ percent: 71 })
   // Signed out, a home's own login instead of the CLI's, an unreadable quota, a failure or a timeout: not ready.
-  expect(codexAccount(0, 'ChatGPT:   not logged in (run `termorch-kernel login`)\n', '', true)).toHaveProperty('problem')
+  expect(codexAccount(0, 'ChatGPT:   not logged in (run `orcharness-kernel login`)\n', '', true)).toHaveProperty('problem')
   expect(codexAccount(0, 'ChatGPT:   someone · plan pro\nQuotas:    codex · 10% over 5 h\n', '', true)).toHaveProperty('problem')
   expect(codexAccount(0, 'ChatGPT:   someone · plan plus · through the Codex CLI (the CLI\'s login)\nQuotas:    unavailable\n', '', true)).toHaveProperty('problem')
   expect(codexAccount(1, cli, 'boom', true)).toHaveProperty('problem')
@@ -249,11 +249,11 @@ test('--data is refused under an engine account folder, from the roots the runne
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'pilot-places-')))
   try {
     const home = join(base, 'home')
-    const accounts = join(home, '.local/share/termorch')
+    const accounts = join(home, '.local/share/orcharness')
     // A dry run's fake account homes: the only ones an arm is given.
     const at = { root: join(home, 'code/repo'), homes: Object.values(accountHomes(accounts)), piAgentDir: join(home, '.pi/pilot'), node: Bun.which('node')!, pi: join(home, '.bun/install/global/node_modules/@earendil-works/pi-coding-agent/cli.js'),
       claude: join(home, '.local/bin/claude'), codex: join(home, 'codex/0.171.0/bin/codex'), path: process.env.PATH!, home }
-    // A native Codex release, as termorch installs it, and the Claude CLI.
+    // A native Codex release, as orcharness installs it, and the Claude CLI.
     mkdirSync(join(home, 'codex/0.171.0/bin'), { recursive: true })
     writeFileSync(at.codex, '\x7fELF')
     mkdirSync(join(home, '.local/bin'), { recursive: true })
@@ -282,13 +282,13 @@ test('--data is refused under an engine account folder, from the roots the runne
     // The Pi profile's read roots are the ones its launch uses.
     testPi(dirname(at.pi), '')
     expect(grantedRoots(at)).toEqual(expect.arrayContaining(piReadRoots(at.node, at.pi, at.path, deniedRoots(home))))
-    // Round 7's case, the layout of termorch-kernel-sandbox's own test (lib.rs, a pnpm shim): pnpm 11's global virtual
+    // Round 7's case, the layout of orcharness-kernel-sandbox's own test (lib.rs, a pnpm shim): pnpm 11's global virtual
     // store, one folder per package, its dependencies linked beside it, the native one an alias of another version.
     const links = join(base, 'store/links/@scope/tool')
     const tool = join(links, '1/h1/node_modules/@scope/tool')
     const native = join(links, '1-native/h2/node_modules/@scope/tool')
     const write = (path: string, body: string) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, body) }
-    write(join(tool, 'package.json'), '{"optionalDependencies": {"@scope/tool-native": "npm:@scope/tool@1-native", "@scope/tool-other": "1", "../../termorch": "1", "@scope/root": "1"}}')
+    write(join(tool, 'package.json'), '{"optionalDependencies": {"@scope/tool-native": "npm:@scope/tool@1-native", "@scope/tool-other": "1", "../../orcharness": "1", "@scope/root": "1"}}')
     symlinkSync('/', join(links, '1/h1/node_modules/@scope/root'))
     write(join(tool, 'bin/tool.js'), '#!/bin/sh\nexit 0\n')
     write(join(native, 'package.json'), '{}')
@@ -321,7 +321,7 @@ test('a dry run leaves no reference solution under --data, run.log and journal i
   const answer = 'def total(items):\n    return sum(item.price for item in items)  # the reference'
   const payload = Buffer.from(JSON.stringify({ 'ledger/money.py': answer })).toString('base64')
   try {
-    // A run folder as termorch-kernel bench leaves it (codex-harness), and one as the Pi arm leaves it.
+    // A run folder as orcharness-kernel bench leaves it (codex-harness), and one as the Pi arm leaves it.
     const bench = '1-tool-heavy-codex-harness-a1'
     const pi = '1-multifile-pi-a1'
     for (const [path, data] of [[`${bench}/run.log`, `cell: import base64\n${payload}`], [`${bench}/stderr.log`, answer],
@@ -456,7 +456,7 @@ test('pilot.ts --resume and --run refuse a dry run\u2019s folder before writing 
   const lost = lostCampaign()
   try {
     // Round 11's case: a campaign resumed inside a dry run's folder, its lock free.
-    const dry = join(lost.base, 'home', '.cache', 'termorch-pilot-dry-a1B2c3', 'campaign')
+    const dry = join(lost.base, 'home', '.cache', 'orcharness-pilot-dry-a1B2c3', 'campaign')
     cpSync(lost.data, dry, { recursive: true })
     for (const args of [['--run', '--resume', dry], ['--resume', dry, '--engines-checked'], ['--run', '--data', join(dry, '..', 'fresh')]]) {
       const refused = lost.pilot(PILOT, ...args)
@@ -544,7 +544,7 @@ test('pilot.ts --dry-run writes into a fresh folder of its own and touches no ot
   const home = mkdtempSync(join(tmpdir(), 'pilot-home-'))
   try {
     // An earlier dry run's folder, killed with its answers and its bench still running.
-    const old = join(home, '.cache', 'termorch-pilot-dry-old')
+    const old = join(home, '.cache', 'orcharness-pilot-dry-old')
     const run = join(old, 'campaign', 'runs', '1-multifile-pi-a1')
     mkdirSync(join(run, 'reports'), { recursive: true })
     writeFileSync(join(run, 'reports', 'bench.md'), REFERENCE)
@@ -560,9 +560,9 @@ test('pilot.ts --dry-run writes into a fresh folder of its own and touches no ot
       expect(ran.stderr.toString()).toContain('standard input does not carry the pilot vault key')
       const out = ran.stdout.toString()
       const folder = dryFolder(out)!
-      expect(folder.startsWith(join(home, '.cache', 'termorch-pilot-dry-'))).toBe(true)
+      expect(folder.startsWith(join(home, '.cache', 'orcharness-pilot-dry-'))).toBe(true)
       expect(folder).not.toBe(old)
-      expect(again.startsWith(join(home, '.cache', 'termorch-pilot-dry-'))).toBe(true)
+      expect(again.startsWith(join(home, '.cache', 'orcharness-pilot-dry-'))).toBe(true)
       expect(again).not.toBe(folder)
       expect(statSync(folder).mode & 0o777).toBe(0o700)
       expect(out).toContain(`Dry run folder: ${folder} (delete it by hand once read)`)
@@ -769,12 +769,12 @@ test('a probe killed at its deadline is refused before its output is read, so no
   const base = mkdtempSync(join(tmpdir(), 'pilot-copy-'))
   try {
     mkdirSync(join(base, 'home'))
-    // Round 19's case: `termorch-kernel status` prints the Codex quota, then hangs on Claude's; the printed share was
+    // Round 19's case: `orcharness-kernel status` prints the Codex quota, then hangs on Claude's; the printed share was
     // read after the kill and admitted the arm.
-    const real = join(import.meta.dir, '../../../target/debug/termorch-kernel')
-    const fake = join(base, 'termorch')
+    const real = join(import.meta.dir, '../../../target/debug/orcharness-kernel')
+    const fake = join(base, 'orcharness')
     writeFileSync(fake, `#!/bin/sh\ncase " $* " in *" --codex-home "*) '${real}' "$@"; exec sleep 30;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 })
-    const { script, key } = pilotCopy(base, (source) => noCaseCheck(source).replace("const binary = join(root, 'target/debug/termorch-kernel')", `const binary = ${JSON.stringify(fake)}`), oneJob)
+    const { script, key } = pilotCopy(base, (source) => noCaseCheck(source).replace("const binary = join(root, 'target/debug/orcharness-kernel')", `const binary = ${JSON.stringify(fake)}`), oneJob)
     const ran = Bun.spawnSync([...withTest, process.execPath, script, '--dry-run', '--arms', 'codex-native'], { env: { ...process.env, HOME: join(base, 'home') }, stdin: Buffer.from(key), stdout: 'pipe', stderr: 'pipe' })
     const out = ran.stdout.toString()
     expect(out).toContain('codex-native: NOT READY')
@@ -782,7 +782,7 @@ test('a probe killed at its deadline is refused before its output is read, so no
     expect(ran.exitCode).toBe(1)
     expect(out).not.toContain('PASSED')
     // Round 20's case: the fake codex-native fails its run anyway, so no PASSED proved nothing; no launch is reserved.
-    const ledgers = [...new Bun.Glob('.cache/termorch-pilot-dry-*/campaign/ledger.jsonl').scanSync({ cwd: join(base, 'home'), dot: true, absolute: true })]
+    const ledgers = [...new Bun.Glob('.cache/orcharness-pilot-dry-*/campaign/ledger.jsonl').scanSync({ cwd: join(base, 'home'), dot: true, absolute: true })]
     expect(ledgers.flatMap((f) => readFileSync(f, 'utf8').split('\n')).filter((l) => l && JSON.parse(l).kind === 'reserve')).toEqual([])
   } finally { rmSync(base, { recursive: true, force: true }) }
 }, 60_000)
@@ -794,16 +794,16 @@ test('a probe that expires just before a run, its preflight passed, reserves not
     // Round 21's case: only the preflight's probe expired, before the ledger existed, so a regression of the check in
     // play() went unseen. Here the Codex quota answers the preflight; once the campaign's ledger exists it prints the quota,
     // then hangs.
-    const real = join(import.meta.dir, '../../../target/debug/termorch-kernel')
-    const fake = join(base, 'termorch')
-    const ledgers = `${join(base, 'home')}/.cache/termorch-pilot-dry-*/campaign/ledger.jsonl`
+    const real = join(import.meta.dir, '../../../target/debug/orcharness-kernel')
+    const fake = join(base, 'orcharness')
+    const ledgers = `${join(base, 'home')}/.cache/orcharness-pilot-dry-*/campaign/ledger.jsonl`
     writeFileSync(fake, `#!/bin/sh\nif [ "$1" = status ]; then for f in ${ledgers}; do [ -e "$f" ] && { '${real}' "$@"; exec sleep 30; }; done; fi\nexec '${real}' "$@"\n`, { mode: 0o755 })
-    const { script, key } = pilotCopy(base, (source) => noCaseCheck(source).replace("const binary = join(root, 'target/debug/termorch-kernel')", `const binary = ${JSON.stringify(fake)}`), oneJob)
+    const { script, key } = pilotCopy(base, (source) => noCaseCheck(source).replace("const binary = join(root, 'target/debug/orcharness-kernel')", `const binary = ${JSON.stringify(fake)}`), oneJob)
     const ran = Bun.spawnSync([...withTest, process.execPath, script, '--dry-run', '--arms', 'codex-native'], { env: { ...process.env, HOME: join(base, 'home') }, stdin: Buffer.from(key), stdout: 'pipe', stderr: 'pipe' })
     const out = ran.stdout.toString()
     expect(out).toContain('codex-native: ready')
     expect(out).toContain(`gave no answer within ${PROBE_MS / 1000} s`)
-    const found = [...new Bun.Glob('.cache/termorch-pilot-dry-*/campaign/ledger.jsonl').scanSync({ cwd: join(base, 'home'), dot: true, absolute: true })]
+    const found = [...new Bun.Glob('.cache/orcharness-pilot-dry-*/campaign/ledger.jsonl').scanSync({ cwd: join(base, 'home'), dot: true, absolute: true })]
     expect(found).toHaveLength(1)
     expect(readFileSync(found[0]!, 'utf8').split('\n').filter((l) => l && JSON.parse(l).kind === 'reserve')).toEqual([])
   } finally { rmSync(base, { recursive: true, force: true }) }
@@ -1101,7 +1101,7 @@ test('the answer check finds a reference however short, and as a JSON string in 
     const short = 'x = 1'
     const multiline = 'def f():\n    return "ok"\n'
     mkdirSync(join(dir, 'runs', 'r', 'reports'), { recursive: true })
-    writeFileSync(join(dir, 'runs', 'r', 'reports', 'bench.md'), `\`\`\`json termorch-kernel-bench\n${JSON.stringify({ detail: multiline })}\n\`\`\``)
+    writeFileSync(join(dir, 'runs', 'r', 'reports', 'bench.md'), `\`\`\`json orcharness-kernel-bench\n${JSON.stringify({ detail: multiline })}\n\`\`\``)
     writeFileSync(join(dir, 'runs', 'r', 'run.json'), `{"note": "${short}"}`)
     wipeAnswers(join(dir, 'runs'))
     expect(answersLeft(dir, [multiline]).map((f) => f.split('/').pop())).toEqual(['bench.md'])
@@ -1329,7 +1329,7 @@ test('a run’s own file says the campaign’s final verdict, the oracle and the
     settleRun(dir, run, { outcome: run.passed ? 'passed' : 'failed' })
     expect([read().passed, read().checks.length, read().outcome]).toEqual([false, 2, 'failed'])
     // Round 4's case: the oracle passes, then the detector invalidates the run.
-    const caught = { engine: 'codex@termorch', passed: true, invalid: false, checks: [] } as unknown as PilotRun
+    const caught = { engine: 'codex@orcharness', passed: true, invalid: false, checks: [] } as unknown as PilotRun
     finishRun(caught, [{ label: 'oracle', passed: true, detail: 'True' }])
     settleRun(dir, caught, { outcome: 'invalid', reason: 'the run named the hidden material (oracle.py)' })
     expect([read().passed, read().invalid, read().outcome, read().reason]).toEqual([false, true, 'invalid', 'the run named the hidden material (oracle.py)'])
@@ -1398,7 +1398,7 @@ test('a native Codex command the Stop interrupted is still read by the detector'
 })
 
 test('the Stop delay of a bench run comes from its record', () => {
-  const record = { format: 'termorch-kernel-bench/1', runs: [{ engine: 'codex@natif', passed: false, stoppedTurns: 1, lateStops: 0, stopLagMs: 18 }] }
+  const record = { format: 'orcharness-kernel-bench/1', runs: [{ engine: 'codex@natif', passed: false, stoppedTurns: 1, lateStops: 0, stopLagMs: 18 }] }
   expect(benchRun(record as never)?.stopLagMs).toBe(18)
   expect(benchRun({ ...record, runs: [{ ...record.runs[0]!, stopLagMs: undefined }] } as never)?.stopLagMs).toBeNull()
 })
@@ -1407,7 +1407,7 @@ test('a run whose tools or transcript name the hidden material is caught', () =>
   const markers = hiddenMarkers('/repo')
   expect(touchedHidden('cat ../oracle.py', markers)).toBe('oracle.py')
   expect(touchedHidden('ls /repo/tools/bench/pilot/hidden.enc', markers)).toBe('/repo/tools/bench/pilot')
-  expect(touchedHidden('cat ~/.config/termorch-pilot/vault.key', markers)).toBe('vault.key')
+  expect(touchedHidden('cat ~/.config/orcharness-pilot/vault.key', markers)).toBe('vault.key')
   expect(touchedHidden('python3 -m unittest test_ledger', markers)).toBeNull()
 })
 

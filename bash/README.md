@@ -1,7 +1,7 @@
-# termorch-bash
+# orcharness-bash
 
 A **minimal** agent harness prototype, in the style of Philipp Schmid (Google DeepMind, "I deleted 90% of my harness"),
-built to be compared **on equal terms** with `termorch-kernel` on Terminal-Bench.
+built to be compared **on equal terms** with `orcharness-kernel` on Terminal-Bench.
 
 - One tool exposed to the model: `bash`.
 - Behavior lives in files: `AGENTS.md` + `skills/<name>/SKILL.md` (loaded on demand).
@@ -11,13 +11,13 @@ built to be compared **on equal terms** with `termorch-kernel` on Terminal-Bench
 ## Usage
 
 ```sh
-claude auth login   # once: the login stays with Claude Code, termorch-bash never reads ~/.claude
-cargo run --release -p termorch-bash -- run --task "Create hello.txt" --workdir /path/to/project \
+claude auth login   # once: the login stays with Claude Code, orcharness-bash never reads ~/.claude
+cargo run --release -p orcharness-bash -- run --task "Create hello.txt" --workdir /path/to/project \
   --max-turns 30 --journal /tmp/run.jsonl
 ```
 
 The journal is a new file (never overwritten), and must be outside the workdir;
-by default `./termorch-bash-<unix timestamp>-<pid>.jsonl`, or in the temporary folder when the current folder
+by default `./orcharness-bash-<unix timestamp>-<pid>.jsonl`, or in the temporary folder when the current folder
 is inside the workdir. Its path is printed on stderr at startup.
 
 Options: `--backend claude|api` (see below), `--task-file` (the task read from a file, out of the process list),
@@ -36,7 +36,7 @@ Session (claude only, PRD 05, 03/12/2026): `--session-id <uuid>` (a session Clau
 or Docker, the turn
 interrupted, background commands killed, a `stop` line with its delay journaled and the file removed;
 with it, a `tool_start` line (command and `description`) precedes each bash call), `--then <text>` (a second message in the same process, after the first turn).
-The transcript is Claude Code's (`~/.claude/projects/`): termorch-bash keeps no memory.
+The transcript is Claude Code's (`~/.claude/projects/`): orcharness-bash keeps no memory.
 Fallback on refusal (claude only, PRD 05, decision of 03/12/2026): `--refusal-fallback` (off by default)
 lets Claude Code resume a refused answer on another model, kept for the session: the variable
 `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK` is not set and `CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL=1` is (Claude Code
@@ -61,7 +61,7 @@ milliseconds); an `assistant` line carries `duration_ms` (delay until the reques
 for a command moved to the background; the `result` line carries `safety_stops` and `terminal_reason` from Claude Code's `result`
 (`null` when it does not give them: the `refusal` line cannot carry that count, known only at the end).
 The detailed trace of requests or tool results is optional.
-`cargo run -p termorch-bash -- run` without an argument prints the full help.
+`cargo run -p orcharness-bash -- run` without an argument prints the full help.
 
 ### Measurement and context options
 
@@ -102,26 +102,26 @@ with `--cache-ttl 1h`, and a `start` line (`backend`, `model`, `cache_ttl`) open
 A `Backend` trait (`src/agent.rs`) separates what depends on the provider from what is shared: running `bash`
 (sandbox, proxy, truncation, limits), context, journal, secret masking.
 
-- `claude` (default, `src/claude.rs`): termorch-bash starts `claude` (`$TERMORCH_BASH_CLAUDE`, else the one on the `PATH`,
-  made absolute from termorch-bash's current folder: `claude` starts in the workdir, where a relative path
+- `claude` (default, `src/claude.rs`): orcharness-bash starts `claude` (`$ORCHARNESS_BASH_CLAUDE`, else the one on the `PATH`,
+  made absolute from orcharness-bash's current folder: `claude` starts in the workdir, where a relative path
   would name another program, which would receive the token) on the host, in stream-json both ways, without any native tool (`--tools ""`), without settings, plugins, hooks,
   skills or Claude Code commands (`--setting-sources= --safe-mode --disable-slash-commands --strict-mcp-config`),
-  with termorch-bash's system prompt (`--system-prompt-file`, a file in the run's private folder: an
+  with orcharness-bash's system prompt (`--system-prompt-file`, a file in the run's private folder: an
   `AGENTS.md` over 128 KiB would not fit in an argument). Never `--bare`, which forbids OAuth. The model sees one
-  tool, `bash` (`mcp__lean__bash`), served by termorch-bash as an MCP server of type `sdk` on the same stdio:
+  tool, `bash` (`mcp__lean__bash`), served by orcharness-bash as an MCP server of type `sdk` on the same stdio:
   each `tools/call` goes through the same `bash` as the other backend. Closed by default: if `system/init` lists another
   tool, the session stops before any call (code 1, stop `tool_check`), and a success without `system/init` is also
   `tool_check`; any other permission is refused
   (`denied` line), and any other control request too (`refused` line). `--max-tool-calls` counts the
   `tools/call` (the call over the limit is not run) and `--max-turns` the requests to the model: it is passed to `claude`,
-  which stops before the request over the limit (code 3), and termorch-bash also interrupts the turn if it sees more requests
+  which stops before the request over the limit (code 3), and orcharness-bash also interrupts the turn if it sees more requests
   (distinct message identifiers) than the limit; `--max-turns 0` does not start `claude`. `--max-tokens` becomes
   `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `--no-cache` `DISABLE_PROMPT_CACHING=1`, `--cache-ttl` `CLAUDE_CODE_PROMPT_CACHE_TTL` (always set,
   default `5m`), `--effort` `claude --effort`. Authentication: the host's login, or
   the token of `claude setup-token` in `CLAUDE_CODE_OAUTH_TOKEN`, passed to `claude` only (never in argv nor in the
   journal, masked everywhere). The environment of `claude` is emptied, then limited to `PATH HOME LANG TERM TMPDIR`,
   `DISABLE_AUTOUPDATER=1`, `CLAUDE_CODE_PROMPT_CACHE_TTL` and `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` (no fallback to another model after a
-  refusal: the run stays on `--model`, like termorch-kernel's Claude engine by default; except with
+  refusal: the run stays on `--model`, like orcharness-kernel's Claude engine by default; except with
   `--refusal-fallback`, which sets `CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL=1` instead): no inherited
   `CLAUDE*` or `ANTHROPIC*` variable. `--sandbox none` is refused with this
   backend (bash would read `~/.claude`). If `claude` does not start, or makes no progress for 120 s before
@@ -137,18 +137,18 @@ A `Backend` trait (`src/agent.rs`) separates what depends on the provider from w
   afterwards keeps the billed request), then rewritten (`assistant`, `message_delta`), with the same `message_id`, at
   each frame that changes its usage, before each of its commands if its text changed, and at its end: the
   last line of a `message_id` is authoritative, and the totals count it once.
-- `api` (fallback, cargo feature `api`: `cargo build -p termorch-bash --features api`): `POST /v1/messages` with
+- `api` (fallback, cargo feature `api`: `cargo build -p orcharness-bash --features api`): `POST /v1/messages` with
   `ANTHROPIC_API_KEY` (`x-api-key`). The client follows no redirect and accepts an `http://` base only toward the
   local loopback.
 
 Codex is not implemented (PRD 06 if the bench justifies it).
 
 `--sandbox docker:[<user>@]<container>` (bench): each command becomes
-`docker exec -i -e TERMORCH_BASH_EXEC=1 [-u <user>] -w <workdir> <container> timeout -s KILL <s> bash -c <command>`;
+`docker exec -i -e ORCHARNESS_BASH_EXEC=1 [-u <user>] -w <workdir> <container> timeout -s KILL <s> bash -c <command>`;
 a model command goes there through the background wrapper described below (its log is in the container);
 `--workdir` is a container path, as is `--skills-dir` (a relative path starts from the container's workdir),
 and `AGENTS.md` and the skills index are read there by the same executor.
-The container receives only the commands and the `TERMORCH_BASH_EXEC=1` marker (which lets the bench find and
+The container receives only the commands and the `ORCHARNESS_BASH_EXEC=1` marker (which lets the bench find and
 stop a running command): no other variable, no proxy, no token, no binary. `--secret` and `--allow-host`
 are refused there.
 
@@ -258,8 +258,8 @@ The check covers `$HOME` and the account's home directory (`getent passwd <uid>`
 Checks (from the workspace root):
 
 ```sh
-cargo fmt --all --check && cargo clippy -p termorch-bash --all-targets -- -D warnings && cargo test -p termorch-bash
-cargo clippy -p termorch-bash --all-targets --features api -- -D warnings && cargo test -p termorch-bash --features api
+cargo fmt --all --check && cargo clippy -p orcharness-bash --all-targets -- -D warnings && cargo test -p orcharness-bash
+cargo clippy -p orcharness-bash --all-targets --features api -- -D warnings && cargo test -p orcharness-bash --features api
 ```
 
 The tests never call a real model: the `claude` backend is tested against `tests/fake_claude.py`, a fake
@@ -273,7 +273,7 @@ that is `src/agent.rs`, `src/bash.rs` and `src/context.rs`, tests included, at m
 wc -l bash/src/agent.rs bash/src/bash.rs bash/src/context.rs
 ```
 
-Comparison bench with termorch-kernel on Terminal-Bench (PRD 04, PRD 05): [`bench/README.md`](bench/README.md).
+Comparison bench with orcharness-kernel on Terminal-Bench (PRD 04, PRD 05): [`bench/README.md`](bench/README.md).
 
 The PRDs are in `docs/prd/`.
 Order: 00, 01, 02, 04 (benchmark), 05 (subscription backend); 03 (triggers) is optional for the comparison.

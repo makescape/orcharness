@@ -1,9 +1,9 @@
 //! Tokens of a turn and of a session, in the shape the bench reads, and for the
 //! budget of the task ([`TokenUsage`]).
+use orcharness_kernel_core::usage::{self, TokenUsage, FAST_SUFFIX};
 use serde_json::{json, Value};
-use termorch_kernel_core::usage::{self, TokenUsage, FAST_SUFFIX};
 
-/// An Anthropic `usage` object as termorch counts it. Cache writes whose duration it
+/// An Anthropic `usage` object as orcharness counts it. Cache writes whose duration it
 /// does not split are counted at the one hour price, the dearer one.
 fn split(usage: &Value, model: Option<&str>) -> TokenUsage {
     let field = |key: &str| usage[key].as_u64().unwrap_or(0);

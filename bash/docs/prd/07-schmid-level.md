@@ -21,7 +21,7 @@ text: `.work/video-schmid-harness.md` (local, not versioned).
 - He tracks the commands chained per bash call (2.2 to 3.7 for Gemini 4 Carbon, 1.3 to 1.8 for Gemini 3.5
   Flash, slide 19) and the tokens per successful task (slide 22). His prefix at turn 0 is 574 tokens (slide 13).
 
-State of termorch-bash at commit 7f7dac7:
+State of orcharness-bash at commit 7f7dac7:
 - Tool schema: `command` and `timeout` only (`src/agent.rs:179-193`); default 120 s, maximum 600 s
   (`src/main.rs:229-230`).
 - At the delay, the process group is killed (`src/bash.rs:144`, `src/sandbox.rs:518`) and the model reads
@@ -161,13 +161,13 @@ Acceptance scenarios:
 - `async_after` is in seconds, to keep the unit of `timeout` and `--max-timeout`.
 - The background log is written in the sandbox, which holds no secret (`src/proxy.rs:1-7`): it is
   not masked by the `Redactor`; what comes back from it to the model through a bash call is, like any output.
-- The image limits follow termorch-kernel's (`docs/agents/images.md`, termorch-kernel repository);
+- The image limits follow orcharness-kernel's (`docs/agents/images.md`, orcharness-kernel repository);
   whether they hold on the `claude` backend will be seen at the first real run.
 
 ## Out of scope
 - Sub-agents by self-call (Schmid, slide 12): it would need the binary and a Claude login in the sandbox, which
   the secrets rule forbids (AGENTS.md).
-- Typed code mode and MCP (slide 23): termorch-kernel's ground, not this prototype's.
+- Typed code mode and MCP (slide 23): orcharness-kernel's ground, not this prototype's.
 - 400 lines of head and tail instead of 16,000 bytes: measured median under 3.2 kB (PRD 06).
 
 ## Decisions (10/12/2026)

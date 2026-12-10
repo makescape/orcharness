@@ -2,9 +2,9 @@
 use super::super::{Harness, HarnessError, Task};
 use super::VerificationCheck;
 use crate::engine::EngineError;
+use orcharness_kernel_store::journal::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use termorch_kernel_store::journal::Event;
 
 /// When the reviewer runs. `OnFailure` by default: a review on every candidate cost more
 /// than the native path for the same measured success (`docs/agents/task-runtime.md`).

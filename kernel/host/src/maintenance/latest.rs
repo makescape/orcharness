@@ -97,7 +97,7 @@ pub(crate) fn semver(text: &str) -> Option<(u64, u64, u64)> {
         })
 }
 
-pub use termorch_rpc::programs::Advisory;
+pub use orcharness_rpc::programs::Advisory;
 
 pub(crate) fn advisory(installed: Option<&str>, latest: Option<&str>) -> Advisory {
     match (installed.and_then(semver), latest.and_then(semver)) {
@@ -181,7 +181,7 @@ fn claude_managed_dir(os: Os) -> PathBuf {
 pub(crate) fn machine_claude_channel() -> &'static str {
     let config = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
-        .or_else(|| termorch_kernel_platform::home_dir().map(|home| home.join(".claude")));
+        .or_else(|| orcharness_kernel_platform::home_dir().map(|home| home.join(".claude")));
     let Some(config) = config else {
         return "latest";
     };
@@ -191,8 +191,8 @@ pub(crate) fn machine_claude_channel() -> &'static str {
     ))
 }
 
-/// Where the last version of the install of `owner` is read, in order. termorch's own
-/// copy follows termorch's version, and an absent program has none.
+/// Where the last version of the install of `owner` is read, in order. orcharness's own
+/// copy follows orcharness's version, and an absent program has none.
 pub(crate) fn sources(
     owner: &Owner,
     product: &Product,
@@ -228,13 +228,13 @@ pub(crate) fn sources(
             cask: *cask,
         }],
         Owner::Manual { .. } => default(),
-        Owner::Termorch { .. } | Owner::Missing => Vec::new(),
+        Owner::Orcharness { .. } | Owner::Missing => Vec::new(),
     }
 }
 
 fn get(url: &str) -> Option<String> {
     let response = reqwest::blocking::Client::builder()
-        .user_agent("termorch-desktop")
+        .user_agent("orcharness-desktop")
         .connect_timeout(LATEST_TIMEOUT)
         .timeout(LATEST_TIMEOUT)
         .build()

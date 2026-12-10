@@ -1,19 +1,19 @@
 //! Skills (DEV-ESC-63): the user's, and the project's once trusted, listed the same
-//! way for every engine, loaded in the kernel by `termorch.skill`, their folders readable
+//! way for every engine, loaded in the kernel by `orcharness.skill`, their folders readable
 //! by the kernel and never writable.
 use crate::support::{git, python, repo, tempdir, Collect, Scripted};
+use orcharness_kernel::engine::{Engine, EngineStep, ScriptedEngine};
+use orcharness_kernel::permissions::{Confinement, Decision, PermissionMode};
+use orcharness_kernel::{Harness, HarnessConfig, Task};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use termorch_kernel::engine::{Engine, EngineStep, ScriptedEngine};
-use termorch_kernel::permissions::{Confinement, Decision, PermissionMode};
-use termorch_kernel::{Harness, HarnessConfig, Task};
 
 /// Sub-agents of both engines: what each got with its instructions.
 #[derive(Default)]
 struct Agents(Mutex<Vec<(String, Option<String>)>>);
 
-impl termorch_kernel::harness::AgentSource for Agents {
+impl orcharness_kernel::harness::AgentSource for Agents {
     fn connect(
         &self,
         engine: &str,
@@ -63,7 +63,7 @@ fn setup(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     );
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "skills"]);
-    let user = dir.join("config/termorch/skills");
+    let user = dir.join("config/orcharness/skills");
     write(&user, "notes/SKILL.md", &skill_md("notes", "Takes notes."));
     write(
         &user,
@@ -117,7 +117,7 @@ def attempt(action):
 def run(path):
     done = subprocess.run([sys.executable, path], capture_output=True, text=True)
     return done.stdout.strip() or done.stderr.strip()
-review, notes = termorch.skill("review"), termorch.skill("notes")
+review, notes = orcharness.skill("review"), orcharness.skill("notes")
 out = {
     "review files": review.files,
     "review read": "Run scripts/hello.py." in review.content,
@@ -133,7 +133,7 @@ if os.name != "nt":
     out["review new"] = attempt(lambda: open(".claude/skills/review/new.txt", "w").write("x"))
     out["new skill"] = attempt(lambda: os.makedirs(".agents/skills/planted"))
 try:
-    termorch.write_file(".claude/skills/review/SKILL.md", "changed")
+    orcharness.write_file(".claude/skills/review/SKILL.md", "changed")
     out["host write"] = "written"
 except Exception as error:
     out["host write"] = str(error)
@@ -163,10 +163,10 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
             .collect()
     };
     assert_eq!(names(&task), ["notes"]);
-    let refused = printed(&harness, &mut task, "termorch.skill('review')");
+    let refused = printed(&harness, &mut task, "orcharness.skill('review')");
     assert!(refused.contains("no skill named `review`"), "{refused}");
     assert!(!task
-        .project_context(termorch_kernel::harness::RulesFor::Codex)
+        .project_context(orcharness_kernel::harness::RulesFor::Codex)
         .unwrap()
         .contains("review"));
 
@@ -187,7 +187,7 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
         .unwrap()
         .contains("description is missing"));
     let context = task
-        .project_context(termorch_kernel::harness::RulesFor::Codex)
+        .project_context(orcharness_kernel::harness::RulesFor::Codex)
         .unwrap();
     assert!(context
         .contains("<skill name=\"review\" path=\".claude/skills/review\">Reviews a diff.</skill>"));
@@ -210,9 +210,9 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
     let mut heard = agents.0.lock().unwrap().clone();
     heard.sort();
     // Only the kernel differs: theirs is read-only (DEV-ESC-101), and has neither background
-    // commands nor web access, so no paragraph about `termorch.run` (`kernel.jobs`) or about
-    // `termorch.fetch` and `termorch.web_search` (`web.access`), nor about the git
-    // commands a writable kernel would expect to work, nor about `termorch.report`, which
+    // commands nor web access, so no paragraph about `orcharness.run` (`kernel.jobs`) or about
+    // `orcharness.fetch` and `orcharness.web_search` (`web.access`), nor about the git
+    // commands a writable kernel would expect to work, nor about `orcharness.report`, which
     // a sub-agent puts in its report instead.
     let jobs = context
         .split("\n\n")
@@ -242,13 +242,13 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
     };
     let web = shown
         .split("\n\n")
-        .find(|paragraph| paragraph.contains("`termorch.web_search("))
+        .find(|paragraph| paragraph.contains("`orcharness.web_search("))
         .expect("the task's own kernel has web access")
         .to_owned();
     let shown = shown.replacen(&format!("{web}\n\n"), "", 1);
     let report = shown
         .split("\n\n")
-        .find(|paragraph| paragraph.contains("`termorch.report(kind, detail)`"))
+        .find(|paragraph| paragraph.contains("`orcharness.report(kind, detail)`"))
         .expect("the task's own kernel may report a problem")
         .to_owned();
     let shown = shown.replacen(&format!("{report}\n\n"), "", 1);
@@ -330,12 +330,16 @@ fn without_trust_no_skill_of_the_project_is_listed_nor_loaded() {
         .collect();
     assert_eq!(names, ["notes"]);
     assert!(!task
-        .project_context(termorch_kernel::harness::RulesFor::Codex)
+        .project_context(orcharness_kernel::harness::RulesFor::Codex)
         .unwrap()
         .contains("review"));
-    let out = printed(&harness, &mut task, "print(termorch.skill('review'))");
+    let out = printed(&harness, &mut task, "print(orcharness.skill('review'))");
     assert!(out.contains("no skill named `review`"), "{out}");
-    let out = printed(&harness, &mut task, "print(termorch.skill('notes').files)");
+    let out = printed(
+        &harness,
+        &mut task,
+        "print(orcharness.skill('notes').files)",
+    );
     assert!(out.contains("['SKILL.md', 'scripts/hello.py']"), "{out}");
     harness.close_task(task).unwrap();
 
@@ -363,14 +367,14 @@ fn without_trust_no_skill_of_the_project_is_listed_nor_loaded() {
         fn start_turn(
             &mut self,
             consigne: &str,
-        ) -> Result<(), termorch_kernel::engine::EngineError> {
+        ) -> Result<(), orcharness_kernel::engine::EngineError> {
             self.0.push(consigne.to_owned());
             Ok(())
         }
         fn next(
             &mut self,
-            _: Option<termorch_kernel::engine::ToolResult>,
-        ) -> Result<EngineStep, termorch_kernel::engine::EngineError> {
+            _: Option<orcharness_kernel::engine::ToolResult>,
+        ) -> Result<EngineStep, orcharness_kernel::engine::EngineError> {
             Ok(EngineStep::Done)
         }
     }
@@ -396,15 +400,15 @@ impl Engine for Heard {
         "heard"
     }
 
-    fn start_turn(&mut self, consigne: &str) -> Result<(), termorch_kernel::engine::EngineError> {
+    fn start_turn(&mut self, consigne: &str) -> Result<(), orcharness_kernel::engine::EngineError> {
         self.1.push(consigne.to_owned());
         self.0.start_turn(consigne)
     }
 
     fn next(
         &mut self,
-        last: Option<termorch_kernel::engine::ToolResult>,
-    ) -> Result<EngineStep, termorch_kernel::engine::EngineError> {
+        last: Option<orcharness_kernel::engine::ToolResult>,
+    ) -> Result<EngineStep, orcharness_kernel::engine::EngineError> {
         self.0.next(last)
     }
 }
@@ -435,7 +439,7 @@ fn a_skill_command_reaches_the_engine_with_the_skill_md() {
 /// Sub-agents whose engine runs one cell, whatever it is asked.
 struct Cells(String);
 
-impl termorch_kernel::harness::AgentSource for Cells {
+impl orcharness_kernel::harness::AgentSource for Cells {
     fn connect(
         &self,
         _engine: &str,
@@ -455,7 +459,7 @@ impl termorch_kernel::harness::AgentSource for Cells {
 /// kernel and loads them, and can neither read nor load Claude's.
 #[test]
 fn a_cross_engine_sub_agent_reads_its_own_engine_s_skills_only() {
-    if python().is_none() || termorch_kernel::sandbox::backend().is_none() {
+    if python().is_none() || orcharness_kernel::sandbox::backend().is_none() {
         return;
     }
     let dir = tempdir();
@@ -471,14 +475,14 @@ fn a_cross_engine_sub_agent_reads_its_own_engine_s_skills_only() {
             &format!("print('{name}-script')\n"),
         );
         let script =
-            termorch_kernel_platform::canonicalize(skill.join("scripts/hello.py")).unwrap();
+            orcharness_kernel_platform::canonicalize(skill.join("scripts/hello.py")).unwrap();
         scripts.push(script.display().to_string());
     }
     let mut config = HarnessConfig::new(dir.path().join("data"));
     config.native_user_skills = ["claude", "codex"]
         .into_iter()
-        .map(|engine| termorch_kernel::harness::NativeUserSkills {
-            engine: termorch_kernel::harness::RulesFor::of(engine),
+        .map(|engine| orcharness_kernel::harness::NativeUserSkills {
+            engine: orcharness_kernel::harness::RulesFor::of(engine),
             dir: homes.join(engine).join("skills"),
         })
         .collect();
@@ -488,7 +492,7 @@ fn a_cross_engine_sub_agent_reads_its_own_engine_s_skills_only() {
         Arc::new(Collect::default()),
     )
     .unwrap();
-    let identity = termorch_kernel::harness::Identity {
+    let identity = orcharness_kernel::harness::Identity {
         engine: Some("claude".into()),
         ..Default::default()
     };
@@ -498,7 +502,7 @@ fn a_cross_engine_sub_agent_reads_its_own_engine_s_skills_only() {
     let cell = format!(
         "for path in {scripts:?}:\n    try:\n        print(open(path).read().strip())\n    \
          except Exception as error:\n        print('refused', type(error).__name__)\n\
-         for name in ['cx', 'dx']:\n    try:\n        termorch.skill(name)\n        \
+         for name in ['cx', 'dx']:\n    try:\n        orcharness.skill(name)\n        \
          print('loaded', name)\n    except Exception:\n        print('no skill', name)\n"
     );
     task.set_agents(Arc::new(Cells(cell)));
@@ -539,8 +543,8 @@ fn a_sub_agent_whose_own_rules_file_does_not_read_is_refused_with_its_error() {
     write(dir.path(), "own/AGENTS.md", "Own rule.");
     let mut config = HarnessConfig::new(dir.path().join("data"));
     config.user_rules = Some(own);
-    config.native_user_rules = vec![termorch_kernel::harness::NativeUserRules {
-        audience: termorch_kernel::harness::Audience::Codex,
+    config.native_user_rules = vec![orcharness_kernel::harness::NativeUserRules {
+        audience: orcharness_kernel::harness::Audience::Codex,
         candidates: vec![codex],
     }];
     let harness = Harness::open(
@@ -549,7 +553,7 @@ fn a_sub_agent_whose_own_rules_file_does_not_read_is_refused_with_its_error() {
         Arc::new(Collect::default()),
     )
     .unwrap();
-    let identity = termorch_kernel::harness::Identity {
+    let identity = orcharness_kernel::harness::Identity {
         engine: Some("claude".into()),
         ..Default::default()
     };

@@ -1,4 +1,4 @@
-//! termorch's own Python environment for the kernel (DEV-ESC-83): a virtual
+//! orcharness's own Python environment for the kernel (DEV-ESC-83): a virtual
 //! environment made with the machine's Python 3, in `runtime/python-env/<fingerprint>/`
 //! of the data directory, holding the packages of [`LOCK`], each file checked
 //! against its sha256. A kernel takes it once it is complete, never half made:
@@ -54,7 +54,7 @@ pub const PACKAGES: &[Requirement] = &[
 /// Directory of the environments, under the kernel's readable runtime directory.
 pub const DIR: &str = "python-env";
 /// Written last inside a complete environment: what it holds.
-pub const MANIFEST: &str = "termorch-env.json";
+pub const MANIFEST: &str = "orcharness-env.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Requirement {
@@ -100,7 +100,7 @@ impl Recipe<'static> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EnvError {
-    #[error("{found} does not fit: the termorch environment needs CPython {}.{} at least", MIN_MINOR.0, MIN_MINOR.1)]
+    #[error("{found} does not fit: the orcharness environment needs CPython {}.{} at least", MIN_MINOR.0, MIN_MINOR.1)]
     Unsuited { found: String },
     #[error("{0} is already in a virtual environment: it is not its base")]
     NotABase(PathBuf),
@@ -216,7 +216,7 @@ pub fn probe(python: &Path) -> Result<Probe, EnvError> {
     static PROBES: Mutex<Option<Probes>> = Mutex::new(None);
     let key = (
         python.to_path_buf(),
-        termorch_kernel_platform::canonicalize(python).ok(),
+        orcharness_kernel_platform::canonicalize(python).ok(),
     );
     if let Some(known) = PROBES
         .lock()

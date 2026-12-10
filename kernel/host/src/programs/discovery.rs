@@ -3,5 +3,5 @@
 use std::path::PathBuf;
 
 pub(crate) fn codex_on_machine() -> Vec<PathBuf> {
-    termorch_kernel_engine_codex::machine_programs()
+    orcharness_kernel_engine_codex::machine_programs()
 }

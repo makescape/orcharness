@@ -1,10 +1,10 @@
 //! What a run says: its verdict, its report and the bench table.
 use super::metrics::{percent, percent_tenth, tokens};
 use super::{Case, Metrics};
+use orcharness_kernel_core::harness::TurnSummary;
 use serde_json::Value;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use termorch_kernel_core::harness::TurnSummary;
 
 #[derive(Debug, Clone)]
 pub struct CheckResult {
@@ -187,7 +187,7 @@ pub fn markdown(report: &RunReport) -> String {
                     .collect();
                 let _ = writeln!(
                     out,
-                    "{} run(s) through termorch, {} refused · checkpoint `{}` · files: {}\n",
+                    "{} run(s) through orcharness, {} refused · checkpoint `{}` · files: {}\n",
                     summary.executed,
                     summary.denied,
                     &summary.checkpoint.commit[..12.min(summary.checkpoint.commit.len())],
@@ -216,7 +216,7 @@ pub fn markdown(report: &RunReport) -> String {
     out
 }
 
-/// Machine-readable bench, embedded in the bench file as a ```` ```json termorch-kernel-bench ```` block.
+/// Machine-readable bench, embedded in the bench file as a ```` ```json orcharness-kernel-bench ```` block.
 pub fn bench_record(reports: &[RunReport], meta: Value) -> Value {
     let runs: Vec<Value> = reports
         .iter()
@@ -269,7 +269,7 @@ pub fn bench_record(reports: &[RunReport], meta: Value) -> Value {
         })
         .collect();
     let mut record = meta;
-    record["format"] = serde_json::json!("termorch-kernel-bench/1");
+    record["format"] = serde_json::json!("orcharness-kernel-bench/1");
     record["runs"] = Value::Array(runs);
     record
 }

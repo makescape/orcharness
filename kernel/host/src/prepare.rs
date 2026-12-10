@@ -21,13 +21,13 @@
 use crate::approver::UiApprover;
 use crate::sessions::Hold;
 use crate::workers::Sessions;
+use orcharness_kernel_core::engine::ModelChoice;
+use orcharness_kernel_core::permissions::PermissionMode;
+use orcharness_kernel_core::Harness;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use termorch_kernel_core::engine::ModelChoice;
-use termorch_kernel_core::permissions::PermissionMode;
-use termorch_kernel_core::Harness;
 
 /// Prepared tasks kept at once: beyond it the oldest is released. A client prepares one
 /// per window; this only bounds what a client that never releases can leave running.
@@ -58,7 +58,7 @@ impl Print {
         workers: bool,
         system: Option<&str>,
         system_digest: Option<&str>,
-        runtime: Option<&termorch_kernel_core::harness::RuntimeOptions>,
+        runtime: Option<&orcharness_kernel_core::harness::RuntimeOptions>,
     ) -> Self {
         Self(serde_json::json!({
             "repo": repo.to_string_lossy(),
@@ -155,7 +155,7 @@ impl Book {
         match std::fs::remove_file(self.dir.join(task_id)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 // `sweep` never removes a task that had a turn, whatever its marker says.
-                eprintln!("[termorch] preparation marker of {task_id} not removed: {e}");
+                eprintln!("[orcharness] preparation marker of {task_id} not removed: {e}");
             }
             _ => {}
         }
@@ -211,7 +211,7 @@ pub(crate) fn sweep(harness: &Harness, data_dir: &Path, book: &Book) {
             Ok(()) => book.forget(&task_id),
             // Kept marked, and so tried again at the next opening.
             Err(error) => {
-                eprintln!("[termorch] prepared task {task_id} not removed: {error}")
+                eprintln!("[orcharness] prepared task {task_id} not removed: {error}")
             }
         }
     }
@@ -633,6 +633,6 @@ mod tests {
 
         let status = crate::rpc::dispatch(&host, "harness_status", json!(null)).unwrap();
         assert_eq!(status["prepareProtocol"], 1);
-        assert_eq!(status["rpcProtocol"], termorch_rpc::PROTOCOL_VERSION);
+        assert_eq!(status["rpcProtocol"], orcharness_rpc::PROTOCOL_VERSION);
     }
 }

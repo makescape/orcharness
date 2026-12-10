@@ -1,9 +1,13 @@
-//! Background commands of a kernel cell (`termorch.run(command)`, which returns a handle at once): at most eight
+//! Background commands of a kernel cell (`orcharness.run(command)`, which returns a handle at once): at most eight
 //! at once, a day at most each, their output bounded, stopped with SIGTERM then SIGKILL, and
 //! kept for the model to read back.
 use super::{Harness, HarnessError, Task};
 use crate::secret_values::{stream, Hit, SecretValues};
 use crate::taint::TaintSource;
+use orcharness_kernel_frames::Stream;
+use orcharness_kernel_python::{
+    Breach, ExecHandler, Interrupter, KernelConfig, KernelSupervisor, Outcome,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
@@ -14,13 +18,9 @@ use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use termorch_kernel_frames::Stream;
-use termorch_kernel_python::{
-    Breach, ExecHandler, Interrupter, KernelConfig, KernelSupervisor, Outcome,
-};
 
 const MAX_JOBS: usize = 8;
-/// The longest a background command may run: a day, as `termorch.run(..., timeout=None)`.
+/// The longest a background command may run: a day, as `orcharness.run(..., timeout=None)`.
 const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 /// What the journal and the card keep of a command line.
 const SHOWN_COMMAND_CHARS: usize = 2000;
@@ -218,7 +218,7 @@ impl Jobs {
         config.helpers.push("job_runner".into());
         // The job's output is read through its handle, never cut for a model.
         config.retained_outputs = None;
-        let code = format!("_termorch_kernel_run_job({encoded})");
+        let code = format!("_orcharness_kernel_run_job({encoded})");
         harness
             .record(
                 task,
@@ -242,7 +242,7 @@ impl Jobs {
         };
         let (signal, ended) = mpsc::channel();
         let thread = std::thread::Builder::new()
-            .name("termorch-kernel-job".into())
+            .name("orcharness-kernel-job".into())
             .spawn(move || {
                 // A disconnected receiver wakes the host on completion or panic.
                 let _signal = signal;
@@ -526,8 +526,8 @@ pub(in crate::harness) fn supported() -> bool {
     // The bench container kills the process group as a kernel does, and is the boundary
     // itself; Windows waits for AppContainer validation, the SSH host fallback for its own.
     matches!(
-        termorch_kernel_sandbox::backend(),
-        Some("seatbelt" | "landlock" | termorch_kernel_sandbox::CONTAINER)
+        orcharness_kernel_sandbox::backend(),
+        Some("seatbelt" | "landlock" | orcharness_kernel_sandbox::CONTAINER)
     )
 }
 
@@ -552,7 +552,7 @@ impl Captured {
             let cut = self.text.ceil_char_boundary(cut);
             // If a known-format credential crosses the cut, keep enough of
             // its introducer to mask its suffix on this and later rotations.
-            let crossing = termorch_kernel_store::redact::ranges(&self.text)
+            let crossing = orcharness_kernel_store::redact::ranges(&self.text)
                 .into_iter()
                 .find(|range| range.start < cut && cut < range.end);
             let mut start = cut;
@@ -676,7 +676,7 @@ impl Harness {
     pub(in crate::harness) fn recover_rlm_jobs(
         &self,
         task: &str,
-        events: &[termorch_kernel_store::journal::Event],
+        events: &[orcharness_kernel_store::journal::Event],
     ) -> Result<(), HarnessError> {
         let finished: HashSet<_> = events
             .iter()

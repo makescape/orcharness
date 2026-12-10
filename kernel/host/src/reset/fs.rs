@@ -14,7 +14,7 @@ pub(super) fn original(data: &Path) -> Result<PathBuf, String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let parent = termorch_kernel_platform::canonicalize(parent).map_err(|e| e.to_string())?;
+    let parent = orcharness_kernel_platform::canonicalize(parent).map_err(|e| e.to_string())?;
     Ok(parent.join(name))
 }
 
@@ -34,22 +34,22 @@ pub(super) fn protect(data: &Path) -> Result<(), String> {
         return Err("reset refused: file system root".into());
     }
     let mut protected = Vec::new();
-    if let Some(home) = termorch_kernel_platform::home_dir() {
-        let resolved = termorch_kernel_platform::canonicalize(&home).unwrap_or(home.clone());
+    if let Some(home) = orcharness_kernel_platform::home_dir() {
+        let resolved = orcharness_kernel_platform::canonicalize(&home).unwrap_or(home.clone());
         if data == resolved {
             return Err("reset refused: home folder".into());
         }
-        for name in [".claude", ".codex", ".config/termorch"] {
+        for name in [".claude", ".codex", ".config/orcharness"] {
             protected.push(home.join(name));
         }
     }
-    if let Some(config) = termorch_kernel_core::harness::user_rules_path()
+    if let Some(config) = orcharness_kernel_core::harness::user_rules_path()
         .and_then(|p| p.parent().map(Path::to_owned))
     {
         protected.push(config);
     }
     for path in protected {
-        let resolved = termorch_kernel_platform::canonicalize(&path).unwrap_or(path);
+        let resolved = orcharness_kernel_platform::canonicalize(&path).unwrap_or(path);
         protect_path(data, &resolved)?;
     }
     Ok(())

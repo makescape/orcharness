@@ -15,8 +15,8 @@
 //! [`entries`] is the whole of this source, so that another reader
 //! (`codex mcp list --json`) can take its place.
 use super::format::Entry;
+use orcharness_kernel_mcp::redact;
 use serde_json::{json, Map, Value};
-use termorch_kernel_mcp::redact;
 use toml::de::{DeTable, DeValue};
 use toml::Spanned;
 
@@ -212,7 +212,7 @@ fn common(text: &str, server: &Spanned<DeValue>) -> Result<Value, String> {
     }
     if let Some((_, helper)) = field("http_headers_helper") {
         return Err(format!(
-            "{}: http_headers_helper not supported by termorch",
+            "{}: http_headers_helper not supported by orcharness",
             at(helper)
         ));
     }
@@ -526,7 +526,7 @@ command = "x"
         let text = "[mcp_servers.s]\nurl = \"https://s.example\"\nhttp_headers_helper = \"print-headers\"\n";
         assert_eq!(
             server(text, "s").unwrap_err(),
-            "line 3: http_headers_helper not supported by termorch"
+            "line 3: http_headers_helper not supported by orcharness"
         );
     }
 

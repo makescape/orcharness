@@ -1,11 +1,11 @@
 //! Common loop with scripted inference and the real isolated Python kernels.
 use crate::support::{harness, python, repo, tempdir, Collect};
-use std::sync::{Arc, Mutex};
-use termorch_kernel::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use termorch_kernel::harness::{
+use orcharness_kernel::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use orcharness_kernel::harness::{
     CompletionStatus, ReviewConfig, ReviewTrigger, RuntimeOptions, VerificationCheck,
 };
-use termorch_kernel::permissions::{Decision, StaticApprover};
+use orcharness_kernel::permissions::{Decision, StaticApprover};
+use std::sync::{Arc, Mutex};
 #[path = "runtime_review.rs"]
 mod review_policy;
 
@@ -183,7 +183,7 @@ impl Engine for CutReview {
 }
 
 /// A review on every candidate, which is not the default (`on_failure`).
-fn review_always(h: &termorch_kernel::Harness, t: &termorch_kernel::Task) {
+fn review_always(h: &orcharness_kernel::Harness, t: &orcharness_kernel::Task) {
     h.configure_review(
         t,
         &ReviewConfig {
@@ -242,7 +242,7 @@ fn by_default_verification_reviews_only_when_a_check_fails() {
 }
 
 /// A review limited to `max_cells` cells.
-fn review_with_cells(h: &termorch_kernel::Harness, t: &termorch_kernel::Task, max_cells: u8) {
+fn review_with_cells(h: &orcharness_kernel::Harness, t: &orcharness_kernel::Task, max_cells: u8) {
     h.configure_review(
         t,
         &ReviewConfig {
@@ -523,7 +523,7 @@ fn independent_review_without_declared_checks_does_not_claim_verified() {
     );
     h.close_task(t).unwrap();
     let events = h.journal().events("runtime-review", 0, u32::MAX).unwrap();
-    assert!(termorch_kernel::analysis::analyze(&events)
+    assert!(orcharness_kernel::analysis::analyze(&events)
         .findings
         .is_empty());
 }
@@ -735,7 +735,7 @@ fn a_barred_or_rebased_task_is_rebuilt_never_restored() {
 #[test]
 fn the_session_is_journaled_before_the_first_prompt_is_sent() {
     struct Opening {
-        harness: Arc<termorch_kernel::Harness>,
+        harness: Arc<orcharness_kernel::Harness>,
         task: String,
         session: Option<String>,
         seen: Arc<Mutex<Option<bool>>>,
@@ -923,7 +923,7 @@ fn a_reviewer_around_the_data_is_refused_before_its_engine_connects() {
         .create_task_in_folder_with(
             dir.path(),
             "runtime-around",
-            termorch_kernel::permissions::PermissionMode::Full,
+            orcharness_kernel::permissions::PermissionMode::Full,
             None,
         )
         .unwrap();
@@ -948,9 +948,9 @@ fn a_reviewer_around_the_data_is_refused_before_its_engine_connects() {
         events.iter().any(|e| e.kind == "verification.started"),
         "{error}"
     );
-    let folder = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+    let folder = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
     assert!(
-        error.contains("termorch's data") && error.contains(folder.to_str().unwrap()),
+        error.contains("orcharness's data") && error.contains(folder.to_str().unwrap()),
         "{error}"
     );
     assert!(!events.iter().any(|e| e.kind == "runtime.auxiliary_started"));
@@ -958,16 +958,16 @@ fn a_reviewer_around_the_data_is_refused_before_its_engine_connects() {
     h.close_task(t).unwrap();
 }
 
-/// The bench build in its container (`--features tbench`, `TERMORCH_KERNEL_SANDBOX=container`,
+/// The bench build in its container (`--features tbench`, `ORCHARNESS_KERNEL_SANDBOX=container`,
 /// Linux): the reviewer's kernel is the one child confined there, by Landlock
 /// without namespaces. The path does not exist elsewhere (macOS, a product build).
 #[track_caller]
 fn bench_container_or_skip() -> bool {
-    use termorch_kernel::sandbox;
+    use orcharness_kernel::sandbox;
     if sandbox::backend() != Some(sandbox::CONTAINER) {
         sandbox::testing::skip(format_args!(
             "tests the confined reviewer of the bench container (`tbench` binary, \
-             TERMORCH_KERNEL_SANDBOX=container, Linux); backend here: {}",
+             ORCHARNESS_KERNEL_SANDBOX=container, Linux); backend here: {}",
             sandbox::backend().unwrap_or("none")
         ));
         return false;
@@ -976,7 +976,7 @@ fn bench_container_or_skip() -> bool {
 }
 
 /// Set in the child of the fail-closed test, run alone with a launcher that cannot confine.
-const BROKEN_LAUNCHER_CHILD: &str = "TERMORCH_KERNEL_TEST_BROKEN_LAUNCHER";
+const BROKEN_LAUNCHER_CHILD: &str = "ORCHARNESS_KERNEL_TEST_BROKEN_LAUNCHER";
 
 /// What the reviewer's cell tries on the task, by relative and absolute path, in
 /// its process and in a child: printed as `name=errno` lines.
@@ -1096,7 +1096,7 @@ fn in_the_bench_container_a_reviewer_that_cannot_be_confined_is_refused() {
                 "--nocapture",
             ])
             .env(BROKEN_LAUNCHER_CHILD, "1")
-            .env("TERMORCH_KERNEL_SANDBOX_LAUNCHER", "/bin/false")
+            .env("ORCHARNESS_KERNEL_SANDBOX_LAUNCHER", "/bin/false")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1146,7 +1146,7 @@ fn in_the_bench_container_a_reviewer_that_cannot_be_confined_is_refused() {
 }
 
 /// Set in the child of the credential test, run alone with fake Claude credentials.
-const CREDENTIALS_CHILD: &str = "TERMORCH_KERNEL_TEST_CLAUDE_CREDENTIALS";
+const CREDENTIALS_CHILD: &str = "ORCHARNESS_KERNEL_TEST_CLAUDE_CREDENTIALS";
 
 /// What a review cell sees of the Claude credentials: their names and how many values
 /// carry the fake marker.

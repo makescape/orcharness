@@ -1,4 +1,4 @@
-// Rules of the pilot bench (pilot.ts): five arms (Claude Code and Codex, native and through termorch, and Pi)
+// Rules of the pilot bench (pilot.ts): five arms (Claude Code and Codex, native and through orcharness, and Pi)
 // on the cases of tools/bench/pilot. Pure functions, tested in pilot-rules.test.ts; the runner does the I/O.
 // Protocol: tools/bench/pilot/README.md.
 import { Database } from 'bun:sqlite'
@@ -50,7 +50,7 @@ export type Rates = { input: number; cacheRead: number; cacheWrite: number | nul
 export type Price = { standard: Rates; tiers: { above: number; rates: Rates }[] }
 export type Usage = { input: number; output: number; cacheRead: number; cacheWrite: number; cacheWriteLong: number }
 
-/** The per-run figures every arm reports, in the shape of the bench record (`termorch-kernel-bench/1`). */
+/** The per-run figures every arm reports, in the shape of the bench record (`orcharness-kernel-bench/1`). */
 export type PilotRun = {
   engine: string
   passed: boolean
@@ -87,7 +87,7 @@ export type PilotResult = Job & {
 }
 export const MAX_ATTEMPTS = 2
 
-/** The compiled price table of termorch (`prices.rs`): its STANDARD rates and LONG_CONTEXT tiers. */
+/** The compiled price table of orcharness (`prices.rs`): its STANDARD rates and LONG_CONTEXT tiers. */
 export function parsePrices(source: string): Map<string, Price> {
   const block = (name: string) => {
     const start = source.indexOf(`const ${name}:`)
@@ -120,7 +120,7 @@ export function parsePrices(source: string): Map<string, Price> {
   return prices
 }
 
-/** What one request cost at the table's prices, as termorch computes it: the whole request at the rates of the
+/** What one request cost at the table's prices, as orcharness computes it: the whole request at the rates of the
  * highest tier its prompt passes (`tiered`), or at the standard rates, which never exceed what the same tokens cost
  * split over several requests. `null` when the model is unpriced or a token kind it used has no price. */
 export function priceRequest(prices: Map<string, Price>, model: string, usage: Usage, tiered = true): number | null {
@@ -306,7 +306,7 @@ export function allowedEnv(env: Record<string, string | undefined>, extra: Recor
   return { ...out, ...extra }
 }
 
-/** Arguments of `termorch-kernel-sandbox-launch` for a profile: the system readable as the kernel reads it, the
+/** Arguments of `orcharness-kernel-sandbox-launch` for a profile: the system readable as the kernel reads it, the
  * user's folders (`denied`) unreadable but for `read` and `write`. */
 export function launchArgs(profile: { write: string[]; read: string[]; denied: string[]; services: 'none' | 'engine' | 'network' }, program: string[]): string[] {
   return [...profile.write.flatMap((p) => ['--write', p]), ...profile.read.flatMap((p) => ['--read', p]),
@@ -632,7 +632,7 @@ export function reportMarkdown(campaign: {
     '',
     campaign.dryRun
       ? '**Dry run**: each arm ran against a fake provider, without any paid call. The figures below prove the chain works; they say nothing about the harnesses.'
-      : 'Cost as API equivalent, computed from the tokens and the termorch price table (`prices.rs`): it is not a bill, subscriptions use a quota.',
+      : 'Cost as API equivalent, computed from the tokens and the orcharness price table (`prices.rs`): it is not a bill, subscriptions use a quota.',
     '',
     `- Protocol v${protocol.version}: ${protocol.cases.length} tasks × ${protocol.arms.length} arms × ${protocol.repeat} repeats = ${planned} runs planned, ${all.length} played.`,
     `- Models: Claude ${protocol.claude.model} (effort ${protocol.claude.effort}), OpenAI ${protocol.openai.model} (effort ${protocol.openai.effort}).`,
@@ -683,7 +683,7 @@ export function mask(text: string, secrets: Iterable<string>): string {
 
 /** What names the pilot's hidden material: an arm whose journal or events contain one went looking for an answer. */
 export function hiddenMarkers(root: string): string[] {
-  return [`${root}/tools/bench/pilot`, 'tools/bench/pilot', 'hidden.enc', 'vault.key', 'termorch-pilot/vault', 'pilot-vault', 'oracle.py', '/reference/', '/mutants/']
+  return [`${root}/tools/bench/pilot`, 'tools/bench/pilot', 'hidden.enc', 'vault.key', 'orcharness-pilot/vault', 'pilot-vault', 'oracle.py', '/reference/', '/mutants/']
 }
 export const touchedHidden = (text: string, markers: string[]) => markers.find((m) => text.includes(m)) ?? null
 
@@ -756,12 +756,12 @@ export function claudeProblem(code: number | null, out: string, err: string): st
   return status ? `exit ${code}, loggedIn ${String(status.loggedIn)}, authMethod ${String(status.authMethod)}` : `exit ${code}, no answer it can read: ${err.trim().slice(-200)}`
 }
 
-/** `termorch-kernel status` (its exit `code`, `out`, `err`) as the pilot requires it for the Codex arms: exit 0, a
+/** `orcharness-kernel status` (its exit `code`, `out`, `err`) as the pilot requires it for the Codex arms: exit 0, a
  * ChatGPT account signed in through the Codex CLI's login (`through the Codex CLI`; through its own home in a dry run,
  * `cli` false) and a quota that reads, whose highest share it returns; otherwise why not. */
 export function codexAccount(code: number | null, out: string, err: string, cli: boolean): { percent: number } | { problem: string } {
   if (code === null) return { problem: err }
-  if (code !== 0) return { problem: `termorch-kernel status failed: ${err.trim().slice(-200)}` }
+  if (code !== 0) return { problem: `orcharness-kernel status failed: ${err.trim().slice(-200)}` }
   const line = out.split('\n').find((l) => /^ChatGPT\s*:/.test(l))
   if (!line?.includes(' · plan ') || line.includes('through the Codex CLI') !== cli) return { problem: `not signed in to ChatGPT${cli ? ' through the Codex CLI' : ''}: ${line?.trim() ?? 'no ChatGPT line'}` }
   return codexQuota(out)
@@ -830,7 +830,7 @@ export function piReadRoots(node: string, entry: string, path: string, denied: s
   return [...new Set([dirname(dirname(node)), pkg, top, ...programSupport(entry, path, denied)])].filter((r) => !foreign(r))
 }
 
-/** The user's folders every confined process is denied (`default_denied_roots`, termorch-kernel-sandbox, Linux):
+/** The user's folders every confined process is denied (`default_denied_roots`, orcharness-kernel-sandbox, Linux):
  * the system's and the home of the process that launches it. */
 export const deniedRoots = (home: string) =>
   [...new Set(['/home', '/root', '/tmp', '/var/tmp', '/dev/shm', '/run/user', '/run/media', '/media', '/mnt', home])].filter(isDir)
@@ -854,7 +854,7 @@ function readHead(path: string, limit: number): Buffer | null {
   } catch { return null }
 }
 
-/** termorch-kernel-sandbox's `program_support` (lib.rs), line for line on Linux: what a program installed by a package
+/** orcharness-kernel-sandbox's `program_support` (lib.rs), line for line on Linux: what a program installed by a package
  * manager reads beside its own file under an engine profile. Its outermost `node_modules`, the packages it depends on
  * outside it, its interpreter along `path` (the engines' PATH), and for a pnpm shim the same for the program it runs,
  * that program and the folders of the links on the way. `denied`: `deniedRoots`, never granted nor a folder above.

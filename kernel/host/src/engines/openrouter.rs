@@ -4,10 +4,10 @@
 //! `providers.declarative`): [`compatible_entry`], [`compatible`].
 use super::{Connection, Driver, EngineIdentity, Entry, InstanceSpec, TokenReport};
 use crate::model_catalog::openrouter;
+use orcharness_kernel_core::engine::Capabilities;
+use orcharness_kernel_core::engine::{Engine, ModelInfo};
+use orcharness_kernel_core::engine_env::SecretValue;
 use std::path::Path;
-use termorch_kernel_core::engine::Capabilities;
-use termorch_kernel_core::engine::{Engine, ModelInfo};
-use termorch_kernel_core::engine_env::SecretValue;
 
 mod direct;
 mod response;
@@ -96,7 +96,7 @@ pub(super) fn compatible_entry() -> Entry {
             borrowed_login: false,
             auth: &[crate::providers::AuthMethod::ApiKey],
             env: &[declarative::KEY_VAR],
-            // Its address is the instance's own `baseUrl`, never one of termorch's endpoints.
+            // Its address is the instance's own `baseUrl`, never one of orcharness's endpoints.
             endpoints: &[],
         },
         mode_names: &[],
@@ -127,7 +127,7 @@ pub(crate) fn compatible(
     let service = direct::Service {
         target,
         id: crate::providers::declarative::DRIVER,
-        engine: "termorch-openai-compatible",
+        engine: "orcharness-openai-compatible",
         prefix: "",
         omit_unknown_output: true,
         cache_hints: false,
@@ -146,7 +146,7 @@ pub(crate) fn compatible(
 mod tests {
     use super::*;
     use crate::engines::EngineChoice;
-    use termorch_kernel_core::engine_env::SecretEnv;
+    use orcharness_kernel_core::engine_env::SecretEnv;
     #[test]
     fn openrouter_is_a_direct_api_without_a_shared_runtime() {
         let router = EngineChoice::parse("openrouter").unwrap();

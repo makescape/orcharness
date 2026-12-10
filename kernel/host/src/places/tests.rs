@@ -87,11 +87,11 @@ mod line {
     use crate::engines::AccountId;
     use crate::hub::TaskState;
     use crate::workspace::Placement;
+    use orcharness_kernel_core::permissions::{Answer, Decision, PermissionMode, Scope};
     use serde_json::json;
     use std::process::Command;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
-    use termorch_kernel_core::permissions::{Answer, Decision, PermissionMode, Scope};
 
     fn repository(dir: &Path) -> PathBuf {
         let repo = dir.join("project");
@@ -163,11 +163,11 @@ mod line {
     /// first turn ends; a limit raised meanwhile lets a third start at once.
     #[test]
     fn beyond_the_limit_a_session_waits_in_line_then_starts_when_a_place_frees() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
             return;
         }
-        if termorch_kernel_python::find_python().is_none() {
-            termorch_kernel_sandbox::testing::skip(
+        if orcharness_kernel_python::find_python().is_none() {
+            orcharness_kernel_sandbox::testing::skip(
                 "the scripted agent is a Python 3 script, not found here",
             );
             return;

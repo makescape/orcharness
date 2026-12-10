@@ -8,16 +8,16 @@ use super::workspace::{self, Placement};
 use crate::engines::AccountId;
 use crate::providers::{self, InstanceId};
 use crate::workers::HostWorkers;
+use orcharness_kernel_core::engine::NO_GIT_NOTE;
+use orcharness_kernel_core::flags::Flags;
+use orcharness_kernel_core::harness::{CheckpointRestored, Identity, Rebased, TurnEdit};
+use orcharness_kernel_core::permissions::PermissionMode;
+use orcharness_kernel_core::{Harness, Task};
+use orcharness_kernel_python::Interrupter;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
-use termorch_kernel_core::engine::NO_GIT_NOTE;
-use termorch_kernel_core::flags::Flags;
-use termorch_kernel_core::harness::{CheckpointRestored, Identity, Rebased, TurnEdit};
-use termorch_kernel_core::permissions::PermissionMode;
-use termorch_kernel_core::{Harness, Task};
-use termorch_kernel_python::Interrupter;
 pub(crate) mod queue;
 mod review;
 
@@ -35,7 +35,7 @@ enum Command {
     Compact(Sender<Result<(), String>>),
     UserShell(
         String,
-        Sender<Result<termorch_kernel_core::harness::UserShellResult, String>>,
+        Sender<Result<orcharness_kernel_core::harness::UserShellResult, String>>,
     ),
     /// Replayed on the project's current commit between two turns (`changes.rebase`).
     Rebase(bool, Sender<Rebase>),
@@ -47,7 +47,7 @@ enum Command {
     /// task's interruptions when the request was accepted: one raised after ends it.
     McpPrompts(
         Option<u64>,
-        Sender<Result<Vec<termorch_kernel_core::harness::McpPromptView>, String>>,
+        Sender<Result<Vec<orcharness_kernel_core::harness::McpPromptView>, String>>,
     ),
     /// One of them with its arguments: its joined text.
     McpPrompt(Option<u64>, McpPromptAsk, Sender<Result<String, String>>),
@@ -55,7 +55,7 @@ enum Command {
     McpConnect(
         Option<u64>,
         String,
-        Sender<Result<termorch_kernel_core::mcp::Status, String>>,
+        Sender<Result<orcharness_kernel_core::mcp::Status, String>>,
     ),
     /// MCP servers a prepared session's first message names off (`mcpDisabled`), sent
     /// just ahead of that message ([`Session::mcp_turn_off`]).
@@ -77,7 +77,7 @@ pub(crate) struct McpPromptAsk {
 pub(crate) struct EngineSwitch {
     pub engine: EngineChoice,
     pub bound: providers::Bound,
-    pub model: Option<termorch_kernel_core::engine::ModelChoice>,
+    pub model: Option<orcharness_kernel_core::engine::ModelChoice>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -123,7 +123,7 @@ pub struct Spec {
     pub reopen_mode: Option<PermissionMode>,
     /// For [`Origin::Worker`]: its task.
     pub worker: Option<Worker>,
-    pub system: Option<termorch_kernel_core::harness::systems::BoundSystem>,
+    pub system: Option<orcharness_kernel_core::harness::systems::BoundSystem>,
     /// Where its workers run, when the window turned them on (mode dev `workers`): the
     /// engine then gets `spawn_task`, `wait` and `result`, unless the task cannot have
     /// any (no worktree, or a worker itself).
@@ -159,14 +159,14 @@ pub(crate) fn journaled_alias(engine: &str, account: &str) -> Option<String> {
     Some(providers::instance_of(engine, &account).to_string())
 }
 
-pub use termorch_rpc::session::TaskView;
+pub use orcharness_rpc::session::TaskView;
 
 /// A session set up ahead of its first message (`harness_prepare`, [`crate::prepare`]).
 pub(crate) struct Prepared {
     /// The model the composer shows, when it shows one: the engine starts on it.
-    pub model: Option<termorch_kernel_core::engine::ModelChoice>,
+    pub model: Option<orcharness_kernel_core::engine::ModelChoice>,
     /// The options the first message would bring, which decide the task's flags.
-    pub runtime: Option<termorch_kernel_core::harness::RuntimeOptions>,
+    pub runtime: Option<orcharness_kernel_core::harness::RuntimeOptions>,
     /// Left this long without its first message, the session closes by itself.
     pub unused_after: std::time::Duration,
     /// Called once its thread is over while no message ever claimed it: it could not
@@ -180,7 +180,7 @@ struct Shared {
     /// Stops the sub-agents of the task, if any run.
     agents_stop: Mutex<Option<Arc<AtomicBool>>>,
     /// Tells the running turn that the user interrupted, or ends it.
-    turn_control: Mutex<Option<termorch_kernel_core::harness::TurnControl>>,
+    turn_control: Mutex<Option<orcharness_kernel_core::harness::TurnControl>>,
     hub: Arc<Hub>,
     admission: Mutex<Admission>,
 }
@@ -499,7 +499,7 @@ impl Session {
         let worker = Arc::clone(&shared);
         let task_id = spec.task_id.clone();
         let thread = std::thread::Builder::new()
-            .name(format!("termorch-task-{}", spec.task_id))
+            .name(format!("orcharness-task-{}", spec.task_id))
             .spawn(move || {
                 guarded(&worker, || run(&harness, &worker, spec, inbox, None));
                 if worker.view().state == TaskState::Failed {
@@ -509,7 +509,7 @@ impl Session {
                         "session.start_failed",
                         serde_json::json!({}),
                     ) {
-                        eprintln!("[termorch] start failure not journaled: {error}");
+                        eprintln!("[orcharness] start failure not journaled: {error}");
                     }
                 }
             })
@@ -553,7 +553,7 @@ impl Session {
         };
         let unused = prepared.unused;
         let thread = std::thread::Builder::new()
-            .name(format!("termorch-task-{}", spec.task_id))
+            .name(format!("orcharness-task-{}", spec.task_id))
             .spawn(move || {
                 guarded(&worker, || run(&harness, &worker, spec, inbox, Some(warm)));
                 if worker.view().state == TaskState::Failed {
@@ -563,7 +563,7 @@ impl Session {
                         "session.start_failed",
                         serde_json::json!({}),
                     ) {
-                        eprintln!("[termorch] start failure not journaled: {error}");
+                        eprintln!("[orcharness] start failure not journaled: {error}");
                     }
                 }
                 // Over without ever being used: nothing of it is kept.
@@ -795,7 +795,7 @@ impl Session {
             .is_some_and(|control| control.stop_admitted(reason))
     }
 
-    pub(crate) fn steering(&self) -> Option<termorch_kernel_core::harness::Steering> {
+    pub(crate) fn steering(&self) -> Option<orcharness_kernel_core::harness::Steering> {
         self.turn_control()
             .as_ref()
             .map(|control| control.steering())
@@ -803,7 +803,7 @@ impl Session {
 
     pub(crate) fn turn_control(
         &self,
-    ) -> MutexGuard<'_, Option<termorch_kernel_core::harness::TurnControl>> {
+    ) -> MutexGuard<'_, Option<orcharness_kernel_core::harness::TurnControl>> {
         self.shared
             .turn_control
             .lock()
@@ -860,7 +860,7 @@ impl Session {
     /// ends it, even before the thread takes it.
     pub(crate) fn mcp_prompts(
         &self,
-    ) -> Result<Receiver<Result<Vec<termorch_kernel_core::harness::McpPromptView>, String>>, String>
+    ) -> Result<Receiver<Result<Vec<orcharness_kernel_core::harness::McpPromptView>, String>>, String>
     {
         let since = self.accepted_interruptions();
         self.between_turns(|answer| Command::McpPrompts(since, answer))
@@ -880,7 +880,7 @@ impl Session {
     pub(crate) fn mcp_connect(
         &self,
         server: String,
-    ) -> Result<Receiver<Result<termorch_kernel_core::mcp::Status, String>>, String> {
+    ) -> Result<Receiver<Result<orcharness_kernel_core::mcp::Status, String>>, String> {
         let since = self.accepted_interruptions();
         self.between_turns(|answer| Command::McpConnect(since, server, answer))
     }
@@ -890,13 +890,13 @@ impl Session {
     fn accepted_interruptions(&self) -> Option<u64> {
         self.turn_control()
             .as_ref()
-            .map(termorch_kernel_core::harness::TurnControl::interruptions)
+            .map(orcharness_kernel_core::harness::TurnControl::interruptions)
     }
 
     pub(crate) fn user_shell(
         &self,
         command: String,
-    ) -> Result<Receiver<Result<termorch_kernel_core::harness::UserShellResult, String>>, String>
+    ) -> Result<Receiver<Result<orcharness_kernel_core::harness::UserShellResult, String>>, String>
     {
         if self.shared.view().isolation != engines::Isolation::Kernel {
             return Err("this session gives no access to the task's kernel".into());
@@ -1032,7 +1032,7 @@ fn guarded(shared: &Shared, work: impl FnOnce()) {
         .map(|s| (*s).to_owned())
         .or_else(|| panic.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "unknown cause".into());
-    eprintln!("[termorch] task stopped by an internal error: {reason}");
+    eprintln!("[orcharness] task stopped by an internal error: {reason}");
     shared.set(
         TaskState::Failed,
         Some(format!("internal error of the task: {reason}")),
@@ -1050,7 +1050,7 @@ fn state_after_engine_failure(origin: Origin) -> TaskState {
 
 /// What the thread of a prepared session does once its engine is connected.
 struct Warm {
-    model: Option<termorch_kernel_core::engine::ModelChoice>,
+    model: Option<orcharness_kernel_core::engine::ModelChoice>,
     unused_after: std::time::Duration,
 }
 
@@ -1120,7 +1120,7 @@ fn run(
     };
     if let Err(error) = harness.configure_runtime(
         &mut task,
-        termorch_kernel_core::harness::RuntimeOptions::from_flags(&spec.flags),
+        orcharness_kernel_core::harness::RuntimeOptions::from_flags(&spec.flags),
     ) {
         return shared.set(TaskState::Failed, Some(error.to_string()));
     }
@@ -1139,7 +1139,7 @@ fn run(
     *shared.interrupter.lock().unwrap_or_else(|p| p.into_inner()) = Some(task.interrupter());
     // A sub-agent's kernel is read-only, which an SSH host left without sandbox (`host`)
     // cannot enforce: no `delegate` there. With Landlock, as in the Linux app.
-    let delegates = termorch_kernel_sandbox::host_reason().is_none();
+    let delegates = orcharness_kernel_sandbox::host_reason().is_none();
     // The instance's secret values, read once for the sub-agents and masked from the
     // opening on; its engine reads them again at each start (`Launch`).
     let identity = spec
@@ -1214,7 +1214,7 @@ fn run(
     // Prepared ahead of its first message: what `warm` starts below may start while the
     // engine connects. `runtime.context` sets the engine up in its first turn.
     let ahead = warm.is_some()
-        && !termorch_kernel_core::harness::RuntimeOptions::from_flags(&spec.flags).context;
+        && !orcharness_kernel_core::harness::RuntimeOptions::from_flags(&spec.flags).context;
     let mut engine = match LiveEngine::start(harness, &mut task, launch, recap, ahead) {
         Ok(engine) => engine,
         Err(error) => {
@@ -1242,7 +1242,7 @@ fn run(
         if let Some(choice) = &warm.model {
             if let Err(error) = engine.prepare_model(choice) {
                 eprintln!(
-                    "[termorch] model of {} not applied in advance: {error}",
+                    "[orcharness] model of {} not applied in advance: {error}",
                     task.id
                 );
             }
@@ -1255,7 +1255,7 @@ fn run(
                 .journal()
                 .append(&task.id, None, "session.prepared", serde_json::json!({}))
         {
-            eprintln!("[termorch] preparation not journaled: {error}");
+            eprintln!("[orcharness] preparation not journaled: {error}");
         }
         shared.prepared_ready();
         warm.unused_after
@@ -1269,7 +1269,7 @@ fn run(
     if spec.origin == Origin::Reopen {
         // Never spends by itself when a session is opened again: the user resumes it.
         if let Err(error) = harness.goal_reopened(&task.id) {
-            eprintln!("[termorch] goal of {}: {error}", task.id);
+            eprintln!("[orcharness] goal of {}: {error}", task.id);
         }
     }
     loop {
@@ -1457,7 +1457,7 @@ fn run(
                         false => Ok(()),
                     });
                 if let Err(error) = restarted {
-                    eprintln!("[termorch] MCP servers of {}: {error}", task.id);
+                    eprintln!("[orcharness] MCP servers of {}: {error}", task.id);
                 }
                 continue;
             }
@@ -1569,7 +1569,7 @@ fn run(
         // otherwise ask for the same turn again, failing at the same place.
         if let Some(error) = &error {
             if let Err(journal) = harness.goal_turn_unstarted(&mut task, error) {
-                eprintln!("[termorch] goal of {}: {journal}", task.id);
+                eprintln!("[orcharness] goal of {}: {journal}", task.id);
             }
         }
         shared.end_turn(error);
@@ -1637,7 +1637,7 @@ fn switch_engine(
         .journal()
         .task_events(&task.id)
         .map_err(|e| e.to_string())?;
-    let recap = termorch_kernel_core::harness::switched_recap(&events, from.name(), to.name());
+    let recap = orcharness_kernel_core::harness::switched_recap(&events, from.name(), to.name());
     harness
         .record_engine_change_with(
             &task.id,
@@ -1674,7 +1674,7 @@ fn switch_engine(
     let error = match switched {
         Ok(()) => {
             // Its sub-agents run on the new engine, with its instance's identity.
-            if termorch_kernel_sandbox::host_reason().is_none() {
+            if orcharness_kernel_sandbox::host_reason().is_none() {
                 match switch.bound.identity(data_dir) {
                     Ok((identity, _)) => task.set_agents(Arc::new(engines::Agents::new(
                         data_dir.to_path_buf(),
@@ -1683,7 +1683,7 @@ fn switch_engine(
                         to,
                     ))),
                     Err(error) => eprintln!(
-                        "[termorch] subagents of {} not reconnected: {error}",
+                        "[orcharness] subagents of {} not reconnected: {error}",
                         task.id
                     ),
                 }
@@ -1699,7 +1699,7 @@ fn switch_engine(
     };
     if let Err(back) = attach(task, from.id()) {
         eprintln!(
-            "[termorch] {}: configuration of {} not restored: {back}",
+            "[orcharness] {}: configuration of {} not restored: {back}",
             task.id,
             from.name()
         );
@@ -1732,11 +1732,11 @@ fn switch_engine(
 /// given to the engine first, none too, and taken back when the turn fails, whether it failed
 /// before its engine sent them (a stop, a budget, a folder gone) or after.
 ///
-/// [`Engine::attach_images`]: termorch_kernel_core::engine::Engine::attach_images
+/// [`Engine::attach_images`]: orcharness_kernel_core::engine::Engine::attach_images
 pub(crate) fn run_with_images(
     harness: &Harness,
     task: &mut Task,
-    engine: &mut dyn termorch_kernel_core::engine::Engine,
+    engine: &mut dyn orcharness_kernel_core::engine::Engine,
     mut turn: Turn,
     admission_id: Option<&str>,
     automatic: bool,
@@ -1768,7 +1768,7 @@ pub(crate) fn run_with_images(
 /// then the goal's first continuation; `Ok(false)` runs none (a pause, a clear, a goal that
 /// waits). Any other message runs as it is.
 fn goal_message(harness: &Harness, task: &mut Task, turn: &mut Turn) -> Result<bool, String> {
-    use termorch_kernel_core::harness::{GoalAction, GoalMessage, GoalSpec, GoalStep};
+    use orcharness_kernel_core::harness::{GoalAction, GoalMessage, GoalSpec, GoalStep};
     if !harness.goal_enabled() {
         return Ok(true);
     }
@@ -1812,15 +1812,15 @@ fn goal_step(
     wait: &mut Option<Option<std::time::Instant>>,
 ) {
     match harness.goal_next(task) {
-        Ok(termorch_kernel_core::harness::GoalStep::Continue(next)) => {
+        Ok(orcharness_kernel_core::harness::GoalStep::Continue(next)) => {
             *prompt = Some(next);
             *wait = None;
         }
-        Ok(termorch_kernel_core::harness::GoalStep::Wait(delay)) => {
+        Ok(orcharness_kernel_core::harness::GoalStep::Wait(delay)) => {
             *wait = Some(delay.map(|delay| std::time::Instant::now() + delay));
         }
-        Ok(termorch_kernel_core::harness::GoalStep::Idle) => *wait = None,
-        Err(error) => eprintln!("[termorch] goal of {}: {error}", task.id),
+        Ok(orcharness_kernel_core::harness::GoalStep::Idle) => *wait = None,
+        Err(error) => eprintln!("[orcharness] goal of {}: {error}", task.id),
     }
 }
 
@@ -1836,7 +1836,7 @@ mod tests {
     fn a_user_stop_raises_no_turn_stop_on_native_opencode() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = super::Session::reset_fixture(dir.path().into(), "native", None);
-        let control = termorch_kernel_core::harness::TurnControl::default();
+        let control = orcharness_kernel_core::harness::TurnControl::default();
         *session.shared.turn_control.lock().unwrap() = Some(control.clone());
         let _admitted = control.admit();
         session.shared.view().isolation = engines::Isolation::Native;
@@ -1863,9 +1863,9 @@ mod tests {
     /// engine never keeps them for a later turn, whoever calls it next.
     #[test]
     fn images_of_a_turn_that_failed_before_its_engine_are_released() {
-        use termorch_kernel_core::engine::{Engine, EngineError, EngineStep, ToolResult};
-        use termorch_kernel_core::image::ToolImage;
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+        use orcharness_kernel_core::engine::{Engine, EngineError, EngineStep, ToolResult};
+        use orcharness_kernel_core::image::ToolImage;
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
             return;
         }
         struct Recording(Arc<Mutex<Vec<usize>>>);
@@ -1911,11 +1911,11 @@ mod tests {
                 .success());
         }
         let harness = Harness::open(
-            termorch_kernel_core::HarnessConfig::new(dir.path().join("data")),
-            Arc::new(termorch_kernel_core::permissions::StaticApprover(
-                termorch_kernel_core::permissions::Decision::Allow,
+            orcharness_kernel_core::HarnessConfig::new(dir.path().join("data")),
+            Arc::new(orcharness_kernel_core::permissions::StaticApprover(
+                orcharness_kernel_core::permissions::Decision::Allow,
             )),
-            Arc::new(termorch_kernel_core::NullSink),
+            Arc::new(orcharness_kernel_core::NullSink),
         )
         .unwrap();
         let mut task = harness.create_task(&repo, "desk-img", "HEAD").unwrap();
@@ -1989,7 +1989,7 @@ mod tests {
     /// first turn; a session without those early controls would run it whole.
     #[test]
     fn a_worker_stopped_before_its_thread_starts_runs_nothing() {
-        if termorch_kernel_python::find_python().is_none() {
+        if orcharness_kernel_python::find_python().is_none() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -2020,11 +2020,11 @@ mod tests {
             assert!(ok);
         }
         let harness = Harness::open(
-            termorch_kernel_core::HarnessConfig::new(dir.path().join("data")),
-            Arc::new(termorch_kernel_core::permissions::StaticApprover(
-                termorch_kernel_core::permissions::Decision::Allow,
+            orcharness_kernel_core::HarnessConfig::new(dir.path().join("data")),
+            Arc::new(orcharness_kernel_core::permissions::StaticApprover(
+                orcharness_kernel_core::permissions::Decision::Allow,
             )),
-            Arc::new(termorch_kernel_core::NullSink),
+            Arc::new(orcharness_kernel_core::NullSink),
         )
         .unwrap();
         let view = |id: &str| TaskView {
@@ -2038,7 +2038,7 @@ mod tests {
             error: None,
         };
         let write = |file: &str| {
-            termorch_kernel_core::engine::ScriptedEngine::from_cells(&[&format!(
+            orcharness_kernel_core::engine::ScriptedEngine::from_cells(&[&format!(
                 "open({file:?}, 'w').write('x')"
             )])
         };

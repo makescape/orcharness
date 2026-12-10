@@ -1,8 +1,8 @@
 //! The repository a case runs in, made for the run.
 use super::{load, Source, UseCaseError};
+use orcharness_kernel_core::harness::placement::RUN_REPO;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use termorch_kernel_core::harness::placement::RUN_REPO;
 
 pub(super) fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
@@ -38,12 +38,12 @@ pub(super) fn git_in(dir: &Path, args: &[&str]) -> Result<String, String> {
 /// link into the user's object store, no hook.
 pub(super) fn fetch_source(source: &Source, repo: &Path) -> Result<(), String> {
     let path = match source.repo.strip_prefix("~/") {
-        Some(rest) => termorch_kernel_platform::home_dir()
+        Some(rest) => orcharness_kernel_platform::home_dir()
             .ok_or("HOME unknown")?
             .join(rest),
         None => PathBuf::from(&source.repo),
     };
-    let path = termorch_kernel_platform::canonicalize(&path)
+    let path = orcharness_kernel_platform::canonicalize(&path)
         .map_err(|e| format!("{}: {e}", source.repo))?;
     if source.commit.len() != 40 || !source.commit.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!(
@@ -102,10 +102,10 @@ pub fn prepare_repo(cases_dir: &Path, name: &str, run_dir: &Path) -> Result<Path
             .arg(&repo)
             .args(["-c", "core.hooksPath=/dev/null"])
             .args(args)
-            .env("GIT_AUTHOR_NAME", "termorch")
-            .env("GIT_AUTHOR_EMAIL", "termorch@localhost")
-            .env("GIT_COMMITTER_NAME", "termorch")
-            .env("GIT_COMMITTER_EMAIL", "termorch@localhost")
+            .env("GIT_AUTHOR_NAME", "orcharness")
+            .env("GIT_AUTHOR_EMAIL", "orcharness@localhost")
+            .env("GIT_COMMITTER_NAME", "orcharness")
+            .env("GIT_COMMITTER_EMAIL", "orcharness@localhost")
             .output()
             .map_err(|e| fail(e.to_string()))?;
         if !output.status.success() {
@@ -118,5 +118,5 @@ pub fn prepare_repo(cases_dir: &Path, name: &str, run_dir: &Path) -> Result<Path
 /// Absolute: check cells run from the worktree, and `--cases` may be relative.
 pub(super) fn case_dir(cases_dir: &Path, name: &str) -> PathBuf {
     let dir = cases_dir.join(name);
-    termorch_kernel_platform::canonicalize(&dir).unwrap_or(dir)
+    orcharness_kernel_platform::canonicalize(&dir).unwrap_or(dir)
 }

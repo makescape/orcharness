@@ -2,7 +2,7 @@
 //! does it: same data directory, so the same logins and pinned binaries.
 //!
 //! [`ENGINES`] is their registry: an engine is its crate plus one entry here, and an
-//! ACP agent one entry of `termorch_kernel_engine_acp::AGENTS`, made into an entry by [`acp`].
+//! ACP agent one entry of `orcharness_kernel_engine_acp::AGENTS`, made into an entry by [`acp`].
 //! The window reads the entries (`harness_engines`) instead of a list of its own,
 //! sub-agents may run on any of them their session's isolation allows, and the rest of the host only asks an
 //! [`EngineChoice`] what it can do, never which engine it is.
@@ -21,6 +21,17 @@ pub(crate) use acp::config as acp_config;
 pub(crate) use acp::{scripted, scripted_with, unsandboxed};
 
 use crate::programs::{self, Choice, Machine, Managed, ProgramSpec};
+use orcharness_kernel_core::engine::{engine_sandbox, Capabilities, Engine, ModelInfo};
+use orcharness_kernel_core::engine_env::SecretEnv;
+use orcharness_kernel_core::flags::Flags;
+use orcharness_kernel_core::harness::AgentSource;
+use orcharness_kernel_core::permissions::{Confinement, PermissionMode};
+use orcharness_kernel_engine_claude::accounts as claude_accounts;
+use orcharness_kernel_engine_claude::engine::ClaudeEngine;
+use orcharness_kernel_engine_claude::{auth as claude_auth, ClaudeConfig, Mode as ClaudeMode};
+use orcharness_kernel_engine_codex::accounts as codex_accounts;
+use orcharness_kernel_engine_codex::engine::CodexEngine;
+use orcharness_kernel_engine_codex::{CodexConfig, Mode as CodexMode};
 use serde::ser::{SerializeStruct, Serializer};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -29,35 +40,24 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
-use termorch_kernel_core::engine::{engine_sandbox, Capabilities, Engine, ModelInfo};
-use termorch_kernel_core::engine_env::SecretEnv;
-use termorch_kernel_core::flags::Flags;
-use termorch_kernel_core::harness::AgentSource;
-use termorch_kernel_core::permissions::{Confinement, PermissionMode};
-use termorch_kernel_engine_claude::accounts as claude_accounts;
-use termorch_kernel_engine_claude::engine::ClaudeEngine;
-use termorch_kernel_engine_claude::{auth as claude_auth, ClaudeConfig, Mode as ClaudeMode};
-use termorch_kernel_engine_codex::accounts as codex_accounts;
-use termorch_kernel_engine_codex::engine::CodexEngine;
-use termorch_kernel_engine_codex::{CodexConfig, Mode as CodexMode};
 
 /// An account of an engine with several, as the window lists it: id, name, never a
 /// secret. The shape of Claude Code's accounts; Codex's are made into it.
-pub use termorch_kernel_engine_claude::accounts::Account as EngineAccount;
+pub use orcharness_kernel_engine_claude::accounts::Account as EngineAccount;
 /// The account an engine runs on, named in the commands and the journal; `default`
 /// for an engine without accounts. The same ids for Claude Code and Codex (`default`,
 /// `cli`, lowercase slugs): only the engine tells two homonymous accounts apart.
-pub use termorch_kernel_engine_claude::accounts::AccountId;
+pub use orcharness_kernel_engine_claude::accounts::AccountId;
 
-/// How long Codex, Claude Code or an ACP agent may take before termorch gives up on
+/// How long Codex, Claude Code or an ACP agent may take before orcharness gives up on
 /// its turn, as in the CLI (`--turn-timeout`, 900 by default).
 ///
 /// - Measures: the engine's own time, from the prompt (`start_turn`, a continuation) and
-///   again from each tool result termorch sends back; a cell, a card or a `delegate`
+///   again from each tool result orcharness sends back; a cell, a card or a `delegate`
 ///   waited on is not counted. Once it is spent and the prompt accepted, a turn whose model
 ///   still writes (each engine's closed list of activity) is cut only after
-///   [`termorch_kernel_core::engine::ACTIVITY_WINDOW`] (300 s) without it, and at the latest at
-///   [`termorch_kernel_core::engine::ACTIVITY_CEILING`] (4) turn timeouts: a silent turn is cut
+///   [`orcharness_kernel_core::engine::ACTIVITY_WINDOW`] (300 s) without it, and at the latest at
+///   [`orcharness_kernel_core::engine::ACTIVITY_CEILING`] (4) turn timeouts: a silent turn is cut
 ///   at the same instant as before.
 /// - Origin: no reason is written in this repository; the value was already in the snapshot
 ///   imported when it was extracted (commit 9e2372e, 11/11/2026). The CLI has the same default.
@@ -65,8 +65,8 @@ pub use termorch_kernel_engine_claude::accounts::AccountId;
 ///   its session kept once the interrupt is confirmed, else stopped as a cap; an ACP agent is cancelled and stopped as a cap, Codex gets
 ///   `turn/interrupt` and keeps its thread.
 ///   The turn fails; the host starts a stopped engine again at the next message, without
-///   counting a crash ([`termorch_kernel_core::engine_exit::RestartBudget`]).
-/// - Changed: here, for the desktop, `termorch-kerneld` and `termorch-kernel-server` alike; the
+///   counting a crash ([`orcharness_kernel_core::engine_exit::RestartBudget`]).
+/// - Changed: here, for the desktop, `orcharness-kerneld` and `orcharness-kernel-server` alike; the
 ///   machine host has no setting. Once the provider took the prompt, a requested stop does
 ///   not wait for it (`STOP_POLL`).
 const TURN_TIMEOUT: Duration = Duration::from_secs(900);
@@ -108,7 +108,7 @@ pub struct Connection<'a> {
     pub identity: &'a EngineIdentity,
     pub data_dir: &'a Path,
     pub capabilities: Capabilities,
-    pub sandbox: Option<termorch_kernel_sandbox::EngineSandbox>,
+    pub sandbox: Option<orcharness_kernel_sandbox::EngineSandbox>,
     pub worktree: &'a Path,
     pub notes: Option<String>,
     /// The task's project rules (`Task::rules`), the same block for every engine.
@@ -163,11 +163,11 @@ enum Driver {
     Native {
         connect: fn(Connection<'_>) -> Result<Box<dyn Engine>, String>,
         models: fn(&EngineIdentity, &Path) -> Result<Vec<ModelInfo>, String>,
-        /// Installs its pinned version in the data directory, if termorch knows how.
+        /// Installs its pinned version in the data directory, if orcharness knows how.
         install: Option<Installer>,
     },
-    /// An agent of the Agent Client Protocol, driven by `termorch-kernel-engine-acp`.
-    Acp(&'static termorch_kernel_engine_acp::AcpAgent),
+    /// An agent of the Agent Client Protocol, driven by `orcharness-kernel-engine-acp`.
+    Acp(&'static orcharness_kernel_engine_acp::AcpAgent),
     /// A direct API provider. No CLI, runtime installation or local engine process.
     Api {
         connect: fn(Connection<'_>) -> Result<Box<dyn Engine>, String>,
@@ -309,7 +309,7 @@ impl TokenReport {
 }
 
 /// The entries in the order of the model picker: the engines of their own crates, then
-/// one per ACP agent termorch knows (`termorch_kernel_engine_acp::AGENTS`).
+/// one per ACP agent orcharness knows (`orcharness_kernel_engine_acp::AGENTS`).
 pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
     let mut engines = vec![
         Entry {
@@ -377,10 +377,10 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
                 }),
             },
             program: Some(ProgramSpec {
-                env: "TERMORCH_KERNEL_CODEX",
+                env: "ORCHARNESS_KERNEL_CODEX",
                 machine: Machine::Find(crate::programs::codex_on_machine),
-                managed: Managed::At(termorch_kernel_engine_codex::installed_program),
-                validated: termorch_kernel_engine_codex::CODEX_VERSION,
+                managed: Managed::At(orcharness_kernel_engine_codex::installed_program),
+                validated: orcharness_kernel_engine_codex::CODEX_VERSION,
                 contract: Some(&crate::compat::contracts::CODEX),
             }),
         },
@@ -436,10 +436,10 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
             },
             // Any version runs, as T3 Code runs it: the manifest only advises.
             program: Some(ProgramSpec {
-                env: "TERMORCH_KERNEL_CLAUDE",
+                env: "ORCHARNESS_KERNEL_CLAUDE",
                 machine: Machine::Find(claude_on_machine),
                 managed: Managed::None,
-                validated: termorch_kernel_engine_claude::CLAUDE_VERSION,
+                validated: orcharness_kernel_engine_claude::CLAUDE_VERSION,
                 contract: Some(&crate::compat::contracts::CLAUDE),
             }),
         },
@@ -448,10 +448,10 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
     // Every ACP agent is a kernel engine. OpenCode, validated by its contract test
     // (`tests/opencode.rs`), is offered without dev mode; another one stays on trial.
     engines.extend(
-        termorch_kernel_engine_acp::AGENTS
+        orcharness_kernel_engine_acp::AGENTS
             .iter()
             .map(|agent| Entry {
-                trial: agent.id != termorch_kernel_engine_acp::opencode::OPENCODE.id,
+                trial: agent.id != orcharness_kernel_engine_acp::opencode::OPENCODE.id,
                 ..acp::entry(agent)
             }),
     );
@@ -535,8 +535,8 @@ impl crate::HarnessHost {
             cfg!(windows),
             ready
                 .flags
-                .on(termorch_kernel_core::flags::Flag::EngineSandbox),
-            termorch_kernel_sandbox::loopback_status,
+                .on(orcharness_kernel_core::flags::Flag::EngineSandbox),
+            orcharness_kernel_sandbox::loopback_status,
         );
         mark_loopback_refusal(&mut result, refusal)?;
         Ok(result)
@@ -575,7 +575,7 @@ pub(crate) fn mark_loopback_refusal(
         return Ok(());
     };
     for entry in engines.as_array_mut().ok_or("engine registry unreadable")? {
-        let needs_loopback = termorch_kernel_engine_acp::AGENTS
+        let needs_loopback = orcharness_kernel_engine_acp::AGENTS
             .iter()
             .any(|agent| agent.loopback && entry["id"] == agent.id);
         if needs_loopback {
@@ -668,7 +668,7 @@ impl EngineChoice {
         ))
     }
 
-    /// termorch installs a copy of its validated version (Codex, an ACP agent's release).
+    /// orcharness installs a copy of its validated version (Codex, an ACP agent's release).
     pub fn has_managed_program(self) -> bool {
         self.runtime()
             .0
@@ -677,8 +677,8 @@ impl EngineChoice {
             .is_some_and(|spec| !matches!(spec.managed, Managed::None))
     }
 
-    /// The version of termorch's copy (its validated one), `installed` or not on this
-    /// machine; `None` for an engine termorch installs no copy of (Claude Code).
+    /// The version of orcharness's copy (its validated one), `installed` or not on this
+    /// machine; `None` for an engine orcharness installs no copy of (Claude Code).
     pub fn managed_copy(self, data_dir: &Path) -> Option<(&'static str, bool)> {
         let spec = self.runtime().0.program.as_ref()?;
         let path = spec.managed_program(data_dir)?;
@@ -692,7 +692,7 @@ impl EngineChoice {
         if choice.source != programs::Source::Missing {
             return Some(choice);
         }
-        termorch_kernel_platform::shell_path::refresh_login_path();
+        orcharness_kernel_platform::shell_path::refresh_login_path();
         self.program(data_dir)
     }
 
@@ -742,19 +742,19 @@ impl EngineChoice {
         Self::of_provider(provider)
     }
 
-    /// The ACP agent it is, when its entry says how termorch sets it up (OpenCode):
+    /// The ACP agent it is, when its entry says how orcharness sets it up (OpenCode):
     /// install, connections of its providers. Refused for any other engine.
-    pub fn agent_setup(self) -> Result<&'static termorch_kernel_engine_acp::AcpAgent, String> {
+    pub fn agent_setup(self) -> Result<&'static orcharness_kernel_engine_acp::AcpAgent, String> {
         match self.0.driver {
             Driver::Acp(agent) if agent.setup.is_some() => Ok(agent),
             _ => Err(format!(
-                "{} is not set up this way from termorch",
+                "{} is not set up this way from orcharness",
                 self.0.name
             )),
         }
     }
 
-    /// Installs its pinned version in the data directory; refused for an engine termorch
+    /// Installs its pinned version in the data directory; refused for an engine orcharness
     /// does not install (Claude Code).
     pub fn install(
         self,
@@ -765,7 +765,7 @@ impl EngineChoice {
         self.0
             .driver
             .install(data_dir, cancelled, on_progress)
-            .unwrap_or_else(|| Err(format!("{} is not installed from termorch", self.0.name)))
+            .unwrap_or_else(|| Err(format!("{} is not installed from orcharness", self.0.name)))
     }
 
     /// What its provider instances may be.
@@ -809,11 +809,11 @@ impl fmt::Debug for EngineChoice {
 /// Connects the engine (its account is checked there) and points it at the worktree.
 /// `account`: the engine's account, refused if it is gone, never replaced by another;
 /// an engine without accounts has one. `notes` go to the engine's instructions (the
-/// recap of a reopened task), after `rules`, the project rules termorch read for the
+/// recap of a reopened task), after `rules`, the project rules orcharness read for the
 /// task. `delegates`: it also gets `delegate`, which a sub-agent never does. `workers`:
 /// it also gets `spawn_task`, `wait` and `result`, which a worker never does. `mcp`: the
 /// task has MCP servers, which its kernel reaches by `tools`; `mcp_tools`: the native tools
-/// of those with `codemode: false` ([`termorch_kernel_core::harness::Harness::native_mcp_tools`]).
+/// of those with `codemode: false` ([`orcharness_kernel_core::harness::Harness::native_mcp_tools`]).
 /// `program`: the one [`EngineChoice::program`] chose and the session journaled; `None`
 /// chooses it here (a sub-agent).
 // One argument per thing a session decides.
@@ -829,7 +829,7 @@ pub fn connect(
     delegates: bool,
     workers: bool,
     mcp: bool,
-    mcp_tools: Vec<termorch_kernel_core::engine::ToolSpec>,
+    mcp_tools: Vec<orcharness_kernel_core::engine::ToolSpec>,
     program: Option<Choice>,
 ) -> Result<Box<dyn Engine>, String> {
     connect_ahead(
@@ -850,12 +850,12 @@ pub(crate) fn connect_ahead(
     delegates: bool,
     workers: bool,
     mcp: bool,
-    mcp_tools: Vec<termorch_kernel_core::engine::ToolSpec>,
+    mcp_tools: Vec<orcharness_kernel_core::engine::ToolSpec>,
     program: Option<Choice>,
     ahead: bool,
     sessions: bool,
 ) -> Result<Box<dyn Engine>, String> {
-    termorch_kernel_sandbox::require().map_err(|e| e.to_string())?;
+    orcharness_kernel_sandbox::require().map_err(|e| e.to_string())?;
     let capabilities = Capabilities {
         agents: delegates,
         workers,
@@ -900,7 +900,7 @@ pub(crate) fn codex_config(
 /// Claude Code's program, found as its crate finds it: the machine's current one
 /// (`~/.local/bin`, then the PATH without shell wrappers), whatever its version.
 fn claude_on_machine() -> Vec<PathBuf> {
-    let found = PathBuf::from(termorch_kernel_engine_claude::default_program());
+    let found = PathBuf::from(orcharness_kernel_engine_claude::default_program());
     if found.is_absolute() && found.is_file() {
         vec![found]
     } else {
@@ -936,7 +936,7 @@ fn codex_identity_config(
     };
     config.secret_env = identity.secret_env.clone();
     if identity.endpoint == Some(crate::providers::Endpoint::Openrouter) {
-        config.gateway = Some(termorch_kernel_engine_codex::Gateway::OpenRouter);
+        config.gateway = Some(orcharness_kernel_engine_codex::Gateway::OpenRouter);
     }
     Ok(config)
 }
@@ -965,14 +965,14 @@ pub(crate) fn claude_identity_config(
     };
     config.secret_env = identity.secret_env.clone();
     if identity.endpoint == Some(crate::providers::Endpoint::Openrouter) {
-        config.gateway = Some(termorch_kernel_engine_claude::Gateway::OpenRouter);
+        config.gateway = Some(orcharness_kernel_engine_claude::Gateway::OpenRouter);
     }
     Ok(config)
 }
 
 fn connect_codex(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
     let mut config = codex_identity_config(at.data_dir, at.identity, at.program.as_ref())?;
-    config.mode = CodexMode::Termorch;
+    config.mode = CodexMode::Orcharness;
     config.capabilities = at.capabilities.clone();
     config.sandbox = at.sandbox;
     config.extra_instructions = at.notes;
@@ -986,24 +986,25 @@ fn connect_codex(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
 /// `--claude-cache-ttl` sets it: `5m` or `1h`. Unset, Claude Code keeps its own choice (one
 /// hour on a subscription). One hour pays a write twice the input price instead of 1.25
 /// times, and keeps the cache across a pause of up to an hour (a card left waiting).
-pub const CLAUDE_CACHE_TTL_ENV: &str = "TERMORCH_KERNEL_CLAUDE_CACHE_TTL";
+pub const CLAUDE_CACHE_TTL_ENV: &str = "ORCHARNESS_KERNEL_CLAUDE_CACHE_TTL";
 
 /// The Claude Code configuration of a session, before its engine connects.
 fn claude_config(at: &Connection<'_>) -> Result<ClaudeConfig, String> {
     let mut config = claude_identity_config(at.data_dir, at.identity)?;
     config.prompt_cache_ttl = match std::env::var(CLAUDE_CACHE_TTL_ENV) {
         Ok(value) if !value.is_empty() => Some(
-            termorch_kernel_engine_claude::CacheTtl::parse(&value)
+            orcharness_kernel_engine_claude::CacheTtl::parse(&value)
                 .map_err(|error| format!("{CLAUDE_CACHE_TTL_ENV}: {error}"))?,
         ),
         _ => None,
     };
     config.refusal_fallback = at
         .flags
-        .on(termorch_kernel_core::flags::Flag::ClaudeRefusalFallback);
-    if at.flags.on(termorch_kernel_core::flags::Flag::ClaudeSdk) {
+        .on(orcharness_kernel_core::flags::Flag::ClaudeRefusalFallback);
+    if at.flags.on(orcharness_kernel_core::flags::Flag::ClaudeSdk) {
         config.sdk_bridge = Some(
-            termorch_kernel_engine_claude::sdk::program(at.data_dir).map_err(|e| e.to_string())?,
+            orcharness_kernel_engine_claude::sdk::program(at.data_dir)
+                .map_err(|e| e.to_string())?,
         );
         config.configure_auto_classifier(at.flags, Confinement::current());
     }
@@ -1011,9 +1012,9 @@ fn claude_config(at: &Connection<'_>) -> Result<ClaudeConfig, String> {
     if let Some(chosen) = at.program.as_ref().and_then(|p| p.chosen.as_ref()) {
         config.program = vec![chosen.path.clone().into_os_string()];
     }
-    config.mode = ClaudeMode::Termorch;
+    config.mode = ClaudeMode::Orcharness;
     // A task's sessions are kept, so that it goes on in its own when reopened or restarted:
-    // in termorch's folder of the account (`CLAUDE_CONFIG_DIR`), removed with the task.
+    // in orcharness's folder of the account (`CLAUDE_CONFIG_DIR`), removed with the task.
     // Never in the machine's `~/.claude`, the CLI login's own folder.
     config.persist_session = at.sessions;
     config.capabilities = at.capabilities.clone();
@@ -1043,9 +1044,9 @@ fn connect_claude(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
 pub(crate) fn web_search_fallback(
     data_dir: &Path,
     worktree: &Path,
-    deadline: &termorch_kernel_core::harness::AgentDeadline,
-) -> Result<Box<dyn Engine>, termorch_kernel_core::engine::EngineError> {
-    use termorch_kernel_core::engine::EngineError;
+    deadline: &orcharness_kernel_core::harness::AgentDeadline,
+) -> Result<Box<dyn Engine>, orcharness_kernel_core::engine::EngineError> {
+    use orcharness_kernel_core::engine::EngineError;
 
     let claude = EngineChoice::parse("claude").expect("registered Claude");
     let codex = EngineChoice::parse("codex").expect("registered Codex");
@@ -1202,17 +1203,17 @@ impl AgentSource for Agents {
             ));
         }
         let notes = Some(if choice.is_native() {
-            notes.replace(termorch_kernel_core::engine::AGENT_NOTE,
+            notes.replace(orcharness_kernel_core::engine::AGENT_NOTE,
                 "You are a read-only sub-agent. Another agent assigned this task and reads your report. Use native read-only tools, never edit files, run commands that modify state, or request additional permissions.")
                 .replace("except that your kernel stays read-only", "except that your tools stay read-only")
         } else {
             notes.to_owned()
         });
         let identity = self.identity_for(choice)?;
-        // A sub-agent's kernel has no `termorch.service`: its instructions say none.
+        // A sub-agent's kernel has no `orcharness.service`: its instructions say none.
         let flags = self
             .flags
-            .without(termorch_kernel_core::flags::Flag::SecretsBroker);
+            .without(orcharness_kernel_core::flags::Flag::SecretsBroker);
         connect(
             choice,
             &identity,
@@ -1260,7 +1261,7 @@ fn codex_account(account: codex_accounts::Account) -> EngineAccount {
 }
 
 /// The ChatGPT accounts of this machine: the CLI's login first when its `auth.json`
-/// holds one, then termorch's default account (`codex-home`), then the others. The
+/// holds one, then orcharness's default account (`codex-home`), then the others. The
 /// default one always stays: it is also where it falls back on the CLI's login.
 fn codex_account_list(at: &Listing<'_>) -> Result<Vec<EngineAccount>, String> {
     let mut list: Vec<EngineAccount> = codex_accounts::list(at.data_dir)
@@ -1275,12 +1276,12 @@ fn codex_account_list(at: &Listing<'_>) -> Result<Vec<EngineAccount>, String> {
 }
 
 /// The Claude accounts of this machine: the CLI's login first when Claude Code is
-/// signed in without termorch, then termorch's default account, then the others. A
+/// signed in without orcharness, then orcharness's default account, then the others. A
 /// signed-out default account is left out beside a usable one (`shown`).
 fn claude_account_list(at: &Listing<'_>) -> Result<Vec<EngineAccount>, String> {
     let mut list = claude_accounts::list(at.data_dir).map_err(|e| e.to_string())?;
     // `claude auth status` runs Claude Code: not without the sandbox.
-    if termorch_kernel_sandbox::require().is_err() {
+    if orcharness_kernel_sandbox::require().is_err() {
         return Ok(list);
     }
     if let Some(cli) = claude_accounts::cli_account(at.data_dir) {
@@ -1298,14 +1299,14 @@ fn claude_account_list(at: &Listing<'_>) -> Result<Vec<EngineAccount>, String> {
 
 fn claude_models(identity: &EngineIdentity, data_dir: &Path) -> Result<Vec<ModelInfo>, String> {
     let mut config = claude_identity_config(data_dir, identity)?;
-    config.mode = ClaudeMode::Termorch;
-    termorch_kernel_engine_claude::engine::models(config, data_dir).map_err(|e| e.to_string())
+    config.mode = ClaudeMode::Orcharness;
+    orcharness_kernel_engine_claude::engine::models(config, data_dir).map_err(|e| e.to_string())
 }
 
 /// A real install entry point with a deterministic, offline installer.
 #[cfg(all(test, not(windows), not(feature = "server")))]
 pub(crate) fn reset_installer(install: Installer) -> EngineChoice {
-    let mut entry = acp::entry(&termorch_kernel_engine_acp::AGENTS[0]);
+    let mut entry = acp::entry(&orcharness_kernel_engine_acp::AGENTS[0]);
     entry.id = "reset-installer";
     entry.driver = Driver::Native {
         connect: |_| unreachable!("install fixture cannot run turns"),
@@ -1386,7 +1387,7 @@ mod tests {
     }
 
     /// The host sets the lifetime of Claude Code's cache writes from
-    /// `TERMORCH_KERNEL_CLAUDE_CACHE_TTL`, as the CLI does from `--claude-cache-ttl`; unset,
+    /// `ORCHARNESS_KERNEL_CLAUDE_CACHE_TTL`, as the CLI does from `--claude-cache-ttl`; unset,
     /// Claude Code keeps its own; a wrong value is refused in French.
     #[test]
     fn the_claude_cache_ttl_of_the_machine_reaches_claude_code() {
@@ -1554,7 +1555,7 @@ mod tests {
     /// What each endpoint's engine gets, as the host builds its configuration.
     #[test]
     fn an_openrouter_identity_sets_each_engine_up_for_the_gateway() {
-        use termorch_kernel_core::engine_env::{SecretEnv, SecretValue};
+        use orcharness_kernel_core::engine_env::{SecretEnv, SecretValue};
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("instances/x");
         let key = |name: &str| {
@@ -1573,7 +1574,7 @@ mod tests {
         let claude = claude_identity_config(dir.path(), &identity("ANTHROPIC_AUTH_TOKEN")).unwrap();
         assert_eq!(
             claude.gateway,
-            Some(termorch_kernel_engine_claude::Gateway::OpenRouter)
+            Some(orcharness_kernel_engine_claude::Gateway::OpenRouter)
         );
         assert_eq!(claude.config_dir, home);
         let command = claude.base_command().unwrap();
@@ -1596,7 +1597,7 @@ mod tests {
             codex_identity_config(dir.path(), &identity("OPENROUTER_API_KEY"), None).unwrap();
         assert_eq!(
             codex.gateway,
-            Some(termorch_kernel_engine_codex::Gateway::OpenRouter)
+            Some(orcharness_kernel_engine_codex::Gateway::OpenRouter)
         );
         assert!(codex.cli_home.is_none() && codex.codex_home == home);
         // The direct API: no gateway, the key under its own name.
@@ -1682,7 +1683,7 @@ mod tests {
         let view = serde_json::to_value(opencode.0).unwrap();
         assert_eq!(view["terminalLogin"], true);
         assert!(view.get("native").is_none(), "{view}");
-        // Neither an engine without a setup of termorch's nor a native one says so.
+        // Neither an engine without a setup of orcharness's nor a native one says so.
         for id in ENGINE_IDS.iter().filter(|id| **id != "opencode") {
             let view = serde_json::to_value(EngineChoice::parse(id).unwrap().0).unwrap();
             assert!(view.get("terminalLogin").is_none(), "{id}");

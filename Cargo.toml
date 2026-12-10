@@ -7,37 +7,37 @@ exclude = ["kernel/claude-sdk"]
 resolver = "2"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
 
 # Dependency versions belong to this workspace; consumers lock their own resolution.
 [workspace.dependencies]
-# Masking the secret values of a task's folder in every output (termorch-kernel-core, secret_values).
+# Masking the secret values of a task's folder in every output (orcharness-kernel-core, secret_values).
 aho-corasick = "1"
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-termorch-kernel-api = { path = "kernel/api" }
-termorch-kernel-bench = { path = "kernel/bench" }
+orcharness-kernel-api = { path = "kernel/api" }
+orcharness-kernel-bench = { path = "kernel/bench" }
 # Without its default `orchestration`: a crate that needs workers, plans or the review
-# loop enables it (termorch-kernel-host, the CLI); the others build against the core alone.
-termorch-kernel-core = { path = "kernel/core", default-features = false }
-termorch-kernel-engine-acp = { path = "kernel/engine-acp" }
-termorch-kernel-engine-claude = { path = "kernel/engine-claude" }
-termorch-kernel-engine-codex = { path = "kernel/engine-codex" }
-termorch-kernel-git = { path = "kernel/git" }
-# A machine's harness (bins termorch-kernel-server and termorch-kerneld); a client takes it by path.
-termorch-kernel-host = { path = "kernel/host" }
-termorch-kernel-python = { path = "kernel/python" }
-termorch-kernel-mcp = { path = "kernel/mcp" }
-termorch-kernel-platform = { path = "kernel/platform" }
-termorch-kernel-frames = { path = "kernel/frames" }
+# loop enables it (orcharness-kernel-host, the CLI); the others build against the core alone.
+orcharness-kernel-core = { path = "kernel/core", default-features = false }
+orcharness-kernel-engine-acp = { path = "kernel/engine-acp" }
+orcharness-kernel-engine-claude = { path = "kernel/engine-claude" }
+orcharness-kernel-engine-codex = { path = "kernel/engine-codex" }
+orcharness-kernel-git = { path = "kernel/git" }
+# A machine's harness (bins orcharness-kernel-server and orcharness-kerneld); a client takes it by path.
+orcharness-kernel-host = { path = "kernel/host" }
+orcharness-kernel-python = { path = "kernel/python" }
+orcharness-kernel-mcp = { path = "kernel/mcp" }
+orcharness-kernel-platform = { path = "kernel/platform" }
+orcharness-kernel-frames = { path = "kernel/frames" }
 # The contract between a client and the harness: serde and serde_json only (harness/host).
-termorch-rpc = { path = "rpc" }
-termorch-kernel-search = { path = "kernel/search" }
-termorch-kernel-sandbox = { path = "kernel/sandbox" }
-termorch-kernel-store = { path = "kernel/store" }
+orcharness-rpc = { path = "rpc" }
+orcharness-kernel-search = { path = "kernel/search" }
+orcharness-kernel-sandbox = { path = "kernel/sandbox" }
+orcharness-kernel-store = { path = "kernel/store" }
 flate2 = "1"
 globset = "0.4.21"
 http-body-util = "0.1.5"
@@ -52,10 +52,10 @@ rayon = "1.12"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 regex = "1.13"
 regex-syntax = "0.8.11"
-# HTTPS of termorch-kernel-host only (harness/host): never in harness/crates.
+# HTTPS of orcharness-kernel-host only (harness/host): never in harness/crates.
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
-# TLS of the MCP client, on ring: no aws-lc (cmake, nasm) in the musl build of termorch-kernel-server.
+# TLS of the MCP client, on ring: no aws-lc (cmake, nasm) in the musl build of orcharness-kernel-server.
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-platform-verifier = "0.7.1"
 serde = { version = "1", features = ["derive"] }
@@ -64,9 +64,9 @@ sha2 = "0.10"
 tar = "0.4"
 thiserror = "2"
 tempfile = "3"
-# TypeScript of the wire contract (termorch-rpc), in its tests only: never in a build.
+# TypeScript of the wire contract (orcharness-rpc), in its tests only: never in a build.
 ts-rs = "12.0.1"
-# Codex's `config.toml` (termorch-kernel-core, mcp_servers/codex.rs): parse only, spans kept,
+# Codex's `config.toml` (orcharness-kernel-core, mcp_servers/codex.rs): parse only, spans kept,
 # tables in file order; no serde, no writer.
 toml = { version = "1.2.3", default-features = false, features = ["parse", "preserve_order"] }
 tokio = { version = "1.54", features = ["macros", "net", "rt", "signal", "sync", "time"] }

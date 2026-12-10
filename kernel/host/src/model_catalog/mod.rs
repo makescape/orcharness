@@ -122,7 +122,7 @@ fn load(data_dir: &Path, source: Source) -> State {
     if let Err(error) = &read {
         if path(data_dir, source).exists() {
             eprintln!(
-                "[termorch] catalog {} unreadable, embedded copy used: {error}",
+                "[orcharness] catalog {} unreadable, embedded copy used: {error}",
                 source.file()
             );
         }
@@ -165,7 +165,7 @@ pub fn current(data_dir: &Path, source: Source) -> Arc<Value> {
 
 /// `off` keeps the catalogs this host has, downloading none: a test binary of its own
 /// (`tests/*.rs`), which the library's `cfg!(test)` does not cover, reaches no network.
-pub const REFRESH_ENV: &str = "TERMORCH_KERNEL_MODEL_CATALOG";
+pub const REFRESH_ENV: &str = "ORCHARNESS_KERNEL_MODEL_CATALOG";
 
 fn refresh_off() -> bool {
     std::env::var(REFRESH_ENV).is_ok_and(|value| value == "off")
@@ -189,7 +189,7 @@ pub fn start(data_dir: &Path) {
                 std::thread::park_timeout(std::time::Duration::from_secs(3600));
             });
         if let Err(error) = spawned {
-            eprintln!("[termorch] catalogs not refreshed: {error}");
+            eprintln!("[orcharness] catalogs not refreshed: {error}");
         }
     }
 }

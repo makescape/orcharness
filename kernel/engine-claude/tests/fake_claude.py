@@ -408,7 +408,7 @@ def run_mode(prompt, mode, web):
         for resumable in cuts:
             reasoning_cut({**request(0, 0), "model": "claude-opus-5-5"}, resumable=resumable)
         if mode == "reasoning_resumable_limit":
-            return  # Termorch must interrupt after the third cut it leaves to Claude Code.
+            return  # Orcharness must interrupt after the third cut it leaves to Claude Code.
     if reasoning_cut_done and os.environ.get("FAKE_CUT_FOLLOWUP") == "text":
         assistant([{"type": "text", "text": "Answer after the output limit."}],
                   api=request(0, 500) if mode == "reasoning_resumable" else None,
@@ -784,7 +784,7 @@ def main():
                           "subscriptionType": "max" if signed_in else None,
                           "configDirectory": os.environ.get("CLAUDE_CONFIG_DIR")}))
         return
-    # `-p` from termorch; the Agent SDK (bridge) starts the CLI in stream-json without it.
+    # `-p` from orcharness; the Agent SDK (bridge) starts the CLI in stream-json without it.
     if "-p" in args or "--input-format" in args:
         open_session(args)
         if os.environ.get("FAKE_LIFETIME"):

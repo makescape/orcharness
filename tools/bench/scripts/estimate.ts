@@ -20,16 +20,20 @@ const [results, ...cases] = args.slice(0, split)
 const [engines, grant, account, repeatText, refTokens, refSeconds, refUsd, refSource] = args.slice(split + 1)
 const repeat = Number(repeatText)
 // Engines have been named provider@harness since 07/11/2026; an older table keeps the previous names (same table as
-// `ENGINE_ALIASES` of termorch-kernel-bench, `usecase/names.rs`).
+// `ENGINE_ALIASES` of orcharness-kernel-bench, `usecase/names.rs`).
 const ALIASES: { [old: string]: string } = {
-  termorch: 'codex@termorch',
+  orcharness: 'codex@orcharness',
   codex: 'codex@natif',
-  'termorch-claude': 'claude@termorch',
+  'orcharness-claude': 'claude@orcharness',
   claude: 'claude@natif',
   'claude-bypass': 'claude@bypass',
   cursor: 'cursor@natif',
 }
-const canonical = (engine: string) => ALIASES[engine] ?? engine
+const canonical = (engine: string) => {
+  const name = engine.replace(/^termorcharness(?=-claude$|$)/, 'orcharness')
+    .replace(/@termorch(?:arness)?$/, '@orcharness')
+  return ALIASES[name] ?? name
+}
 const same = (a: string[] = [], b: string[]) => a.length === b.length && [...a].sort().join() === [...b].sort().join()
 // `bench` writes `once` when no scope is given.
 const grantOf = (value: string) => value === '' ? 'once' : value
@@ -43,11 +47,11 @@ function latest(subset: boolean): { file: string; record: Record } | null {
   try { files = readdirSync(results).filter((name) => name.endsWith('.md')).sort().reverse() } catch { return null }
   for (const file of files) {
     const text = readFileSync(join(results, file), 'utf8')
-    const block = text.match(/```json (?:termorcharness|termorch-kernel)-bench\n([\s\S]*?)\n```/)
+    const block = text.match(/```json (?:termorcharness|termorch-kernel|orcharness-kernel)-bench\n([\s\S]*?)\n```/)
     if (!block) continue
     let record: Record
     try { record = JSON.parse(block[1]) } catch { continue }
-    if (record.format !== 'termorch-kernel-bench/1' || !record.repeat || !record.runs?.length) continue
+    if (!['termorcharness-bench/1', 'termorch-kernel-bench/1', 'orcharness-kernel-bench/1'].includes(record.format ?? '') || !record.repeat || !record.runs?.length) continue
     const engineMatch = subset ? covers(record.engines) : same(record.engines?.map(canonical), wanted)
     if (!same(record.cases, cases) || !engineMatch || (record.grant ?? 'once') !== grantOf(grant)) continue
     // A table from before 07/11/2026 has no account: it ran on `default`.
@@ -89,4 +93,4 @@ if (!found && usesClaude && account !== 'default') console.log(`               (
 const cost = (times: number) => usd === null ? 'Claude cost not measured' : `${(usd * times).toFixed(2)} $ on the Claude side at the public price`
 console.log(`Per run:       ${k(tokens)} tokens · ${minutes(seconds)} · ${cost(1)}`)
 console.log(`Campaign ×${repeat}: ${k(tokens * repeat)} tokens · ${minutes(seconds * repeat)} · ${cost(repeat)}`)
-console.log("Subscriptions: ChatGPT and Claude are not billed per token, but the campaign uses their quotas (see `termorch-kernel status`).")
+console.log("Subscriptions: ChatGPT and Claude are not billed per token, but the campaign uses their quotas (see `orcharness-kernel status`).")

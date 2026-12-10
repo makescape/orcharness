@@ -1,13 +1,17 @@
 //! A closed OpenCode task reopened through the daemon (`harness_close`, then
-//! `harness_resume` on a new `termorch-kerneld`) goes on in its own session: `session/load`,
+//! `harness_resume` on a new `orcharness-kerneld`) goes on in its own session: `session/load`,
 //! whatever the runtime options, never a recap in a new session. Once with the scripted
-//! ACP agent of `termorch-kernel-engine-acp` standing for OpenCode, once with the real
-//! OpenCode the contract validates (`TERMORCH_KERNEL_OPENCODE`, skipped unless it is that
-//! version, failed then under `TERMORCH_KERNEL_CONTRACT_REQUIRED=1`).
+//! ACP agent of `orcharness-kernel-engine-acp` standing for OpenCode, once with the real
+//! OpenCode the contract validates (`ORCHARNESS_KERNEL_OPENCODE`, skipped unless it is that
+//! version, failed then under `ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1`).
 // The local daemon refuses to start when the server feature enables the SSH host backend.
 #![cfg(all(unix, not(feature = "server")))]
 #[path = "../../cli/tests/support/executable.rs"]
 mod executable_fixture;
+use orcharness_kernel_core::flags::{write_file, Flag};
+use orcharness_kernel_host::daemon::client::{Client, CALL_LIMIT};
+use orcharness_kernel_host::daemon::local;
+use orcharness_kernel_sandbox::testing::{backend_or_skip, skip};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -15,12 +19,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use termorch_kernel_core::flags::{write_file, Flag};
-use termorch_kernel_host::daemon::client::{Client, CALL_LIMIT};
-use termorch_kernel_host::daemon::local;
-use termorch_kernel_sandbox::testing::{backend_or_skip, skip};
 
-const TERMORCH_KERNELD: &str = env!("CARGO_BIN_EXE_termorch-kerneld");
+const ORCHARNESS_KERNELD: &str = env!("CARGO_BIN_EXE_orcharness-kerneld");
 const TASK: &str = "desk-opencode-resume";
 const WAIT: Duration = Duration::from_secs(180);
 
@@ -44,7 +44,7 @@ impl Write for Input {
     }
 }
 
-/// `termorch-kerneld --stdio` with `TERMORCH_KERNEL_OPENCODE` set for it alone.
+/// `orcharness-kerneld --stdio` with `ORCHARNESS_KERNEL_OPENCODE` set for it alone.
 struct Daemon {
     child: Child,
     input: Input,
@@ -60,11 +60,11 @@ impl Drop for Daemon {
 
 impl Daemon {
     fn start(data: &Path, opencode: &Path) -> Self {
-        let mut child = Command::new(TERMORCH_KERNELD)
+        let mut child = Command::new(ORCHARNESS_KERNELD)
             .arg(local::STDIO_ARG)
             .arg("--data")
             .arg(data)
-            .env("TERMORCH_KERNEL_OPENCODE", opencode)
+            .env("ORCHARNESS_KERNEL_OPENCODE", opencode)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -129,7 +129,10 @@ impl Daemon {
         self.input.0.lock().unwrap().take();
         let deadline = Instant::now() + WAIT;
         while self.child.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "termorch-kerneld does not stop");
+            assert!(
+                Instant::now() < deadline,
+                "orcharness-kerneld does not stop"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -232,7 +235,7 @@ fn inits(daemon: &Daemon) -> Vec<(String, bool)> {
 /// total is 0.50, then 1.00. `None` once skipped.
 fn scripted(dir: &Path, extra: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
     backend_or_skip()?;
-    let Some(python) = termorch_kernel_python::find_python() else {
+    let Some(python) = orcharness_kernel_python::find_python() else {
         skip("the scripted agent is a Python 3 script, not found here");
         return None;
     };
@@ -580,10 +583,10 @@ fn a_closed_task_resumes_in_its_opencode_session_through_the_daemon() {
     if backend_or_skip().is_none() {
         return;
     }
-    let validated = termorch_kernel_engine_acp::opencode::OPENCODE_VERSION;
-    let Some(program) = std::env::var_os("TERMORCH_KERNEL_OPENCODE").map(PathBuf::from) else {
+    let validated = orcharness_kernel_engine_acp::opencode::OPENCODE_VERSION;
+    let Some(program) = std::env::var_os("ORCHARNESS_KERNEL_OPENCODE").map(PathBuf::from) else {
         skip(format_args!(
-            "OpenCode {validated} not given: TERMORCH_KERNEL_OPENCODE"
+            "OpenCode {validated} not given: ORCHARNESS_KERNEL_OPENCODE"
         ));
         return;
     };
@@ -639,7 +642,7 @@ fn a_closed_task_resumes_in_its_opencode_session_through_the_daemon() {
         .iter()
         .all(|p| p["isolation"] == "kernel"));
     let requests = requests.lock().unwrap();
-    // Under the daemon's own configuration: termorch's kernel tools only, `run_code`
+    // Under the daemon's own configuration: orcharness's kernel tools only, `run_code`
     // and `delegate` (the task delegates on a confined host).
     for request in requests.iter().filter(|r| r["tools"].is_array()) {
         let mut tools: Vec<&str> = request["tools"]

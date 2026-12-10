@@ -7,17 +7,17 @@ use super::super::turn::{MAX_CONTINUED, MAX_CONTINUED_AFTER_CUT};
 use super::super::{cell::engine_output, Harness, HarnessError, Task};
 use crate::engine::{Engine, EngineError, EngineStep, ToolResult};
 use crate::taint::TaintSource;
+use orcharness_kernel_frames::Stream;
+use orcharness_kernel_python::{ExecHandler, KernelSupervisor};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
-use termorch_kernel_frames::Stream;
-use termorch_kernel_python::{ExecHandler, KernelSupervisor};
 
 const OUTPUT_LIMIT: usize = 256 * 1024;
 /// Calls refused past the cell limit before the auxiliary session is stopped.
 const MAX_DENIED_AFTER_LIMIT: usize = 3;
 struct Reader<'a> {
     output: String,
-    /// The reviewer's own catalog, for `termorch.skill`.
+    /// The reviewer's own catalog, for `orcharness.skill`.
     skills: &'a crate::harness::Skills,
 }
 impl ExecHandler for Reader<'_> {
@@ -81,14 +81,14 @@ impl Harness {
         // The bench container (`tbench` build) confines this kernel alone, without
         // namespaces; checked before any engine starts. `host` never does.
         let container =
-            termorch_kernel_sandbox::backend() == Some(termorch_kernel_sandbox::CONTAINER);
-        if termorch_kernel_sandbox::backend().is_none()
-            || (termorch_kernel_sandbox::unwrapped() && !container)
+            orcharness_kernel_sandbox::backend() == Some(orcharness_kernel_sandbox::CONTAINER);
+        if orcharness_kernel_sandbox::backend().is_none()
+            || (orcharness_kernel_sandbox::unwrapped() && !container)
         {
             return Err(EngineError(refused.into()).into());
         }
         if container {
-            if let Err(reason) = termorch_kernel_sandbox::container_read_only() {
+            if let Err(reason) = orcharness_kernel_sandbox::container_read_only() {
                 return Err(EngineError(format!("{refused}: {reason}")).into());
             }
         }

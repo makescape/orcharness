@@ -1,6 +1,6 @@
 use super::status::worker_status;
 use super::*;
-use termorch_kernel_store::journal::Event;
+use orcharness_kernel_store::journal::Event;
 
 fn event(seq: i64, turn: Option<u32>, kind: &str, payload: Value) -> Event {
     Event {

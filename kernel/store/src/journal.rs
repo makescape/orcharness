@@ -31,7 +31,7 @@ pub enum JournalError {
     FutureSchema(i64),
     #[error("journal lock poisoned")]
     Lock,
-    #[error("the journal is closed: restart termorch")]
+    #[error("the journal is closed: restart orcharness")]
     Closed,
     #[error("the idempotency key was already used for another request")]
     IdempotencyConflict,
@@ -78,14 +78,14 @@ fn now_ms() -> i64 {
 }
 
 fn restrict(path: &Path) -> std::io::Result<()> {
-    match termorch_kernel_platform::restrict_file(path) {
+    match orcharness_kernel_platform::restrict_file(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         other => other,
     }
 }
 
 /// Makes `events_by_kind_ts` if it is missing. Added after version 1 without raising it:
-/// an older termorch still opens the journal, and keeps the index up to date as it
+/// an older orcharness still opens the journal, and keeps the index up to date as it
 /// writes. Never fatal: another connection writing, or any other failure, leaves it for
 /// a later open or the next usage read, and every query works without it, only slower.
 fn create_kind_index(connection: &Connection) -> bool {
@@ -147,7 +147,7 @@ impl Journal {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, JournalError> {
         let path = path.as_ref();
         // Create the file 0600 before SQLite does, so it is never world-readable.
-        termorch_kernel_platform::private_file(
+        orcharness_kernel_platform::private_file(
             std::fs::OpenOptions::new().create(true).append(true),
         )
         .open(path)?;
@@ -1188,8 +1188,8 @@ mod tests {
                 .append("t", None, "task.created", json!({}))
                 .unwrap();
         }
-        // A journal of an older termorch, without it: made on the next open, the
-        // version unchanged so that this older termorch still opens it.
+        // A journal of an older orcharness, without it: made on the next open, the
+        // version unchanged so that this older orcharness still opens it.
         Connection::open(&path)
             .unwrap()
             .execute_batch("DROP INDEX events_by_kind_ts;")
@@ -1459,7 +1459,7 @@ mod tests {
 
     /// 1 000 000 events over 120 days, 50 000 of them `budget.usage`: 90 days of the
     /// kinds the usage page reads come back in under 200 ms, in a release build:
-    /// `cargo test --release -p termorch-kernel-store -- --ignored usage_read`.
+    /// `cargo test --release -p orcharness-kernel-store -- --ignored usage_read`.
     #[test]
     #[ignore]
     fn usage_read_of_90_days_in_a_million_events_is_fast() {
@@ -1468,7 +1468,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let journal = Journal::open(dir.path().join("j.sqlite3")).unwrap();
         let usage = json!({
-            "source": "engine", "engine": "termorch-claude", "tokens": 1000, "usd": 1.5,
+            "source": "engine", "engine": "orcharness-claude", "tokens": 1000, "usd": 1.5,
             "added": { "tokens": 120, "usd": 0.01, "estimated": false },
             "models": [{
                 "model": "claude-opus-5-5", "input": 100, "cacheRead": 0, "cacheWrite": 0,
@@ -1476,7 +1476,7 @@ mod tests {
             }],
         })
         .to_string();
-        let started = json!({ "engine": "termorch-claude", "consigne": "an instruction" });
+        let started = json!({ "engine": "orcharness-claude", "consigne": "an instruction" });
         let started = started.to_string();
         let output = json!({ "text": "a line of kernel output, of average length" });
         let output = output.to_string();

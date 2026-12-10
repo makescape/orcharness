@@ -7,10 +7,10 @@ Text appears while the model writes it: `EngineStep::Delta` (`stream_event` via 
 only exception to "nothing reaches the window before the journal": a delta is never journaled; the following entry replaces
 it (`settled`, `harness-runs.ts`). A delta is masked as a stream before `EventSink::delta` (known values and known formats, each
 stream's end held back while it may be the start of a secret, bounded): see "Live deltas" in [taint.md](taint.md). What
-reaches the window may therefore come in pieces other than the engine's, never other bytes when nothing is masked. The sent message appears immediately (`pending`), until its entry arrives. termorch mode
+reaches the window may therefore come in pieces other than the engine's, never other bytes when nothing is masked. The sent message appears immediately (`pending`), until its entry arrives. orcharness mode
 instructions (`INSTRUCTIONS`) prohibit em dashes in responses (request from 06/11/2026); what the model reads (instructions,
-mode notes, rules block, refusals) never puts "termorch" and "sandbox" in the same sentence (DEV-ESC-60, tested by
-`termorch_kernel_beside_sandbox`): it says an isolated kernel, without the product name; bench prompts (container, native) stay as
+mode notes, rules block, refusals) never puts "orcharness" and "sandbox" in the same sentence (DEV-ESC-60, tested by
+`orcharness_kernel_beside_sandbox`): it says an isolated kernel, without the product name; bench prompts (container, native) stay as
 they are so measurements remain comparable.
 
 

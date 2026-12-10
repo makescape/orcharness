@@ -2,9 +2,9 @@
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-pub const STOPPING: &str = "the termorch server is stopping: try again in a moment";
+pub const STOPPING: &str = "the orcharness server is stopping: try again in a moment";
 pub const BUSY: &str = "sessions are working on this machine";
-const ALREADY: &str = "a stop of the termorch server is already running";
+const ALREADY: &str = "a stop of the orcharness server is already running";
 
 #[derive(Default)]
 struct State {

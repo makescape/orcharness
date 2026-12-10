@@ -2,13 +2,13 @@
 use crate::engine::EngineError;
 use crate::flags::Flags;
 use crate::permissions::Policy;
+use orcharness_kernel_git::GitError;
+use orcharness_kernel_python::{Cap, KernelError};
+use orcharness_kernel_store::journal::JournalError;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use termorch_kernel_git::GitError;
-use termorch_kernel_python::{Cap, KernelError};
-use termorch_kernel_store::journal::JournalError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HarnessError {
@@ -28,7 +28,7 @@ pub enum HarnessError {
     /// checkpoint, what to do.
     #[error("{}", step_limit_message(*.0, *.1))]
     StepLimit(usize, LimitCheckpoint),
-    #[error("The model finished without sending its final answer with termorch.say().")]
+    #[error("The model finished without sending its final answer with orcharness.say().")]
     MissingFinalMessage,
     #[error("budget spent: {0}")]
     Budget(String),
@@ -38,7 +38,7 @@ pub enum HarnessError {
     Queued(String),
     #[error("turn stopped before its end: {0}")]
     Stopped(String),
-    #[error("--in-place only works in a dedicated container (TERMORCH_KERNEL_SANDBOX=container, bench binary built with --features tbench): elsewhere, the task would change the repository without review")]
+    #[error("--in-place only works in a dedicated container (ORCHARNESS_KERNEL_SANDBOX=container, bench binary built with --features tbench): elsewhere, the task would change the repository without review")]
     InPlace,
     #[error("{0} is the worktree of a session: open its project")]
     TaskWorktree(std::path::PathBuf),
@@ -62,7 +62,7 @@ pub enum HarnessError {
     Goal(String),
     #[error("publish refused: {0}")]
     Publish(String),
-    #[error("turn {0} of this task is not finished (or termorch stopped during that turn: reopen the session first): nothing is done during a turn")]
+    #[error("turn {0} of this task is not finished (or orcharness stopped during that turn: reopen the session first): nothing is done during a turn")]
     TurnRunning(u32),
     #[error("{0}")]
     UnknownCheckpoint(String),
@@ -85,7 +85,7 @@ pub enum HarnessError {
     #[error("kernel Python environment: {0}")]
     PythonEnv(String),
     #[error(transparent)]
-    Transcript(#[from] termorch_kernel_store::transcript::TranscriptError),
+    Transcript(#[from] orcharness_kernel_store::transcript::TranscriptError),
     #[error("data folder: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -98,7 +98,7 @@ pub struct HarnessConfig {
     pub policy: Policy,
     pub exec_timeout: Duration,
     /// Memory of each kernel and its processes (DEV-ESC-87): by default half the
-    /// machine's, between 2 and 32 GiB ([`termorch_kernel_python::KernelLimits::resolve`]).
+    /// machine's, between 2 and 32 GiB ([`orcharness_kernel_python::KernelLimits::resolve`]).
     pub kernel_memory: Cap<u64>,
     /// CPU time of each cell, every process and core of its kernel: by default
     /// four times `exec_timeout`.
@@ -109,14 +109,14 @@ pub struct HarnessConfig {
     ///
     /// What it protects: a model that loops on tool calls inside one turn, and what that
     /// spends (each call is another request on the provider, re-reading the whole context).
-    /// The engines' own loops (Claude Code, Codex) have no such bound in termorch mode.
+    /// The engines' own loops (Claude Code, Codex) have no such bound in orcharness mode.
     ///
     /// Where 64 comes from: no reason is written. The value predates this repository (it
     /// came with the extraction, commit 9e2372e, 11/11/2026) and was not measured. What the
     /// repository measures: the native-comparison campaigns of 09/11 and 26/11/2026
     /// (`tools/bench/native-comparison/results/*.json`, 126 runs) used at most 12 actions in
     /// a whole run (one or more turns), so 64 leaves five times that. Terminal-Bench tasks run for hours in one turn and
-    /// the bench lifts it to 2000 (`tbench/termorch_kernel_agent.py`).
+    /// the bench lifts it to 2000 (`tbench/orcharness_kernel_agent.py`).
     ///
     /// When it is reached: the last calls of the turn carry a note that says how many
     /// remain (`TOOL_CALLS_WARNING` in `turn/mod.rs`); the call past the limit is not run,
@@ -134,14 +134,14 @@ pub struct HarnessConfig {
     /// Toolchain directories the kernel may read and run (see [`toolchain`]).
     pub toolchains: Vec<PathBuf>,
     /// MCP servers of every task, reached by the harness for the kernel's `tools`.
-    pub mcp_servers: Vec<termorch_kernel_mcp::ServerSpec>,
+    pub mcp_servers: Vec<orcharness_kernel_mcp::ServerSpec>,
     /// Roots of `https://` MCP servers: the system's, unless a test trusts its own.
-    pub mcp_tls: termorch_kernel_mcp::Tls,
+    pub mcp_tls: orcharness_kernel_mcp::Tls,
     /// Where remote MCP servers' OAuth credentials live: the machine's vault, set by
-    /// `termorch-kernel-host`. `None` (the CLI, the bench): no login, and a server that
+    /// `orcharness-kernel-host`. `None` (the CLI, the bench): no login, and a server that
     /// answers 401 is `needs_auth`.
-    pub mcp_credentials: Option<std::sync::Arc<dyn termorch_kernel_mcp::CredentialStore>>,
-    /// The Client ID Metadata Document termorch publishes for OAuth, used as the
+    pub mcp_credentials: Option<std::sync::Arc<dyn orcharness_kernel_mcp::CredentialStore>>,
+    /// The Client ID Metadata Document orcharness publishes for OAuth, used as the
     /// `client_id` where an authorization server takes one; `None` until one is hosted.
     pub mcp_client_metadata_url: Option<String>,
     /// MCP servers declared in files (DEV-ESC-64): the user's `mcp.json` of the data
@@ -170,9 +170,9 @@ pub struct HarnessConfig {
     /// empty, as for the CLI and the bench, reads none.
     pub native_user_skills: Vec<super::NativeUserSkills>,
     /// The user's agents folder (`user_agents_path`), besides the project's trusted agents
-    /// and those shipped with termorch; `None` for the CLI and the bench, which cannot delegate.
+    /// and those shipped with orcharness; `None` for the CLI and the bench, which cannot delegate.
     pub user_agents: Option<PathBuf>,
-    /// The user's context hooks (`user_hooks_path`, termorch #189); `None` runs none, as
+    /// The user's context hooks (`user_hooks_path`, orcharness #189); `None` runs none, as
     /// for the CLI and the bench.
     pub user_hooks: Option<PathBuf>,
     /// The budget of each new task (DEV-ESC-32), journaled in its `budget.set`; empty
@@ -181,15 +181,15 @@ pub struct HarnessConfig {
     /// Turns that may run at once per engine (registry id, [`crate::engine::Engine::id`]);
     /// an engine absent from it has no limit. Beyond, a turn waits in line.
     pub max_agents: BTreeMap<String, usize>,
-    /// What termorch's Python environment is made of and where its wheels come
+    /// What orcharness's Python environment is made of and where its wheels come
     /// from: the embedded lock from pypi.org, unless a test makes its own offline.
-    pub python_env: termorch_kernel_python::python_env::Recipe<'static>,
+    pub python_env: orcharness_kernel_python::python_env::Recipe<'static>,
     /// Options of the command that opened the harness that `task.created` does not
     /// otherwise say (the CLI's `--workers`, its API key's variable name, never a
     /// value), journaled there as `runOptions` when not empty. Empty for the host.
     pub run_options: serde_json::Map<String, serde_json::Value>,
     /// The machine's vault, where the secret broker reads identities' credentials
-    /// (flag `secrets.broker`); `None`: every `termorch.service` call is refused.
+    /// (flag `secrets.broker`); `None`: every `orcharness.service` call is refused.
     pub secret_store: Option<std::sync::Arc<dyn super::SecretStore>>,
     pub web_fetch: Option<super::web::Fetch>,
     pub web_search_fallback: Option<super::web::SearchFallback>,
@@ -243,7 +243,7 @@ impl HarnessError {
         self
     }
 
-    /// Why a turn failed, in `turn.failed`, when it is one termorch decided.
+    /// Why a turn failed, in `turn.failed`, when it is one orcharness decided.
     pub fn reason(&self) -> Option<&'static str> {
         match self {
             Self::Budget(_) => Some("budget"),
@@ -260,15 +260,15 @@ impl HarnessError {
 /// parents (that would reopen everything the sandbox denies), nor holds the
 /// data directory, nor sits in a known secret store.
 pub fn toolchain(dir: &Path, data_dir: &Path) -> Result<PathBuf, String> {
-    let resolved = termorch_kernel_platform::canonicalize(dir)
+    let resolved = orcharness_kernel_platform::canonicalize(dir)
         .map_err(|e| format!("toolchain {}: {e}", dir.display()))?;
     if !resolved.is_dir() {
         return Err(format!("toolchain {}: not a folder", resolved.display()));
     }
-    let home = termorch_kernel_platform::home_dir()
-        .and_then(|h| termorch_kernel_platform::canonicalize(&h).ok());
-    let data =
-        termorch_kernel_platform::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let home = orcharness_kernel_platform::home_dir()
+        .and_then(|h| orcharness_kernel_platform::canonicalize(&h).ok());
+    let data = orcharness_kernel_platform::canonicalize(data_dir)
+        .unwrap_or_else(|_| data_dir.to_path_buf());
     let too_wide = home.as_ref().is_some_and(|h| h.starts_with(&resolved))
         || data.starts_with(&resolved)
         || resolved.starts_with(&data)
@@ -280,7 +280,7 @@ pub fn toolchain(dir: &Path, data_dir: &Path) -> Result<PathBuf, String> {
     });
     if too_wide || secret {
         return Err(format!(
-            "toolchain {} refused: it would open the home folder, termorch's data or a secret store to the kernel",
+            "toolchain {} refused: it would open the home folder, orcharness's data or a secret store to the kernel",
             resolved.display()
         ));
     }
@@ -306,7 +306,7 @@ impl HarnessConfig {
             flags: Flags::default(),
             toolchains: Vec::new(),
             mcp_servers: Vec::new(),
-            mcp_tls: termorch_kernel_mcp::Tls::default(),
+            mcp_tls: orcharness_kernel_mcp::Tls::default(),
             mcp_credentials: None,
             mcp_client_metadata_url: None,
             declared_mcp: false,
@@ -321,7 +321,7 @@ impl HarnessConfig {
             user_hooks: None,
             budget: super::Budget::default(),
             max_agents: BTreeMap::new(),
-            python_env: termorch_kernel_python::python_env::Recipe::standard(),
+            python_env: orcharness_kernel_python::python_env::Recipe::standard(),
             run_options: serde_json::Map::new(),
             secret_store: None,
             web_fetch: None,
@@ -352,9 +352,9 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         assert_eq!(
             toolchain(&bin, &data).unwrap(),
-            termorch_kernel_platform::canonicalize(&bin).unwrap()
+            orcharness_kernel_platform::canonicalize(&bin).unwrap()
         );
-        let home = termorch_kernel_platform::home_dir().unwrap();
+        let home = orcharness_kernel_platform::home_dir().unwrap();
         let parent = home.parent().unwrap().to_path_buf();
         for refused in [
             home,

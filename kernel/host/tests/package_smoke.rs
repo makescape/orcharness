@@ -2,10 +2,10 @@
 //! through the packaged SDK bridge and Codex, each with a `run_code` call, against scripted
 //! agents (`fake_claude.py`, `daemon_codex.py`), so no model runs.
 //!
-//!   TERMORCH_KERNEL_PACKAGE=<archive .tar.gz | package folder> \
-//!     cargo test -p termorch-kernel-host --test package_smoke
+//!   ORCHARNESS_KERNEL_PACKAGE=<archive .tar.gz | package folder> \
+//!     cargo test -p orcharness-kernel-host --test package_smoke
 //!
-//! Without `TERMORCH_KERNEL_PACKAGE` it is skipped (`TERMORCH_KERNEL_CONTRACT_REQUIRED=1` forbids that):
+//! Without `ORCHARNESS_KERNEL_PACKAGE` it is skipped (`ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1` forbids that):
 //! the unit and engine tests cover the checkout, this one covers what is shipped. 0.2.0 passed
 //! every test and hung every Claude turn, because none of them ran the packaged bridge behind
 //! the packaged daemon (see `docs/agents/release.md`).
@@ -13,6 +13,7 @@
 #[path = "../../cli/tests/support/executable.rs"]
 mod executable_fixture;
 
+use orcharness_kernel_host::daemon::local::{self, Connection};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -24,9 +25,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use termorch_kernel_host::daemon::local::{self, Connection};
 
-const PACKAGE_ENV: &str = "TERMORCH_KERNEL_PACKAGE";
+const PACKAGE_ENV: &str = "ORCHARNESS_KERNEL_PACKAGE";
 const FAKE_CLAUDE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../engine-claude/tests/fake_claude.py"
@@ -35,7 +35,7 @@ const FAKE_CODEX: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/daemon_codex.py"
 );
-const BRIDGE: &str = "bin/termorch-kernel-claude-sdk";
+const BRIDGE: &str = "bin/orcharness-kernel-claude-sdk";
 /// The whole cycle of one test, from the daemon's start to its exit and that of every process
 /// it started: a turn that hangs (0.2.0) fails here instead of waiting for the engine's own
 /// 15-minute limit, and no step (RPC, turn, shutdown, exit) waits beyond it.
@@ -46,14 +46,14 @@ const KILL_WAIT: Duration = Duration::from_secs(10);
 /// The package, its interpreter for the scripted agents, or why the test is skipped.
 fn ready() -> Option<(PathBuf, PathBuf)> {
     let Some(package) = std::env::var_os(PACKAGE_ENV).map(PathBuf::from) else {
-        termorch_kernel_sandbox::testing::skip(format_args!(
+        orcharness_kernel_sandbox::testing::skip(format_args!(
             "{PACKAGE_ENV} missing: bun scripts-package.ts --archive, then {PACKAGE_ENV}=<archive>"
         ));
         return None;
     };
-    termorch_kernel_sandbox::testing::backend_or_skip()?;
-    let Some(python) = termorch_kernel_python::find_python() else {
-        termorch_kernel_sandbox::testing::skip(
+    orcharness_kernel_sandbox::testing::backend_or_skip()?;
+    let Some(python) = orcharness_kernel_python::find_python() else {
+        orcharness_kernel_sandbox::testing::skip(
             "the scripted agents are Python 3 scripts, not found here",
         );
         return None;
@@ -88,7 +88,7 @@ fn install(package: &Path, dir: &Path) -> (PathBuf, Value) {
         serde_json::from_slice(&std::fs::read(root.join("harness.json")).unwrap()).unwrap();
     let files = manifest["files"].as_object().expect("harness.json: files");
     assert!(
-        files.contains_key("bin/termorch-kerneld") && files.contains_key(BRIDGE),
+        files.contains_key("bin/orcharness-kerneld") && files.contains_key(BRIDGE),
         "{manifest}"
     );
     // The licence, the notice and the text of the one bundled file under another licence
@@ -111,9 +111,9 @@ fn install(package: &Path, dir: &Path) -> (PathBuf, Value) {
 
 /// Data of a daemon under test: no Python environment download, and the engine unconfined
 /// because the scripted agents live in this checkout, which the engine profile denies (as in
-/// `termorch-kerneld.rs`). The kernel stays in the machine's sandbox.
+/// `orcharness-kerneld.rs`). The kernel stays in the machine's sandbox.
 fn offline_data(dir: &Path) -> PathBuf {
-    use termorch_kernel_core::flags::{write_file, Flag};
+    use orcharness_kernel_core::flags::{write_file, Flag};
     let data = dir.join("data");
     std::fs::create_dir_all(&data).unwrap();
     write_file(&data, Flag::PythonEnv, Some(false)).unwrap();
@@ -126,7 +126,7 @@ fn offline_data(dir: &Path) -> PathBuf {
 /// tells the SDK bridge that started it.
 fn claude(dir: &Path, python: &Path) -> PathBuf {
     let script = dir.join("claude");
-    let version = termorch_kernel_engine_claude::CLAUDE_VERSION;
+    let version = orcharness_kernel_engine_claude::CLAUDE_VERSION;
     executable_fixture::write(
         &script,
         format!(
@@ -152,7 +152,7 @@ fn codex(dir: &Path, python: &Path) -> PathBuf {
         format!(
             "#!/bin/sh\nexec '{}' '{FAKE_CODEX}' FAKE_VERSION={} FAKE_TURN=tool 'FAKE_LOG={}' \"$@\"\n",
             python.display(),
-            termorch_kernel_engine_codex::CODEX_VERSION,
+            orcharness_kernel_engine_codex::CODEX_VERSION,
             dir.join("codex.log").display()
         ),
         0o700,
@@ -247,7 +247,7 @@ fn alive(seen: &Seen) -> Vec<u32> {
         .collect()
 }
 
-/// The packaged daemon, started as Codescape starts it (`<program> --termorch-kerneld --data`),
+/// The packaged daemon, started as Codescape starts it (`<program> --orcharness-kerneld --data`),
 /// in a process group of its own. A sampler follows every process it starts; on every way out,
 /// [`Drop`] freezes then kills that whole tree and waits for it to be gone.
 struct Daemon {
@@ -284,7 +284,7 @@ impl Daemon {
             // Out of the test's group: it ends with the test process even when that is killed.
             .env(local::WATCH_PID_ENV, std::process::id().to_string())
             // Only the bridge beside the packaged daemon may answer, never the checkout's.
-            .env_remove("TERMORCH_KERNEL_CLAUDE_SDK");
+            .env_remove("ORCHARNESS_KERNEL_CLAUDE_SDK");
         for (key, value) in agents {
             command.env(key, value);
         }
@@ -309,7 +309,12 @@ impl Daemon {
             sampling,
         };
         while std::os::unix::net::UnixStream::connect(local::socket(data)).is_err() {
-            deadline.left(|| format!("termorch-kerneld did not open its socket\n{}", daemon.log()));
+            deadline.left(|| {
+                format!(
+                    "orcharness-kerneld did not open its socket\n{}",
+                    daemon.log()
+                )
+            });
             std::thread::sleep(Duration::from_millis(50));
         }
         daemon
@@ -342,7 +347,7 @@ impl Daemon {
                 assert!(status.success(), "{status}\n{}", self.log());
                 break;
             }
-            deadline.left(|| format!("termorch-kerneld does not exit\n{}", self.log()));
+            deadline.left(|| format!("orcharness-kerneld does not exit\n{}", self.log()));
             std::thread::sleep(Duration::from_millis(50));
         }
         self.sampling.store(false, Ordering::Relaxed);
@@ -352,7 +357,7 @@ impl Daemon {
             if left.is_empty() {
                 break;
             }
-            deadline.left(|| format!("processes outlive termorch-kerneld: {left:?}"));
+            deadline.left(|| format!("processes outlive orcharness-kerneld: {left:?}"));
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -397,7 +402,7 @@ fn call(
         .call(method, params, limit)
         .unwrap_or_else(|e| {
             panic!(
-                "{method} : {e}\n--- termorch-kerneld.log ---\n{}",
+                "{method} : {e}\n--- orcharness-kerneld.log ---\n{}",
                 daemon.log()
             )
         })
@@ -424,7 +429,7 @@ fn turn(
     let task = format!("desk-package-smoke-{engine}");
     let explain = |what: &str| {
         format!(
-            "{what}\n--- termorch-kerneld.log ---\n{}\n--- {} ---\n{}",
+            "{what}\n--- orcharness-kerneld.log ---\n{}\n--- {} ---\n{}",
             daemon.log(),
             agent_log.display(),
             std::fs::read_to_string(agent_log).unwrap_or_default()
@@ -497,7 +502,7 @@ fn claude_cycle(
         &root,
         &manifest,
         &data,
-        &[("TERMORCH_KERNEL_CLAUDE", &claude)],
+        &[("ORCHARNESS_KERNEL_CLAUDE", &claude)],
         seen,
         &deadline,
     );
@@ -508,7 +513,7 @@ fn claude_cycle(
         call(&daemon, &window, &deadline, "server_version", Value::Null),
         manifest["version"]
     );
-    // And it speaks the RPC protocol the manifest announces: termorcli refuses any other, and
+    // And it speaks the RPC protocol the manifest announces: orcli refuses any other, and
     // a package or a daemon that announces none.
     let announced =
         call(&daemon, &window, &deadline, "harness_status", Value::Null)["rpcProtocol"].clone();
@@ -636,7 +641,7 @@ fn the_packaged_daemon_runs_a_codex_turn_with_run_code() {
         &root,
         &manifest,
         &data,
-        &[("TERMORCH_KERNEL_CODEX", &codex)],
+        &[("ORCHARNESS_KERNEL_CODEX", &codex)],
         &seen,
         &deadline,
     );

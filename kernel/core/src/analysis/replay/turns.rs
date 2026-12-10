@@ -2,9 +2,9 @@
 use super::{short, text, TaskCheck};
 use crate::analysis::{Finding, Severity};
 use crate::taint::{TaintSource, EXITS};
+use orcharness_kernel_store::journal::Event;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use termorch_kernel_store::journal::Event;
 
 /// Tool id of the request waiting for its decision, then for its execution.
 #[derive(Default)]
@@ -32,8 +32,9 @@ impl TaskCheck<'_> {
                     self.mode = "ask".into();
                 }
                 self.summary.flags = payload.get("flags").cloned();
-                self.summary.termorch_version = payload
-                    .get("termorchVersion")
+                self.summary.orcharness_version = payload
+                    .get("orcharnessVersion")
+                    .or_else(|| payload.get("termorchVersion"))
                     .and_then(Value::as_str)
                     .map(str::to_owned);
             }
@@ -54,7 +55,7 @@ impl TaskCheck<'_> {
                 self.closed_seen = false;
             }
             // An engine process that ended by itself (DEV-ESC-100); a stop for a cap is
-            // termorch's own doing. The next turn started a new one, or said why not.
+            // orcharness's own doing. The next turn started a new one, or said why not.
             "task.engine_exited" if payload["cap"] != Value::Bool(true) => {
                 self.report(
                     Severity::Warning,
@@ -118,7 +119,7 @@ impl TaskCheck<'_> {
             "checkpoint.created" => self.turn.checkpoint = true,
             "tool.requested" => {
                 let id = text(payload, "toolId").to_owned();
-                if self.engine_is("termorch") && !self.tools_checked {
+                if self.engine_is("orcharness") && !self.tools_checked {
                     self.unchecked_calls += 1;
                     if self.unchecked_first.is_none() {
                         self.unchecked_first = Some(event.clone());

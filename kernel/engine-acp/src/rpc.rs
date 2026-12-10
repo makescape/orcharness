@@ -1,8 +1,9 @@
 //! The agent process: JSON-RPC 2.0, one message per line on its stdio. Requests go
-//! both ways; what arrives while termorch waits for an answer is kept for later, in order.
-//! The calls of termorch's MCP server ([`crate::bridge`]) arrive on the same channel,
+//! both ways; what arrives while orcharness waits for an answer is kept for later, in order.
+//! The calls of orcharness's MCP server ([`crate::bridge`]) arrive on the same channel,
 //! so the engine waits on one thing.
 use crate::bridge::McpCall;
+use orcharness_kernel_core::engine_exit::{masked_tail, EngineExit};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -11,7 +12,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use termorch_kernel_core::engine_exit::{masked_tail, EngineExit};
 
 const MAX_LINE: usize = 64 * 1024 * 1024;
 const STDERR_TAIL: usize = 8 * 1024;
@@ -36,7 +36,7 @@ pub enum Incoming {
     /// A message of the agent: request, notification or response.
     Line(Value),
     Closed(String),
-    /// A `tools/call` of termorch's MCP server.
+    /// A `tools/call` of orcharness's MCP server.
     Call(McpCall),
 }
 

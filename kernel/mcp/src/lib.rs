@@ -49,7 +49,7 @@ pub use tls::Tls;
 
 /// The key of `tools/call`'s `_meta` that names the task calling (its id), as OpenCode
 /// sends `ai.opencode/sessionID`: a remote server receives it.
-pub const SESSION_META_KEY: &str = "termorch/taskId";
+pub const SESSION_META_KEY: &str = "orcharness/taskId";
 
 /// Longest wait to open a connection and finish the MCP handshake (`initialize`).
 pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -99,7 +99,7 @@ pub const INTERRUPTED: &str =
 /// How often a wait looks at its [`Stop`] and its deadline, whatever arrives.
 const STOP_POLL: Duration = Duration::from_millis(50);
 
-/// Longest wait for termorch's own answer to a server's request (an SSE
+/// Longest wait for orcharness's own answer to a server's request (an SSE
 /// `ping`), within the phase it comes in.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -410,7 +410,7 @@ fn await_reply(
             let reply = match method.as_str() {
                 Some("ping") => json!({ "jsonrpc": "2.0", "id": request_id, "result": {} }),
                 _ => json!({ "jsonrpc": "2.0", "id": request_id,
-                             "error": { "code": -32601, "message": "not supported by termorch" } }),
+                             "error": { "code": -32601, "message": "not supported by orcharness" } }),
             };
             answer(&reply, wait)?;
         }
@@ -759,7 +759,7 @@ impl Client {
             .unwrap_or_default();
         if !LEGACY_VERSIONS.contains(&version) {
             return Err(Failure::Protocol(format!(
-                "the server answers with protocol version {:?}, which termorch does not speak ({})",
+                "the server answers with protocol version {:?}, which orcharness does not speak ({})",
                 redact::printable(&version.chars().take(40).collect::<String>()),
                 LEGACY_VERSIONS.join(", ")
             )));
@@ -821,7 +821,7 @@ impl Client {
                     return Err(Failure::Rpc {
                         method: method.to_owned(),
                         message: format!(
-                            "the server answers {:?} (an input or a follow-up), which termorch does not handle",
+                            "the server answers {:?} (an input or a follow-up), which orcharness does not handle",
                             redact::printable(&kind.chars().take(40).collect::<String>())
                         ),
                     })

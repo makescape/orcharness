@@ -1,4 +1,4 @@
-//! How termorch runs `codex app-server`: mode, disabled features, command, login, connection.
+//! How orcharness runs `codex app-server`: mode, disabled features, command, login, connection.
 
 use crate::auth;
 use crate::catalog::{MODEL_CATALOG_FILE, SEND_MESSAGE_TO_USER_ASYNC};
@@ -6,17 +6,17 @@ use crate::client::{AppServer, ClientError};
 use crate::release::{
     choose_program, default_program, prefer_installed, version_from_user_agent, CODEX_VERSION,
 };
+use orcharness_kernel_core::compat::Manifest;
+use orcharness_kernel_core::engine::WebSearchSandbox;
+use orcharness_kernel_core::engine_program::ProgramChoice;
+use orcharness_kernel_core::harness::AgentDeadline;
+use orcharness_kernel_sandbox::EngineSandbox;
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use termorch_kernel_core::compat::Manifest;
-use termorch_kernel_core::engine::WebSearchSandbox;
-use termorch_kernel_core::engine_program::ProgramChoice;
-use termorch_kernel_core::harness::AgentDeadline;
-use termorch_kernel_sandbox::EngineSandbox;
 
 /// Codex features that would give the model tools outside the harness.
 /// An unknown name makes app-server refuse to start, which is the safe failure.
@@ -50,8 +50,8 @@ pub const DISABLED_FEATURES: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    /// termorch: Codex tools off, one dynamic tool `run_code` run in termorch's kernel.
-    Termorch,
+    /// orcharness: Codex tools off, one dynamic tool `run_code` run in orcharness's kernel.
+    Orcharness,
     /// Codex as shipped: its own shell and patch tools, its own sandbox
     /// (`workspace-write`), no approvals. The baseline of the benchmark.
     Native,
@@ -60,7 +60,7 @@ pub enum Mode {
 impl Mode {
     pub fn name(self) -> &'static str {
         match self {
-            Mode::Termorch => "termorch",
+            Mode::Orcharness => "orcharness",
             Mode::Native => "codex",
         }
     }
@@ -73,22 +73,22 @@ pub struct CodexConfig {
     pub codex_home: PathBuf,
     /// `keyring` (default on macOS), `file` (Linux, Windows), `auto` or `ephemeral`; `None` keeps Codex's setting.
     pub credentials_store: Option<String>,
-    /// `Termorch` also applies DISABLED_FEATURES. Web search is off in both modes.
+    /// `Orcharness` also applies DISABLED_FEATURES. Web search is off in both modes.
     pub mode: Mode,
     /// Ask for raw Responses items and journal every unhandled notification
     /// (`engine.codex.trace`): shows the code the model runs in Code Mode.
     pub trace: bool,
     /// Operator note appended to the harness instructions (use-case specific).
     pub extra_instructions: Option<String>,
-    /// The project rules termorch read for the task (`Task::rules`), termorch mode only.
+    /// The project rules orcharness read for the task (`Task::rules`), orcharness mode only.
     pub rules: Option<String>,
-    /// Kernel helpers announced to the model (termorch mode), from the flags.
-    pub capabilities: termorch_kernel_core::engine::Capabilities,
+    /// Kernel helpers announced to the model (orcharness mode), from the flags.
+    pub capabilities: orcharness_kernel_core::engine::Capabilities,
     pub model: Option<String>,
     /// `model_reasoning_effort` (low … max); `None` keeps the model's default.
     pub reasoning_effort: Option<String>,
     pub request_timeout: Duration,
-    /// Flag `engine.sandbox`: app-server itself runs under Seatbelt (termorch mode
+    /// Flag `engine.sandbox`: app-server itself runs under Seatbelt (orcharness mode
     /// only; native Codex starts its own sandbox, which cannot be nested).
     pub sandbox: Option<EngineSandbox>,
     /// Home of the Codex CLI, whose login serves when `codex_home` has none.
@@ -97,17 +97,17 @@ pub struct CodexConfig {
     /// `--codex-login-file`): borrowed like the CLI's login, before it and in its
     /// place, and never renewed. Once expired, the session fails ([`auth::GIVEN_LOGIN_EXPIRED`]).
     pub given_login: Option<auth::CliLogin>,
-    /// The versions termorch mode accepts from `initialize`: [`CODEX_VERSION`] alone in
-    /// [`Self::isolated`]. The app (termorch-kernel-host, DEV-ESC-82), the CLI and the bench
+    /// The versions orcharness mode accepts from `initialize`: [`CODEX_VERSION`] alone in
+    /// [`Self::isolated`]. The app (orcharness-kernel-host, DEV-ESC-82), the CLI and the bench
     /// ([`Self::on_machine`]) set the version of the program they chose, the
-    /// machine's latest when termorch runs it: a program replaced before its start is refused.
+    /// machine's latest when orcharness runs it: a program replaced before its start is refused.
     pub accepted_versions: Vec<String>,
     /// The API key of an instance billed to the API ([`API_KEY_ENV`] only), set last,
     /// after every inherited `OPENAI*`/`CODEX_*` is removed and
-    /// [`termorch_kernel_core::engine_env::withhold`]: the host resolves it from its vault. Never
+    /// [`orcharness_kernel_core::engine_env::withhold`]: the host resolves it from its vault. Never
     /// beside the CLI's login. `Debug` shows its name only.
-    pub secret_env: termorch_kernel_core::engine_env::SecretEnv,
-    /// A provider other than OpenAI's API, set by termorch in `config.toml` of
+    pub secret_env: orcharness_kernel_core::engine_env::SecretEnv,
+    /// A provider other than OpenAI's API, set by orcharness in `config.toml` of
     /// `codex_home` (an instance's own home), its key in [`OPENROUTER_KEY_ENV`].
     pub gateway: Option<Gateway>,
 }
@@ -134,7 +134,7 @@ impl Gateway {
     pub fn config_toml(self) -> String {
         match self {
             Self::OpenRouter => format!(
-                "# Written by termorch at each start of Codex for this instance.\n\
+                "# Written by orcharness at each start of Codex for this instance.\n\
                  model_provider = \"openrouter\"\n\
                  \n\
                  [model_providers.openrouter]\n\
@@ -153,11 +153,11 @@ impl Gateway {
     }
 }
 
-/// Kept from termorch's environment although it starts with `CODEX_`: which certificate
+/// Kept from orcharness's environment although it starts with `CODEX_`: which certificate
 /// authorities to trust (a company proxy), no identity and no home.
 const KEPT_CODEX_VARS: &[&str] = &["CODEX_CA_CERTIFICATE"];
 
-/// Removes from `command` what termorch's own environment would hand Codex as an
+/// Removes from `command` what orcharness's own environment would hand Codex as an
 /// identity or a home: `OPENAI*` (key, base URL, organization) and `CODEX_*` (its home,
 /// `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, URL overrides…). An instance's identity is
 /// its home or its declared secret, never one inherited by the app.
@@ -172,7 +172,7 @@ pub(crate) fn withhold_inherited_identity(command: &mut Command) {
 }
 
 /// The file a Codex package carries at its root, beside `bin/codex` and the folders it
-/// runs from (`codex-path`, `codex-resources` with its `bwrap`): termorch's copy
+/// runs from (`codex-path`, `codex-resources` with its `bwrap`): orcharness's copy
 /// (`runtime/codex/<version>`) and the standalone installer's releases alike.
 const PACKAGE_MANIFEST: &str = "codex-package.json";
 
@@ -185,7 +185,7 @@ const PACKAGE_MANIFEST: &str = "codex-package.json";
 fn native_install(binary: &Path) -> PathBuf {
     match package_root(binary) {
         Some(root) => root.to_path_buf(),
-        None => termorch_kernel_platform::canonicalize(binary).unwrap_or_else(|_| binary.into()),
+        None => orcharness_kernel_platform::canonicalize(binary).unwrap_or_else(|_| binary.into()),
     }
 }
 
@@ -205,7 +205,7 @@ fn package_root(binary: &Path) -> Option<&Path> {
 /// `node_modules` is read whole when it is a package (its `vendor/<target>`), else
 /// as its own file: never the tree around it.
 fn engine_install(binary: &Path) -> PathBuf {
-    if termorch_kernel_sandbox::is_script(binary) {
+    if orcharness_kernel_sandbox::is_script(binary) {
         binary.to_path_buf()
     } else {
         native_install(binary)
@@ -217,14 +217,14 @@ fn engine_install(binary: &Path) -> PathBuf {
 /// nothing a package manager put around it (`program_support`'s `node_modules`), which
 /// only a launcher script needs.
 fn engine_profile(
-    sandbox: &termorch_kernel_sandbox::EngineSandbox,
+    sandbox: &orcharness_kernel_sandbox::EngineSandbox,
     binary: &Path,
     writable: &[PathBuf],
-) -> termorch_kernel_sandbox::SandboxProfile {
+) -> orcharness_kernel_sandbox::SandboxProfile {
     let install = engine_install(binary);
     let mut profile = sandbox.profile(&install, writable);
-    if !termorch_kernel_sandbox::is_script(binary) {
-        let support = termorch_kernel_sandbox::program_support(&install);
+    if !orcharness_kernel_sandbox::is_script(binary) {
+        let support = orcharness_kernel_sandbox::program_support(&install);
         profile.readable.retain(|root| !support.contains(root));
     }
     profile
@@ -242,11 +242,11 @@ impl CodexConfig {
         (config, choice)
     }
 
-    /// The pinned Codex ([`default_program`], or `TERMORCH_KERNEL_CODEX`), accepted at
+    /// The pinned Codex ([`default_program`], or `ORCHARNESS_KERNEL_CODEX`), accepted at
     /// [`CODEX_VERSION`] alone: what the contract tests validate by default, and the base
-    /// whose program termorch-kernel-host and [`Self::on_machine`] replace with their choice.
+    /// whose program orcharness-kernel-host and [`Self::on_machine`] replace with their choice.
     pub fn isolated(data_dir: &std::path::Path) -> Self {
-        let program = std::env::var_os("TERMORCH_KERNEL_CODEX")
+        let program = std::env::var_os("ORCHARNESS_KERNEL_CODEX")
             .unwrap_or_else(|| prefer_installed(default_program(), data_dir));
         Self {
             program: vec![program],
@@ -262,7 +262,7 @@ impl CodexConfig {
                 }
                 .into(),
             ),
-            mode: Mode::Termorch,
+            mode: Mode::Orcharness,
             trace: false,
             extra_instructions: None,
             rules: None,
@@ -279,7 +279,7 @@ impl CodexConfig {
         }
     }
 
-    /// Whether termorch mode drives this version of Codex ([`Self::accepted_versions`]).
+    /// Whether orcharness mode drives this version of Codex ([`Self::accepted_versions`]).
     pub fn accepts(&self, version: Option<&str>) -> bool {
         version.is_some_and(|version| self.accepted_versions.iter().any(|v| v == version))
     }
@@ -342,7 +342,7 @@ impl CodexConfig {
             .args(["app-server", "-c", "check_for_update_on_startup=false"]);
         withhold_inherited_identity(&mut command);
         command.env("CODEX_HOME", home);
-        termorch_kernel_core::engine_env::withhold(&mut command);
+        orcharness_kernel_core::engine_env::withhold(&mut command);
         let mut server = AppServer::spawn(command)?;
         self.initialize(&mut server)?;
         server.request(
@@ -364,7 +364,7 @@ impl CodexConfig {
         excluded: Option<&Path>,
     ) -> std::io::Result<Command> {
         std::fs::create_dir_all(&self.codex_home)?;
-        termorch_kernel_platform::restrict_dir(&self.codex_home)?;
+        orcharness_kernel_platform::restrict_dir(&self.codex_home)?;
         let (program, leading) = self
             .program
             .split_first()
@@ -372,9 +372,9 @@ impl CodexConfig {
         let mut args: Vec<OsString> = leading.to_vec();
         args.extend(subcommand.iter().map(OsString::from));
         let mut command = match (&self.sandbox, self.mode) {
-            (Some(sandbox), Mode::Termorch) => {
+            (Some(sandbox), Mode::Orcharness) => {
                 let binary =
-                    termorch_kernel_sandbox::resolve_program(program).ok_or_else(|| {
+                    orcharness_kernel_sandbox::resolve_program(program).ok_or_else(|| {
                         std::io::Error::other(format!("codex not found: {program:?}"))
                     })?;
                 let tmp = self.codex_home.join("tmp");
@@ -382,10 +382,10 @@ impl CodexConfig {
                 let mut profile =
                     engine_profile(sandbox, &binary, std::slice::from_ref(&self.codex_home));
                 profile.denied.extend(excluded.map(Path::to_path_buf));
-                let mut command = termorch_kernel_sandbox::command(&binary, &args, &profile)
+                let mut command = orcharness_kernel_sandbox::command(&binary, &args, &profile)
                     .map_err(std::io::Error::other)?;
                 // The inherited directory (a repo, a home) is not readable here.
-                termorch_kernel_sandbox::set_home(&mut command, &self.codex_home, &tmp);
+                orcharness_kernel_sandbox::set_home(&mut command, &self.codex_home, &tmp);
                 command.env("TMPDIR", tmp).current_dir(&self.codex_home);
                 command
             }
@@ -397,12 +397,12 @@ impl CodexConfig {
         };
         withhold_inherited_identity(&mut command);
         command.env("CODEX_HOME", &self.codex_home);
-        // npm's `codex` is a Node script: nothing of termorch's environment loads code into it.
-        termorch_kernel_core::engine_env::withhold(&mut command);
-        if self.mode == Mode::Termorch {
+        // npm's `codex` is a Node script: nothing of orcharness's environment loads code into it.
+        orcharness_kernel_core::engine_env::withhold(&mut command);
+        if self.mode == Mode::Orcharness {
             // npm's `codex` needs `node` from the login shell's PATH, which an app
             // started from the desktop does not inherit (as for Claude Code).
-            command.env("PATH", termorch_kernel_platform::shell_path::login_path());
+            command.env("PATH", orcharness_kernel_platform::shell_path::login_path());
         }
         // Last: nothing above removes or replaces it.
         if let Some(gateway) = self.gateway {
@@ -449,7 +449,7 @@ impl CodexConfig {
     }
 
     /// Configuration flags of app-server, shared with `codex debug prompt-input`
-    /// in the contract test. Termorch mode writes the model catalog first.
+    /// in the contract test. Orcharness mode writes the model catalog first.
     pub fn overrides(&self) -> std::io::Result<Vec<OsString>> {
         self.app_server_overrides(None)
     }
@@ -474,9 +474,9 @@ impl CodexConfig {
         if let Some(effort) = &self.reasoning_effort {
             config(format!("model_reasoning_effort=\"{effort}\""));
         }
-        // No update behind termorch's back; the engine's version check enforces the pin.
+        // No update behind orcharness's back; the engine's version check enforces the pin.
         config("check_for_update_on_startup=false".into());
-        if self.mode == Mode::Termorch {
+        if self.mode == Mode::Orcharness {
             let catalog = match search_catalog {
                 Some(path) => path.to_path_buf(),
                 None => self.write_model_catalog()?,
@@ -494,7 +494,7 @@ impl CodexConfig {
                     args.extend(["--disable".into(), feature.into()]);
                 }
             }
-            // The project's AGENTS.md come from termorch, the same for every engine
+            // The project's AGENTS.md come from orcharness, the same for every engine
             // (`CodexConfig::rules`): Codex reads none itself. Checked by the
             // contract test with `debug prompt-input`.
             args.extend(["-c".into(), "project_doc_max_bytes=0".into()]);
@@ -568,7 +568,7 @@ impl CodexConfig {
         let result = server.request(
             "initialize",
             json!({
-                "clientInfo": { "name": "termorch", "title": "termorch", "version": env!("CARGO_PKG_VERSION") },
+                "clientInfo": { "name": "orcharness", "title": "orcharness", "version": env!("CARGO_PKG_VERSION") },
                 "capabilities": {
                     // Required by turn/start.collaborationMode, including Plan mode.
                     "experimentalApi": true,
@@ -637,7 +637,7 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<PathBu
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
     let written = (|| {
-        let mut file = termorch_kernel_platform::private_file(
+        let mut file = orcharness_kernel_platform::private_file(
             std::fs::OpenOptions::new().write(true).create_new(true),
         )
         .open(&tmp)?;
@@ -654,7 +654,7 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<PathBu
 #[cfg(test)]
 mod gateway_tests {
     use super::*;
-    use termorch_kernel_core::engine_env::{SecretEnv, SecretValue};
+    use orcharness_kernel_core::engine_env::{SecretEnv, SecretValue};
 
     /// OpenRouter as its documentation sets Codex up: the provider block in the
     /// instance's `config.toml`, the key in `OPENROUTER_API_KEY`, never in the file.
@@ -689,7 +689,7 @@ mod gateway_tests {
         let written = std::fs::read_to_string(config.codex_home.join("config.toml")).unwrap();
         assert_eq!(
             written,
-            "# Written by termorch at each start of Codex for this instance.\n\
+            "# Written by orcharness at each start of Codex for this instance.\n\
              model_provider = \"openrouter\"\n\n\
              [model_providers.openrouter]\n\
              name = \"openrouter\"\n\
@@ -733,7 +733,7 @@ mod tests {
         ));
     }
 
-    /// An identity termorch inherited never reaches Codex: neither a key, nor a token,
+    /// An identity orcharness inherited never reaches Codex: neither a key, nor a token,
     /// nor a home of its own. Only the instance's home and declared key do.
     /// (`CODEX_HOME` is not set here: `auth::cli_home` reads it in other tests.)
     #[test]
@@ -770,9 +770,9 @@ mod tests {
 
         // The declared key alone, set last; never beside the CLI's login.
         let mut keyed = CodexConfig::isolated(dir.path());
-        keyed.secret_env = termorch_kernel_core::engine_env::SecretEnv::new(vec![(
+        keyed.secret_env = orcharness_kernel_core::engine_env::SecretEnv::new(vec![(
             API_KEY_ENV.into(),
-            termorch_kernel_core::engine_env::SecretValue::new("sk-instance-0123456789".into()),
+            orcharness_kernel_core::engine_env::SecretValue::new("sk-instance-0123456789".into()),
         )]);
         let command = keyed.base_command(&["app-server"]).unwrap();
         let key = command.get_envs().find(|(k, _)| *k == API_KEY_ENV);
@@ -792,20 +792,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_lone_native_codex_reads_its_own_file_only() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_sandbox::unwrapped()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_sandbox::unwrapped()
         {
             return;
         }
         // A native program that prints the file it is given, standing in for Codex.
         if !Path::new("/usr/bin/grep").is_file() {
-            termorch_kernel_sandbox::testing::skip("no /usr/bin/grep to read under the profile");
+            orcharness_kernel_sandbox::testing::skip("no /usr/bin/grep to read under the profile");
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let home = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+        let home = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
         let bin = home.join(".local/bin");
-        let data = home.join(".local/share/termorch");
+        let data = home.join(".local/share/orcharness");
         for folder in [&bin, &data] {
             std::fs::create_dir_all(folder).unwrap();
         }
@@ -816,7 +816,7 @@ mod tests {
         let mut config = CodexConfig::isolated(&data);
         config.program = vec![bin.join("codex").into_os_string()];
         // The temporary home stands for the user's: denied around what is granted.
-        config.sandbox = Some(termorch_kernel_sandbox::EngineSandbox {
+        config.sandbox = Some(orcharness_kernel_sandbox::EngineSandbox {
             denied: vec![home.clone(), data.clone()],
             ..Default::default()
         });
@@ -844,7 +844,7 @@ mod tests {
     #[test]
     fn a_native_codex_inside_node_modules_reads_its_package_or_its_file_only() {
         let dir = tempfile::tempdir().unwrap();
-        let root = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+        let root = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
         let outer = root.join("node_modules");
         let package = outer.join("@openai/codex/vendor/x86_64-pc-windows-msvc");
         std::fs::create_dir_all(package.join("bin")).unwrap();
@@ -856,8 +856,8 @@ mod tests {
         std::fs::write(&lone, b"\x7fELF native").unwrap();
         // Exactly what the profile grants on top of the engine's home paths.
         let added = |binary: &Path| {
-            let home = termorch_kernel_sandbox::engine_home_paths();
-            let sandbox = termorch_kernel_sandbox::EngineSandbox::default();
+            let home = orcharness_kernel_sandbox::engine_home_paths();
+            let sandbox = orcharness_kernel_sandbox::EngineSandbox::default();
             let mut readable = engine_profile(&sandbox, binary, &[]).readable;
             readable.retain(|root| !home.contains(root));
             readable
@@ -866,19 +866,19 @@ mod tests {
         assert_eq!(added(&lone), [lone]);
     }
 
-    /// A Codex package (termorch's copy in `runtime/codex/<version>`, its manifest
+    /// A Codex package (orcharness's copy in `runtime/codex/<version>`, its manifest
     /// at the root) is read whole: launched under the engine profile, it reads a file of
     /// its `codex-resources`, outside `bin`.
     #[cfg(unix)]
     #[test]
     fn a_codex_package_reads_its_resources_under_the_engine_profile() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_sandbox::unwrapped()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_sandbox::unwrapped()
         {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let data = termorch_kernel_platform::canonicalize(dir.path())
+        let data = orcharness_kernel_platform::canonicalize(dir.path())
             .unwrap()
             .join("data");
         let package = data.join("runtime/codex/0.164.0-x");
@@ -890,13 +890,13 @@ mod tests {
         // A native program that prints the file it is given, standing in for Codex (`cat`
         // may be a multi-call binary that goes by its name).
         if !Path::new("/usr/bin/grep").is_file() {
-            termorch_kernel_sandbox::testing::skip("no /usr/bin/grep to read under the profile");
+            orcharness_kernel_sandbox::testing::skip("no /usr/bin/grep to read under the profile");
             return;
         }
         std::fs::copy("/usr/bin/grep", package.join("bin/codex")).unwrap();
         let mut config = CodexConfig::isolated(&data);
         config.program = vec![package.join("bin/codex").into_os_string()];
-        config.sandbox = Some(termorch_kernel_sandbox::EngineSandbox::default());
+        config.sandbox = Some(orcharness_kernel_sandbox::EngineSandbox::default());
         let resource = package.join("codex-resources/bwrap");
         let output = config
             .base_command(&["-e", "", resource.to_str().unwrap()])
@@ -945,7 +945,7 @@ mod tests {
     /// The CLI and the bench drive the validated version alone; the app sets the one it
     /// chose, a version its manifest supports.
     #[test]
-    fn termorch_kernel_mode_accepts_the_versions_it_is_given_only() {
+    fn orcharness_kernel_mode_accepts_the_versions_it_is_given_only() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = CodexConfig::isolated(dir.path());
         assert!(config.accepts(Some(CODEX_VERSION)));

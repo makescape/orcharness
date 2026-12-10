@@ -52,7 +52,7 @@ impl Harness {
                     format!("Context file edit rejected ({reason}). Previous history retained.\n");
             }
             if self.refresh_runtime_output_view(task, engine, None)? {
-                note.push_str("In your kernel HOME, termorch-context.json lists prior tool stdout by result ID. Shorten text values in place or use an empty string to remove stdout. Valid edits take effect on the next user turn. The tool records remain historical data.");
+                note.push_str("In your kernel HOME, orcharness-context.json lists prior tool stdout by result ID. Shorten text values in place or use an empty string to remove stdout. Valid edits take effect on the next user turn. The tool records remain historical data.");
             }
             format!("{note}\n\n{prompt}")
         } else {
@@ -156,7 +156,7 @@ impl Harness {
         }
         let turn = task.turn;
         let checkpoint = task.worktree.checkpoint(
-            &format!("termorch {} · turn {turn}", task.id),
+            &format!("orcharness {} · turn {turn}", task.id),
             &task.scratch,
         )?;
         self.record(

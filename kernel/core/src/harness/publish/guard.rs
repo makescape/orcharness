@@ -20,12 +20,12 @@ use super::super::secrets::{read, walk};
 use crate::permissions::Policy;
 use crate::secret_values::{Hit, SecretValues};
 use crate::taint::secret_location;
+use orcharness_kernel_git::publish::{read_blobs, BlobsRead, ChangedEntry};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use termorch_kernel_git::publish::{read_blobs, BlobsRead, ChangedEntry};
 
 /// Bytes of one blob that are scanned; beyond, the blob is said in part.
 pub(super) const BLOB_BYTES: u64 = 32 * 1024 * 1024;
@@ -164,7 +164,7 @@ fn scan_blobs(
     ids: &[String],
     known: &Known,
     limits: (u64, u64, Duration),
-) -> Result<BlobsScan, termorch_kernel_git::GitError> {
+) -> Result<BlobsScan, orcharness_kernel_git::GitError> {
     let (blob_bytes, total_bytes, time) = limits;
     let overlap = known
         .matchers
@@ -231,7 +231,7 @@ pub(super) fn scan(
     entries: &[ChangedEntry],
     known: &Known,
     limits: (u64, u64, Duration),
-) -> Result<Scanned, termorch_kernel_git::GitError> {
+) -> Result<Scanned, orcharness_kernel_git::GitError> {
     let mut report = SecretScan {
         secret_files: known.files,
         walk_cut: known.cut,
@@ -295,14 +295,14 @@ pub(super) fn scan(
 /// base's were both read to their end, and nothing found in the first is missing
 /// from the second. Such a path publishes no value its base does not show already;
 /// whether the base itself is on `origin` is the caller's to check
-/// ([`termorch_kernel_git::publish::on_origin`]). An added file, a blob read in part or a
+/// ([`orcharness_kernel_git::publish::on_origin`]). An added file, a blob read in part or a
 /// value in a new form is never among them.
 pub(super) fn held_at_base(
     repo: &Path,
     scanned: &Scanned,
     known: &Known,
     limits: (u64, u64, Duration),
-) -> Result<Vec<String>, termorch_kernel_git::GitError> {
+) -> Result<Vec<String>, orcharness_kernel_git::GitError> {
     let modified: Vec<(&Holding, String)> = scanned
         .holding
         .iter()

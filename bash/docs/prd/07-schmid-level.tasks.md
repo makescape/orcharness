@@ -26,7 +26,7 @@ PRD: `docs/prd/07-schmid-level.md` · base: `feat/prd-07` from `main` @ 7f7dac7
 | no secret in the sandbox | log and copies written in the sandbox, which sees only tokens (`src/proxy.rs:1-7`) | yes |
 | each turn journaled with its tokens | unchanged; fields added (FR-009, FR-010) | yes |
 | fmt, clippy, test before commit | T090 | yes |
-| docs in French, code in English (rule of the time; the docs are English since the move to the termorch-kernel repository) | README and this file in French at the time | yes |
+| docs in French, code in English (rule of the time; the docs are English since the move to the orcharness-kernel repository) | README and this file in French at the time | yes |
 | no shim (CLAUDE.md) | `--keep-outputs` removed, replaced by `--no-keep-outputs`; `timeout` replaced by `async_after` | yes |
 
 ## Design per story
@@ -196,7 +196,7 @@ Finding out of scope: in 24 control runs out of 28 (18 out of 28 with PRD 07), t
 ## Full bench (10/12/2026)
 All tasks (t01 to t32), arms `lean`, `lean-nomedia` and `lean-nobg`, one pass, Opus 5.5, effort medium,
 5m cache, Claude Code 2.1.341, results `.work/bench-prd07-full`. The checkers of t24 to t28 were replayed
-with `LH_TERMORCH_DIR` (forgotten at launch, `bench/local/README.md:115`), without restarting an agent.
+with `LH_ORCHARNESS_DIR` (forgotten at launch, `bench/local/README.md:115`), without restarting an agent.
 
 | arm | successes | cost per run |
 |---|---|---|

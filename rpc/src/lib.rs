@@ -1,10 +1,10 @@
-//! The contract between a client of the harness (the window, an SSH link, the `termorch-kerneld`
-//! daemon) and `termorch-kernel-host`: the envelope of a call on the wire, the table of its
+//! The contract between a client of the harness (the window, an SSH link, the `orcharness-kerneld`
+//! daemon) and `orcharness-kernel-host`: the envelope of a call on the wire, the table of its
 //! methods, and the requests and answers that are plain data.
 //!
 //! Only `serde` and `serde_json` here. A type of the wire that holds a type of
-//! `termorch-kernel-core`, `termorch-kernel-store` or an engine stays in `termorch-kernel-host`, as does every input
-//! check and anything with behaviour. `termorch-kernel-host` re-exports each type from its former
+//! `orcharness-kernel-core`, `orcharness-kernel-store` or an engine stays in `orcharness-kernel-host`, as does every input
+//! check and anything with behaviour. `orcharness-kernel-host` re-exports each type from its former
 //! path, so callers keep their imports.
 //!
 //! - [`envelope`]: `Request`, `Response` and the event frame
@@ -40,12 +40,12 @@ pub use methods::{Method, METHODS, STARTS_WORK};
 /// Raise it only for an incompatible change of the wire: a method or a field removed or
 /// renamed, a field whose meaning or type changes, a new required parameter, a change of
 /// the envelope or of the event frame. A new method, or a new field an older peer may
-/// ignore, keeps it. termorcli refuses a package, and a daemon, of another version.
+/// ignore, keeps it. orcli refuses a package, and a daemon, of another version.
 ///
 /// 2, 01/12/2026: the native OpenCode driver's four `harness_opencode_*` methods and their
 /// types were removed (OpenCode runs through ACP), the engine descriptor gained
 /// `terminalLogin`, and `harness_start`, `harness_resume` and `harness_send` an optional
-/// `images`. The removals alone are incompatible; a termorcli built on protocol 2 ships with it.
+/// `images`. The removals alone are incompatible; a client built on protocol 2 ships with it.
 /// The same day, the deletion of the orchestration experiments (`harness_review_remark`,
 /// `harness_budget_*`, `harness_worker_project*`, `harness_plan_assembly`,
 /// `harness_schedules*`, `harness_quota_fallbacks*`, the engine-named account aliases and
@@ -55,4 +55,6 @@ pub use methods::{Method, METHODS, STARTS_WORK};
 /// wire change with it: kernel session engines are `<engine>@termorch` (was `@termorcharness`),
 /// `Afterwards::TermorchCopy` is `termorch_copy`, and package names, binaries and environment
 /// variables follow. A client must be updated together with the harness.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// 4 (10/12/2026): Orcharness replaces the product names on the wire, including
+/// `<engine>@orcharness`, the `orcharness` program source and `orcharness_copy`.
+pub const PROTOCOL_VERSION: u32 = 4;

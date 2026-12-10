@@ -5,8 +5,8 @@ pub(super) use jobs::shown_command;
 
 use super::{Harness, HarnessError, Task};
 use crate::flags::Flag;
+use orcharness_kernel_store::journal::Event;
 use std::collections::HashSet;
-use termorch_kernel_store::journal::Event;
 
 #[derive(Default)]
 pub(super) struct Runtime {
@@ -19,7 +19,7 @@ impl Harness {
         self.config.flags.on(Flag::KernelJobs)
     }
 
-    /// `termorch.run` is in the kernel: asked for, and a backend whose process-tree cleanup
+    /// `orcharness.run` is in the kernel: asked for, and a backend whose process-tree cleanup
     /// was validated.
     pub fn jobs_enabled(&self) -> bool {
         self.jobs_flag() && jobs::supported()
@@ -43,7 +43,7 @@ impl Harness {
         }
         Ok(finished_note(
             pending,
-            "[Termorch background commands finished]\n",
+            "[Orcharness background commands finished]\n",
         ))
     }
 
@@ -61,7 +61,7 @@ impl Harness {
         let events = self.journal().task_events(task)?;
         let (ids, note) = finished_note(
             pending_jobs(&events, false),
-            "[termorch] Background commands finished:\n",
+            "[orcharness] Background commands finished:\n",
         );
         if ids.is_empty() {
             return Ok(None);
@@ -92,7 +92,7 @@ fn finished_note(pending: Vec<&Event>, title: &str) -> (Vec<String>, String) {
                 .unwrap_or_default()
                 + &stopped_by(&event.payload["limit"]);
             note.push_str(&format!(
-                "- {id}: {status}{exit}. To inspect retained output, use termorch.job({id:?}).tail().\n"
+                "- {id}: {status}{exit}. To inspect retained output, use orcharness.job({id:?}).tail().\n"
             ));
         }
     }
@@ -157,7 +157,7 @@ pub(super) fn pending_jobs(events: &[Event], automatic: bool) -> Vec<&Event> {
             .flatten()
         }))
         .collect();
-    let edits = termorch_kernel_store::turn_edits::TurnEdits::read(events);
+    let edits = orcharness_kernel_store::turn_edits::TurnEdits::read(events);
     events
         .iter()
         .filter(|event| {

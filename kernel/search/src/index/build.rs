@@ -3,11 +3,11 @@
 use super::format::{self, FormatError, List, Meta};
 use super::trigram::{self, Trigram};
 use crate::read::{is_binary, MAX_FILE_BYTES};
+use orcharness_kernel_git::GitError;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use termorch_kernel_git::GitError;
 
 /// Blobs handed to the trigram threads at once.
 const BATCH: usize = 1024;
@@ -58,7 +58,7 @@ pub fn build(
     max_text_bytes: u64,
     cancel: &AtomicBool,
 ) -> Result<Meta, BuildError> {
-    let (files, _) = termorch_kernel_git::files::tree(worktree, commit)?;
+    let (files, _) = orcharness_kernel_git::files::tree(worktree, commit)?;
     let oids: Vec<String> = files.iter().map(|f| f.oid.clone()).collect();
     let mut lists = Lists {
         lists: HashMap::new(),
@@ -67,7 +67,7 @@ pub fn build(
     };
     let mut batch = Vec::with_capacity(BATCH);
     let mut too_large = false;
-    termorch_kernel_git::files::read_blobs(worktree, &oids, |id, content| {
+    orcharness_kernel_git::files::read_blobs(worktree, &oids, |id, content| {
         if cancel.load(Ordering::Relaxed) {
             return false;
         }

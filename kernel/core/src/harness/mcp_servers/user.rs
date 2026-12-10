@@ -83,12 +83,12 @@ fn write(data_dir: &Path, value: &Value) -> std::io::Result<()> {
     let written = (|| {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
-        let mut out = termorch_kernel_platform::private_file(&mut options).open(&partial)?;
+        let mut out = orcharness_kernel_platform::private_file(&mut options).open(&partial)?;
         out.write_all(&serde_json::to_vec_pretty(value)?)?;
         out.write_all(b"\n")?;
         out.sync_all()?;
         drop(out);
-        termorch_kernel_platform::restrict_file(&partial)?;
+        orcharness_kernel_platform::restrict_file(&partial)?;
         std::fs::rename(&partial, &target)
     })();
     if written.is_err() {
@@ -119,7 +119,7 @@ pub fn native_mcp_files() -> Vec<NativeMcp> {
             .map(PathBuf::from)
             .filter(|dir| dir.is_absolute())
     };
-    let home = termorch_kernel_platform::home_dir();
+    let home = orcharness_kernel_platform::home_dir();
     let claude = match variable("CLAUDE_CONFIG_DIR") {
         Some(dir) => Some(dir.join(".claude.json")),
         None => home.as_ref().map(|home| home.join(".claude.json")),

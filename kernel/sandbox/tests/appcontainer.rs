@@ -2,10 +2,10 @@
 //! probe because `cmd` also fails on any path whose parents it cannot read,
 //! which would pass for a refusal.
 #![cfg(windows)]
+use orcharness_kernel_sandbox::{command, set_home, unconfined_command, SandboxProfile, Services};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
-use termorch_kernel_sandbox::{command, set_home, unconfined_command, SandboxProfile, Services};
 
 const POWERSHELL: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
 const CURL: &str = r"C:\Windows\System32\curl.exe";
@@ -152,7 +152,7 @@ fn paths_denied_to_writes_stay_read_only_for_the_child_only() {
         std::fs::read_to_string(task.join("Cargo.lock")).unwrap(),
         "lock"
     );
-    // The user, and termorch writing after a card, keep their rights.
+    // The user, and orcharness writing after a card, keep their rights.
     std::fs::write(task.join("Cargo.lock"), "user").unwrap();
     std::fs::write(task.join(".github").join("new.yml"), "user").unwrap();
 }
@@ -160,7 +160,7 @@ fn paths_denied_to_writes_stay_read_only_for_the_child_only() {
 /// `tempfile` puts `layout` under the profile, whose parents stay out of reach.
 #[test]
 fn git_works_in_a_folder_whose_parents_are_out_of_reach() {
-    let Some(git) = termorch_kernel_sandbox::resolve_program("git".as_ref()) else {
+    let Some(git) = orcharness_kernel_sandbox::resolve_program("git".as_ref()) else {
         return;
     };
     let dirs = layout();
@@ -249,7 +249,7 @@ fn an_unconfined_child_keeps_the_rights_of_the_user() {
 #[test]
 fn the_home_is_out_of_reach() {
     let dirs = layout();
-    let home = termorch_kernel_platform::home_dir().unwrap();
+    let home = orcharness_kernel_platform::home_dir().unwrap();
     let profile = profile(&[&dirs.task], &[], Services::None);
     let script = format!(
         "try {{ [IO.Directory]::GetFiles('{}'); 'LEAK' }} catch {{ 'denied' }}",
@@ -445,9 +445,9 @@ fn children_of_one_container_can_start_at_the_same_moment() {
 /// git on `PATH`, or the calling test is skipped.
 #[track_caller]
 fn git_or_skip() -> Option<PathBuf> {
-    let git = termorch_kernel_sandbox::resolve_program("git".as_ref());
+    let git = orcharness_kernel_sandbox::resolve_program("git".as_ref());
     if git.is_none() {
-        termorch_kernel_sandbox::testing::skip("git missing from PATH");
+        orcharness_kernel_sandbox::testing::skip("git missing from PATH");
     }
     git
 }
@@ -856,7 +856,7 @@ fn without_the_windows_guard_the_git_rule_changes_nothing() {
 /// `%LOCALAPPDATA%\Packages` gone), and nothing else of the scratch touched.
 #[test]
 fn the_trial_launch_reports_and_leaves_nothing_behind() {
-    use termorch_kernel_sandbox::appcontainer::windows_diagnosis;
+    use orcharness_kernel_sandbox::appcontainer::windows_diagnosis;
     let scratch = tempfile::tempdir().unwrap();
     // A task's scratch beside it: the trial never uses nor removes it.
     let task = scratch.path().join("sandbox-probe-1");

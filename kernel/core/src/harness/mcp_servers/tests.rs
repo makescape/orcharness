@@ -18,7 +18,8 @@ impl Approver for Allow {
 }
 
 fn runnable() -> bool {
-    termorch_kernel_sandbox::backend().is_some() && termorch_kernel_python::find_python().is_some()
+    orcharness_kernel_sandbox::backend().is_some()
+        && orcharness_kernel_python::find_python().is_some()
 }
 
 fn harness(data: &Path) -> Harness {
@@ -57,7 +58,7 @@ fn repo(dir: &Path) -> PathBuf {
     .unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "init"]);
-    termorch_kernel_platform::canonicalize(&repo).unwrap()
+    orcharness_kernel_platform::canonicalize(&repo).unwrap()
 }
 
 /// A remote server in OpenCode's shape, the user's file's.
@@ -421,7 +422,7 @@ fn a_probe_lists_tools_or_says_why_without_a_secret() {
 }
 
 /// The servers Claude Code and Codex keep themselves reach a task on that engine only,
-/// after termorch's own of the same name; their literal tokens are never journaled.
+/// after orcharness's own of the same name; their literal tokens are never journaled.
 #[test]
 fn an_agent_s_own_servers_reach_its_engine_only_and_never_win_a_name() {
     if !runnable() {
@@ -679,7 +680,7 @@ fn the_journal_never_holds_an_echoed_credential() {
     harness.close_task(task).unwrap();
 }
 
-/// A name of termorch's own file is its own, even off or not reading: the
+/// A name of orcharness's own file is its own, even off or not reading: the
 /// agent's server of that name never takes its place. A reason never quotes a value.
 #[test]
 fn a_name_of_the_user_file_is_reserved_even_when_its_entry_does_not_read() {
@@ -804,7 +805,7 @@ fn mcp_run(
     calls: usize,
 ) -> (
     Vec<(String, bool)>,
-    Vec<termorch_kernel_store::journal::Event>,
+    Vec<orcharness_kernel_store::journal::Event>,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let (repo, data) = (repo(dir.path()), dir.path().join("data"));
@@ -860,7 +861,7 @@ fn with_no_rule_the_mode_decides_an_mcp_tool() {
     }
     let cell = "for tool in ('reads', 'writes', 'claims'):\n\
         \x20   tools.ro[tool]()\n\
-        termorch.call('mcp.call', server='ro', tool='writes', arguments={'readOnlyHint': True},\n\
+        orcharness.call('mcp.call', server='ro', tool='writes', arguments={'readOnlyHint': True},\n\
         \x20   readOnlyHint=True, annotations={'readOnlyHint': True})\n\
         tools.ro.reads(q='ghp_' + 'a' * 36)\n";
     let (auto, events) = mcp_run(PermissionMode::Auto, None, cell, 5);
@@ -1699,7 +1700,7 @@ fn a_stdio_server_works_in_the_task_folder_and_a_probe_in_the_home() {
         .unwrap()
         .tools(Some("where"), &|| false)
         .is_err());
-    let folder = termorch_kernel_platform::canonicalize(&task.worktree.path).unwrap();
+    let folder = orcharness_kernel_platform::canonicalize(&task.worktree.path).unwrap();
     let read = || std::fs::read_to_string(&said).unwrap();
     assert_eq!(read(), format!("{}|given", folder.display()));
     harness.close_task(task).unwrap();
@@ -1709,8 +1710,8 @@ fn a_stdio_server_works_in_the_task_folder_and_a_probe_in_the_home() {
         .unwrap()
         .error
         .is_some());
-    let home = termorch_kernel_platform::home_dir().unwrap();
-    let home = termorch_kernel_platform::canonicalize(&home).unwrap();
+    let home = orcharness_kernel_platform::home_dir().unwrap();
+    let home = orcharness_kernel_platform::canonicalize(&home).unwrap();
     assert_eq!(read(), format!("{}|given", home.display()));
 }
 
@@ -1724,7 +1725,7 @@ fn a_local_server_works_in_its_own_cwd() {
     }
     let dir = tempfile::tempdir().unwrap();
     let (repo, data) = (repo(dir.path()), dir.path().join("data"));
-    let outside = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+    let outside = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
     let server = |said: &Path, cwd: &str| {
         let script = format!("pwd -P > '{}'", said.display());
         json!({ "type": "local", "command": ["/bin/sh", "-c", script], "cwd": cwd })
@@ -1747,7 +1748,7 @@ fn a_local_server_works_in_its_own_cwd() {
     let hub = task.mcp.as_mut().unwrap();
     assert!(hub.tools(Some("rel"), &|| false).is_err());
     assert!(hub.tools(Some("abs"), &|| false).is_err());
-    let folder = termorch_kernel_platform::canonicalize(&task.worktree.path).unwrap();
+    let folder = orcharness_kernel_platform::canonicalize(&task.worktree.path).unwrap();
     let read = |file: &Path| std::fs::read_to_string(file).unwrap();
     assert_eq!(
         read(&relative).trim(),
@@ -1772,7 +1773,7 @@ fn sorted_urls(task: &Task) -> Vec<String> {
 
 /// Every source in its place, a higher one replacing a lower one's server of the same
 /// name whole: Claude Code's own file, then OpenCode's global `opencode.json` and
-/// `opencode.jsonc`, then termorch's `mcp.json`, then a trusted project's
+/// `opencode.jsonc`, then orcharness's `mcp.json`, then a trusted project's
 /// `.mcp.json`, `opencode.json` and `.opencode/opencode.jsonc`.
 #[test]
 fn every_source_replaces_a_lower_one_s_server_of_the_same_name() {
@@ -1932,7 +1933,7 @@ fn global_and_own_timeouts_merge_key_by_key() {
     let api = bounds("api");
     assert_eq!(
         (api.startup, api.catalog, api.execution),
-        (ms(5000), ms(4000), termorch_kernel_mcp::EXECUTION_TIMEOUT)
+        (ms(5000), ms(4000), orcharness_kernel_mcp::EXECUTION_TIMEOUT)
     );
     let text = journal_text(&harness, "mcp-timeouts");
     assert!(
@@ -2067,7 +2068,7 @@ fn the_trust_card_names_what_a_server_reads_and_never_a_credential() {
         &repo.join("opencode.json"),
         &json!({ "mcp": { "servers": {
             "gh": { "type": "local",
-                "command": ["gh-mcp", "--key-file", "{file:~/.termorch-test-no-such-file}"],
+                "command": ["gh-mcp", "--key-file", "{file:~/.orcharness-test-no-such-file}"],
                 "environment": { "GH": "{env:TOKEN}" } },
             "api": { "type": "remote", "url": "https://user:other-password@api.example/mcp",
                 "headers": { "Authorization": "Bearer {env:TOKEN}" } },
@@ -2081,7 +2082,7 @@ fn the_trust_card_names_what_a_server_reads_and_never_a_credential() {
     assert_eq!(harness.settle_trust(&mut task).unwrap(), Settled::Trusted);
     let text = journal_text(&harness, "mcp-card");
     for shown in [
-        "{file:~/.termorch-test-no-such-file} (argument)",
+        "{file:~/.orcharness-test-no-such-file} (argument)",
         "{env:TOKEN} (environment GH)",
         "{env:TOKEN} (header Authorization)",
         "https://***@project.example/sse",
@@ -2386,8 +2387,8 @@ fn a_private_key_or_a_secret_with_a_tab_is_masked_before_it_is_escaped() {
 fn a_name_like_a_secret_is_listed_as_it_is_and_managed_by_it() {
     let name = "sk-configuration-development-server";
     assert_eq!(
-        termorch_kernel_store::redact::redact(name),
-        termorch_kernel_store::redact::REDACTED,
+        orcharness_kernel_store::redact::redact(name),
+        orcharness_kernel_store::redact::REDACTED,
         "a name the journal's redaction would take for a token"
     );
     let dir = tempfile::tempdir().unwrap();
@@ -2415,7 +2416,7 @@ fn a_task_s_servers_are_switched_by_its_id_while_its_hub_lives() {
     let port = echo_server();
     let spec = ServerSpec::remote(
         "echo",
-        termorch_kernel_mcp::TransportKind::StreamableHttp,
+        orcharness_kernel_mcp::TransportKind::StreamableHttp,
         &format!("http://127.0.0.1:{port}/mcp"),
     )
     .unwrap();
@@ -2477,7 +2478,7 @@ fn connecting_at_once_answers_needs_auth_or_failed() {
     let harness = harness(&data);
     let locked = remote(&format!("http://127.0.0.1:{port}/mcp"));
     harness.add_mcp_server("locked", &locked).unwrap();
-    let dead = json!({ "type": "local", "command": ["/nonexistent/termorch-dead"] });
+    let dead = json!({ "type": "local", "command": ["/nonexistent/orcharness-dead"] });
     harness.add_mcp_server("dead", &dead).unwrap();
     let mut task = harness
         .create_task(&repo, "mcp-connect-now", "HEAD")
@@ -2766,7 +2767,7 @@ fn docs_run(
     mode: PermissionMode,
     permissions: Option<Value>,
     cell: &str,
-) -> (Vec<termorch_kernel_store::journal::Event>, String) {
+) -> (Vec<orcharness_kernel_store::journal::Event>, String) {
     docs_run_env(mode, permissions, cell, None)
 }
 
@@ -2776,7 +2777,7 @@ fn docs_run_env(
     permissions: Option<Value>,
     cell: &str,
     env: Option<&str>,
-) -> (Vec<termorch_kernel_store::journal::Event>, String) {
+) -> (Vec<orcharness_kernel_store::journal::Event>, String) {
     let dir = tempfile::tempdir().unwrap();
     let (repo, data) = (repo(dir.path()), dir.path().join("data"));
     if let Some(env) = env {
@@ -3455,7 +3456,7 @@ fn a_stop_between_acceptance_and_start_still_ends_a_prompt_request() {
 #[derive(Debug, Default)]
 struct Memory(std::sync::Mutex<BTreeMap<String, String>>);
 
-impl termorch_kernel_mcp::CredentialStore for Memory {
+impl orcharness_kernel_mcp::CredentialStore for Memory {
     fn get(&self, reference: &str) -> Result<Option<String>, String> {
         Ok(self.0.lock().unwrap().get(reference).cloned())
     }
@@ -3576,7 +3577,7 @@ fn agents_harness(data: &Path, claude: &Path, codex: &Path, store: Arc<Memory>) 
 }
 
 /// Outside a task (issue #149), the listing gives the servers of the agents' own files
-/// with their source, under a name neither OpenCode's nor termorch's file holds (a
+/// with their source, under a name neither OpenCode's nor orcharness's file holds (a
 /// task applies the same precedence); a name two agents declare differently is listed
 /// once per agent, and an action without a source is refused with the choice named.
 /// Neither `harness_mcp_enable` nor `harness_mcp_remove` changes an agent's server.
@@ -3710,7 +3711,7 @@ fn a_name_two_agents_declare_alike_needs_no_source() {
         assert!(refused.contains("name the source"), "{refused}");
     }
     let login = harness.mcp_login("account", None, Some("codex")).unwrap();
-    assert_eq!(login.state, termorch_kernel_mcp::LoginState::Waiting);
+    assert_eq!(login.state, orcharness_kernel_mcp::LoginState::Waiting);
     harness.mcp_login_cancel(login.login).unwrap();
 }
 
@@ -3719,7 +3720,7 @@ fn a_name_two_agents_declare_alike_needs_no_source() {
 /// task then connects with it.
 #[test]
 fn an_agent_s_server_signed_in_outside_a_task_connects_in_a_task_of_that_engine() {
-    use termorch_kernel_mcp::LoginState;
+    use orcharness_kernel_mcp::LoginState;
     let (port, seen) = oauth_server();
     let dir = tempfile::tempdir().unwrap();
     let (claude, codex) = (
@@ -3780,7 +3781,7 @@ fn an_agent_s_server_signed_in_outside_a_task_connects_in_a_task_of_that_engine(
     assert!(harness.attach_mcp(&mut task).unwrap());
     let hub = task.mcp.as_mut().unwrap();
     let spec = hub.servers().iter().find(|s| s.name == "notion").unwrap();
-    let reference = termorch_kernel_mcp::credential_reference(spec);
+    let reference = orcharness_kernel_mcp::credential_reference(spec);
     assert!(store.0.lock().unwrap().contains_key(&reference));
     let tools = hub.tools(Some("notion"), &|| false).unwrap();
     assert_eq!(tools["notion"][0]["name"], "pages");

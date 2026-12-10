@@ -1,16 +1,16 @@
 //! "Publier" (flag `changes.publish`): apply's sibling. A human publishes a
-//! task's change as ONE commit on a new branch `termorch/<slug>` pushed to the
+//! task's change as ONE commit on a new branch `orcharness/<slug>` pushed to the
 //! project's `origin`, then gets a draft pull request or the address to open
 //! one; the platform's own review stays the gate.
 //!
 //! Human-initiated only, like apply: a host function and a CLI command, no tool,
-//! no `termorch.*` call, nothing an engine reaches. Never during a turn. Only a
+//! no `orcharness.*` call, nothing an engine reaches. Never during a turn. Only a
 //! worktree task of a Git repository has a change to publish. The commit is the
 //! latest checkpoint's tree on the task's current base (`task_base`: moved by a
 //! rebase), refused while a rebase's conflicts are unresolved, as apply is;
 //! checkpoint commits never leave
 //! the machine, and the project's working copy, index, HEAD and branches are
-//! never touched (Git plumbing in `termorch_kernel_git::publish`). Before any branch is
+//! never touched (Git plumbing in `orcharness_kernel_git::publish`). Before any branch is
 //! made, a change that publishes a secret file or a known secret value is
 //! refused, with no override ([`guard`]; a value a modified file already held at
 //! a base `origin` has is not a publication of it, [`guard::held_at_base`]); a tainted task is refused unless the
@@ -29,21 +29,21 @@ use super::rebase::{task_base, unresolved_rebase};
 use super::resume::unfinished_turn;
 use super::{Harness, HarnessError};
 use crate::flags::Flag;
-use serde::Serialize;
-use serde_json::json;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-use termorch_kernel_git::publish::{
+use orcharness_kernel_git::publish::{
     added_or_modified, branch_ref, changed_files, commit_change, create_branch, display_url,
     origin_url, push_branch, redact_credentials, remote_branch_exists, remove_branch,
     slug_for_task, tree_of, validate_slug, PublishError, BRANCH_PREFIX,
 };
-use termorch_kernel_git::{read_history, GitError};
+use orcharness_kernel_git::{read_history, GitError};
+use serde::Serialize;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// What the human chose; everything else comes from the task's journal.
 #[derive(Debug, Clone, Default)]
 pub struct PublishRequest {
-    /// The branch is `termorch/<branch>`; the task id's slug when `None`.
+    /// The branch is `orcharness/<branch>`; the task id's slug when `None`.
     pub branch: Option<String>,
     /// The commit message; its first line titles the pull request.
     pub message: Option<String>,
@@ -84,8 +84,8 @@ impl GhProgram {
     fn find(&self) -> Option<PathBuf> {
         match self {
             GhProgram::LoginPath => {
-                let path = termorch_kernel_platform::shell_path::login_path();
-                termorch_kernel_platform::shell_path::find_all("gh", &path)
+                let path = orcharness_kernel_platform::shell_path::login_path();
+                orcharness_kernel_platform::shell_path::find_all("gh", &path)
                     .into_iter()
                     .next()
             }
@@ -108,7 +108,7 @@ pub enum PullRequest {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Published {
-    /// `termorch/<slug>`, on the project and on `origin`.
+    /// `orcharness/<slug>`, on the project and on `origin`.
     pub branch: String,
     /// The one commit pushed: the checkpoint's tree, the base as its only parent.
     pub commit: String,
@@ -118,7 +118,7 @@ pub struct Published {
     /// `origin`'s URL without any userinfo.
     pub remote: String,
     pub files: Vec<String>,
-    /// `None` for a host termorch does not know: not an error.
+    /// `None` for a host orcharness does not know: not an error.
     pub pull_request: Option<PullRequest>,
     /// Why `gh` opened no draft when it was there; the address is given instead.
     pub pull_request_error: Option<String>,
@@ -155,7 +155,7 @@ fn message_for(task_id: &str, request: &PublishRequest) -> Result<String, String
             format!("{}…", cut.trim_end())
         }
         Some(title) => title.to_owned(),
-        None => format!("Changes of termorch-kernel task {task_id}"),
+        None => format!("Changes of orcharness-kernel task {task_id}"),
     })
 }
 
@@ -165,7 +165,7 @@ fn title_and_body(message: &str, task_id: &str) -> (String, String) {
     let title = lines.next().unwrap_or_default().trim().to_owned();
     let rest = lines.collect::<Vec<_>>().join("\n").trim().to_owned();
     let note = format!(
-        "Published from termorch-kernel task {task_id}, as a draft: review before merging."
+        "Published from orcharness-kernel task {task_id}, as a draft: review before merging."
     );
     let body = if rest.is_empty() {
         note
@@ -186,7 +186,7 @@ impl Harness {
     }
 
     /// One commit of the latest checkpoint on the task's base, on a new branch
-    /// `termorch/<slug>` pushed to `origin`, then a draft pull request or its address.
+    /// `orcharness/<slug>` pushed to `origin`, then a draft pull request or its address.
     pub fn publish_changes_with(
         &self,
         task_id: &str,
@@ -196,7 +196,7 @@ impl Harness {
         if !self.config.flags.on(Flag::ChangesPublish) {
             return Err(HarnessError::Publish(format!(
                 "publishing is experimental and off on this machine: turn on the flag {} \
-                 (termorch-kernel flags set {} on)",
+                 (orcharness-kernel flags set {} on)",
                 Flag::ChangesPublish.name(),
                 Flag::ChangesPublish.name()
             )));
@@ -293,7 +293,7 @@ impl Harness {
             changed_files(&repo, &base, &checkpoint).map_err(|e| refuse(e.to_string(), &branch))?;
         if files
             .iter()
-            .any(|path| termorch_kernel_git::is_attachment_path(path))
+            .any(|path| orcharness_kernel_git::is_attachment_path(path))
         {
             return Err(refuse(
                 "publish refused: the change holds attachments reserved for the harness".into(),
@@ -340,7 +340,7 @@ impl Harness {
             let held = guard::held_at_base(&repo, &scanned, &known, limits)
                 .map_err(|e| refuse(e.to_string(), &branch))?;
             if !held.is_empty() {
-                match termorch_kernel_git::publish::on_origin(&repo, &base) {
+                match orcharness_kernel_git::publish::on_origin(&repo, &base) {
                     Ok(true) => {
                         found.retain(|hit| !held.contains(&hit.path));
                         secret_scan.already_published_count = held.len();
@@ -389,7 +389,7 @@ impl Harness {
             return Err(refuse_with(
                 "publish refused: the task is tainted (it may have seen a secret). \
                  Review the diff; if nothing secret is in it, publish with --allow-tainted \
-                 (termorch-kernel task publish) or allow_tainted (host): the journal will keep it."
+                 (orcharness-kernel task publish) or allow_tainted (host): the journal will keep it."
                     .into(),
                 &branch,
                 json!({ "secretScan": secret_scan }),
@@ -438,7 +438,7 @@ impl Harness {
         tools: &PublishTools,
     ) -> Result<String, String> {
         let short = full.strip_prefix("refs/heads/").unwrap_or(full);
-        if termorch_kernel_git::publish::local_branch_exists(repo, full)
+        if orcharness_kernel_git::publish::local_branch_exists(repo, full)
             .map_err(|e| e.to_string())?
         {
             return Err(PublishError::LocalBranchExists(short.into()).to_string());
@@ -479,7 +479,7 @@ fn raw_origin_url(repo: &Path) -> Option<String> {
 }
 
 /// After a successful push: a draft by `gh` on GitHub when it is signed in,
-/// else the platform's page; no address for a host termorch does not know.
+/// else the platform's page; no address for a host orcharness does not know.
 fn pull_request(
     urls: &[&str],
     branch: &str,

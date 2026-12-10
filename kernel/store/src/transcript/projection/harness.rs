@@ -1,4 +1,4 @@
-//! Events of termorch's own loop: the consigne, the engine's messages, and
+//! Events of orcharness's own loop: the consigne, the engine's messages, and
 //! each `run_code` from its request to its result. Tracks pending tools and
 //! the current turn's output cut and failure.
 use super::emit::{capped, str_of, Emit};
@@ -92,7 +92,7 @@ impl Turn {
             )],
             "engine.message" => {
                 let mut entry = emit.text(Role::Assistant, str_of(p, "text"));
-                if p["source"] == "termorch.say" {
+                if matches!(p["source"].as_str(), Some("orcharness.say" | "termorch.say")) {
                     entry.message = p["final"].as_bool().map(|is_final| {
                         if is_final { MessageKind::Final } else { MessageKind::Progress }
                     });
@@ -260,7 +260,7 @@ impl Turn {
                     entries.push(emit.notice(capped(text)));
                 }
                 if emit.event.kind == "turn.interrupted" {
-                    entries.push(emit.notice("turn interrupted: termorch stopped before it ended".into()));
+                    entries.push(emit.notice("turn interrupted: orcharness stopped before it ended".into()));
                 }
                 entries
             }
@@ -316,7 +316,7 @@ impl Turn {
             )))],
             "task.rules_changed" => vec![emit.notice(rules(p))],
             "task.native_memory" => native_memory(p).map(|text| emit.notice(text)).into_iter().collect(),
-            // A context hook that gave nothing because it failed (termorch #189).
+            // A context hook that gave nothing because it failed (orcharness #189).
             "task.hook_context" => hook_failure(p).map(|text| emit.notice(text)).into_iter().collect(),
             // The skills the engine got, and those left out with why.
             "skills.loaded" => vec![emit.notice(skills(p))],
@@ -396,7 +396,7 @@ pub(super) fn checkpoint_named(turn: &Value, commit: &Value) -> String {
 }
 
 /// `codex · code 3 · end of stream · <its last line on stderr>`: the engine, then what is
-/// known of the end of its process, `cap` when termorch stopped it for a cap.
+/// known of the end of its process, `cap` when orcharness stopped it for a cap.
 pub(super) fn engine_exit(p: &Value) -> String {
     let mut parts = vec![str_of(p, "engine").to_owned()];
     if let Some(code) = p["code"].as_i64() {
@@ -561,8 +561,8 @@ pub(super) fn skills(p: &Value) -> String {
     text
 }
 
-/// `agents: reviewer, explorer (user), codex-review (termorch)`, then a line per agent left
-/// out; `None` when only termorch's own agents are there, as in every session: nothing to say.
+/// `agents: reviewer, explorer (user), codex-review (orcharness)`, then a line per agent left
+/// out; `None` when only orcharness's own agents are there, as in every session: nothing to say.
 pub(super) fn agents(p: &Value) -> Option<String> {
     let list = |key: &str| p[key].as_array().map(Vec::as_slice).unwrap_or_default();
     let (agents, warnings) = (list("agents"), list("warnings"));
@@ -573,7 +573,7 @@ pub(super) fn agents(p: &Value) -> Option<String> {
         .iter()
         .map(|a| match a["origin"].as_str() {
             Some("user") => format!("{} (user)", str_of(a, "name")),
-            Some("builtin") => format!("{} (termorch)", str_of(a, "name")),
+            Some("builtin") => format!("{} (orcharness)", str_of(a, "name")),
             _ => str_of(a, "name").to_owned(),
         })
         .collect();
@@ -705,7 +705,7 @@ mod tests {
     }
 
     #[test]
-    fn an_agents_notice_names_them_unless_only_termorch_kernel_s_are_there() {
+    fn an_agents_notice_names_them_unless_only_orcharness_kernel_s_are_there() {
         let p = json!({
             "agents": [
                 { "name": "reviewer", "origin": "project" }, { "name": "explorer", "origin": "user" },
@@ -715,11 +715,11 @@ mod tests {
         });
         assert_eq!(
             agents(&p).unwrap(),
-            "agents: reviewer, explorer (user), codex-review (termorch)\nwarning: .claude/agents/bad.md: name missing"
+            "agents: reviewer, explorer (user), codex-review (orcharness)\nwarning: .claude/agents/bad.md: name missing"
         );
         let shipped =
             json!({ "agents": [{ "name": "codex-review", "origin": "builtin" }], "warnings": [] });
-        assert_eq!(agents(&shipped), None, "every session has termorch's own");
+        assert_eq!(agents(&shipped), None, "every session has orcharness's own");
         assert_eq!(agents(&json!({ "agents": [], "truncated": true, "limit": 4096, "warnings": [{ "path": "a", "reason": "r" }] })).unwrap(),
             "agents: none (cut at 4096 bytes)\nwarning: a: r");
     }
@@ -751,7 +751,7 @@ mod tests {
     fn a_rules_notice_names_the_files_and_a_cut() {
         assert_eq!(
             rules(&json!({ "files": [
-                { "path": "/home/k/.config/termorch/AGENTS.md", "origin": "user" },
+                { "path": "/home/k/.config/orcharness/AGENTS.md", "origin": "user" },
                 { "path": "/home/k/.claude/CLAUDE.md", "origin": "user", "for": "claude" },
                 { "path": "/home/k/.codex/AGENTS.md", "origin": "user", "for": "codex" },
                 { "path": "AGENTS.md", "origin": "project" }, { "path": "app/CLAUDE.md" },

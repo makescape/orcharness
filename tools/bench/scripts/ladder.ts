@@ -1,5 +1,5 @@
 // Native-versus-harness ladder: every model × effort of tools/bench/ladder/matrix.json, from the lightest tier to
-// the hardest, each tier played by the native agent and by termorch with the same model, effort, program and
+// the hardest, each tier played by the native agent and by orcharness with the same model, effort, program and
 // account. What runs next depends on what came out (ladder-rules.ts). Protocol: tools/bench/ladder/README.md.
 //
 //   bun tools/bench/scripts/ladder.ts                                  preflight, no model call
@@ -18,19 +18,19 @@ import { programChanges, programs, type Programs } from './runtime-rules'
 
 const root = resolve(import.meta.dir, '../../..')
 const ladder = join(root, 'tools/bench/ladder')
-const binary = join(root, 'target/debug/termorch-kernel')
-const sdk = join(root, 'kernel/claude-sdk/dist/termorch-kernel-claude-sdk')
+const binary = join(root, 'target/debug/orcharness-kernel')
+const sdk = join(root, 'kernel/claude-sdk/dist/orcharness-kernel-claude-sdk')
 const pricesFile = join(root, 'kernel/core/src/harness/budget/prices.rs')
-// termorch's own isolated Codex account (`termorch-kernel login`), shared by both Codex arms: never ~/.codex, whose
+// orcharness's own isolated Codex account (`orcharness-kernel login`), shared by both Codex arms: never ~/.codex, whose
 // personal settings and MCP servers would reach the native arm only.
-const codexHome = join(homedir(), 'Library/Application Support/termorch/codex-home')
+const codexHome = join(homedir(), 'Library/Application Support/orcharness/codex-home')
 
 type FullProtocol = Protocol & {
   format: string; caseSources: Record<string, string>; turnTimeout: number; budgetTokens: number
   claudeAccount: string; claudeCacheTtl: string
 }
 type Campaign = {
-  format: 'termorch-ladder/1'; protocol: FullProtocol; matrix: Matrix; providers: string[]; programs: Programs
+  format: 'orcharness-ladder/1'; protocol: FullProtocol; matrix: Matrix; providers: string[]; programs: Programs
   hashes: Record<string, string>; started: string; spentUsd: number; stoppedProviders: Record<string, string>
   inFlight: (Job & { attempt: number; dir: string; started: string }) | null
   results: (Result & { dir: string; tokens?: number; seconds?: number; models?: string[]; finished: string })[]
@@ -52,7 +52,7 @@ const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes)
 async function load(): Promise<{ protocol: FullProtocol; matrix: Matrix }> {
   const protocol: FullProtocol = await read(join(ladder, 'protocol.json'))
   const matrix: Matrix = await read(join(ladder, 'matrix.json'))
-  if (protocol.format !== 'termorch-ladder-protocol/1') throw new Error(`Unknown protocol format ${protocol.format}`)
+  if (protocol.format !== 'orcharness-ladder-protocol/1') throw new Error(`Unknown protocol format ${protocol.format}`)
   return { protocol, matrix }
 }
 
@@ -66,7 +66,7 @@ async function problems(protocol: FullProtocol, matrix: Matrix, providers: strin
   }
   const validation = Bun.spawnSync(['python3', '-B', join(ladder, 'test_cases.py')], { cwd: root })
   if (validation.exitCode !== 0) found.push(`ladder cases fail their own validation:\n${text(validation.stderr).slice(-2000)}`)
-  if (!existsSync(binary)) found.push(`termorch absent (${binary}): cargo build --bin termorch`)
+  if (!existsSync(binary)) found.push(`orcharness absent (${binary}): cargo build --bin orcharness`)
   if (providers.includes('claude') && !existsSync(sdk)) found.push(`Claude SDK bridge absent (${sdk}): bun --cwd kernel/claude-sdk run build`)
   return found
 }
@@ -110,7 +110,7 @@ async function start(data: string, protocol: FullProtocol, matrix: Matrix, provi
   const recorded = programs(binary, join(data, 'programs-probe'))
   for (const p of providers) {
     const found = recorded[p === 'claude' ? 'claude' : 'codex']
-    if (!found.path || !found.version) throw new Error(`${p}: no program found by termorch-kernel programs`)
+    if (!found.path || !found.version) throw new Error(`${p}: no program found by orcharness-kernel programs`)
   }
   const cases = join(data, 'cases')
   await mkdir(cases)
@@ -128,7 +128,7 @@ async function start(data: string, protocol: FullProtocol, matrix: Matrix, provi
     hashes[file] = digest(await readFile(file))
   }
   if (providers.includes('claude')) hashes[sdk] = digest(await readFile(sdk))
-  const campaign: Campaign = { format: 'termorch-ladder/1', protocol, matrix, providers, programs: recorded, hashes,
+  const campaign: Campaign = { format: 'orcharness-ladder/1', protocol, matrix, providers, programs: recorded, hashes,
     started: new Date().toISOString(), spentUsd: 0, stoppedProviders: {}, inFlight: null, results: [] }
   await persist(data, campaign)
   return campaign
@@ -181,8 +181,8 @@ async function play(data: string, campaign: Campaign) {
     console.log(`[${campaign.results.length + 1}] ${job.config} ${job.tier} ${job.case} ${job.arm} round ${job.round}${attempt > 1 ? ` (attempt ${attempt})` : ''} · spent ${campaign.spentUsd.toFixed(2)}/${protocol.maxCampaignUsd} USD`)
     // Both arms of a provider run the very program recorded at the start.
     const pinned = config.provider === 'claude'
-      ? { TERMORCH_KERNEL_CLAUDE: campaign.programs.claude.path!, TERMORCH_KERNEL_CLAUDE_SDK: sdk }
-      : { TERMORCH_KERNEL_CODEX: campaign.programs.codex.path! }
+      ? { ORCHARNESS_KERNEL_CLAUDE: campaign.programs.claude.path!, ORCHARNESS_KERNEL_CLAUDE_SDK: sdk }
+      : { ORCHARNESS_KERNEL_CODEX: campaign.programs.codex.path! }
     const env = { ...process.env, ...pinned }
     const child = Bun.spawn(argvOfRun, { cwd: root, env, stdout: Bun.file(join(dir, 'run.log')), stderr: Bun.file(join(dir, 'stderr.log')) })
     const exit = await child.exited
@@ -190,7 +190,7 @@ async function play(data: string, campaign: Campaign) {
     await writeFile(join(dir, 'audit.json'), audit.stdout, { mode: 0o600 })
     const reports = await readdir(join(dir, 'reports')).catch(() => [])
     const markdown = reports.length === 1 ? await readFile(join(dir, 'reports', reports[0]!), 'utf8') : ''
-    const block = markdown.match(/```json (?:termorcharness|termorch-kernel)-bench\s*([\s\S]*?)```/)?.[1]
+    const block = markdown.match(/```json (?:termorcharness|termorch-kernel|orcharness-kernel)-bench\s*([\s\S]*?)```/)?.[1]
     const record: BenchRecord | null = block ? JSON.parse(block) : null
     const spec = matrix.providers[config.provider]!
     const verdict = judge(exit, audit.exitCode, record, { engine: job.arm === 'native' ? spec.native : spec.harness, model: config.model, effort: config.effort, effortField: spec.effortField })
@@ -223,7 +223,7 @@ const resume = option('--resume')
 if (resume) {
   const data = resolve(resume)
   const campaign: Campaign = await read(join(data, 'campaign.json'))
-  if (campaign.format !== 'termorch-ladder/1') throw new Error('Not a ladder campaign')
+  if (campaign.format !== 'orcharness-ladder/1') throw new Error('Not a ladder campaign')
   if (JSON.stringify(campaign.protocol) !== JSON.stringify(protocol) || JSON.stringify(campaign.matrix) !== JSON.stringify(matrix)) {
     throw new Error('protocol.json or matrix.json changed since this campaign started: start a new campaign')
   }
@@ -242,7 +242,7 @@ if (resume) {
   for (const c of all) console.log(`  ${c.key}${c.lower && protocol.inheritSaturation ? ` (skips the tiers ${c.lower.split('/').pop()} saturates)` : ''}`)
   if (!argv.includes('--run')) {
     if (existsSync(binary)) {
-      const probe = mkdtempSync(join(tmpdir(), 'termorch-ladder-'))
+      const probe = mkdtempSync(join(tmpdir(), 'orcharness-ladder-'))
       try {
         const found = programs(binary, probe)
         console.log(`Programs: Claude Code ${found.claude.version ?? 'not found'} (${found.claude.path}), Codex ${found.codex.version ?? 'not found'} (${found.codex.path})`)
@@ -256,6 +256,6 @@ if (resume) {
     process.exit(found.length ? 1 : 0)
   }
   if (found.length) throw new Error(`Not ready:\n- ${found.join('\n- ')}`)
-  const data = resolve(option('--data') ?? join(tmpdir(), `termorch-ladder-${new Date().toISOString().replaceAll(':', '-')}`))
+  const data = resolve(option('--data') ?? join(tmpdir(), `orcharness-ladder-${new Date().toISOString().replaceAll(':', '-')}`))
   await play(data, await start(data, protocol, matrix, providers))
 }

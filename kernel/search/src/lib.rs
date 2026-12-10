@@ -1,4 +1,4 @@
-//! `termorch.grep`: search in a task's worktree, run by the harness on behalf of
+//! `orcharness.grep`: search in a task's worktree, run by the harness on behalf of
 //! the kernel (host call `search.grep`, read-only, journaled). Proposed beside
 //! the reference schema and validated on 30/10/2026; modelled on Cursor's
 //! local regex index (`REA-CURSOR.md`, « Recherche dans le code »).

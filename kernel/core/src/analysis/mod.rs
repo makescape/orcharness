@@ -1,7 +1,7 @@
 //! Health check of the journal: replays the events of each task and reports
 //! what a correct run never produces (a turn that never ends, code run without
 //! a recorded decision, an unanswered card, a secret in clear…), plus a summary
-//! per task. Read-only; used by `termorch-kernel journal check` and the API.
+//! per task. Read-only; used by `orcharness-kernel journal check` and the API.
 //!
 //! - [`replay`]: one task replayed event by event (tours, then engines)
 //! - [`transcripts`]: each transcript compared with its journal
@@ -18,12 +18,12 @@ pub use outcomes::{outcomes, Count, Failure, Outcomes};
 pub use transcripts::check_transcripts;
 pub use window::window_start;
 
+use orcharness_kernel_store::journal::{Event, Journal, JournalError};
 use replay::TaskCheck;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
-use termorch_kernel_store::journal::{Event, Journal, JournalError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,8 +68,8 @@ pub struct TaskSummary {
     /// Claude: cost reported by Claude Code (list price, not what a subscription pays).
     pub cost_usd: Option<f64>,
     pub flags: Option<Value>,
-    /// Version of termorch that created the task; `None` for a journal older than 0.1.0.
-    pub termorch_version: Option<String>,
+    /// Version of orcharness that created the task; `None` for a journal older than 0.1.0.
+    pub orcharness_version: Option<String>,
     pub closed: bool,
 }
 

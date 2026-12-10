@@ -2,14 +2,14 @@
 //! run by `delegate(agent=…)` on the engine and model they were declared with, read-only,
 //! with only the skills they name, and their resolved profile journaled.
 use crate::support::{git, python, repo, tempdir, Collect, Scripted};
+use orcharness_kernel::engine::{
+    Engine, EngineError, EngineStep, ModelChoice, ModelInfo, ScriptedEngine, ToolResult,
+};
+use orcharness_kernel::permissions::{Decision, PermissionMode};
+use orcharness_kernel::{Harness, HarnessConfig, Task};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use termorch_kernel::engine::{
-    Engine, EngineError, EngineStep, ModelChoice, ModelInfo, ScriptedEngine, ToolResult,
-};
-use termorch_kernel::permissions::{Decision, PermissionMode};
-use termorch_kernel::{Harness, HarnessConfig, Task};
 
 /// What one sub-agent was connected with.
 #[derive(Debug, Clone)]
@@ -75,7 +75,7 @@ except OSError:
     print('read-only')
 for name in ('review', 'notes'):
     try:
-        termorch.skill(name)
+        orcharness.skill(name)
         print(name, 'loaded')
     except Exception as error:
         print(name, 'refused')
@@ -85,7 +85,7 @@ for name in ('review', 'notes'):
 #[derive(Default)]
 struct Agents(Arc<Mutex<Vec<Heard>>>);
 
-impl termorch_kernel::harness::AgentSource for Agents {
+impl orcharness_kernel::harness::AgentSource for Agents {
     fn connect(
         &self,
         engine: &str,
@@ -147,14 +147,14 @@ fn setup(dir: &Path) -> (PathBuf, PathBuf) {
     let repo = repo(dir);
     write(
         &repo,
-        ".termorch/agents/reviewer.md",
+        ".orcharness/agents/reviewer.md",
         "---\nname: reviewer\ndescription: Reviews the changes.\nmodel: codex:strong\nskills: [review]\n---\nREVIEWER-INSTRUCTIONS\n",
     );
     write(&repo, ".claude/skills/review/SKILL.md", &skill_md("review"));
     write(&repo, ".claude/skills/notes/SKILL.md", &skill_md("notes"));
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "agents"]);
-    let user = dir.join("config/termorch/agents");
+    let user = dir.join("config/orcharness/agents");
     std::fs::create_dir_all(&user).unwrap();
     (repo, user)
 }
@@ -189,7 +189,7 @@ fn start(harness: &Harness, task: &mut Task, agents: &Arc<Agents>) {
 
 #[test]
 fn a_declared_agent_runs_on_its_engine_read_only_with_its_skills_and_is_journaled() {
-    if python().is_none() || termorch_kernel::sandbox::backend().is_none() {
+    if python().is_none() || orcharness_kernel::sandbox::backend().is_none() {
         return;
     }
     let dir = tempdir();
@@ -211,7 +211,7 @@ fn a_declared_agent_runs_on_its_engine_read_only_with_its_skills_and_is_journale
     start(&harness, &mut task, &agents);
     assert_eq!(names(&task), ["reviewer", "explorer", "codex-review"]);
     let context = task
-        .project_context(termorch_kernel::harness::RulesFor::Codex)
+        .project_context(orcharness_kernel::harness::RulesFor::Codex)
         .unwrap();
     assert!(context.contains("# Agents"));
     assert!(context.contains("<agent name=\"reviewer\">Reviews the changes.</agent>"));
@@ -272,7 +272,7 @@ fn a_declared_agent_runs_on_its_engine_read_only_with_its_skills_and_is_journale
     let by = |title: &str| *started.iter().find(|p| p["title"] == title).unwrap();
     let profile = &by("Revue")["agent"];
     assert_eq!(profile["name"], "reviewer");
-    assert_eq!(profile["path"], ".termorch/agents/reviewer.md");
+    assert_eq!(profile["path"], ".orcharness/agents/reviewer.md");
     assert_eq!(profile["origin"], "project");
     assert_eq!(profile["modelSpec"], "codex:strong");
     assert_eq!(
@@ -308,9 +308,9 @@ fn a_declared_agent_runs_on_its_engine_read_only_with_its_skills_and_is_journale
     assert!(output.contains("=== claude · Nu (report) ==="));
 
     // The window names the declared agent beside its engine.
-    let entries = termorch_kernel::transcript::project(&events);
+    let entries = orcharness_kernel::transcript::project(&events);
     let named = entries.iter().flat_map(|e| &e.content).any(|block| {
-        matches!(block, termorch_kernel::transcript::Block::Agent { step, agent, engine, .. }
+        matches!(block, orcharness_kernel::transcript::Block::Agent { step, agent, engine, .. }
             if step == "started" && agent == "reviewer" && engine == "codex")
     });
     assert!(named);
@@ -367,7 +367,7 @@ fn an_untrusted_agent_is_not_loaded_and_delegate_says_which_are() {
 /// whose own tools act outside the kernel (OpenCode's native driver on the host).
 struct KernelAgents(Agents);
 
-impl termorch_kernel::harness::AgentSource for KernelAgents {
+impl orcharness_kernel::harness::AgentSource for KernelAgents {
     fn connect(
         &self,
         engine: &str,
@@ -426,7 +426,7 @@ fn a_kernel_session_never_delegates_to_an_engine_acting_outside_its_kernel() {
     // Not offered: absent from the agents the model reads, the user told why.
     assert_eq!(names(&task), ["reviewer", "codex-review"]);
     assert!(!task
-        .project_context(termorch_kernel::harness::RulesFor::Codex)
+        .project_context(orcharness_kernel::harness::RulesFor::Codex)
         .unwrap()
         .contains("watcher"));
     let warnings = loaded(&harness, "declared-native")[0]["warnings"].to_string();
@@ -476,7 +476,7 @@ fn a_kernel_session_never_delegates_to_an_engine_acting_outside_its_kernel() {
     );
 
     // Codex and Claude: unchanged.
-    if termorch_kernel::sandbox::backend().is_some() {
+    if orcharness_kernel::sandbox::backend().is_some() {
         let mut engine = ScriptedEngine::new(vec![delegate(
             "kernel",
             json!({ "engine": "claude", "title": "Nu", "prompt": "Relis" }),
@@ -507,7 +507,7 @@ fn a_kernel_session_never_delegates_to_an_engine_acting_outside_its_kernel() {
 /// engine's defaults, and a model named by the call or the declaration wins.
 #[test]
 fn a_sub_agent_inherits_the_session_model_on_its_engine_only() {
-    if python().is_none() || termorch_kernel::sandbox::backend().is_none() {
+    if python().is_none() || orcharness_kernel::sandbox::backend().is_none() {
         return;
     }
     let dir = tempdir();

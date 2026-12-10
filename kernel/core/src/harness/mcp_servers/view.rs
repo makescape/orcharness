@@ -4,10 +4,10 @@ use super::format::{Entry, Kind};
 use super::opencode::Timeout;
 use super::DESCRIPTION_LIMIT;
 use crate::harness::shown;
+use orcharness_kernel_mcp::{Protocol, Status};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use termorch_kernel_mcp::{Protocol, Status};
 
 /// Values for `${VAR}`: the machine's, or fixed ones (tests). Never printed.
 #[derive(Clone, Default)]
@@ -23,7 +23,7 @@ impl std::fmt::Debug for McpVariables {
 }
 
 impl McpVariables {
-    /// Values of `names`: the environment of termorch, then for the others the
+    /// Values of `names`: the environment of orcharness, then for the others the
     /// user's login shell (an app opened from the Finder inherits none of it).
     pub(super) fn lookup(&self, names: &[String]) -> HashMap<String, String> {
         if let Some(fixed) = &self.0 {
@@ -43,7 +43,7 @@ impl McpVariables {
             }
         }
         if !missing.is_empty() {
-            found.extend(termorch_kernel_platform::shell_path::login_variables(
+            found.extend(orcharness_kernel_platform::shell_path::login_variables(
                 &missing,
             ));
         }
@@ -99,7 +99,7 @@ impl McpTimeoutView {
     pub(super) fn of(timeout: Timeout) -> Self {
         let bounds = timeout
             .phases()
-            .over(termorch_kernel_mcp::Timeouts::default());
+            .over(orcharness_kernel_mcp::Timeouts::default());
         let ms = |bound: std::time::Duration| bound.as_millis() as u64;
         Self {
             startup: ms(bounds.startup),
@@ -223,7 +223,7 @@ pub(super) fn view(
             view.oauth = entry
                 .oauth
                 .as_ref()
-                .map(|oauth| termorch_kernel_mcp::oauth_view(oauth, &[]));
+                .map(|oauth| orcharness_kernel_mcp::oauth_view(oauth, &[]));
         }
         Err(error) => view.error = Some(error.to_owned()),
     }

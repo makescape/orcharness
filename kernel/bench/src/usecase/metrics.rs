@@ -1,6 +1,6 @@
 //! What a run cost, read from its journal.
+use orcharness_kernel_store::journal::Event;
 use serde_json::Value;
-use termorch_kernel_store::journal::Event;
 
 /// Figures read back from the journal, comparable across engines.
 #[derive(Debug, Clone, Default)]
@@ -73,7 +73,7 @@ pub struct Metrics {
     /// What the journal priced, when [`Self::cost_usd`] is unknown only because an inference
     /// was settled incomplete or an engine reported no usage: a floor, never the cost.
     pub cost_floor_usd: Option<f64>,
-    /// Whether termorch marked [`Self::cost_usd`] estimated (`budget.usage`): an
+    /// Whether orcharness marked [`Self::cost_usd`] estimated (`budget.usage`): an
     /// upper bound, as when a long-context tier priced a report of several requests.
     pub cost_estimated: bool,
     /// Files changed since the base commit, and how many of them a journal
@@ -86,13 +86,13 @@ pub struct Metrics {
 }
 
 /// The prompt cache followed request by request, shared with real sessions' `cache.miss`.
-pub(super) use termorch_kernel_core::harness::usage_summary::cache::{cache_trace, CacheTrace};
+pub(super) use orcharness_kernel_core::harness::usage_summary::cache::{cache_trace, CacheTrace};
 
 /// What a carried token would have cost more as a cache write than it did as a
 /// read, for `model`: at the write duration the run used, else the 5 minute one; a
 /// provider that bills no cache write (OpenAI) bills it as input.
-fn cold_premium(model: &str, usages: &[termorch_kernel_core::usage::TokenUsage]) -> Option<f64> {
-    let price = termorch_kernel_core::harness::price(model)?.standard;
+fn cold_premium(model: &str, usages: &[orcharness_kernel_core::usage::TokenUsage]) -> Option<f64> {
+    let price = orcharness_kernel_core::harness::price(model)?.standard;
     let of_model = || usages.iter().filter(|u| u.model.as_deref() == Some(model));
     let write = if of_model().any(|u| u.cache_write_long > 0) {
         price.cache_write_long
@@ -108,7 +108,7 @@ fn cold_premium(model: &str, usages: &[termorch_kernel_core::usage::TokenUsage])
 fn cold_cost(
     cost: Option<f64>,
     trace: &CacheTrace,
-    usages: &[termorch_kernel_core::usage::TokenUsage],
+    usages: &[orcharness_kernel_core::usage::TokenUsage],
     models: &[String],
 ) -> Option<f64> {
     let mut total = cost?;
@@ -201,11 +201,11 @@ pub(super) fn metrics(events: &[Event], seconds: f64) -> Metrics {
         .filter_map(|e| e.payload["safetyStops"].as_u64())
         .collect();
     let trace = cache_trace(events);
-    let mut cost = termorch_kernel_core::analysis::ClaudeCost::default();
+    let mut cost = orcharness_kernel_core::analysis::ClaudeCost::default();
     claude.iter().for_each(|e| cost.add(&e.payload));
     let normalized: Vec<_> = events.iter().filter(|e| e.kind == "budget.usage").collect();
     let measured = normalized.last();
-    let usages: Vec<termorch_kernel_core::usage::TokenUsage> = normalized
+    let usages: Vec<orcharness_kernel_core::usage::TokenUsage> = normalized
         .iter()
         .flat_map(|e| e.payload["models"].as_array().into_iter().flatten())
         .filter_map(|v| serde_json::from_value(v.clone()).ok())
@@ -224,7 +224,7 @@ pub(super) fn metrics(events: &[Event], seconds: f64) -> Metrics {
             .sum()
     });
     let cached = (!usages.is_empty()).then(|| usages.iter().map(|u| u.cache_read).sum());
-    let by_type = |field: fn(&termorch_kernel_core::usage::TokenUsage) -> u64| {
+    let by_type = |field: fn(&orcharness_kernel_core::usage::TokenUsage) -> u64| {
         (!usages.is_empty()).then(|| usages.iter().map(field).sum())
     };
     let priced = measured.map_or_else(

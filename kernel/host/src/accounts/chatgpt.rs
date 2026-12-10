@@ -1,12 +1,12 @@
 //! ChatGPT: `codex app-server` reports each account and its rate limits, one
-//! `CODEX_HOME` per account (`termorch_kernel_engine_codex::accounts`).
+//! `CODEX_HOME` per account (`orcharness_kernel_engine_codex::accounts`).
 use super::{codex_windows, now_ms, AccountView, Login, RuntimeView};
 use crate::engines::{codex_account_config, codex_config, AccountId, EngineChoice};
 use crate::programs::Choice;
+use orcharness_kernel_engine_codex::accounts as codex_accounts;
+use orcharness_kernel_engine_codex::auth;
+use orcharness_kernel_engine_codex::{AppServer, CodexConfig, CODEX_VERSION};
 use std::path::Path;
-use termorch_kernel_engine_codex::accounts as codex_accounts;
-use termorch_kernel_engine_codex::auth;
-use termorch_kernel_engine_codex::{AppServer, CodexConfig, CODEX_VERSION};
 
 /// Codex's program on this machine (`programs`), looked for again when none was found.
 fn program(data_dir: &Path) -> Option<Choice> {
@@ -15,14 +15,14 @@ fn program(data_dir: &Path) -> Option<Choice> {
         .program_rechecked(data_dir)
 }
 
-/// Codex as termorch's own login of `account` runs it: the program chosen, on the
-/// account's home, without the CLI's login, which termorch never signs in or out.
+/// Codex as orcharness's own login of `account` runs it: the program chosen, on the
+/// account's home, without the CLI's login, which orcharness never signs in or out.
 fn own(data_dir: &Path, account: &AccountId) -> Result<CodexConfig, String> {
     codex_accounts::require_own(data_dir, account.as_str()).map_err(|e| e.to_string())?;
     Ok(codex_config(data_dir, program(data_dir).as_ref())?.own_account(data_dir, account.as_str()))
 }
 
-/// Same sign-in as `termorch-kernel login`, where the account reads above run.
+/// Same sign-in as `orcharness-kernel login`, where the account reads above run.
 pub fn login_chatgpt(
     data_dir: &Path,
     account: &AccountId,
@@ -53,7 +53,7 @@ fn sign_in(server: &mut AppServer, login: &Login, on_url: impl Fn(&str)) -> Resu
         |prompt| match prompt {
             auth::LoginPrompt::Browser { url } => {
                 on_url(url);
-                let _ = termorch_kernel_platform::open_https(url);
+                let _ = orcharness_kernel_platform::open_https(url);
             }
             // The code first: a window that sees the URL finds its code too.
             auth::LoginPrompt::DeviceCode { url, code } => {
@@ -87,7 +87,7 @@ pub fn chatgpt(data_dir: &Path, account: &AccountId) -> AccountView {
         runtime: runtime.clone(),
         ..AccountView::failed("chatgpt", error)
     };
-    // None that termorch runs here: the card offers to install the validated version.
+    // None that orcharness runs here: the card offers to install the validated version.
     if codex_config(data_dir, program.as_ref()).is_err() {
         return AccountView {
             error: None,
@@ -172,8 +172,8 @@ for line in sys.stdin:
     /// authorizes it: then the code and the link are spent and read nothing.
     #[test]
     fn a_linux_sign_in_asks_for_a_device_code_and_keeps_it_for_the_window() {
-        let Some(python) = termorch_kernel_python::find_python() else {
-            termorch_kernel_sandbox::testing::skip(
+        let Some(python) = orcharness_kernel_python::find_python() else {
+            orcharness_kernel_sandbox::testing::skip(
                 "the fake app-server is a Python 3 script, not found here",
             );
             return;

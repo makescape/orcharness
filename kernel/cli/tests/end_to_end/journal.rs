@@ -1,9 +1,9 @@
 use crate::support::{git, harness, harness_with_flags, python, repo, tempdir, Collect, Scripted};
+use orcharness_kernel::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use orcharness_kernel::permissions::Decision;
+use orcharness_kernel::transcript;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use termorch_kernel::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use termorch_kernel::permissions::Decision;
-use termorch_kernel::transcript;
 
 #[test]
 fn a_full_turn_runs_code_writes_through_the_host_checkpoints_and_journals_first() {
@@ -19,7 +19,7 @@ fn a_full_turn_runs_code_writes_through_the_host_checkpoints_and_journals_first(
 
     let mut engine = ScriptedEngine::from_cells(&[
         "import csv\nrows = list(csv.DictReader(open('data.csv')))\ntotal = sum(int(r['ventes']) for r in rows)\nprint('total', total)",
-        "termorch.write_file('rapport/total.txt', f'{total}\\n')\ntermorch.info()['taskId']",
+        "orcharness.write_file('rapport/total.txt', f'{total}\\n')\norcharness.info()['taskId']",
     ]);
     let summary = harness
         .run_turn(&mut task, "Calcule le total des ventes", &mut engine)
@@ -61,9 +61,12 @@ fn a_full_turn_runs_code_writes_through_the_host_checkpoints_and_journals_first(
             "{expected} missing from {kinds:?}"
         );
     }
-    // The journal says which termorch ran the task.
+    // The journal says which orcharness ran the task.
     let created = journal.iter().find(|e| e.kind == "task.created").unwrap();
-    assert_eq!(created.payload["termorchVersion"], termorch_kernel::VERSION);
+    assert_eq!(
+        created.payload["orcharnessVersion"],
+        orcharness_kernel::VERSION
+    );
     let card = kinds.iter().position(|k| *k == "permission.card").unwrap();
     let started = kinds.iter().position(|k| *k == "kernel.started").unwrap();
     assert!(card < started, "nothing runs before the card is answered");
@@ -89,7 +92,7 @@ fn a_full_turn_runs_code_writes_through_the_host_checkpoints_and_journals_first(
         // On by default everywhere (DEV-ESC-85, see `Flag::EngineSandbox`), with its source.
         json!({ "on": true, "source": "default" })
     );
-    let report = termorch_kernel::analysis::analyze(&events);
+    let report = orcharness_kernel::analysis::analyze(&events);
     assert_eq!(report.findings, Vec::new());
     let summary = &report.tasks[0];
     assert_eq!(
@@ -161,11 +164,11 @@ fn every_file_a_cell_changes_is_journaled_whatever_wrote_it() {
         ],
         "the read-only cell adds no event"
     );
-    let report = termorch_kernel::analysis::analyze(&events);
+    let report = orcharness_kernel::analysis::analyze(&events);
     assert_eq!(report.findings, Vec::new());
 }
 
-/// An engine whose process went without some of termorch's variables (DEV-ESC-97).
+/// An engine whose process went without some of orcharness's variables (DEV-ESC-97).
 struct Withholding(ScriptedEngine);
 
 impl Engine for Withholding {

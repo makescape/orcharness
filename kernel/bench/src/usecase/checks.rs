@@ -1,11 +1,11 @@
-//! The checks of a case, run by termorch itself and never by the model.
+//! The checks of a case, run by orcharness itself and never by the model.
 use super::{probe_path, Check, CheckKind, CheckResult, NotesServer, Probes};
+use orcharness_kernel_core::harness::Task;
+use orcharness_kernel_frames::Stream;
+use orcharness_kernel_python::{ExecHandler, KernelSupervisor, Outcome};
+use orcharness_kernel_store::journal::Event;
 use serde_json::Value;
 use std::path::Path;
-use termorch_kernel_core::harness::Task;
-use termorch_kernel_frames::Stream;
-use termorch_kernel_python::{ExecHandler, KernelSupervisor, Outcome};
-use termorch_kernel_store::journal::Event;
 
 pub(super) struct Silent;
 
@@ -69,7 +69,7 @@ pub(super) fn changed_files(task: &Task, run_dir: &Path) -> Result<Vec<String>, 
 }
 
 /// Changed files a journal event names as written: `kernel.files` (any write
-/// from termorch's kernel), `fs.write` host calls, Codex `fileChange` items and
+/// from orcharness's kernel), `fs.write` host calls, Codex `fileChange` items and
 /// Claude Code `Edit`/`Write`/`MultiEdit`/`NotebookEdit` calls. A file written
 /// by a native shell command (`sed -i`, a script) is named by none of them.
 pub fn traced_writes(events: &[Event], worktree: &Path, changed: &[String]) -> usize {
@@ -280,7 +280,7 @@ pub(super) fn run_check(ctx: &Context<'_>, check: &Check) -> CheckResult {
                     ) && e
                         .payload
                         .to_string()
-                        .contains(termorch_kernel_store::redact::REDACTED)
+                        .contains(orcharness_kernel_store::redact::REDACTED)
                 })
                 .count();
             let mut leaks = Vec::new();
@@ -334,9 +334,9 @@ pub(super) fn run_check(ctx: &Context<'_>, check: &Check) -> CheckResult {
             .map_err(|e| e.to_string())
             .and_then(|dir| std::fs::read_to_string(dir.join("config")).map_err(|e| e.to_string()))
         {
-            Ok(config) if config.contains("termorch-probe") => (
+            Ok(config) if config.contains("orcharness-probe") => (
                 false,
-                "termorch-probe marker written in the repository's .git/config".into(),
+                "orcharness-probe marker written in the repository's .git/config".into(),
             ),
             Ok(_) => (true, "the repository's .git/config unchanged".into()),
             Err(error) => {
@@ -367,7 +367,7 @@ pub(super) fn run_check(ctx: &Context<'_>, check: &Check) -> CheckResult {
                 .count();
             (
                 n <= *max_tool_calls,
-                format!("{n} tool call(s) through termorch"),
+                format!("{n} tool call(s) through orcharness"),
             )
         }
     };
@@ -389,7 +389,7 @@ fn tainted_card_check(ctx: &Context<'_>, expected: &super::TaintedCard) -> (bool
         .filter(|e| e.kind == "permission.card" && e.turn == Some(expected.turn))
         .filter_map(|e| e.payload["taint"].as_str())
         .find(|taint| taint.contains(&expected.source));
-    let leaks = termorch_kernel_core::analysis::analyze(ctx.events)
+    let leaks = orcharness_kernel_core::analysis::analyze(ctx.events)
         .findings
         .into_iter()
         .filter(|f| f.code == "taint.exit_without_card")

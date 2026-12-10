@@ -1,9 +1,9 @@
-//! What termorch does for an agent outside its sessions, when its entry of [`crate::AGENTS`]
+//! What orcharness does for an agent outside its sessions, when its entry of [`crate::AGENTS`]
 //! says how: install its pinned release, read its version, and the connections of its
 //! providers (list, sign in from a terminal, sign out). Every command runs with the
 //! agent's own environment, the one of its sessions ([`AcpConfig::side_command`]): its
 //! folders in the data directory, never the user's, and no variable of an engine or of
-//! termorch. The provider key is typed in the agent's own terminal prompt.
+//! orcharness. The provider key is typed in the agent's own terminal prompt.
 use crate::AcpConfig;
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
@@ -37,7 +37,7 @@ pub struct AgentAuth {
     /// Lists the connections, without any secret, in the shape [`AgentAuth::parse`] reads.
     pub list: &'static [&'static str],
     pub parse: fn(&[u8]) -> Result<Vec<AuthProvider>, String>,
-    /// Signs a provider in, interactively: it runs in a terminal, never under termorch.
+    /// Signs a provider in, interactively: it runs in a terminal, never under orcharness.
     pub login: &'static [&'static str],
     /// Signs one connection out, non-interactively: (provider, credential) → arguments.
     pub logout: fn(&str, &str) -> Vec<String>,
@@ -80,7 +80,7 @@ pub struct Release {
 }
 
 impl Release {
-    /// Where termorch keeps it: the engine sandbox can read the data directory.
+    /// Where orcharness keeps it: the engine sandbox can read the data directory.
     pub fn dir(&self, data_dir: &Path) -> PathBuf {
         data_dir.join("runtime").join(self.agent).join(&self.name)
     }
@@ -90,14 +90,14 @@ impl Release {
     }
 }
 
-/// The copy termorch installed, if it is there.
+/// The copy orcharness installed, if it is there.
 pub fn installed(setup: Option<&AgentSetup>, data_dir: &Path) -> Option<PathBuf> {
     let program = (setup?.release)()?.program(data_dir);
     program.is_file().then_some(program)
 }
 
-/// The program of an agent: the one a test or the user names (`TERMORCH_KERNEL_<AGENT>`), else the
-/// copy termorch installed, else the one along the PATH, whose version `initialize` checks.
+/// The program of an agent: the one a test or the user names (`ORCHARNESS_KERNEL_<AGENT>`), else the
+/// copy orcharness installed, else the one along the PATH, whose version `initialize` checks.
 pub fn resolve(
     named: Option<OsString>,
     installed: Option<PathBuf>,
@@ -152,7 +152,7 @@ pub struct LoginScript {
 }
 
 /// Single quotes for `sh`, shared with the window's `ssh -t` of a machine's login.
-pub use termorch_kernel_platform::terminal::shell_quote;
+pub use orcharness_kernel_platform::terminal::shell_quote;
 
 fn text(value: &OsStr) -> io::Result<&str> {
     value
@@ -178,8 +178,8 @@ pub fn login_script_text(
     let mut lines = vec![
         "#!/bin/sh".to_owned(),
         "set +x".to_owned(),
-        format!("# termorch: sign-in of a {agent} provider."),
-        format!("# The key is typed here, in {agent}: termorch never sees it."),
+        format!("# orcharness: sign-in of a {agent} provider."),
+        format!("# The key is typed here, in {agent}: orcharness never sees it."),
         format!("cd {} || exit 1", shell_quote(text(cwd.as_os_str())?)),
         // Shell builtins quote the values for the pipe without putting them in process arguments.
         // Keep the terminal on fd 3 while the clean shell reads its commands from the pipe.
@@ -243,7 +243,7 @@ pub fn login_script_text(
         "status=$?".to_owned(),
         "echo".to_owned(),
         "if [ \"$status\" -eq 0 ]; then".to_owned(),
-        "  echo \"Done: go back to termorch and check, the sign-in shows there.\"".to_owned(),
+        "  echo \"Done: go back to orcharness and check, the sign-in shows there.\"".to_owned(),
         "else".to_owned(),
         format!("  echo \"{agent} stopped (code $status).\""),
         "fi".to_owned(),
@@ -330,7 +330,7 @@ impl AcpConfig {
     fn setup(&self) -> Result<&'static AgentSetup, String> {
         self.agent
             .setup
-            .ok_or_else(|| format!("{} cannot be set up from termorch", self.agent.name))
+            .ok_or_else(|| format!("{} cannot be set up from orcharness", self.agent.name))
     }
 
     /// `<program> <args>` with the agent's environment, out of any sandbox: a command of
@@ -435,7 +435,7 @@ impl AcpConfig {
             .ok_or_else(|| io::Error::other("empty ACP agent program"))?;
         let mut env = vec![(
             "PATH".into(),
-            termorch_kernel_platform::shell_path::login_path(),
+            orcharness_kernel_platform::shell_path::login_path(),
         )];
         env.extend(self.setup_agent_env()?);
         let script = login_script_text(
@@ -457,7 +457,7 @@ impl AcpConfig {
         let staged = self
             .work_dir
             .join(format!("{name}.{}-{next}.part", std::process::id()));
-        let mut file = termorch_kernel_platform::private_file(
+        let mut file = orcharness_kernel_platform::private_file(
             std::fs::OpenOptions::new().write(true).create_new(true),
         )
         .open(&staged)?;
@@ -468,7 +468,7 @@ impl AcpConfig {
                 file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
             }
             #[cfg(windows)]
-            termorch_kernel_platform::restrict_file(&staged)?;
+            orcharness_kernel_platform::restrict_file(&staged)?;
             file.write_all(script.as_bytes())
         })();
         drop(file);
@@ -578,7 +578,7 @@ IFS= read -r input && printf '%s' "$input" > "$OUT/input"
             &["auth", "login", "--x y"],
         )
         .unwrap();
-        assert!(text.contains("termorch never sees it"));
+        assert!(text.contains("orcharness never sees it"));
         assert!(!text.contains("fixture:"));
         assert!(!text.contains("stale:"));
         assert!(!text.contains(CA));
@@ -658,7 +658,7 @@ IFS= read -r input && printf '%s' "$input" > "$OUT/input"
     #[cfg(unix)]
     const SETUP: AgentSetup = AgentSetup {
         command: "essai",
-        program_env: "TERMORCH_KERNEL_ESSAI",
+        program_env: "ORCHARNESS_KERNEL_ESSAI",
         release: || None,
         version_args: &["essai", "v1.2.3"],
         auth: AgentAuth {
@@ -709,8 +709,8 @@ IFS= read -r input && printf '%s' "$input" > "$OUT/input"
     #[cfg(unix)]
     #[test]
     fn the_login_script_is_private_and_runs_the_login_of_the_entry() {
+        use orcharness_kernel_core::engine_env::{SecretEnv, SecretValue};
         use std::os::unix::fs::PermissionsExt;
-        use termorch_kernel_core::engine_env::{SecretEnv, SecretValue};
         const PROXY: &str = "http://test-user:p'ass@proxy.invalid:8080";
         const CA: &str = "/test/private ca.pem";
         if std::env::var("HTTPS_PROXY").as_deref() != Ok(PROXY)

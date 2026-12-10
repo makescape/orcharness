@@ -1,5 +1,5 @@
 //! Accounts of the engines and their quota windows, read the way the
-//! harness CLI does (`termorch-kernel status`), never their secrets.
+//! harness CLI does (`orcharness-kernel status`), never their secrets.
 //!
 //! ChatGPT: `codex app-server` reports the account and its rate limits.
 //! Claude: Claude Code reports each account; its quota windows are read from
@@ -43,13 +43,13 @@ pub struct AccountView {
     /// Read from the provider just now, not from the last turn of the journal.
     pub live: bool,
     pub error: Option<String>,
-    /// The login is the CLI's (Codex, or Claude Code's own): termorch uses it and
+    /// The login is the CLI's (Codex, or Claude Code's own): orcharness uses it and
     /// cannot sign it out.
     pub borrowed: bool,
     pub runtime: RuntimeView,
     /// The providers an ACP agent is connected to (OpenCode), none for Codex and Claude.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub connections: Option<Vec<termorch_kernel_engine_acp::setup::AuthProvider>>,
+    pub connections: Option<Vec<orcharness_kernel_engine_acp::setup::AuthProvider>>,
     /// The providers declared in an ACP agent's own configuration, which it reaches
     /// without a connection (a local model), and that file.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -60,7 +60,7 @@ pub struct AccountView {
     pub note: Option<String>,
 }
 
-pub use termorch_rpc::accounts::ConfiguredView;
+pub use orcharness_rpc::accounts::ConfiguredView;
 
 impl AccountView {
     pub(crate) fn failed(provider: &'static str, error: String) -> Self {
@@ -108,7 +108,7 @@ pub fn api_key(
 pub fn signed_in_as(
     provider: &str,
     data_dir: &std::path::Path,
-    account: &termorch_kernel_engine_claude::accounts::AccountId,
+    account: &orcharness_kernel_engine_claude::accounts::AccountId,
 ) -> Option<crate::providers::Identity> {
     match provider {
         "chatgpt" => {
@@ -119,8 +119,8 @@ pub fn signed_in_as(
         }
         "claude" => {
             let config =
-                termorch_kernel_engine_claude::ClaudeConfig::for_account(data_dir, account);
-            let status = termorch_kernel_engine_claude::auth::status(&config).ok()?;
+                orcharness_kernel_engine_claude::ClaudeConfig::for_account(data_dir, account);
+            let status = orcharness_kernel_engine_claude::auth::status(&config).ok()?;
             status.logged_in.then(|| {
                 crate::providers::Identity::of(
                     status.email.as_deref(),

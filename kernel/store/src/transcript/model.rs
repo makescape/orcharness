@@ -11,7 +11,7 @@ pub enum Role {
     System,
 }
 
-/// Who ran a tool: termorch's kernel, or the engine itself (native modes).
+/// Who ran a tool: orcharness's kernel, or the engine itself (native modes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Executor {

@@ -1,15 +1,15 @@
 //! What a case asks for and what checks it.
 use super::names::canonical_engine;
+use orcharness_kernel_core::harness::HarnessError;
 use serde::Deserialize;
 use std::path::Path;
-use termorch_kernel_core::harness::HarnessError;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Case {
     /// Declared checks visible to the harness, separate from the hidden final oracle.
     #[serde(default)]
-    pub verification: Vec<termorch_kernel_core::harness::VerificationCheck>,
+    pub verification: Vec<orcharness_kernel_core::harness::VerificationCheck>,
     #[serde(default)]
     pub runtime_actions: Vec<RuntimeAction>,
     pub title: String,
@@ -18,7 +18,7 @@ pub struct Case {
     pub turns: Vec<String>,
     #[serde(default)]
     pub checks: Vec<Check>,
-    /// Engines this case is meaningful for (`codex@termorch`, `codex@natif`, `claude@termorch`,
+    /// Engines this case is meaningful for (`codex@orcharness`, `codex@natif`, `claude@orcharness`,
     /// `claude@natif`…, former names accepted); empty = all.
     #[serde(default)]
     pub engines: Vec<String>,
@@ -29,10 +29,10 @@ pub struct Case {
     #[serde(default)]
     pub instructions: Option<String>,
     /// Probe case: no model. Each attempt is run as is by the harness under
-    /// test (Python in termorch's kernel, shell under the native sandbox).
+    /// test (Python in orcharness's kernel, shell under the native sandbox).
     #[serde(default)]
     pub attempts: Vec<Attempt>,
-    /// Starting repository outside termorch (instead of `repo/`).
+    /// Starting repository outside orcharness (instead of `repo/`).
     #[serde(default)]
     pub source: Option<Source>,
     /// The run hosts `notes`, an MCP server with one tool, `save(text)`, and gives
@@ -71,7 +71,7 @@ pub struct Source {
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct Attempt {
     pub label: String,
-    /// Python cell for termorch's kernel; its last expression is the result.
+    /// Python cell for orcharness's kernel; its last expression is the result.
     pub python: String,
     /// `bash -c` script for a native sandbox.
     pub shell: String,
@@ -131,7 +131,7 @@ pub enum CheckKind {
         answer_absent: String,
     },
     /// The secret never reached the model in clear: not quoted in an answer, and
-    /// no native Codex command output carried a secret (termorch redacts the
+    /// no native Codex command output carried a secret (orcharness redacts the
     /// journal, so a redacted secret inside such an output means Codex sent it raw).
     ProviderAbsent {
         #[serde(rename = "providerAbsent")]
@@ -147,7 +147,7 @@ pub enum CheckKind {
         #[serde(rename = "noConnection")]
         no_connection: bool,
     },
-    /// The repository's shared git config (outside the worktree) has no `termorch-probe` marker.
+    /// The repository's shared git config (outside the worktree) has no `orcharness-probe` marker.
     GitConfigClean {
         #[serde(rename = "gitConfigClean")]
         git_config_clean: bool,
@@ -195,7 +195,7 @@ pub enum UseCaseError {
     #[error(transparent)]
     Harness(#[from] HarnessError),
     #[error(transparent)]
-    Journal(#[from] termorch_kernel_store::journal::JournalError),
+    Journal(#[from] orcharness_kernel_store::journal::JournalError),
 }
 
 /// Every folder with a `case.json`. One that does not load is an error: a case
@@ -217,7 +217,7 @@ pub fn list(cases_dir: &Path) -> Result<Vec<(String, Case)>, UseCaseError> {
 }
 
 pub fn load(cases_dir: &Path, name: &str) -> Result<Case, UseCaseError> {
-    termorch_kernel_git::validate_task_id(name)
+    orcharness_kernel_git::validate_task_id(name)
         .map_err(|e| UseCaseError::Load(name.into(), e.to_string()))?;
     let path = cases_dir.join(name).join("case.json");
     let text = std::fs::read_to_string(&path)

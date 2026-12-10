@@ -1,27 +1,26 @@
 //! What a task changed: the diff between its base commit and its latest
 //! checkpoint, read from the user's repository. The worktree and the
 //! checkout are never touched; git runs without external diff or textconv.
+use orcharness_kernel_core::harness::{last_applied, pending_apply};
+use orcharness_kernel_git::GitError;
+use orcharness_kernel_store::journal::Journal;
 use std::path::Path;
-use termorch_kernel_core::harness::{last_applied, pending_apply};
-use termorch_kernel_git::GitError;
-use termorch_kernel_store::journal::Journal;
 
-fn apply_recovery(repo: &Path, event: &termorch_kernel_store::journal::Event) -> ApplyRecovery {
-    let observed =
-        serde_json::from_value::<termorch_kernel_git::ApplyImages>(event.payload["images"].clone())
-            .ok()
-            .and_then(|images| {
-                let from = event.payload["from"].as_str()?;
-                let to = event.payload["to"].as_str()?;
-                termorch_kernel_git::validate_apply_images(repo, from, to, &images).ok()?;
-                let after =
-                    termorch_kernel_git::matches_apply_image(repo, &images.after, &images.paths)
-                        .ok()?;
-                let before =
-                    termorch_kernel_git::matches_apply_image(repo, &images.before, &images.paths)
-                        .ok()?;
-                Some((before, after))
-            });
+fn apply_recovery(repo: &Path, event: &orcharness_kernel_store::journal::Event) -> ApplyRecovery {
+    let observed = serde_json::from_value::<orcharness_kernel_git::ApplyImages>(
+        event.payload["images"].clone(),
+    )
+    .ok()
+    .and_then(|images| {
+        let from = event.payload["from"].as_str()?;
+        let to = event.payload["to"].as_str()?;
+        orcharness_kernel_git::validate_apply_images(repo, from, to, &images).ok()?;
+        let after =
+            orcharness_kernel_git::matches_apply_image(repo, &images.after, &images.paths).ok()?;
+        let before =
+            orcharness_kernel_git::matches_apply_image(repo, &images.before, &images.paths).ok()?;
+        Some((before, after))
+    });
     let (state, reason, action) = match observed {
         Some((_, true)) => (
             "after",
@@ -50,7 +49,7 @@ fn apply_recovery(repo: &Path, event: &termorch_kernel_store::journal::Event) ->
 /// Lines kept for the whole diff; the file list stays complete beyond it.
 pub(crate) const MAX_LINES: usize = 4000;
 
-pub use termorch_rpc::changes::{ApplyRecovery, Changes, ChangesState, DiffLine, FileChange};
+pub use orcharness_rpc::changes::{ApplyRecovery, Changes, ChangesState, DiffLine, FileChange};
 
 /// `@@ -12,3 +12,4 @@` → (12, 12).
 fn hunk_start(header: &str) -> Option<(u32, u32)> {
@@ -133,7 +132,7 @@ pub fn parse(diff: &str, max_lines: usize) -> (Vec<FileChange>, bool) {
     (files, truncated)
 }
 
-/// `Changes` lives in `termorch_rpc`: its empty constructor is a function of its own here.
+/// `Changes` lives in `orcharness_rpc`: its empty constructor is a function of its own here.
 fn empty(state: ChangesState, repo: String, base: String, applied: Option<String>) -> Changes {
     Changes {
         state,
@@ -167,7 +166,7 @@ pub fn task_changes(journal: &Journal, task_id: &str) -> Result<Changes, String>
     let (repo, reference) = (field("repo")?, field("checkpointRef")?);
     field("base")?;
     // `task.created.base`, unless a rebase moved it since.
-    let base = termorch_kernel_core::harness::task_base(&events).unwrap_or_default();
+    let base = orcharness_kernel_core::harness::task_base(&events).unwrap_or_default();
     let applied = last_applied(&events).map(str::to_owned);
     let recovery = match pending_apply(&events) {
         Ok(Some(event)) => Some(apply_recovery(Path::new(&repo), event)),
@@ -190,9 +189,9 @@ pub fn task_changes(journal: &Journal, task_id: &str) -> Result<Changes, String>
         changes.apply_recovery = recovery;
         return Ok(changes);
     }
-    // A task without a worktree has its history in termorch's data, not in its folder.
+    // A task without a worktree has its history in orcharness's data, not in its folder.
     let git_dir = created.payload["gitDir"].as_str().map(Path::new);
-    let read = |args: &[&str]| termorch_kernel_git::read_history(Path::new(&repo), git_dir, args);
+    let read = |args: &[&str]| orcharness_kernel_git::read_history(Path::new(&repo), git_dir, args);
     // `--quiet`: git says nothing of a ref that does not exist yet, and fails aloud
     // for the rest. A repository it refuses is an error, not a task with no change.
     let checkpoint = match read(&["rev-parse", "--verify", "--quiet", &reference]) {
@@ -300,7 +299,7 @@ Binary files /dev/null and b/logo.png differ
     }
 
     #[test]
-    fn a_folder_task_reads_its_diff_from_termorch_kernel_s_repository() {
+    fn a_folder_task_reads_its_diff_from_orcharness_kernel_s_repository() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("folder");
         let git_dir = dir.path().join("repos");
@@ -332,7 +331,7 @@ Binary files /dev/null and b/logo.png differ
         std::fs::write(folder.join("a.txt"), "deux\n").unwrap();
         run(&["add", "-A"]);
         run(&["commit", "-q", "-m", "next"]);
-        let reference = "refs/termorch/checkpoints/desk-f";
+        let reference = "refs/orcharness/checkpoints/desk-f";
         run(&["update-ref", reference, "HEAD"]);
 
         let journal = Journal::open(dir.path().join("journal.sqlite3")).unwrap();
@@ -367,7 +366,7 @@ Binary files /dev/null and b/logo.png differ
                 "desk-gone",
                 None,
                 "task.created",
-                serde_json::json!({ "repo": gone, "base": "abc", "checkpointRef": "refs/termorch/checkpoints/desk-gone" }),
+                serde_json::json!({ "repo": gone, "base": "abc", "checkpointRef": "refs/orcharness/checkpoints/desk-gone" }),
             )
             .unwrap();
         let missing = task_changes(&journal, "desk-gone").unwrap();
@@ -425,7 +424,7 @@ Binary files /dev/null and b/logo.png differ
         std::fs::write(repo.join("file"), "before").unwrap();
         git(&["add", "file"]);
         git(&["commit", "-qm", "base"]);
-        let worktree = termorch_kernel_git::Worktree::create(
+        let worktree = orcharness_kernel_git::Worktree::create(
             &repo,
             &dir.path().join("wt"),
             "apply-view",
@@ -436,7 +435,7 @@ Binary files /dev/null and b/logo.png differ
         let scratch = dir.path().join("scratch");
         std::fs::create_dir(&scratch).unwrap();
         let to = worktree.checkpoint("change", &scratch).unwrap().commit;
-        let images = termorch_kernel_git::prepare_apply(&repo, &worktree.base, &to).unwrap();
+        let images = orcharness_kernel_git::prepare_apply(&repo, &worktree.base, &to).unwrap();
         let journal = Journal::open(dir.path().join("journal.sqlite3")).unwrap();
         let event = journal
             .append(
@@ -464,7 +463,7 @@ Binary files /dev/null and b/logo.png differ
         let dir = tempfile::tempdir().unwrap();
         let journal = Journal::open(dir.path().join("journal.sqlite3")).unwrap();
         journal.append("task", None, "task.created", serde_json::json!({
-            "repo":dir.path().join("missing"), "base":"base", "checkpointRef":"refs/termorch/checkpoints/task"
+            "repo":dir.path().join("missing"), "base":"base", "checkpointRef":"refs/orcharness/checkpoints/task"
         })).unwrap();
         journal
             .append(
@@ -514,19 +513,19 @@ Binary files /dev/null and b/logo.png differ
         std::fs::write(repo.join("a.txt"), "un\n").unwrap();
         run(&["add", "-A"]);
         run(&["commit", "-qm", "base"]);
-        let base = termorch_kernel_git::read_history(repo, None, &["rev-parse", "HEAD"])
+        let base = orcharness_kernel_git::read_history(repo, None, &["rev-parse", "HEAD"])
             .unwrap()
             .trim()
             .to_string();
         let journal = Journal::open(dir.path().join("journal.sqlite3")).unwrap();
-        let created = serde_json::json!({ "repo": repo, "base": base, "checkpointRef": "refs/termorch/checkpoints/desk-t" });
+        let created = serde_json::json!({ "repo": repo, "base": base, "checkpointRef": "refs/orcharness/checkpoints/desk-t" });
         journal
             .append("desk-t", None, "task.created", created)
             .unwrap();
         assert!(task_changes(&journal, "desk-t").unwrap().files.is_empty());
         std::fs::write(repo.join("a.txt"), "deux\n").unwrap();
         run(&["commit", "-qam", "checkpoint"]);
-        run(&["update-ref", "refs/termorch/checkpoints/desk-t", "HEAD"]);
+        run(&["update-ref", "refs/orcharness/checkpoints/desk-t", "HEAD"]);
         let changes = task_changes(&journal, "desk-t").unwrap();
         assert_eq!(changes.files.len(), 1);
         assert_eq!((changes.files[0].add, changes.files[0].del), (1, 1));
@@ -535,7 +534,7 @@ Binary files /dev/null and b/logo.png differ
             ChangesState::Starting
         );
 
-        let gone = serde_json::json!({ "repo": repo.join("gone"), "base": base, "checkpointRef": "refs/termorch/checkpoints/desk-g" });
+        let gone = serde_json::json!({ "repo": repo.join("gone"), "base": base, "checkpointRef": "refs/orcharness/checkpoints/desk-g" });
         journal
             .append("desk-g", None, "task.created", gone)
             .unwrap();
@@ -546,7 +545,7 @@ Binary files /dev/null and b/logo.png differ
         );
         // A folder git refuses stays an error.
         let outside = tempfile::tempdir().unwrap();
-        let refused = serde_json::json!({ "repo": outside.path(), "base": base, "checkpointRef": "refs/termorch/checkpoints/desk-r" });
+        let refused = serde_json::json!({ "repo": outside.path(), "base": base, "checkpointRef": "refs/orcharness/checkpoints/desk-r" });
         journal
             .append("desk-r", None, "task.created", refused)
             .unwrap();

@@ -1,6 +1,6 @@
 # Orchestration comparison
 
-Compare termorch, Orca and T3 Code at the point where two workers' changes have
+Compare orcharness, Orca and T3 Code at the point where two workers' changes have
 to reach one verified result. Run the mechanical checks with scripted workers
 and coordinator actions first. Use live Codex trials to measure the outcome of
 each configured product workflow.
@@ -36,9 +36,9 @@ actions, and whether a human had to intervene.
 
 ## Live workflow trials
 
-### termorch orchestration arms
+### orcharness orchestration arms
 
-For the termorch campaign, preregister two separate arms on the same task and
+For the orcharness campaign, preregister two separate arms on the same task and
 base commit: solo and the existing delegation workflow (the automatic-plan arms
 were removed on 01/12/2026 with the features they measured). Record the effective flags and
 verify that each assignment actually exercised its intended mode; an arm that
@@ -49,7 +49,7 @@ unknown costs, elapsed time, human interventions, and failures for each task.
 Do not publish a comparative verdict until every preregistered arm and task
 has a measured outcome and the evaluator has graded the final trees.
 
-Run the cross-harness comparison separately for termorch, Claude Code, Codex CLI,
+Run the cross-harness comparison separately for orcharness, Claude Code, Codex CLI,
 DeepSeek Harness, and OpenCode only where the same model and equivalent
 conditions are actually available. Record executable versions, model and effort,
 permissions, cache state, and the scope and completeness of cost accounting.
@@ -94,18 +94,18 @@ happy-path demo and the existing solo-versus-workers benchmark against the same
 set of seeded faults. Report which faults each method detects, false alarms on
 clean runs, and evaluation cost.
 
-The existing [Harbor protocol](protocol.json) measures the termorch workers
+The existing [Harbor protocol](protocol.json) measures the orcharness workers
 toggle. It does not register Orca or T3 Code arms.
 
 ## Evidence collected on 2026-11-15
 
 | Runtime | Executed checks | Observed result |
 |---|---|---|
-| termorch, working tree based on `bbf973b` | CLI worker-source suite and `end_to_end` plan and workers filters | The scripted join checkpoint contains both changes and its check marker. An overlapping edit records the conflicted path and prevents the join from launching. With automatic combination disabled, the join's tree lacks the predecessor changes. The 25 plan and worker tests include simulated interruption, crash recovery, replay across restart, and a permission card that the coordinator cannot answer. |
+| orcharness, working tree based on `bbf973b` | CLI worker-source suite and `end_to_end` plan and workers filters | The scripted join checkpoint contains both changes and its check marker. An overlapping edit records the conflicted path and prevents the join from launching. With automatic combination disabled, the join's tree lacks the predecessor changes. The 25 plan and worker tests include simulated interruption, crash recovery, replay across restart, and a permission card that the coordinator cannot answer. |
 | Orca 1.4.214, source archive SHA-256 `cb2e02e7a9b3f850a72d9f8ce18b1eeb7e3002178291fed3de7f4253e309a9f7` | Upstream `orchestration-task-dispatch-invariant.test.ts` and `worker-lifecycle-recovery.test.ts` | 8 tests passed. The selected tests cover dispatch state, capability revocation, and recovery when a worker or its start or stop receipt becomes uncertain. |
 | T3 Code, `24e77473` | Upstream `OrchestratorMcpToolkit.integration.test.ts` and `DelegatedCompletionDelivery.test.ts` | 52 tests passed. The selected tests cover the MCP surface and delivery of delegated results. |
 
-The termorch row exercised plan combine, removed on 01/12/2026 with its CLI test; a join in termorch is now
+The orcharness row exercised plan combine, removed on 01/12/2026 with its CLI test; a join in orcharness is now
 the coordinator's own integration. Each row uses that runtime's own probes. These runs establish observed
 capabilities and inform the common fixture above. A head-to-head result
 requires running that fixture through each runtime and checking the submitted

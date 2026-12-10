@@ -11,7 +11,7 @@
 //!   digested whole: a script changed beside an unchanged `SKILL.md` is a change too. They
 //!   are read at the root and in each folder down to the one the session was opened on
 //!   ([`Declarations::read_down`]), as the rules are.
-//! - Agents (DEV-ESC-70): each `*.md` file of `.termorch/agents/` and `.claude/agents/`,
+//! - Agents (DEV-ESC-70): each `*.md` file of `.orcharness/agents/` and `.claude/agents/`,
 //!   digested whole, read down to the session's folder as the skills
 //!   ([`crate::harness::declared_agents`]).
 //!
@@ -461,7 +461,7 @@ fn first_key(rest: &str) -> Option<String> {
 /// `command args…` of a local server (`command` and `args`, or OpenCode's `command`
 /// array), the URL of a remote one: never its environment or headers, where tokens
 /// live, an argument that reads as a token masked, and a URL's credentials
-/// (`user:password@`) masked by [`termorch_kernel_mcp::redact::url`] before it is cut.
+/// (`user:password@`) masked by [`orcharness_kernel_mcp::redact::url`] before it is cut.
 fn server_detail(server: &Value) -> String {
     let text = |key: &str| server.get(key).and_then(Value::as_str);
     let strings = |key: &str| {
@@ -480,12 +480,12 @@ fn server_detail(server: &Value) -> String {
     };
     if let Some(argv) = argv {
         let argv: Vec<String> = argv.into_iter().map(str::to_owned).collect();
-        return cut(&termorch_kernel_mcp::redact::command(&argv, &[]).join(" "));
+        return cut(&orcharness_kernel_mcp::redact::command(&argv, &[]).join(" "));
     }
     text("url")
         .map(|url| {
             let address = url.split(['?', '#']).next().unwrap_or(url);
-            cut(&termorch_kernel_mcp::redact::url(address, &[]))
+            cut(&orcharness_kernel_mcp::redact::url(address, &[]))
         })
         .unwrap_or_default()
 }

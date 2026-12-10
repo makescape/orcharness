@@ -1,9 +1,9 @@
-//! `termorch-kerneld --rpc-protocol`: the protocol it speaks on stdout, exit 0, and nothing
+//! `orcharness-kerneld --rpc-protocol`: the protocol it speaks on stdout, exit 0, and nothing
 //! written anywhere (no data folder, lock or log), whatever the data folder it would use.
 
 use std::process::Command;
 
-const TERMORCH_KERNELD: &str = env!("CARGO_BIN_EXE_termorch-kerneld");
+const ORCHARNESS_KERNELD: &str = env!("CARGO_BIN_EXE_orcharness-kerneld");
 
 #[test]
 fn the_rpc_protocol_flag_prints_the_constant_and_touches_nothing() {
@@ -11,7 +11,7 @@ fn the_rpc_protocol_flag_prints_the_constant_and_touches_nothing() {
     // of a daemon on its standard streams.
     for args in [
         &["--rpc-protocol"][..],
-        &["--termorch-kerneld", "--rpc-protocol"],
+        &["--orcharness-kerneld", "--rpc-protocol"],
         &["--stdio", "--data", "data", "--rpc-protocol"],
     ] {
         answers_and_touches_nothing(args);
@@ -24,12 +24,12 @@ fn the_shared_entry_answers_the_flag_too() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let args = [
-        "--termorch-kerneld",
+        "--orcharness-kerneld",
         "--data",
         data.to_str().unwrap(),
         "--rpc-protocol",
     ];
-    termorch_kernel_host::daemon::local::run(args.map(Into::into)).unwrap();
+    orcharness_kernel_host::daemon::local::run(args.map(Into::into)).unwrap();
     assert!(!data.exists());
 }
 
@@ -38,10 +38,10 @@ fn answers_and_touches_nothing(args: &[&str]) {
     let data = dir.path().join("data");
     let home = dir.path().join("home");
     std::fs::create_dir(&home).unwrap();
-    let output = Command::new(TERMORCH_KERNELD)
+    let output = Command::new(ORCHARNESS_KERNELD)
         .args(args)
         .current_dir(dir.path())
-        .env(termorch_kernel_host::DATA_ENV, &data)
+        .env(orcharness_kernel_host::DATA_ENV, &data)
         .env("HOME", &home)
         .env("XDG_DATA_HOME", home.join("share"))
         .env("XDG_CONFIG_HOME", home.join("config"))
@@ -54,7 +54,7 @@ fn answers_and_touches_nothing(args: &[&str]) {
     assert!(output.status.success(), "{args:?}: {output:?}");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        format!("{}\n", termorch_rpc::PROTOCOL_VERSION)
+        format!("{}\n", orcharness_rpc::PROTOCOL_VERSION)
     );
     assert!(output.stderr.is_empty(), "{output:?}");
     // Nothing was created: not the data folder it would open, nothing in HOME, nothing

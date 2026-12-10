@@ -9,9 +9,9 @@ describe('SDK transport boundaries', () => {
     for (const name of ['', 'gh.get', 'gh get', 'é', 'a'.repeat(65)]) expect(tool(name)).toBe(false)
   })
 
-  test('accepts the Termorch bridge arguments emitted by the Rust adapter', () => {
-    const base = ['--termorch-sdk-cli', '/bin/claude', '--tools', '']
-    for (const option of ['--termorch-sdk-session', '--termorch-sdk-resume']) {
+  test('accepts the Orcharness bridge arguments emitted by the Rust adapter', () => {
+    const base = ['--orcharness-sdk-cli', '/bin/claude', '--tools', '']
+    for (const option of ['--orcharness-sdk-session', '--orcharness-sdk-resume']) {
       const args = argumentsFor([...base, option, 'session-id'])
       expect(args.executable).toBe('/bin/claude')
       expect(args.values.get(option)).toBe('session-id')
@@ -19,16 +19,16 @@ describe('SDK transport boundaries', () => {
   })
 
   test('keeps a session without turning off Claude Code compaction unless the harness compacts', () => {
-    const base = ['--termorch-sdk-cli', '/bin/claude', '--tools', '']
+    const base = ['--orcharness-sdk-cli', '/bin/claude', '--tools', '']
     expect(argumentsFor(base)).toMatchObject({ persistent: true, harnessCompaction: false })
     expect(argumentsFor([...base, '--no-session-persistence'])).toMatchObject({ persistent: false, harnessCompaction: false })
-    expect(argumentsFor([...base, '--termorch-sdk-harness-compaction'])).toMatchObject({ persistent: true, harnessCompaction: true })
+    expect(argumentsFor([...base, '--orcharness-sdk-harness-compaction'])).toMatchObject({ persistent: true, harnessCompaction: true })
   })
 
   test('rejects native tools and unknown flags', () => {
-    expect(() => argumentsFor(['--termorch-sdk-cli', '/bin/claude', '--tools', 'Bash'])).toThrow()
-    expect(() => argumentsFor(['--termorch-sdk-cli', '/bin/claude', '--tools', '', '--settings', 'x'])).toThrow()
-    expect(() => argumentsFor(['--termorch-sdk-cli', 'claude', '--tools', ''])).toThrow()
+    expect(() => argumentsFor(['--orcharness-sdk-cli', '/bin/claude', '--tools', 'Bash'])).toThrow()
+    expect(() => argumentsFor(['--orcharness-sdk-cli', '/bin/claude', '--tools', '', '--settings', 'x'])).toThrow()
+    expect(() => argumentsFor(['--orcharness-sdk-cli', 'claude', '--tools', ''])).toThrow()
   })
   test('passes the images of a user message as image blocks before its text', () => {
     const sent: unknown = { role: 'user', content: [

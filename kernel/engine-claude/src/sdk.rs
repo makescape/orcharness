@@ -1,23 +1,24 @@
 //! Optional transport through the pinned public Agent SDK. Authentication remains
 //! in the selected Claude Code binary; the bridge never opens its credentials. It passes
-//! Claude Code the environment termorch built: the CLI's access token, when the CLI
+//! Claude Code the environment orcharness built: the CLI's access token, when the CLI
 //! account runs under the engine sandbox on Linux and Windows ([`crate::accounts`]).
 use crate::{ClaudeConfig, Mode};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// 2 (01/12/2026): `--termorch-sdk-harness-compaction`; a kept session no longer turns
+/// 2 (01/12/2026): `--termorcharness-sdk-harness-compaction`; a kept session no longer turns
 /// Claude Code's compaction off. A bridge of another protocol is passed over ([`program`]).
 /// 3 (10/12/2026): the bridge's options are renamed with the harness (`--termorch-sdk-session`,
 /// `--termorch-sdk-resume`, `--termorch-sdk-harness-compaction`); a bridge of protocol 2 is passed over.
-pub const PROTOCOL_VERSION: u64 = 3;
+/// 4 (10/12/2026): the protocol options now use the `--orcharness-sdk-` prefix.
+pub const PROTOCOL_VERSION: u64 = 4;
 
 /// Written beside the bridge by its build (`kernel/claude-sdk/scripts/build.ts`) and shipped with
 /// it (`scripts-package.ts`): the protocol it speaks, read without running anything.
 pub const METADATA: &str = "bridge.json";
 
 /// The bridge's argument naming the Claude Code binary it drives.
-const CLI_FLAG: &str = "--termorch-sdk-cli";
+const CLI_FLAG: &str = "--orcharness-sdk-cli";
 
 /// The Claude Code binary of a program, also when the bridge stands in front of it.
 pub(crate) fn claude_program(program: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
@@ -51,11 +52,14 @@ fn version_from(manifest: &str) -> std::io::Result<String> {
 }
 
 fn bridge_name() -> String {
-    format!("termorch-kernel-claude-sdk{}", std::env::consts::EXE_SUFFIX)
+    format!(
+        "orcharness-kernel-claude-sdk{}",
+        std::env::consts::EXE_SUFFIX
+    )
 }
 
 pub fn program(data: &Path) -> std::io::Result<PathBuf> {
-    let explicit = std::env::var_os("TERMORCH_KERNEL_CLAUDE_SDK").map(PathBuf::from);
+    let explicit = std::env::var_os("ORCHARNESS_KERNEL_CLAUDE_SDK").map(PathBuf::from);
     let candidates = match explicit {
         Some(path) => vec![path],
         None => std::iter::once(data.join("runtime/claude-sdk").join(bridge_name()))
@@ -84,9 +88,9 @@ fn shipped_candidates() -> Vec<PathBuf> {
 
 /// The bridge shipped with the application, chosen as [`program`] chooses: what a launch
 /// falls back to, once, when the bridge chosen first no longer is the one checked. None
-/// when `TERMORCH_KERNEL_CLAUDE_SDK` names one: that choice is not overridden.
+/// when `ORCHARNESS_KERNEL_CLAUDE_SDK` names one: that choice is not overridden.
 pub fn shipped() -> Option<PathBuf> {
-    if std::env::var_os("TERMORCH_KERNEL_CLAUDE_SDK").is_some() {
+    if std::env::var_os("ORCHARNESS_KERNEL_CLAUDE_SDK").is_some() {
         return None;
     }
     choose(&shipped_candidates()).ok()
@@ -123,9 +127,9 @@ fn choose(candidates: &[PathBuf]) -> std::io::Result<PathBuf> {
         .ok_or_else(|| {
             let found: Vec<_> = found.iter().map(|p| p.display().to_string()).collect();
             std::io::Error::other(format!(
-                "Claude Agent SDK unavailable: no termorch-kernel-claude-sdk bridge of protocol \
+                "Claude Agent SDK unavailable: no orcharness-kernel-claude-sdk bridge of protocol \
                  {PROTOCOL_VERSION} (found: {}, each with its {METADATA}). Reinstall \
-                 termorch, or turn off the claude.sdk flag (claude.sdk=off).",
+                 orcharness, or turn off the claude.sdk flag (claude.sdk=off).",
                 found.join(", ")
             ))
         })
@@ -230,20 +234,20 @@ fn digest_of(file: &mut std::fs::File) -> Option<String> {
 fn missing(candidates: &[PathBuf]) -> String {
     let searched: Vec<_> = candidates.iter().map(|p| p.display().to_string()).collect();
     format!(
-        "Claude Agent SDK unavailable: termorch-kernel-claude-sdk not found (searched: {}). \
-         Reinstall termorch or set TERMORCH_KERNEL_CLAUDE_SDK to the bridge binary; \
+        "Claude Agent SDK unavailable: orcharness-kernel-claude-sdk not found (searched: {}). \
+         Reinstall orcharness or set ORCHARNESS_KERNEL_CLAUDE_SDK to the bridge binary; \
          to go back to `claude -p`, turn off the claude.sdk flag (claude.sdk=off).",
         searched.join(", ")
     )
 }
 
 pub(super) fn command(config: &ClaudeConfig, bridge: &Path) -> std::io::Result<Command> {
-    if config.mode != Mode::Termorch || config.program.len() != 1 {
+    if config.mode != Mode::Orcharness || config.program.len() != 1 {
         return Err(std::io::Error::other(
             "the SDK needs a Claude Code binary and the kernel mode",
         ));
     }
-    let cli = termorch_kernel_sandbox::resolve_program(&config.program[0])
+    let cli = orcharness_kernel_sandbox::resolve_program(&config.program[0])
         .ok_or_else(|| std::io::Error::other("Claude Code binary not found for the SDK"))?;
     let mut config = config.clone();
     // Both executables are readable, but no new writable root or network right.
@@ -251,7 +255,7 @@ pub(super) fn command(config: &ClaudeConfig, bridge: &Path) -> std::io::Result<C
         profile.readable.push(cli.clone());
         profile
             .readable
-            .extend(termorch_kernel_sandbox::program_support(&cli));
+            .extend(orcharness_kernel_sandbox::program_support(&cli));
     }
     config.program = vec![
         bridge.as_os_str().to_owned(),
@@ -259,7 +263,7 @@ pub(super) fn command(config: &ClaudeConfig, bridge: &Path) -> std::io::Result<C
         cli.into_os_string(),
     ];
     let mut command = config.base_command()?;
-    command.env("TERMORCH_KERNEL_SDK_BRIDGE", "1");
+    command.env("ORCHARNESS_KERNEL_SDK_BRIDGE", "1");
     Ok(command)
 }
 
@@ -286,14 +290,14 @@ mod tests {
         let bridge = |folder: &str, content: &str, digest: Option<&str>| {
             let folder = dir.path().join(folder);
             std::fs::create_dir_all(&folder).unwrap();
-            let path = folder.join("termorch-kernel-claude-sdk");
+            let path = folder.join("orcharness-kernel-claude-sdk");
             std::fs::write(&path, content).unwrap();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
-            let mut metadata = serde_json::json!({ "executable": "termorch-kernel-claude-sdk", "protocolVersion": PROTOCOL_VERSION });
+            let mut metadata = serde_json::json!({ "executable": "orcharness-kernel-claude-sdk", "protocolVersion": PROTOCOL_VERSION });
             if let Some(digest) = digest {
                 metadata["sha256"] = digest.into();
             }
@@ -317,14 +321,14 @@ mod tests {
     #[test]
     fn a_bridge_replaced_after_its_choice_is_refused_before_the_launch() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("termorch-kernel-claude-sdk");
+        let path = dir.path().join("orcharness-kernel-claude-sdk");
         std::fs::write(&path, "not run").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let metadata = serde_json::json!({ "executable": "termorch-kernel-claude-sdk", "protocolVersion": PROTOCOL_VERSION, "sha256": NOT_RUN });
+        let metadata = serde_json::json!({ "executable": "orcharness-kernel-claude-sdk", "protocolVersion": PROTOCOL_VERSION, "sha256": NOT_RUN });
         std::fs::write(dir.path().join(METADATA), metadata.to_string()).unwrap();
         assert_eq!(choose(std::slice::from_ref(&path)).unwrap(), path);
         assert!(still_speaks(&path));
@@ -346,7 +350,7 @@ mod tests {
     #[test]
     fn a_bridge_rewritten_in_place_with_the_same_size_and_date_is_read_again() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("termorch-kernel-claude-sdk");
+        let path = dir.path().join("orcharness-kernel-claude-sdk");
         std::fs::write(&path, "not run").unwrap();
         let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
         assert_eq!(sha256(&path).as_deref(), Some(NOT_RUN));
@@ -379,10 +383,12 @@ mod tests {
 
     #[test]
     fn a_missing_bridge_names_the_places_searched_and_the_way_back() {
-        let message = missing(&[PathBuf::from("/opt/termorch/termorch-kernel-claude-sdk")]);
+        let message = missing(&[PathBuf::from(
+            "/opt/orcharness/orcharness-kernel-claude-sdk",
+        )]);
         for part in [
-            "/opt/termorch/termorch-kernel-claude-sdk",
-            "TERMORCH_KERNEL_CLAUDE_SDK",
+            "/opt/orcharness/orcharness-kernel-claude-sdk",
+            "ORCHARNESS_KERNEL_CLAUDE_SDK",
             "claude.sdk=off",
         ] {
             assert!(message.contains(part), "{message}");
@@ -398,7 +404,7 @@ mod tests {
         let bridge = |folder: &str, metadata: Option<serde_json::Value>| {
             let folder = dir.path().join(folder);
             std::fs::create_dir_all(&folder).unwrap();
-            let path = folder.join("termorch-kernel-claude-sdk");
+            let path = folder.join("orcharness-kernel-claude-sdk");
             std::fs::write(&path, "not run").unwrap();
             #[cfg(unix)]
             {
@@ -410,7 +416,7 @@ mod tests {
             }
             path
         };
-        let named = |protocol: u64| serde_json::json!({ "executable": "termorch-kernel-claude-sdk", "protocolVersion": protocol, "sha256": NOT_RUN });
+        let named = |protocol: u64| serde_json::json!({ "executable": "orcharness-kernel-claude-sdk", "protocolVersion": protocol, "sha256": NOT_RUN });
         let none = bridge("none", None);
         let older = bridge("older", Some(named(1)));
         let other = bridge(
@@ -435,15 +441,15 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         // SAFETY: `geteuid` has no precondition.
         if unsafe { libc::geteuid() } == 0 {
-            termorch_kernel_sandbox::testing::skip("root runs any file with an x bit");
+            orcharness_kernel_sandbox::testing::skip("root runs any file with an x bit");
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let metadata = serde_json::json!({ "executable": "termorch-kernel-claude-sdk", "protocolVersion": PROTOCOL_VERSION, "sha256": NOT_RUN });
+        let metadata = serde_json::json!({ "executable": "orcharness-kernel-claude-sdk", "protocolVersion": PROTOCOL_VERSION, "sha256": NOT_RUN });
         let bridge = |folder: &str, mode: u32| {
             let folder = dir.path().join(folder);
             std::fs::create_dir_all(&folder).unwrap();
-            let path = folder.join("termorch-kernel-claude-sdk");
+            let path = folder.join("orcharness-kernel-claude-sdk");
             std::fs::write(&path, "not run").unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
             std::fs::write(folder.join(METADATA), metadata.to_string()).unwrap();

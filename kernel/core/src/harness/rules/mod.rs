@@ -1,7 +1,7 @@
 //! The project rules: `AGENTS.md` or `CLAUDE.md` at the root of the task's folder
 //! and in each folder down to the one the session was opened on, after the user's
 //! files: the one each engine reads natively (Claude Code's `CLAUDE.md`, Codex's
-//! `AGENTS.override.md` or `AGENTS.md`) when it is there, else termorch's. Termorch reads them and
+//! `AGENTS.override.md` or `AGENTS.md`) when it is there, else orcharness's. Orcharness reads them and
 //! gives each engine its block (`compose_instructions`), whose own reading is off:
 //! Codex by `project_doc_max_bytes=0`, Claude Code by `--setting-sources=` and
 //! `--safe-mode`.
@@ -20,8 +20,8 @@ pub use block::{
 use super::{Harness, HarnessError, Task};
 use std::path::{Path, PathBuf};
 
-/// The user's rules, for every project: `$XDG_CONFIG_HOME/termorch/AGENTS.md`, else
-/// `~/.config/termorch/AGENTS.md`, on every system (as OpenCode keeps its own).
+/// The user's rules, for every project: `$XDG_CONFIG_HOME/orcharness/AGENTS.md`, else
+/// `~/.config/orcharness/AGENTS.md`, on every system (as OpenCode keeps its own).
 pub fn user_rules_path() -> Option<PathBuf> {
     Some(user_config_dir()?.join("AGENTS.md"))
 }
@@ -55,9 +55,9 @@ pub fn native_user_rules() -> Vec<NativeUserRules> {
     files
 }
 
-/// The user's rules files: termorch's `own`, then each agent's native file. An
-/// agent whose native file is there gets it in place of termorch's, as it would
-/// natively; one without gets termorch's. Only a file `engine` reads stops the
+/// The user's rules files: orcharness's `own`, then each agent's native file. An
+/// agent whose native file is there gets it in place of orcharness's, as it would
+/// natively; one without gets orcharness's. Only a file `engine` reads stops the
 /// task when it does not read: another engine's is left out, and its own turns say so.
 fn user_files(
     own: Option<&Path>,
@@ -107,18 +107,18 @@ pub(super) fn agent_home(var: &str, default: &str) -> Option<PathBuf> {
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
-        .or_else(|| termorch_kernel_platform::home_dir().map(|home| home.join(default)))
+        .or_else(|| orcharness_kernel_platform::home_dir().map(|home| home.join(default)))
 }
 
-/// Termorch's folder of the user's configuration: `$XDG_CONFIG_HOME/termorch`, else
-/// `~/.config/termorch`, on every system. Its rules and its skills live there.
+/// Orcharness's folder of the user's configuration: `$XDG_CONFIG_HOME/orcharness`, else
+/// `~/.config/orcharness`, on every system. Its rules and its skills live there.
 pub(super) fn user_config_dir() -> Option<PathBuf> {
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
-        .or_else(|| termorch_kernel_platform::home_dir().map(|home| home.join(".config")))?;
-    Some(config.join("termorch"))
+        .or_else(|| orcharness_kernel_platform::home_dir().map(|home| home.join(".config")))?;
+    Some(config.join("orcharness"))
 }
 
 /// The folder of the session under the root of the task's folder, with `/`;
@@ -217,7 +217,7 @@ mod tests {
             .unwrap_err()
             .contains("unreadable user rules"));
         assert!(user_files(None, &natives, RulesFor::Other).is_ok());
-        // termorch's file broken: no stop for an engine with its own file.
+        // orcharness's file broken: no stop for an engine with its own file.
         std::fs::remove_dir(&claude).unwrap();
         std::fs::write(&claude, "Claude rule.").unwrap();
         std::fs::create_dir_all(&own).unwrap();
@@ -228,7 +228,7 @@ mod tests {
             .unwrap()
             .contains("Claude rule."));
         assert!(rules.check(RulesFor::Claude).is_ok());
-        // A Codex sub-agent of that session would have read termorch's file: its error.
+        // A Codex sub-agent of that session would have read orcharness's file: its error.
         assert!(rules.check(RulesFor::Codex).is_err());
         assert!(user_files(Some(&own), &natives, RulesFor::Codex).is_err());
     }
@@ -239,8 +239,8 @@ mod tests {
     fn a_refresh_keeps_what_does_not_read_current() {
         use crate::harness::{HarnessConfig, Identity, NullSink};
         use crate::permissions::{Decision, PermissionMode, StaticApprover};
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -299,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn a_native_user_file_replaces_termorch_kernel_s_for_its_engine_only() {
+    fn a_native_user_file_replaces_orcharness_kernel_s_for_its_engine_only() {
         let dir = tempfile::tempdir().unwrap();
         let write = |path: &str, text: &str| {
             let path = dir.path().join(path);
@@ -317,14 +317,14 @@ mod tests {
                 candidates: vec![codex.join("AGENTS.override.md"), codex.join("AGENTS.md")],
             },
         ];
-        let own = dir.path().join("termorch/AGENTS.md");
-        write("termorch/AGENTS.md", "Own rule.");
+        let own = dir.path().join("orcharness/AGENTS.md");
+        write("orcharness/AGENTS.md", "Own rule.");
         let blocks = || {
             let users = user_files(Some(&own), &natives, RulesFor::Other).unwrap();
             let rules = Rules::read(dir.path(), "", &users);
             RulesFor::ALL.map(|engine| rules.block(engine).unwrap_or_default().to_owned())
         };
-        // No native file: termorch's serves every engine.
+        // No native file: orcharness's serves every engine.
         assert!(blocks().iter().all(|block| block.contains("Own rule.")));
         write("claude/CLAUDE.md", "Claude rule.");
         let [claude_block, codex_block, other] = blocks();

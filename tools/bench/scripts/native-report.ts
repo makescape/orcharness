@@ -12,7 +12,7 @@ export type Campaign = {
 }
 
 export function validate(c: Campaign) {
-  if (c.format !== 'termorch-native-comparison/1') throw new Error('Unknown campaign format')
+  if (c.format !== 'orcharness-native-comparison/1') throw new Error('Unknown campaign format')
   const count = c.pilot ? 1 : c.protocol.repeat
   const expected = new Set(c.protocol.caseNames.flatMap(name => c.protocol.arms.flatMap(arm =>
     Array.from({ length: count }, (_, i) => `${name}/${arm.id}/${i + 1}`))))

@@ -247,7 +247,7 @@ pub(crate) fn probe_bind() -> Result<(), String> {
     let target = c_path(base).map_err(mounts)?;
     let flags = libc::MS_NOSUID | libc::MS_NODEV;
     mount(Some(c"tmpfs"), &target, Some(c"tmpfs"), flags).map_err(mounts)?;
-    let held = base.join("termorch-probe");
+    let held = base.join("orcharness-probe");
     std::fs::create_dir(&held).map_err(mounts)?;
     let fd = open_at(None, &held, libc::O_DIRECTORY).map_err(mounts)?;
     bind(&fd, true).map_err(refused)?;

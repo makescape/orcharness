@@ -1,13 +1,13 @@
 //! Who is signed in and what is left of the subscription, as Claude Code answers
 //! `initialize` and `get_usage` (the `/usage` of the CLI): no turn, no inference,
-//! and termorch never reads a token. T3 Code reads its quotas the same way.
+//! and orcharness never reads a token. T3 Code reads its quotas the same way.
 use super::err;
 use super::mcp::answer_outside_turn;
 use crate::stream::ClaudeProcess;
 use crate::{ClaudeConfig, Mode, MCP_SERVER};
+use orcharness_kernel_core::engine::EngineError;
 use serde_json::{json, Value};
 use std::path::Path;
-use termorch_kernel_core::engine::EngineError;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AccountProbe {
@@ -42,7 +42,7 @@ fn parse(init: &Value, usage: Option<&Value>) -> AccountProbe {
     }
 }
 
-/// One short-lived `claude -p`, with termorch's isolation flags: the account it runs
+/// One short-lived `claude -p`, with orcharness's isolation flags: the account it runs
 /// on answers. `get_usage` is optional (older versions refuse it): the account
 /// still answers without quotas.
 pub fn probe(config: ClaudeConfig, cwd: &Path) -> Result<AccountProbe, EngineError> {
@@ -50,7 +50,7 @@ pub fn probe(config: ClaudeConfig, cwd: &Path) -> Result<AccountProbe, EngineErr
     let command = config.agent_command(cwd, timeout).map_err(err)?;
     let mut process = ClaudeProcess::spawn(command).map_err(err)?;
     let mut request = json!({ "subtype": "initialize" });
-    if config.mode == Mode::Termorch {
+    if config.mode == Mode::Orcharness {
         request["sdkMcpServers"] = json!([MCP_SERVER]);
     }
     let mut answer = answer_outside_turn(config.capabilities.clone());

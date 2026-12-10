@@ -1,16 +1,16 @@
 //! One agent file: its front matter (the same YAML subset as a `SKILL.md`) and its body,
-//! the agent's instructions. Two formats share the keys: termorch's (`.termorch/agents`, the
-//! user's folder, the agents shipped with termorch) and Claude Code's (`.claude/agents`),
+//! the agent's instructions. Two formats share the keys: orcharness's (`.orcharness/agents`, the
+//! user's folder, the agents shipped with orcharness) and Claude Code's (`.claude/agents`),
 //! whose own keys keep their meaning there:
 //!
 //! - `model`: unqualified, a model of Claude Code (`sonnet`, `haiku`, an id), as in its
-//!   files; termorch's format asks `engine:model`, `strong` or `fast`.
+//!   files; orcharness's format asks `engine:model`, `strong` or `fast`.
 //! - `tools` listing a writing tool, or `permissionMode` letting it edit: the agent writes,
-//!   as termorch's `access: write` says. It may then work as a worker (`spawn_task`), with a
+//!   as orcharness's `access: write` says. It may then work as a worker (`spawn_task`), with a
 //!   worktree of its own; `delegate` still runs it read-only, like every sub-agent.
 //! - `mcpServers`: the servers it may use, by name; one defined inline is left out.
 //!
-//! Keys termorch does not use (`color`, `hooks`, `memory`…) are ignored, never an error.
+//! Keys orcharness does not use (`color`, `hooks`, `memory`…) are ignored, never an error.
 use super::model::ModelSpec;
 use crate::harness::skills::frontmatter::{check_name_format, split};
 
@@ -26,7 +26,7 @@ const WRITING_MODES: [&str; 2] = ["acceptEdits", "bypassPermissions"];
 /// Where a file comes from decides how its keys read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Format {
-    Termorch,
+    Orcharness,
     ClaudeCode,
 }
 
@@ -35,12 +35,12 @@ impl Format {
     pub(super) fn of(source: &str) -> Self {
         match source.starts_with(".claude/agents/") || source.contains("/.claude/agents/") {
             true => Self::ClaudeCode,
-            false => Self::Termorch,
+            false => Self::Orcharness,
         }
     }
 }
 
-/// What termorch uses of an agent file.
+/// What orcharness uses of an agent file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct AgentFile {
     pub name: String,
@@ -53,7 +53,7 @@ pub(super) struct AgentFile {
     /// The MCP servers of the task it names.
     pub mcp: Vec<String>,
     pub instructions: String,
-    /// What the file asks that termorch does not do, for the user: never a stop.
+    /// What the file asks that orcharness does not do, for the user: never a stop.
     pub notes: Vec<String>,
     /// `access: write`, or a writing tool or mode of Claude Code: it may be a worker.
     pub writes: bool,
@@ -122,7 +122,7 @@ pub(super) fn parse(text: &str, format: Format) -> Result<AgentFile, String> {
     })
 }
 
-/// `access: write` in termorch's format; a writing tool or mode in Claude Code's.
+/// `access: write` in orcharness's format; a writing tool or mode in Claude Code's.
 fn wants_to_write(field: &dyn Fn(&str) -> Option<String>, format: Format) -> bool {
     if field("access").is_some_and(|access| access != "read") {
         return true;
@@ -162,10 +162,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_termorch_kernel_agent_gives_its_model_skills_servers_and_instructions() {
+    fn a_orcharness_kernel_agent_gives_its_model_skills_servers_and_instructions() {
         let text = "---\nname: reviewer\ndescription: Reviews the changes.\nmodel: codex:strong\n\
 skills: [review, notes]\nmcp:\n  - github\n  - \"docs\"\naccess: read\ncolor: blue\n---\n\n# Reviewer\n\nRead the diff.\n";
-        let agent = parse(text, Format::Termorch).unwrap();
+        let agent = parse(text, Format::Orcharness).unwrap();
         assert_eq!(agent.name, "reviewer");
         assert_eq!(agent.model_text, "codex:strong");
         assert_eq!(
@@ -177,7 +177,7 @@ skills: [review, notes]\nmcp:\n  - github\n  - \"docs\"\naccess: read\ncolor: bl
         assert!(agent.notes.is_empty(), "{:?}", agent.notes);
         let none = parse(
             "---\nname: a\ndescription: d\nskills: []\n---\n",
-            Format::Termorch,
+            Format::Orcharness,
         )
         .unwrap();
         assert_eq!(none.skills, Some(Vec::new()), "an empty list: no skill");
@@ -195,14 +195,14 @@ model: haiku\nmcpServers:\n  - github\n  - local: {command: x}\n---\nRun them.";
         assert!(agent.notes[0].contains("defined in the file"));
         // `Edit`: it writes, as a worker only.
         assert!(agent.writes);
-        // The same model, in termorch's format, must name its engine.
-        let termorch = parse(
+        // The same model, in orcharness's format, must name its engine.
+        let orcharness = parse(
             "---\nname: tester\ndescription: d\nmodel: haiku\n---\n",
-            Format::Termorch,
+            Format::Orcharness,
         )
         .unwrap();
-        assert_eq!(termorch.model, ModelSpec::Inherit);
-        assert!(termorch.notes[0].contains("engine:model"));
+        assert_eq!(orcharness.model, ModelSpec::Inherit);
+        assert!(orcharness.notes[0].contains("engine:model"));
         let bypass = parse(
             "---\nname: t\ndescription: d\npermissionMode: bypassPermissions\n---\n",
             Format::ClaudeCode,
@@ -211,13 +211,13 @@ model: haiku\nmcpServers:\n  - github\n  - local: {command: x}\n---\nRun them.";
         assert!(bypass.writes && bypass.notes.is_empty());
         let write = parse(
             "---\nname: t\ndescription: d\naccess: write\n---\n",
-            Format::Termorch,
+            Format::Orcharness,
         )
         .unwrap();
         assert!(write.writes && write.notes.is_empty());
         let read = parse(
             "---\nname: t\ndescription: d\naccess: read\n---\n",
-            Format::Termorch,
+            Format::Orcharness,
         )
         .unwrap();
         assert!(!read.writes);
@@ -225,17 +225,17 @@ model: haiku\nmcpServers:\n  - github\n  - local: {command: x}\n---\nRun them.";
 
     #[test]
     fn what_is_missing_or_too_long_says_why() {
-        let err = |text: &str| parse(text, Format::Termorch).unwrap_err();
+        let err = |text: &str| parse(text, Format::Orcharness).unwrap_err();
         assert!(err("no header").contains("first line"));
         assert!(err("---\ndescription: d\n---\n").contains("name is missing"));
         assert!(err("---\nname: a\n---\n").contains("description is missing"));
         assert!(err("---\nname: Reviewer\ndescription: d\n---\n").contains("invalid"));
         let long = format!("---\nname: a\ndescription: d\n---\n{}", "é".repeat(9000));
-        let agent = parse(&long, Format::Termorch).unwrap();
+        let agent = parse(&long, Format::Orcharness).unwrap();
         assert!(agent.instructions.len() <= INSTRUCTIONS_LIMIT);
         assert!(agent.notes[0].contains("cut at"));
         assert_eq!(Format::of(".claude/agents/a.md"), Format::ClaudeCode);
         assert_eq!(Format::of("app/.claude/agents/a.md"), Format::ClaudeCode);
-        assert_eq!(Format::of(".termorch/agents/a.md"), Format::Termorch);
+        assert_eq!(Format::of(".orcharness/agents/a.md"), Format::Orcharness);
     }
 }

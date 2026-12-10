@@ -1,7 +1,7 @@
 //! What a machine says of an engine's program (`harness_engine_maintenance`): the one it
-//! runs, its compatibility, termorch's copy and the manifest in use. Read on the machine of
-//! the session (Ce PC, `termorch-kerneld` or `termorch-kernel-server`), never on the window's: the same view
-//! serves any window, a phone's included. Removing termorch's copy is
+//! runs, its compatibility, orcharness's copy and the manifest in use. Read on the machine of
+//! the session (Ce PC, `orcharness-kerneld` or `orcharness-kernel-server`), never on the window's: the same view
+//! serves any window, a phone's included. Removing orcharness's copy is
 //! `harness_engine_runtime_remove`.
 use super::{Choice, Program, Source};
 use crate::compat::{self, Compatibility, Status};
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-pub use termorch_rpc::programs::{ManagedView, ManifestView, ProgramView};
+pub use orcharness_rpc::programs::{ManagedView, ManifestView, ProgramView};
 
 /// `harness_engine_maintenance`: the program of an engine on this machine.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -22,17 +22,17 @@ pub use termorch_rpc::programs::{ManagedView, ManifestView, ProgramView};
 pub struct EngineMaintenance {
     pub engine: &'static str,
     pub source: Source,
-    /// The program termorch runs; `None` when [`Source::Missing`].
+    /// The program orcharness runs; `None` when [`Source::Missing`].
     pub path: Option<String>,
     pub version: Option<String>,
-    /// Of the program termorch runs; when none, of the machine's if one was seen.
+    /// Of the program orcharness runs; when none, of the machine's if one was seen.
     pub compatibility: Compatibility,
     /// The machine's program, run or passed over for its version.
     pub machine: Option<ProgramView>,
     pub managed: ManagedView,
     pub manifest: ManifestView,
     /// The update of the machine's program (`maintenance/`): who installed it, its last
-    /// version, the command termorch runs. `None` when the machine has none of its own.
+    /// version, the command orcharness runs. `None` when the machine has none of its own.
     pub update: Option<crate::maintenance::UpdateView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub machine_error: Option<String>,
@@ -57,7 +57,7 @@ impl EngineMaintenance {
             .unwrap_or_else(|| {
                 let policy = manifest
                     .manifest
-                    .policy(choice.engine, termorch_kernel_core::VERSION);
+                    .policy(choice.engine, orcharness_kernel_core::VERSION);
                 Compatibility {
                     status: Status::Unknown,
                     message: Some(format!("{} is not installed on this machine.", choice.name)),
@@ -101,7 +101,7 @@ impl HarnessHost {
         let manifest = compat::current(&ready.data_dir);
         let mut choice = engine
             .program_rechecked(&ready.data_dir)
-            .ok_or_else(|| format!("{} has no program termorch reads", engine.name()))?;
+            .ok_or_else(|| format!("{} has no program orcharness reads", engine.name()))?;
         choice.machine = crate::maintenance::program::for_update(engine, &choice, &ready.data_dir)?;
         let mut view = EngineMaintenance::of(&choice, &manifest);
         if let Some(machine) = &choice.machine {
@@ -124,7 +124,7 @@ impl HarnessHost {
         let ready = self.ready_ref()?;
         let data_dir = &ready.data_dir;
         if reload_path {
-            termorch_kernel_platform::shell_path::refresh_login_path();
+            orcharness_kernel_platform::shell_path::refresh_login_path();
         }
         let engine = engine.runtime();
         let manifest = compat::current(data_dir);
@@ -132,8 +132,8 @@ impl HarnessHost {
         let reads =
             std::cell::RefCell::new(HashMap::<PathBuf, Result<Option<String>, String>>::new());
         let read = |path: &Path| {
-            let key =
-                termorch_kernel_platform::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let key = orcharness_kernel_platform::canonicalize(path)
+                .unwrap_or_else(|_| path.to_path_buf());
             reads
                 .borrow_mut()
                 .entry(key)
@@ -142,15 +142,15 @@ impl HarnessHost {
         };
         let mut choice = engine
             .program_reading(data_dir, read)
-            .ok_or_else(|| format!("{} has no program termorch reads", engine.name()))?;
+            .ok_or_else(|| format!("{} has no program orcharness reads", engine.name()))?;
         let needs_path = !choice.named
             && choice.machine.as_ref().is_none_or(|program| {
                 engine.id() == "codex"
-                    && termorch_kernel_engine_codex::standalone_program().as_ref()
+                    && orcharness_kernel_engine_codex::standalone_program().as_ref()
                         == Some(&program.path)
             });
         if !reload_path && needs_path {
-            termorch_kernel_platform::shell_path::refresh_login_path();
+            orcharness_kernel_platform::shell_path::refresh_login_path();
             if let Some(rechecked) = engine.program_reading(data_dir, read) {
                 choice = rechecked;
             }
@@ -184,8 +184,8 @@ impl HarnessHost {
         Ok(view)
     }
 
-    /// Removes termorch's copy of `engine`, `runtime/<engine>/` of the data directory, and
-    /// returns what the machine runs then. Refused for an engine termorch does not install,
+    /// Removes orcharness's copy of `engine`, `runtime/<engine>/` of the data directory, and
+    /// returns what the machine runs then. Refused for an engine orcharness does not install,
     /// during an installation, while a session of this engine is open or any session
     /// works (its sub-agents may start any engine), and during a sign-in to its provider.
     pub fn remove_engine_runtime(&self, engine: EngineChoice) -> Result<EngineMaintenance, String> {
@@ -199,7 +199,7 @@ impl HarnessHost {
         let ready = self.ready_ref()?;
         if !engine.has_managed_program() {
             return Err(format!(
-                "termorch does not install {}: nothing to remove",
+                "orcharness does not install {}: nothing to remove",
                 engine.name()
             ));
         }
@@ -214,7 +214,7 @@ impl HarnessHost {
         removed
     }
 
-    /// Why termorch's copy of `engine` may not go now: an open session of it, a turn that
+    /// Why orcharness's copy of `engine` may not go now: an open session of it, a turn that
     /// may start a sub-agent on it, an operation on an account of its provider.
     pub(crate) fn refuse_removal_while_used(&self, engine: EngineChoice) -> Result<(), String> {
         let open = |state: TaskState| !matches!(state, TaskState::Closed | TaskState::Failed);
@@ -276,7 +276,7 @@ mod tests {
         let choice = Choice {
             engine: "codex",
             name: "Codex",
-            source: Source::Termorch,
+            source: Source::Orcharness,
             named: false,
             chosen: Some(Program {
                 path: copy.clone(),
@@ -293,7 +293,7 @@ mod tests {
             view,
             json!({
                 "engine": "codex",
-                "source": "termorch",
+                "source": "orcharness",
                 "path": "/data/runtime/codex/0.164.0-x/bin/codex",
                 "version": "0.164.0",
                 "compatibility": { "status": "supported", "message": null, "recommendedVersion": "0.164.0", "recommendedRange": "=0.164.0" },
@@ -302,7 +302,7 @@ mod tests {
                     "version": "0.171.0",
                     "compatibility": {
                         "status": "unknown",
-                        "message": "Codex 0.171.0 was not checked with this version of termorch. Recommended version: 0.164.0.",
+                        "message": "Codex 0.171.0 was not checked with this version of orcharness. Recommended version: 0.164.0.",
                         "recommendedVersion": "0.164.0",
                         "recommendedRange": "=0.164.0",
                     },
@@ -345,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn termorch_kernel_copy_goes_whole_and_only_for_an_engine_it_installs() {
+    fn orcharness_kernel_copy_goes_whole_and_only_for_an_engine_it_installs() {
         let dir = tempfile::tempdir().unwrap();
         let host = HarnessHost::open(dir.path().to_path_buf());
         let codex = EngineChoice::parse("codex").unwrap();

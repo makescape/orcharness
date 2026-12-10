@@ -1,14 +1,14 @@
-//! What termorch checks of an agent, fail closed. ACP lists no tool of the agent's own:
-//! at startup, termorch only starts an agent of its registry that says it is the validated
-//! version of that entry, whose arguments keep it on termorch's tools ([`check_initialize`]).
-//! During a turn, a tool of the agent's that ends having done its work without termorch is
+//! What orcharness checks of an agent, fail closed. ACP lists no tool of the agent's own:
+//! at startup, orcharness only starts an agent of its registry that says it is the validated
+//! version of that entry, whose arguments keep it on orcharness's tools ([`check_initialize`]).
+//! During a turn, a tool of the agent's that ends having done its work without orcharness is
 //! caught when it reports so ([`Tracker`]): the session stops.
 use crate::{AcpAgent, PROTOCOL_VERSION};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-/// Kinds of tool that act on files, processes or the network: termorch must have served
-/// them (a cell, an MCP call). `think`, `switch_mode` and `other` act on nothing termorch
+/// Kinds of tool that act on files, processes or the network: orcharness must have served
+/// them (a cell, an MCP call). `think`, `switch_mode` and `other` act on nothing orcharness
 /// guards, or nothing ACP lets it tell apart from its own tools.
 const ACTING_KINDS: &[&str] = &[
     "read", "edit", "delete", "move", "search", "execute", "fetch",
@@ -17,7 +17,7 @@ const ACTING_KINDS: &[&str] = &[
 /// Refuses an agent that is not the one of `agent`, in one of the `accepted` versions, or
 /// that speaks another protocol. `accepted` is its validated version alone
 /// ([`AcpConfig::accepted_versions`](crate::AcpConfig)), unless the app's compatibility
-/// manifest says another one keeps to termorch's tools too (DEV-ESC-82).
+/// manifest says another one keeps to orcharness's tools too (DEV-ESC-82).
 pub fn check_initialize(
     agent: &AcpAgent,
     accepted: &[String],
@@ -26,7 +26,7 @@ pub fn check_initialize(
     let protocol = answer["protocolVersion"].as_u64();
     if protocol != Some(PROTOCOL_VERSION) {
         return Err(format!(
-            "{} speaks ACP protocol {}, termorch version {PROTOCOL_VERSION}",
+            "{} speaks ACP protocol {}, orcharness version {PROTOCOL_VERSION}",
             agent.name, answer["protocolVersion"]
         ));
     }
@@ -35,7 +35,7 @@ pub fn check_initialize(
     let known = version.is_some_and(|version| accepted.iter().any(|v| v == version));
     if name != Some(agent.agent_name) || !known {
         return Err(format!(
-            "agent {} {} refused: termorch only launches {} {}, the versions it checked \
+            "agent {} {} refused: orcharness only launches {} {}, the versions it checked \
              act through the kernel only",
             name.unwrap_or("no name"),
             version.unwrap_or("no version"),
@@ -50,7 +50,7 @@ pub fn check_initialize(
     Ok(())
 }
 
-/// The capabilities termorch declares in `initialize`: files and terminals, both served
+/// The capabilities orcharness declares in `initialize`: files and terminals, both served
 /// through the kernel.
 pub fn client_capabilities() -> Value {
     json!({ "fs": { "readTextFile": true, "writeTextFile": true }, "terminal": true })
@@ -62,7 +62,7 @@ struct Open {
     served: bool,
 }
 
-/// The agent's tool calls of a turn, and whether termorch served each.
+/// The agent's tool calls of a turn, and whether orcharness served each.
 #[derive(Default)]
 pub struct Tracker {
     open: HashMap<String, Open>,
@@ -73,7 +73,7 @@ impl Tracker {
         self.open.clear();
     }
 
-    /// Termorch ran something for the agent: every open call may be the one that asked.
+    /// Orcharness ran something for the agent: every open call may be the one that asked.
     /// ACP does not say which call a file or terminal request belongs to.
     pub fn served(&mut self) {
         for call in self.open.values_mut() {
@@ -82,7 +82,7 @@ impl Tracker {
     }
 
     /// A `tool_call` or `tool_call_update`; `Err` when a call that acts reports it is done
-    /// without termorch having run anything for it.
+    /// without orcharness having run anything for it.
     pub fn update(&mut self, update: &Value) -> Result<(), String> {
         let Some(id) = update["toolCallId"].as_str() else {
             return Ok(());
@@ -120,7 +120,7 @@ impl Tracker {
 
 /// The answer to `session/request_permission`. The card is the one of the cell that will
 /// do the work, decided by the policy and the mode: the agent is let through once. A
-/// `fetch` reaches the network outside the kernel, which termorch cannot serve: refused.
+/// `fetch` reaches the network outside the kernel, which orcharness cannot serve: refused.
 pub fn permission_answer(params: &Value) -> (Value, &'static str) {
     let kind = params["toolCall"]["kind"].as_str().unwrap_or("other");
     let wanted: &[&str] = if kind == "fetch" {
@@ -197,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_that_acts_without_termorch_kernel_stops_the_session() {
+    fn a_tool_that_acts_without_orcharness_kernel_stops_the_session() {
         let mut tracker = Tracker::default();
         let start = json!({ "toolCallId": "a", "title": "Edit a.txt", "kind": "edit", "status": "pending" });
         tracker.update(&start).unwrap();
@@ -208,12 +208,12 @@ mod tests {
             "{error}"
         );
 
-        // The same tool, served by termorch (fs/write_text_file), is fine.
+        // The same tool, served by orcharness (fs/write_text_file), is fine.
         tracker.update(&start).unwrap();
         tracker.served();
         tracker.update(&done).unwrap();
 
-        // A failed call or a call that acts on nothing termorch guards.
+        // A failed call or a call that acts on nothing orcharness guards.
         tracker.update(&start).unwrap();
         tracker
             .update(&json!({ "toolCallId": "a", "status": "failed" }))

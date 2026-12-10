@@ -1,5 +1,5 @@
 //! Git hardened against what a repository can make it run: the registry of work trees whose git dir
-//! is termorch's own, the filters it empties, the command helpers.
+//! is orcharness's own, the filters it empties, the command helpers.
 
 use crate::GitError;
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,13 +7,13 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Work trees and the git dir termorch runs git with: (work tree, git dir). A task
+/// Work trees and the git dir orcharness runs git with: (work tree, git dir). A task
 /// can write anywhere in its work tree, `.git` included, so git never looks for
 /// the repository from there: a rewritten `.git` would give it a configuration
 /// of the task's choice, and its filters would run outside the sandbox. A
 /// linked worktree gets its own git dir in the user's repository
-/// ([`linked_git_dir`]), a folder the one termorch keeps in its data
-/// ([`Worktree::in_place`]). Only termorch's own git commands see it. The filters
+/// ([`linked_git_dir`]), a folder the one orcharness keeps in its data
+/// ([`Worktree::in_place`]). Only orcharness's own git commands see it. The filters
 /// to empty ([`filter_overrides`]) are read again at each command: the task of a
 /// worktree cannot write the configuration of its repository, but another task
 /// working in place on a parent folder can.
@@ -23,7 +23,7 @@ pub(crate) static SEPARATE: std::sync::Mutex<Vec<Separate>> = std::sync::Mutex::
 pub(crate) struct Separate {
     pub(crate) work_tree: PathBuf,
     git_dir: PathBuf,
-    /// A repository termorch keeps for a folder worked in place, rather than
+    /// A repository orcharness keeps for a folder worked in place, rather than
     /// a linked worktree of the user's: its checkpoints keep the folder's bytes.
     own: bool,
 }
@@ -48,13 +48,13 @@ pub(crate) fn register_separate(
 /// Forgets a work tree whose git dir was deleted: git sees its folder as it is again.
 pub fn forget_separate(git_dir: &Path) {
     let git_dir =
-        termorch_kernel_platform::canonicalize(git_dir).unwrap_or_else(|_| git_dir.to_path_buf());
+        orcharness_kernel_platform::canonicalize(git_dir).unwrap_or_else(|_| git_dir.to_path_buf());
     let mut registry = SEPARATE.lock().unwrap_or_else(|p| p.into_inner());
     registry.retain(|known| known.git_dir != git_dir);
 }
 
 fn separate_git_dir(dir: &Path) -> Option<Separate> {
-    let dir = termorch_kernel_platform::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let dir = orcharness_kernel_platform::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let registry = SEPARATE.lock().unwrap_or_else(|p| p.into_inner());
     // The nearest one: a task may work inside the folder of another.
     registry
@@ -64,10 +64,10 @@ fn separate_git_dir(dir: &Path) -> Option<Separate> {
         .cloned()
 }
 
-/// A path printed by git, in the form the rest of termorch compares: on Windows
+/// A path printed by git, in the form the rest of orcharness compares: on Windows
 /// git prints `C:/x`.
 pub(crate) fn resolved(printed: String) -> PathBuf {
-    termorch_kernel_platform::canonicalize(&printed).unwrap_or_else(|_| PathBuf::from(printed))
+    orcharness_kernel_platform::canonicalize(&printed).unwrap_or_else(|_| PathBuf::from(printed))
 }
 
 /// `git -C dir` with no repository-provided code: hooks, fsmonitor and
@@ -109,7 +109,7 @@ fn command_for(dir: &Path, separate: Option<Separate>) -> Result<Command, GitErr
 /// user's own checkout: with the line endings their git uses there. Git for
 /// Windows sets `core.autocrlf` in its system configuration, which [`bare`]
 /// leaves out: a file their git checked out in CRLF would read as modified. Not
-/// for termorch's work trees and folders, written and read without it.
+/// for orcharness's work trees and folders, written and read without it.
 pub(crate) fn command_checkout(repo: &Path) -> Result<Command, GitError> {
     let line_endings = line_ending_overrides(bare(repo, None))?;
     let mut command = command_direct(repo)?;
@@ -178,7 +178,7 @@ const KNOWN_FILTERS: [&str; 2] = ["git-lfs", "git-crypt"];
 /// inside quotes of the configuration a file name would be read by the shell.
 const KNOWN_ARGUMENTS: [&str; 6] = ["clean", "smudge", "filter-process", "--", "%f", "--skip"];
 
-/// A filter command termorch lets git run outside the sandbox: `git-lfs` or
+/// A filter command orcharness lets git run outside the sandbox: `git-lfs` or
 /// `git-crypt` by name, as their installers write them. A path could lead into
 /// the work tree, `git lfs` to an alias, and any other word to a shell construct.
 fn known_filter(command: &str) -> bool {
@@ -195,7 +195,7 @@ fn program(command: &str) -> &str {
         .unwrap_or(first)
 }
 
-/// Names of the filters with a command termorch does not know
+/// Names of the filters with a command orcharness does not know
 /// ([`filters_where`]).
 fn unknown_filters(listed: &[u8]) -> Option<Vec<String>> {
     filters_where(listed, |command| !known_filter(command))
@@ -246,7 +246,7 @@ fn filter_overrides(mut bare: Command, from_system: bool) -> Result<Vec<String>,
 }
 
 /// The settings a command gets from `listed`, `scope NUL record NUL`. They empty
-/// every filter termorch does not know: a filter's command comes from a
+/// every filter orcharness does not know: a filter's command comes from a
 /// configuration the user wrote, or from one a task left in a folder, and it may
 /// run a file of the work tree: either way, code a task chose would run outside
 /// the sandbox. Such files are then stored as they are on disk. So are those of
@@ -332,7 +332,7 @@ fn lfs_offline() -> [String; 4] {
 /// configuration declares or completes, from the records it reads itself (`seen`)
 /// and those with the system's (`whole`). Git for Windows declares git-lfs
 /// there: without it an LFS file reads as modified, and one a task writes is
-/// stored whole. A filter with a command termorch does not know anywhere
+/// stored whole. A filter with a command orcharness does not know anywhere
 /// stays out. Nothing when the system adds nothing: the command then reads the
 /// user's filters itself.
 fn system_filters(seen: &[u8], whole: &[u8]) -> Vec<String> {
@@ -473,7 +473,7 @@ where
 }
 
 /// For a real repository: a folder task on the same folder, or around it, must
-/// not redirect it to termorch's private history.
+/// not redirect it to orcharness's private history.
 pub(crate) fn git_direct<I, S>(
     dir: &Path,
     args: I,
@@ -499,7 +499,7 @@ where
     run(command_checkout(repo)?, args, envs)
 }
 
-/// For a work tree termorch has not registered, with termorch's own `git_dir`:
+/// For a work tree orcharness has not registered, with orcharness's own `git_dir`:
 /// git never looks for a repository from `work_tree`.
 pub(crate) fn git_separate<I, S>(
     work_tree: &Path,
@@ -585,7 +585,7 @@ mod tests {
         let checkpoint = worktree.checkpoint("tour 1", &scratch).unwrap();
         assert!(!ran.exists(), "the filter of the rewritten .git ran");
         assert!(checkpoint.changes.iter().any(|c| c.path == "new.txt"));
-        let kept = git_direct(&repo, ["for-each-ref", "refs/termorch"], &[]).unwrap();
+        let kept = git_direct(&repo, ["for-each-ref", "refs/orcharness"], &[]).unwrap();
         assert!(
             kept.contains("t-1"),
             "the checkpoint is in the real repository"
@@ -599,7 +599,7 @@ mod tests {
         assert!(!ran.exists(), "the filter ran after the reopening");
         assert_eq!(
             again.common_dir().unwrap(),
-            termorch_kernel_platform::canonicalize(repo.join(".git")).unwrap()
+            orcharness_kernel_platform::canonicalize(repo.join(".git")).unwrap()
         );
     }
 
@@ -681,7 +681,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_filters_termorch_kernel_knows_keep_their_commands() {
+    fn only_the_filters_orcharness_kernel_knows_keep_their_commands() {
         for known in [
             "git-lfs clean -- %f",
             "git-lfs smudge -- %f",
@@ -804,7 +804,7 @@ mod tests {
             settings_for(&listed(records), from_system).unwrap()
         };
         let offline = lfs_offline().to_vec();
-        // Git for Windows: repeated for the user's repository, not for termorch's own.
+        // Git for Windows: repeated for the user's repository, not for orcharness's own.
         let repeated = [flags(&REPEATED), offline.clone()].concat();
         assert_eq!(given(&SYSTEM_LFS, true), repeated);
         assert_eq!(given(&SYSTEM_LFS, false), offline);
@@ -929,7 +929,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             separate_git_dir(&inner).unwrap().work_tree,
-            termorch_kernel_platform::canonicalize(&inner).unwrap()
+            orcharness_kernel_platform::canonicalize(&inner).unwrap()
         );
         assert!(inner_task.snapshot(&index).is_ok());
         assert!(outer_task.snapshot(&index).is_ok());

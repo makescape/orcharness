@@ -1,15 +1,15 @@
 //! « Réglages → MCP » (DEV-ESC-64): the user's servers of this machine, kept by
-//! `termorch-kernel-core` in `mcp.json` of its data directory (OpenCode's shape) or read
+//! `orcharness-kernel-core` in `mcp.json` of its data directory (OpenCode's shape) or read
 //! from OpenCode's own files, and those its projects declare, read only with their trust. A session
 //! reaches them from its kernel by `tools.<server>.<tool>(...)`, under the user's MCP permission rules.
 use crate::providers::vault::Vault;
 use crate::HarnessHost;
+use orcharness_kernel_core::engine_env::SecretValue;
+use orcharness_kernel_core::harness::{McpLoginView, McpProbe, McpSettings};
+use orcharness_kernel_core::mcp::{CredentialStore, LoginState, Registration, Status};
+use orcharness_rpc::mcp::{McpLogin, McpLoginState, McpLogout, McpServerStatus, McpStatus};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use termorch_kernel_core::engine_env::SecretValue;
-use termorch_kernel_core::harness::{McpLoginView, McpProbe, McpSettings};
-use termorch_kernel_core::mcp::{CredentialStore, LoginState, Registration, Status};
-use termorch_rpc::mcp::{McpLogin, McpLoginState, McpLogout, McpServerStatus, McpStatus};
 
 /// Projects the window names (its recent folders), at most this many.
 pub const MAX_FOLDERS: usize = 64;
@@ -18,7 +18,7 @@ const MAX_CONFIG: usize = 64 * 1024;
 
 /// A server's name, checked at the border like the harness does.
 pub fn server_name(value: &str) -> Result<String, String> {
-    match termorch_kernel_core::mcp::valid_server_name(value) {
+    match orcharness_kernel_core::mcp::valid_server_name(value) {
         true => Ok(value.to_owned()),
         false => Err(format!(
             "invalid server name \"{value}\": letters, digits, - and _, 64 at most"
@@ -94,7 +94,7 @@ impl HarnessHost {
 /// Remote MCP servers' OAuth credentials in the machine's vault (the instances' API keys'
 /// and the secret broker's): the macOS keychain, else private files of `<data>/secrets/`
 /// (0700 folder, 0600 files, not encrypted), one JSON value per server under
-/// `mcp-oauth-<16 hex>` ([`termorch_kernel_mcp::credential_reference`]).
+/// `mcp-oauth-<16 hex>` ([`orcharness_kernel_mcp::credential_reference`]).
 #[derive(Debug)]
 pub(crate) struct McpVault(pub(crate) Vault);
 

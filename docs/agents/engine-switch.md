@@ -9,7 +9,7 @@ transcript) goes on with that engine from this message on, and the new engine re
 
 ### Contract
 
-`harness_send` takes three optional fields beside the message (`SendEngine` in `termorch-rpc`, `session.rs`;
+`harness_send` takes three optional fields beside the message (`SendEngine` in `orcharness-rpc`, `session.rs`;
 `SendEngine` in `packages/harness-client/src/contract.ts`):
 
 ```json
@@ -27,7 +27,7 @@ transcript) goes on with that engine from this message on, and the new engine re
   (`Engine::set_model`); an engine that refuses them there refuses the switch ("Claude Code refuse le modèle ou l’effort
   choisi (…) : choisis-en un de ce moteur, ou n’en nomme aucun pour ses réglages par défaut"), and the session stays on
   its engine. Named none, the new engine runs on the last choice this task journaled for it (`task.model_selected` is
-  per engine), else its defaults: a model of the engine before never reaches the new one. Termorch keeps no
+  per engine), else its defaults: a model of the engine before never reaches the new one. Orcharness keeps no
   catalog of its own to check a name against: Codex only stores the choice and reads it at `turn/start`, so a model it
   does not know fails that first turn with the usual message and the session goes back to Codex's defaults
   ([task-runtime.md](task-runtime.md)). A client takes the model from `harness_models` for the new engine, or sends none.
@@ -86,7 +86,7 @@ worktree, same checkpoints, numbered after the previous ones in the same transcr
 
 ### Context given to the new engine
 
-`switched_recap` (`termorch-kernel-core`, `resume/recap.rs`) is the recap a restarted engine reads, with its own head:
+`switched_recap` (`orcharness-kernel-core`, `resume/recap.rs`) is the recap a restarted engine reads, with its own head:
 "The user switched this task from <old> to you (<new>) between two turns, in the same session. You did not take part
 in the earlier conversation; below is what the journal kept of it … The Python kernel was not restarted …". It keeps,
 per turn, the request, the engine's last message, a failure or a cut-off, the restores between turns, then the files
@@ -127,7 +127,7 @@ Claude Code session from the recap.
 - Only an engine that checks the model when it is set refuses it before the switch (Claude Code once started); Codex
   checks it at the turn.
 - Not verified with real accounts: the tests use the scripted Claude Code (`fake_claude.py`) and Codex
-  (`daemon_codex.py`) through `termorch-kerneld`.
+  (`daemon_codex.py`) through `orcharness-kerneld`.
 
 ### Tests
 
@@ -135,6 +135,6 @@ Claude Code session from the recap.
 session, old process gone, recap in the new engine's instructions, bounded, sends without `engine` staying put, a keyed
 switch replayed once, then a new daemon reopening on the last engine without naming it; refusal during a turn and for
 an unknown engine; a new engine that cannot start (session kept, revert journaled, keyed retry after repair); an effort
-the new engine refuses. `termorch-kernel-core`: `a_switched_recap_names_both_engines_and_stays_bounded`,
-`a_switch_in_session_and_its_revert_leave_the_task_on_the_engine_that_runs`. `termorch-kernel-host`:
+the new engine refuses. `orcharness-kernel-core`: `a_switched_recap_names_both_engines_and_stays_bounded`,
+`a_switch_in_session_and_its_revert_leave_the_task_on_the_engine_that_runs`. `orcharness-kernel-host`:
 `a_send_that_names_an_engine_is_checked_and_announced` (`rpc.rs`).

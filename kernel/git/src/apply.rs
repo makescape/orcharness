@@ -112,7 +112,7 @@ pub fn pin_apply_images(repo: &Path, task_id: &str, images: &ApplyImages) -> Res
     require_object_id(&images.before)?;
     require_object_id(&images.after)?;
     for (name, tree) in [("before", &images.before), ("after", &images.after)] {
-        let reference = format!("refs/termorch/apply/{task_id}/{name}");
+        let reference = format!("refs/orcharness/apply/{task_id}/{name}");
         git_direct(repo, ["update-ref", &reference, tree], &[])?;
     }
     Ok(())
@@ -131,7 +131,7 @@ pub fn pin_apply_commits(repo: &Path, task_id: &str, from: &str, to: &str) -> Re
         }
     }
     for (name, commit) in [("from", from), ("to", to)] {
-        let reference = format!("refs/termorch/apply/{task_id}/{name}");
+        let reference = format!("refs/orcharness/apply/{task_id}/{name}");
         git_direct(repo, ["update-ref", &reference, commit], &[])?;
     }
     Ok(())
@@ -373,7 +373,12 @@ mod tests {
         let images = prepare_apply(&repo, &base, &commit).unwrap();
         pin_apply_images(&repo, "task", &images).unwrap();
         assert_eq!(
-            git(&repo, ["rev-parse", "refs/termorch/apply/task/after"], &[]).unwrap(),
+            git(
+                &repo,
+                ["rev-parse", "refs/orcharness/apply/task/after"],
+                &[]
+            )
+            .unwrap(),
             images.after
         );
         git(&repo, ["gc", "--prune=now"], &[]).unwrap();
@@ -458,7 +463,7 @@ mod tests {
         let (base, commit) = side_commit(
             &repo,
             &[
-                (".termorch-attachments/batch/private.txt", "private"),
+                (".orcharness-attachments/batch/private.txt", "private"),
                 ("ok.txt", "ok"),
             ],
         );
@@ -467,7 +472,7 @@ mod tests {
             Err(ApplyError::Attachments)
         ));
         assert!(!repo.join("ok.txt").exists());
-        assert!(!repo.join(".termorch-attachments").exists());
+        assert!(!repo.join(".orcharness-attachments").exists());
     }
 
     #[test]
@@ -477,7 +482,7 @@ mod tests {
         let (base, commit) = side_commit(
             &repo,
             &[
-                (".TERMORCH-ATTACHMENTſ/private", "private"),
+                (".ORCHARNESS-ATTACHMENTſ/private", "private"),
                 ("ok.txt", "ok"),
             ],
         );
@@ -486,7 +491,7 @@ mod tests {
             Err(ApplyError::Attachments)
         ));
         assert!(!repo.join("ok.txt").exists());
-        assert!(!repo.join(".termorch-attachments").exists());
+        assert!(!repo.join(".orcharness-attachments").exists());
     }
 
     #[test]
@@ -585,7 +590,7 @@ mod tests {
     }
 
     /// Set in the process [`under_git_config`] starts.
-    const CHILD: &str = "TERMORCH_KERNEL_TEST_GIT_CONFIG";
+    const CHILD: &str = "ORCHARNESS_KERNEL_TEST_GIT_CONFIG";
 
     /// Whether this process is the one whose git reads `system` and `global` as
     /// those two configurations. Otherwise runs `test` again in such a process:
@@ -667,7 +672,7 @@ mod tests {
 
     /// Git for Windows sets `core.autocrlf` in its system configuration: the
     /// user's checkout is in CRLF, and clean for their git. Nothing else of that
-    /// configuration reaches termorch's git.
+    /// configuration reaches orcharness's git.
     #[test]
     fn a_checkout_in_crlf_by_the_system_configuration_takes_the_changes_in_crlf() {
         let marker = tempfile::tempdir().unwrap();
@@ -833,7 +838,7 @@ mod tests {
             .output()
             .is_ok_and(|output| output.status.success());
         if !installed {
-            termorch_kernel_sandbox::testing::skip("git-lfs missing");
+            orcharness_kernel_sandbox::testing::skip("git-lfs missing");
         }
         installed
     }

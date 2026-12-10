@@ -57,7 +57,7 @@ impl Worktree {
             [
                 "update-ref",
                 "-m",
-                "termorch fork",
+                "orcharness fork",
                 &worktree.checkpoint_ref,
                 &at,
                 "",
@@ -72,7 +72,7 @@ impl Worktree {
     }
 }
 
-/// Writes the files of `commit`, from termorch's repository `git_dir`, into the
+/// Writes the files of `commit`, from orcharness's repository `git_dir`, into the
 /// empty folder `dest`, with a private `index`. Nothing of git is left in `dest`.
 pub fn export_tree(
     git_dir: &Path,

@@ -98,8 +98,8 @@ pub fn list_beneath(
 fn dir_beneath(
     root: &Path,
     dirs: &[&str],
-) -> std::io::Result<termorch_kernel_platform::beneath::Dir> {
-    let mut dir = termorch_kernel_platform::beneath::Dir::open(root)?;
+) -> std::io::Result<orcharness_kernel_platform::beneath::Dir> {
+    let mut dir = orcharness_kernel_platform::beneath::Dir::open(root)?;
     for name in dirs {
         dir = dir.child(name, false)?;
     }
@@ -135,7 +135,7 @@ fn open_checked(
     relative: &str,
     reject_hard_links: bool,
 ) -> std::io::Result<std::fs::File> {
-    use termorch_kernel_platform::beneath::link_state;
+    use orcharness_kernel_platform::beneath::link_state;
     let parts: Vec<&str> = relative.split('/').collect();
     let (file_name, dirs) = parts.split_last().expect("validated path is not empty");
     let file = dir_beneath(root, dirs)?.open_read(file_name)?;
@@ -324,7 +324,7 @@ fn open_checked(
 
 #[cfg(windows)]
 fn write_checked(root: &Path, relative: &str, data: &[u8], exclusive: bool) -> std::io::Result<()> {
-    use termorch_kernel_platform::beneath::{link_state, Dir};
+    use orcharness_kernel_platform::beneath::{link_state, Dir};
     let parts: Vec<&str> = Path::new(relative)
         .components()
         .map(|c| match c {
@@ -525,7 +525,7 @@ mod tests {
         assert!(write_beneath(&root, "hard", b"no").is_err());
         assert_eq!(std::fs::read(outside.join("target")).unwrap(), b"keep");
         assert!(!outside.join("x.txt").exists());
-        assert!(write_beneath(&root, "../termorch.txt", b"no").is_err());
+        assert!(write_beneath(&root, "../orcharness.txt", b"no").is_err());
         for name in [
             "a.txt:stream",
             "CON",
@@ -624,7 +624,7 @@ mod tests {
         assert!(write_beneath(&root, "hard", b"no").is_err());
         assert_eq!(std::fs::read(outside.join("target")).unwrap(), b"keep");
         assert!(!outside.join("x.txt").exists());
-        assert!(write_beneath(&root, "../termorch.txt", b"no").is_err());
+        assert!(write_beneath(&root, "../orcharness.txt", b"no").is_err());
     }
 
     #[cfg(unix)]

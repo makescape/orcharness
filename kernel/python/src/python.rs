@@ -17,7 +17,7 @@ pub fn python_prefix(python: &Path) -> Vec<PathBuf> {
                 .map(Path::to_path_buf)
         })
         .flatten();
-    let resolved = termorch_kernel_platform::canonicalize(python)
+    let resolved = orcharness_kernel_platform::canonicalize(python)
         .ok()
         .and_then(|p| install_prefix(&p));
     let mut prefixes: Vec<PathBuf> = called
@@ -74,7 +74,7 @@ fn interpreter_bin(python: &Path) -> Option<PathBuf> {
     if in_environment(python) {
         return python.parent().map(Path::to_path_buf);
     }
-    termorch_kernel_platform::canonicalize(python)
+    orcharness_kernel_platform::canonicalize(python)
         .ok()?
         .parent()
         .map(Path::to_path_buf)
@@ -85,7 +85,7 @@ fn interpreter_bin(python: &Path) -> Option<PathBuf> {
 pub(crate) fn system_path(python: &Path) -> Vec<String> {
     let resolved = in_environment(python)
         .then(|| {
-            termorch_kernel_platform::canonicalize(python)
+            orcharness_kernel_platform::canonicalize(python)
                 .ok()?
                 .parent()
                 .map(Path::to_path_buf)
@@ -118,16 +118,16 @@ fn system_dirs() -> Vec<String> {
 }
 
 /// Where the interpreter [`locate_python`] found comes from: it decides whether
-/// termorch's own environment ([`crate::python_env`]) may take its place.
+/// orcharness's own environment ([`crate::python_env`]) may take its place.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Located {
-    /// `TERMORCH_KERNEL_PYTHON`: the user's choice, always kept.
+    /// `ORCHARNESS_KERNEL_PYTHON`: the user's choice, always kept.
     Explicit(PathBuf),
     /// The `python3` of an activated virtual or conda environment: the task's packages are there.
     Environment(PathBuf),
     /// The `python3` of a container made for the task (bench): the image's.
     Container(PathBuf),
-    /// The newest Python 3 of the machine: the base of termorch's environment.
+    /// The newest Python 3 of the machine: the base of orcharness's environment.
     Machine(PathBuf),
 }
 
@@ -160,14 +160,14 @@ pub fn find_python() -> Option<PathBuf> {
 
 /// Finds a Python 3 interpreter and says where it comes from:
 ///
-/// - `TERMORCH_KERNEL_PYTHON`, when set.
+/// - `ORCHARNESS_KERNEL_PYTHON`, when set.
 /// - The `python3` a shell would run (first on PATH) when it belongs to a
 ///   virtual or conda environment, or when the kernel runs in a container
 ///   made for the task: that is the Python the task's packages are in.
 /// - Otherwise the newest `python3.N` on PATH or in the usual places (GUI apps
 ///   get a minimal PATH, and macOS' `/usr/bin/python3` is the oldest).
 pub fn locate_python() -> Option<Located> {
-    if let Some(explicit) = std::env::var_os("TERMORCH_KERNEL_PYTHON") {
+    if let Some(explicit) = std::env::var_os("ORCHARNESS_KERNEL_PYTHON") {
         return Some(PathBuf::from(explicit))
             .filter(|p| p.is_file())
             .map(Located::Explicit);
@@ -175,7 +175,7 @@ pub fn locate_python() -> Option<Located> {
     let path: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
-    let container = termorch_kernel_sandbox::unwrapped();
+    let container = orcharness_kernel_sandbox::unwrapped();
     let path: Vec<PathBuf> = path
         .into_iter()
         .filter(|dir| !is_store_alias(dir))

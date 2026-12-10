@@ -1,24 +1,24 @@
 //! The compatibility manifest of the engines' programs (DEV-ESC-82), after T3 Code's
 //! (`providerCompatibility.ts`, `model-manifest.json` of pingdotgg/t3code): for each engine
-//! and range of termorch versions, which program versions are `supported`, `graceful`,
+//! and range of orcharness versions, which program versions are `supported`, `graceful`,
 //! `unsupported` or `broken`; any other is `unknown`. What a manifest says offline is
-//! `termorch_kernel_core::compat`'s, shared with the CLI and the bench; the choice of a program
+//! `orcharness_kernel_core::compat`'s, shared with the CLI and the bench; the choice of a program
 //! (`programs/`) and the window only read [`Compatibility`].
 //!
 //! The manifest in use is the embedded one ([`EMBEDDED`]), holding only what a contract test
 //! checked, with this machine's local contract results ([`validation`]). Nothing is read
-//! online: the manifest once fetched from makescape/termorch-compat never differed
+//! online: the manifest once fetched from makescape/orcharness-compat never differed
 //! from the embedded one, and that repository is gone (06/12/2026). A
 //! `compat-manifest.json` an older build cached in the data directory is not read.
 pub mod contracts;
 pub mod validation;
-/// Read by termorch-kernel-core, whose rule of which version runs (`engine_program`) compares with it.
-pub use termorch_kernel_core::semver;
+/// Read by orcharness-kernel-core, whose rule of which version runs (`engine_program`) compares with it.
+pub use orcharness_kernel_core::semver;
 
-pub use termorch_kernel_core::compat::{
+pub use orcharness_kernel_core::compat::{
     Compatibility, Manifest, Policy, RangeStatus, Status, EMBEDDED,
 };
-pub use termorch_rpc::programs::Origin;
+pub use orcharness_rpc::programs::Origin;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -43,10 +43,10 @@ pub fn current(data_dir: &Path) -> Current {
     )
 }
 
-/// [`Compatibility`] as the window reads it (`termorch_rpc::programs`).
-pub fn wire(compatibility: &Compatibility) -> termorch_rpc::programs::Compatibility {
-    use termorch_rpc::programs::Status as Wire;
-    termorch_rpc::programs::Compatibility {
+/// [`Compatibility`] as the window reads it (`orcharness_rpc::programs`).
+pub fn wire(compatibility: &Compatibility) -> orcharness_rpc::programs::Compatibility {
+    use orcharness_rpc::programs::Status as Wire;
+    orcharness_rpc::programs::Compatibility {
         status: match compatibility.status {
             Status::Supported => Wire::Supported,
             Status::Graceful => Wire::Graceful,
@@ -64,9 +64,9 @@ pub fn wire(compatibility: &Compatibility) -> termorch_rpc::programs::Compatibil
 mod tests {
     use super::*;
 
-    /// termorch-kernel-core's word and the window's read the same, whatever the status.
+    /// orcharness-kernel-core's word and the window's read the same, whatever the status.
     #[test]
-    fn the_wire_compatibility_reads_as_termorch_kernel_cores() {
+    fn the_wire_compatibility_reads_as_orcharness_kernel_cores() {
         for status in [
             Status::Supported,
             Status::Graceful,
@@ -88,15 +88,15 @@ mod tests {
     }
 
     /// A manifest other than the embedded one may break a version, never vouch for one this
-    /// build did not check: termorch's isolation of Codex and OpenCode was measured on
+    /// build did not check: orcharness's isolation of Codex and OpenCode was measured on
     /// the embedded ones.
     #[test]
     fn another_manifest_narrows_and_never_widens() {
         let online = Manifest::parse(
             br#"{"version": 99, "compatibility": [
-                {"engine": "opencode", "termorchRange": ">=0.0.0", "ranges": [
+                {"engine": "opencode", "orcharnessRange": ">=0.0.0", "ranges": [
                     {"range": ">=2.0.0", "status": "supported"}]},
-                {"engine": "codex", "termorchRange": ">=0.0.0", "ranges": [
+                {"engine": "codex", "orcharnessRange": ">=0.0.0", "ranges": [
                     {"range": "=0.164.0", "status": "broken"}]}]}"#,
         )
         .unwrap();
@@ -105,13 +105,13 @@ mod tests {
         let validated = online.resolve(
             "opencode",
             "OpenCode",
-            Some(termorch_kernel_engine_acp::opencode::OPENCODE_VERSION),
+            Some(orcharness_kernel_engine_acp::opencode::OPENCODE_VERSION),
         );
         assert_eq!(validated.status, Status::Supported);
         let broken = online.resolve(
             "codex",
             "Codex",
-            Some(termorch_kernel_engine_codex::CODEX_VERSION),
+            Some(orcharness_kernel_engine_codex::CODEX_VERSION),
         );
         assert_eq!(broken.status, Status::Broken);
     }
@@ -122,17 +122,17 @@ mod tests {
     fn the_embedded_manifest_supports_the_validated_versions_only() {
         let manifest = Manifest::embedded();
         let validated = [
-            ("codex", termorch_kernel_engine_codex::CODEX_VERSION),
-            ("claude", termorch_kernel_engine_claude::CLAUDE_VERSION),
+            ("codex", orcharness_kernel_engine_codex::CODEX_VERSION),
+            ("claude", orcharness_kernel_engine_claude::CLAUDE_VERSION),
             (
                 "opencode",
-                termorch_kernel_engine_acp::opencode::OPENCODE_VERSION,
+                orcharness_kernel_engine_acp::opencode::OPENCODE_VERSION,
             ),
         ];
         assert_eq!(manifest.compatibility.len(), validated.len());
         for (engine, version) in validated {
             let policy = manifest
-                .policy(engine, termorch_kernel_core::VERSION)
+                .policy(engine, orcharness_kernel_core::VERSION)
                 .unwrap();
             assert_eq!(policy.recommended_version.as_deref(), Some(version));
             for entry in &policy.ranges {
@@ -143,14 +143,14 @@ mod tests {
             assert_eq!((found.status, found.message), (Status::Supported, None));
         }
         // Nothing else is said: never a version made up as broken.
-        let pinned = termorch_kernel_engine_codex::CODEX_VERSION;
+        let pinned = orcharness_kernel_engine_codex::CODEX_VERSION;
         let (prefix, patch) = pinned.rsplit_once('.').unwrap();
         let newer = format!("{prefix}.{}", patch.parse::<u64>().unwrap() + 1);
         let other = manifest.resolve("codex", "Codex", Some(&newer));
         assert_eq!(other.status, Status::Unknown);
         assert_eq!(
             other.message,
-            Some(format!("Codex {newer} was not checked with this version of termorch. Recommended version: {pinned}."))
+            Some(format!("Codex {newer} was not checked with this version of orcharness. Recommended version: {pinned}."))
         );
         assert_eq!(
             manifest.resolve("gemini", "Gemini", Some("1.0.0")).status,
@@ -159,11 +159,11 @@ mod tests {
     }
 
     /// The CLI and the bench reach no manifest but read the embedded one's word of Codex
-    /// from the engine crate (`termorch_kernel_engine_codex::embedded_status`): the two must agree.
+    /// from the engine crate (`orcharness_kernel_engine_codex::embedded_status`): the two must agree.
     #[test]
     fn the_embedded_manifest_says_of_codex_what_the_cli_reads() {
         let manifest = Manifest::embedded();
-        let validated = termorch_kernel_engine_codex::CODEX_VERSION;
+        let validated = orcharness_kernel_engine_codex::CODEX_VERSION;
         for version in [
             Some(validated),
             Some("0.0.1"),
@@ -177,7 +177,7 @@ mod tests {
             let status = manifest.resolve("codex", "Codex", version).status;
             assert_eq!(
                 serde_json::to_value(status).unwrap(),
-                termorch_kernel_engine_codex::embedded_status(version),
+                orcharness_kernel_engine_codex::embedded_status(version),
                 "{version:?}"
             );
         }
@@ -186,7 +186,7 @@ mod tests {
     fn policy(ranges: serde_json::Value) -> Manifest {
         Manifest::parse(
             serde_json::json!({ "version": 2, "compatibility": [
-                { "engine": "claude", "termorchRange": ">=0.1.0", "recommendedRange": ">=2.1.300", "ranges": ranges }
+                { "engine": "claude", "orcharnessRange": ">=0.1.0", "recommendedRange": ">=2.1.300", "ranges": ranges }
             ]})
             .to_string()
             .as_bytes(),
@@ -215,16 +215,16 @@ mod tests {
         let broken = manifest.resolve("claude", "Claude Code", Some("1.9.0"));
         assert_eq!(
             broken.message.as_deref(),
-            Some("Claude Code 1.9.0 is known not to work with this version of termorch. Recommended version: >=2.1.300.")
+            Some("Claude Code 1.9.0 is known not to work with this version of orcharness. Recommended version: >=2.1.300.")
         );
     }
 
     #[test]
-    fn a_policy_holds_for_its_termorch_kernel_versions_only() {
+    fn a_policy_holds_for_its_orcharness_kernel_versions_only() {
         let manifest = policy(serde_json::json!([{ "range": "=2.1.319", "status": "supported" }]));
-        let at = |termorch: &str| {
+        let at = |orcharness: &str| {
             manifest
-                .resolve_for("claude", "Claude", Some("2.1.319"), termorch)
+                .resolve_for("claude", "Claude", Some("2.1.319"), orcharness)
                 .status
         };
         assert_eq!(at("0.1.0"), Status::Supported);
@@ -241,29 +241,29 @@ mod tests {
             parse(serde_json::json!({ "compatibility": [] })).is_err(),
             "no version"
         );
-        assert!(
-            one(serde_json::json!({ "engine": "codex", "termorchRange": "~1", "ranges": [] }))
-                .is_err()
-        );
+        assert!(one(
+            serde_json::json!({ "engine": "codex", "orcharnessRange": "~1", "ranges": [] })
+        )
+        .is_err());
         assert!(
             one(
-                serde_json::json!({ "engine": "codex", "termorchRange": ">=0.1.0",
+                serde_json::json!({ "engine": "codex", "orcharnessRange": ">=0.1.0",
             "ranges": [{ "range": "=1.0.0", "status": "fine" }] })
             )
             .is_err(),
             "unknown status"
         );
-        assert!(one(serde_json::json!({ "engine": "codex", "termorchRange": ">=0.1.0", "recommendedVersion": "1.0.0",
+        assert!(one(serde_json::json!({ "engine": "codex", "orcharnessRange": ">=0.1.0", "recommendedVersion": "1.0.0",
             "ranges": [{ "range": "=1.0.0", "status": "graceful" }] })).is_err(), "recommended but not supported");
-        assert!(
-            one(serde_json::json!({ "engine": "", "termorchRange": ">=0.1.0", "ranges": [] }))
-                .is_err()
-        );
+        assert!(one(
+            serde_json::json!({ "engine": "", "orcharnessRange": ">=0.1.0", "ranges": [] })
+        )
+        .is_err());
         assert!(Manifest::parse(b"not json").is_err());
         // Fields it does not know are left aside: a later manifest may add some.
         let later = parse(
             serde_json::json!({ "version": 3, "models": {}, "compatibility": [
-                { "engine": "codex", "termorchRange": ">=0.1.0", "notes": "x", "ranges": [{ "range": "=1.0.0", "status": "supported" }] }
+                { "engine": "codex", "orcharnessRange": ">=0.1.0", "notes": "x", "ranges": [{ "range": "=1.0.0", "status": "supported" }] }
             ]}),
         );
         assert_eq!(later.unwrap().version, 3);

@@ -1,12 +1,12 @@
 //! Where an instance billed to the API sends its requests. Each driver declares the
 //! endpoints it reaches (`InstanceSpec::endpoints`), the first one its direct API; the
-//! addresses are termorch's constants (`termorch_kernel_engine_claude::OPENROUTER_BASE_URL`,
-//! `termorch_kernel_engine_codex::OPENROUTER_BASE_URL`), never given by a user or by
+//! addresses are orcharness's constants (`orcharness_kernel_engine_claude::OPENROUTER_BASE_URL`,
+//! `orcharness_kernel_engine_codex::OPENROUTER_BASE_URL`), never given by a user or by
 //! `providers.json`: an entry naming one of its own is unavailable.
 use super::model::{AuthMethod, Endpoint, Instance};
 use crate::engines::EngineChoice;
 
-pub use termorch_rpc::providers::ApiEndpoint;
+pub use orcharness_rpc::providers::ApiEndpoint;
 
 pub const ANTHROPIC: ApiEndpoint = ApiEndpoint {
     endpoint: Endpoint::Anthropic,
@@ -31,14 +31,14 @@ pub const OPENROUTER_FOR_CLAUDE: ApiEndpoint = ApiEndpoint {
     endpoint: Endpoint::Openrouter,
     name: "OpenRouter",
     variable: "OPENROUTER_API_KEY",
-    engine_variable: termorch_kernel_engine_claude::AUTH_TOKEN_ENV,
+    engine_variable: orcharness_kernel_engine_claude::AUTH_TOKEN_ENV,
 };
 /// OpenRouter for Codex: a model provider of its `config.toml`, the key by `env_key`.
 pub const OPENROUTER_FOR_CODEX: ApiEndpoint = ApiEndpoint {
     endpoint: Endpoint::Openrouter,
     name: "OpenRouter",
     variable: "OPENROUTER_API_KEY",
-    engine_variable: termorch_kernel_engine_codex::OPENROUTER_KEY_ENV,
+    engine_variable: orcharness_kernel_engine_codex::OPENROUTER_KEY_ENV,
 };
 
 /// The endpoint of `instance`: `None` for one that is not billed to the API. An
@@ -55,13 +55,13 @@ pub(super) fn of(
         return match instance.endpoint {
             None => Ok(None),
             Some(_) => Err(
-                "declarative instance: no termorch endpoint (endpoint), its address is baseUrl"
+                "declarative instance: no orcharness endpoint (endpoint), its address is baseUrl"
                     .into(),
             ),
         };
     }
     if instance.base_url.is_some() {
-        return Err("API address refused: termorch only sends to the addresses it knows".into());
+        return Err("API address refused: orcharness only sends to the addresses it knows".into());
     }
     if instance.auth != AuthMethod::ApiKey {
         return match instance.endpoint {
@@ -162,7 +162,7 @@ mod tests {
         let mut elsewhere = instance(Some(Endpoint::Openrouter), "OPENROUTER_API_KEY");
         elsewhere.base_url = Some(serde_json::json!("https://openrouter.ai.attacker.example"));
         assert!(of(claude, &elsewhere).unwrap_err().contains("address"));
-        // An endpoint termorch does not know does not even read.
+        // An endpoint orcharness does not know does not even read.
         let unknown = serde_json::json!({
             "driver": "claude", "home": { "managed": "instances/x" }, "auth": "api-key",
             "endpoint": "azure"

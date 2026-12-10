@@ -1,14 +1,14 @@
 //! Where a published branch becomes a pull request: the hosting platform read
 //! from the `origin` URL (GitHub, GitLab), its "new pull request" address, and
 //! a draft pull request opened by the user's own `gh` when it is signed in.
-//! termorch never reads, stores or passes a token: `gh` uses its own login.
+//! orcharness never reads, stores or passes a token: `gh` uses its own login.
 
+use orcharness_kernel_git::publish::{output_within, redact_credentials};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
-use termorch_kernel_git::publish::{output_within, redact_credentials};
 
-/// A repository on a platform termorch knows.
+/// A repository on a platform orcharness knows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Hosted {
     pub platform: Platform,
@@ -200,13 +200,13 @@ mod tests {
     fn the_new_pull_request_page_of_each_platform() {
         let github = hosted("git@github.com:o/r.git").unwrap();
         assert_eq!(
-            compare_url(&github, "termorch/fix"),
-            "https://github.com/o/r/compare/termorch/fix?expand=1"
+            compare_url(&github, "orcharness/fix"),
+            "https://github.com/o/r/compare/orcharness/fix?expand=1"
         );
         let gitlab = hosted("https://gitlab.com/g/sub/r.git").unwrap();
         assert_eq!(
-            compare_url(&gitlab, "termorch/fix"),
-            "https://gitlab.com/g/sub/r/-/merge_requests/new?merge_request%5Bsource_branch%5D=termorch%2Ffix"
+            compare_url(&gitlab, "orcharness/fix"),
+            "https://gitlab.com/g/sub/r/-/merge_requests/new?merge_request%5Bsource_branch%5D=orcharness%2Ffix"
         );
     }
 }

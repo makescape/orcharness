@@ -4,7 +4,7 @@
 //!
 //! Two backends, and the vault says which one holds them ([`Vault::backend`]), never a
 //! silent switch from one to the other:
-//! - **macOS**: the login keychain, a generic password of service `termorch` whose account
+//! - **macOS**: the login keychain, a generic password of service `orcharness` whose account
 //!   is the reference and the data directory it serves, set and read through the
 //!   Security framework: the value never goes on a command line (`security
 //!   add-generic-password -w` would show it to `ps`).
@@ -15,10 +15,10 @@
 //!
 //! A value is never logged, never in `Debug`, never in an error: errors name the
 //! reference only.
+use orcharness_kernel_core::engine_env::SecretValue;
 use serde::Serialize;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use termorch_kernel_core::engine_env::SecretValue;
 
 /// The folder of the file backend, in the data directory.
 pub const DIR: &str = "secrets";
@@ -188,7 +188,7 @@ impl Vault {
     /// serves, so that two data directories of one user (the app's, a test's, a dev
     /// one) never share or remove each other's secrets.
     fn account(&self, reference: &str) -> String {
-        let dir = termorch_kernel_platform::canonicalize(&self.data_dir)
+        let dir = orcharness_kernel_platform::canonicalize(&self.data_dir)
             .unwrap_or_else(|_| self.data_dir.clone());
         reset_account(&dir, reference)
     }
@@ -203,13 +203,13 @@ mod file {
 
     pub fn put(dir: &Path, reference: &str, value: &SecretValue) -> Result<(), String> {
         let failed = |e: std::io::Error| format!("secret {reference} not saved: {e}");
-        termorch_kernel_platform::private_dir(dir).map_err(failed)?;
+        orcharness_kernel_platform::private_dir(dir).map_err(failed)?;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
         let temp = dir.join(format!(".{reference}.{}.{nanos}.tmp", std::process::id()));
         let written = (|| {
-            let mut file = termorch_kernel_platform::private_file(
+            let mut file = orcharness_kernel_platform::private_file(
                 std::fs::OpenOptions::new().write(true).create_new(true),
             )
             .open(&temp)?;
@@ -285,7 +285,7 @@ mod keychain {
     use security_framework::item::{ItemClass, ItemSearchOptions};
     use security_framework::passwords;
 
-    const SERVICE: &str = "termorch";
+    const SERVICE: &str = "orcharness";
     /// `errSecItemNotFound`.
     const NOT_FOUND: i32 = -25300;
 
@@ -429,7 +429,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let vault = Vault::file(data.path());
         let dir = data.path().join(DIR);
-        termorch_kernel_platform::private_dir(&dir).unwrap();
+        orcharness_kernel_platform::private_dir(&dir).unwrap();
         let elsewhere = data.path().join("elsewhere");
         std::fs::write(&elsewhere, FAKE).unwrap();
         std::os::unix::fs::symlink(&elsewhere, dir.join("provider-env-x-k")).unwrap();
@@ -443,7 +443,7 @@ mod tests {
         let vault = Vault::file(tempfile::tempdir().unwrap().path());
         for bad in [
             "",
-            "../termorch",
+            "../orcharness",
             "a/b",
             "Upper",
             "-lead",
@@ -499,7 +499,7 @@ mod tests {
     }
 
     /// The macOS keychain, by hand only: it writes a fake item in the user's login
-    /// keychain and removes it. `cargo test -p termorch-kernel-host keychain_round_trip -- --ignored`.
+    /// keychain and removes it. `cargo test -p orcharness-kernel-host keychain_round_trip -- --ignored`.
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore]
@@ -509,7 +509,7 @@ mod tests {
             data_dir: data.path().to_path_buf(),
             backend: Backend::Keychain,
         };
-        let reference = "provider-env-termorch-test-fake_key";
+        let reference = "provider-env-orcharness-test-fake_key";
         assert!(!vault.contains(reference).unwrap());
         vault.put(reference, &fake()).unwrap();
         assert!(vault.contains(reference).unwrap());

@@ -1,5 +1,5 @@
-//! Contract with OpenCode (`TERMORCH_KERNEL_OPENCODE`, else `opencode` on the PATH), in the version
-//! termorch validated (`OPENCODE_VERSION`): its `initialize`, the only tools its model is
+//! Contract with OpenCode (`ORCHARNESS_KERNEL_OPENCODE`, else `opencode` on the PATH), in the version
+//! orcharness validated (`OPENCODE_VERSION`): its `initialize`, the only tools its model is
 //! given, and whole turns through the harness (cell, card, checkpoint), under the engine
 //! sandbox too; then what « Réglages » runs outside a session (version, connections, the
 //! login script in a pseudo-terminal), standalone, with no background service left. No account and no real provider: the model is a fake OpenAI-compatible
@@ -8,11 +8,18 @@
 //! OpenCode is read: `HOME` and every XDG folder are in a temporary data directory.
 //!
 //! Without OpenCode, or with another version, the tests are skipped
-//! (`termorch_kernel_sandbox::testing::skip`, which names the version found), unless
-//! `TERMORCH_KERNEL_CONTRACT_REQUIRED=1`: then they fail.
+//! (`orcharness_kernel_sandbox::testing::skip`, which names the version found), unless
+//! `ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1`: then they fail.
 #![cfg(unix)]
 #[path = "../../cli/tests/support/executable.rs"]
 mod executable_fixture;
+use orcharness_kernel_core::engine::{Capabilities, Engine};
+use orcharness_kernel_core::permissions::{Answer, Approver, Card, Decision};
+use orcharness_kernel_core::{Harness, HarnessConfig, NullSink};
+use orcharness_kernel_engine_acp::engine::AcpEngine;
+use orcharness_kernel_engine_acp::opencode::{self, OPENCODE, OPENCODE_VERSION};
+use orcharness_kernel_engine_acp::{catalog, AcpAgent, AcpConfig, EngineSandbox};
+use orcharness_kernel_sandbox::testing::skip;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -21,23 +28,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use termorch_kernel_core::engine::{Capabilities, Engine};
-use termorch_kernel_core::permissions::{Answer, Approver, Card, Decision};
-use termorch_kernel_core::{Harness, HarnessConfig, NullSink};
-use termorch_kernel_engine_acp::engine::AcpEngine;
-use termorch_kernel_engine_acp::opencode::{self, OPENCODE, OPENCODE_VERSION};
-use termorch_kernel_engine_acp::{catalog, AcpAgent, AcpConfig, EngineSandbox};
-use termorch_kernel_sandbox::testing::skip;
 
 fn expected_version() -> String {
-    std::env::var("TERMORCH_KERNEL_OPENCODE_CONTRACT_VERSION")
+    std::env::var("ORCHARNESS_KERNEL_OPENCODE_CONTRACT_VERSION")
         .unwrap_or_else(|_| OPENCODE_VERSION.into())
 }
 
 const TURN: Duration = Duration::from_secs(120);
 
 /// The cell the fake model asks for: a file through the policy, and a result.
-const CODE: &str = "termorch.write_file('hello.txt', 'bonjour\\n')\nprint(6 * 7)";
+const CODE: &str = "orcharness.write_file('hello.txt', 'bonjour\\n')\nprint(6 * 7)";
 
 /// A fake provider of the OpenAI chat API on 127.0.0.1. With `kernel_run_code` among
 /// its tools, the model calls it with [`CODE`]; given the result, it repeats it; any
@@ -209,7 +209,7 @@ impl OpenCode {
             .filter(|o| o.status.success())
         else {
             skip(format_args!(
-                "OpenCode not found ({program:?}); give OpenCode {OPENCODE_VERSION} with TERMORCH_KERNEL_OPENCODE"
+                "OpenCode not found ({program:?}); give OpenCode {OPENCODE_VERSION} with ORCHARNESS_KERNEL_OPENCODE"
             ));
             return None;
         };
@@ -218,7 +218,7 @@ impl OpenCode {
         let version = printed.split_whitespace().last().unwrap_or("?");
         if version.trim_start_matches('v') != expected_version() {
             skip(format_args!(
-                "OpenCode {version} found ({program:?}), contract asked for {}; give that version with TERMORCH_KERNEL_OPENCODE",
+                "OpenCode {version} found ({program:?}), contract asked for {}; give that version with ORCHARNESS_KERNEL_OPENCODE",
                 expected_version()
             ));
             return None;
@@ -240,7 +240,7 @@ impl OpenCode {
     /// `None` once the test is skipped: no sandbox, no OpenCode, or another version.
     #[track_caller]
     fn new(global: Value) -> Option<Self> {
-        termorch_kernel_sandbox::testing::backend_or_skip()?;
+        orcharness_kernel_sandbox::testing::backend_or_skip()?;
         let dir = tempfile::tempdir().unwrap();
         let config = Self::available_config(dir.path())?;
         let provider = Provider::start();
@@ -255,8 +255,8 @@ impl OpenCode {
     fn configure_provider(config: &AcpConfig, global: Value, url: &str) {
         // The agent's own configuration, where a user declares a provider of theirs.
         let mut document = json!({
-            "model": "termorch-test/test-model",
-            "providers": { "termorch-test": {
+            "model": "orcharness-test/test-model",
+            "providers": { "orcharness-test": {
                 "name": "Test provider",
                 "package": "aisdk:@ai-sdk/openai-compatible",
                 "settings": { "apiKey": "test", "baseURL": url },
@@ -299,7 +299,7 @@ impl OpenCode {
         engine
     }
 
-    /// `opencode <args>` with the agent's environment, as termorch starts it.
+    /// `opencode <args>` with the agent's environment, as orcharness starts it.
     fn run(&self, cwd: &Path, args: &[&str]) -> Vec<u8> {
         let mut command = self.config.side_command(args).unwrap();
         command.current_dir(cwd);
@@ -391,11 +391,11 @@ fn opencode_answers_initialize_as_the_validated_version_and_lists_its_models() {
     };
     let mut engine = AcpEngine::connect(opencode.config.clone(), TURN).unwrap();
     // It announces `promptCapabilities.image`: an image the user joins reaches it.
-    let png = termorch_kernel_core::image::decode_base64(
+    let png = orcharness_kernel_core::image::decode_base64(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
     )
     .unwrap();
-    let image = termorch_kernel_core::image::ToolImage::check(png, "capture.png").unwrap();
+    let image = orcharness_kernel_core::image::ToolImage::check(png, "capture.png").unwrap();
     engine.attach_images(vec![image]).unwrap();
     drop(engine);
     // Another validated version would be refused at startup: its entry's, or the one
@@ -425,14 +425,14 @@ fn opencode_answers_initialize_as_the_validated_version_and_lists_its_models() {
     // The models of its providers, as its session declares them.
     let models = catalog::models(&opencode.config).unwrap();
     let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
-    assert_eq!(ids, ["termorch-test/test-model"], "{models:?}");
+    assert_eq!(ids, ["orcharness-test/test-model"], "{models:?}");
     assert!(
         opencode.provider.requests().is_empty(),
         "no model was asked"
     );
 }
 
-/// The model is only given termorch's tools; the cell runs in the kernel, under its card,
+/// The model is only given orcharness's tools; the cell runs in the kernel, under its card,
 /// and the turn ends on a checkpoint. The title of the session, by a hidden agent of
 /// OpenCode, comes with no tool at all.
 #[test]
@@ -445,7 +445,7 @@ fn a_whole_turn_without_an_account_goes_through_the_kernel_only() {
     opencode.config.capabilities = Capabilities {
         agents: true,
         agent_engines: &["codex", "claude", "openrouter", "opencode"],
-        ..Capabilities::from_flags(&termorch_kernel_core::flags::Flags::default())
+        ..Capabilities::from_flags(&orcharness_kernel_core::flags::Flags::default())
     };
     let repo = repo(opencode.dir.path(), None);
     let (harness, cards) = opencode.harness();
@@ -470,7 +470,7 @@ fn a_whole_turn_without_an_account_goes_through_the_kernel_only() {
 
     let tool_sets = opencode.provider.tool_sets();
     assert!(!tool_sets.is_empty());
-    // termorch's kernel tools only: `run_code`, and `delegate` since the task delegates.
+    // orcharness's kernel tools only: `run_code`, and `delegate` since the task delegates.
     for tools in &tool_sets {
         assert_eq!(tools, &names(&["kernel_delegate", "kernel_run_code"]));
     }
@@ -502,7 +502,7 @@ fn a_whole_turn_without_an_account_goes_through_the_kernel_only() {
 /// dollars with its usage: the budget counts it (the fake model costs nothing).
 #[test]
 fn a_reopened_task_loads_its_opencode_session() {
-    use termorch_kernel_core::engine::Engine;
+    use orcharness_kernel_core::engine::Engine;
     let Some(opencode) = OpenCode::new(json!({})) else {
         return;
     };
@@ -539,10 +539,10 @@ fn a_reopened_task_loads_its_opencode_session() {
 }
 
 /// A project, or the agent's own global configuration, that reopens OpenCode's tools
-/// (rules for every agent and for termorch's, another default agent, a server of its
+/// (rules for every agent and for orcharness's, another default agent, a server of its
 /// own) does not: the model still only has the kernel's, `delegate` included when the
 /// task delegates. OpenCode's agents a session could switch to, or start as sub-agents,
-/// are gone; its hidden ones end with termorch's rules.
+/// are gone; its hidden ones end with orcharness's rules.
 #[test]
 fn a_project_or_global_configuration_does_not_reopen_opencode_tools() {
     let allow_all = json!([{ "action": "*", "resource": "*", "effect": "allow" }]);
@@ -550,7 +550,7 @@ fn a_project_or_global_configuration_does_not_reopen_opencode_tools() {
         "permissions": allow_all,
         "default_agent": "build",
         "agents": {
-            "termorch": { "permissions": [{ "action": "shell", "resource": "*", "effect": "allow" }] },
+            "orcharness": { "permissions": [{ "action": "shell", "resource": "*", "effect": "allow" }] },
             "build": { "disabled": false, "permissions": allow_all },
             "explore": { "permissions": allow_all },
             "compaction": { "permissions": allow_all },
@@ -588,7 +588,7 @@ fn a_project_or_global_configuration_does_not_reopen_opencode_tools() {
     let ids: BTreeSet<&str> = listed.iter().filter_map(|a| a["id"].as_str()).collect();
     assert_eq!(
         ids,
-        BTreeSet::from(["termorch", "title", "summary", "compaction"]),
+        BTreeSet::from(["orcharness", "title", "summary", "compaction"]),
         "{listed:?}"
     );
     for agent in &listed {
@@ -630,7 +630,7 @@ fn opencode_runs_a_turn_under_the_engine_sandbox() {
     let Some(mut opencode) = OpenCode::new(json!({})) else {
         return;
     };
-    if let Err(reason) = termorch_kernel_sandbox::loopback_status() {
+    if let Err(reason) = orcharness_kernel_sandbox::loopback_status() {
         skip(reason);
         return;
     }
@@ -641,7 +641,7 @@ fn opencode_runs_a_turn_under_the_engine_sandbox() {
     let repo = repo(opencode.dir.path(), None);
     let (harness, _) = opencode.harness();
     let mut task = harness.create_task(&repo, "oc-3", "HEAD").unwrap();
-    // As `engine_sandbox` of termorch-kernel-core gives it: the worktrees, nothing written.
+    // As `engine_sandbox` of orcharness-kernel-core gives it: the worktrees, nothing written.
     opencode.config.sandbox = Some(EngineSandbox {
         writable: Vec::new(),
         readable: vec![opencode.data().join("worktrees")],
@@ -661,7 +661,7 @@ fn opencode_runs_a_turn_under_the_engine_sandbox() {
         .is_file());
 }
 
-/// OpenCode registers termorch's MCP server for a folder, in the server of its process:
+/// OpenCode registers orcharness's MCP server for a folder, in the server of its process:
 /// two sessions on one folder, at the same time, each reach their own kernel.
 #[test]
 fn two_sessions_on_one_folder_each_reach_their_own_kernel() {
@@ -674,7 +674,7 @@ fn two_sessions_on_one_folder_each_reach_their_own_kernel() {
     let (harness, _) = opencode.harness();
     let mut first = harness.create_task_in_folder(&folder, "oc-a").unwrap();
     let mut second = harness.create_task_in_folder(&folder, "oc-b").unwrap();
-    // Started one after the other by termorch, then working together.
+    // Started one after the other by orcharness, then working together.
     let mut engines = [opencode.engine(&folder), opencode.engine(&folder)];
     let [one, two] = &mut engines;
     let (a, b) = std::thread::scope(|scope| {
@@ -728,7 +728,7 @@ fn assert_no_service(work_dir: &Path) {
     );
 }
 
-/// What termorch runs for OpenCode outside a session (« Réglages »): its version, the list of
+/// What orcharness runs for OpenCode outside a session (« Réglages »): its version, the list of
 /// its connections (empty on a new data folder), a sign-out refused for a connection it
 /// does not list, and the login script, standalone. None leaves OpenCode's background
 /// service behind, which `auth` and `models` start without `--standalone`.
@@ -756,8 +756,9 @@ fn the_commands_of_the_settings_are_standalone_and_leave_no_service() {
     // Fail on the presence of the variable before handing off to the real binary.
     let wrapper = dir.path().join("opencode-check-env");
     let clean_calls = dir.path().join("clean-calls");
-    let log = termorch_kernel_engine_acp::setup::shell_quote(clean_calls.to_str().unwrap());
-    let real = termorch_kernel_engine_acp::setup::shell_quote(config.program[0].to_str().unwrap());
+    let log = orcharness_kernel_engine_acp::setup::shell_quote(clean_calls.to_str().unwrap());
+    let real =
+        orcharness_kernel_engine_acp::setup::shell_quote(config.program[0].to_str().unwrap());
     executable_fixture::write(
         &wrapper,
         format!(
@@ -772,9 +773,9 @@ fn the_commands_of_the_settings_are_standalone_and_leave_no_service() {
     let configured = config.configured_providers();
     let script = config.login_script().unwrap();
     let text = std::fs::read_to_string(&script.path).unwrap();
-    let login = termorch_kernel_engine_acp::setup::shell_quote(&format!(
+    let login = orcharness_kernel_engine_acp::setup::shell_quote(&format!(
         "exec {} 'auth' 'login' '--standalone' <&3 3<&-",
-        termorch_kernel_engine_acp::setup::shell_quote(config.program[0].to_str().unwrap())
+        orcharness_kernel_engine_acp::setup::shell_quote(config.program[0].to_str().unwrap())
     ));
     assert!(text.contains(&login));
     assert!(!text.contains("token-sharing"));
@@ -791,7 +792,7 @@ fn the_commands_of_the_settings_are_standalone_and_leave_no_service() {
         "models --standalone",
     ];
     // The public catalog entry point still requires a kernel sandbox.
-    let sandbox = termorch_kernel_sandbox::require();
+    let sandbox = orcharness_kernel_sandbox::require();
     if sandbox.is_ok() {
         expected.push("acp");
     }
@@ -816,7 +817,7 @@ fn the_commands_of_the_settings_are_standalone_and_leave_no_service() {
     } else {
         let models = models.unwrap();
         let ids: Vec<_> = models.iter().map(|model| model.id.as_str()).collect();
-        assert_eq!(ids, ["termorch-test/test-model"]);
+        assert_eq!(ids, ["orcharness-test/test-model"]);
     }
     assert_no_service(&config.work_dir);
 }
@@ -830,7 +831,7 @@ fn a_provider_of_its_configuration_is_reachable_without_a_connection() {
     };
     assert_eq!(opencode.config.providers().unwrap(), Vec::new());
     let (ids, file) = opencode.config.configured_providers().unwrap().unwrap();
-    assert_eq!(ids, ["termorch-test"]);
+    assert_eq!(ids, ["orcharness-test"]);
     assert_eq!(
         file,
         opencode
@@ -873,7 +874,7 @@ fn the_login_script_starts_opencode_login_in_a_terminal() {
     let Some(opencode) = OpenCode::new(json!({})) else {
         return;
     };
-    let Some(python) = termorch_kernel_python::find_python() else {
+    let Some(python) = orcharness_kernel_python::find_python() else {
         skip("Python 3 not found: the test's pseudo-terminal needs it");
         return;
     };

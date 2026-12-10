@@ -30,7 +30,7 @@ pub fn run(engine: EngineChoice, program: &Path, data: &Path) -> Result<(), Stri
         )
         .env(program_env, &program)
         .env(contract.version_env, &found)
-        .env("TERMORCH_KERNEL_CONTRACT_REQUIRED", "1")
+        .env("ORCHARNESS_KERNEL_CONTRACT_REQUIRED", "1")
         .stdin(Stdio::null())
         .process_group(0)
         .spawn()

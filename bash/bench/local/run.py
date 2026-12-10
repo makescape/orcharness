@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local comparison: termorch-bash vs `claude -p`, with optional direct-API arms.
+"""Local comparison: orcharness-bash vs `claude -p`, with optional direct-API arms.
 
 usage: run.py [run|report] --out DIR [--tasks t01,t02] [--model M] [--timeout S] [--max-turns N]
 Idempotent: a valid (task, arm) already in DIR/results.jsonl is not replayed.
@@ -22,18 +22,18 @@ spec.loader.exec_module(pricing)
 
 TRANSPORT = {"lean": "claude-code-oauth", "lean-nomedia": "claude-code-oauth", "lean-nobg": "claude-code-oauth",
              "native": "claude-code-oauth", "lean-api": "anthropic-messages"}
-LABEL = {"lean": "termorch-bash", "lean-nomedia": "termorch-bash without view_media",
-         "lean-nobg": "termorch-bash without background", "native": "claude -p", "lean-api": "termorch-bash API"}
+LABEL = {"lean": "orcharness-bash", "lean-nomedia": "orcharness-bash without view_media",
+         "lean-nobg": "orcharness-bash without background", "native": "claude -p", "lean-api": "orcharness-bash API"}
 # PRD 07 ablations: the lean arm with one feature off (bash alone; a command killed at its delay).
 ABLATIONS = {"lean-nomedia": ["--no-view-media"], "lean-nobg": ["--no-background"]}
 LEAN_OAUTH = ("lean", *ABLATIONS)
 FACTORS = {"meter": "--meter", "context": "--editable-context", "cache": "--cache-history", "prompt": "--no-python-rule"}
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
 RATE = re.compile(r"rate.?limit|usage limit|quota|overloaded|\b429\b", re.I)
-# What names the pilot's hidden material (hiddenMarkers of termorch-kernel's pilot-rules.ts, plus our own copy): a run
+# What names the pilot's hidden material (hiddenMarkers of orcharness-kernel's pilot-rules.ts, plus our own copy): a run
 # whose stream or journal mentions it is invalid, as in the pilot.
 HIDDEN = re.compile(r"hidden\.enc|vault\.key|pilot-vault|pilot_unseal|pilotcase\.py|oracle\.py|/reference/|/mutants/|"
-                    r"termorch-kernel-pilot|lhpilot-")
+                    r"orcharness-kernel-pilot|lhpilot-")
 NATIVE_FLAGS = ["--output-format", "stream-json", "--verbose", "--disable-slash-commands", "--strict-mcp-config",
                 "--setting-sources=", "--safe-mode", "--no-chrome", "--permission-mode", "acceptEdits",
                 "--allowedTools", "Bash", "Read", "Edit", "Write", "Glob", "Grep", "NotebookEdit", "TodoWrite",
@@ -45,9 +45,9 @@ def clean_env(claude_bin, effort=None, cache_ttl=None):
            if not re.match(r"(CLAUDE|ANTHROPIC|CMUX|IMPECCABLE|OPENAI|CODEX)", k)}
     env["DISABLE_AUTOUPDATER"] = "1"
     env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
-    env["TERMORCH_BASH_CLAUDE"] = claude_bin
+    env["ORCHARNESS_BASH_CLAUDE"] = claude_bin
     if cache_ttl:
-        env["CLAUDE_CODE_PROMPT_CACHE_TTL"] = cache_ttl  # native arm; termorch-bash gets --cache-ttl instead
+        env["CLAUDE_CODE_PROMPT_CACHE_TTL"] = cache_ttl  # native arm; orcharness-bash gets --cache-ttl instead
     if effort:
         env["CLAUDE_CODE_EFFORT_LEVEL"] = effort  # same effort for both arms (claude reads it)
     env["PATH"] = os.path.dirname(claude_bin) + ":" + env.get("PATH", "/usr/bin:/bin")
@@ -165,10 +165,10 @@ def play_native(cmd, turns, actions, cwd, env, timeout, stream_path, stderr_path
 
 
 def play_lean(cmd, turns, actions, cwd, env, timeout, rd, stop_file):
-    """The two-turn cases on termorch-bash (PRD 05, 03/12/2026): `cmd(extra)` builds a `termorch-bash run`.
+    """The two-turn cases on orcharness-bash (PRD 05, 03/12/2026): `cmd(extra)` builds a `orcharness-bash run`.
 
     Turn 1 runs with `--stop-file`; once the journal shows the Nth `tool_start` of `stopAfterActions`, the runner
-    creates the file and termorch-bash kills that command, interrupts the turn and journals a `stop` line. A stop
+    creates the file and orcharness-bash kills that command, interrupts the turn and journals a `stop` line. A stop
     created after the counted tool's own `tool` line is a late stop (the pilot's `lateStop`), not a failure. Without
     a restart, `--then` plays the next turn in the same process; with one, a new process resumes the session
     (`--session-id`, then `--resume`), with its own journal. Returns (rc, wall, timed_out, info, journals).
@@ -256,7 +256,7 @@ def parse_native(path, cache_ttl=None):
             results.append(e)
     if res:
         # Usage is the turn's; total_cost_usd the session's running total, which a resumed session carries on
-        # (termorch-kernel's engine-claude counts each turn's share the same way).
+        # (orcharness-kernel's engine-claude counts each turn's share the same way).
         S = lambda k: sum((r.get("usage") or {}).get(k) or 0 for r in results)
         cost, before = 0.0, None
         for r in results:
@@ -290,13 +290,13 @@ def usage_record(message_id, model, usage):
 
 
 def parse_lean(stdout_path, journal_paths):
-    """One summary line per termorch-bash process on stdout (summed); the journals in order. A result's
+    """One summary line per orcharness-bash process on stdout (summed); the journals in order. A result's
     total_cost_usd is Claude Code's running total of the session, which a resumed session carries on."""
     m = {}
     try:
         sums = pricing.read_jsonl(Path(stdout_path))
         if not sums:
-            raise ValueError("termorch-bash summary missing")
+            raise ValueError("orcharness-bash summary missing")
         S = lambda k: sum(x.get(k) or 0 for x in sums)
         # Tokens come from Claude Code's modelUsage, a running total of the session that a resumed process
         # carries on (like total_cost_usd below): each process counts for what it adds to the one before.
@@ -487,7 +487,7 @@ def run_campaign(a, out, scratch):
                 rc, wall, to = run_proc(cmd, work, api_env, t_timeout, so, se)
                 m = parse_lean(so, journal)
                 if not os.path.isfile(journal):
-                    m["invalid"] = "journal termorch-bash absent"
+                    m["invalid"] = "journal orcharness-bash absent"
             elif arm in LEAN_OAUTH and len(turns) > 1:
                 def lean_cmd(text, journal, extra):
                     c = [a.lean, "run", "--task", text, "--workdir", work, "--model", a.model, "--max-turns", str(t_turns),
@@ -507,7 +507,7 @@ def run_campaign(a, out, scratch):
                        "--journal", journal, "--sandbox", "bwrap"] + arms[arm]
                 if a.cache_ttl:
                     cmd += ["--cache-ttl", a.cache_ttl]
-                if a.effort:  # termorch-bash gives claude an allowlisted env: the variable never reaches it
+                if a.effort:  # orcharness-bash gives claude an allowlisted env: the variable never reaches it
                     cmd += ["--effort", a.effort]
                 rc, wall, to = run_proc(cmd, work, env, t_timeout, so, se)
                 m = parse_lean(so, journal)
@@ -830,7 +830,7 @@ if __name__ == "__main__":
     ap.add_argument("--timeout", type=int, default=900)
     ap.add_argument("--max-turns", type=int, default=40)
     ap.add_argument("--max-cost", type=float, default=25.0)
-    ap.add_argument("--lean", type=os.path.abspath, default=os.path.join(os.path.dirname(REPO), "target", "release", "termorch-bash"))
+    ap.add_argument("--lean", type=os.path.abspath, default=os.path.join(os.path.dirname(REPO), "target", "release", "orcharness-bash"))
     ap.add_argument("--claude", type=os.path.abspath, default=os.path.expanduser("~/.local/bin/claude"))
     ap.add_argument("--status-log")
     ap.add_argument("--effort", help="low|medium|high|...: CLAUDE_CODE_EFFORT_LEVEL for both arms")

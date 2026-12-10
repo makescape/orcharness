@@ -1,4 +1,4 @@
-//! Images shown to the model (DEV-ESC-34): `termorch.show`, the figures a cell
+//! Images shown to the model (DEV-ESC-34): `orcharness.show`, the figures a cell
 //! leaves open, the images of an MCP result. What is accepted is decided from
 //! the bytes alone, never from what the kernel claims: format, size, and a
 //! structure complete enough for a provider to read. An image the provider
@@ -6,10 +6,10 @@
 //!
 //! The bytes reach the engine with the result of `run_code`, and the journal
 //! keeps only their sha256 ([`ToolImage`] serializes without them).
+pub use orcharness_kernel_frames::{MAX_IMAGE_BYTES, MAX_IMAGE_EDGE};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-pub use termorch_kernel_frames::{MAX_IMAGE_BYTES, MAX_IMAGE_EDGE};
 
 /// Images attached to the result of one cell.
 pub const MAX_IMAGES_PER_CELL: usize = 4;
@@ -539,7 +539,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_screenshot_the_user_joins_passes_up_to_3000_px_where_a_cell_s_stops_at_1568() {
-        // A 2880x1800 screenshot of a high-density screen, as pasted in termorcli.
+        // A 2880x1800 screenshot of a high-density screen, as pasted in orcli.
         let retina = ToolImage::joined(png_of(2880, 1800), "capture.png").unwrap();
         assert_eq!((retina.width, retina.height), (2880, 1800));
         assert!(ToolImage::check(png_of(2880, 1800), "figure 1").is_err());

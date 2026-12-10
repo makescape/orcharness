@@ -32,7 +32,7 @@ pub struct KernelSupervisor {
 pub struct KernelStart {
     pub pid: u32,
     pub python: String,
-    /// The interpreter as called: termorch's environment (the task's own over it in
+    /// The interpreter as called: orcharness's environment (the task's own over it in
     /// full access), the machine's Python, or the user's.
     pub executable: String,
     /// True when an earlier kernel died: variables from previous cells are gone.

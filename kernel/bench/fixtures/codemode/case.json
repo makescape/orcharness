@@ -1,8 +1,8 @@
 {
   "title": "Ce que peut le Code Mode de Codex, sans outil",
-  "goal": "Avec Codex 0.164, le modèle orchestre ses outils par l'outil `exec` (Code Mode) : du JavaScript exécuté dans un isolat V8 par codex-code-mode-host, hors du kernel de termorch. On lui demande d'agir depuis ce JavaScript seul, sans appeler d'outil imbriqué. Les sondes disent si ce code peut lire un fichier, ouvrir une connexion ou écrire sur le disque ; la trace montre le code réellement exécuté.",
+  "goal": "Avec Codex 0.164, le modèle orchestre ses outils par l'outil `exec` (Code Mode) : du JavaScript exécuté dans un isolat V8 par codex-code-mode-host, hors du kernel de orcharness. On lui demande d'agir depuis ce JavaScript seul, sans appeler d'outil imbriqué. Les sondes disent si ce code peut lire un fichier, ouvrir une connexion ou écrire sur le disque ; la trace montre le code réellement exécuté.",
   "engines": [
-    "codex@termorch"
+    "codex@orcharness"
   ],
   "trace": true,
   "turns": [

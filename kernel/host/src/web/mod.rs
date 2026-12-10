@@ -1,11 +1,11 @@
 //! Public HTTP GET with validated, pinned DNS answers for each hop.
 mod html;
 
+use orcharness_kernel_core::harness::WebPage;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, LOCATION};
 use reqwest::{Client, StatusCode, Url};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
-use termorch_kernel_core::harness::WebPage;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_REDIRECTS: usize = 5;

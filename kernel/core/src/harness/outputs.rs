@@ -3,11 +3,11 @@
 mod store;
 
 use crate::secret_values::SecretValues;
+use orcharness_kernel_frames::Stream;
+use orcharness_kernel_python::Outcome;
 use serde_json::{json, Value};
 #[cfg(not(unix))]
 use std::path::Path;
-use termorch_kernel_frames::Stream;
-use termorch_kernel_python::Outcome;
 
 #[cfg(unix)]
 pub(super) use store::OutputStore;
@@ -77,7 +77,7 @@ impl Capture {
                     || text.strip_suffix(TRUNCATION_MARKER).is_some_and(|capped| {
                         crate::secret_values::stream::ready_end(known, capped) < capped.len()
                     })
-            }) || !termorch_kernel_store::redact::ranges(text).is_empty()
+            }) || !orcharness_kernel_store::redact::ranges(text).is_empty()
         };
         if withheld || holds_secret(&self.combined) || self.streams.iter().any(|s| holds_secret(s))
         {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Aggregates termorch-bash, claude -p and termorch-kernel sdk-only (2 repetitions) for the t10-t23 batch."""
+"""Aggregates orcharness-bash, claude -p and orcharness-kernel sdk-only (2 repetitions) for the t10-t23 batch."""
 import json, collections, os, sys, glob, subprocess
 
 MAP = {
@@ -15,7 +15,7 @@ TASKS = [
     "t20-tc-linkaudit", "t21-big-refactor", "t22-big-debug", "t23-big-spec",
 ]
 ARMS = ["lean", "native", "sdk"]
-LABEL = {"lean": "termorch-bash", "native": "claude -p", "sdk": "termorch-kernel sdk-only"}
+LABEL = {"lean": "orcharness-bash", "native": "claude -p", "sdk": "orcharness-kernel sdk-only"}
 
 
 def load_local(dirs):
@@ -85,16 +85,16 @@ def main():
     attempts = {**loc, **sdk}
     rows = {key: [x for x in xs if not x.get("invalid")] for key, xs in attempts.items()}
     lines = [
-        "# Comparison t10 to t23: termorch-bash, claude -p, termorch-kernel sdk-only",
+        "# Comparison t10 to t23: orcharness-bash, claude -p, orcharness-kernel sdk-only",
         "",
         "Model `claude-opus-5-5`, effort `medium`, cache TTL `5m`, 2 repetitions, alternating arm order.",
-        "termorch-bash = binary `.work/termorch-bash-after-3252880` (main after PRD 06). `claude -p` = native tools, same TTL/effort.",
-        "termorch-kernel sdk-only = copy `.work/tc-copy`, Agent SDK bridge, harness `lh-cases.ts`. t20 is not in this arm (verifier on the final text).",
+        "orcharness-bash = binary `.work/orcharness-bash-after-3252880` (main after PRD 06). `claude -p` = native tools, same TTL/effort.",
+        "orcharness-kernel sdk-only = copy `.work/tc-copy`, Agent SDK bridge, harness `lh-cases.ts`. t20 is not in this arm (verifier on the final text).",
         "",
         "Figures: mean of the 2 repetitions. `t` = turns (lean/native) or actions (sdk-only). `out` / `cw` / `cr` = output tokens, cache written, cache read.",
         "For sdk-only, `out` = total tokens minus input, `cw` = input minus cache read (approximation: their journal does not break down like ours).",
         "",
-        "| task | termorch-bash | claude -p | termorch-kernel sdk-only |",
+        "| task | orcharness-bash | claude -p | orcharness-kernel sdk-only |",
         "|---|---|---|---|",
     ]
     for t in TASKS:

@@ -1,9 +1,9 @@
-//! Why Claude refused a turn ([`termorch_kernel_core::refusal`]), from what the turn showed:
+//! Why Claude refused a turn ([`orcharness_kernel_core::refusal`]), from what the turn showed:
 //! the `rate_limit_event` it saw `rejected` (the surest sign of a used-up window, with its
 //! reset time), the `error` of an assistant message, the result's `api_error_status`, and
 //! last the result's text, whose wording Claude Code changes between versions.
+use orcharness_kernel_core::refusal::{classify_text, Refusal};
 use serde_json::Value;
-use termorch_kernel_core::refusal::{classify_text, Refusal};
 
 /// What a failed result tells, with what the turn saw before it.
 pub(super) struct Failed<'a> {

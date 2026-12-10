@@ -1,4 +1,4 @@
-//! Project trust (DEV-ESC-62): the user decides once per project whether termorch may load
+//! Project trust (DEV-ESC-62): the user decides once per project whether orcharness may load
 //! what it declares, skills, MCP servers and agents, before the agent sees any of it. The rules
 //! (`AGENTS.md`) are no part of it: they are read anyway, as the user's text.
 //!
@@ -19,12 +19,12 @@ pub use store::TrustRecord;
 use super::{placement, shown, Harness, HarnessError, Task};
 use crate::permissions::{Card, Decision, RequestKind};
 use crate::secret_values::SecretValues;
+use orcharness_kernel_git::{self as git, Worktree};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
-use termorch_kernel_git::{self as git, Worktree};
 
 static TRUST_WRITES: Mutex<()> = Mutex::new(());
 
@@ -106,24 +106,24 @@ impl ProjectTrust {
 /// else the folder it works in.
 pub fn project_of(worktree: &Worktree) -> Result<PathBuf, HarnessError> {
     if worktree.repo == worktree.path {
-        return Ok(termorch_kernel_platform::canonicalize(&worktree.path)?);
+        return Ok(orcharness_kernel_platform::canonicalize(&worktree.path)?);
     }
     match repository_of(&worktree.common_dir()?) {
         Some(repo) => Ok(repo),
-        None => Ok(termorch_kernel_platform::canonicalize(&worktree.repo)?),
+        None => Ok(orcharness_kernel_platform::canonicalize(&worktree.repo)?),
     }
 }
 
 /// The checkout that holds `common`, a `.git` folder; `None` for a bare repository.
 fn repository_of(common: &Path) -> Option<PathBuf> {
     let repo = common.parent().filter(|_| common.ends_with(".git"))?;
-    termorch_kernel_platform::canonicalize(repo).ok()
+    orcharness_kernel_platform::canonicalize(repo).ok()
 }
 
 impl Harness {
     /// The project a session on `folder` would belong to, decided as its placement is.
     pub fn project_of_folder(&self, folder: &Path) -> Result<PathBuf, HarnessError> {
-        let folder = termorch_kernel_platform::canonicalize(folder)?;
+        let folder = orcharness_kernel_platform::canonicalize(folder)?;
         match placement::placement(&self.config.data_dir, &folder).map_err(HarnessError::Trust)? {
             placement::Placement::Worktree => {
                 Ok(repository_of(&git::common_dir(&folder)?).unwrap_or(folder))
@@ -201,7 +201,7 @@ impl Harness {
         }
     }
 
-    /// What termorch may load for `task` (DEV-ESC-63 skills, DEV-ESC-64 MCP servers): the
+    /// What orcharness may load for `task` (DEV-ESC-63 skills, DEV-ESC-64 MCP servers): the
     /// project's declarations as they are now, if the user trusted every one of them
     /// as it is; none otherwise, nor in a session told « not now ». A loader reads its
     /// files again beneath the task's folder and checks the digest before using them.
@@ -455,7 +455,7 @@ fn shown_payload(mut payload: Value, values: Option<&SecretValues>) -> Value {
 /// The folder `folder` relative to its project, as a session there reads it.
 fn session_dir(project: &Path, folder: &Path) -> String {
     let folder =
-        termorch_kernel_platform::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+        orcharness_kernel_platform::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
     super::rules::relative_dir(project, &folder)
 }
 

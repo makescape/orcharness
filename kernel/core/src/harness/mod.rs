@@ -26,15 +26,15 @@
 //! - [`declared_agents`]: agents declared once (`agents/*.md`), run by `delegate(agent=…)`
 //! - [`workers`]: `spawn_task`, `wait`, `result`: workers that write, each a task of its own
 //! - [`plan`]: `plan_tasks`: a graph of workers, journaled, started as their dependencies end
-//! - [`host`]: host calls made by a running cell (`termorch.*` in Python)
+//! - [`host`]: host calls made by a running cell (`orcharness.*` in Python)
 //! - [`images`]: images a cell shows the model, kept by their sha256 and bounded
-//! - [`search`]: `termorch.grep`, the worktree search (flags `search.*`)
+//! - [`search`]: `orcharness.grep`, the worktree search (flags `search.*`)
 //! - [`fs`]: reads, writes and listings beneath the worktree that never follow a link
-//! - [`rules`]: the project rules (`AGENTS.md`), read by termorch for every engine
+//! - [`rules`]: the project rules (`AGENTS.md`), read by orcharness for every engine
 //! - [`trust`]: the user's trust in what a project declares, skills and MCP servers
 //! - [`skills`]: skills (`SKILL.md`) of the user and of a trusted project, for every engine
 //! - [`mcp_servers`]: MCP servers declared by the user and by a trusted project
-//! - [`python`]: which Python runs a kernel, and termorch's own environment (DEV-ESC-83)
+//! - [`python`]: which Python runs a kernel, and orcharness's own environment (DEV-ESC-83)
 mod agent_interrupt;
 mod agents;
 mod apply;
@@ -164,13 +164,13 @@ pub use workers::{WorkerRecord, WorkerSource, WorkerStart, WorkerState};
 pub use workers::{WorkerStatus, WorkerStep};
 
 use crate::permissions::Approver;
+use orcharness_kernel_sandbox as sandbox;
+use orcharness_kernel_store::journal::{Event, Journal};
+use orcharness_kernel_store::transcript::{self, Transcripts};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard};
-use termorch_kernel_sandbox as sandbox;
-use termorch_kernel_store::journal::{Event, Journal};
-use termorch_kernel_store::transcript::{self, Transcripts};
 
 pub struct Harness {
     config: HarnessConfig,
@@ -204,7 +204,7 @@ impl Harness {
         sink: Arc<dyn EventSink>,
     ) -> Result<Self, HarnessError> {
         std::fs::create_dir_all(&config.data_dir)?;
-        termorch_kernel_platform::restrict_dir(&config.data_dir)?;
+        orcharness_kernel_platform::restrict_dir(&config.data_dir)?;
         // Checked here whoever built the config: a too wide directory never reaches a kernel.
         config.toolchains = config
             .toolchains
@@ -277,7 +277,7 @@ impl Harness {
     ) -> Result<Event, HarnessError> {
         // Images leave first, as the journal does it: the base64 of one may look like a
         // known token format, and redacting it would keep it from being seen as an image.
-        termorch_kernel_store::redact::strip_images(&mut payload);
+        orcharness_kernel_store::redact::strip_images(&mut payload);
         // The redaction with the masking, in one pass over the payload as it is: the
         // journal redacts again what it writes, and finds nothing left.
         if let Some(values) = self.secret_values(task_id) {

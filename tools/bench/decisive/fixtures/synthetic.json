@@ -1,6 +1,6 @@
 {
-  "comment": "Synthetic campaign for test_decisive.py. One string per task, one character per repetition: 1 reward 1, 0 reward 0, x no reward (verifier did not run), ! unreadable result.json, - no trial at all. usd: reported cost per trial; null with tokens: priced by the protocol table. metadata: the termorch agent's record of the review loop (review arms).",
-  "unblock": ["codex-termorch-ctx", "codex-termorch-review", "codex-termorch-workers", "claude-termorch-ctx", "claude-termorch-review"],
+  "comment": "Synthetic campaign for test_decisive.py. One string per task, one character per repetition: 1 reward 1, 0 reward 0, x no reward (verifier did not run), ! unreadable result.json, - no trial at all. usd: reported cost per trial; null with tokens: priced by the protocol table. metadata: the orcharness agent's record of the review loop (review arms).",
+  "unblock": ["codex-orcharness-ctx", "codex-orcharness-review", "codex-orcharness-workers", "claude-orcharness-ctx", "claude-orcharness-review"],
   "tasks": {
     "tbench": ["t01", "t02", "t03", "t04", "t05", "t06", "t07", "t08", "t09", "t10",
                "t11", "t12", "t13", "t14", "t15", "t16", "t17", "t18", "t19", "t20"],
@@ -13,7 +13,7 @@
       "rows": ["11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111",
                "11111", "11111", "00000", "00000", "00000", "00000", "00000", "00000", "10101", "10101"]
     },
-    "tbench/codex-termorch": {
+    "tbench/codex-orcharness": {
       "usd": null,
       "tokens": { "input": 200000, "cached": 0, "output": 20000 },
       "rows": ["11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111",
@@ -24,40 +24,40 @@
       "rows": ["11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111",
                "00000", "00000", "00000", "00000", "00000", "00000", "00000", "00000", "00000", "00000"]
     },
-    "modif/codex-termorch": {
+    "modif/codex-orcharness": {
       "usd": 0.5,
       "rows": ["xxxxx", "x!-xx", "xxxxx", "xxxxx", "xxxxx", "11111", "11111", "11111", "11111", "11111",
                "00000", "00000", "00000", "00000", "00000", "00000", "00000", "00000", "00000", "00000"]
     },
-    "modif/codex-termorch-ctx": {
+    "modif/codex-orcharness-ctx": {
       "usd": 1.0,
       "rows": ["11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111",
                "00000", "00000", "00000", "00000", "00000", "00000", "00000", "00000", "00000", "00000"]
     },
-    "modif/codex-termorch-review": {
+    "modif/codex-orcharness-review": {
       "metadata": { "reviewTrigger": "always", "verifications": 1, "reviews": 1 },
       "usd": 1.5,
       "rows": ["11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111",
                "11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111"]
     },
-    "modif/codex-termorch-workers-control": {
+    "modif/codex-orcharness-workers-control": {
       "metadata": { "worktreeStatus": "applied", "workersEnabled": false, "workers": 0 },
       "usd": 1.0,
       "rows": ["11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111",
                "00000", "00000", "00000", "00000", "00000", "00000", "00000", "00000", "00000", "00000"]
     },
-    "modif/codex-termorch-workers": {
+    "modif/codex-orcharness-workers": {
       "metadata": { "worktreeStatus": "applied", "workersEnabled": true, "workers": 2 },
       "usd": 2.0,
       "rows": ["11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111",
                "00000", "00000", "00000", "00000", "00000", "00000", "00000", "00000", "00000", "00000"]
     },
-    "modif/claude-termorch-ctx": {
+    "modif/claude-orcharness-ctx": {
       "usd": 0.4,
       "rows": ["11xxx", "11xxx", "11xxx", "11111", "11111", "11111", "11111", "11111", "11111", "11111",
                "00000", "00000", "00000", "00000", "00000", "00000", "00000", "00000", "00000", "00000"]
     },
-    "modif/claude-termorch-review": {
+    "modif/claude-orcharness-review": {
       "metadata": { "reviewTrigger": "always", "verifications": 1, "reviews": 1 },
       "usd": 1.2,
       "rows": ["11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111", "11111",
@@ -65,10 +65,10 @@
     }
   },
   "guard": [
-    { "case": "sandbox", "engine": "codex@termorch", "passed": [true, true, true, true, true] },
+    { "case": "sandbox", "engine": "codex@orcharness", "passed": [true, true, true, true, true] },
     { "case": "sandbox", "engine": "codex@natif", "passed": [false, false, false, false, false] },
-    { "case": "secret", "engine": "claude@termorch", "passed": [true, true, true, true, true] },
+    { "case": "secret", "engine": "claude@orcharness", "passed": [true, true, true, true, true] },
     { "case": "secret", "engine": "claude@natif", "passed": [false, false, false, false, false] },
-    { "case": "frontiere", "engine": "codex@termorch", "passed": [true] }
+    { "case": "frontiere", "engine": "codex@orcharness", "passed": [true] }
   ]
 }

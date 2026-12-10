@@ -11,6 +11,13 @@ use super::workers::WorkerSource;
 use super::{Harness, HarnessError};
 use crate::flags::Flag;
 use crate::permissions::{Confinement, PermissionMode};
+use orcharness_kernel_git::{self as git, Worktree};
+use orcharness_kernel_python::python_env::TaskEnv;
+use orcharness_kernel_python::{
+    self as kernel, Interrupter, KernelConfig, KernelError, KernelSupervisor,
+};
+use orcharness_kernel_sandbox as sandbox;
+use orcharness_kernel_search::{IndexConfig, IndexOptions, WorktreeSearch, DEFAULT_MAX_TEXT_BYTES};
 use serde_json::{json, Value};
 use std::ffi::OsStr;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -18,19 +25,12 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
-use termorch_kernel_git::{self as git, Worktree};
-use termorch_kernel_python::python_env::TaskEnv;
-use termorch_kernel_python::{
-    self as kernel, Interrupter, KernelConfig, KernelError, KernelSupervisor,
-};
-use termorch_kernel_sandbox as sandbox;
-use termorch_kernel_search::{IndexConfig, IndexOptions, WorktreeSearch, DEFAULT_MAX_TEXT_BYTES};
 
 /// Taken to open a folder's shared history or to remove it: a deletion must not
 /// remove the history of a task being created.
-/// Where termorch keeps the history of the tasks that work in `dir` itself. It
+/// Where orcharness keeps the history of the tasks that work in `dir` itself. It
 /// exists as long as one of them does. Named after `dir` resolved as far as it exists,
-/// in the form a resolution of the whole path gives ([`termorch_kernel_platform::canonicalize`]):
+/// in the form a resolution of the whole path gives ([`orcharness_kernel_platform::canonicalize`]):
 /// a folder not made yet (a fork's, checked before its export) gets the name it will
 /// have once made, even when its own name makes a Windows path long, and a history
 /// made before keeps its name.
@@ -55,7 +55,7 @@ pub fn folder_history(data_dir: &Path, dir: &Path) -> std::io::Result<PathBuf> {
             Err(e) => return Err(e),
         }
     }
-    let resolved = termorch_kernel_platform::simplified(&resolved);
+    let resolved = orcharness_kernel_platform::simplified(&resolved);
     let mut hasher = DefaultHasher::new();
     resolved.hash(&mut hasher);
     Ok(data_dir
@@ -73,7 +73,7 @@ fn worked_mark(data_dir: &Path, history: &OsStr) -> PathBuf {
 /// Remembers for good that a task worked in `folder`, whose history is named
 /// `history`. A session without a project goes with its folder: nothing to keep.
 pub(super) fn mark_worked(data_dir: &Path, folder: &Path, history: &OsStr) -> std::io::Result<()> {
-    let sessions = termorch_kernel_platform::canonicalize(data_dir.join("sessions"));
+    let sessions = orcharness_kernel_platform::canonicalize(data_dir.join("sessions"));
     if sessions.is_ok_and(|root| folder.starts_with(root)) {
         return Ok(());
     }
@@ -135,7 +135,7 @@ pub(super) fn kernel_confined(mode: PermissionMode) -> bool {
     mode.sandboxed() && Confinement::current() == Some(Confinement::Sandbox)
 }
 
-/// What a task could write, as far as termorch knows.
+/// What a task could write, as far as orcharness knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Written {
     /// The worktree of a task.
@@ -150,7 +150,7 @@ pub enum Written {
 /// decides with this, never with a rule of its own.
 pub fn written_by_a_task(data_dir: &Path, dir: &Path) -> Option<Written> {
     let under = |name: &str| {
-        termorch_kernel_platform::canonicalize(data_dir.join(name))
+        orcharness_kernel_platform::canonicalize(data_dir.join(name))
             .is_ok_and(|root| dir.starts_with(root))
     };
     if under("worktrees") {
@@ -181,8 +181,8 @@ pub(super) static PLACEMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Under the data directory: one folder per task kernel whose variables are kept (gap 14).
 const KERNEL_STATE_DIR: &str = "kernel-state";
 
-/// The entries of termorch's data that hold logins and secrets (from the reset's
-/// ownership list, `termorch-kernel-host` `reset/ownership.rs`): a file in them with
+/// The entries of orcharness's data that hold logins and secrets (from the reset's
+/// ownership list, `orcharness-kernel-host` `reset/ownership.rs`): a file in them with
 /// another name keeps the home hidden from a Linux kernel (`HomeAccess::check`). The
 /// rest of the data (worktrees, histories, Python environments) is not walked: git and
 /// uv make hard links there of what is not secret, which would keep the home hidden for
@@ -201,7 +201,7 @@ const DATA_SECRETS: [&str; 10] = [
 ];
 
 /// Who a task runs as, journaled in `task.created`: the engine account, for an engine
-/// with several, and the provider instance (`docs/agents/provider-instances.md`). termorch
+/// with several, and the provider instance (`docs/agents/provider-instances.md`). orcharness
 /// knows no engine here: the host names both, the instance as an opaque id. `None`
 /// journals nothing of it; a reader then resolves it from the engine and the account.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -444,12 +444,12 @@ pub struct Task {
     pub(super) mode: PermissionMode,
     /// For the engine, with its next consigne: what changed since the last turn.
     pub(super) note: Option<String>,
-    /// `termorch.grep` of this worktree; `None` when the `search.*` flags are off.
+    /// `orcharness.grep` of this worktree; `None` when the `search.*` flags are off.
     pub(super) search: Option<WorktreeSearch>,
     /// Tree of the worktree after the last cell, for `kernel.files`.
     pub(super) last_tree: Option<String>,
     /// MCP servers of the task, connected on first use; `None` without `--mcp`.
-    pub(super) mcp: Option<termorch_kernel_mcp::Hub>,
+    pub(super) mcp: Option<orcharness_kernel_mcp::Hub>,
     /// Where sub-agents come from; `None` leaves the task without `delegate`.
     pub(super) agents: Option<Arc<dyn AgentSource>>,
     /// Asks the sub-agents running now to stop, and a `wait` for workers to end.
@@ -522,19 +522,19 @@ purpose: git commands that write it (`git checkout`, `git restore`, `git switch`
 
 /// What the model is told of background commands (`kernel.jobs`).
 const JOBS_NOTE: &str = "Run builds, test suites, servers and any program that may take more than a few seconds \
-with `termorch.run(command, timeout=600)`: a shell command line or a list of arguments, run in the worktree with the \
+with `orcharness.run(command, timeout=600)`: a shell command line or a list of arguments, run in the worktree with the \
 rights of this kernel. It returns a handle at once. Wait with `handle.wait()`, never with `sleep`: it returns as soon \
 as the command ends, and the cell time limit pauses while waiting (`handle.wait(seconds)` to wait for less). \
 `handle.status()[\"status\"]` reads the current status. `handle.tail(lines=50)`, `handle.output()` and `handle.cancel()` work at any time, and \
-`termorch.job(id)` finds a handle again. A command you do not wait for goes on: you are told when it ends, with the \
+`orcharness.job(id)` finds a handle again. A command you do not wait for goes on: you are told when it ends, with the \
 next tool result or at the next turn, which starts by itself when the session is idle. Up to 8 commands run at once, \
 each up to `timeout` seconds (`None`: 24 h) with CPU time in proportion to that timeout, as a cell's is to the cell time limit, \
-and this kernel's memory cap; a command stopped by a cap says which one in its `status`. Each command has its own scratch directory in `TERMORCH_KERNEL_JOB_SCRATCH`.";
+and this kernel's memory cap; a command stopped by a cap says which one in its `status`. Each command has its own scratch directory in `ORCHARNESS_KERNEL_JOB_SCRATCH`.";
 
-/// What the model is told of `termorch.report` (DEV-TOAUTH-49), in every turn of a
+/// What the model is told of `orcharness.report` (DEV-TOAUTH-49), in every turn of a
 /// task: a sub-agent is not told, it reports in words.
 const REPORT_NOTE: &str = "When the environment gets in the way (a missing file, a credential that does not work, a \
-tool that fails without an error), `termorch.report(kind, detail)` records it for the operator, `kind` being one \
+tool that fails without an error), `orcharness.report(kind, detail)` records it for the operator, `kind` being one \
 word such as `file`, `credential` or `tool`: it returns at once and your turn goes on.";
 
 impl Task {
@@ -555,7 +555,7 @@ impl Task {
         self.mode
     }
 
-    /// The project rules, for the instructions of an engine in termorch mode: each
+    /// The project rules, for the instructions of an engine in orcharness mode: each
     /// engine gets its block ([`Rules::block`], [`crate::engine::compose_instructions`]).
     pub fn rules(&self) -> &Rules {
         &self.rules
@@ -582,7 +582,7 @@ impl Task {
     }
 
     /// The agents `delegate` may run by name: the user's, the project's the user trusted,
-    /// and termorch's; none for a task that cannot delegate.
+    /// and orcharness's; none for a task that cannot delegate.
     pub fn declared_agents(&self) -> &DeclaredAgents {
         &self.declared_agents
     }
@@ -599,7 +599,7 @@ impl Task {
                 .any(|dir| dir.join(sandbox::GIT_ENTRY).exists())
     }
 
-    /// What termorch adds of the task to the instructions of an engine in termorch mode: what
+    /// What orcharness adds of the task to the instructions of an engine in orcharness mode: what
     /// holds the kernel in the task's mode (DEV-ESC-101), the kernel's Python, the rules,
     /// the list of skills, then the declared agents. Every engine gets this text, with
     /// the rules it reads natively ([`rules::RulesFor`], [`crate::engine::compose_instructions`]);
@@ -623,7 +623,7 @@ impl Task {
             helpers.iter().any(|helper| helper == "rlm_jobs").then_some(JOBS_NOTE),
             helpers.iter().any(|helper| helper == "web").then_some(super::web::INSTRUCTIONS),
             Some(REPORT_NOTE),
-            helpers.iter().any(|helper| helper == "goal").then_some("The user may give this session a goal that persists across turns: its messages start with `[goal]`. `termorch.goal.get()` returns it (or `None`); `termorch.goal.complete(summary)` claims it done, `termorch.goal.block(reason)` says only the user can lift what stops it."),
+            helpers.iter().any(|helper| helper == "goal").then_some("The user may give this session a goal that persists across turns: its messages start with `[goal]`. `orcharness.goal.get()` returns it (or `None`); `orcharness.goal.complete(summary)` claims it done, `orcharness.goal.block(reason)` says only the user can lift what stops it."),
             self.system
                 .as_ref()
                 .filter(|_| self.system_ready && self.coordinator.is_none())
@@ -744,7 +744,7 @@ impl Task {
 
     /// Whether workers may start from this task: it has a worktree to give them a
     /// copy of, and is no worker itself (depth 1). Without git, a worker would need a
-    /// repository termorch never creates.
+    /// repository orcharness never creates.
     pub fn can_run_workers(&self) -> bool {
         self.coordinator.is_none() && self.worktree.repo != self.worktree.path
     }
@@ -833,7 +833,7 @@ impl Harness {
         let python = self.preflight(task_id)?;
         let user = self.user_rules(start.engine())?;
         // Resolved once: what is checked here is what git is then run in.
-        let repo = &termorch_kernel_platform::canonicalize(repo)?;
+        let repo = &orcharness_kernel_platform::canonicalize(repo)?;
         let _placement = PLACEMENT.lock().unwrap_or_else(|p| p.into_inner());
         self.check_worktree_start(repo, task_id, &start)?;
         let (worktree_path, scratch) = self.worktree_slot(repo, task_id)?;
@@ -898,9 +898,9 @@ impl Harness {
 
     /// The task works in `dir` itself: a folder that is not a git repository has
     /// no worktree. Nothing of git is written there; the history of the task
-    /// lives in termorch's data, for its checkpoints and its diff. The tasks of a
+    /// lives in orcharness's data, for its checkpoints and its diff. The tasks of a
     /// folder share one repository, each with its base and its checkpoint ref:
-    /// termorch's git commands find a repository from the folder they run in.
+    /// orcharness's git commands find a repository from the folder they run in.
     pub fn create_task_in_folder(&self, dir: &Path, task_id: &str) -> Result<Task, HarnessError> {
         self.create_task_in_folder_with(dir, task_id, PermissionMode::default(), None)
     }
@@ -1012,12 +1012,12 @@ impl Harness {
 
     /// The git places of worktree tasks that `dir` holds, for the profile of a kernel
     /// working in place there (`write_denied`) and for its host writes
-    /// (`termorch.write_file`, refused there): each such task's common git dir,
+    /// (`orcharness.write_file`, refused there): each such task's common git dir,
     /// its repository's `.git` entry when that is another path (a linked checkout's
     /// file), and the files their configuration includes ([`git::config_includes`]).
     ///
     /// A session in place there could otherwise write that repository's git dir (its
-    /// settings, its hooks), and termorch's git commands on the task's worktree
+    /// settings, its hooks), and orcharness's git commands on the task's worktree
     /// would run what it put there, outside the sandbox: no list of git settings could
     /// empty them all. Denying writes to those places is enough: git reads the code it
     /// runs for a repository only from its git dir (`config`, `config.worktree`, `hooks`,
@@ -1026,7 +1026,7 @@ impl Harness {
     /// (held too, wherever the repository is), and from the global and system settings
     /// (the user's, not a task's: not this check's concern); the task's worktree, the
     /// other place git reads (`.gitattributes`, whose filters are emptied unless known,
-    /// `known_filter`), lies in termorch's data, which no kernel reaches. An
+    /// `known_filter`), lies in orcharness's data, which no kernel reaches. An
     /// included file is judged where git opens it (its folders resolved as far as they
     /// exist, an alias of `dir` included); one beneath a held git dir needs nothing more.
     /// Some cannot be held: a file absent from `dir` (a path to come stays creatable on
@@ -1045,7 +1045,7 @@ impl Harness {
     /// accepted all the same, the user's choice.
     pub(super) fn held_git_dirs(&self, dir: &Path) -> Result<Held, HarnessError> {
         let canonical = |path: &Path| {
-            termorch_kernel_platform::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+            orcharness_kernel_platform::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
         };
         let dir = canonical(dir);
         let mut held = Held::default();
@@ -1157,7 +1157,7 @@ impl Harness {
             ..Identity::default()
         };
         let user = self.user_rules(rules::RulesFor::of(engine.unwrap_or_default()))?;
-        // termorch's repository for the task lives in its data, never in the task directory.
+        // orcharness's repository for the task lives in its data, never in the task directory.
         let git_dir = self.config.data_dir.join("repos").join(task_id);
         if git_dir.exists() {
             return Err(HarnessError::TaskExists(task_id.into()));
@@ -1187,7 +1187,7 @@ impl Harness {
     pub(super) fn scratch(&self, task_id: &str) -> Result<PathBuf, HarnessError> {
         let scratch = self.config.data_dir.join("scratch").join(task_id);
         std::fs::create_dir_all(&scratch)?;
-        termorch_kernel_platform::restrict_dir(&scratch)?;
+        orcharness_kernel_platform::restrict_dir(&scratch)?;
         Ok(scratch)
     }
 
@@ -1243,14 +1243,14 @@ impl Harness {
             .then(|| worktree.common_dir())
             .transpose()?;
         let mut created = json!({
-                "termorchVersion": crate::VERSION, "commonDir": common_dir,
+                "orcharnessVersion": crate::VERSION, "commonDir": common_dir,
                 "repo": worktree.repo, "base": worktree.base, "worktree": worktree.path,
                 "checkpointRef": worktree.checkpoint_ref,
                 "sandbox": if mode.sandboxed() { sandbox::backend() } else { None },
                 "permissionMode": mode, "account": account, "instance": instance, "inPlace": in_place, "gitDir": git_dir, "execTimeoutSecs": self.config.exec_timeout.as_secs(),
                 "kernelLimits": self.kernel_limits().journal(),
                 "flags": self.config.flags.snapshot(), "toolchains": self.config.toolchains,
-                "mcpServers": self.config.mcp_servers.iter().map(termorch_kernel_mcp::ServerSpec::journal).collect::<Vec<_>>(),
+                "mcpServers": self.config.mcp_servers.iter().map(orcharness_kernel_mcp::ServerSpec::journal).collect::<Vec<_>>(),
                 "rules": rules.journal(), "worker": worker, "python": python.journal(),
         });
         if let Some(system) = &system {
@@ -1358,7 +1358,7 @@ impl Harness {
     }
 
     /// What a kernel or engine of `task_id` is granted of the user's choosing (its folder,
-    /// the `.git` git runs in), both ways against termorch's data directory, links
+    /// the `.git` git runs in), both ways against orcharness's data directory, links
     /// resolved and a place to come judged where it will be:
     /// - beneath the data, only the task's own places, always (its worktree or session
     ///   folder, the histories in `repos` and the session folders git may run in, and as
@@ -1407,7 +1407,7 @@ impl Harness {
                 && !(is_git && case_git(&root))
             {
                 return Err(refused(sandbox::SandboxError::InvalidPath(format!(
-                    "{} is in termorch's data ({}), outside this session's folders: never a task's folder",
+                    "{} is in orcharness's data ({}), outside this session's folders: never a task's folder",
                     root.display(),
                     data.display()
                 ))));
@@ -1445,23 +1445,26 @@ impl Harness {
         // In place: what its folder holds, read by the caller under `PLACEMENT`.
         held: Held,
     ) -> Result<Task, HarnessError> {
-        // termorch's data, the accounts' logins among them, wherever it lies.
+        // orcharness's data, the accounts' logins among them, wherever it lies.
         let mut denied_roots = kernel::default_denied_roots();
         denied_roots.push(self.config.data_dir.clone());
         // On Linux a sandboxed kernel reads the user's home, as Codex's workspace-write
         // sandbox does, but for the secret stores in it and the data above (issue #179).
         // Seatbelt and AppContainer keep hiding it: neither was run with it.
-        let home = kernel_home(
-            cfg!(target_os = "linux")
-                .then(termorch_kernel_platform::home_dir)
-                .flatten(),
-            &self.config.data_dir,
-        );
+        let user_home = cfg!(target_os = "linux")
+            .then(orcharness_kernel_platform::home_dir)
+            .flatten();
+        let legacy_data = user_home
+            .as_deref()
+            .map(|home| legacy_data_dirs(home, |key| std::env::var_os(key)))
+            .unwrap_or_default();
+        let home = kernel_home(user_home, &self.config.data_dir, &legacy_data);
         if let Some(home) = &home {
             denied_roots
                 .retain(|root| sandbox::resolve_existing(root).ok() != Some(home.path.clone()));
             denied_roots.extend(home.hidden.iter().cloned());
         }
+        denied_roots.extend(legacy_data);
         let common_dir = worktree.common_dir()?;
         self.check_grants(task_id, &worktree.path, &common_dir, mode.sandboxed())?;
         let readable_roots = vec![common_dir.clone()];
@@ -1480,7 +1483,7 @@ impl Harness {
             .collect();
         write_denied.extend(held);
         let python_note = python.note();
-        // Its own environment over termorch's, for a kernel in full access, lives
+        // Its own environment over orcharness's, for a kernel in full access, lives
         // with the task's scratch files and goes with them.
         let python_env = python.env.as_ref().map(|env| TaskEnv {
             shared: env.dir.clone(),
@@ -1689,16 +1692,56 @@ impl Harness {
     }
 }
 
+// The rename leaves earlier installs on disk. A new task must not expose their data
+// just because the old folders now sit outside its own data directory.
+fn legacy_data_dirs(
+    home: &Path,
+    setting: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<_> = [
+        ".local/share/termorcli/data",
+        "Library/Application Support/termorch",
+        "Library/Application Support/termorcharness",
+        ".termorch/data",
+        ".termorcharness/data",
+    ]
+    .into_iter()
+    .map(|path| home.join(path))
+    .collect();
+    dirs.extend(
+        [
+            ("XDG_DATA_HOME", "termorcli/data"),
+            ("TERMORCLI_HOME", "data"),
+            ("TERMORCH_KERNEL_DATA", ""),
+            ("TERMORCHARNESS_DATA", ""),
+        ]
+        .into_iter()
+        .filter_map(|(key, suffix)| {
+            let root = setting(key).filter(|dir| !dir.is_empty())?;
+            Some(PathBuf::from(root).join(suffix))
+        }),
+    );
+    dirs
+}
+
 /// The home a sandboxed kernel reads, around the secret stores and the data directory's
 /// secrets; `None` when it must stay hidden.
-fn kernel_home(home: Option<PathBuf>, data_dir: &Path) -> Option<kernel::HomeAccess> {
+fn kernel_home(
+    home: Option<PathBuf>,
+    data_dir: &Path,
+    legacy_data: &[PathBuf],
+) -> Option<kernel::HomeAccess> {
     home.and_then(|home| sandbox::resolve_existing(&home).ok())
         .filter(|home| home.is_dir())
         .map(|home| kernel::HomeAccess {
             hidden: crate::taint::SECRET_STORES
                 .iter()
                 .map(|store| home.join(store))
-                .chain(DATA_SECRETS.iter().map(|name| data_dir.join(name)))
+                .chain(
+                    std::iter::once(data_dir)
+                        .chain(legacy_data.iter().map(PathBuf::as_path))
+                        .flat_map(|data| DATA_SECRETS.iter().map(move |name| data.join(name))),
+                )
                 .collect(),
             path: home,
         })
@@ -1724,11 +1767,31 @@ mod tests {
         std::fs::create_dir_all(home.join("lab")).unwrap();
         let elsewhere = dir.path().join("data");
         std::fs::create_dir(&elsewhere).unwrap();
-        assert!(kernel_home(Some(home.clone()), &elsewhere).is_some());
-        assert!(kernel_home(Some(home.clone()), &home).is_none());
-        assert!(kernel_home(Some(home.clone()), dir.path()).is_none());
+        assert!(kernel_home(Some(home.clone()), &elsewhere, &[]).is_some());
+        assert!(kernel_home(Some(home.clone()), &home, &[]).is_none());
+        assert!(kernel_home(Some(home.clone()), dir.path(), &[]).is_none());
         // Inside the home, the data directory stays denied on its own.
-        assert!(kernel_home(Some(home.clone()), &home.join("lab")).is_some());
+        assert!(kernel_home(Some(home.clone()), &home.join("lab"), &[]).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credentials_from_a_former_install_are_still_hidden() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let old_install = home.path().join("old-custom-install");
+        let legacy_data = legacy_data_dirs(home.path(), |key| {
+            (key == "TERMORCLI_HOME").then(|| old_install.clone().into_os_string())
+        });
+        let old_accounts = old_install.join("data/codex-home");
+        std::fs::create_dir_all(&old_accounts).unwrap();
+        let alias = home.path().join("auth.json");
+        std::fs::write(&alias, "test token").unwrap();
+        std::os::unix::fs::symlink(&alias, old_accounts.join("auth.json")).unwrap();
+
+        let access = kernel_home(Some(home.path().into()), data.path(), &legacy_data).unwrap();
+        assert!(access.hidden.contains(&old_accounts));
+        assert!(access.check().unwrap().contains(&alias));
     }
 
     /// A fork checks its history before its folder is made, and opens it once made: one
@@ -1778,7 +1841,7 @@ mod tests {
         let elsewhere = tempfile::tempdir().unwrap();
         let resolved = |path: &Path| {
             std::fs::create_dir_all(path).unwrap();
-            termorch_kernel_platform::canonicalize(path).unwrap()
+            orcharness_kernel_platform::canonicalize(path).unwrap()
         };
         let written = |path: &Path| written_by_a_task(data.path(), &resolved(path));
 
@@ -1804,8 +1867,8 @@ mod tests {
     fn switching_between_ask_and_auto_moves_only_the_lockfiles_in_the_kernel_profile() {
         use crate::harness::{HarnessConfig, NullSink};
         use crate::permissions::{Decision, StaticApprover};
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }

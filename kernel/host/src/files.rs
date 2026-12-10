@@ -1,17 +1,17 @@
 //! A file of a task, for the preview beside the thread: read in the task's
 //! folder as it is now, on the machine that holds it, without following a link.
 //! The path comes from the text of a model: nothing outside that folder is read.
+use orcharness_kernel_core::harness::read_beneath;
+use orcharness_kernel_store::journal::Journal;
 use std::io::ErrorKind;
 use std::path::Path;
-use termorch_kernel_core::harness::read_beneath;
-use termorch_kernel_store::journal::Journal;
 
 /// Enough for any source file; beyond it, the preview says it is cut.
 const MAX_BYTES: u64 = 1024 * 1024;
 /// As git: a NUL near the start makes a file binary.
 const BINARY_PROBE: usize = 8000;
 
-pub use termorch_rpc::files::TaskFile;
+pub use orcharness_rpc::files::TaskFile;
 
 fn is_absolute(path: &str) -> bool {
     let bytes = path.as_bytes();

@@ -1,6 +1,6 @@
 //! Apply caller-owned review settings between turns, on the task's owning thread.
 use crate::attachments::Turn;
-use termorch_kernel_core::{Harness, Task};
+use orcharness_kernel_core::{Harness, Task};
 
 pub(super) fn configure(harness: &Harness, task: &Task, turn: &mut Turn) -> Result<(), String> {
     if (turn.review.is_some() || turn.request_review) && !task.runtime_options().verify {

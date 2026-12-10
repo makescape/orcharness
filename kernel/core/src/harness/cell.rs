@@ -9,8 +9,8 @@ use super::{Harness, HarnessError, Task};
 use crate::image::ToolImage;
 use crate::secret_values::{Hit, SecretValues};
 use crate::taint::TaintSource;
+use orcharness_kernel_python::ExecOutcome;
 use serde_json::{json, Value};
-use termorch_kernel_python::ExecOutcome;
 
 impl Harness {
     pub(super) fn run_code(
@@ -48,7 +48,7 @@ impl Harness {
             restored = start
                 .state
                 .as_ref()
-                .map(termorch_kernel_python::Restored::note);
+                .map(orcharness_kernel_python::Restored::note);
             self.record(
                 &task.id,
                 Some(turn),
@@ -199,7 +199,7 @@ impl Harness {
             self.taint(&task.id, turn, &mut task.taint, source, tool_id)?;
         }
         let wait_note = (task.rlm.jobs.launch_sequence() != jobs_before && !task.rlm.job_wait_noticed)
-            .then_some("[termorch] Use `job.wait()` to wait for a command to end, or `job.wait(timeout=5)` to wait less. Its `status` field says whether it is still running (`running`).");
+            .then_some("[orcharness] Use `job.wait()` to wait for a command to end, or `job.wait(timeout=5)` to wait less. Its `status` field says whether it is still running (`running`).");
         task.rlm.job_wait_noticed |= wait_note.is_some();
         for note in cell_images
             .note()
@@ -215,7 +215,7 @@ impl Harness {
             };
             output["stdout"] = json!(format!("{stdout}{separator}{note}"));
         }
-        if outcome.status == termorch_kernel_python::Outcome::Ok {
+        if outcome.status == orcharness_kernel_python::Outcome::Ok {
             if let (Some(messages), Some(text)) = (messages, cell_final) {
                 messages.final_message = Some(super::messages::masked_message(&text, &values));
             }
@@ -224,7 +224,7 @@ impl Harness {
     }
 
     /// Every file the cell changed in the worktree, whatever wrote it (`open()`,
-    /// a subprocess, `termorch.write_file`): the trace does not depend on the code
+    /// a subprocess, `orcharness.write_file`): the trace does not depend on the code
     /// going through the host. Nothing changed: no event. A failed snapshot is
     /// journaled as such rather than passed over, and the next cell compares
     /// against the last known tree. Returns the paths that changed.
@@ -264,7 +264,7 @@ impl Harness {
 
 /// Private index of the cell snapshots: in the scratch directory, outside the
 /// kernel's HOME, so code in the kernel cannot rewrite what it is compared to.
-pub(super) fn snapshot_worktree(task: &Task) -> Result<String, termorch_kernel_git::GitError> {
+pub(super) fn snapshot_worktree(task: &Task) -> Result<String, orcharness_kernel_git::GitError> {
     task.worktree.snapshot(&task.scratch.join("cells.index"))
 }
 

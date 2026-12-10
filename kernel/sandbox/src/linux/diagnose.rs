@@ -162,7 +162,7 @@ impl Machine {
 
     /// The launcher to name in a remedy: this executable when it could be read.
     pub(crate) fn launcher(&self) -> &str {
-        self.exe.as_deref().unwrap_or("termorch")
+        self.exe.as_deref().unwrap_or("orcharness")
     }
 
     fn release(&self) -> Option<&str> {
@@ -447,7 +447,7 @@ impl Step {
 }
 
 /// Ends a refusal that the AppArmor user namespace restriction explains on its own:
-/// a stable marker for a client (termorcli's `doctor`) that names the AppArmor remedy,
+/// a stable marker for a client (orcli's `doctor`) that names the AppArmor remedy,
 /// never inferred from the rest of the text.
 pub(crate) const APPARMOR_USERNS_MARKER: &str = "[apparmor-userns]";
 
@@ -528,7 +528,7 @@ fn apparmor_profile(machine: &Machine, launcher: &str) -> String {
         return format!(
             "{OPENING}AppArmor is not visible here (a container, or no securityfs): no \
              profile can be loaded from this machine. This remedy holds for a harness \
-             started on the host only (termorch docs/agents/linux.md)"
+             started on the host only (orcharness docs/agents/linux.md)"
         );
     }
     match &machine.apparmor_script {
@@ -548,8 +548,8 @@ fn apparmor_profile(machine: &Machine, launcher: &str) -> String {
         None => format!(
             "{OPENING}an AppArmor profile that grants `userns,` to the launcher {launcher} alone, \
              installed in a folder of root's: the one the application's installer loads \
-             (termorcli: scripts/install.sh), otherwise scripts/linux-apparmor-profile.sh of the \
-             termorch repository (--path)"
+             (orcli: scripts/install.sh), otherwise scripts/linux-apparmor-profile.sh of the \
+             orcharness repository (--path)"
         ),
     }
 }
@@ -574,14 +574,14 @@ pub(crate) fn mount_api_refusal(error: &io::Error, machine: &Machine) -> String 
 mod tests {
     use super::*;
 
-    const LAUNCHER: &str = "/opt/termorch/termorch";
+    const LAUNCHER: &str = "/opt/orcharness/orcharness";
 
     /// A machine as its files say, with the `Seccomp:` mode given.
     fn machine(release: &str, seccomp: u8) -> Machine {
         Machine {
             release: Some(format!("{release}\n")),
             status: Some(format!(
-                "Name:\ttermorch\nNoNewPrivs:\t0\nSeccomp:\t{seccomp}\nSeccomp_filters:\t{}\n",
+                "Name:\torcharness\nNoNewPrivs:\t0\nSeccomp:\t{seccomp}\nSeccomp_filters:\t{}\n",
                 u8::from(seccomp == 2)
             )),
             ..Machine::default()
@@ -694,7 +694,7 @@ mod tests {
         assert_eq!(read_small(fifo.to_str().unwrap()), None);
         assert_eq!(read_small(dir.path().to_str().unwrap()), None);
         assert_eq!(read_small("/dev/zero"), None);
-        assert_eq!(read_small("/nonexistent/termorch"), None);
+        assert_eq!(read_small("/nonexistent/orcharness"), None);
         let long = dir.path().join("long");
         std::fs::write(&long, "a".repeat(READ_LIMIT as usize + 100)).unwrap();
         assert_eq!(
@@ -982,28 +982,31 @@ mod tests {
             ))[0]
                 .clone()
         };
-        let launcher = "/usr/local/lib/l'app/bin/termorch-kerneld";
+        let launcher = "/usr/local/lib/l'app/bin/orcharness-kerneld";
         noble.apparmor_script = Some(Script::Beside(
             "/usr/local/lib/l'app/linux-apparmor-profile.sh".into(),
         ));
         assert!(
             first(&noble, launcher).ends_with(
                 "`'/usr/local/lib/l'\\''app/linux-apparmor-profile.sh' --path \
-                 '/usr/local/lib/l'\\''app/bin/termorch-kerneld'`"
+                 '/usr/local/lib/l'\\''app/bin/orcharness-kerneld'`"
             ),
             "{}",
             first(&noble, launcher)
         );
         noble.apparmor_script = Some(Script::Checkout {
-            script: "/home/u/src/termorch/scripts/linux-apparmor-profile.sh".into(),
-            root: "/home/u/src/termorch".into(),
+            script: "/home/u/src/orcharness/scripts/linux-apparmor-profile.sh".into(),
+            root: "/home/u/src/orcharness".into(),
         });
-        let dev = first(&noble, "/home/u/src/termorch/target/debug/termorch-kerneld");
+        let dev = first(
+            &noble,
+            "/home/u/src/orcharness/target/debug/orcharness-kerneld",
+        );
         assert!(dev.contains("on a development machine only"), "{dev}");
         assert!(
             dev.ends_with(
-                "`'/home/u/src/termorch/scripts/linux-apparmor-profile.sh' --dev \
-                 '/home/u/src/termorch'`"
+                "`'/home/u/src/orcharness/scripts/linux-apparmor-profile.sh' --dev \
+                 '/home/u/src/orcharness'`"
             ),
             "{dev}"
         );
@@ -1011,7 +1014,7 @@ mod tests {
         noble.apparmor_script = None;
         let none = first(&noble, LAUNCHER);
         assert!(!none.contains("`'"), "{none}");
-        assert!(none.contains("termorcli: scripts/install.sh"), "{none}");
+        assert!(none.contains("orcli: scripts/install.sh"), "{none}");
         // The sysctl is readable but AppArmor is not (securityfs hidden): no command at all.
         noble.apparmor_fs = false;
         noble.apparmor_script = Some(Script::Beside("/opt/x/linux-apparmor-profile.sh".into()));
@@ -1031,7 +1034,7 @@ mod tests {
             root: root.display().to_string(),
         });
         assert_eq!(
-            Script::find(&root.join("target/debug/termorch-kerneld")),
+            Script::find(&root.join("target/debug/orcharness-kerneld")),
             checkout
         );
         assert_eq!(
@@ -1042,11 +1045,11 @@ mod tests {
         std::fs::create_dir_all(package.join("bin")).unwrap();
         std::fs::write(package.join(SCRIPT), "").unwrap();
         assert_eq!(
-            Script::find(&package.join("bin/termorch-kerneld")),
+            Script::find(&package.join("bin/orcharness-kerneld")),
             Some(Script::Beside(package.join(SCRIPT).display().to_string()))
         );
         assert_eq!(
-            Script::find(Path::new("/nowhere/bin/termorch-kerneld")),
+            Script::find(Path::new("/nowhere/bin/orcharness-kerneld")),
             None
         );
     }

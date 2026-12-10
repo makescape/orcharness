@@ -1,8 +1,8 @@
 # Claude Agent SDK bridge
 
 This package is the source of the executable used by the Rust Claude driver when `claude.sdk` is enabled, which is the
-default since 12/11/2026: a harness without this executable beside it, or named by `TERMORCH_KERNEL_CLAUDE_SDK`, refuses Claude
-sessions in termorch mode rather than returning to `claude -p` on its own.
+default since 12/11/2026: a harness without this executable beside it, or named by `ORCHARNESS_KERNEL_CLAUDE_SDK`, refuses Claude
+sessions in orcharness mode rather than returning to `claude -p` on its own.
 `src/main.ts` calls Anthropic's public Agent SDK and forwards host kernel tools over stdio. It launches the selected
 official Claude Code executable with its existing identity; it does not read or renew OAuth credentials.
 
@@ -26,7 +26,7 @@ whose binary has another hash. Deliver the executable with its manifest and `bri
 different builds.
 
 A client application only validates and stages these artifacts: it neither installs SDK dependencies nor compiles
-bridge sources. The default artifact root is `claude-sdk/dist`; set `TERMORCH_KERNEL_CLAUDE_SDK_ARTIFACTS` to consume an
+bridge sources. The default artifact root is `claude-sdk/dist`; set `ORCHARNESS_KERNEL_CLAUDE_SDK_ARTIFACTS` to consume an
 extracted delivery without bridge sources. That root contains the native payload and server target subdirectories.
 Version, platform, protocol or checksum mismatches fail before staging. Rust additionally checks the exact SDK version
 during the runtime handshake. End users need neither Bun nor `node_modules`: dependencies are bundled in the

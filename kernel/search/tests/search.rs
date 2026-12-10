@@ -1,13 +1,13 @@
 //! Phase 1 and phase 2 on real git worktrees. The rule checked throughout:
 //! the index gives exactly the reply of a full scan, whatever the worktree
 //! went through since the indexed commit.
+use orcharness_kernel_search::index::Status;
+use orcharness_kernel_search::{
+    Engine, GrepRequest, IndexConfig, IndexOptions, IndexState, WorktreeSearch,
+};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
-use termorch_kernel_search::index::Status;
-use termorch_kernel_search::{
-    Engine, GrepRequest, IndexConfig, IndexOptions, IndexState, WorktreeSearch,
-};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -339,7 +339,7 @@ fn changes_from_before_during_and_after_the_baseline_are_all_seen() {
     ] {
         let reply = search.grep(&request(marker, |_| {})).unwrap();
         assert_eq!(reply.lines, 1, "{marker} not seen");
-        assert_eq!(reply.stats.engine, termorch_kernel_search::Engine::Index);
+        assert_eq!(reply.stats.engine, orcharness_kernel_search::Engine::Index);
     }
     assert_eq!(
         agree(&search, "after the baseline"),

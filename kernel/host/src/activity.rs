@@ -2,9 +2,9 @@
 //! per day, turns per hour of the day. Counts only, never a consigne. Which event
 //! counts the tokens of an engine, and how, is in its entry of the registry.
 use crate::engines::{Entry, TokenReport, DECLARATIVE, ENGINES};
+use orcharness_kernel_store::journal::Event;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use termorch_kernel_store::journal::Event;
 
 mod cost;
 
@@ -37,7 +37,7 @@ pub(crate) fn counted(events: &[Event]) -> Vec<&'static Entry> {
     engines
 }
 
-/// The entry whose engine `engine` (a `turn.started` name, `termorch-codex`) is.
+/// The entry whose engine `engine` (a `turn.started` name, `orcharness-codex`) is.
 pub(crate) fn owner<'a>(engines: &[&'a Entry], engine: &str) -> Option<&'a Entry> {
     engines
         .iter()
@@ -45,7 +45,7 @@ pub(crate) fn owner<'a>(engines: &[&'a Entry], engine: &str) -> Option<&'a Entry
         .find(|entry| engine.contains(entry.id))
 }
 
-/// The provider of an engine named in the journal (`termorch-codex` of a turn, `codex`
+/// The provider of an engine named in the journal (`orcharness-codex` of a turn, `codex`
 /// of a sub-agent): the registry's entry, else the declarative driver's.
 pub(crate) fn provider_of(engine: &str) -> Option<&'static str> {
     let mut engines: Vec<&'static Entry> = ENGINES.iter().collect();
@@ -56,7 +56,7 @@ pub(crate) fn provider_of(engine: &str) -> Option<&'static str> {
 const DAY_MS: i64 = 86_400_000;
 const HOUR_MS: i64 = 3_600_000;
 
-pub use termorch_rpc::activity::{DayActivity, ProviderActivity};
+pub use orcharness_rpc::activity::{DayActivity, ProviderActivity};
 
 #[derive(Default)]
 struct Totals {
@@ -207,7 +207,7 @@ mod tests {
                 0,
                 "a",
                 "turn.started",
-                json!({ "engine": "termorch-codex" }),
+                json!({ "engine": "orcharness-codex" }),
             ),
             event(
                 0,
@@ -227,7 +227,7 @@ mod tests {
             DAY_MS,
             "b",
             "turn.started",
-            json!({ "engine": "termorch-openai-compatible" }),
+            json!({ "engine": "orcharness-openai-compatible" }),
         ));
         events.push(event(
             DAY_MS,
@@ -256,21 +256,21 @@ mod tests {
                 DAY_MS - HOUR_MS,
                 "a",
                 "turn.started",
-                json!({ "engine": "termorch-claude" }),
+                json!({ "engine": "orcharness-claude" }),
             ),
             event(
                 DAY_MS,
                 "b",
                 "turn.started",
-                json!({ "engine": "termorch-codex" }),
+                json!({ "engine": "orcharness-codex" }),
             ),
             event(DAY_MS, "c", "turn.started", json!({ "engine": "scripted" })),
-            // An ACP agent journals `termorch-<id>`: its id alone names it.
+            // An ACP agent journals `orcharness-<id>`: its id alone names it.
             event(
                 DAY_MS,
                 "d",
                 "turn.started",
-                json!({ "engine": "termorch-opencode" }),
+                json!({ "engine": "orcharness-opencode" }),
             ),
         ];
         let [chatgpt, claude, _openrouter, opencode, ..] = &summarize(&events, 120)[..] else {

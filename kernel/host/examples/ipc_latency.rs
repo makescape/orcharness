@@ -1,8 +1,8 @@
 //! Latency of the same RPC calls, harness in the process (`rpc::dispatch`, the
-//! embedded path) against harness in its own process (`termorch-kerneld`, reached on its
+//! embedded path) against harness in its own process (`orcharness-kerneld`, reached on its
 //! Unix socket, the daemon path).
 //!
-//! ipc_latency --termorch-kerneld <bin> --embedded-data <dir> --daemon-data <dir>
+//! ipc_latency --orcharness-kerneld <bin> --embedded-data <dir> --daemon-data <dir>
 //!             [--task <id>]... [--browse <partial>] [--iters N] [--settle S]
 //!
 //! Both data directories must be separate copies: each mode owns its own.
@@ -10,15 +10,15 @@
 //! Unix only, as the socket it measures.
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
+#[cfg(unix)]
+use orcharness_kernel_host::daemon::local::{self, Connection};
+use orcharness_kernel_host::{rpc, HarnessHost};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-#[cfg(unix)]
-use termorch_kernel_host::daemon::local::{self, Connection};
-use termorch_kernel_host::{rpc, HarnessHost};
 
 struct Args {
-    termorch_kerneld: PathBuf,
+    orcharness_kerneld: PathBuf,
     embedded_data: PathBuf,
     daemon_data: PathBuf,
     tasks: Vec<String>,
@@ -29,12 +29,12 @@ struct Args {
 
 fn parse() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
-    let (mut termorch_kerneld, mut embedded_data, mut daemon_data) = (None, None, None);
+    let (mut orcharness_kerneld, mut embedded_data, mut daemon_data) = (None, None, None);
     let (mut tasks, mut browse, mut iters, mut settle) = (Vec::new(), None, 300, 30);
     while let Some(arg) = it.next() {
         let mut value = || it.next().ok_or(format!("{arg} expects a value"));
         match arg.as_str() {
-            "--termorch-kerneld" => termorch_kerneld = Some(PathBuf::from(value()?)),
+            "--orcharness-kerneld" => orcharness_kerneld = Some(PathBuf::from(value()?)),
             "--embedded-data" => embedded_data = Some(PathBuf::from(value()?)),
             "--daemon-data" => daemon_data = Some(PathBuf::from(value()?)),
             "--task" => tasks.push(value()?),
@@ -48,7 +48,7 @@ fn parse() -> Result<Args, String> {
         return Err("--iters expects at least 1".into());
     }
     Ok(Args {
-        termorch_kerneld: termorch_kerneld.ok_or("--termorch-kerneld missing")?,
+        orcharness_kerneld: orcharness_kerneld.ok_or("--orcharness-kerneld missing")?,
         embedded_data: embedded_data.ok_or("--embedded-data missing")?,
         daemon_data: daemon_data.ok_or("--daemon-data missing")?,
         tasks,
@@ -75,7 +75,7 @@ fn summary(samples: &mut [f64]) -> String {
 
 #[cfg(not(unix))]
 fn main() {
-    eprintln!("ipc_latency: Unix only, like the socket of termorch-kerneld");
+    eprintln!("ipc_latency: Unix only, like the socket of orcharness-kerneld");
     std::process::exit(2);
 }
 
@@ -104,7 +104,7 @@ fn main() {
 
     let t = Instant::now();
     let stream =
-        local::reach(&args.termorch_kerneld, &args.daemon_data).expect("daemon unreachable");
+        local::reach(&args.orcharness_kerneld, &args.daemon_data).expect("daemon unreachable");
     let reached = t.elapsed();
     let daemon = Connection::open(stream, |_| {}, || {}).expect("connection to the daemon");
     let first = daemon.call("harness_status", json!({}));
@@ -124,19 +124,22 @@ fn main() {
     std::thread::sleep(Duration::from_secs(args.settle));
 
     // What `harness_status` pays for the managed Python env: its whole digest, each call.
-    if let Some(termorch_kernel_python::Located::Machine(base)) =
-        termorch_kernel_python::locate_python()
+    if let Some(orcharness_kernel_python::Located::Machine(base)) =
+        orcharness_kernel_python::locate_python()
     {
-        if let Ok(probe) = termorch_kernel_python::python_env::probe(&base) {
-            let lock = termorch_kernel_python::python_env::LOCK;
+        if let Ok(probe) = orcharness_kernel_python::python_env::probe(&base) {
+            let lock = orcharness_kernel_python::python_env::LOCK;
             let mut times = Vec::new();
             let mut ready = false;
             for _ in 0..50 {
                 let t = Instant::now();
                 let found =
-                    termorch_kernel_python::python_env::find(&args.embedded_data, &probe, lock);
+                    orcharness_kernel_python::python_env::find(&args.embedded_data, &probe, lock);
                 times.push(ms(t.elapsed()));
-                ready = matches!(found, termorch_kernel_python::python_env::Lookup::Ready(_));
+                ready = matches!(
+                    found,
+                    orcharness_kernel_python::python_env::Lookup::Ready(_)
+                );
             }
             println!(
                 "python_env::find (environment {}): {}",

@@ -43,7 +43,7 @@ def refuse_for_quota(thread, turn):
     settings = json.loads(plan.read_text() or "{}")
     plan.unlink()
     if settings.get("act"):
-        # Codex lists its tools once per thread before the model runs; termorch checks them.
+        # Codex lists its tools once per thread before the model runs; orcharness checks them.
         if agent.raw_events and not agent.tools_sent:
             agent.tools_sent = True
             agent.send({"method": "rawResponseItem/completed", "params": {
@@ -80,7 +80,7 @@ def run_turn(thread, turn, prompt):
         held.append(turn)
         code = "import os, time\nfrom pathlib import Path\nPath('kernel.pid').write_text(str(os.getpid()))\ntime.sleep(300)"
     else:
-        code = "termorch.write_file('hello.txt', 'bonjour\\n')\nprint(42)"
+        code = "orcharness.write_file('hello.txt', 'bonjour\\n')\nprint(42)"
     os.environ["FAKE_TURN"] = "tool"
     os.environ["FAKE_CODE"] = code
     original_turn(thread, turn, prompt)

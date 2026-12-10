@@ -2,21 +2,21 @@
 //! kernel or in the model's context, every request that carries data out of
 //! the machine through the host takes its own card, whatever a grant or the
 //! rules said. The redaction only knows token formats: a secret encoded in
-//! base64 or reversed gets past it, so what termorch watches is where a secret
+//! base64 or reversed gets past it, so what orcharness watches is where a secret
 //! may have been, not what the output looks like.
 //!
-//! What termorch sees, and so what taints a task ([`TaintSource`]):
+//! What orcharness sees, and so what taints a task ([`TaintSource`]):
 //! - the code of a cell names a file marked secret ([`named_secret_files`]): a
 //!   read by `open()` is not observable (the sandbox reports no read, and
 //!   `kernel.files` only sees changes), the code that asks for it is. Code that
 //!   builds the name (`'.e' + 'nv'`) gets past this;
-//! - `termorch.grep` returns lines of a file marked secret;
+//! - `orcharness.grep` returns lines of a file marked secret;
 //! - the redaction removed something from a cell's output, or from the
 //!   parameters or the result of a host call;
 //! - a value of a secret file of the task's folder was masked there, in one of
 //!   the forms it may take: base64, hexadecimal, reversed… ([`crate::secret_values`]);
 //! - an image went to the model from a secret context ([`ImageFrom`]): nothing
-//!   reads its pixels, so where it came from is all termorch can judge;
+//!   reads its pixels, so where it came from is all orcharness can judge;
 //! - a native engine's own tool ([`crate::engine::NativeToolFacts`]): its call
 //!   names a file marked secret as a path, or in a command line or code as a
 //!   cell's code would ([`native_tool_files`]), a search returned lines of one,
@@ -25,10 +25,10 @@
 //!   journal gets the redacted copy, the model never did.
 //!
 //! What counts as leaving ([`EXITS`]): `web.fetch`, `web.search`, `secret.call` (the secret
-//! broker, `termorch.service`) and `command.once`. An `mcp.call` no longer does (owner
+//! broker, `orcharness.service`) and `command.once`. An `mcp.call` no longer does (owner
 //! decision, 08/12/2026, as OpenCode does): it follows the user's MCP permission rules
 //! alone, and a secret the task read can reach an MCP server. The network of a
-//! sandboxed kernel is off, and `termorch.write_file` writes under the task's
+//! sandboxed kernel is off, and `orcharness.write_file` writes under the task's
 //! folder only. A native engine's own tools act outside the kernel: their
 //! permissions say whether they can leave (network, MCP, sub-agents), and
 //! those that can are exits too. The output of a cell still goes to the
@@ -77,7 +77,7 @@ const EXTENSIONS: &[&str] = &["pem", "p12", "pfx", "jks", "keystore"];
 /// a file of tokens. A toolchain is refused under them (`harness::config::toolchain`),
 /// an image shown from one of the folders taints, and a sandboxed kernel that reads
 /// the home (Linux, issue #179) can read none of them (`harness::task::build_task`).
-pub const SECRET_STORES: [&str; 23] = [
+pub const SECRET_STORES: [&str; 24] = [
     // SSH keys, and the hosts they reach.
     ".ssh",
     // Cloud and cluster credentials.
@@ -93,8 +93,8 @@ pub const SECRET_STORES: [&str; 23] = [
     "Library/Keychains",
     // The GNOME keyring's files (the Secret Service's store).
     ".local/share/keyrings",
-    // Logins of the engines a user signs in to outside termorch: Claude Code
-    // (`termorch-kernel-engine-claude`, `accounts.rs`), Codex (`termorch-kernel-engine-codex`,
+    // Logins of the engines a user signs in to outside orcharness: Claude Code
+    // (`orcharness-kernel-engine-claude`, `accounts.rs`), Codex (`orcharness-kernel-engine-codex`,
     // `auth.rs`), OpenCode and Grok.
     ".claude/.credentials.json",
     ".codex/auth.json",
@@ -114,6 +114,8 @@ pub const SECRET_STORES: [&str; 23] = [
     // An MCP server's token, and a folder of the user's `.env` files of tokens.
     ".config/opentrack",
     ".config/secrets",
+    // The former CLI config can contain login settings.
+    ".termorcli",
 ];
 
 /// Sources kept per task: beyond, the task stays tainted by those it has.
@@ -125,7 +127,7 @@ const MAX_PATH: usize = 200;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TaintSource {
     /// A file marked secret: named by a cell's code or a native tool's call, or
-    /// matched by `termorch.grep` or a native search.
+    /// matched by `orcharness.grep` or a native search.
     File { path: String },
     /// The redaction removed a value: from a cell's output (`cell`), from the
     /// parameters (`host.call`) or the result (`host.result`) of a host
@@ -163,7 +165,7 @@ pub enum TaintSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImageFrom {
-    /// `termorch.show` of a file marked secret, or of a file in a secret store.
+    /// `orcharness.show` of a file marked secret, or of a file in a secret store.
     Path,
     /// Shown by a cell that met a secret itself: it named a file marked secret,
     /// or a secret was redacted or a known value masked in that cell.
@@ -319,7 +321,7 @@ fn join(names: &[String], and: &str) -> String {
     }
 }
 
-/// Whether a request of the kernel or of the engine's termorch tools leaves the
+/// Whether a request of the kernel or of the engine's orcharness tools leaves the
 /// machine ([`EXITS`]). A native tool's permission says it itself
 /// ([`crate::engine::EngineStep::NativePermission`]'s `exit`).
 pub fn is_exit(request: &PermissionRequest) -> bool {
@@ -363,12 +365,12 @@ pub fn native_tool_files(tool: &NativeToolFacts) -> Vec<String> {
 
 /// Whether the redaction would change `text`: a secret of a known format is in it.
 pub fn holds_secret(text: &str) -> bool {
-    termorch_kernel_store::redact::redact(text) != text
+    orcharness_kernel_store::redact::redact(text) != text
 }
 
 pub fn value_holds_secret(value: &Value) -> bool {
     let mut redacted = value.clone();
-    termorch_kernel_store::redact::redact_value(&mut redacted);
+    orcharness_kernel_store::redact::redact_value(&mut redacted);
     redacted != *value
 }
 
@@ -550,7 +552,8 @@ mod tests {
             "a value of `.env` (in base64) masked in the native tool shell"
         );
         assert!(
-            crate::engine::termorch_kernel_beside_sandbox(&model_note(&[read, masked])).is_empty()
+            crate::engine::orcharness_kernel_beside_sandbox(&model_note(&[read, masked]))
+                .is_empty()
         );
     }
 
@@ -658,11 +661,11 @@ mod tests {
             .unwrap(),
             mcp
         );
-        // What the model reads keeps termorch apart from the isolation words.
+        // What the model reads keeps orcharness apart from the isolation words.
         for source in [&path, &cell, &unnamed, &mcp] {
             let note = model_note(std::slice::from_ref(source));
             assert!(
-                crate::engine::termorch_kernel_beside_sandbox(&note).is_empty(),
+                crate::engine::orcharness_kernel_beside_sandbox(&note).is_empty(),
                 "{note}"
             );
         }

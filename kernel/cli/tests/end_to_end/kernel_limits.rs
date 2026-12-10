@@ -3,13 +3,15 @@
 //! bounded on its own: a cap that failed to hold ends the test, never the machine.
 use crate::kernel::{sandbox, Sandbox};
 use crate::support::{cell, python, repo, tempdir, Collect};
+use orcharness_kernel::kernel::{
+    Breach, Cap, ExecHandler, KernelLimits, KernelSupervisor, Outcome,
+};
+use orcharness_kernel::permissions::{Decision, StaticApprover};
+use orcharness_kernel::protocol::Stream;
+use orcharness_kernel::{Harness, HarnessConfig};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use termorch_kernel::kernel::{Breach, Cap, ExecHandler, KernelLimits, KernelSupervisor, Outcome};
-use termorch_kernel::permissions::{Decision, StaticApprover};
-use termorch_kernel::protocol::Stream;
-use termorch_kernel::{Harness, HarnessConfig};
 
 const MIB: u64 = 1024 * 1024;
 

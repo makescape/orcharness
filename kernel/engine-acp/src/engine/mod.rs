@@ -1,6 +1,6 @@
 //! `Engine` over one ACP agent process and one session in it. The session opens at the
-//! first turn, in the task folder, with termorch's MCP server; each `session/prompt` is a
-//! turn. What the agent asks of termorch during it (a tool call of the MCP server, a file,
+//! first turn, in the task folder, with orcharness's MCP server; each `session/prompt` is a
+//! turn. What the agent asks of orcharness during it (a tool call of the MCP server, a file,
 //! a command) becomes a `UseTool` the harness authorizes and runs; its result goes back
 //! as the answer. Dropping the engine kills the agent, which ends its bridge.
 //!
@@ -15,15 +15,15 @@ use crate::check::Tracker;
 use crate::client::{self, Terminals};
 use crate::rpc::{self, AgentProcess, Incoming};
 use crate::AcpConfig;
+use orcharness_kernel_core::engine::{
+    Engine, EngineError, EngineExit, EngineStep, ModelChoice, ToolResult,
+};
+use orcharness_kernel_core::image::ToolImage;
+use orcharness_kernel_core::permissions::PermissionMode;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use termorch_kernel_core::engine::{
-    Engine, EngineError, EngineExit, EngineStep, ModelChoice, ToolResult,
-};
-use termorch_kernel_core::image::ToolImage;
-use termorch_kernel_core::permissions::PermissionMode;
 
 pub(crate) mod turn;
 
@@ -91,7 +91,7 @@ pub struct AcpEngine {
     turn_timeout: Duration,
     /// The turn timeout, counted from the prompt or the last tool result sent back.
     deadline: Option<Instant>,
-    /// [`termorch_kernel_core::engine::ACTIVITY_WINDOW`].
+    /// [`orcharness_kernel_core::engine::ACTIVITY_WINDOW`].
     activity_window: Duration,
     /// The last update of this session's running prompt, once accepted, that carries new
     /// text or reasoning of its model (`turn::model_activity`), since the prompt or the last
@@ -130,10 +130,10 @@ pub struct AcpEngine {
     /// A failed turn, returned once the steps before it are journaled.
     failed: Option<String>,
     /// Why the agent's provider refused the failed turn, read from its error's words.
-    refusal: Option<termorch_kernel_core::refusal::Refusal>,
+    refusal: Option<orcharness_kernel_core::refusal::Refusal>,
     /// The running turn's stop ([`Engine::watch_stop`]), watched once the agent showed
     /// its provider took the prompt.
-    stop_probe: termorch_kernel_core::engine::StopProbe,
+    stop_probe: orcharness_kernel_core::engine::StopProbe,
     /// The images the user joined to the next prompt ([`Engine::attach_images`]), kept
     /// only when the agent takes images in a prompt (`promptCapabilities.image`).
     images: Vec<ToolImage>,
@@ -141,10 +141,10 @@ pub struct AcpEngine {
 
 impl AcpEngine {
     /// Starts the agent and checks it is the one of the registry, in its validated
-    /// version: any other is stopped before a session opens. Without termorch's sandbox
+    /// version: any other is stopped before a session opens. Without orcharness's sandbox
     /// nothing is spawned. Call `set_cwd` with the task folder before the first turn.
     pub fn connect(config: AcpConfig, turn_timeout: Duration) -> Result<Self, EngineError> {
-        termorch_kernel_sandbox::require().map_err(err)?;
+        orcharness_kernel_sandbox::require().map_err(err)?;
         let command = config.command().map_err(err)?;
         let withheld_env = crate::withheld_env(&command);
         let (sender, receiver) = rpc::channel();
@@ -161,7 +161,7 @@ impl AcpEngine {
             (process, init)
         };
         Ok(Self {
-            name: format!("termorch-{}", config.agent.id),
+            name: format!("orcharness-{}", config.agent.id),
             config,
             withheld_env,
             process: Some(process),
@@ -174,7 +174,7 @@ impl AcpEngine {
             load_tried: false,
             turn_timeout,
             deadline: None,
-            activity_window: termorch_kernel_core::engine::ACTIVITY_WINDOW,
+            activity_window: orcharness_kernel_core::engine::ACTIVITY_WINDOW,
             last_activity: None,
             prompt_accepted: false,
             model_refused: false,
@@ -204,8 +204,8 @@ impl AcpEngine {
     }
 
     /// How long the spent turn timeout still waits after the model's last update
-    /// ([`termorch_kernel_core::engine::turn_deadline`]). The host and the CLI keep
-    /// [`termorch_kernel_core::engine::ACTIVITY_WINDOW`]; tests shorten it.
+    /// ([`orcharness_kernel_core::engine::turn_deadline`]). The host and the CLI keep
+    /// [`orcharness_kernel_core::engine::ACTIVITY_WINDOW`]; tests shorten it.
     pub fn set_activity_window(&mut self, window: Duration) {
         self.activity_window = window;
     }
@@ -221,7 +221,7 @@ impl AcpEngine {
         self.session.as_ref().map(|s| s.id.as_str())
     }
 
-    /// The folder of termorch's MCP server for this agent.
+    /// The folder of orcharness's MCP server for this agent.
     pub fn bridge_dir(&self) -> &std::path::Path {
         self.bridge.dir()
     }
@@ -251,7 +251,7 @@ impl AcpEngine {
         Ok(())
     }
 
-    /// `cwd` and termorch's MCP server, what both `session/new` and `session/load` take.
+    /// `cwd` and orcharness's MCP server, what both `session/new` and `session/load` take.
     fn session_params(&self) -> Result<Value, EngineError> {
         let cwd = self
             .cwd
@@ -320,14 +320,14 @@ impl AcpEngine {
         });
     }
 
-    /// `session/new` in the task folder, termorch's instructions in its system prompt
+    /// `session/new` in the task folder, orcharness's instructions in its system prompt
     /// when the agent takes one.
     fn new_session(
         &mut self,
         mut params: Value,
         timeout: Duration,
     ) -> Result<(String, Value), EngineError> {
-        // `append` keeps the agent's own prompt, termorch's instructions after it.
+        // `append` keeps the agent's own prompt, orcharness's instructions after it.
         if self.init["agentCapabilities"]["sessionCapabilities"]["systemPrompt"].is_object() {
             params["systemPrompt"] = json!({ "mode": "append", "content": [
                 { "type": "text", "text": self.config.instructions() },
@@ -415,7 +415,7 @@ impl AcpEngine {
     /// ceiling. `None` between turns.
     pub(super) fn turn_deadline(&self) -> Option<Instant> {
         self.deadline.map(|deadline| {
-            termorch_kernel_core::engine::turn_deadline(
+            orcharness_kernel_core::engine::turn_deadline(
                 deadline,
                 self.turn_timeout,
                 self.prompt_accepted,
@@ -430,7 +430,7 @@ impl AcpEngine {
     fn stop(&mut self, reason: &str, cap: bool) {
         let session = self.session.as_ref().map(|s| s.id.clone());
         if let Some(mut process) = self.process.take() {
-            // Ended on its own: that is the cause. Otherwise termorch stops it now.
+            // Ended on its own: that is the cause. Otherwise orcharness stops it now.
             self.exit = process.exit();
             if let (None, Some(session), Some(_)) = (&self.exit, session, &self.prompt) {
                 let _ = process.notify("session/cancel", json!({ "sessionId": session }));
@@ -592,7 +592,7 @@ impl Engine for AcpEngine {
         // A session loaded again goes on with its history; only the kernel is new.
         if std::mem::take(&mut self.resumed) {
             prompt.push(
-                json!({ "type": "text", "text": termorch_kernel_core::engine::RESUMED_NOTE }),
+                json!({ "type": "text", "text": orcharness_kernel_core::engine::RESUMED_NOTE }),
             );
         }
         prompt.push(json!({ "type": "text", "text": consigne }));
@@ -609,7 +609,7 @@ impl Engine for AcpEngine {
         self.prompt = Some(id);
         if !images.is_empty() {
             self.steps
-                .push_back(termorch_kernel_core::engine::user_images(&images));
+                .push_back(orcharness_kernel_core::engine::user_images(&images));
         }
         self.text.clear();
         self.thought.clear();
@@ -625,7 +625,7 @@ impl Engine for AcpEngine {
         Ok(())
     }
 
-    fn refusal(&self) -> Option<termorch_kernel_core::refusal::Refusal> {
+    fn refusal(&self) -> Option<orcharness_kernel_core::refusal::Refusal> {
         self.refusal.clone()
     }
 
@@ -637,7 +637,7 @@ impl Engine for AcpEngine {
         self.model_refused
     }
 
-    fn watch_stop(&mut self, stop: termorch_kernel_core::engine::StopProbe) {
+    fn watch_stop(&mut self, stop: orcharness_kernel_core::engine::StopProbe) {
         self.stop_probe = stop;
     }
 

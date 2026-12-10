@@ -9,7 +9,7 @@ use std::process::Command;
 use std::time::Duration;
 
 /// What [`recipe`] installs.
-pub const PACKAGES: &[Requirement] = &[Requirement::new("termorchtest", "termorchtest")];
+pub const PACKAGES: &[Requirement] = &[Requirement::new("orcharnesstest", "orcharnesstest")];
 
 /// A wheel `<name>-1.0` in `dir` whose module says `VALUE = 42`, written by
 /// `python`'s zipfile; its sha256.
@@ -24,7 +24,7 @@ pub fn wheel(python: &Path, dir: &Path, name: &str) -> String {
         ],
         [
             format!("{info}/WHEEL"),
-            "Wheel-Version: 1.0\nGenerator: termorch-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+            "Wheel-Version: 1.0\nGenerator: orcharness-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
         ],
         [
             format!("{info}/RECORD"),
@@ -52,9 +52,9 @@ with zipfile.ZipFile(sys.argv[1], 'w') as z:
 /// The recipe of an environment holding [`PACKAGES`], from a wheel written in
 /// `wheels` with `python`.
 pub fn recipe(python: &Path, wheels: &Path) -> Recipe<'static> {
-    let sha = wheel(python, wheels, "termorchtest");
+    let sha = wheel(python, wheels, "orcharnesstest");
     with_lock(
-        &format!("termorchtest==1.0 \\\n    --hash=sha256:{sha}\n"),
+        &format!("orcharnesstest==1.0 \\\n    --hash=sha256:{sha}\n"),
         wheels,
     )
 }

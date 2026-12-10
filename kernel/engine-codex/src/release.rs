@@ -1,18 +1,18 @@
 //! The pinned Codex version, its official packages, where an installed copy lives, and
 //! which Codex the CLI and the bench start.
 
+use orcharness_kernel_core::compat::Manifest;
+use orcharness_kernel_core::engine_program::{self, ProgramChoice, Spec};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use termorch_kernel_core::compat::Manifest;
-use termorch_kernel_core::engine_program::{self, ProgramChoice, Spec};
 
-/// The Codex version the contract test (`tests/contract.rs`) validated: the one termorch
-/// installs, and the oldest one termorch mode runs. The app, the CLI and the bench run the
+/// The Codex version the contract test (`tests/contract.rs`) validated: the one orcharness
+/// installs, and the oldest one orcharness mode runs. The app, the CLI and the bench run the
 /// machine's Codex at this version or, unchecked, at a newer one the compatibility manifest
-/// does not refuse (`termorch_kernel_core::engine_program`; the app with the manifest in use on the
+/// does not refuse (`orcharness_kernel_core::engine_program`; the app with the manifest in use on the
 /// machine, the CLI and the bench by [`choose_program`] with the same manifest read
 /// offline). Bump it after the contract test passes against the new version, and update
-/// [`PACKAGES`] and that manifest (`termorch_kernel_core::compat`).
+/// [`PACKAGES`] and that manifest (`orcharness_kernel_core::compat`).
 pub const CODEX_VERSION: &str = "0.164.0";
 
 /// sha256 of the official package of [`CODEX_VERSION`], per target, as GitHub
@@ -54,7 +54,7 @@ pub struct Release {
 }
 
 impl Release {
-    /// Where termorch keeps it: the engine sandbox can read the data directory.
+    /// Where orcharness keeps it: the engine sandbox can read the data directory.
     pub fn dir(&self, data_dir: &Path) -> PathBuf {
         data_dir.join("runtime/codex").join(&self.name)
     }
@@ -79,7 +79,7 @@ pub fn release() -> Option<Release> {
     })
 }
 
-/// The program of termorch's copy of the pinned Codex, where it is or would be.
+/// The program of orcharness's copy of the pinned Codex, where it is or would be.
 pub fn installed_program(data_dir: &Path) -> Option<PathBuf> {
     release().map(|release| {
         release
@@ -88,7 +88,7 @@ pub fn installed_program(data_dir: &Path) -> Option<PathBuf> {
     })
 }
 
-/// A Codex found on the PATH gives way to the one termorch installed: that one
+/// A Codex found on the PATH gives way to the one orcharness installed: that one
 /// is at the pinned version.
 pub(crate) fn prefer_installed(program: OsString, data_dir: &Path) -> OsString {
     match installed_program(data_dir) {
@@ -100,9 +100,9 @@ pub(crate) fn prefer_installed(program: OsString, data_dir: &Path) -> OsString {
 /// The pinned release kept by Codex's standalone installer, untouched by later updates,
 /// if it is on this machine.
 pub fn standalone_program() -> Option<PathBuf> {
-    // Same `<version>-<target>` as termorch's own copy, Linux included.
+    // Same `<version>-<target>` as orcharness's own copy, Linux included.
     let pinned = release()
-        .zip(termorch_kernel_platform::home_dir())
+        .zip(orcharness_kernel_platform::home_dir())
         .map(|(release, home)| {
             home.join(".codex/packages/standalone/releases")
                 .join(release.name)
@@ -112,9 +112,9 @@ pub fn standalone_program() -> Option<PathBuf> {
 }
 
 /// The Codex binary of [`CodexConfig::isolated`](crate::CodexConfig::isolated) when
-/// `TERMORCH_KERNEL_CODEX` is not set: the pinned release kept by the standalone installer, else
+/// `ORCHARNESS_KERNEL_CODEX` is not set: the pinned release kept by the standalone installer, else
 /// `codex` from the PATH, accepted at [`CODEX_VERSION`] alone. What the contract tests
-/// validate by default; termorch-kernel-host replaces it with its choice, and the CLI and the bench
+/// validate by default; orcharness-kernel-host replaces it with its choice, and the CLI and the bench
 /// with [`choose_program`]'s.
 pub fn default_program() -> OsString {
     standalone_program().map_or_else(|| "codex".into(), PathBuf::into_os_string)
@@ -122,20 +122,20 @@ pub fn default_program() -> OsString {
 
 /// The Codex programs of this machine, in preference order: the first `codex` along the
 /// PATH of the login shell (the user's current CLI), then the validated release kept by
-/// Codex's standalone installer. termorch-kernel-host weighs them with the manifest in use on the
+/// Codex's standalone installer. orcharness-kernel-host weighs them with the manifest in use on the
 /// machine (`programs/`), the CLI and the bench by [`choose_program`].
 pub fn machine_programs() -> Vec<PathBuf> {
-    let path = termorch_kernel_platform::shell_path::login_path();
-    termorch_kernel_platform::shell_path::find_all("codex", &path)
+    let path = orcharness_kernel_platform::shell_path::login_path();
+    orcharness_kernel_platform::shell_path::find_all("codex", &path)
         .into_iter()
         .take(1)
         .chain(standalone_program())
         .collect()
 }
 
-/// What the embedded compatibility manifest (`termorch_kernel_core::compat::EMBEDDED`) says of a
+/// What the embedded compatibility manifest (`orcharness_kernel_core::compat::EMBEDDED`) says of a
 /// Codex version: `supported` for [`CODEX_VERSION`] alone, `unknown` for any other, never a
-/// refusal. termorch-kernel-host's test `the_embedded_manifest_says_of_codex_what_the_cli_reads`
+/// refusal. orcharness-kernel-host's test `the_embedded_manifest_says_of_codex_what_the_cli_reads`
 /// holds it so. The CLI and the bench weigh their Codex with the manifest the app would use
 /// ([`choose_program`]), this one when no data directory is given.
 pub fn embedded_status(version: Option<&str>) -> &'static str {
@@ -153,15 +153,15 @@ const SPEC: Spec<'static> = Spec {
     validated: CODEX_VERSION,
 };
 
-/// The Codex of the CLI and the bench, chosen as termorch-kernel-host chooses the app's (same
-/// places, same rule, `termorch_kernel_core::engine_program`), with `manifest`, the one the app
-/// would use (`termorch_kernel_core::compat::offline`): `TERMORCH_KERNEL_CODEX` first, whatever it is; else
-/// the first of [`machine_programs`] whose version termorch runs (the validated one, or a
-/// newer one the manifest neither refuses nor excludes, unchecked); else termorch's copy of
+/// The Codex of the CLI and the bench, chosen as orcharness-kernel-host chooses the app's (same
+/// places, same rule, `orcharness_kernel_core::engine_program`), with `manifest`, the one the app
+/// would use (`orcharness_kernel_core::compat::offline`): `ORCHARNESS_KERNEL_CODEX` first, whatever it is; else
+/// the first of [`machine_programs`] whose version orcharness runs (the validated one, or a
+/// newer one the manifest neither refuses nor excludes, unchecked); else orcharness's copy of
 /// the validated version in `data_dir`; else none. Runs `--version` of the programs it
 /// weighs.
 pub fn choose_program(data_dir: &Path, manifest: &Manifest) -> ProgramChoice {
-    let named = std::env::var_os("TERMORCH_KERNEL_CODEX")
+    let named = std::env::var_os("ORCHARNESS_KERNEL_CODEX")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
     let machine = match named {
@@ -187,7 +187,7 @@ fn choose_with(
     engine_program::choose(&SPEC, named, machine, copy, manifest, read)
 }
 
-/// `<program> --version` (`codex-cli 0.167.1`), within 5 s, without termorch's identity
+/// `<program> --version` (`codex-cli 0.167.1`), within 5 s, without orcharness's identity
 /// variables; `None` when it does not answer.
 fn read_version(program: &Path) -> Option<String> {
     let mut command = std::process::Command::new(program);
@@ -210,7 +210,7 @@ pub fn version_from_user_agent(agent: &str) -> Option<String> {
 mod tests {
     use super::*;
     #[cfg(unix)]
-    use termorch_kernel_core::compat::Status;
+    use orcharness_kernel_core::compat::Status;
 
     #[cfg(unix)]
     fn embedded() -> Manifest {
@@ -309,7 +309,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_older_codex_is_refused_unless_termorch_kernel_s_copy_is_there() {
+    fn an_older_codex_is_refused_unless_orcharness_kernel_s_copy_is_there() {
         let dir = tempfile::tempdir().unwrap();
         let older = fake(dir.path(), "codex", "echo 'codex-cli 0.160.0'");
         let silent = fake(dir.path(), "silent", "exit 1");
@@ -328,7 +328,7 @@ mod tests {
         let journal = none.journal();
         assert!(journal["path"].is_null() && journal["status"].is_null());
         assert_eq!(journal["machine"]["version"], "0.160.0");
-        // termorch's copy of the validated version is taken instead.
+        // orcharness's copy of the validated version is taken instead.
         let copy = fake(dir.path(), "copy", "exit 9");
         let choice = choose_with(
             None,
@@ -339,7 +339,7 @@ mod tests {
         );
         assert_eq!(
             (choice.source, &choice.program, &choice.accepted),
-            ("termorch", &copy, &vec![CODEX_VERSION.to_owned()])
+            ("orcharness", &copy, &vec![CODEX_VERSION.to_owned()])
         );
         // Nothing at all: `codex` from the PATH, for the engine to say it is missing.
         let nothing = choose_with(None, Vec::new(), None, &embedded(), read_version);
@@ -349,7 +349,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_program_named_by_termorch_kernel_codex_comes_first() {
+    fn the_program_named_by_orcharness_kernel_codex_comes_first() {
         let dir = tempfile::tempdir().unwrap();
         let latest = fake(dir.path(), "codex", "echo 'codex-cli 0.167.1'");
         let named = fake(dir.path(), "named", "echo 'codex-cli 0.160.0'");
@@ -395,7 +395,7 @@ mod tests {
 
     #[test]
     fn the_version_is_read_from_the_user_agent() {
-        let agent = "termorch/0.164.0 (Mac OS 26.6.2; arm64) ghostty/1.3.2 (termorch; 0.0.1)";
+        let agent = "orcharness/0.164.0 (Mac OS 26.6.2; arm64) ghostty/1.3.2 (orcharness; 0.0.1)";
         assert_eq!(version_from_user_agent(agent).as_deref(), Some("0.164.0"));
         assert_eq!(version_from_user_agent("codex"), None);
         assert_eq!(version_from_user_agent("codex/ (x)"), None);

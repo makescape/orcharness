@@ -1,17 +1,17 @@
 //! DEV-ESC-88: an image is neither redacted nor read, so one that leaves a
-//! secret context taints its task: `termorch.show` of a file marked secret, an
+//! secret context taints its task: `orcharness.show` of a file marked secret, an
 //! image of a cell that met a secret, an MCP image asked for a secret file.
 use crate::images::{assert_no_base64, cell, png, Recording};
 use crate::support::{allow, git, python, tempdir, Scripted};
 use crate::taint::{findings, harness_with_mcp, repo_with_env, TOKEN};
+use orcharness_kernel::engine::{render_result, ToolResult};
+use orcharness_kernel::journal::Event;
+use orcharness_kernel::permissions::{Decision, Scope, StaticApprover};
+use orcharness_kernel::taint::{ImageFrom, TaintSource};
+use orcharness_kernel::Harness;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use termorch_kernel::engine::{render_result, ToolResult};
-use termorch_kernel::journal::Event;
-use termorch_kernel::permissions::{Decision, Scope, StaticApprover};
-use termorch_kernel::taint::{ImageFrom, TaintSource};
-use termorch_kernel::Harness;
 
 /// `repo_with_env`, plus a screenshot of it (`.env.png`) and an ordinary one.
 fn repo_with_shots(dir: &Path) -> PathBuf {
@@ -53,7 +53,7 @@ const NOTE_END: &str = "every request that sends data out of the machine needs i
 /// its grant (an MCP call is no exit), and the `web.fetch` after it takes its own card,
 /// which no grant covers.
 #[test]
-fn termorch_kernel_show_of_a_secret_file_taints_the_task_and_the_next_exit_takes_its_own_card() {
+fn orcharness_kernel_show_of_a_secret_file_taints_the_task_and_the_next_exit_takes_its_own_card() {
     if python().is_none() {
         return;
     }
@@ -73,9 +73,9 @@ fn termorch_kernel_show_of_a_secret_file_taints_the_task_and_the_next_exit_takes
         .unwrap();
     assert!(task.taint().is_empty(), "nothing secret shown yet");
 
-    let show = "name = '.e' + 'nv.png'\nprint(termorch.show(name))\n\
+    let show = "name = '.e' + 'nv.png'\nprint(orcharness.show(name))\n\
                 tools.db.query(sql='select 2')\n\
-                termorch.fetch('https://example.test')"
+                orcharness.fetch('https://example.test')"
         .to_owned();
     let (mut engine, results) = Recording::new(&[show]);
     harness.run_turn(&mut task, "Montre", &mut engine).unwrap();
@@ -146,7 +146,7 @@ class Figure:
         return (0.08, 0.08)
     def savefig(self, buffer, format, dpi):
         buffer.write(png(8, 8))
-termorch.show(Figure())"#,
+orcharness.show(Figure())"#,
     );
     let (mut engine, results) = Recording::new(&[figure]);
     harness.run_turn(&mut task, "Trace", &mut engine).unwrap();
@@ -166,7 +166,7 @@ termorch.show(Figure())"#,
 
     // The image first, the secret in the last line's value, under a built name.
     let mut task = harness.create_task(&repo, "img-taint-3", "HEAD").unwrap();
-    let late = cell("termorch.show(png(4, 4))\nopen('.e' + 'nv').read()");
+    let late = cell("orcharness.show(png(4, 4))\nopen('.e' + 'nv').read()");
     let (mut engine, results) = Recording::new(&[late]);
     harness.run_turn(&mut task, "Lis", &mut engine).unwrap();
     let found = image_sources(&harness, "img-taint-3");
@@ -197,7 +197,7 @@ fn an_ordinary_image_does_not_taint_and_an_mcp_image_asked_for_a_secret_file_doe
     let harness = harness_with_mcp(dir.path(), Arc::new(StaticApprover(Decision::Allow)));
     let mut task = harness.create_task(&repo, "img-taint-4", "HEAD").unwrap();
     let clean = [
-        cell("termorch.show('shot.png')\ntermorch.show(png(6, 6), label='plot of env.rs')"),
+        cell("orcharness.show('shot.png')\norcharness.show(png(6, 6), label='plot of env.rs')"),
         "print(tools.db.shot())".to_owned(),
         "print(tools.db.query(sql='.e' + 'nv'))".to_owned(),
     ];
@@ -242,7 +242,7 @@ fn an_image_source_survives_the_reopening_of_its_task() {
     let repo = repo_with_shots(dir.path());
     let harness = harness_with_mcp(dir.path(), Arc::new(StaticApprover(Decision::Allow)));
     let mut task = harness.create_task(&repo, "img-taint-5", "HEAD").unwrap();
-    let (mut engine, _) = Recording::new(&["termorch.show('.' + 'env.png')".to_owned()]);
+    let (mut engine, _) = Recording::new(&["orcharness.show('.' + 'env.png')".to_owned()]);
     harness.run_turn(&mut task, "Montre", &mut engine).unwrap();
     assert_eq!(task.taint().len(), 1);
     harness.close_task(task).unwrap();

@@ -19,7 +19,7 @@ pub(crate) fn release(data_dir: &std::path::Path, task: &str, id: &str) {
         .join(id);
     if let Err(error) = std::fs::remove_dir_all(&staged) {
         if error.kind() != std::io::ErrorKind::NotFound {
-            eprintln!("[termorch] attachments of a played admission not removed: {error}");
+            eprintln!("[orcharness] attachments of a played admission not removed: {error}");
         }
     }
 }
@@ -74,7 +74,7 @@ impl Queue {
         &self,
         task: &str,
         identity: &RequestIdentity,
-    ) -> Result<Option<termorch_kernel_store::journal::Event>, String> {
+    ) -> Result<Option<orcharness_kernel_store::journal::Event>, String> {
         let events = self
             .harness
             .journal()
@@ -111,7 +111,7 @@ impl Queue {
             .collect::<String>();
         let root = self.dir.join("runtime-context").join(task);
         if turn.has_files() {
-            termorch_kernel_platform::private_dir(&root).map_err(|e| e.to_string())?;
+            orcharness_kernel_platform::private_dir(&root).map_err(|e| e.to_string())?;
         }
         let attachments = turn.persist_attachments(&root, &id)?;
         let mut request = json!({
@@ -135,14 +135,14 @@ impl Queue {
         let discarded = matches!(&admitted, Ok((_, false)))
             || matches!(
                 &admitted,
-                Err(termorch_kernel_core::HarnessError::Journal(
-                    termorch_kernel_store::journal::JournalError::IdempotencyConflict
+                Err(orcharness_kernel_core::HarnessError::Journal(
+                    orcharness_kernel_store::journal::JournalError::IdempotencyConflict
                 ))
             );
         if discarded && turn.has_files() {
             let discarded = root.join("queued-turns").join(&id);
             if let Err(error) = std::fs::remove_dir_all(&discarded) {
-                eprintln!("[termorch] attachments of a repeated admission not removed: {error}");
+                eprintln!("[orcharness] attachments of a repeated admission not removed: {error}");
             }
         }
         let (event, created) = admitted.map_err(|error| error.to_string())?;
@@ -173,7 +173,7 @@ impl Queue {
             .filter(|e| matches!(e.kind.as_str(), "turn.started" | "turn.admission_failed"))
             .filter_map(|e| e.payload["admissionId"].as_str())
             .collect();
-        let applied_mode = |event: &termorch_kernel_store::journal::Event| {
+        let applied_mode = |event: &orcharness_kernel_store::journal::Event| {
             match event.kind.as_str() {
                 "task.created" => event.payload["permissionMode"].as_str(),
                 "task.mode_changed" => event.payload["to"].as_str(),
@@ -276,7 +276,7 @@ impl Queue {
         turn.request_review = decode(&p["requestReview"])?;
         turn.permission_mode = decode(&p["permissionMode"])?;
         if !p["model"].is_null() && !newer_model {
-            turn.model = Some(termorch_kernel_core::engine::ModelChoice {
+            turn.model = Some(orcharness_kernel_core::engine::ModelChoice {
                 model: decode(&p["model"]["model"])?,
                 effort: decode(&p["model"]["effort"])?,
                 fast: decode(&p["model"]["fast"])?,

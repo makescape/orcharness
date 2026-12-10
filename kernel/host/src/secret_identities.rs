@@ -1,4 +1,4 @@
-//! The values of the secret broker's identities (flag `secrets.broker`, termorch-kernel-core
+//! The values of the secret broker's identities (flag `secrets.broker`, orcharness-kernel-core
 //! `harness::secret_broker`), in the machine's vault: the one that keeps the instances'
 //! API keys (keychain on macOS, else private files), under `secret-identity-<name>`.
 //!
@@ -7,10 +7,10 @@
 //! `secret-identities.json` declares, is never shown back, and is never shorter than the
 //! masking can see (it must be maskable in every answer and every output).
 use crate::providers::vault::Vault;
+use orcharness_kernel_core::engine_env::SecretValue;
+use orcharness_kernel_core::harness::{secret_identity_reference, SecretIdentities, SecretStore};
+use orcharness_kernel_core::secret_values::forms::MIN_FORM_CHARS;
 use std::path::Path;
-use termorch_kernel_core::engine_env::SecretValue;
-use termorch_kernel_core::harness::{secret_identity_reference, SecretIdentities, SecretStore};
-use termorch_kernel_core::secret_values::forms::MIN_FORM_CHARS;
 
 /// The machine's vault as the secret broker reads it.
 #[derive(Debug)]
@@ -104,9 +104,9 @@ fn vault_name(vault: &Vault) -> &'static str {
 
 /// What a window reads of the identities (`harness_secret_identities`): each as
 /// declared and whether the vault holds its value. Never a value.
-fn view(data_dir: &Path, vault: &Vault) -> termorch_rpc::modules::SecretIdentities {
-    use termorch_rpc::modules::{FileState, SecretIdentityEntry, SecretIdentityView};
-    let file = data_dir.join(termorch_kernel_core::harness::SECRET_IDENTITIES_FILE);
+fn view(data_dir: &Path, vault: &Vault) -> orcharness_rpc::modules::SecretIdentities {
+    use orcharness_rpc::modules::{FileState, SecretIdentityEntry, SecretIdentityView};
+    let file = data_dir.join(orcharness_kernel_core::harness::SECRET_IDENTITIES_FILE);
     let (state, reason, identities) = match SecretIdentities::read(data_dir) {
         Err(_) if !file.exists() => (FileState::Absent, None, Vec::new()),
         Err(reason) => (FileState::Refused, Some(reason), Vec::new()),
@@ -132,7 +132,7 @@ fn view(data_dir: &Path, vault: &Vault) -> termorch_rpc::modules::SecretIdentiti
             (FileState::Ready, None, views)
         }
     };
-    termorch_rpc::modules::SecretIdentities {
+    orcharness_rpc::modules::SecretIdentities {
         file: file.display().to_string(),
         state,
         reason,
@@ -146,14 +146,14 @@ impl crate::HarnessHost {
         let ready = self.ready_ref()?;
         crate::modules::require(
             &ready.flags,
-            termorch_kernel_core::flags::Flag::SecretsBroker,
+            orcharness_kernel_core::flags::Flag::SecretsBroker,
             "secrets broker",
         )?;
         Ok((ready.data_dir.clone(), Vault::for_machine(&ready.data_dir)))
     }
 
     /// The identities of this machine, for a window.
-    pub fn secret_identities(&self) -> Result<termorch_rpc::modules::SecretIdentities, String> {
+    pub fn secret_identities(&self) -> Result<orcharness_rpc::modules::SecretIdentities, String> {
         let (data_dir, vault) = self.broker()?;
         Ok(view(&data_dir, &vault))
     }
@@ -163,15 +163,15 @@ impl crate::HarnessHost {
     /// vault: nothing could use it any more, and it must not outlive its declaration.
     pub fn save_secret_identities(
         &self,
-        save: termorch_rpc::modules::SecretIdentitiesSave,
-    ) -> Result<termorch_rpc::modules::SecretIdentities, String> {
+        save: orcharness_rpc::modules::SecretIdentitiesSave,
+    ) -> Result<orcharness_rpc::modules::SecretIdentities, String> {
         let (data_dir, vault) = self.broker()?;
         let body = serde_json::to_string_pretty(
             &serde_json::json!({ "version": 1, "identities": save.identities }),
         )
         .map_err(|e| e.to_string())?;
         let declared = SecretIdentities::parse(&body)?;
-        let file = data_dir.join(termorch_kernel_core::harness::SECRET_IDENTITIES_FILE);
+        let file = data_dir.join(orcharness_kernel_core::harness::SECRET_IDENTITIES_FILE);
         let before = SecretIdentities::read(&data_dir);
         let readable = before.is_ok() || !file.exists();
         crate::modules::replace(&file, body.as_bytes(), readable)?;
@@ -195,8 +195,8 @@ impl crate::HarnessHost {
     /// Keeps the value of a declared identity in the machine's vault; never read back.
     pub fn set_secret_value(
         &self,
-        set: termorch_rpc::modules::SecretValueSet,
-    ) -> Result<termorch_rpc::modules::SecretIdentities, String> {
+        set: orcharness_rpc::modules::SecretValueSet,
+    ) -> Result<orcharness_rpc::modules::SecretIdentities, String> {
         let (data_dir, vault) = self.broker()?;
         store(&data_dir, &vault, &set.name, &SecretValue::new(set.value))?;
         Ok(view(&data_dir, &vault))
@@ -206,7 +206,7 @@ impl crate::HarnessHost {
     pub fn remove_secret_value(
         &self,
         name: &str,
-    ) -> Result<termorch_rpc::modules::SecretIdentities, String> {
+    ) -> Result<orcharness_rpc::modules::SecretIdentities, String> {
         let (data_dir, vault) = self.broker()?;
         remove(&vault, name)?;
         Ok(view(&data_dir, &vault))

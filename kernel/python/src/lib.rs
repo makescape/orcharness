@@ -19,6 +19,9 @@ pub use state::{Refusal, Restored, Saved, STATE_LIMIT};
 pub use supervisor::{Interrupter, KernelStart, KernelSupervisor};
 
 use crate::supervisor::MAX_RESTARTS;
+use orcharness_kernel_frames::{FrameError, FromKernel, Stream};
+pub use orcharness_kernel_frames::{SkipReason, StateSkip};
+use orcharness_kernel_sandbox::{SandboxError, SandboxProfile};
 use serde::Serialize;
 use serde_json::Value;
 use std::io::PipeWriter;
@@ -28,14 +31,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use termorch_kernel_frames::{FrameError, FromKernel, Stream};
-pub use termorch_kernel_frames::{SkipReason, StateSkip};
-use termorch_kernel_sandbox::{SandboxError, SandboxProfile};
 
 /// Roots the kernel may never read; shared with the engine profiles.
-pub use termorch_kernel_sandbox::default_denied_roots;
+pub use orcharness_kernel_sandbox::default_denied_roots;
 
-pub const KERNEL_SOURCE: &str = include_str!("../kernel/termorch_kernel_python.py");
+pub const KERNEL_SOURCE: &str = include_str!("../kernel/orcharness_kernel_python.py");
 
 #[derive(Debug, thiserror::Error)]
 pub enum KernelError {
@@ -49,14 +49,14 @@ pub enum KernelError {
     Channel(#[from] FrameError),
     #[error("{MAX_RESTARTS} kernel crashes in 5 min: restart suspended")]
     CrashLoop,
-    #[error("no Python 3 interpreter found (set TERMORCH_KERNEL_PYTHON)")]
+    #[error("no Python 3 interpreter found (set ORCHARNESS_KERNEL_PYTHON)")]
     NoPython,
 }
 
 #[derive(Debug, Clone)]
 pub struct KernelConfig {
     pub python: PathBuf,
-    /// Set when `python` is termorch's shared environment (DEV-ESC-95, 96): outside
+    /// Set when `python` is orcharness's shared environment (DEV-ESC-95, 96): outside
     /// the sandbox the kernel runs the task's own environment over it instead,
     /// inside it starts with the environment's matplotlib font cache.
     pub python_env: Option<python_env::TaskEnv>,
@@ -77,7 +77,7 @@ pub struct KernelConfig {
     /// fails, the home is denied for that launch. `None`: `HOME` is the scratch directory.
     pub home: Option<HomeAccess>,
     /// Paths of the worktree the kernel reads but never writes, existing or
-    /// not: the protected paths of the policy, which only a card lets termorch
+    /// not: the protected paths of the policy, which only a card lets orcharness
     /// write. Mean nothing outside the sandbox.
     pub write_denied: Vec<PathBuf>,
     /// The worktree's `.git` entry and the settings beneath it are never written
@@ -104,7 +104,7 @@ pub struct KernelConfig {
     /// An auxiliary session's read-only kernel (reviewer, compaction summary):
     /// in the bench container, where no other child is confined, it runs
     /// confined read-only by Landlock without namespaces, or is refused
-    /// (`termorch_kernel_sandbox::container_read_only_command`). Means nothing under any
+    /// (`orcharness_kernel_sandbox::container_read_only_command`). Means nothing under any
     /// other backend; needs `read_only`.
     pub confined_in_container: bool,
     pub exec_timeout: Duration,
@@ -112,14 +112,14 @@ pub struct KernelConfig {
     pub startup_timeout: Duration,
     /// Memory of the kernel and its processes, CPU time of a cell (DEV-ESC-87).
     pub limits: KernelLimits,
-    /// Optional `termorch` helpers, sent in the init frame: [`HELPER_SERVICE`] adds
-    /// `termorch.service`. Empty: the `termorch` object every kernel always had.
+    /// Optional `orcharness` helpers, sent in the init frame: [`HELPER_SERVICE`] adds
+    /// `orcharness.service`. Empty: the `orcharness` object every kernel always had.
     pub helpers: Vec<String>,
     /// The host-owned directory for retained output, read-only to a confined task kernel.
     pub retained_outputs: Option<PathBuf>,
 }
 
-/// `termorch.service(...)`, the secret broker's helper (flag `secrets.broker`).
+/// `orcharness.service(...)`, the secret broker's helper (flag `secrets.broker`).
 pub const HELPER_SERVICE: &str = "service";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -242,7 +242,7 @@ pub struct Kernel {
 #[cfg(test)]
 mod tests {
     use super::KERNEL_SOURCE;
-    use termorch_kernel_frames::{MAX_FRAME_BYTES, MAX_IMAGE_BYTES, MAX_IMAGE_EDGE};
+    use orcharness_kernel_frames::{MAX_FRAME_BYTES, MAX_IMAGE_BYTES, MAX_IMAGE_EDGE};
 
     /// The kernel shrinks an image to the limits the harness checks again.
     #[test]
@@ -270,7 +270,7 @@ mod tests {
 import os, sys
 
 sys.path.insert(0, sys.argv[1])
-from termorch_kernel_python import _seed_font_cache
+from orcharness_kernel_python import _seed_font_cache
 
 root = sys.argv[2]
 source = os.path.join(root, 'env', 'fontlist-v1.json')
@@ -279,9 +279,9 @@ open(source, 'w').write('{"fonts": 1}')
 os.chmod(source, 0o400)
 
 def seed(config):
-    os.environ.update(TERMORCH_KERNEL_FONT_CACHE=source, MPLCONFIGDIR=config)
+    os.environ.update(ORCHARNESS_KERNEL_FONT_CACHE=source, MPLCONFIGDIR=config)
     _seed_font_cache()
-    assert 'TERMORCH_KERNEL_FONT_CACHE' not in os.environ
+    assert 'ORCHARNESS_KERNEL_FONT_CACHE' not in os.environ
 
 config = os.path.join(root, 'home', '.matplotlib')
 seed(config)
@@ -332,7 +332,7 @@ _seed_font_cache()
 import hashlib, os, pickle, sys, threading, types
 
 sys.path.insert(0, sys.argv[1])
-from termorch_kernel_python import STATE_MAGIC, _restore, _snapshot
+from orcharness_kernel_python import STATE_MAGIC, _restore, _snapshot
 
 root = sys.argv[2]
 path = os.path.join(root, 'exchange')
@@ -348,7 +348,7 @@ class Counted:
         Counted.pickled += 1
         return (int, ())
 
-ns = {'__name__': '__main__', 'termorch': object(), '_': 1, 'x': 41, 'lock': threading.Lock(),
+ns = {'__name__': '__main__', 'orcharness': object(), '_': 1, 'x': 41, 'lock': threading.Lock(),
       'cell_function': cell_function, 'big': b'0' * 2000, 'array': Counted(), 'os': os,
       'y': 'kept', 'grows': [[bytes([i]) * 300 for i in range(4)]]}
 cell_function.__module__ = '__main__'
@@ -465,8 +465,8 @@ else:
 assert 'failed' not in _snapshot({'path': path, 'limit': 1 << 20, 'budget_ms': 60000}, ns)
 # The disk refuses a value's bytes (ENOSPC): the snapshot fails, the value is not called
 # unpicklable in a snapshot that would replace the previous one.
-import errno, termorch_kernel_python
-real_fdopen = termorch_kernel_python.os.fdopen
+import errno, orcharness_kernel_python
+real_fdopen = orcharness_kernel_python.os.fdopen
 class FullDisk:
     def __init__(self, file):
         self.file = file
@@ -480,7 +480,7 @@ class FullDisk:
         if b'F' * 100 in bytes(memoryview(chunk)):
             raise OSError(errno.ENOSPC, 'No space left on device')
         return self.file.write(chunk)
-termorch_kernel_python.os.fdopen = lambda *args: FullDisk(real_fdopen(*args))
+orcharness_kernel_python.os.fdopen = lambda *args: FullDisk(real_fdopen(*args))
 try:
     _snapshot({'path': path, 'limit': 1 << 20, 'budget_ms': 60000}, {'x': 1, 'full': b'F' * 5000})
 except OSError as error:
@@ -488,7 +488,7 @@ except OSError as error:
 else:
     raise AssertionError('a snapshot that lost a value to a full disk succeeded')
 finally:
-    termorch_kernel_python.os.fdopen = real_fdopen
+    orcharness_kernel_python.os.fdopen = real_fdopen
 
 try:
     import numpy, pandas
@@ -527,7 +527,7 @@ else:
 import sys
 
 sys.path.insert(0, sys.argv[1])
-from termorch_kernel_python import WebPage, _fetch
+from orcharness_kernel_python import WebPage, _fetch
 
 reply = dict(note='Untrusted content.', status=200, url='https://example.test/',
              content_type='text/plain', text='Page body' * 1000, truncated=True)

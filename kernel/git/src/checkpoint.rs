@@ -8,7 +8,7 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 /// Reads the history of a task, closed or not: from `dir`, or from `git_dir`
-/// for a task whose repository termorch keeps. For commits only: it runs no filter,
+/// for a task whose repository orcharness keeps. For commits only: it runs no filter,
 /// and needs none of the state of a work tree.
 pub fn read_history(dir: &Path, git_dir: Option<&Path>, args: &[&str]) -> Result<String, GitError> {
     let mut command = bare(dir, None);
@@ -29,7 +29,7 @@ pub fn read_history(dir: &Path, git_dir: Option<&Path>, args: &[&str]) -> Result
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// `git add -A -- .`, leaving out the files termorch cannot read (a task may ship
+/// `git add -A -- .`, leaving out the files orcharness cannot read (a task may ship
 /// execute-only binaries, mode 111): git refuses the whole add otherwise. They
 /// keep the state of the last snapshot. The paths come from git's own errors,
 /// so a file that becomes readable again is added at the next snapshot.
@@ -107,10 +107,10 @@ pub struct FileChange {
 }
 
 pub(crate) const IDENTITY: [(&str, &str); 4] = [
-    ("GIT_AUTHOR_NAME", "termorch"),
-    ("GIT_AUTHOR_EMAIL", "termorch@localhost"),
-    ("GIT_COMMITTER_NAME", "termorch"),
-    ("GIT_COMMITTER_EMAIL", "termorch@localhost"),
+    ("GIT_AUTHOR_NAME", "orcharness"),
+    ("GIT_AUTHOR_EMAIL", "orcharness@localhost"),
+    ("GIT_COMMITTER_NAME", "orcharness"),
+    ("GIT_COMMITTER_EMAIL", "orcharness@localhost"),
 ];
 
 /// A commit of the worktree as it was, on no ref yet.
@@ -144,7 +144,7 @@ impl Worktree {
             [
                 "update-ref",
                 "-m",
-                "termorch checkpoint",
+                "orcharness checkpoint",
                 &self.checkpoint_ref,
                 &frozen.commit,
                 &expected,
@@ -345,7 +345,7 @@ mod tests {
                     "user.name=Test",
                     "-c",
                     "user.email=test@example.invalid",
-                    // As termorch's own git reads it, without the system configuration:
+                    // As orcharness's own git reads it, without the system configuration:
                     // Git for Windows sets it there, and the checkout would differ.
                     "-c",
                     "core.autocrlf=false",
@@ -427,11 +427,11 @@ mod tests {
             Worktree::create(&repo, &dir.path().join("wt"), "attachments", "HEAD").unwrap();
         let scratch = dir.path().join("scratch");
         std::fs::create_dir_all(&scratch).unwrap();
-        let attachments = worktree.path.join(".termorch-attachments/batch");
+        let attachments = worktree.path.join(".orcharness-attachments/batch");
         std::fs::create_dir_all(&attachments).unwrap();
         std::fs::write(attachments.join("private.txt"), "private").unwrap();
         std::fs::write(
-            worktree.path.join(".termorch-attachments/.gitignore"),
+            worktree.path.join(".orcharness-attachments/.gitignore"),
             "!**\n",
         )
         .unwrap();
@@ -442,29 +442,29 @@ mod tests {
         assert!(!checkpoint
             .changes
             .iter()
-            .any(|c| c.path.starts_with(".termorch-attachments")));
+            .any(|c| c.path.starts_with(".orcharness-attachments")));
         let tree = git(
             &repo,
             ["ls-tree", "-r", "--name-only", &checkpoint.commit],
             &[],
         )
         .unwrap();
-        assert!(!tree.contains(".termorch-attachments"));
+        assert!(!tree.contains(".orcharness-attachments"));
         assert!(attachments.join("private.txt").exists());
-        std::fs::remove_file(worktree.path.join(".termorch-attachments/.gitignore")).unwrap();
+        std::fs::remove_file(worktree.path.join(".orcharness-attachments/.gitignore")).unwrap();
         std::fs::write(attachments.join("private.txt"), "still private").unwrap();
         std::fs::write(worktree.path.join("visible.txt"), "updated").unwrap();
         let second = worktree
             .checkpoint("attachments without ignore", &scratch)
             .unwrap();
         let tree = git(&repo, ["ls-tree", "-r", "--name-only", &second.commit], &[]).unwrap();
-        assert!(!tree.contains(".termorch-attachments"));
+        assert!(!tree.contains(".orcharness-attachments"));
         crate::apply_changes(&repo, &worktree.base, &second.commit).unwrap();
         assert_eq!(
             std::fs::read_to_string(repo.join("visible.txt")).unwrap(),
             "updated"
         );
-        assert!(!repo.join(".termorch-attachments").exists());
+        assert!(!repo.join(".orcharness-attachments").exists());
     }
 
     #[test]
@@ -500,7 +500,7 @@ mod tests {
         assert!(!entries.split('\0').any(crate::is_attachment_path));
         assert!(worktree
             .path
-            .join(".termorch-attachmentſ/private-1")
+            .join(".orcharness-attachmentſ/private-1")
             .exists());
     }
 
@@ -508,11 +508,11 @@ mod tests {
     fn tracked_attachments_in_a_legacy_base_refuse_a_new_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
         let repo = init_repo(dir.path());
-        std::fs::create_dir(repo.join(".termorch-attachments")).unwrap();
-        std::fs::write(repo.join(".termorch-attachments/private.txt"), "private").unwrap();
+        std::fs::create_dir(repo.join(".orcharness-attachments")).unwrap();
+        std::fs::write(repo.join(".orcharness-attachments/private.txt"), "private").unwrap();
         git(
             &repo,
-            ["add", "-f", ".termorch-attachments/private.txt"],
+            ["add", "-f", ".orcharness-attachments/private.txt"],
             &[],
         )
         .unwrap();
@@ -527,7 +527,7 @@ mod tests {
             Err(GitError::TrackedAttachments)
         ));
         assert_eq!(
-            std::fs::read_to_string(worktree.path.join(".termorch-attachments/private.txt"))
+            std::fs::read_to_string(worktree.path.join(".orcharness-attachments/private.txt"))
                 .unwrap(),
             "private"
         );
@@ -537,7 +537,7 @@ mod tests {
     fn a_unicode_attachment_alias_in_a_legacy_base_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let repo = init_repo(dir.path());
-        let name = ".TERMORCH-ATTACHMENTſ";
+        let name = ".ORCHARNESS-ATTACHMENTſ";
         std::fs::create_dir(repo.join(name)).unwrap();
         std::fs::write(repo.join(name).join("private"), "private").unwrap();
         git(&repo, ["add", "-f", "--", name], &[]).unwrap();

@@ -1,4 +1,4 @@
-//! What termorch knows of how each engine of the registry is distributed: its program's
+//! What orcharness knows of how each engine of the registry is distributed: its program's
 //! name, its npm packages and its own installer, if it has one. An engine absent from
 //! here (an ACP agent added later) is only recognized when Homebrew owns it.
 use std::path::{Path, PathBuf};
@@ -26,7 +26,7 @@ impl NativeInstaller {
     }
 
     /// The program a terminal runs. The window shows this (`codex update`), never the
-    /// path of the binary termorch starts.
+    /// path of the binary orcharness starts.
     pub(crate) fn program(self) -> &'static str {
         match self {
             Self::Claude => "claude",
@@ -114,7 +114,7 @@ mod tests {
     use super::*;
 
     /// Every engine of the registry is known here, or is generic by design: Antigravity
-    /// installs and updates by its own official installer, which termorch does not drive.
+    /// installs and updates by its own official installer, which orcharness does not drive.
     #[test]
     fn every_engine_of_the_registry_is_described() {
         for id in crate::engines::ENGINE_IDS.iter() {

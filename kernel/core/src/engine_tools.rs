@@ -1,4 +1,4 @@
-//! The tools termorch gives an engine besides `run_code`, the same for every provider:
+//! The tools orcharness gives an engine besides `run_code`, the same for every provider:
 //! `delegate`, read-only sub-agents, and the worker tools (DEV-ESC-71): `spawn_task`,
 //! `wait` and `result`, agents that write, each a task of its own, and `plan_tasks`
 //! (DEV-ESC-72), a graph of them the harness starts as their dependencies end. An engine crate lists
@@ -35,7 +35,7 @@ pub struct ToolSpec {
 }
 
 impl Capabilities {
-    /// The tools beside `run_code`, in the order the engine lists them: termorch's,
+    /// The tools beside `run_code`, in the order the engine lists them: orcharness's,
     /// then the native MCP tools of the task ([`Capabilities::mcp_tools`]).
     pub fn tools(&self) -> Vec<ToolSpec> {
         let mut tools = Vec::new();

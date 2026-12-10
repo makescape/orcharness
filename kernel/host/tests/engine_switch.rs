@@ -8,6 +8,10 @@
 //! in for the real ones, so no model runs.
 // The local daemon refuses to start when the server feature enables the SSH host backend.
 #![cfg(all(unix, not(feature = "server")))]
+use orcharness_kernel_core::flags::{write_file, Flag};
+use orcharness_kernel_host::daemon::client::{Client, CALL_LIMIT};
+use orcharness_kernel_host::daemon::local;
+use orcharness_kernel_sandbox::testing::{backend_or_skip, skip};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -15,12 +19,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use termorch_kernel_core::flags::{write_file, Flag};
-use termorch_kernel_host::daemon::client::{Client, CALL_LIMIT};
-use termorch_kernel_host::daemon::local;
-use termorch_kernel_sandbox::testing::{backend_or_skip, skip};
 
-const TERMORCH_KERNELD: &str = env!("CARGO_BIN_EXE_termorch-kerneld");
+const ORCHARNESS_KERNELD: &str = env!("CARGO_BIN_EXE_orcharness-kerneld");
 const FAKE_CLAUDE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../engine-claude/tests/fake_claude.py"
@@ -56,7 +56,7 @@ impl Write for Input {
     }
 }
 
-/// `termorch-kerneld --stdio`, its Claude Code and Codex the scripted ones.
+/// `orcharness-kerneld --stdio`, its Claude Code and Codex the scripted ones.
 struct Daemon {
     child: Child,
     input: Input,
@@ -72,12 +72,12 @@ impl Drop for Daemon {
 
 impl Daemon {
     fn start(setup: &Setup) -> Self {
-        let mut child = Command::new(TERMORCH_KERNELD)
+        let mut child = Command::new(ORCHARNESS_KERNELD)
             .arg(local::STDIO_ARG)
             .arg("--data")
             .arg(&setup.data)
-            .env("TERMORCH_KERNEL_CLAUDE", &setup.claude)
-            .env("TERMORCH_KERNEL_CODEX", &setup.codex)
+            .env("ORCHARNESS_KERNEL_CLAUDE", &setup.claude)
+            .env("ORCHARNESS_KERNEL_CODEX", &setup.codex)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -180,7 +180,10 @@ impl Daemon {
         self.input.0.lock().unwrap().take();
         let deadline = Instant::now() + WAIT;
         while self.child.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "termorch-kerneld does not stop");
+            assert!(
+                Instant::now() < deadline,
+                "orcharness-kerneld does not stop"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -203,7 +206,7 @@ impl Setup {
     /// the pid of its app-server to `codex.pid` at every start.
     fn new() -> Option<Self> {
         backend_or_skip()?;
-        let Some(python) = termorch_kernel_python::find_python() else {
+        let Some(python) = orcharness_kernel_python::find_python() else {
             skip("the fake engines are Python 3 scripts, not found here");
             return None;
         };
@@ -226,7 +229,7 @@ impl Setup {
                  [ -f '{root}/refuse_effort' ] && export FAKE_REFUSE_EFFORT=1\n\
                  FAKE_LOG='{root}/claude.log' FAKE_SIGNED_IN=1 FAKE_TURN=${{FAKE_TURN:-tool}} \
                  FAKE_CLAUDE_VERSION='{version}' exec '{python}' '{FAKE_CLAUDE}' \"$@\"\n",
-                version = termorch_kernel_engine_claude::CLAUDE_VERSION,
+                version = orcharness_kernel_engine_claude::CLAUDE_VERSION,
                 root = root.display(),
                 python = python.display(),
             ),
@@ -242,7 +245,7 @@ impl Setup {
                  exec '{python}' '{FAKE_CODEX}' FAKE_VERSION={version} FAKE_TURN=tool \
                  'FAKE_LOG={root}/codex.log' 'FAKE_PID={root}/codex.pid' \"$@\"\n",
                 python = python.display(),
-                version = termorch_kernel_engine_codex::CODEX_VERSION,
+                version = orcharness_kernel_engine_codex::CODEX_VERSION,
                 root = root.display(),
             ),
         );

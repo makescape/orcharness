@@ -3,16 +3,16 @@
 //! and MCP servers, and whose body is its instructions. The task's model runs one by its
 //! name, `delegate(agent=…)`, whatever the engine it was declared on.
 //!
-//! - From the task's folder, `.termorch/agents/*.md` (termorch's format) and `.claude/agents/*.md`
+//! - From the task's folder, `.orcharness/agents/*.md` (orcharness's format) and `.claude/agents/*.md`
 //!   (Claude Code's, [`file`]), from its root down to the folder of the session, only what
 //!   the user trusted ([`crate::harness::Harness::trusted_declarations`]), each file read
 //!   again and checked against the digest it was trusted with.
-//! - From the user's folder, `$XDG_CONFIG_HOME/termorch/agents` or `~/.config/termorch/agents`,
+//! - From the user's folder, `$XDG_CONFIG_HOME/orcharness/agents` or `~/.config/orcharness/agents`,
 //!   read on the host (`user_agents` of [`crate::harness::HarnessConfig`]).
-//! - Shipped with termorch, in its binary: `codex-review`, the « codex review ».
+//! - Shipped with orcharness, in its binary: `codex-review`, the « codex review ».
 //!
-//! On a name used twice, the deepest project folder wins, `.termorch` before `.claude`, then
-//! the user's, then termorch's. An agent never gets more than its task: its skills and MCP
+//! On a name used twice, the deepest project folder wins, `.orcharness` before `.claude`, then
+//! the user's, then orcharness's. An agent never gets more than its task: its skills and MCP
 //! servers are among the task's, and it is read-only like every sub-agent.
 mod catalog;
 mod declare;
@@ -33,14 +33,14 @@ use catalog::Context;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// The user's agents, for every project: `$XDG_CONFIG_HOME/termorch/agents`, else
-/// `~/.config/termorch/agents`, beside the user's rules and skills.
+/// The user's agents, for every project: `$XDG_CONFIG_HOME/orcharness/agents`, else
+/// `~/.config/orcharness/agents`, beside the user's rules and skills.
 pub fn user_agents_path() -> Option<PathBuf> {
     Some(user_config_dir()?.join("agents"))
 }
 
 pub(super) fn validate_system_agent(text: &str, name: &str) -> Result<(), String> {
-    let parsed = file::parse(text, file::Format::Termorch)?;
+    let parsed = file::parse(text, file::Format::Orcharness)?;
     if parsed.name != name || !parsed.notes.is_empty() {
         return Err("invalid name or settings".into());
     }
@@ -72,7 +72,7 @@ impl Harness {
     }
 
     /// The agents of a task in `root`: `trusted`, what the project's trust allows of it,
-    /// the user's and termorch's, kept to the task's `skills` and `mcp` servers and
+    /// the user's and orcharness's, kept to the task's `skills` and `mcp` servers and
     /// resolved against its `source` of sub-agents.
     pub(super) fn agents_in(
         &self,

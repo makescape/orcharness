@@ -3,12 +3,12 @@
 //! a spending limit ends the turn at once, journaled with its kind for the host to relay or
 //! wait.
 use crate::support::{harness, repo, tempdir, Collect};
+use orcharness_kernel::engine::{Engine, EngineError, EngineStep, ToolResult};
+use orcharness_kernel::permissions::{Decision, StaticApprover};
+use orcharness_kernel::refusal::Refusal;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use termorch_kernel::engine::{Engine, EngineError, EngineStep, ToolResult};
-use termorch_kernel::permissions::{Decision, StaticApprover};
-use termorch_kernel::refusal::Refusal;
 
 /// Refuses its first `refusals.len()` requests with each refusal in turn, then answers.
 struct Refusing {
@@ -59,7 +59,7 @@ impl Engine for Refusing {
     }
 }
 
-fn events(h: &termorch_kernel::Harness, task: &str) -> Vec<termorch_kernel::journal::Event> {
+fn events(h: &orcharness_kernel::Harness, task: &str) -> Vec<orcharness_kernel::journal::Event> {
     h.journal().events(task, 0, 1000).unwrap()
 }
 

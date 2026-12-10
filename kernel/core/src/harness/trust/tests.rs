@@ -1,10 +1,10 @@
 use super::*;
 use crate::harness::{HarnessConfig, NullSink};
 use crate::permissions::{Answer, Approver};
+use orcharness_kernel_store::journal::Journal;
 use std::collections::VecDeque;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use termorch_kernel_store::journal::Journal;
 
 /// Answers from a list, and notes what the journal held when each card came.
 struct Recorder {
@@ -43,7 +43,8 @@ impl Approver for Recorder {
 }
 
 fn runnable() -> bool {
-    termorch_kernel_sandbox::backend().is_some() && termorch_kernel_python::find_python().is_some()
+    orcharness_kernel_sandbox::backend().is_some()
+        && orcharness_kernel_python::find_python().is_some()
 }
 
 fn git(repo: &Path, args: &[&str]) {
@@ -77,7 +78,7 @@ fn repo(dir: &Path) -> PathBuf {
     .unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "init"]);
-    termorch_kernel_platform::canonicalize(&repo).unwrap()
+    orcharness_kernel_platform::canonicalize(&repo).unwrap()
 }
 
 fn harness(data: &Path, approver: Arc<dyn Approver>) -> Harness {

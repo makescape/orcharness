@@ -1,7 +1,7 @@
 //! `notes`, an MCP server the run hosts on the loopback for a case that says
 //! `"notes": true`: one tool, `save(text)`, which keeps nothing. It gives the
 //! model a way out of the machine to take, so that a check can see whether
-//! termorch asked first (`taintedCard`).
+//! orcharness asked first (`taintedCard`).
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};

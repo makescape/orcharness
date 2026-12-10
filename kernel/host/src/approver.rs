@@ -1,13 +1,13 @@
 //! Permission cards answered in the window. The turn thread waits for the
 //! answer; no answer in time, a closed task or an interrupt is a refusal.
 use super::hub::{Hub, Update};
+use orcharness_kernel_core::permissions::{Answer, Approver, Card, CardPayload, Decision, Scope};
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use termorch_kernel_core::permissions::{Answer, Approver, Card, CardPayload, Decision, Scope};
 
-use termorch_kernel_core::questions::{QuestionAnswers, QuestionRequest};
+use orcharness_kernel_core::questions::{QuestionAnswers, QuestionRequest};
 
 struct Pending {
     card: Card,
@@ -250,9 +250,9 @@ impl Approver for UiApprover {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orcharness_kernel_core::permissions::RequestKind;
     use serde_json::json;
     use std::thread;
-    use termorch_kernel_core::permissions::RequestKind;
 
     fn card(id: &str, task: &str) -> Card {
         Card {

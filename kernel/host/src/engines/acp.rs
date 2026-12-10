@@ -1,13 +1,13 @@
 //! The agents of the Agent Client Protocol, one registry entry each: what the window
 //! shows of them comes from their [`AcpAgent`], and they connect like any engine, with
 //! the task's capabilities, rules, notes and engine sandbox. An agent keeps its own
-//! login: it has no account of termorch's, its provider is itself.
+//! login: it has no account of orcharness's, its provider is itself.
 use super::{Connection, Driver, Entry, TokenReport, TURN_TIMEOUT};
 use crate::programs::{Choice, Machine, Managed, ProgramSpec};
+use orcharness_kernel_core::engine::{Engine, ModelInfo};
+use orcharness_kernel_engine_acp::engine::AcpEngine;
+use orcharness_kernel_engine_acp::{catalog, AcpAgent, AcpConfig};
 use std::path::Path;
-use termorch_kernel_core::engine::{Engine, ModelInfo};
-use termorch_kernel_engine_acp::engine::AcpEngine;
-use termorch_kernel_engine_acp::{catalog, AcpAgent, AcpConfig};
 
 /// The entry of `agent`. Its journal events are `engine.<id>.…`, its usage too.
 pub(super) fn entry(agent: &'static AcpAgent) -> Entry {
@@ -36,7 +36,7 @@ pub(super) fn entry(agent: &'static AcpAgent) -> Entry {
         native: false,
         trial: true,
         driver: Driver::Acp(agent),
-        // An agent termorch sets up has its program chosen like Codex's (DEV-ESC-82).
+        // An agent orcharness sets up has its program chosen like Codex's (DEV-ESC-82).
         program: agent.setup.map(|setup| ProgramSpec {
             env: setup.program_env,
             machine: Machine::OnPath(setup.command),
@@ -96,15 +96,15 @@ pub(super) fn models(agent: &'static AcpAgent, data_dir: &Path) -> Result<Vec<Mo
 /// The flags of a data directory whose tests run [`scripted`] (kept in its `flags.json`,
 /// read again by a [`crate::HarnessHost`] opened after): `engine.sandbox` off. The agent is
 /// a script of this repository and logs into a temporary folder, which the engine profile
-/// cannot read (both under denied roots); `termorch-kernel-engine-acp` tests the agent under it.
+/// cannot read (both under denied roots); `orcharness-kernel-engine-acp` tests the agent under it.
 #[cfg(all(test, unix))]
-pub(crate) fn unsandboxed(data_dir: &Path) -> termorch_kernel_core::flags::Flags {
-    use termorch_kernel_core::flags::{write_file, Flag, Flags};
+pub(crate) fn unsandboxed(data_dir: &Path) -> orcharness_kernel_core::flags::Flags {
+    use orcharness_kernel_core::flags::{write_file, Flag, Flags};
     write_file(data_dir, Flag::EngineSandbox, Some(false)).unwrap();
     Flags::load(data_dir, None, &[]).unwrap()
 }
 
-/// The scripted agent of `termorch-kernel-engine-acp` as an engine of the registry, for the tests
+/// The scripted agent of `orcharness-kernel-engine-acp` as an engine of the registry, for the tests
 /// of this crate: `turn` is its `FAKE_TURN`, and every message it gets is logged to `log`.
 /// It writes its pid to `<log>.pid`, and dies at its start while `<log>.broken` exists.
 #[cfg(all(test, unix))]
@@ -133,13 +133,13 @@ pub(crate) fn scripted_with(turn: &str, log: &Path, settings: &[&str]) -> super:
         name: "Scripted agent",
         logo: "scripted",
         program: |_| {
-            termorch_kernel_python::find_python()
+            orcharness_kernel_python::find_python()
                 .map_or_else(|| "python3".into(), |p| p.into_os_string())
         },
         args,
         agent_name: "fake-acp",
         version: "1.0.0",
-        env: termorch_kernel_engine_acp::no_env,
+        env: orcharness_kernel_engine_acp::no_env,
         loopback: false,
         setup: None,
     }));
@@ -150,19 +150,19 @@ pub(crate) fn scripted_with(turn: &str, log: &Path, settings: &[&str]) -> super:
 mod tests {
     use super::super::{connect, models, EngineChoice, EngineIdentity};
     use super::*;
+    use orcharness_kernel_core::permissions::{Decision, StaticApprover};
+    use orcharness_kernel_core::{Harness, HarnessConfig, NullSink};
     use serde_json::json;
     use std::process::Command;
     use std::sync::Arc;
-    use termorch_kernel_core::permissions::{Decision, StaticApprover};
-    use termorch_kernel_core::{Harness, HarnessConfig, NullSink};
 
-    /// The scripted agent of `termorch-kernel-engine-acp`, told its turn by its arguments.
+    /// The scripted agent of `orcharness-kernel-engine-acp`, told its turn by its arguments.
     static SCRIPTED: AcpAgent = AcpAgent {
         id: "scripted",
         name: "Scripted agent",
         logo: "scripted",
         program: |_| {
-            termorch_kernel_python::find_python()
+            orcharness_kernel_python::find_python()
                 .map_or_else(|| "python3".into(), |p| p.into_os_string())
         },
         args: &[
@@ -174,7 +174,7 @@ mod tests {
         ],
         agent_name: "fake-acp",
         version: "1.0.0",
-        env: termorch_kernel_engine_acp::no_env,
+        env: orcharness_kernel_engine_acp::no_env,
         loopback: false,
         setup: None,
     };
@@ -185,15 +185,15 @@ mod tests {
 
     /// OpenCode starts from the registry like any kernel engine: the program chosen for it,
     /// over ACP, its model acting through `run_code` only (a scripted agent answering as
-    /// OpenCode 2.2.6 stands for it; the real one is `termorch-kernel-engine-acp`'s contract).
+    /// OpenCode 2.2.6 stands for it; the real one is `orcharness-kernel-engine-acp`'s contract).
     #[test]
     fn opencode_starts_from_the_registry_as_a_kernel_engine() {
         use crate::programs::{Program, Source};
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
             return;
         }
-        let Some(python) = termorch_kernel_python::find_python() else {
-            termorch_kernel_sandbox::testing::skip(
+        let Some(python) = orcharness_kernel_python::find_python() else {
+            orcharness_kernel_sandbox::testing::skip(
                 "the scripted agent is a Python 3 script, not found here",
             );
             return;
@@ -246,7 +246,7 @@ mod tests {
             chosen: Some(Program {
                 path: program,
                 version: None,
-                compatibility: termorch_kernel_core::compat::Manifest::embedded()
+                compatibility: orcharness_kernel_core::compat::Manifest::embedded()
                     .resolve("opencode", "OpenCode", None),
             }),
             machine: None,
@@ -277,7 +277,7 @@ mod tests {
             Some(chosen),
         )
         .unwrap();
-        assert_eq!(engine.name(), "termorch-opencode");
+        assert_eq!(engine.name(), "orcharness-opencode");
         assert!(!engine.uses_native_tools());
         assert_eq!(
             opencode.confirm_isolation(engine.uses_native_tools()),
@@ -324,11 +324,11 @@ mod tests {
     /// The registry's own path, `connect` then a turn: a cell, its card, a checkpoint.
     #[test]
     fn the_registry_connects_an_acp_agent_that_runs_a_whole_turn() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
             return;
         }
-        if termorch_kernel_python::find_python().is_none() {
-            termorch_kernel_sandbox::testing::skip(
+        if orcharness_kernel_python::find_python().is_none() {
+            orcharness_kernel_sandbox::testing::skip(
                 "the scripted agent is a Python 3 script, not found here",
             );
             return;
@@ -383,7 +383,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(engine.name(), "termorch-scripted");
+        assert_eq!(engine.name(), "orcharness-scripted");
         let summary = harness
             .run_turn(&mut task, "Compute", engine.as_mut())
             .unwrap();

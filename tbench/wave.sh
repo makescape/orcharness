@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# Terminal-Bench wave on the termorch side, detached from the session that starts it.
+# Terminal-Bench wave on the orcharness side, detached from the session that starts it.
 #   setsid nohup tbench/wave.sh <job> [task pattern…] > <log> 2>&1 &
 # Without a pattern: the 63 tasks without GPUs from poc-testing-tmp/tbench/tasks (dataset downloaded by Harbor).
 # Optional environment (defaults reproduce the 1/11 audit): DATASET (Harbor dataset), TASK_PREFIX (task name
 # prefix in -i filters), TASKS (downloaded task directory, used without a pattern), JOBS (Harbor jobs directory),
-# BIN (Linux binaries), K (attempts per task), N (concurrent trials), ENGINE (codex, default, or claude: claude@termorch
+# BIN (Linux binaries), K (attempts per task), N (concurrent trials), ENGINE (codex, default, or claude: claude@orcharness
 # with CLAUDE_MODEL, TB_CLAUDE_EFFORT or CLAUDE_EFFORT (max by default, see
 # tools/bench/decisive/README.md#engine-versions-and-models), CLAUDE_VERSION (the Claude Code installed in each
 # container), and CLAUDE_AUTH,
 # api-key with the operator's ANTHROPIC_API_KEY or oauth with his CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`,
-# passed through by Harbor as for its claude-code agent, see tbench/termorch_kernel_agent.py and tbench/temoin-claude.sh).
-# H3 arms (tools/bench/decisive/README.md, G2): FLAGS (termorch-kernel flags, comma-separated, replacing the agent's default
-# `search.grep`) and REVIEW (termorch's review trigger: always, on_failure, manual), passed as agent kwargs;
+# passed through by Harbor as for its claude-code agent, see tbench/orcharness_kernel_agent.py and tbench/temoin-claude.sh).
+# H3 arms (tools/bench/decisive/README.md, G2): FLAGS (orcharness-kernel flags, comma-separated, replacing the agent's default
+# `search.grep`) and REVIEW (orcharness's review trigger: always, on_failure, manual), passed as agent kwargs;
 # With ENGINE=claude, FLAGS naming claude.sdk=on installs the Agent SDK bridge from BIN (needed by REVIEW).
 # G5 worktree pairs set WORKTREE=on with WORKERS=off or on.
 # AGENT_TIMEOUT scales every task's agent time limit (Harbor's --agent-timeout-multiplier), for a run with a time budget;
 # SETUP scales the agent's setup time limit (--agent-setup-timeout-multiplier), which many parallel installs exceed.
 # HARBOR_ENV picks Harbor's environment type (-e, docker by default), e.g. modal for the GPU tasks;
-# HARBOR_APP names the Modal app the sandboxes are grouped under (tbench-termorch by default).
+# HARBOR_APP names the Modal app the sandboxes are grouped under (tbench-orcharness by default).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 job=$1; shift
@@ -71,7 +71,7 @@ fi
 agent=()
 if [ -n "${FLAGS:-}" ]; then agent+=(--ak "flags=$FLAGS"); fi
 if [ -n "${REVIEW:-}" ]; then agent+=(--ak "review=$REVIEW"); fi
-# GOAL=<minutes>: termorch's goal loop (`run --goal`), the task's instruction as its objective.
+# GOAL=<minutes>: orcharness's goal loop (`run --goal`), the task's instruction as its objective.
 if [ -n "${GOAL:-}" ]; then agent+=(--ak "goal_minutes=$GOAL"); fi
 if [ "${WORKTREE:-off}" = on ]; then
   platform=$(docker info --format '{{.OSType}}/{{.Architecture}}')
@@ -91,10 +91,10 @@ if [ -n "${AGENT_TIMEOUT:-}" ]; then limits+=(--agent-timeout-multiplier "$AGENT
 if [ -n "${SETUP:-}" ]; then limits+=(--agent-setup-timeout-multiplier "$SETUP"); fi
 case ${HARBOR_ENV:-docker} in
   docker) ;;
-  modal) limits+=(-e modal --ek "app_name=${HARBOR_APP:-tbench-termorch}") ;;
+  modal) limits+=(-e modal --ek "app_name=${HARBOR_APP:-tbench-orcharness}") ;;
   *) echo "wave.sh : HARBOR_ENV docker ou modal, pas ${HARBOR_ENV}" >&2; exit 2 ;;
 esac
 exec harbor run -y -q -d "$dataset" "${filters[@]}" \
-  -a termorch_kernel_agent:TermorchAgent "${engine[@]}" ${agent[@]+"${agent[@]}"} ${limits[@]+"${limits[@]}"} \
+  -a orcharness_kernel_agent:OrcharnessAgent "${engine[@]}" ${agent[@]+"${agent[@]}"} ${limits[@]+"${limits[@]}"} \
   --ak "bin_dir=${BIN:-poc-testing-tmp/tbench/bin}" \
   -k "${K:-1}" -o "${JOBS:-poc-testing-tmp/tbench/jobs}" --job-name "$job" -n "${N:-4}"

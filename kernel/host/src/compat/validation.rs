@@ -1,12 +1,12 @@
 //! Local, model-free contract results. A manifest can revoke them, never create them.
-//! Reading and matching them is `termorch_kernel_core::compat::validation`'s, shared with the CLI;
+//! Reading and matching them is `orcharness_kernel_core::compat::validation`'s, shared with the CLI;
 //! here, what records one after its suite ran ([`runner`], which needs cargo).
 use super::{Current, Manifest};
 use std::path::Path;
 use std::sync::Arc;
 pub mod runner;
 
-pub use termorch_kernel_core::compat::validation::{platform, read, Validation, FILE, MAX_BYTES};
+pub use orcharness_kernel_core::compat::validation::{platform, read, Validation, FILE, MAX_BYTES};
 
 /// Compatibility alias for the first version of the local validation tool.
 pub fn contract() -> String {
@@ -40,7 +40,7 @@ pub fn save(data_dir: &Path, validation: Validation) -> Result<(), String> {
     #[cfg(unix)]
     let _lock = {
         use std::os::fd::AsRawFd;
-        let lock = termorch_kernel_platform::private_file(
+        let lock = orcharness_kernel_platform::private_file(
             std::fs::OpenOptions::new().write(true).create(true),
         )
         .open(data_dir.join("compat-validations.lock"))
@@ -62,7 +62,7 @@ pub fn save(data_dir: &Path, validation: Validation) -> Result<(), String> {
         return Err("too many local validations".into());
     }
     let mut file = tempfile::NamedTempFile::new_in(data_dir).map_err(|e| e.to_string())?;
-    termorch_kernel_platform::restrict_file(file.path()).map_err(|e| e.to_string())?;
+    orcharness_kernel_platform::restrict_file(file.path()).map_err(|e| e.to_string())?;
     file.write_all(&bytes)
         .and_then(|()| file.as_file().sync_all())
         .map_err(|e| e.to_string())?;
@@ -92,13 +92,13 @@ pub(super) fn apply(mut current: Current, data_dir: &Path) -> Current {
             .and_then(|engine| engine.contract())
             .map(|contract| contract.digest())
     };
-    match termorch_kernel_core::compat::validation::matching(data_dir, digest) {
+    match orcharness_kernel_core::compat::validation::matching(data_dir, digest) {
         Ok(found) => manifest.set_local_versions(found),
         Err(error) => {
             manifest.set_local_versions(Vec::new());
             eprintln!(
-                "[termorch] {}",
-                termorch_kernel_core::compat::validation::ignored(&error)
+                "[orcharness] {}",
+                orcharness_kernel_core::compat::validation::ignored(&error)
             );
         }
     }

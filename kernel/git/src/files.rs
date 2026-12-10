@@ -308,7 +308,7 @@ mod tests {
         let found = checkout(&root.join("ignored")).unwrap();
         assert_eq!(
             found.root,
-            termorch_kernel_platform::canonicalize(root).unwrap()
+            orcharness_kernel_platform::canonicalize(root).unwrap()
         );
         assert_eq!(found.head, wt.base);
         assert_eq!(found.common_dir, wt.common_dir().unwrap());

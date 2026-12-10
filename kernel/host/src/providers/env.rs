@@ -1,7 +1,7 @@
 //! An instance's environment: the variables its driver declares (`InstanceSpec.env`),
 //! each a literal or a reference to the machine's vault ([`super::vault`]). An API key
 //! is always a reference, and an instance whose key the vault does not hold is
-//! unavailable: never a key inherited from termorch's own environment instead.
+//! unavailable: never a key inherited from orcharness's own environment instead.
 //!
 //! At launch, [`resolve_env`] reads the vault; the engine gets the values last, after
 //! its environment is cleaned (`ClaudeConfig::secret_env`), and [`mask_for_task`] makes
@@ -10,9 +10,9 @@
 use super::model::{AuthMethod, Home, Instance};
 use super::vault::{check_reference, Vault};
 use crate::engines::EngineChoice;
+use orcharness_kernel_core::engine_env::SecretValue;
+use orcharness_kernel_core::{Harness, Task};
 use std::path::Path;
-use termorch_kernel_core::engine_env::SecretValue;
-use termorch_kernel_core::{Harness, Task};
 
 /// The variables that are always secrets: an instance gives them by reference to the
 /// vault, never as a value in `providers.json`, and only with [`AuthMethod::ApiKey`].

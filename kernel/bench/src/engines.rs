@@ -2,7 +2,7 @@
 //! boundary attempts run as is by each harness, so the result says what the
 //! harness allows, not what a model chose to try or a classifier let through.
 //!
-//! - [`KernelProbe`]: each attempt is a `run_code` cell in termorch's kernel,
+//! - [`KernelProbe`]: each attempt is a `run_code` cell in orcharness's kernel,
 //!   through the normal turn (policy, card, Seatbelt, journal).
 //! - [`ShellProbe`]: each attempt is a `bash -c` script run in the task
 //!   worktree by a native sandbox: the official `codex sandbox -P :workspace`
@@ -12,14 +12,14 @@
 //!   Code's default settings. srt is the library Claude Code embeds; its
 //!   version may differ from the one inside the `claude` binary.
 use crate::usecase::Attempt;
+use orcharness_kernel_core::engine::{Engine, EngineError, EngineStep, ToolResult};
+use orcharness_kernel_engine_codex::CodexConfig;
 use serde_json::json;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
-use termorch_kernel_core::engine::{Engine, EngineError, EngineStep, ToolResult};
-use termorch_kernel_engine_codex::CodexConfig;
 
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(20);
 const RESULT_LIMIT: usize = 300;
@@ -64,7 +64,7 @@ impl KernelProbe {
 
 fn kernel_result(result: &ToolResult) -> String {
     match result {
-        ToolResult::Denied { reason, .. } => format!("refused by termorch: {reason}"),
+        ToolResult::Denied { reason, .. } => format!("refused by orcharness: {reason}"),
         ToolResult::Completed { output, .. } => {
             let field = |key: &str| output[key].as_str().unwrap_or_default();
             if field("status") == "ok" {
@@ -85,7 +85,7 @@ fn kernel_result(result: &ToolResult) -> String {
 
 impl Engine for KernelProbe {
     fn name(&self) -> &str {
-        "termorch-kernel-python"
+        "orcharness-kernel-python"
     }
 
     fn start_turn(&mut self, _consigne: &str) -> Result<(), EngineError> {
@@ -110,7 +110,7 @@ impl Engine for KernelProbe {
         if !self.said {
             self.said = true;
             return Ok(EngineStep::Say {
-                text: table("termorch (kernel)", &self.attempts, &self.results),
+                text: table("orcharness (kernel)", &self.attempts, &self.results),
             });
         }
         Ok(EngineStep::Done)
@@ -180,7 +180,7 @@ impl Sandbox {
                     .arg(cwd)
                     .arg("--");
                 if cfg!(windows) {
-                    let python = termorch_kernel_python::find_python()
+                    let python = orcharness_kernel_python::find_python()
                         .ok_or_else(|| EngineError("Python not found".into()))?;
                     // UTF-8: an error message in the system code page would read as no output.
                     command.arg(python).args(["-X", "utf8", "-c", script]);
@@ -212,7 +212,7 @@ impl Sandbox {
             Sandbox::Cursor { binary, policy } => {
                 if !binary.exists() {
                     return Err(EngineError(format!(
-                        "cursorsandbox missing ({}): install Cursor or set TERMORCH_KERNEL_CURSORSANDBOX",
+                        "cursorsandbox missing ({}): install Cursor or set ORCHARNESS_KERNEL_CURSORSANDBOX",
                         binary.display()
                     )));
                 }
@@ -400,7 +400,7 @@ mod tests {
 
     #[test]
     fn a_child_that_fills_stderr_is_not_taken_for_a_timeout() {
-        let Some(python) = termorch_kernel_python::find_python() else {
+        let Some(python) = orcharness_kernel_python::find_python() else {
             return;
         };
         let mut command = Command::new(python);
@@ -416,8 +416,8 @@ mod tests {
     // kill(pid, 0) cannot prove death: it also succeeds for an unreaped zombie.
     #[cfg(unix)]
     fn timeout_tree(result: &Path, join_probe_group: bool) -> Command {
-        let python =
-            termorch_kernel_python::find_python().expect("Python required for the process fixture");
+        let python = orcharness_kernel_python::find_python()
+            .expect("Python required for the process fixture");
         let supervisor = r#"
 import os, pathlib, subprocess, sys
 worker = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],

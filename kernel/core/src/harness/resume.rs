@@ -14,10 +14,10 @@ pub use reopen::{unfinished_turn, Reopened};
 
 #[cfg(test)]
 mod tests {
+    use orcharness_kernel_store::journal::Event;
     use serde_json::Value;
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use termorch_kernel_store::journal::Event;
 
     pub(crate) fn repo(dir: &Path) -> PathBuf {
         let repo = dir.join("repo");

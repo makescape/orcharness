@@ -31,7 +31,7 @@ pub(crate) struct SystemProbe {
 impl SystemProbe {
     pub(crate) fn new() -> Self {
         Self {
-            path: termorch_kernel_platform::shell_path::login_path(),
+            path: orcharness_kernel_platform::shell_path::login_path(),
         }
     }
 }
@@ -53,7 +53,7 @@ impl Probe for SystemProbe {
     }
 
     fn find(&self, name: &str) -> Option<PathBuf> {
-        termorch_kernel_platform::shell_path::find_all(name, &self.path)
+        orcharness_kernel_platform::shell_path::find_all(name, &self.path)
             .into_iter()
             .next()
     }

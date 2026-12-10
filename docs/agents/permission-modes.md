@@ -8,7 +8,7 @@ case-sensitive. This avoids a bypass on filesystems such as ext4, where case sen
 including for paths that do not yet exist. Linux and Windows use Unicode normalization and case folding; macOS uses
 Core Foundation's nonliteral case-insensitive comparison. The host still refuses links during the actual write.
 
-A session has a mode, chosen at creation and changeable later: `PermissionMode` (`termorch-kernel-core/src/permissions.rs`),
+A session has a mode, chosen at creation and changeable later: `PermissionMode` (`orcharness-kernel-core/src/permissions.rs`),
 journaled in `task.created` then `task.mode_changed`, and read on resume. **Plan** (`plan`): read-only kernel
 (`read_only`, the worktree changes from `writable` to `readable` in the profile), `tool:run_code` without a card,
 and `fs.write` and [web HostCalls](web-access.md) refused. The mode is also sent to the engine (`Engine::set_mode`):
@@ -24,10 +24,10 @@ closing remark. After proposing it, the model is told to end the turn with at mo
 repeating the plan or its questions. Native Claude Code keeps its own Plan mode. The direct `claude -p` kernel path
 uses the generic Plan instructions.
 Interactive engine questions can be asked in any permission mode, including Full access, and use the separate
-[question RPC](termorch-kerneld-daemon.md#interactive-questions) without affecting authorization.
+[question RPC](orcharness-kerneld-daemon.md#interactive-questions) without affecting authorization.
 **Ask** (`ask`, the default for the harness and CLI): policy as is, sandboxed kernel.
 In interactive Linux sessions with a confined kernel, Ask and Auto support
-`termorch.host_command(argv, reason)` for a foreground command that needs the host, including SSH and Docker.
+`orcharness.host_command(argv, reason)` for a foreground command that needs the host, including SSH and Docker.
 Pass an absolute executable and individual arguments. The card identifies the work directory, arguments and
 reason. Each invocation requires its own human decision, even if an earlier cell or command was approved.
 The command runs with the host account's rights in the task directory. It can read or change anything that
@@ -39,7 +39,7 @@ sandbox refusing a socket (`permission denied` or `operation not permitted` with
 receives carries a `hostCommand` hint naming this route. For SSH use noninteractive options
 such as `-o BatchMode=yes`. Local interruption signals the command's process group. Remote processes
 have their own lifecycle. The command receives PATH, HOME, LANG and SSH_AUTH_SOCK only.
-The daemon exposes this operation to the primary task in termorch mode. Plan, static approvals,
+The daemon exposes this operation to the primary task in orcharness mode. Plan, static approvals,
 orchestration-bound tasks and workers cannot use it. Engine-native execution requests remain disabled.
 
 **Auto** (`auto`): the harness waives its routine `tool:run_code` card and keeps the kernel sandboxed. As in Claude Code's
@@ -47,11 +47,11 @@ auto mode, a clean `web.fetch` or `web.search` and a write to `Cargo.lock` or `b
 card (05/12/2026). A tainted web call keeps its own card ([taint](taint.md)), and an explicit `Deny` rule still
 refuses. `.env`, `.github`, the skill folders and `secret.call` keep their card; `.git` stays refused. An `mcp.call`
 follows the MCP rules below ([MCP tools](#mcp-tools)).
-For `claude@termorch` with the SDK bridge, `claude.auto_classifier` is experimental and off by default. With a kernel
+For `claude@orcharness` with the SDK bridge, `claude.auto_classifier` is experimental and off by default. With a kernel
 confined by Seatbelt, AppContainer or Landlock, the bridge uses Claude Code's `default` permission mode and allows
 registered kernel tools locally. The harness policy and sandbox are the only filters for `run_code`. The harness still
 applies its policy to each HostCall made from the cell.
-Enable the flag in the app or with `termorch-kernel flags set claude.auto_classifier on` to use Claude Code's `auto`
+Enable the flag in the app or with `orcharness-kernel flags set claude.auto_classifier on` to use Claude Code's `auto`
 permission mode, which classifies `run_code` and can ask for a human decision. The app applies the setting at the next
 harness start. A refusal before the harness receives the call is recorded as `tool.denied` with `source: "engine"`, the
 tool ID, name and redacted reason. Before closing the turn, the harness sends one recovery note per refused cell in the
@@ -62,7 +62,7 @@ Windows), with the user's PATH and HOME, without engine variables (`is_engine_va
 refusal: `.git` remains forbidden everywhere. Policy protected paths (`protected_paths`: `.env`, `.github`, `Cargo.lock`,
 `bun.lock`) are read-only in the kernel profile whether or not they exist (DEV-ESC-30, 07/11/2026):
 `Policy::write_protected` gives them to `SandboxProfile.write_denied`, without copying the list. In Ask,
-`open()` or a subprocess fails there (`PermissionError`); only `termorch.write_file` writes them, through the host, after
+`open()` or a subprocess fails there (`PermissionError`); only `orcharness.write_file` writes them, through the host, after
 its card. Auto leaves `Cargo.lock` and `bun.lock` out of the profile, so `cargo` or `bun` in a cell updates them; the
 other protected paths stay read-only there. Seatbelt also refuses to rename a folder that leads to a nested protected path. The refusal is not journaled
 (no `tool.denied`): the sandbox only reports it to the cell, and `kernel.files` sees no change. Plan was already
@@ -88,7 +88,7 @@ top-level file. Windows applies none of it (`windows.md`). Not covered on any pl
 repository of a worktree task also gets, in Plan, Ask and Auto, that task's common git dir, its checkout's `.git`
 entry and the files its configuration includes in `write_denied` (06/12/2026, replacing the refusal of the folder):
 held whole, objects included, as any protected path that exists at launch, on macOS, Linux (with or without
-namespaces) and Windows. `termorch.write_file` refuses them in every mode, a card answered yes included. Full
+namespaces) and Windows. `orcharness.write_file` refuses them in every mode, a card answered yes included. Full
 access holds nothing in the kernel and opens the folder all the same ([session placement](session-placement.md)). **Codex and Claude Code remain confined in every mode while `engine.sandbox` is on under a confining backend**: it only acts through the
 kernel, so a sandbox is still required to start it. T3 Code and Synara do not isolate anything and pass the mode to the
 engine. Console side: `permission-modes.ts`. "Nouvelle session" (new session) offers the choice, with Auto as the default
@@ -102,7 +102,7 @@ whose rights change (Full access, Plan, and between Ask and Auto, where the lock
 restarts, and its Python state is lost. The engine learns this through a note placed
 before the next message, kept in `task.mode_changed` and absent from `turn.started` (`PermissionMode::change_note`: the
 mode, then its kernel, "This replaces what you were told of the kernel before."). When a session starts in a mode other
-than Ask, `engine_notes` in `termorch-kernel-host` passes the mode note (`PermissionMode::engine_note`). The Plan note also
+than Ask, `engine_notes` in `orcharness-kernel-host` passes the mode note (`PermissionMode::engine_note`). The Plan note also
 asks the model to read the code first and give a complete plan with verification steps. In kernel sessions without a
 question tool, including ACP and OpenRouter, it asks for assumptions and open questions at the end of the plan. The
 note defers to the engine's workflow and template in engine-native Plan modes such as Codex's.
@@ -112,7 +112,7 @@ note defers to the engine's workflow and template in engine-native Plan modes su
 08/11/2026. `INSTRUCTIONS` promised everyone "The network is off and the home directory is unreadable" and "an isolated
 Python kernel", false in Full access and on an SSH machine falling back to `host` (`remote-hosts.md`). **Decision**: as
 with the Python sentence (DEV-ESC-83), the kernel sentence is based on what actually holds it, the mode and backend, and
-promises nothing else. Sole owner: `PermissionMode::kernel_note(Confinement)` (`termorch-kernel-core/src/permissions.rs`);
+promises nothing else. Sole owner: `PermissionMode::kernel_note(Confinement)` (`orcharness-kernel-core/src/permissions.rs`);
 `Confinement::current()` reads the process backend: `Sandbox` (Seatbelt, AppContainer, Landlock), `Host`, or `None` in
 the bench container, whose prompt (`container_instructions`) says everything and does not change. `INSTRUCTIONS` no
 longer says anything about the network or HOME ("runs your code in a Python kernel"). The sentence goes at the start of
@@ -134,9 +134,9 @@ A sub-agent (`delegate`, read-only kernel in all modes) reads the Plan sentence 
 The home directory on Linux (issue #179, owner decision of 09/12/2026, as Codex's `workspace-write` sandbox): a
 sandboxed kernel of a task, in Ask, Auto and Plan and its sub-agents alike, reads the user's home read-only, so that a
 task opened in one project can read the user's other projects. The hidden paths are `taint::SECRET_STORES` and
-termorch's data directory; `HOME` is the real home. Details in [Linux](linux.md#the-users-home). macOS (Seatbelt)
+orcharness's data directory; `HOME` is the real home. Details in [Linux](linux.md#the-users-home). macOS (Seatbelt)
 and Windows (AppContainer) keep hiding the home: neither was run with it, and their sentence still says so. Mode notes no
-longer mention the kernel (Plan: "`run_code` runs without asking, and writing a file with `termorch.write_file` is
+longer mention the kernel (Plan: "`run_code` runs without asking, and writing a file with `orcharness.write_file` is
 refused…"; Ask: "`run_code` needs a human's approval."; Auto: "The harness runs routine `run_code` calls, clean web
 searches and fetches when available and permitted, and writes to `Cargo.lock` and `bun.lock` without asking. Any other
 host call made from a cell still follows the harness permission policy."; Full access:
@@ -148,39 +148,39 @@ backend there), Windows and Linux.
 
 ## Engine sandbox (`engine.sandbox`)
 
-Active by default on macOS, Linux and Windows (DEV-ESC-85, 08/11/2026; it was already active on Windows): in termorch mode,
-codex app-server and Claude Code run under their own profile (`Services::Engine` in `termorch-kernel-sandbox`, built by
+Active by default on macOS, Linux and Windows (DEV-ESC-85, 08/11/2026; it was already active on Windows): in orcharness mode,
+codex app-server and Claude Code run under their own profile (`Services::Engine` in `orcharness-kernel-sandbox`, built by
 `EngineSandbox::profile`); OpenCode, a kernel engine driven over ACP in the app, the CLI and the bench (01/12/2026), asks for `Services::EngineLoopback` (Linux: a network
 namespace of its own, see [Linux](linux.md); refused on Windows). In broad terms the engine writes its account folders (with the Claude CLI account on macOS, also its CLI files) and reads the worktrees, the task folder and its own
 program; the exact rights and network limits differ per backend and are the code's: `seatbelt.rs`, `linux/rules.rs` and
 `linux/filter.rs` (see [Linux](linux.md)), `appcontainer/` (see [Windows](windows.md)). **Not covered** (checked 01/12/2026): native ACP agents (`agy`, on standby: only in a build with the cargo feature
 `agy`, [native ACP agents](acp-native-agents.md#standby-the-cargo-feature-agy)), which `native()` in
-`termorch-kernel-engine-acp/src/native/mod.rs` takes out of the engine sandbox: they run with the rights of the user's
-account. OpenCode's former native driver, which started `opencode serve` without any wrapper, is removed (01/12/2026). Previously, on macOS and Linux, the engine was kept on termorch's tools only by its configuration
+`orcharness-kernel-engine-acp/src/native/mod.rs` takes out of the engine sandbox: they run with the rights of the user's
+account. OpenCode's former native driver, which started `opencode serve` without any wrapper, is removed (01/12/2026). Previously, on macOS and Linux, the engine was kept on orcharness's tools only by its configuration
 (`--tools ""`, `check_init`, OpenCode configuration); the sandbox is the defense in depth. It changes nothing about the
 kernel, which keeps its own profile, or the modes: Full access takes the kernel out of the sandbox, never the engine.
 
-- **Where it applies**: `engine_sandboxed` in `termorch-kernel-core` (`engine.rs`), sole owner, requires the flag and a backend
-  that confines. `termorch-kernel-server` under Landlock is included (DEV-ESC-86, 08/11/2026: active by default, same refusals as
-the Linux app, `remote-hosts.md`). Under `host` (`termorch-kernel-server` without Landlock) and `container` (Terminal-Bench
+- **Where it applies**: `engine_sandboxed` in `orcharness-kernel-core` (`engine.rs`), sole owner, requires the flag and a backend
+  that confines. `orcharness-kernel-server` under Landlock is included (DEV-ESC-86, 08/11/2026: active by default, same refusals as
+the Linux app, `remote-hosts.md`). Under `host` (`orcharness-kernel-server` without Landlock) and `container` (Terminal-Bench
 bench), children run without a wrapper: no profile is applied, `engine_sandbox` returns `None`, and `harness_status`
 says `engineSandbox: false`. Without a backend (Linux without Landlock), nothing starts, including the engine. Linux
 without user namespaces (neither for the launcher nor through bwrap) confines with Landlock and seccomp alone (partial confinement, `sandboxReason` of
 `harness_status`, `linux.md`): the engine sandbox stays on, with the same file and TCP rules, minus what that section
 lists. Bench
 native modes (`codex@natif`, `claude@natif`, `claude@bypass`) launch their own sandbox, which macOS does not allow to be
-nested: the flag still applies only to termorch mode.
-- **Turning it off**: `"engine.sandbox": false` in the data folder's `flags.json` (`termorch-kernel flags set
-  engine.sandbox off`), `TERMORCH_KERNEL_FLAGS=engine.sandbox=off`, or `--flag engine.sandbox=off` for a CLI command; the app
+nested: the flag still applies only to orcharness mode.
+- **Turning it off**: `"engine.sandbox": false` in the data folder's `flags.json` (`orcharness-kernel flags set
+  engine.sandbox off`), `ORCHARNESS_KERNEL_FLAGS=engine.sandbox=off`, or `--flag engine.sandbox=off` for a CLI command; the app
   rereads its flags at launch. `task.created.flags` journals the value and its source (`default`, `file`, `env`, `cli`),
   and `harness_status` returns the source (`engineSandboxSource`) for "Réglages → Sandbox" (Settings → Sandbox), which shows the state, where
   it comes from and how to turn it off or back on.
 - **Engine programs**: besides the program (or Codex release, `releases/<version>`), the profile reads what a package
-  manager installed alongside it (`program_support` in `termorch-kernel-sandbox`, except Windows): the highest `node_modules`
+  manager installed alongside it (`program_support` in `orcharness-kernel-sandbox`, except Windows): the highest `node_modules`
   folder containing it (Codex's native binary is the neighboring `@openai/codex-<platform>` package; pnpm links it from
   `.pnpm`) and its first-line interpreter (`#!/usr/bin/env node`), searched in the login shell's PATH. Codex keeps that tree for its
   launcher script only: a native Codex reads its package (its `codex-package.json` root) or its own file, never the
-  `node_modules` around it (`engine_profile` in `termorch-kernel-engine-codex`). Codex in termorch
+  `node_modules` around it (`engine_profile` in `orcharness-kernel-engine-codex`). Codex in orcharness
   mode receives this PATH, as do Claude Code and ACP agents: an app launched from the desktop does not inherit it, and
   `node` was missing for the npm Codex. Measured 08/11/2026 (macOS 26, Seatbelt): without this change, Codex 0.164.0
   installed by `bun add -g` in HOME failed under the sandbox ("Missing optional dependency @openai/codex-darwin-arm64");
@@ -205,10 +205,10 @@ nested: the flag still applies only to termorch mode.
   without which its `bin/claude.exe` remains a script that fails even outside the sandbox) failed under the sandbox
   ("Cannot find module …/codex.js", "Operation not permitted"); after, they start.
 - **Engine environment** (DEV-ESC-97, 08/11/2026): a cmux terminal exports
-  `NODE_OPTIONS=--require=/var/folders/…/restore-node-options.cjs --max-old-space-size=4096`. termorch launched from there
+  `NODE_OPTIONS=--require=/var/folders/…/restore-node-options.cjs --max-old-space-size=4096`. orcharness launched from there
   (CLI, bench, `bun run desktop:dev`) passed it to the engine; under the sandbox this file is unreadable and npm or Bun
   Codex died at startup ("Cannot find module …preload"). Outside the sandbox, the engine would load code belonging
-  neither to it nor to termorch. Rule, sole owner `engine_env` in `termorch-kernel-core`, applied by each engine crate to all
+  neither to it nor to orcharness. Rule, sole owner `engine_env` in `orcharness-kernel-core`, applied by each engine crate to all
   processes it starts (Codex, Claude Code, ACP agents, in every mode, sandboxed or not):
   - `NODE_OPTIONS` is passed only if every option is on an allowlist that does not load code or a file (memory:
     `--max-old-space-size`, `--max-semi-space-size`, `--stack-trace-limit`; diagnostics: `--enable-source-maps`,
@@ -224,7 +224,7 @@ nested: the flag still applies only to termorch mode.
   - The Codex and Claude Code engine launchers retain `BUN_INSTALL`, `PNPM_HOME` and `npm_config_*`. These are
     installer settings; `BUN_INSTALL` only changes Codex's `CODEX_MANAGED_BY_BUN` indication.
   - ACP sessions, side commands, interactive login programs and host version and maintenance probes start from an empty environment. The
-    shared allowlist in `termorch-kernel-engine-acp` includes the login shell's PATH, locale and terminal settings,
+    shared allowlist in `orcharness-kernel-engine-acp` includes the login shell's PATH, locale and terminal settings,
     platform startup variables, proxies, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE` and safe `NODE_OPTIONS`
     as checked by `engine_env::passes`. Commands add the agent's profile or private probe folders explicitly.
     Login scripts read allowlisted variables, including `TERM`, `COLORTERM`, `LANG`, proxies and CA settings, from the
@@ -237,8 +237,8 @@ nested: the flag still applies only to termorch mode.
     A sub-agent (`delegate`) uses the same filter. `agent.started` carries no separate list.
   Tests: offline unit tests (`engine_env`, `program_support` with pnpm 11 layout); real installations, ignored by default
   because they require the network and all three installers (in a temporary folder, never the user's installations):
-  `TERMORCH_KERNEL_CONTRACT_REQUIRED=1 cargo test -p termorch-kernel-engine-codex --test installers -- --ignored` and
-  `TERMORCH_KERNEL_CONTRACT_REQUIRED=1 cargo test -p termorch-kernel-engine-claude --test installers -- --ignored`. Measured 08/11/2026
+  `ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1 cargo test -p orcharness-kernel-engine-codex --test installers -- --ignored` and
+  `ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1 cargo test -p orcharness-kernel-engine-claude --test installers -- --ignored`. Measured 08/11/2026
   (macOS, Seatbelt, npm 10.9, pnpm 11.23, Bun 1.4.4): Codex 0.164.0 and Claude Code 2.1.319 installed by each start
   under the sandbox (`initialize` replied, without a model turn), with and without
   `NODE_OPTIONS=--require <file under /var/folders>`; previously, npm and Bun Codex failed with this `NODE_OPTIONS`, and
@@ -251,7 +251,7 @@ nested: the flag still applies only to termorch mode.
 - **What the sandbox refuses, reported before the turn**:
   - Claude CLI account (`cli`) on Linux and Windows: `writable_siblings` does not exist there (`~/.claude.json` writes
     to neighboring names that will be created). Since 02/12/2026 it runs in the sandbox anyway, never outside it: in
-    termorch's `claude-cli` with the CLI's current access token alone, renewed by the official CLI on the host
+    orcharness's `claude-cli` with the CLI's current access token alone, renewed by the official CLI on the host
     (`engine-accounts.md`; the former refusal `CLI_UNSANDBOXABLE` is removed). On macOS, the profile opens `~/.claude`,
     `~/.claude.json` and its neighbors (`tests/cli_sandbox.rs`, temporary HOME); the real turn using the CLI login
     (`kernel/cli/tests/cli_login.rs`, ignored by default) was not rerun on 08/11/2026 because it writes to `~/.claude`.
@@ -261,7 +261,7 @@ nested: the flag still applies only to termorch mode.
     machine under the partial confinement without user namespaces (`landlock_only::LOOPBACK_REFUSED`: Landlock alone
     cannot keep an ephemeral port to the engine). Its local server requires
     `Services::EngineLoopback`. Decision: refuse at startup through `loopback_unsandboxable` in
-    `termorch-kernel-engine-acp` (before the launcher), which names the missing prerequisite and says to turn off the flag
+    `orcharness-kernel-engine-acp` (before the launcher), which names the missing prerequisite and says to turn off the flag
     to use it, with the kernel remaining isolated; never silently launch outside the sandbox. On Linux it runs in its own
     network namespace since 01/12/2026 (measured with OpenCode 2.2.6, see [Linux](linux.md)). `harness_engines` lists
     OpenCode `enabled: false` with its `unavailable` reason, whatever its own settings say
@@ -296,7 +296,7 @@ its `deny` or `ask` applies, else the mode's default ([MCP servers](mcp-servers.
 unauthenticated HTTPS server (`harness/project_grants.rs`); OpenCode's « always » saves an allow for any MCP tool of the
 project, which the harness does not. A card no one can answer is refused, never left waiting: the CLI without `--yes`
 and without a terminal refuses it at once ("card refused: no terminal to answer it (run again in a terminal,
-or with --yes)", `kernel/cli/src/bin/termorch-kernel/term/prompt.rs`), as OpenCode rejects an `ask` in a run without a prompt;
+or with --yes)", `kernel/cli/src/bin/orcharness-kernel/term/prompt.rs`), as OpenCode rejects an `ask` in a run without a prompt;
 the app's card is refused when no one answers within its timeout (`kernel/host/src/approver.rs`). Tests:
 `an_mcp_tool_is_decided_by_its_rule_then_by_the_modes_default` (`permissions.rs`),
 `with_no_rule_the_mode_decides_an_mcp_tool` and `a_rule_file_decides_in_every_mode_and_the_last_match_wins`

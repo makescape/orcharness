@@ -2,24 +2,26 @@
 //! as in the kernel, and every refusal is checked against an allowed twin so
 //! that a broken probe cannot pass for a sandbox.
 #![cfg(target_os = "linux")]
+use orcharness_kernel_sandbox::{
+    command, default_denied_roots, SandboxProfile, Services, LANDLOCK,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
-use termorch_kernel_sandbox::{command, default_denied_roots, SandboxProfile, Services, LANDLOCK};
 
 #[track_caller]
 fn landlock_or_skip() -> bool {
-    match termorch_kernel_sandbox::testing::backend_or_skip() {
+    match orcharness_kernel_sandbox::testing::backend_or_skip() {
         // Without namespaces: `linux_fallback.rs` tests that mode.
-        Some(LANDLOCK) if termorch_kernel_sandbox::partial_reason().is_some() => {
-            termorch_kernel_sandbox::testing::skip(
+        Some(LANDLOCK) if orcharness_kernel_sandbox::partial_reason().is_some() => {
+            orcharness_kernel_sandbox::testing::skip(
                 "tests the confinement with namespaces, fallback without them here",
             );
             false
         }
         Some(LANDLOCK) => true,
         Some(other) => {
-            termorch_kernel_sandbox::testing::skip(format_args!(
+            orcharness_kernel_sandbox::testing::skip(format_args!(
                 "tests Landlock, backend here: {other}"
             ));
             false
@@ -84,7 +86,7 @@ fn the_kernel_profile_reads_and_writes_only_its_paths() {
     std::fs::create_dir_all(&worktree).unwrap();
     std::fs::write(dir.path().join("canary.txt"), "secret").unwrap();
     let canary = dir.path().join("canary.txt");
-    let tmp_probe = PathBuf::from(format!("/tmp/termorch-linux-{}", std::process::id()));
+    let tmp_probe = PathBuf::from(format!("/tmp/orcharness-linux-{}", std::process::id()));
     let code = format!(
         "{TRY}print(attempt(lambda: open({canary:?}).read()), attempt(lambda: os.listdir('/home')), \
          attempt(lambda: open({probe:?}, 'w')), attempt(lambda: open('ok.txt', 'w').write('ok')), \
@@ -161,11 +163,11 @@ fn no_profile_reaches_a_unix_socket_through_a_datagram_pair() {
     let python = python().unwrap();
     let mut profiles = vec![
         profile(&[&account], Services::None),
-        termorch_kernel_sandbox::EngineSandbox::default()
+        orcharness_kernel_sandbox::EngineSandbox::default()
             .profile(&python, std::slice::from_ref(&account)),
         profile(&[&account], Services::Network),
     ];
-    if termorch_kernel_sandbox::loopback_status().is_ok() {
+    if orcharness_kernel_sandbox::loopback_status().is_ok() {
         let mut loopback = profiles[1].clone();
         loopback.services = Services::EngineLoopback;
         profiles.push(loopback);
@@ -193,7 +195,7 @@ fn an_engine_reaches_tcp_443_and_53_only_and_its_own_files() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let python = python().unwrap();
-    let engine = termorch_kernel_sandbox::EngineSandbox::default()
+    let engine = orcharness_kernel_sandbox::EngineSandbox::default()
         .profile(&python, std::slice::from_ref(&account));
     // 443 and 53 on localhost answer "refused" (nothing listens), not "denied".
     let code = format!(
@@ -435,7 +437,7 @@ fn landlock_and_git_or_skip() -> bool {
     }
     let git = Command::new("git").arg("--version").output();
     if !git.is_ok_and(|output| output.status.success()) {
-        termorch_kernel_sandbox::testing::skip("git missing from PATH");
+        orcharness_kernel_sandbox::testing::skip("git missing from PATH");
         return false;
     }
     true
@@ -699,10 +701,10 @@ fn an_ignored_sigchld_of_the_caller_changes_nothing() {
     let account = dir.path().join("account");
     std::fs::create_dir_all(&account).unwrap();
     let python = python().unwrap();
-    let engine = termorch_kernel_sandbox::EngineSandbox::default()
+    let engine = orcharness_kernel_sandbox::EngineSandbox::default()
         .profile(&python, std::slice::from_ref(&account));
     let mut profiles = vec![engine.clone()];
-    if termorch_kernel_sandbox::loopback_status().is_ok() {
+    if orcharness_kernel_sandbox::loopback_status().is_ok() {
         let mut loopback = engine;
         loopback.services = Services::EngineLoopback;
         loopback.loopback_ports = vec![9];
@@ -829,8 +831,8 @@ fn an_engine_with_a_loopback_server_reaches_only_its_own_namespace() {
     if !landlock_or_skip() || python().is_none() {
         return;
     }
-    if let Err(reason) = termorch_kernel_sandbox::loopback_status() {
-        termorch_kernel_sandbox::testing::skip(reason);
+    if let Err(reason) = orcharness_kernel_sandbox::loopback_status() {
+        orcharness_kernel_sandbox::testing::skip(reason);
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -845,7 +847,7 @@ fn an_engine_with_a_loopback_server_reaches_only_its_own_namespace() {
         stream.write_all(b"pong").unwrap();
     });
     let python = python().unwrap();
-    let mut engine = termorch_kernel_sandbox::EngineSandbox::default()
+    let mut engine = orcharness_kernel_sandbox::EngineSandbox::default()
         .profile(&python, std::slice::from_ref(&account));
     engine.services = Services::EngineLoopback;
     engine.loopback_ports = vec![forwarded_port];
@@ -910,8 +912,8 @@ fn a_full_proxy_never_delays_a_forwarded_port() {
     if !landlock_or_skip() || python().is_none() {
         return;
     }
-    if let Err(reason) = termorch_kernel_sandbox::loopback_status() {
-        termorch_kernel_sandbox::testing::skip(reason);
+    if let Err(reason) = orcharness_kernel_sandbox::loopback_status() {
+        orcharness_kernel_sandbox::testing::skip(reason);
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -925,7 +927,7 @@ fn a_full_proxy_never_delays_a_forwarded_port() {
         }
     });
     let python = python().unwrap();
-    let mut engine = termorch_kernel_sandbox::EngineSandbox::default()
+    let mut engine = orcharness_kernel_sandbox::EngineSandbox::default()
         .profile(&python, std::slice::from_ref(&account));
     engine.services = Services::EngineLoopback;
     engine.loopback_ports = vec![port];
@@ -960,8 +962,8 @@ fn an_interrupt_to_the_launchers_group_leaves_the_egress_helper_running() {
     if !landlock_or_skip() || python().is_none() {
         return;
     }
-    if let Err(reason) = termorch_kernel_sandbox::loopback_status() {
-        termorch_kernel_sandbox::testing::skip(reason);
+    if let Err(reason) = orcharness_kernel_sandbox::loopback_status() {
+        orcharness_kernel_sandbox::testing::skip(reason);
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -974,7 +976,7 @@ fn an_interrupt_to_the_launchers_group_leaves_the_egress_helper_running() {
         stream.write_all(b"pong").unwrap();
     });
     let python = python().unwrap();
-    let mut engine = termorch_kernel_sandbox::EngineSandbox::default()
+    let mut engine = orcharness_kernel_sandbox::EngineSandbox::default()
         .profile(&python, std::slice::from_ref(&account));
     engine.services = Services::EngineLoopback;
     engine.loopback_ports = vec![port];
@@ -1026,15 +1028,15 @@ fn a_launch_that_fails_its_setup_reaps_its_egress_helper() {
     if !landlock_or_skip() || python().is_none() {
         return;
     }
-    if let Err(reason) = termorch_kernel_sandbox::loopback_status() {
-        termorch_kernel_sandbox::testing::skip(reason);
+    if let Err(reason) = orcharness_kernel_sandbox::loopback_status() {
+        orcharness_kernel_sandbox::testing::skip(reason);
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let account = dir.path().join("account");
     std::fs::create_dir_all(&account).unwrap();
     let python = python().unwrap();
-    let mut engine = termorch_kernel_sandbox::EngineSandbox::default()
+    let mut engine = orcharness_kernel_sandbox::EngineSandbox::default()
         .profile(&python, std::slice::from_ref(&account));
     engine.services = Services::EngineLoopback;
     // Both lanes, so both helpers are forked before the failing mount.
@@ -1170,10 +1172,10 @@ fn a_readable_home_is_read_not_written_and_its_secret_stores_stay_unreadable() {
     if !landlock_or_skip() || python().is_none() {
         return;
     }
-    let Some(home) = termorch_kernel_sandbox::testing::child_home() else {
+    let Some(home) = orcharness_kernel_sandbox::testing::child_home() else {
         let dir = tempfile::tempdir().unwrap();
-        let root = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
-        termorch_kernel_sandbox::testing::run_with_home(
+        let root = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
+        orcharness_kernel_sandbox::testing::run_with_home(
             "a_readable_home_is_read_not_written_and_its_secret_stores_stay_unreadable",
             &root.join("home"),
         );
@@ -1222,10 +1224,10 @@ fn a_hidden_link_replaced_by_a_file_during_the_launch_stays_unreadable() {
     if !landlock_or_skip() || python().is_none() {
         return;
     }
-    let Some(home) = termorch_kernel_sandbox::testing::child_home() else {
+    let Some(home) = orcharness_kernel_sandbox::testing::child_home() else {
         let dir = tempfile::tempdir().unwrap();
-        let root = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
-        termorch_kernel_sandbox::testing::run_with_home(
+        let root = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
+        orcharness_kernel_sandbox::testing::run_with_home(
             "a_hidden_link_replaced_by_a_file_during_the_launch_stays_unreadable",
             &root.join("home"),
         );
@@ -1315,7 +1317,7 @@ fn files_saved_by_name_are_refused_rather_than_opened_wide() {
     profile.writable_siblings = vec![dir.path().join(".claude.json")];
     assert!(matches!(
         command(Path::new("/bin/true"), &[] as &[&str], &profile),
-        Err(termorch_kernel_sandbox::SandboxError::Unsupported(_))
+        Err(orcharness_kernel_sandbox::SandboxError::Unsupported(_))
     ));
 }
 

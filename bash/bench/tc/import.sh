@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Imports the termorch-kernel bench cases (read only on its checkout, at commit REF, HEAD by default) into
+# Imports the orcharness-kernel bench cases (read only on its checkout, at commit REF, HEAD by default) into
 # bench/tc/cases, bench/tc/code-mode and bench/tc/pilot, then generates the tasks bench/local/tasks/t13..t20 and t24..t28.
 # From the pilot, only the public parts are copied (case.json, repo/, protocol.json) and the encrypted vault
-# hidden.enc as is. usage: bench/tc/import.sh <termorch-kernel checkout> [REF]
+# hidden.enc as is. usage: bench/tc/import.sh <orcharness-kernel checkout> [REF]
 set -eu
 S="$1"; REF="${2:-HEAD}"; H="$(cd "$(dirname "$0")" && pwd)"
 X="$(mktemp -d)"; trap 'rm -rf "$X"' EXIT

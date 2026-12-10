@@ -1,11 +1,11 @@
 //! OpenCode (<https://opencode.ai>), the first ACP agent (DEV-ESC-69): the models of its
-//! providers, local ones included, with termorch's kernel as its only tools.
+//! providers, local ones included, with orcharness's kernel as its only tools.
 //!
 //! `opencode acp` starts a private server of its own (`serve --stdio --port 0`, on
 //! 127.0.0.1) and translates ACP to its API: hence `loopback`. It reads neither `fs/*`
 //! nor `terminal/*` of the client: its tools stay its own, and its configuration
 //! ([`config`], passed by `OPENCODE_CONFIG_CONTENT`) takes every one of them away but
-//! those of termorch's MCP server, `kernel_run_code` and `kernel_delegate`. A tool whose
+//! those of orcharness's MCP server, `kernel_run_code` and `kernel_delegate`. A tool whose
 //! last matching rule is `{resource: "*", effect: "deny"}` is not sent to the model
 //! at all (`whollyDisabled` of its `tool.ts`), Code Mode's `execute` included.
 //!
@@ -14,9 +14,9 @@
 //!   then only the machine's managed settings): the global `permissions` of every
 //!   document are appended to each agent, then each document's own
 //!   `agents.<id>.permissions`, so the rules a document gives an agent come after
-//!   termorch's global ones. The project's configuration is not read
-//!   (`OPENCODE_CONFIG_PROJECT_DISABLE`); termorch's agent and the hidden ones (title,
-//!   summary, compaction) get termorch's rules as their own, after those of any other
+//!   orcharness's global ones. The project's configuration is not read
+//!   (`OPENCODE_CONFIG_PROJECT_DISABLE`); orcharness's agent and the hidden ones (title,
+//!   summary, compaction) get orcharness's rules as their own, after those of any other
 //!   document; OpenCode's other agents (build, plan, general, explore) are removed;
 //! - a built-in plugin appends its rules after the configuration's: `opencode.browser`
 //!   adds `{skill, browser, deny}`, which leaves the `skill` tool to the model. The
@@ -24,7 +24,7 @@
 //! - the `subagent` tool, which would start an agent, is refused like the others.
 //!
 //! Its login is its own (`opencode auth login`), kept in the agent's folder of the data
-//! directory: `HOME` and every XDG folder are there, never the user's. Termorch installs
+//! directory: `HOME` and every XDG folder are there, never the user's. Orcharness installs
 //! its validated release ([`release`]), lists and removes its providers' connections, and
 //! opens its login in a terminal ([`SETUP`]), always with `--standalone`: without it, its
 //! `auth` and `models` commands, and `acp --login` too, start a background service
@@ -33,22 +33,22 @@ use crate::setup::{
     self, AgentAuth, AgentSetup, Archive, AuthProvider, ConfiguredProviders, Release,
 };
 use crate::{program_on_path, AcpAgent, AcpConfig, AgentEnv, MCP_SERVER};
+use orcharness_kernel_core::compat::validation::Contract;
+use orcharness_kernel_core::compat::Manifest;
+use orcharness_kernel_core::contract_source;
+use orcharness_kernel_core::engine_program::{self, ProgramChoice, Spec};
+use orcharness_kernel_core::jsonc::without_jsonc;
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use termorch_kernel_core::compat::validation::Contract;
-use termorch_kernel_core::compat::Manifest;
-use termorch_kernel_core::contract_source;
-use termorch_kernel_core::engine_program::{self, ProgramChoice, Spec};
-use termorch_kernel_core::jsonc::without_jsonc;
 
 /// The version its contract test validated (`tests/opencode.rs`).
 pub const OPENCODE_VERSION: &str = "2.2.6";
 
 /// Program given by the tests, or by a user who keeps several versions.
-pub const PROGRAM_ENV: &str = "TERMORCH_KERNEL_OPENCODE";
+pub const PROGRAM_ENV: &str = "ORCHARNESS_KERNEL_OPENCODE";
 
-/// The agent termorch names `opencode`: never `codex` nor `claude` in its id, which
+/// The agent orcharness names `opencode`: never `codex` nor `claude` in its id, which
 /// Activité matches by `contains`.
 pub const OPENCODE: AcpAgent = AcpAgent {
     id: "opencode",
@@ -63,8 +63,8 @@ pub const OPENCODE: AcpAgent = AcpAgent {
     setup: Some(&SETUP),
 };
 
-/// What termorch does for OpenCode outside its sessions. Never `--method
-/// chatgpt-token-sharing` anywhere: termorch never spends the Codex CLI's login.
+/// What orcharness does for OpenCode outside its sessions. Never `--method
+/// chatgpt-token-sharing` anywhere: orcharness never spends the Codex CLI's login.
 pub const SETUP: AgentSetup = AgentSetup {
     command: "opencode",
     program_env: PROGRAM_ENV,
@@ -143,9 +143,9 @@ pub fn release() -> Option<Release> {
     release_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
-/// `TERMORCH_KERNEL_OPENCODE`, else the copy termorch installed in `data_dir`, else `opencode` along
+/// `ORCHARNESS_KERNEL_OPENCODE`, else the copy orcharness installed in `data_dir`, else `opencode` along
 /// the PATH of the login shell, accepted at [`OPENCODE_VERSION`] alone ([`AcpConfig::new`]):
-/// what the contract test validates by default. The app (`programs/` of `termorch-kernel-host`) and
+/// what the contract test validates by default. The app (`programs/` of `orcharness-kernel-host`) and
 /// the CLI and the bench ([`on_machine`]) replace it with their choice.
 pub fn program(data_dir: &Path) -> OsString {
     setup::resolve(
@@ -164,20 +164,20 @@ const SPEC: Spec<'static> = Spec {
 };
 
 /// The OpenCode programs of this machine: the first `opencode` along the PATH of the login
-/// shell (the user's current CLI), the place termorch-kernel-host looks too (`Machine::OnPath`).
+/// shell (the user's current CLI), the place orcharness-kernel-host looks too (`Machine::OnPath`).
 pub fn machine_programs() -> Vec<PathBuf> {
-    let path = termorch_kernel_platform::shell_path::login_path();
-    termorch_kernel_platform::shell_path::find_all(SETUP.command, &path)
+    let path = orcharness_kernel_platform::shell_path::login_path();
+    orcharness_kernel_platform::shell_path::find_all(SETUP.command, &path)
         .into_iter()
         .take(1)
         .collect()
 }
 
-/// The OpenCode of the CLI and the bench, chosen as termorch-kernel-host chooses the app's (same
-/// places, same rule, `termorch_kernel_core::engine_program`), with `manifest`, the one the app
-/// would use (`termorch_kernel_core::compat::offline`): `TERMORCH_KERNEL_OPENCODE` first, whatever it is;
+/// The OpenCode of the CLI and the bench, chosen as orcharness-kernel-host chooses the app's (same
+/// places, same rule, `orcharness_kernel_core::engine_program`), with `manifest`, the one the app
+/// would use (`orcharness_kernel_core::compat::offline`): `ORCHARNESS_KERNEL_OPENCODE` first, whatever it is;
 /// else the machine's `opencode` when its version is the validated one, or a newer one the
-/// manifest neither refuses nor excludes (run unchecked); else termorch's copy of the
+/// manifest neither refuses nor excludes (run unchecked); else orcharness's copy of the
 /// validated version in `data_dir`; else none. Runs `--version` of the programs it weighs,
 /// in the agent's folder of `data_dir`, never the user's.
 pub fn choose_program(data_dir: &Path, manifest: &Manifest) -> ProgramChoice {
@@ -217,13 +217,13 @@ fn read_version(program: &Path, data_dir: &Path) -> Option<String> {
 }
 
 /// The model-free suite that validates an installed OpenCode (`tests/opencode.rs`), and the
-/// sources a local result of it holds for: termorch-kernel-host records and reads such results, the
-/// CLI reads them (`termorch_kernel_core::compat::validation`), with this one digest. The
+/// sources a local result of it holds for: orcharness-kernel-host records and reads such results, the
+/// CLI reads them (`orcharness_kernel_core::compat::validation`), with this one digest. The
 /// native modules count only in a build that compiles them (feature `agy`).
 pub static CONTRACT: Contract = Contract::new(
-    "termorch-kernel-engine-acp",
+    "orcharness-kernel-engine-acp",
     "opencode",
-    "TERMORCH_KERNEL_OPENCODE_CONTRACT_VERSION",
+    "ORCHARNESS_KERNEL_OPENCODE_CONTRACT_VERSION",
     &[
         contract_source!("src/bridge/fifo.rs"),
         contract_source!("src/bridge/mod.rs"),
@@ -283,7 +283,7 @@ fn logout_args(provider: &str, credential: &str) -> Vec<String> {
         .to_vec()
 }
 
-/// The rules of every agent: everything refused, then termorch's MCP server allowed. Its
+/// The rules of every agent: everything refused, then orcharness's MCP server allowed. Its
 /// tools are named `<server>_<tool>`.
 pub fn permissions() -> Value {
     json!([
@@ -297,18 +297,18 @@ pub fn permissions() -> Value {
 pub const REMOVED_AGENTS: &[&str] = &["build", "plan", "general", "explore"];
 pub const HIDDEN_AGENTS: &[&str] = &["title", "summary", "compaction"];
 
-/// `OPENCODE_CONFIG_CONTENT`: termorch's agent by default, nothing of OpenCode's own
+/// `OPENCODE_CONFIG_CONTENT`: orcharness's agent by default, nothing of OpenCode's own
 /// tools, no sharing, no update, no snapshot (a git of its own over the task's folder),
-/// no language server nor formatter. Each agent kept gets termorch's rules as its own
+/// no language server nor formatter. Each agent kept gets orcharness's rules as its own
 /// too: they come after those of the agent's folder (`xdg/config/opencode`), loaded
 /// before this document.
 pub fn config() -> Value {
     let mut agents = serde_json::Map::new();
     agents.insert(
-        "termorch".into(),
+        "orcharness".into(),
         json!({
             "mode": "primary",
-            "description": "termorch: every action goes through the kernel",
+            "description": "orcharness: every action goes through the kernel",
             "permissions": permissions(),
         }),
     );
@@ -326,7 +326,7 @@ pub fn config() -> Value {
         "formatter": false,
         "plugins": ["-opencode.browser"],
         "permissions": permissions(),
-        "default_agent": "termorch",
+        "default_agent": "orcharness",
         "agents": agents,
     })
 }
@@ -406,7 +406,7 @@ pub fn env(work_dir: &Path) -> std::io::Result<AgentEnv> {
             "OPENCODE_CONFIG_CONTENT".into(),
             config().to_string().into(),
         ),
-        // Neither `opencode.json`, `.opencode/` nor `AGENTS.md` of the project: termorch
+        // Neither `opencode.json`, `.opencode/` nor `AGENTS.md` of the project: orcharness
         // gives the rules itself, and a project could reopen a tool for an agent.
         ("OPENCODE_CONFIG_PROJECT_DISABLE".into(), "1".into()),
         // Nor the skills of `.claude/`, read without the trust of DEV-ESC-62.
@@ -542,8 +542,8 @@ mod tests {
         };
         let expected = ["* * deny", "kernel_* * allow"];
         assert_eq!(rules(&config["permissions"]), expected);
-        assert_eq!(config["default_agent"], "termorch");
-        for id in ["termorch", "title", "summary", "compaction"] {
+        assert_eq!(config["default_agent"], "orcharness");
+        for id in ["orcharness", "title", "summary", "compaction"] {
             assert_eq!(
                 rules(&config["agents"][id]["permissions"]),
                 expected,
@@ -593,7 +593,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_machines_latest_opencode_runs_unless_the_manifest_refuses_it() {
-        use termorch_kernel_core::compat::Status;
+        use orcharness_kernel_core::compat::Status;
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         let fake = |name: &str, version: &str| {
@@ -636,23 +636,23 @@ mod tests {
             (&journal["status"], &journal["locallyValidated"]),
             (&json!("unknown"), &json!(false))
         );
-        // Older: termorch's copy of the validated version.
+        // Older: orcharness's copy of the validated version.
         let choice = choose(None, vec![older.clone()], &embedded);
         assert_eq!(
             (choice.source, &choice.program, &choice.accepted),
-            ("termorch", &copy, &vec![OPENCODE_VERSION.to_owned()])
+            ("orcharness", &copy, &vec![OPENCODE_VERSION.to_owned()])
         );
         assert_eq!(choice.journal()["machine"]["version"], "2.2.5");
         // Refused by the manifest in use: passed over, and its message says why.
         let refusing = Manifest::parse(
             json!({ "version": 2, "compatibility": [{ "engine": "opencode",
-                "termorchRange": ">=0.0.0", "ranges": [{ "range": "=2.2.9", "status": "broken" }] }] })
+                "orcharnessRange": ">=0.0.0", "ranges": [{ "range": "=2.2.9", "status": "broken" }] }] })
             .to_string()
             .as_bytes(),
         )
         .unwrap();
         let choice = choose(None, vec![latest.clone()], &refusing);
-        assert_eq!((choice.source, &choice.program), ("termorch", &copy));
+        assert_eq!((choice.source, &choice.program), ("orcharness", &copy));
         let seen = choice.machine.unwrap();
         assert_eq!(seen.status, Status::Broken);
         assert!(seen.message.unwrap().contains("known not to work"));
@@ -665,7 +665,7 @@ mod tests {
             (Some(Status::Supported), true, &vec!["2.2.9".to_owned()])
         );
         assert_eq!(choice.journal()["locallyValidated"], true);
-        // `TERMORCH_KERNEL_OPENCODE` comes first; older, the engine accepts the validated one alone.
+        // `ORCHARNESS_KERNEL_OPENCODE` comes first; older, the engine accepts the validated one alone.
         let choice = choose(Some(older.clone()), vec![latest], &embedded);
         assert_eq!(
             (choice.named, &choice.program, &choice.accepted),

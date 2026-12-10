@@ -1,6 +1,6 @@
 //! Tokens an engine reports for a turn, in one shape for every provider: what the
 //! budget of a task counts ([`crate::harness`], `budget/`). An engine only reports;
-//! the rule of the budget is termorch's.
+//! the rule of the budget is orcharness's.
 use serde::{Deserialize, Serialize};
 
 /// Tokens of one model, split as providers bill them. Each field counts tokens of

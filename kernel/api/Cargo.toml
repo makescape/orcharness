@@ -1,5 +1,5 @@
 [package]
-name = "termorch-kernel-api"
+name = "orcharness-kernel-api"
 description = "Local read-only API for journals (Unix socket 0600): tasks, events, transcripts, analysis, and streaming."
 version.workspace = true
 edition.workspace = true
@@ -7,9 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-termorch-kernel-platform.workspace = true
-termorch-kernel-core.workspace = true
-termorch-kernel-store.workspace = true
+orcharness-kernel-platform.workspace = true
+orcharness-kernel-core.workspace = true
+orcharness-kernel-store.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

@@ -1,7 +1,7 @@
 //! What « Réglages » does for an engine outside its sessions: install its program (Codex, or
 //! an ACP agent's release), and for an ACP agent whose entry says how (OpenCode) the
 //! connections of its providers. A provider signs in from a terminal of the user's,
-//! where its key is typed in the agent's own prompt and never crosses termorch; termorch
+//! where its key is typed in the agent's own prompt and never crosses orcharness; orcharness
 //! only lists the connections (`harness_account`) and removes one.
 //!
 //! On an SSH machine the same calls run there (`rpc`), but no terminal opens on it: the
@@ -9,12 +9,12 @@
 //! on the PC that runs it through the user's own `ssh -t` (`connection_login_terminal`).
 use crate::engines::EngineChoice;
 use crate::HarnessHost;
+use orcharness_kernel_engine_acp::AcpConfig;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use termorch_kernel_engine_acp::AcpConfig;
 
-pub use termorch_rpc::accounts::TerminalLogin;
+pub use orcharness_rpc::accounts::TerminalLogin;
 
 impl HarnessHost {
     /// Installs the pinned program of `engine` and returns once it is over. One
@@ -49,17 +49,20 @@ impl HarnessHost {
             return;
         };
         if let Err(busy) = self.refuse_removal_while_used(engine) {
-            eprintln!("[termorch] older copies of {} kept: {busy}", engine.name());
+            eprintln!(
+                "[orcharness] older copies of {} kept: {busy}",
+                engine.name()
+            );
             return;
         }
         for failed in crate::programs::prune(&ready.data_dir, engine.id(), program) {
-            eprintln!("[termorch] {failed}");
+            eprintln!("[orcharness] {failed}");
         }
     }
 
     /// Writes the login script of an ACP agent and opens it in a terminal.
     pub fn engine_login_terminal(&self, engine: EngineChoice) -> Result<TerminalLogin, String> {
-        self.engine_login_terminal_with(engine, termorch_kernel_platform::terminal::open_script)
+        self.engine_login_terminal_with(engine, orcharness_kernel_platform::terminal::open_script)
     }
 
     /// Writes the login script of an ACP agent without opening anything: on an SSH machine,

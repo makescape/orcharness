@@ -1,4 +1,4 @@
-# termorch-bash working agreements
+# orcharness-bash working agreements
 
 The repository rules of the root `AGENTS.md` apply here; these add the rules of the minimal harness.
 
@@ -7,6 +7,6 @@ The repository rules of the root `AGENTS.md` apply here; these add the rules of 
 - One tool exposed to the model (`bash`). No new typed tool without a PRD.
 - Secrets are never passed to the sandbox process (not in the environment, argv, or mounted files).
 - Every turn is journaled (JSONL) with input, output, cache read and cache written tokens.
-- Validation, from the workspace root: `cargo fmt --all --check`, `cargo clippy -p termorch-bash --all-targets -- -D warnings`,
-  `cargo test -p termorch-bash`, and the same two with `--features api`.
+- Validation, from the workspace root: `cargo fmt --all --check`, `cargo clippy -p orcharness-bash --all-targets -- -D warnings`,
+  `cargo test -p orcharness-bash`, and the same two with `--features api`.
 - Docs, code and messages are in English, as in the rest of the repository.

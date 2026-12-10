@@ -1,6 +1,8 @@
 //! JSON-RPC client for `codex app-server` (one JSON object per line on stdio,
 //! without the `jsonrpc` field). Responses are matched by id; notifications
 //! and server requests received meanwhile are queued for `next_message`.
+use orcharness_kernel_core::engine_exit::{masked_tail, EngineExit};
+use orcharness_kernel_core::harness::AgentDeadline;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -9,8 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use termorch_kernel_core::engine_exit::{masked_tail, EngineExit};
-use termorch_kernel_core::harness::AgentDeadline;
 
 const MAX_LINE: usize = 64 * 1024 * 1024;
 const STDERR_TAIL: usize = 8 * 1024;
@@ -19,7 +19,7 @@ const STDERR_SETTLE: Duration = Duration::from_millis(200);
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     #[error(
-        "codex not found or not executable ({0}): install Codex CLI or set TERMORCH_KERNEL_CODEX"
+        "codex not found or not executable ({0}): install Codex CLI or set ORCHARNESS_KERNEL_CODEX"
     )]
     Spawn(std::io::Error),
     #[error("preparing codex: {0}")]
@@ -203,7 +203,7 @@ impl AppServer {
         let (send, receive) = mpsc::channel::<WriteRequest>();
         if let Input::Direct(mut stdin) = std::mem::replace(&mut self.stdin, Input::Bounded(send)) {
             std::thread::Builder::new()
-                .name("termorch-codex-bounded-input".into())
+                .name("orcharness-codex-bounded-input".into())
                 .spawn(move || {
                     while let Ok((line, answer)) = receive.recv() {
                         let result = stdin.write_all(&line).and_then(|_| stdin.flush());
@@ -482,7 +482,7 @@ mod tests {
         let mut command = Command::new("/bin/sleep");
         command.arg("10");
         let mut server = AppServer::spawn(command).unwrap();
-        let turn = termorch_kernel_core::harness::TurnControl::default();
+        let turn = orcharness_kernel_core::harness::TurnControl::default();
         server
             .set_deadline(AgentDeadline::with_timeout(
                 Duration::from_secs(5),

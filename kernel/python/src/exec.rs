@@ -5,12 +5,12 @@ use crate::{
     Breach, Event, ExecHandler, ExecOutcome, InterruptHandle, Kernel, KernelConfig, KernelError,
     KillDiagnostic, LimitsReport, Outcome,
 };
+use orcharness_kernel_frames::{self as protocol, ExecStatus, FrameError, FromKernel, ToKernel};
+use orcharness_kernel_sandbox as sandbox;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use termorch_kernel_frames::{self as protocol, ExecStatus, FrameError, FromKernel, ToKernel};
-use termorch_kernel_sandbox as sandbox;
 
 impl InterruptHandle {
     /// Returns false when no cell is running or the kernel is gone.
@@ -53,7 +53,7 @@ impl Kernel {
                 .is_none_or(|watch| watch.stopped().is_none())
     }
 
-    /// Started and not killed by termorch, whatever happened since.
+    /// Started and not killed by orcharness, whatever happened since.
     pub(crate) fn started(&self) -> bool {
         self.alive
     }
@@ -437,7 +437,7 @@ impl Drop for Kernel {
 /// What the kernel writes on its stderr as it raises the interrupt in cell `id`
 /// (`_on_sigint`).
 fn interrupt_mark(id: u64) -> String {
-    format!("[termorch kernel] KeyboardInterrupt raised in cell {id}")
+    format!("[orcharness kernel] KeyboardInterrupt raised in cell {id}")
 }
 
 fn time_limit(config: &KernelConfig, killed: bool) -> String {
@@ -456,7 +456,7 @@ fn time_limit(config: &KernelConfig, killed: bool) -> String {
     let longer = match config.helpers.iter().any(|helper| helper == "rlm_jobs") {
         true => {
             "For work that takes longer, run it as a background command with its own \
-             timeout: `h = termorch.run(command, timeout=600)`, then `h.wait()`."
+             timeout: `h = orcharness.run(command, timeout=600)`, then `h.wait()`."
         }
         false => "Split longer work into cells that each end within that limit.",
     };

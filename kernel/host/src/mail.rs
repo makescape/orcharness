@@ -3,10 +3,10 @@ use crate::hub::TaskState;
 use crate::reset::gate::Machine;
 use crate::sessions::Hold;
 use crate::workers::Sessions;
+use orcharness_kernel_core::Harness;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use termorch_kernel_core::Harness;
 
 pub(crate) struct Postman {
     harness: Weak<Harness>,
@@ -59,7 +59,7 @@ impl Postman {
                     }
                 }
                 Err(error) => {
-                    eprintln!("[termorch] mailbox of {task}: {error}");
+                    eprintln!("[orcharness] mailbox of {task}: {error}");
                     return;
                 }
             }
@@ -109,7 +109,7 @@ impl Postman {
         let postman = Arc::clone(self);
         let task = task.to_owned();
         let queued = task.clone();
-        if let Err(error) = machine.spawn("termorch-mail", move |machine| {
+        if let Err(error) = machine.spawn("orcharness-mail", move |machine| {
             let stopped = machine.wait(Duration::from_secs(2));
             postman
                 .scheduled
@@ -121,7 +121,7 @@ impl Postman {
                     if error == crate::reset::gate::UPDATING {
                         postman.notify(&queued);
                     } else {
-                        eprintln!("[termorch] wake-up of {queued}: {error}");
+                        eprintln!("[orcharness] wake-up of {queued}: {error}");
                     }
                 }
             }

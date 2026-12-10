@@ -12,11 +12,13 @@
 //! (and said) only where the fallback itself cannot run (Landlock below ABI 6).
 #![cfg(target_os = "linux")]
 
+use orcharness_kernel_sandbox::{
+    command, default_denied_roots, SandboxProfile, Services, LANDLOCK,
+};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use termorch_kernel_sandbox::{command, default_denied_roots, SandboxProfile, Services, LANDLOCK};
 
 /// Refuses user namespaces to this process and everything it starts, once.
 fn namespaces_refused() {
@@ -68,11 +70,11 @@ fn machine_clones_a_user_namespace() -> bool {
 #[track_caller]
 fn fallback_or_skip() -> bool {
     namespaces_refused();
-    if termorch_kernel_sandbox::partial_reason().is_none() {
-        termorch_kernel_sandbox::testing::skip(format_args!(
+    if orcharness_kernel_sandbox::partial_reason().is_none() {
+        orcharness_kernel_sandbox::testing::skip(format_args!(
             "tests the fallback without namespaces, backend here: {} (Landlock ABI 6 \
              required)",
-            termorch_kernel_sandbox::backend().unwrap_or("none")
+            orcharness_kernel_sandbox::backend().unwrap_or("none")
         ));
         return false;
     }
@@ -137,7 +139,7 @@ fn expect(results: &serde_json::Value, name: &str, allowed: &[&str]) {
 /// system's temporary folder (itself denied to the child).
 fn folder() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let root = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+    let root = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
     (dir, root)
 }
 
@@ -146,8 +148,8 @@ fn the_status_says_partial_confinement_with_its_cause_and_what_is_lost() {
     if !fallback_or_skip() {
         return;
     }
-    assert_eq!(termorch_kernel_sandbox::backend(), Some(LANDLOCK));
-    let reason = termorch_kernel_sandbox::partial_reason().unwrap();
+    assert_eq!(orcharness_kernel_sandbox::backend(), Some(LANDLOCK));
+    let reason = orcharness_kernel_sandbox::partial_reason().unwrap();
     println!("{reason}");
     assert!(reason.starts_with("Linux: partial confinement"), "{reason}");
     assert!(
@@ -165,7 +167,7 @@ fn the_status_says_partial_confinement_with_its_cause_and_what_is_lost() {
         let step = ["Cause: user namespace refused", "Cause: /proc/self/"];
         assert!(step.iter().any(|s| reason.contains(s)), "{reason}");
     }
-    let loopback = termorch_kernel_sandbox::loopback_status().unwrap_err();
+    let loopback = orcharness_kernel_sandbox::loopback_status().unwrap_err();
     assert!(loopback.contains("loopback"), "{loopback}");
     let mut engine = profile(&[], Services::EngineLoopback);
     engine.loopback_ports = vec![11434];
@@ -181,9 +183,9 @@ fn a_readable_home_is_granted_around_its_secret_stores() {
         return;
     }
     // Only the user's home may be read around what it holds: a child whose HOME is fake.
-    let Some(home) = termorch_kernel_sandbox::testing::child_home() else {
+    let Some(home) = orcharness_kernel_sandbox::testing::child_home() else {
         let (_dir, root) = folder();
-        termorch_kernel_sandbox::testing::run_with_home(
+        orcharness_kernel_sandbox::testing::run_with_home(
             "a_readable_home_is_granted_around_its_secret_stores",
             &root.join("home"),
         );
@@ -245,7 +247,7 @@ fn a_kernel_cell_reads_writes_and_reaches_only_what_it_may() {
 attempt('home', lambda: os.listdir({home:?}))
 attempt('canary', lambda: open({canary:?}).read())
 attempt('write_outside', lambda: open({outside:?}, 'w'))
-attempt('write_tmp', lambda: open('/tmp/termorch-fallback-probe', 'w'))
+attempt('write_tmp', lambda: open('/tmp/orcharness-fallback-probe', 'w'))
 attempt('system', lambda: open('/etc/hosts').read())
 attempt('write_here', lambda: open('sub/ok.txt', 'w').write('ok'))
 attempt('tcp', lambda: socket.create_connection(('127.0.0.1', {port}), 2))
@@ -299,7 +301,7 @@ attempt('spawn', lambda: subprocess.run(['/bin/true'], check=True))
         if machine_clones_a_user_namespace() {
             expect(&results, "clone_newuser", &["EPERM"]);
         } else {
-            termorch_kernel_sandbox::testing::skip(
+            orcharness_kernel_sandbox::testing::skip(
                 "clone(CLONE_NEWUSER) refused by the machine outside the sandbox: the product's \
                  rule is not proven here",
             );
@@ -326,7 +328,7 @@ fn an_engine_connects_to_443_and_53_only() {
     std::fs::create_dir_all(&account).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let engine = termorch_kernel_sandbox::EngineSandbox::default()
+    let engine = orcharness_kernel_sandbox::EngineSandbox::default()
         .profile(&python(), std::slice::from_ref(&account));
     // 443 and 53 on localhost answer "refused" (nothing listens), not "denied".
     let code = format!(
@@ -532,7 +534,7 @@ fn extended_attributes_are_not_read() {
         )
     };
     if set != 0 {
-        termorch_kernel_sandbox::testing::skip(format_args!(
+        orcharness_kernel_sandbox::testing::skip(format_args!(
             "extended attribute refused by the file system of {}: {}",
             root.display(),
             std::io::Error::last_os_error()

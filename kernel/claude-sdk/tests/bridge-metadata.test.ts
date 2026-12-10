@@ -11,7 +11,7 @@ test('the bridge speaks the protocol the harness expects', () => {
 })
 
 test('a bridge of another protocol, or metadata of another file, is refused', () => {
-  const executable = 'termorch-kernel-claude-sdk'
+  const executable = 'orcharness-kernel-claude-sdk'
   const metadata = { format: 1, executable, protocolVersion: VERSION, sdkVersion: '0.0.0', sha256: 'a' }
   const manifest = { executable, protocolVersion: VERSION, sha256: 'a' }
   expect(checkBridge(metadata, manifest, VERSION)).toEqual(metadata as never)
@@ -21,14 +21,14 @@ test('a bridge of another protocol, or metadata of another file, is refused', ()
 })
 
 test('an older binary pinned by its manifest is refused even beside metadata of this protocol', () => {
-  const executable = 'termorch-kernel-claude-sdk'
+  const executable = 'orcharness-kernel-claude-sdk'
   const metadata = { format: 1, executable, protocolVersion: VERSION, sdkVersion: '0.0.0', sha256: 'a' }
   expect(() => checkBridge(metadata, { executable, protocolVersion: 1, sha256: 'a' }, VERSION)).toThrow('manifest.json says protocol 1')
   expect(() => checkBridge(metadata, { executable, sha256: 'a' }, VERSION)).toThrow('manifest.json')
 })
 
 test('metadata of another binary than the one the manifest pins is refused', () => {
-  const executable = 'termorch-kernel-claude-sdk'
+  const executable = 'orcharness-kernel-claude-sdk'
   const metadata = { format: 1, executable, protocolVersion: VERSION, sdkVersion: '0.0.0', sha256: 'new' }
   const manifest = { executable, protocolVersion: VERSION, sha256: 'old' }
   expect(() => checkBridge(metadata, manifest, VERSION)).toThrow('another binary')

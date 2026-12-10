@@ -7,14 +7,14 @@
 The owner set the direct engine aside. An Anthropic Console API key is pay-per-use. The only other path identified in
 this study for reaching `/v1/messages` with a subscription requires identifying as Claude Code. Unharnessed does this
 with the `claude-code-20250219` and `oauth-2025-04-20` headers, `user-agent: claude-cli`, and Claude Code's system
-prompt and tool names. Unharnessed's own login warning says the account can be restricted or banned. termorch will
+prompt and tool names. Unharnessed's own login warning says the account can be restricted or banned. orcharness will
 keep using the official Claude Code integration for subscriptions.
 
 Status: proposal, not implemented. Written to decide whether to build it.
 
 ### Why
 
-Every Claude task goes through Claude Code (`termorch-kernel-engine-claude`, the SDK bridge or `claude -p`). Claude Code owns the
+Every Claude task goes through Claude Code (`orcharness-kernel-engine-claude`, the SDK bridge or `claude -p`). Claude Code owns the
 conversation, so the harness cannot keep what Claude Code drops. The case that costs Terminal-Bench tasks: a response cut at
 the 128,000 output-token limit while the model was still reasoning. Claude Code discards that reasoning and asks again; the
 model starts from nothing, reasons as long, and never acts. The harness's answer today (commit 795bb1a) is to interrupt and
@@ -39,7 +39,7 @@ Two smaller gains come with it: no second permission layer (Claude Code's auto-m
 
 ### Shape
 
-A second direct engine beside OpenRouter's, `anthropic@termorch`, speaking the Messages API:
+A second direct engine beside OpenRouter's, `anthropic@orcharness`, speaking the Messages API:
 
 1. Transport: `POST /v1/messages`, streaming (SSE), the same blocking client and cancellation points as `transport.rs`.
 2. History in the harness, as content blocks. Thinking blocks are stored whole, signature included, and sent back unchanged

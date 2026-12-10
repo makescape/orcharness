@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assetNames, compare, cutUtf8, mergeSums, notesOf, remoteTagCommit } from './scripts-release'
 
-const scratch = mkdtempSync(join(tmpdir(), 'termorch-release-test-'))
+const scratch = mkdtempSync(join(tmpdir(), 'orcharness-release-test-'))
 afterAll(() => rmSync(scratch, { recursive: true, force: true }))
 
 const a = 'a'.repeat(64)
@@ -28,17 +28,17 @@ describe('release rules', () => {
     expect(Buffer.byteLength(cutUtf8('ééé', 5))).toBe(4)
   })
 
-  test('asset names are the ones termorcli looks up', () => {
+  test('asset names are the ones orcli looks up', () => {
     expect(assetNames('x86_64-unknown-linux-gnu')).toEqual({
-      archive: 'termorch-kernel-x86_64-unknown-linux-gnu.tar.gz',
-      manifest: 'termorch-kernel-x86_64-unknown-linux-gnu.json',
+      archive: 'orcharness-kernel-x86_64-unknown-linux-gnu.tar.gz',
+      manifest: 'orcharness-kernel-x86_64-unknown-linux-gnu.json',
     })
   })
 
   test('SHA256SUMS keeps the other targets and replaces this run’s files', () => {
-    const published = `${a}  termorch-kernel-aarch64-apple-darwin.tar.gz\n${b}  termorch-kernel-x86_64-unknown-linux-gnu.tar.gz\n`
-    expect(mergeSums(published, { 'termorch-kernel-x86_64-unknown-linux-gnu.tar.gz': c })).toBe(
-      `${a}  termorch-kernel-aarch64-apple-darwin.tar.gz\n${c}  termorch-kernel-x86_64-unknown-linux-gnu.tar.gz\n`,
+    const published = `${a}  orcharness-kernel-aarch64-apple-darwin.tar.gz\n${b}  orcharness-kernel-x86_64-unknown-linux-gnu.tar.gz\n`
+    expect(mergeSums(published, { 'orcharness-kernel-x86_64-unknown-linux-gnu.tar.gz': c })).toBe(
+      `${a}  orcharness-kernel-aarch64-apple-darwin.tar.gz\n${c}  orcharness-kernel-x86_64-unknown-linux-gnu.tar.gz\n`,
     )
     expect(mergeSums('', { z: a, y: b })).toBe(`${b}  y\n${a}  z\n`)
     expect(() => mergeSums('', { x: 'not-a-digest' })).toThrow('not a SHA-256')
@@ -66,7 +66,7 @@ describe('publish refusals', () => {
     const folder = mkdtempSync(join(scratch, 'pkg-'))
     writeFileSync(
       join(folder, 'harness.json'),
-      JSON.stringify({ format: 1, id: 'termorch', version: '0.0.1+0000000', target: 'x86_64-unknown-linux-gnu', rpcProtocol: 3 }),
+      JSON.stringify({ format: 1, id: 'orcharness', version: '0.0.1+0000000', target: 'x86_64-unknown-linux-gnu', rpcProtocol: 4 }),
     )
     const archive = join(scratch, 'pkg.tar.gz')
     Bun.spawnSync(['tar', '-czf', archive, '-C', folder, 'harness.json'])

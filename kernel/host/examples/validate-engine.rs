@@ -5,8 +5,8 @@ fn main() -> Result<(), String> {
         return Err("usage: validate-engine <engine> <program> <data-folder>".into());
     }
     let id = args[0].to_str().ok_or("engine identifier unreadable")?;
-    let engine = termorch_kernel_host::engines::EngineChoice::parse(id)?;
-    termorch_kernel_host::compat::validation::runner::run(
+    let engine = orcharness_kernel_host::engines::EngineChoice::parse(id)?;
+    orcharness_kernel_host::compat::validation::runner::run(
         engine,
         std::path::Path::new(&args[1]),
         std::path::Path::new(&args[2]),

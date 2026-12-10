@@ -6,13 +6,13 @@ use crate::{DEFAULT_LIMIT, MAX_LIMIT, MAX_WAIT, VERSION};
 use hyper::body::Incoming;
 use hyper::header::{HeaderValue, ALLOW};
 use hyper::{Method, Request, StatusCode};
+use orcharness_kernel_core::analysis::{self, Severity};
+use orcharness_kernel_store::journal::{Event, Journal, JournalError};
+use orcharness_kernel_store::transcript;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use termorch_kernel_core::analysis::{self, Severity};
-use termorch_kernel_store::journal::{Event, Journal, JournalError};
-use termorch_kernel_store::transcript;
 
 /// Polls SQLite: the writer may be another process (`run`, `usecase`).
 const POLL: Duration = Duration::from_millis(200);
@@ -90,7 +90,7 @@ async fn route(state: &State, path: &str, query: Option<&str>) -> Result<Reply, 
 async fn health(state: &State) -> Result<Reply, Fault> {
     let last = read(state, |j| j.last_seq()).await?;
     Ok(ok(json!({
-        "api": VERSION, "termorchVersion": termorch_kernel_core::VERSION,
+        "api": VERSION, "orcharnessVersion": orcharness_kernel_core::VERSION,
         "readOnly": true, "lastSeq": last.unwrap_or(0),
     })))
 }

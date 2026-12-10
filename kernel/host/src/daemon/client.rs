@@ -1,6 +1,6 @@
 //! The window's end of the JSON lines: a call per line, its answer by `id`, and the
-//! events (`{"event": …}`) that come in between. The same for `termorch-kernel-server` behind
-//! `ssh` and for `termorch-kerneld` behind its socket.
+//! events (`{"event": …}`) that come in between. The same for `orcharness-kernel-server` behind
+//! `ssh` and for `orcharness-kerneld` behind its socket.
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
@@ -42,7 +42,7 @@ pub struct Client {
     input: Mutex<Box<dyn Write + Send>>,
     next: AtomicU64,
     pending: Mutex<HashMap<u64, Answer>>,
-    /// Who answers, for the errors: "the remote machine", "the termorch-kerneld daemon".
+    /// Who answers, for the errors: "the remote machine", "the orcharness-kerneld daemon".
     peer: &'static str,
 }
 
@@ -159,7 +159,10 @@ mod tests {
     /// reads the same value, however many reads the line takes.
     #[test]
     fn a_long_answer_passes_through_unchanged() {
-        let client = Arc::new(Client::new(std::io::sink(), "the termorch-kerneld daemon"));
+        let client = Arc::new(Client::new(
+            std::io::sink(),
+            "the orcharness-kerneld daemon",
+        ));
         let (raw, value) = (Arc::clone(&client), Arc::clone(&client));
         let raw =
             std::thread::spawn(move || raw.call_raw("a", Value::Null, Duration::from_secs(30)));
@@ -187,7 +190,7 @@ mod tests {
     /// an event with a stray `id` is neither dropped nor taken for an answer.
     #[test]
     fn odd_events_pass_through_as_before() {
-        let client = Client::new(std::io::sink(), "the termorch-kerneld daemon");
+        let client = Client::new(std::io::sink(), "the orcharness-kerneld daemon");
         let mut events = Vec::new();
         client.read(
             &b"{\"event\":null}\n{\"id\":\"x\",\"event\":2}\n{\"id\":7,\"event\":3}\n"[..],
@@ -199,7 +202,10 @@ mod tests {
     /// Answers that come back in the other order, between events, each reach their own call.
     #[test]
     fn answers_out_of_order_reach_their_own_call() {
-        let client = Arc::new(Client::new(std::io::sink(), "the termorch-kerneld daemon"));
+        let client = Arc::new(Client::new(
+            std::io::sink(),
+            "the orcharness-kerneld daemon",
+        ));
         // Started one after the other, so the id of each call is known.
         let mut calls = Vec::new();
         for method in ["a", "b"] {
@@ -230,7 +236,10 @@ mod tests {
 
     #[test]
     fn a_line_that_is_not_utf8_ends_the_connection() {
-        let client = Arc::new(Client::new(std::io::sink(), "the termorch-kerneld daemon"));
+        let client = Arc::new(Client::new(
+            std::io::sink(),
+            "the orcharness-kerneld daemon",
+        ));
         let caller = Arc::clone(&client);
         let call = std::thread::spawn(move || {
             caller.call("harness_status", Value::Null, Duration::from_secs(30))
@@ -246,7 +255,10 @@ mod tests {
 
     #[test]
     fn a_closed_connection_fails_the_calls_waiting_and_events_pass_through() {
-        let client = Arc::new(Client::new(std::io::sink(), "the termorch-kerneld daemon"));
+        let client = Arc::new(Client::new(
+            std::io::sink(),
+            "the orcharness-kerneld daemon",
+        ));
         let caller = Arc::clone(&client);
         let call = std::thread::spawn(move || {
             caller.call("harness_status", Value::Null, Duration::from_secs(30))
@@ -265,11 +277,11 @@ mod tests {
 
     #[test]
     fn an_unanswered_call_names_its_peer() {
-        let client = Client::new(std::io::sink(), "the termorch-kerneld daemon");
+        let client = Client::new(std::io::sink(), "the orcharness-kerneld daemon");
         let answer = client.call("x", Value::Null, Duration::from_millis(10));
         assert_eq!(
             answer,
-            Err("the termorch-kerneld daemon did not answer".into())
+            Err("the orcharness-kerneld daemon did not answer".into())
         );
     }
 }

@@ -2,10 +2,10 @@
 //! keyed human requests, their durable recovery and the wakes of finished commands.
 use super::*;
 use crate::attachments::RequestIdentity;
+use orcharness_kernel_core::flags::Flags;
 use serde_json::json;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
-use termorch_kernel_core::flags::Flags;
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -40,15 +40,15 @@ fn reopen(queue: &queue::Queue, task: &str, turn: Turn) -> Vec<(Turn, String)> {
 }
 
 fn reopened_harness(data: &std::path::Path) -> Arc<Harness> {
-    let mut config = termorch_kernel_core::HarnessConfig::new(data);
+    let mut config = orcharness_kernel_core::HarnessConfig::new(data);
     config.flags = Flags::load(data, None, &[]).unwrap();
     Arc::new(
         Harness::open(
             config,
-            Arc::new(termorch_kernel_core::permissions::StaticApprover(
-                termorch_kernel_core::permissions::Decision::Allow,
+            Arc::new(orcharness_kernel_core::permissions::StaticApprover(
+                orcharness_kernel_core::permissions::Decision::Allow,
             )),
-            Arc::new(termorch_kernel_core::NullSink),
+            Arc::new(orcharness_kernel_core::NullSink),
         )
         .unwrap(),
     )
@@ -329,7 +329,7 @@ fn keyed_rpc_concurrent_requests_preserve_only_the_admitted_attachments() {
         let f = Fixture::new();
         let data = f._dir.path().join("data");
         let root = data.join("runtime-context/c");
-        termorch_kernel_platform::private_dir(&root).unwrap();
+        orcharness_kernel_platform::private_dir(&root).unwrap();
         let mut winner = Turn::mail();
         winner.consigne = "losing request".into();
         winner.attachments =
@@ -624,7 +624,7 @@ fn a_keyed_request_survives_a_crash_with_attachments_and_stable_admission() {
     }])
     .unwrap();
     turn.permission_mode = Some(PermissionMode::Plan);
-    turn.model = Some(termorch_kernel_core::engine::ModelChoice {
+    turn.model = Some(orcharness_kernel_core::engine::ModelChoice {
         model: Some("model".into()),
         effort: Some("high".into()),
         fast: None,
@@ -898,7 +898,7 @@ fn a_resume_is_admitted_before_recovered_turns_and_survives_a_second_crash_once(
     );
 }
 
-/// An unkeyed resume (termorcli sends none) is not journaled before the recovered
+/// An unkeyed resume (orcli sends none) is not journaled before the recovered
 /// turns: its mode still bounds them, so an older Full request runs read-only.
 #[test]
 fn an_unkeyed_resume_in_plan_mode_bounds_the_turns_recovered_before_it() {
@@ -942,7 +942,7 @@ fn a_failed_full_admission_is_terminal_and_reopen_preserves_later_plan() {
     let mut a = Turn::mail();
     a.consigne = "A: fails model preparation".into();
     a.permission_mode = Some(PermissionMode::Full);
-    a.model = Some(termorch_kernel_core::engine::ModelChoice {
+    a.model = Some(orcharness_kernel_core::engine::ModelChoice {
         model: Some("invalid".into()),
         ..Default::default()
     });
@@ -1041,7 +1041,7 @@ fn recovered_options_never_override_a_later_choice_including_resume() {
         let mut a = Turn::mail();
         a.consigne = "Older pending text".into();
         a.permission_mode = Some(PermissionMode::Full);
-        a.model = Some(termorch_kernel_core::engine::ModelChoice {
+        a.model = Some(orcharness_kernel_core::engine::ModelChoice {
             model: Some("old".into()),
             ..Default::default()
         });
@@ -1049,7 +1049,7 @@ fn recovered_options_never_override_a_later_choice_including_resume() {
         let mut b = Turn::mail();
         b.consigne = "Newer choice".into();
         b.permission_mode = Some(PermissionMode::Plan);
-        b.model = Some(termorch_kernel_core::engine::ModelChoice {
+        b.model = Some(orcharness_kernel_core::engine::ModelChoice {
             model: Some("new".into()),
             ..Default::default()
         });

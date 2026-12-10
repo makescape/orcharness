@@ -38,7 +38,7 @@
 //!   the launcher dies; only a keeper killed itself leaves them.
 //!
 //! Without Landlock ABI 4, or without namespaces nor ABI 6, no backend:
-//! termorch refuses to start, and says what to enable. The bench
+//! orcharness refuses to start, and says what to enable. The bench
 //! container's read-only kernel (feature `container`) uses the same mode.
 
 mod absent;

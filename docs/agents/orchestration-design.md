@@ -1,11 +1,11 @@
-# Orchestration design for termorch
+# Orchestration design for orcharness
 
 Status: working design. The harness implements coordinator-driven plans only
 (`plan_tasks`, advanced by `wait`): automatic advancement, additive revisions,
 combining nodes and plan assembly were removed on 01/12/2026. The policy model
 below is a simulation, and the paired live comparison remains incomplete.
 
-## What termorch should orchestrate
+## What orcharness should orchestrate
 
 Orchestration turns a user's objective into a deliverable they can verify and
 apply. It keeps track of which work is authorized, what depends on it, which
@@ -168,30 +168,30 @@ protocol](../../tools/bench/decisive/orchestration-comparison.md).
 
 ```sh
 python3 -I -B tools/bench/decisive/test_orchestration_variants.py
-TERMORCH_KERNEL_CONTRACT_REQUIRED=1 cargo test --locked --test end_to_end plan
-TERMORCH_KERNEL_CONTRACT_REQUIRED=1 cargo test --locked --test end_to_end 'workers::'
+ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1 cargo test --locked --test end_to_end plan
+ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1 cargo test --locked --test end_to_end 'workers::'
 ```
 
 The policy model passed five scenarios across three variants. On 16 November
 2026, native Linux ARM64 tests in an offline Docker container passed 36 plan
-scenarios, the broker's protected-path test and the `termorch-kernel-sandbox` suite.
+scenarios, the broker's protected-path test and the `orcharness-kernel-sandbox` suite.
 The container required Docker's `seccomp=unconfined` and
-`systempaths=unconfined` options so termorch could establish its own Linux
+`systempaths=unconfined` options so orcharness could establish its own Linux
 sandbox; the repository was mounted read-only. The same day the workspace
 suite passed on macOS, with network, real-account and platform-specific tests
 ignored or skipped. These scripted results are not the paired live comparison.
 An x86_64 Linux container under emulation could compile the same tests but
 could not run their sandbox: the Landlock syscall returned `ENOSYS`. This does
 not establish the behavior of a native x86_64 Linux machine. The separate
-`termorch-kernel-git` suite passed 59 tests in that container with Git 2.43 after fixing
+`orcharness-kernel-git` suite passed 59 tests in that container with Git 2.43 after fixing
 its marker search for Git versions without `grep --end-of-options`.
 Windows critical-path tests had not been executed for this
-working tree. On 16 November 2026, `cargo check --locked -p termorch-kernel-platform -p
-termorch-kernel-git --tests --target x86_64-pc-windows-msvc` and the same check for
-`termorch-kernel-sandbox` passed on macOS against the working tree. These checks compile
-test targets; they do not execute Windows tests. Cross-checking `termorch-kernel-core`
-and `termorch-kernel-host` on the isolated prototype stopped in `aws-lc-sys` because
-the Mac lacks Windows SDK C headers (`stdlib.h`); `termorch-kernel-store` similarly
+working tree. On 16 November 2026, `cargo check --locked -p orcharness-kernel-platform -p
+orcharness-kernel-git --tests --target x86_64-pc-windows-msvc` and the same check for
+`orcharness-kernel-sandbox` passed on macOS against the working tree. These checks compile
+test targets; they do not execute Windows tests. Cross-checking `orcharness-kernel-core`
+and `orcharness-kernel-host` on the isolated prototype stopped in `aws-lc-sys` because
+the Mac lacks Windows SDK C headers (`stdlib.h`); `orcharness-kernel-store` similarly
 stopped while building bundled SQLite. Neither establishes a Rust compilation
 failure in those crates, nor a Windows runtime guarantee.
 

@@ -34,7 +34,7 @@ pub(super) fn delete_session_files(
 }
 
 pub fn runtime_session_key(task_id: &str) -> String {
-    format!("termorch-task-{}", digest(task_id))
+    format!("orcharness-task-{}", digest(task_id))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,7 +71,7 @@ fn check_built(options: &RuntimeOptions) -> Result<(), EngineError> {
 fn not_built() -> EngineError {
     EngineError(
         "experimental loop (runtime.context, runtime.verify) missing from this build: \
-         termorch built without the orchestration feature"
+         orcharness built without the orchestration feature"
             .into(),
     )
 }
@@ -394,7 +394,7 @@ impl Harness {
             return Ok(None);
         }
         let events = self.journal.task_events(&task.id)?;
-        let edits = termorch_kernel_store::turn_edits::TurnEdits::read(&events);
+        let edits = orcharness_kernel_store::turn_edits::TurnEdits::read(&events);
         let forced = idle
             || events
                 .iter()
@@ -417,7 +417,7 @@ impl Harness {
             .into_iter()
             .filter(|e| idle || e.turn != turn || e.kind == "runtime.context_edited")
             .collect();
-        let edits = termorch_kernel_store::turn_edits::TurnEdits::read(&old);
+        let edits = orcharness_kernel_store::turn_edits::TurnEdits::read(&old);
         let last = context::latest_compaction(&old);
         let after = last.map_or(0, |e| e.seq);
         let split = old
@@ -512,7 +512,7 @@ mod tests {
             }
         }
 
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();

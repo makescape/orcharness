@@ -35,13 +35,13 @@ pub struct Located {
 /// What the detection knows of the machine beside the program.
 pub(crate) struct Context<'a> {
     pub os: Os,
-    /// termorch's data directory: what is under its `runtime/` is termorch's copy.
+    /// orcharness's data directory: what is under its `runtime/` is orcharness's copy.
     pub data_dir: &'a Path,
     /// `ChocolateyInstall`, where Chocolatey keeps its shims.
     pub chocolatey: Option<&'a str>,
 }
 
-pub use termorch_rpc::programs::ManualVia;
+pub use orcharness_rpc::programs::ManualVia;
 
 /// Who installed the program of an engine on this machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -99,9 +99,9 @@ pub enum Owner {
         #[serde(skip)]
         brew: PathBuf,
     },
-    /// termorch's own copy (`runtime/` of its data): its version follows termorch's.
+    /// orcharness's own copy (`runtime/` of its data): its version follows orcharness's.
     #[serde(rename_all = "camelCase")]
-    Termorch { path: String },
+    Orcharness { path: String },
     /// Nothing proves who installed it: the user updates it with the tool they used.
     #[serde(rename_all = "camelCase")]
     Manual {
@@ -319,7 +319,7 @@ pub(crate) fn owner(
     if paths.iter().any(|path| {
         path.starts_with(&runtime) || runtime_real.as_ref().is_some_and(|r| path.starts_with(r))
     }) {
-        return Owner::Termorch {
+        return Owner::Orcharness {
             path: shown(&at.resolved),
         };
     }

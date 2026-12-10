@@ -68,7 +68,7 @@ fn of(engine: &'static str, located: &Located, machine: &Machine) -> Owner {
 fn of_on(engine: &'static str, located: &Located, machine: &Machine, os: Os) -> Owner {
     let ctx = Context {
         os,
-        data_dir: Path::new("/Users/k/Library/Application Support/termorch"),
+        data_dir: Path::new("/Users/k/Library/Application Support/orcharness"),
         chocolatey: None,
     };
     owner(&products::of(engine), located, &ctx, machine)
@@ -92,7 +92,7 @@ fn the_native_claude_is_its_installer_s() {
         serde_json::to_value(&owner).unwrap(),
         serde_json::json!({ "kind": "native", "installer": "claude", "path": "/Users/k/.local/bin/claude" })
     );
-    // Found at its version, as termorch's own resolution may give it.
+    // Found at its version, as orcharness's own resolution may give it.
     let pinned = at(
         "/Users/k/.local/share/claude/versions/2.1.319",
         "/Users/k/.local/share/claude/versions/2.1.319",
@@ -346,14 +346,14 @@ fn a_homebrew_cask_is_upgraded_as_a_cask() {
 }
 
 #[test]
-fn termorch_kernel_s_own_copy_is_never_another_s() {
+fn orcharness_kernel_s_own_copy_is_never_another_s() {
     let located = at(
-        "/Users/k/Library/Application Support/termorch/runtime/opencode/2.2.6-darwin-arm64/opencode",
-        "/Users/k/Library/Application Support/termorch/runtime/opencode/2.2.6-darwin-arm64/opencode",
+        "/Users/k/Library/Application Support/orcharness/runtime/opencode/2.2.6-darwin-arm64/opencode",
+        "/Users/k/Library/Application Support/orcharness/runtime/opencode/2.2.6-darwin-arm64/opencode",
     );
     assert_eq!(
         kind(&of("opencode", &located, &Machine::default())),
-        "termorch"
+        "orcharness"
     );
 }
 

@@ -1,12 +1,12 @@
 [package]
-name = "termorch-rpc"
+name = "orcharness-rpc"
 description = "Contract between a client (window, SSH, daemon) and the harness: envelope, method table, DTOs."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# serde and serde_json only: no termorch crate, no reqwest, no tokio.
+# serde and serde_json only: no orcharness crate, no reqwest, no tokio.
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

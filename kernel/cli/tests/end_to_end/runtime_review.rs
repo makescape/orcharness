@@ -1,10 +1,10 @@
 use super::*;
+use orcharness_kernel::engine::ModelChoice;
+use orcharness_kernel::harness::{AgentSource, ReviewConfig, ReviewTrigger, Reviewer};
+use orcharness_kernel::permissions::PermissionMode;
 use std::path::Path;
-use termorch_kernel::engine::ModelChoice;
-use termorch_kernel::harness::{AgentSource, ReviewConfig, ReviewTrigger, Reviewer};
-use termorch_kernel::permissions::PermissionMode;
 
-fn enable(h: &termorch_kernel::Harness, task: &mut termorch_kernel::Task) {
+fn enable(h: &orcharness_kernel::Harness, task: &mut orcharness_kernel::Task) {
     h.configure_runtime(
         task,
         RuntimeOptions {
@@ -238,7 +238,7 @@ impl AgentSource for Source {
                 name: "run_code".into(),
                 input: serde_json::json!({"code":"open('forbidden.txt', 'w', newline='').write('no')"}),
             },
-            EngineStep::Usage(vec![termorch_kernel::usage::TokenUsage {
+            EngineStep::Usage(vec![orcharness_kernel::usage::TokenUsage {
                 model: Some("claude-opus-5-5".into()),
                 output: 10,
                 ..Default::default()
@@ -435,7 +435,7 @@ fn a_declared_reviewer_loads_only_the_skills_it_lists() {
         std::fs::write(path, text).unwrap();
     };
     write(
-        ".termorch/agents/reviewer.md",
+        ".orcharness/agents/reviewer.md",
         "---\nname: reviewer\ndescription: Reviews.\nmodel: codex:strong\nskills: [review]\n---\nREVIEW\n",
     );
     for name in ["review", "notes"] {
@@ -472,7 +472,8 @@ fn a_declared_reviewer_loads_only_the_skills_it_lists() {
     );
     let mut task = h.create_task(&repo, "listed-review", "HEAD").unwrap();
     enable(&h, &mut task);
-    let cell = "for name in ['review', 'notes']:\n    try:\n        termorch.skill(name)\n        \
+    let cell =
+        "for name in ['review', 'notes']:\n    try:\n        orcharness.skill(name)\n        \
                 print('loaded', name)\n    except Exception:\n        print('refused', name)\n";
     task.set_agents(Arc::new(CellReviewer(cell.into())));
     h.settle_trust(&mut task).unwrap();
@@ -509,19 +510,19 @@ fn a_declared_reviewer_loads_only_the_skills_it_lists() {
 /// error, as `delegate` refuses such a sub-agent, rather than reviewing with another file.
 #[test]
 fn a_reviewer_whose_own_rules_file_does_not_read_is_refused_with_its_error() {
-    if python().is_none() || termorch_kernel::sandbox::testing::backend_or_skip().is_none() {
+    if python().is_none() || orcharness_kernel::sandbox::testing::backend_or_skip().is_none() {
         return;
     }
     let dir = tempdir();
     let repo = repo(dir.path());
     let codex = dir.path().join("codex/AGENTS.md");
     std::fs::create_dir_all(&codex).unwrap();
-    let mut config = termorch_kernel::HarnessConfig::new(dir.path().join("data"));
-    config.native_user_rules = vec![termorch_kernel::harness::NativeUserRules {
-        audience: termorch_kernel::harness::Audience::Codex,
+    let mut config = orcharness_kernel::HarnessConfig::new(dir.path().join("data"));
+    config.native_user_rules = vec![orcharness_kernel::harness::NativeUserRules {
+        audience: orcharness_kernel::harness::Audience::Codex,
         candidates: vec![codex],
     }];
-    let h = termorch_kernel::Harness::open(
+    let h = orcharness_kernel::Harness::open(
         config,
         Arc::new(StaticApprover(Decision::Allow)),
         Arc::new(Collect::default()),

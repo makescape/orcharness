@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 const FILE: &str = "api-drivers.json";
-/// A larger file is not one termorch wrote.
+/// A larger file is not one orcharness wrote.
 const MAX_BYTES: u64 = 16 * 1024;
 static WRITE: Mutex<()> = Mutex::new(());
 
@@ -69,7 +69,7 @@ pub(crate) fn refusal(data_dir: &Path, driver: EngineChoice) -> Option<String> {
 pub(crate) fn describe(data_dir: &Path, engines: &mut Value) -> Result<(), String> {
     let settings = load(data_dir);
     if let Err(reason) = &settings {
-        eprintln!("[termorch] {reason}: API providers taken as disabled");
+        eprintln!("[orcharness] {reason}: API providers taken as disabled");
     }
     for entry in engines.as_array_mut().ok_or("engine registry unreadable")? {
         if entry["api"] != true {
@@ -106,7 +106,7 @@ pub(crate) fn set(data_dir: &Path, driver: EngineChoice, enabled: bool) -> Resul
         return Ok(());
     }
     let mut tmp = tempfile::NamedTempFile::new_in(data_dir).map_err(|e| e.to_string())?;
-    termorch_kernel_platform::restrict_file(tmp.path()).map_err(|e| e.to_string())?;
+    orcharness_kernel_platform::restrict_file(tmp.path()).map_err(|e| e.to_string())?;
     use std::io::Write;
     tmp.write_all(&serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;

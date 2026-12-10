@@ -1,5 +1,5 @@
 [package]
-name = "termorch-kernel-engine-codex"
+name = "orcharness-kernel-engine-codex"
 description = "ChatGPT engine through the official codex app-server binary."
 version.workspace = true
 edition.workspace = true
@@ -7,15 +7,15 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-termorch-kernel-platform.workspace = true
-termorch-kernel-core.workspace = true
-termorch-kernel-sandbox.workspace = true
+orcharness-kernel-platform.workspace = true
+orcharness-kernel-core.workspace = true
+orcharness-kernel-sandbox.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-termorch-kernel-python.workspace = true
-termorch-kernel-sandbox.workspace = true
-termorch-kernel-store.workspace = true
+orcharness-kernel-python.workspace = true
+orcharness-kernel-sandbox.workspace = true
+orcharness-kernel-store.workspace = true
 tempfile.workspace = true

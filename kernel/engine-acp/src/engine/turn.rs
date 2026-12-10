@@ -1,18 +1,18 @@
-//! What the agent sends during a turn: its requests to termorch, its `session/update`
+//! What the agent sends during a turn: its requests to orcharness, its `session/update`
 //! notifications, and the answer to `session/prompt` that ends the turn.
 use super::{err, AcpEngine, Waiting};
 use crate::check;
 use crate::client::{self, Plan};
 use crate::mcp::TOOL_NAME;
 use crate::rpc::{self, Incoming};
+use orcharness_kernel_core::engine::{DeltaKind, EngineError, EngineStep};
+use orcharness_kernel_core::usage::TokenUsage;
 use serde_json::{json, Value};
-use termorch_kernel_core::engine::{DeltaKind, EngineError, EngineStep};
-use termorch_kernel_core::usage::TokenUsage;
 
 const METHOD_NOT_FOUND: i64 = -32601;
 
 /// The closed list of `session/update`s that show the model writing new content, and so extend
-/// the turn timeout ([`termorch_kernel_core::engine::turn_deadline`]): a text chunk of its answer
+/// the turn timeout ([`orcharness_kernel_core::engine::turn_deadline`]): a text chunk of its answer
 /// or of its reasoning that is not empty. Only for this session's running prompt (the caller's
 /// `provider`); an update names the session, not the prompt, so a late one of the previous
 /// prompt cannot be told apart: the ceiling bounds that. Everything else extends nothing: tool
@@ -100,7 +100,7 @@ impl AcpEngine {
             return Ok(());
         }
         if !client::handles(&method) {
-            let text = format!("{method} not supported by termorch");
+            let text = format!("{method} not supported by orcharness");
             return self
                 .process()?
                 .respond_error(&id, METHOD_NOT_FOUND, &text)
@@ -202,13 +202,13 @@ impl AcpEngine {
                     session.mode = Some(mode.to_owned());
                 }
             }
-            // Plans, commands, options and notices change nothing termorch runs.
+            // Plans, commands, options and notices change nothing orcharness runs.
             _ => {}
         }
         // Read after the match, which marks the acceptance this update may bring.
         if let Some(deadline) = waited_for.filter(|_| self.prompt_accepted) {
             if let Some(at) =
-                termorch_kernel_core::engine::live_activity(deadline, std::time::Instant::now())
+                orcharness_kernel_core::engine::live_activity(deadline, std::time::Instant::now())
             {
                 self.last_activity = Some(at);
             }
@@ -225,7 +225,7 @@ impl AcpEngine {
             Ok(result) => result,
             Err(error) => {
                 let text = error.to_string();
-                self.refusal = termorch_kernel_core::refusal::classify_text(&text);
+                self.refusal = orcharness_kernel_core::refusal::classify_text(&text);
                 self.failed = Some(text);
                 return;
             }

@@ -1,15 +1,15 @@
-//! Which version an update of the machine's program installs, and what termorch runs after
+//! Which version an update of the machine's program installs, and what orcharness runs after
 //! it (DEV-ESC-99). Codex and OpenCode run from the machine in a `supported` version, or in
 //! a newer one the manifest neither refuses nor excludes (`programs/`, 11/11/2026): only an
-//! update to a refused version would leave termorch its copy, or nothing. So:
+//! update to a refused version would leave orcharness its copy, or nothing. So:
 //!
-//! - the last published version goes when termorch runs it (supported, or newer and not
+//! - the last published version goes when orcharness runs it (supported, or newer and not
 //!   refused: said in [`Target::note`], without guarantee);
 //! - else the manifest's recommended version (the most recent supported) when it is newer
 //!   than the installed one and the installer can be asked for a version (npm, bun, pnpm,
 //!   yarn, OpenCode's own; not `codex update`, nor `brew upgrade`);
 //! - else the last published, but not as a plain action: [`Target::confirm`] is set, the
-//!   window says before the click what termorch takes afterwards ([`Target::note`]), and the
+//!   window says before the click what orcharness takes afterwards ([`Target::note`]), and the
 //!   host refuses the update unconfirmed.
 //!
 //! Claude Code runs whatever its version (the manifest only advises): its update goes to
@@ -17,7 +17,7 @@
 use super::latest::semver;
 use crate::compat::{Manifest, Status};
 
-pub use termorch_rpc::programs::{Afterwards, Target};
+pub use orcharness_rpc::programs::{Afterwards, Target};
 
 /// What [`target`] weighs.
 pub(crate) struct Weigh<'a> {
@@ -28,9 +28,9 @@ pub(crate) struct Weigh<'a> {
     pub latest: Option<&'a str>,
     /// The engine runs whatever its version (Claude Code, a scripted engine).
     pub any_version: bool,
-    /// The version of termorch's copy, when installed on this machine.
+    /// The version of orcharness's copy, when installed on this machine.
     pub copy: Option<&'a str>,
-    /// The version of termorch's copy, installed or not; `None`: termorch installs none.
+    /// The version of orcharness's copy, installed or not; `None`: orcharness installs none.
     pub validated: Option<&'a str>,
     /// The installer of the machine's program can be asked for a version.
     pub pins: bool,
@@ -60,12 +60,12 @@ fn newer(version: &str, than: Option<&str>) -> bool {
     }
 }
 
-/// Why termorch does not take `version`, after version 0.167.0.
+/// Why orcharness does not take `version`, after version 0.167.0.
 fn reason(status: Status) -> &'static str {
     match status {
-        Status::Broken => "is known not to work with this version of termorch",
-        Status::Unsupported | Status::Graceful => "is not supported by this version of termorch",
-        _ => "was not checked with this version of termorch",
+        Status::Broken => "is known not to work with this version of orcharness",
+        Status::Unsupported | Status::Graceful => "is not supported by this version of orcharness",
+        _ => "was not checked with this version of orcharness",
     }
 }
 
@@ -84,7 +84,7 @@ pub(crate) fn target(manifest: &Manifest, weigh: &Weigh) -> Target {
             })
     };
     let recommended = manifest
-        .policy(weigh.engine, termorch_kernel_core::VERSION)
+        .policy(weigh.engine, orcharness_kernel_core::VERSION)
         .and_then(|policy| policy.recommended_version.as_deref())
         // An online manifest narrows: only what this build supports too.
         .filter(|recommended| supported(Some(recommended)));
@@ -111,39 +111,39 @@ pub(crate) fn target(manifest: &Manifest, weigh: &Weigh) -> Target {
     let afterwards = match () {
         _ if weigh.any_version || runs(version) => Afterwards::Taken,
         _ if !runs(weigh.installed) => Afterwards::Unchanged,
-        _ if weigh.copy.is_some() => Afterwards::TermorchCopy,
+        _ if weigh.copy.is_some() => Afterwards::OrcharnessCopy,
         _ => Afterwards::Nothing,
     };
     let note = match afterwards {
         Afterwards::Taken if pinned => Some(match weigh.latest {
             Some(latest) => format!(
-                "termorch installs version {}, the newest checked with this version of termorch, and not version {latest}, the latest published.",
+                "orcharness installs version {}, the newest checked with this version of orcharness, and not version {latest}, the latest published.",
                 version.unwrap_or_default()
             ),
             None => format!(
-                "termorch installs version {}, the newest checked with this version of termorch.",
+                "orcharness installs version {}, the newest checked with this version of orcharness.",
                 version.unwrap_or_default()
             ),
         }),
         Afterwards::Taken if !checked => Some(format!(
-            "{name} stays the machine's program: termorch will run {which} even though it {why}."
+            "{name} stays the machine's program: orcharness will run {which} even though it {why}."
         )),
         Afterwards::Taken => None,
-        Afterwards::TermorchCopy => Some(format!(
-            "After this update, termorch will no longer take the machine's {name}, because {which} {why}: it will run its own copy, {}.",
+        Afterwards::OrcharnessCopy => Some(format!(
+            "After this update, orcharness will no longer take the machine's {name}, because {which} {why}: it will run its own copy, {}.",
             weigh.copy.unwrap_or_default()
         )),
         Afterwards::Nothing => Some(format!(
-            "After this update, termorch will no longer be able to run {name} on this machine, because {which} {why}{}.",
+            "After this update, orcharness will no longer be able to run {name} on this machine, because {which} {why}{}.",
             match weigh.validated {
                 Some(validated) => format!(
-                    ": the termorch copy will have to be installed, {validated}"
+                    ": the orcharness copy will have to be installed, {validated}"
                 ),
                 None => String::new(),
             }
         )),
         Afterwards::Unchanged => Some(format!(
-            "termorch will not take the machine's {name} after this update either, because {which} {why}: {}.",
+            "orcharness will not take the machine's {name} after this update either, because {which} {why}: {}.",
             match weigh.copy {
                 Some(copy) => format!("it keeps its own copy, {copy}"),
                 None => format!("it will still have no {name} program here"),
@@ -168,7 +168,7 @@ mod tests {
         Manifest::embedded()
     }
 
-    const CODEX: &str = termorch_kernel_engine_codex::CODEX_VERSION;
+    const CODEX: &str = orcharness_kernel_engine_codex::CODEX_VERSION;
 
     fn codex<'a>(pins: bool, installed: Option<&'a str>, latest: Option<&'a str>) -> Weigh<'a> {
         Weigh {
@@ -189,7 +189,7 @@ mod tests {
     fn refusing() -> Manifest {
         Manifest::parse(
             serde_json::json!({ "version": 2, "compatibility": [{
-                "engine": "codex", "termorchRange": ">=0.0.0", "recommendedVersion": CODEX,
+                "engine": "codex", "orcharnessRange": ">=0.0.0", "recommendedVersion": CODEX,
                 "ranges": [{ "range": format!("={CODEX}"), "status": "supported" },
                            { "range": ">=0.170.0", "status": "broken" }]
             }]})
@@ -218,7 +218,7 @@ mod tests {
 
     /// DEV-ESC-99: a supported Codex whose last version the manifest refuses. Without a
     /// supported version newer than it, the update is no plain action, and says what
-    /// termorch runs then.
+    /// orcharness runs then.
     #[test]
     fn a_supported_program_is_not_updated_to_a_refused_version_without_a_word() {
         let broken = "0.171.0";
@@ -237,7 +237,7 @@ mod tests {
         );
         assert!(
             note.contains(&format!(
-                "the termorch copy will have to be installed, {CODEX}"
+                "the orcharness copy will have to be installed, {CODEX}"
             )),
             "{note}"
         );
@@ -251,14 +251,14 @@ mod tests {
         );
         // The recommended version is the installed one: nothing newer to pin.
         assert!(!copy.pinned && copy.confirm);
-        assert_eq!(copy.afterwards, Afterwards::TermorchCopy);
+        assert_eq!(copy.afterwards, Afterwards::OrcharnessCopy);
         assert!(copy
             .note
             .unwrap()
             .contains(&format!("its own copy, {CODEX}")));
     }
 
-    /// An older program goes to the latest when termorch runs it; to the recommended
+    /// An older program goes to the latest when orcharness runs it; to the recommended
     /// version when the latest is refused and the installer takes a version.
     #[test]
     fn an_older_program_goes_to_the_recommended_version_when_its_installer_pins() {
@@ -285,7 +285,7 @@ mod tests {
             (Some(CODEX), true)
         );
         // An installer that takes no version (`codex update`, `brew upgrade`) towards a
-        // refused latest: said, and termorch's use of the program does not change.
+        // refused latest: said, and orcharness's use of the program does not change.
         let unpinned = target(&refusing(), &codex(false, Some("0.100.0"), Some(broken)));
         assert_eq!(unpinned.version.as_deref(), Some(broken));
         assert_eq!(unpinned.afterwards, Afterwards::Unchanged);
@@ -325,7 +325,7 @@ mod tests {
     /// Claude Code runs whatever its version: its update goes to the last, and says so.
     #[test]
     fn claude_code_stays_the_machine_s_program_whatever_its_version() {
-        let claude = termorch_kernel_engine_claude::CLAUDE_VERSION;
+        let claude = orcharness_kernel_engine_claude::CLAUDE_VERSION;
         let unknown = later(claude);
         let update = target(
             &embedded(),

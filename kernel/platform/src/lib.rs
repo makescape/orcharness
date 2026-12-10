@@ -124,13 +124,13 @@ pub fn default_data_dir() -> PathBuf {
     {
         let drive = std::env::var_os("SystemDrive").unwrap_or_else(|| "C:".into());
         let mut root = drive;
-        root.push(r"\termorch");
+        root.push(r"\orcharness");
         PathBuf::from(root)
     }
     #[cfg(not(windows))]
     home_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("Library/Application Support/termorch")
+        .join("Library/Application Support/orcharness")
 }
 
 /// Creates `dir` and its parents, then makes `dir` private to the user.

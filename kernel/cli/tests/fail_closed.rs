@@ -1,5 +1,5 @@
 //! A refused sandbox starts nothing: no engine process, no worktree, on every
-//! command that drives an engine. `TERMORCH_KERNEL_SANDBOX=none` refuses on every
+//! command that drives an engine. `ORCHARNESS_KERNEL_SANDBOX=none` refuses on every
 //! platform; the fake engines record any start.
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -72,7 +72,7 @@ fn a_refused_sandbox_spawns_no_engine_and_creates_no_worktree() {
         &["run", r, "hello"],
         &["run", r, "hello", "--in-place"],
         &["run", r, "hello", "--engine", "codex"],
-        &["run", r, "hello", "--engine", "termorch-claude"],
+        &["run", r, "hello", "--engine", "orcharness-claude"],
         &["run", r, "hello", "--engine", "claude"],
         &["usecase", "secret"],
         &["usecase", "frontiere", "--engine", "codex"],
@@ -84,14 +84,14 @@ fn a_refused_sandbox_spawns_no_engine_and_creates_no_worktree() {
         &["status"],
     ];
     for args in commands {
-        let output = Command::new(env!("CARGO_BIN_EXE_termorch-kernel"))
+        let output = Command::new(env!("CARGO_BIN_EXE_orcharness-kernel"))
             .args(*args)
             .arg("--yes")
             .arg("--data")
             .arg(&data)
-            .env("TERMORCH_KERNEL_SANDBOX", "none")
-            .env("TERMORCH_KERNEL_CODEX", &codex)
-            .env("TERMORCH_KERNEL_CLAUDE", &claude)
+            .env("ORCHARNESS_KERNEL_SANDBOX", "none")
+            .env("ORCHARNESS_KERNEL_CODEX", &codex)
+            .env("ORCHARNESS_KERNEL_CLAUDE", &claude)
             .env("NO_COLOR", "1")
             .output()
             .unwrap();
@@ -109,7 +109,7 @@ fn a_refused_sandbox_spawns_no_engine_and_creates_no_worktree() {
         } else {
             assert!(!output.status.success(), "{args:?} succeeded");
             assert!(
-                stderr.contains("TERMORCH_KERNEL_SANDBOX=none"),
+                stderr.contains("ORCHARNESS_KERNEL_SANDBOX=none"),
                 "{args:?}: {stderr}"
             );
         }

@@ -1,11 +1,11 @@
 //! Writable projection of tool stdout. The journal remains authoritative.
 use super::{context, Engine, Flag, Harness, HarnessError, Task};
+use orcharness_kernel_store::{journal::Event, turn_edits::TurnEdits};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
-use termorch_kernel_store::{journal::Event, turn_edits::TurnEdits};
 
-const PATH: &str = "home/termorch-context.json";
+const PATH: &str = "home/orcharness-context.json";
 // JSON escapes can use six bytes per byte of original text.
 const FILE_LIMIT: u64 = 1024 * 1024;
 
@@ -268,7 +268,7 @@ mod tests {
 
     #[test]
     fn shortened_stdout_replaces_the_original_in_next_prompt_and_after_reopen() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -368,7 +368,7 @@ mod tests {
 
     #[test]
     fn a_job_wake_leaves_the_context_draft_for_the_next_user_message() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -430,7 +430,7 @@ mod tests {
 
     #[test]
     fn the_edit_flag_keeps_the_native_sdk_session_and_does_not_publish_a_view() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -473,7 +473,7 @@ mod tests {
 
     #[test]
     fn sdk_trace_matches_the_sanitized_tool_result_passed_to_the_adapter() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -525,7 +525,7 @@ mod tests {
     /// into its fuller note instead of adding a second one.
     #[test]
     fn a_kernel_result_tells_the_turn_elapsed_once_per_reply_with_or_without_the_meter() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
             return;
         }
         for (flags, meter) in [("runtime.meter=off", false), ("runtime.meter=on", true)] {
@@ -560,7 +560,7 @@ mod tests {
             assert_eq!(note.matches("Turn elapsed: ").count(), 1, "{flags}: {note}");
             assert_eq!(note.contains("Latest measured context"), meter, "{note}");
             if !meter {
-                assert!(note.starts_with("[termorch] Turn elapsed: ") && note.ends_with("s."));
+                assert!(note.starts_with("[orcharness] Turn elapsed: ") && note.ends_with("s."));
             }
             // The same reply: the second result does not repeat it.
             assert!(second.get("turnLimit").is_none(), "{flags}: {second}");

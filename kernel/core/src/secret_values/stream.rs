@@ -73,7 +73,7 @@ pub(crate) fn ready_end(values: &SecretValues, buffer: &str) -> usize {
 mod tests {
     use super::*;
     use crate::secret_values::merge;
-    use termorch_kernel_store::redact::REDACTED;
+    use orcharness_kernel_store::redact::REDACTED;
 
     const VALUE: &str = "Zx9-s3cr3t-Value-0123";
 

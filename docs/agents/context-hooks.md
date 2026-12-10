@@ -2,15 +2,15 @@
 
 Claude Code runs the user's `SessionStart` and `UserPromptSubmit` hooks and gives what they print
 (`additionalContext`) to its model; a memory tool such as Encephalon feeds project facts that way. Through
-termorch, Claude Code runs no hook (`disableAllHooks` in `kernel/claude-sdk/src/main.ts`), and Codex or OpenCode
-have none of these. termorch runs such commands itself, for every engine, but only those the user lists for
-it (owner decision, 09/12/2026, termorch #189): `~/.claude/settings.json` also holds hooks that act on other
+orcharness, Claude Code runs no hook (`disableAllHooks` in `kernel/claude-sdk/src/main.ts`), and Codex or OpenCode
+have none of these. orcharness runs such commands itself, for every engine, but only those the user lists for
+it (owner decision, 09/12/2026, orcharness #189): `~/.claude/settings.json` also holds hooks that act on other
 applications (Orca's agent status, impeccable), which must not fire for the harness's own engine.
 
 ## The file
 
-`$XDG_CONFIG_HOME/termorch/hooks.json`, else `~/.config/termorch/hooks.json`, beside the user's rules
-and skills (`user_hooks` of `HarnessConfig`, set by `termorch-kernel-host`; the CLI and the bench run none):
+`$XDG_CONFIG_HOME/orcharness/hooks.json`, else `~/.config/orcharness/hooks.json`, beside the user's rules
+and skills (`user_hooks` of `HarnessConfig`, set by `orcharness-kernel-host`; the CLI and the bench run none):
 
 ```json
 {
@@ -26,7 +26,7 @@ Any other key is an error. `timeout` is in seconds: 10 by default, at most 60 (t
 
 ## What runs, and when
 
-Sole owner, `harness/hooks.rs` in `termorch-kernel-core`, called by `run_turn_with_origin` before the message reaches
+Sole owner, `harness/hooks.rs` in `orcharness-kernel-core`, called by `run_turn_with_origin` before the message reaches
 the engine:
 
 - `SessionStart` commands before the first message of a task, `UserPromptSubmit` commands before each message the
@@ -46,12 +46,12 @@ the engine:
 ## Guards: `PreToolUse`
 
 The user's Claude Code guards (a script that refuses to read a real `.env`, for instance) refuse the same calls through
-termorch (owner decision, 09/12/2026, termorch #214). `guard_tool` in `harness/hooks.rs` runs them before
+orcharness (owner decision, 09/12/2026, orcharness #214). `guard_tool` in `harness/hooks.rs` runs them before
 the permissions decide a call, for two calls only:
 
 - a cell the model asks for (`run_code`, `turn/tools.rs`): `tool_name: "run_code"`, `tool_input: { "code": … }`, and
   `tool_use_id`;
-- a host command (`termorch.host_command`, `host.rs`): `tool_name: "Bash"`, `tool_input: { "command": …,
+- a host command (`orcharness.host_command`, `host.rs`): `tool_name: "Bash"`, `tool_input: { "command": …,
   "description": … }`, its argv joined as one shell line (a word other than letters, digits and `_-./=:@%+,` is
   single-quoted), so that a Bash guard reads it as it reads Claude Code's. A host command that holds a secret is
   refused before, and never reaches a guard.

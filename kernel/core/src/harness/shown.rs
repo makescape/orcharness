@@ -5,23 +5,23 @@
 //! line, nothing hidden. A value is projected once, where it leaves for a display or
 //! the journal: the escaping is injective, not idempotent.
 use crate::secret_values::SecretValues;
+use orcharness_kernel_mcp::redact::{printable, printable_value};
 use serde_json::Value;
-use termorch_kernel_mcp::redact::{printable, printable_value};
 
 /// `text` masked by the journal's redaction, then escaped: for a display outside a
 /// task (the window's listings, the probe, the trust views).
 pub(crate) fn text(text: &str) -> String {
-    printable(&termorch_kernel_store::redact::redact(text))
+    printable(&orcharness_kernel_store::redact::redact(text))
 }
 
 /// A server's name as a display returns it: a valid name
-/// ([`termorch_kernel_mcp::valid_name`]: letters, digits, `-` and `_`) is an identifier a
+/// ([`orcharness_kernel_mcp::valid_name`]: letters, digits, `-` and `_`) is an identifier a
 /// client sends back to probe, turn off or remove the server, so it comes back exactly
 /// as it is, never masked (`sk-…` is a fine name) nor escaped (it has nothing to
 /// escape); any other text is projected as [`text`]. Such a name can come only from a
 /// file, and no action takes it.
 pub(crate) fn identifier(name: &str) -> String {
-    match termorch_kernel_mcp::valid_name(name) {
+    match orcharness_kernel_mcp::valid_name(name) {
         true => name.to_owned(),
         false => text(name),
     }
@@ -57,7 +57,7 @@ pub(crate) fn value_with_names(
 fn masked(text: &str, values: Option<&SecretValues>) -> String {
     match values {
         Some(values) => values.sanitize(text).text,
-        None => termorch_kernel_store::redact::redact(text),
+        None => orcharness_kernel_store::redact::redact(text),
     }
 }
 
@@ -94,7 +94,7 @@ pub(crate) fn value(payload: &mut Value, values: Option<&SecretValues>) {
         Some(values) => {
             values.sanitize_value(payload);
         }
-        None => termorch_kernel_store::redact::redact_value(payload),
+        None => orcharness_kernel_store::redact::redact_value(payload),
     }
     printable_value(payload);
 }

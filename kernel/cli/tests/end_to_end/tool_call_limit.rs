@@ -2,16 +2,16 @@
 //! say how many remain, the call past it is not run, the turn is checkpointed and fails
 //! with `reason: tool_call_limit`, and the next message of the same task runs.
 use crate::support::{git, python, repo, tempdir, Collect};
+use orcharness_kernel::engine::{
+    render_result_with_note, Engine, EngineError, EngineStep, ToolResult,
+};
+use orcharness_kernel::harness::LimitCheckpoint;
+use orcharness_kernel::permissions::{Decision, StaticApprover};
+use orcharness_kernel::{Harness, HarnessConfig, HarnessError};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
-use termorch_kernel::engine::{
-    render_result_with_note, Engine, EngineError, EngineStep, ToolResult,
-};
-use termorch_kernel::harness::LimitCheckpoint;
-use termorch_kernel::permissions::{Decision, StaticApprover};
-use termorch_kernel::{Harness, HarnessConfig, HarnessError};
 
 fn open(dir: &Path, max_tool_calls: usize) -> Harness {
     let mut config = HarnessConfig::new(dir.join("data"));
@@ -61,7 +61,7 @@ impl Engine for Looping {
                 name: "run_code".into(),
                 input: json!({ "code": match (&self.first, n) {
                     (Some(code), 1) => code.clone(),
-                    _ => format!("termorch.write_file('t{turn}-{n}.txt', 'x')"),
+                    _ => format!("orcharness.write_file('t{turn}-{n}.txt', 'x')"),
                 } }),
             })
             .collect();
@@ -118,7 +118,7 @@ fn the_last_calls_are_warned_and_the_call_past_the_limit_stops_the_turn_after_it
     for (n, text) in engine.read.iter().enumerate() {
         let left = 7 - (n + 1);
         assert!(
-            text.contains("--- turn limit ---\n[termorch] Turn elapsed: "),
+            text.contains("--- turn limit ---\n[orcharness] Turn elapsed: "),
             "{text}"
         );
         let noted = text.contains("(limit 7 per turn)");
@@ -202,8 +202,9 @@ fn a_background_command_still_running_at_the_limit_is_said() {
     let harness = open(dir.path(), 3);
     let mut task = harness.create_task(&repo, "limit-job", "HEAD").unwrap();
     let mut engine = Looping::new(4);
-    engine.first =
-        Some("job = termorch.start_job(['/bin/sh', '-c', 'sleep 3; echo late > late.txt'])".into());
+    engine.first = Some(
+        "job = orcharness.start_job(['/bin/sh', '-c', 'sleep 3; echo late > late.txt'])".into(),
+    );
     let error = harness
         .run_turn(&mut task, "Boucle", &mut engine)
         .unwrap_err();

@@ -18,7 +18,7 @@ fn tools(capabilities: &Capabilities) -> Value {
 pub(crate) fn historical(text: &str) -> String {
     text.replace(&format!(" {}", crate::engine_tools::ORCHESTRATION_MATRIX), "")
         .replace(crate::engine::LOOK_IT_UP, "")
-        .replace(" Asking the operator through a route the task context offers for it (such as `termorch.host_command`) is not working around a refusal.", "")
+        .replace(" Asking the operator through a route the task context offers for it (such as `orcharness.host_command`) is not working around a refusal.", "")
         .replace("When a question is independently answerable, give it to the sub-agent promptly.", "Delegate at once, without reading the code first: a sub-agent finds its way by itself.")
         .replace("Use them when the user asks for workers or when a change has distinct writing scopes:", "Use them when the user asks for workers or for a change split into parts:")
         .replace("Use it when the user asks for sub-agents or for another", "Use it when the user asks for sub-agents, for an audit, or for another")
@@ -34,7 +34,7 @@ pub(crate) fn historical(text: &str) -> String {
 #[test]
 fn the_engines_get_the_tools_they_always_got() {
     let off = Capabilities {
-        // termorch.grep is on by default since 09/12/2026; the snapshot predates it.
+        // orcharness.grep is on by default since 09/12/2026; the snapshot predates it.
         grep: false,
         agents: true,
         workers: true,

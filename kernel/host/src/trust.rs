@@ -1,9 +1,9 @@
 //! Project trust as the window reads and changes it (DEV-ESC-62): one decision per
-//! project, kept by `termorch-kernel-core`. The question itself comes as a card while a
+//! project, kept by `orcharness-kernel-core`. The question itself comes as a card while a
 //! session starts ([`crate::session`]).
 use crate::HarnessHost;
+use orcharness_kernel_core::harness::ProjectTrust;
 use std::path::Path;
-use termorch_kernel_core::harness::ProjectTrust;
 
 impl HarnessHost {
     /// What the project of a session on `folder` declares, and the user's decision.
@@ -89,7 +89,7 @@ mod tests {
     fn revocation_stops_linked_sessions_even_if_its_journal_write_fails() {
         for fail_journal in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let root = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+            let root = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
             let project = root.join("project");
             let other = root.join("other");
             std::fs::create_dir_all(&project).unwrap();

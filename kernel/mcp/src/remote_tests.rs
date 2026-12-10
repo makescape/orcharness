@@ -216,7 +216,7 @@ fn auto_speaks_2026_07_28_with_a_server_that_offers_it() {
         );
         assert_eq!(
             meta["io.modelcontextprotocol/clientInfo"]["name"],
-            "termorch"
+            "orcharness"
         );
         assert!(meta["io.modelcontextprotocol/clientCapabilities"].is_object());
     }
@@ -438,7 +438,7 @@ fn a_list_changed_notification_refreshes_the_catalog() {
     assert!(begun.elapsed() < Duration::from_secs(1));
 }
 
-/// Each `tools/call` names the task in its `_meta`, under termorch's own key.
+/// Each `tools/call` names the task in its `_meta`, under orcharness's own key.
 #[test]
 fn a_tool_call_carries_the_task_id_in_meta() {
     let (port, log) = serve(|_, req| legacy(req, "2025-03-26"));
@@ -869,7 +869,7 @@ fn oauth_login_with_a_client_id_metadata_document() {
         Arc::default(),
     );
     let options = LoginOptions {
-        client_metadata_url: Some("https://termorch.example/oauth/client.json".into()),
+        client_metadata_url: Some("https://orcharness.example/oauth/client.json".into()),
         ..LoginOptions::default()
     };
     let (login, registration) = Login::start(
@@ -882,7 +882,7 @@ fn oauth_login_with_a_client_id_metadata_document() {
     assert_eq!(registration, Registration::Document);
     assert!(login
         .url()
-        .contains("client_id=https%3A%2F%2Ftermorch.example"));
+        .contains("client_id=https%3A%2F%2Forcharness.example"));
     browse(&login, None);
     assert_eq!(wait_done(&login), LoginState::Done);
     assert!(!log

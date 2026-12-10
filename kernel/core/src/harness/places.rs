@@ -371,8 +371,8 @@ mod tests {
     #[cfg(feature = "orchestration")]
     #[test]
     fn an_interrupted_wait_takes_its_lent_place_back_at_once() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }

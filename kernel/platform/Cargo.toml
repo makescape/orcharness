@@ -1,5 +1,5 @@
 [package]
-name = "termorch-kernel-platform"
+name = "orcharness-kernel-platform"
 description = "Differences between Unix and Windows: private files, paths, link-free opening."
 version.workspace = true
 edition.workspace = true

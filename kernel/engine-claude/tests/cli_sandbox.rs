@@ -5,12 +5,12 @@
 //!
 //! One test in its own binary: it points `HOME` at a temporary folder.
 #![cfg(target_os = "macos")]
-use termorch_kernel_engine_claude::accounts::AccountId;
-use termorch_kernel_engine_claude::{ClaudeConfig, EngineSandbox};
+use orcharness_kernel_engine_claude::accounts::AccountId;
+use orcharness_kernel_engine_claude::{ClaudeConfig, EngineSandbox};
 
 #[test]
 fn the_cli_login_saves_its_config_like_claude_code_and_nothing_else_of_the_home() {
-    if !termorch_kernel_sandbox::testing::seatbelt_or_skip() {
+    if !orcharness_kernel_sandbox::testing::seatbelt_or_skip() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();

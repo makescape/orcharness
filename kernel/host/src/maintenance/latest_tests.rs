@@ -258,10 +258,10 @@ fn each_owner_reads_its_own_channel() {
         sources(&npm, &products::of("opencode"), || unreachable!()),
         [Source::Npm("opencode-ai".into())]
     );
-    let termorch = Owner::Termorch {
+    let orcharness = Owner::Orcharness {
         path: "/d/runtime/codex".into(),
     };
-    assert!(sources(&termorch, &products::of("codex"), || unreachable!()).is_empty());
+    assert!(sources(&orcharness, &products::of("codex"), || unreachable!()).is_empty());
 }
 
 /// One lookup per source at a time, kept an hour; the caller never waits past its budget.

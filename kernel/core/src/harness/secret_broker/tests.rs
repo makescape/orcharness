@@ -4,13 +4,13 @@ use super::identities::{parse_host, HeaderTemplate, Host};
 use super::request::{check, head, parse, parse_url};
 use super::send::{read_reply, Failure};
 use super::*;
+use orcharness_kernel_store::redact::REDACTED;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
-use termorch_kernel_store::redact::REDACTED;
 
 /// Fake, and of no known token format: only the broker knows it is secret.
 const SECRET: &str = "fake-broker-value-Kq8Zt3Wm5";
@@ -852,8 +852,8 @@ fn a_cell_calls_a_service_with_a_card_and_never_sees_the_value() {
     use crate::flags::Flags;
     use crate::harness::{Harness, HarnessConfig, NullSink};
     use crate::permissions::{Answer, Approver, Card, Decision, PermissionMode};
-    if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-        || termorch_kernel_python::find_python().is_none()
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+        || orcharness_kernel_python::find_python().is_none()
     {
         return;
     }
@@ -922,24 +922,24 @@ fn a_cell_calls_a_service_with_a_card_and_never_sees_the_value() {
     };
     let cell = format!(
         "import os\n\
-         assert hasattr(termorch, 'service')\n\
-         r = termorch.service('api', 'https://localhost:{port}/me', headers={{'X-Trace': 't'}})\n\
+         assert hasattr(orcharness, 'service')\n\
+         r = orcharness.service('api', 'https://localhost:{port}/me', headers={{'X-Trace': 't'}})\n\
          print(r.status, r.json()['echo'])\n\
          print(any('{marker}' in v for v in os.environ.values()))\n\
-         try:\n    termorch.service('api', 'https://localhost:{port}/x', headers={{'authorization': 'Bearer mine'}})\n\
+         try:\n    orcharness.service('api', 'https://localhost:{port}/x', headers={{'authorization': 'Bearer mine'}})\n\
          except HostError as e:\n    print('refused:', e)",
         marker = &SECRET[..12],
     );
 
-    // Off: no `termorch.service`, and a raw `secret.call` is refused exactly as a host
+    // Off: no `orcharness.service`, and a raw `secret.call` is refused exactly as a host
     // method that does not exist (`net.fetch`), journal included, taint or not.
     let approver = Arc::new(Recording::default());
     let harness = open(false, approver.clone());
     let mut task = harness.create_task(&repo, "broker-off", "HEAD").unwrap();
     let mut engine = ScriptedEngine::from_cells(&[
-        "print('has service:', hasattr(termorch, 'service'))",
+        "print('has service:', hasattr(orcharness, 'service'))",
         "print('ghp_abcdefghijklmnopqrstuvwxyz0123456789')",
-        "for m in ('secret.call', 'net.fetch'):\n    try:\n        termorch.call(m, identity='api', url='https://localhost:1/')\n    except HostError as e:\n        print('refused:', e)",
+        "for m in ('secret.call', 'net.fetch'):\n    try:\n        orcharness.call(m, identity='api', url='https://localhost:1/')\n    except HostError as e:\n        print('refused:', e)",
     ]);
     harness.run_turn(&mut task, "Call", &mut engine).unwrap();
     assert!(!task.taint().is_empty(), "the cell's token taints the task");
@@ -993,7 +993,7 @@ fn a_cell_calls_a_service_with_a_card_and_never_sees_the_value() {
         // The split echo reaches the kernel; once rebuilt, by a later cell or a later
         // turn, it is masked: the credential is the task's secret from its first call.
         let split = format!(
-            "s = termorch.service('api', 'https://localhost:{port}/split').text\n\
+            "s = orcharness.service('api', 'https://localhost:{port}/split').text\n\
              print('same cell:', s.replace('|', ''))"
         );
         let later = "print('later cell:', s.replace('|', ''))";
@@ -1072,8 +1072,8 @@ fn a_missing_value_is_asked_on_the_card_and_never_passes_through_it() {
     use crate::flags::Flags;
     use crate::harness::{Harness, HarnessConfig, NullSink};
     use crate::permissions::{Answer, Approver, Card, Decision};
-    if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-        || termorch_kernel_python::find_python().is_none()
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+        || orcharness_kernel_python::find_python().is_none()
     {
         return;
     }
@@ -1119,7 +1119,7 @@ fn a_missing_value_is_asked_on_the_card_and_never_passes_through_it() {
     git(&["add", "."]);
     git(&["commit", "-q", "-m", "init"]);
     let cell = format!(
-        "try:\n    r = termorch.service('api', 'https://localhost:{port}/me')\n    print('status', r.status)\n\
+        "try:\n    r = orcharness.service('api', 'https://localhost:{port}/me')\n    print('status', r.status)\n\
          except HostError as e:\n    print('refused:', e)"
     );
 
@@ -1212,8 +1212,8 @@ fn a_broker_value_a_cell_wrote_into_the_change_is_never_published() {
         GhProgram, Harness, HarnessConfig, NullSink, PublishRequest, PublishTools,
     };
     use crate::permissions::{Decision, PermissionMode, StaticApprover};
-    if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-        || termorch_kernel_python::find_python().is_none()
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+        || orcharness_kernel_python::find_python().is_none()
     {
         return;
     }
@@ -1280,7 +1280,7 @@ fn a_broker_value_a_cell_wrote_into_the_change_is_never_published() {
         .unwrap();
     harness.set_mode(&mut task, PermissionMode::Ask).unwrap();
     let cell = format!(
-        "v = termorch.service('api', 'https://localhost:{port}/me').text.replace('|', '')\n\
+        "v = orcharness.service('api', 'https://localhost:{port}/me').text.replace('|', '')\n\
          open('notes.txt', 'w').write('token: ' + v + '\\n')\n\
          print(len(v))"
     );
@@ -1319,7 +1319,7 @@ fn a_broker_value_a_cell_wrote_into_the_change_is_never_published() {
         .output()
         .unwrap();
     let branches = String::from_utf8_lossy(&branches.stdout);
-    assert!(!branches.contains("termorch/"), "{branches}");
+    assert!(!branches.contains("orcharness/"), "{branches}");
     harness.close_task(task).unwrap();
 }
 
@@ -1330,14 +1330,14 @@ fn a_broker_value_a_cell_wrote_into_the_change_is_never_published() {
 fn engine_view(flags: &crate::flags::Flags) -> Value {
     // The MCP surface (OpenCode's `tools.<server>.<tool>`, 08/12/2026) is an intentional
     // change, independent of the flag: compared as the historical text.
-    const MCP_HISTORICAL: &str = "MCP servers are attached to this task. `termorch.mcp_tools()` lists each server \
-        with its tools and their input schemas; call a tool with `termorch.mcp(server, tool, **arguments)`. It returns the MCP \
+    const MCP_HISTORICAL: &str = "MCP servers are attached to this task. `orcharness.mcp_tools()` lists each server \
+        with its tools and their input schemas; call a tool with `orcharness.mcp(server, tool, **arguments)`. It returns the MCP \
         result: `.text` joins its text parts, `['content']` holds every part (images as base64 `data`, also shown to you with the result of the cell), and \
         `.is_error` tells whether the tool failed. A server keeps its state (a browser page, a session) across calls and cells.";
     const MCP_HELPERS: &str =
         " MCP tools as tools.<server>.<tool>(**arguments), print(tools), tools.search(query)";
     const MCP_HISTORICAL_HELPERS: &str =
-        " termorch.mcp_tools(), termorch.mcp(server, tool, **arguments)";
+        " orcharness.mcp_tools(), orcharness.mcp(server, tool, **arguments)";
     use crate::engine::Capabilities;
     use crate::harness::plan::golden::historical;
     let mut out = Vec::new();
@@ -1403,15 +1403,15 @@ fn flag_on_the_helper_is_announced_without_its_secret_and_nothing_else_changes()
         let text = after["instructions"].as_str().unwrap();
         assert_eq!(text.matches(&added).count(), 1, "said once");
         assert_eq!(text.replacen(&added, "", 1), before["instructions"]);
-        assert!(added.contains("termorch.service(") && added.contains("never visible"));
+        assert!(added.contains("orcharness.service(") && added.contains("never visible"));
         let description = after["toolDescription"].as_str().unwrap();
         assert!(
-            description.contains("termorch.service(identity, url"),
+            description.contains("orcharness.service(identity, url"),
             "{description}"
         );
         for text in [after["instructions"].as_str().unwrap(), description] {
             assert_eq!(
-                crate::engine::termorch_kernel_beside_sandbox(text),
+                crate::engine::orcharness_kernel_beside_sandbox(text),
                 Vec::<String>::new()
             );
         }
