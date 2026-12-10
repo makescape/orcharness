@@ -12,10 +12,10 @@ use crate::HarnessHost;
 use effects::{Effects, System};
 pub use gate::UpdateReservation;
 use manifest::{Manifest, PHASES};
+pub use orcharness_rpc::reset::{FactoryReset, ResetReport};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-pub use termorch_rpc::reset::{FactoryReset, ResetReport};
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a new reset waits for the lock, so a fork in flight does not read as a reset.
@@ -32,7 +32,7 @@ fn supported() -> Result<(), String> {
     if cfg!(windows) {
         return Err("the reset of this PC is not available on Windows".into());
     }
-    if termorch_kernel_sandbox::HOST_BUILD {
+    if orcharness_kernel_sandbox::HOST_BUILD {
         return Err("reset refused on a remote host: use the app of this PC".into());
     }
     Ok(())
@@ -50,7 +50,7 @@ fn lock(data: &Path, wait: Duration) -> Result<std::fs::File, String> {
     {
         return Err("reset lock replaced by a link: refused".into());
     }
-    let file = termorch_kernel_platform::private_file(
+    let file = orcharness_kernel_platform::private_file(
         std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -78,14 +78,14 @@ fn lock(data: &Path, wait: Duration) -> Result<std::fs::File, String> {
 /// refused ([`gate::MachineGate::attached`]). Only a reset in progress refuses an opening.
 ///
 /// Not on Windows, where a reset is never available ([`supported`]): no lock to serialize
-/// against, and none written beside the data directory. Its default, `C:\termorch`, has
+/// against, and none written beside the data directory. Its default, `C:\orcharness`, has
 /// the drive root as parent, where a standard user may not create a file.
 pub(crate) fn opening(data: &Path) -> Result<Option<std::fs::File>, String> {
     fs::protect(data)?;
     if cfg!(windows) {
         return Ok(None);
     }
-    let opened = termorch_kernel_platform::private_file(
+    let opened = orcharness_kernel_platform::private_file(
         std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -95,7 +95,7 @@ pub(crate) fn opening(data: &Path) -> Result<Option<std::fs::File>, String> {
     let file = match opened {
         Ok(file) => file,
         Err(error) => {
-            eprintln!("[termorch] reset lock not created, reset unavailable: {error}");
+            eprintln!("[orcharness] reset lock not created, reset unavailable: {error}");
             return Ok(None);
         }
     };
@@ -149,13 +149,13 @@ fn refuse_other_processes(data: &Path) -> Result<(), String> {
     }
     if !others.is_empty() {
         others.sort();
-        return Err(format!("reset refused: {} other termorch process(es) use this folder ({}); close them, then try again", others.len(), others.join(", ")));
+        return Err(format!("reset refused: {} other orcharness process(es) use this folder ({}); close them, then try again", others.len(), others.join(", ")));
     }
     Ok(())
 }
 
 /// Removes the host lock files of processes that are gone. Every host start writes its own
-/// and nothing removed it when the process ended: 60 had piled up beside termorcli's data
+/// and nothing removed it when the process ended: 60 had piled up beside orcli's data
 /// folder on 09/12/2026. A file goes only when no process holds its lock and its pid names
 /// no running process, so a host that created its file and has not locked it yet keeps it.
 /// Housekeeping only: a listing or a file that fails is left as it was, never a reason to
@@ -189,7 +189,7 @@ pub(crate) fn remove_stale_host_locks(data: &Path) {
 
 pub(crate) fn canonical_original(data: &Path) -> Result<PathBuf, String> {
     if fs::exists(data)? {
-        termorch_kernel_platform::canonicalize(data).map_err(|e| e.to_string())
+        orcharness_kernel_platform::canonicalize(data).map_err(|e| e.to_string())
     } else {
         fs::original(data)
     }
@@ -206,7 +206,7 @@ impl HarnessHost {
     ) -> Result<(), String> {
         let data = data.to_owned();
         let (ready, bound) = std::sync::mpsc::channel();
-        machine.spawn("termorch-kernel-api", move |machine| {
+        machine.spawn("orcharness-kernel-api", move |machine| {
             let result = (|| -> Result<(), String> {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -214,7 +214,7 @@ impl HarnessHost {
                     .map_err(|e| e.to_string())?;
                 runtime.block_on(async {
                     let server =
-                        termorch_kernel_api::bind(&data, None).map_err(|e| e.to_string())?;
+                        orcharness_kernel_api::bind(&data, None).map_err(|e| e.to_string())?;
                     let _ = ready.send(Ok(()));
                     server
                         .run(async {
@@ -294,7 +294,7 @@ impl HarnessHost {
         fs::protect(&asked)?;
         if !ready.reset.attached() {
             return Err(
-                "reset unavailable: the folder that holds the termorch data cannot be changed"
+                "reset unavailable: the folder that holds the orcharness data cannot be changed"
                     .into(),
             );
         }
@@ -314,7 +314,7 @@ impl HarnessHost {
             let _reservation = ready.reset.continue_closed(caller)?;
             let drained = drain(Instant::now() + timeout)?;
             if !self.sessions()?.is_empty() {
-                return Err("resume refused: sessions are still open; restart termorch".into());
+                return Err("resume refused: sessions are still open; restart orcharness".into());
             }
             // The previous attempt may have closed some journals before failing
             // to persist the sessions mark. Its final inventory is already durable.
@@ -420,7 +420,7 @@ impl HarnessHost {
 
 fn inventory(
     data: &Path,
-    journal: &termorch_kernel_store::journal::Journal,
+    journal: &orcharness_kernel_store::journal::Journal,
 ) -> Result<Manifest, String> {
     ownership::verify(data)?;
     let mut references = BTreeSet::new();
@@ -443,9 +443,9 @@ fn inventory(
         }
     }
     if fs::exists(&data.join("secret-identities.json"))? {
-        let identities = termorch_kernel_core::harness::SecretIdentities::read(data)?;
+        let identities = orcharness_kernel_core::harness::SecretIdentities::read(data)?;
         for name in identities.names() {
-            references.insert(termorch_kernel_core::harness::secret_identity_reference(
+            references.insert(orcharness_kernel_core::harness::secret_identity_reference(
                 name,
             ));
         }
@@ -461,7 +461,7 @@ fn inventory(
         for entry in std::fs::read_dir(&homes).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            match termorch_kernel_engine_claude::accounts::AccountId::parse(&name) {
+            match orcharness_kernel_engine_claude::accounts::AccountId::parse(&name) {
                 Ok(id) if !id.is_cli() && name != "codex-cli" && !id.is_default() => {
                     accounts.insert(name);
                 }
@@ -494,7 +494,7 @@ fn inventory(
             known_tasks.insert(event.task_id.clone());
             if let Some(common) = event.payload["commonDir"].as_str().map(PathBuf::from) {
                 if common.is_absolute() && !common.starts_with(data) {
-                    termorch_kernel_git::validate_task_id(&event.task_id)
+                    orcharness_kernel_git::validate_task_id(&event.task_id)
                         .map_err(|e| e.to_string())?;
                     repository_tasks
                         .entry(common.clone())
@@ -552,11 +552,11 @@ fn inventory(
         .claude_accounts
         .iter()
         .map(|account| {
-            let id = termorch_kernel_engine_claude::accounts::AccountId::parse(account)
+            let id = orcharness_kernel_engine_claude::accounts::AccountId::parse(account)
                 .map_err(|e| e.to_string())?;
             Ok((
                 account.clone(),
-                termorch_kernel_engine_claude::accounts::account_dir(data, &id),
+                orcharness_kernel_engine_claude::accounts::account_dir(data, &id),
             ))
         })
         .collect::<Result<_, String>>()?;
@@ -645,9 +645,10 @@ fn resume_with(data_dir: &Path, effects: &impl Effects) -> Result<ResetReport, S
     // A crash may precede the inventory refresh of an already admitted mutation.
     // Re-read the durable configuration while the original directory still exists.
     if !manifest.done("sessions") && fs::exists(&data.join("journal.sqlite3"))? {
-        let journal =
-            termorch_kernel_store::journal::Journal::open_query_only(data.join("journal.sqlite3"))
-                .map_err(|e| e.to_string())?;
+        let journal = orcharness_kernel_store::journal::Journal::open_query_only(
+            data.join("journal.sqlite3"),
+        )
+        .map_err(|e| e.to_string())?;
         let fresh = inventory(&data, &journal)?;
         journal.close().map_err(|e| e.to_string())?;
         merge_inventory(&mut manifest, fresh);

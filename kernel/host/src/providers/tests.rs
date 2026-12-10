@@ -1,7 +1,7 @@
 use super::*;
+use orcharness_kernel_core::engine_env::SecretValue;
+use orcharness_kernel_engine_claude::accounts as claude_accounts;
 use std::path::Path;
-use termorch_kernel_core::engine_env::SecretValue;
-use termorch_kernel_engine_claude::accounts as claude_accounts;
 
 fn host() -> (tempfile::TempDir, HarnessHost) {
     let dir = tempfile::tempdir().unwrap();
@@ -217,7 +217,7 @@ fn a_book_is_written_private() {
 fn an_old_codex_account_becomes_an_instance_beside_a_homonymous_claude_one() {
     let (dir, host) = host();
     let codex = EngineChoice::parse("codex").unwrap();
-    let account = termorch_kernel_engine_codex::accounts::create(dir.path(), "Travail").unwrap();
+    let account = orcharness_kernel_engine_codex::accounts::create(dir.path(), "Travail").unwrap();
     std::fs::create_dir_all(dir.path().join("claude-accounts").join(&account.id)).unwrap();
     let views = host.provider_instances().unwrap();
     let id = AccountId::parse(&account.id).unwrap();
@@ -374,10 +374,10 @@ fn codex_takes_its_own_key() {
 
 #[test]
 fn the_resolved_key_is_masked_in_the_task_journal_before_the_engine_starts() {
-    use termorch_kernel_core::permissions::{Decision, StaticApprover};
-    use termorch_kernel_core::{HarnessConfig, NullSink};
-    if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-        || termorch_kernel_python::find_python().is_none()
+    use orcharness_kernel_core::permissions::{Decision, StaticApprover};
+    use orcharness_kernel_core::{HarnessConfig, NullSink};
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+        || orcharness_kernel_python::find_python().is_none()
     {
         return;
     }
@@ -410,7 +410,7 @@ fn the_resolved_key_is_masked_in_the_task_journal_before_the_engine_starts() {
     };
     git(&["init", "-q", "-b", "main"]);
     git(&["commit", "-q", "--allow-empty", "-m", "init"]);
-    let harness = termorch_kernel_core::Harness::open(
+    let harness = orcharness_kernel_core::Harness::open(
         HarnessConfig::new(data.clone()),
         std::sync::Arc::new(StaticApprover(Decision::Allow)),
         std::sync::Arc::new(NullSink),

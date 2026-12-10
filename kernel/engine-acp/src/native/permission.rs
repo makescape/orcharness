@@ -1,9 +1,9 @@
 //! A native agent's `session/request_permission`, made into a harness card, and what its
 //! own tool calls show of the work they do. The card decides; the agent is let through once
 //! (`allow_once`), never always: no rule persists in the agent's settings.
+use orcharness_kernel_core::engine::NativeToolFacts;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use termorch_kernel_core::engine::NativeToolFacts;
 
 /// Kinds that may carry data out of the machine. Any kind not listed in [`LOCAL_KINDS`]
 /// counts as one too: when unsure, an exit.
@@ -29,7 +29,7 @@ pub struct Pending {
     reject: Value,
 }
 
-/// A request termorch refuses before any card: the answer to send, and why.
+/// A request orcharness refuses before any card: the answer to send, and why.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Refused {
     /// The reject option to select, or `None` to answer with a JSON-RPC error.
@@ -272,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_termorch_kernel_cannot_hold_is_refused_before_any_card() {
+    fn a_request_orcharness_kernel_cannot_hold_is_refused_before_any_card() {
         let only_always = json!([
             { "optionId": "always", "kind": "allow_always" },
             { "optionId": "no", "kind": "reject_once" },

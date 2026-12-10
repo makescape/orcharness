@@ -51,7 +51,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::OnceLock;
 
 /// Descriptors the program keeps: the standard streams, and the two of a
-/// kernel's channel (`termorch-kernel-python` hands them down as 3 and 4).
+/// kernel's channel (`orcharness-kernel-python` hands them down as 3 and 4).
 const KEPT_FDS: libc::c_int = 5;
 
 /// What the fallback loses against the namespaces, as the status says it.
@@ -71,7 +71,7 @@ pub(crate) const LOST: &str = "Lost against the full confinement: \
     5) an engine with a local server (loopback, OpenCode) refused under the engine sandbox; \
     6) without a PID namespace, a keeper kills all the program's descendants when it \
     ends or its launcher dies, `setsid` included: only a keeper killed itself (by its \
-    pid or its group, which termorch never targets) lets them live";
+    pid or its group, which orcharness never targets) lets them live";
 
 /// Why `Services::EngineLoopback` is refused without namespaces.
 pub(crate) const LOOPBACK_REFUSED: &str = "Linux: partial confinement, without a network \
@@ -135,7 +135,7 @@ fn check() -> Result<(), String> {
     let detail = String::from_utf8_lossy(&output.stderr);
     let detail = detail.trim();
     let detail = detail
-        .strip_prefix("termorch-kernel-sandbox-launch: ")
+        .strip_prefix("orcharness-kernel-sandbox-launch: ")
         .unwrap_or(detail);
     Err(if detail.is_empty() {
         format!(
@@ -267,7 +267,7 @@ fn pidfd_refused(call: &str) -> String {
 /// (orphans come back to it, `setsid` or not). When the launcher dies first, even by
 /// `SIGKILL` (an engine's caller kills that pid alone), the keeper gets [`orphaned`]
 /// (`PR_SET_PDEATHSIG`) and kills them all the same. Only a keeper killed itself, by
-/// its own pid or group, which nothing of termorch signals, leaves them.
+/// its own pid or group, which nothing of orcharness signals, leaves them.
 pub(crate) fn run(plan: &Plan) -> Result<i32, String> {
     if plan.services == Services::EngineLoopback {
         return Err(LOOPBACK_REFUSED.into());
@@ -353,7 +353,7 @@ fn keep(plan: &Plan, filters: &[BpfProgram], launcher: libc::pid_t) -> i32 {
         libc::setpgid(0, 0);
         if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, ON, NONE, NONE, NONE) != 0 {
             eprintln!(
-                "termorch-kernel-sandbox-launch: reaping the descendants: {}",
+                "orcharness-kernel-sandbox-launch: reaping the descendants: {}",
                 std::io::Error::last_os_error()
             );
             return SETUP_FAILED;
@@ -374,7 +374,7 @@ fn keep(plan: &Plan, filters: &[BpfProgram], launcher: libc::pid_t) -> i32 {
             unsafe { libc::kill(program, libc::SIGKILL) };
             end_descendants();
             // Straight to descriptor 2, whoever captures `eprintln!` in this process.
-            let line = format!("termorch-kernel-sandbox-launch: {reason}\n");
+            let line = format!("orcharness-kernel-sandbox-launch: {reason}\n");
             let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
             return SETUP_FAILED;
         }
@@ -425,13 +425,13 @@ fn start(plan: &Plan, filters: &[BpfProgram], keeper: libc::pid_t) -> i32 {
         return SETUP_FAILED;
     }
     if let Err(reason) = confine(plan, filters) {
-        eprintln!("termorch-kernel-sandbox-launch: {reason}");
+        eprintln!("orcharness-kernel-sandbox-launch: {reason}");
         return SETUP_FAILED;
     }
     restore_sigchld();
     let error = Command::new(&plan.program).args(&plan.args).exec();
     eprintln!(
-        "termorch-kernel-sandbox-launch: {}: {error}",
+        "orcharness-kernel-sandbox-launch: {}: {error}",
         plan.program.display()
     );
     match error.kind() {
@@ -627,7 +627,7 @@ mod tests {
     }
 
     /// Set in the child of the test below, which runs alone without `pidfd_open`.
-    const PIDFD_REFUSED_CHILD: &str = "TERMORCH_KERNEL_TEST_PIDFD_REFUSED";
+    const PIDFD_REFUSED_CHILD: &str = "ORCHARNESS_KERNEL_TEST_PIDFD_REFUSED";
 
     /// Without `pidfd_open` the keeper could not end its program: the probe of the
     /// mode without namespaces refuses it, with the call named, so the status never

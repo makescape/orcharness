@@ -1,12 +1,12 @@
-//! Images a cell shows the model (DEV-ESC-34): `termorch.show`, the figures it
-//! leaves open (sent by the kernel through `termorch.show` too), and the images
+//! Images a cell shows the model (DEV-ESC-34): `orcharness.show`, the figures it
+//! leaves open (sent by the kernel through `orcharness.show` too), and the images
 //! of an MCP result. Each one is checked from its bytes ([`crate::image`]),
 //! kept by its sha256 in the task's scratch directory, journaled without its
 //! bytes (`kernel.image`), and bounded per cell and per turn. The engine gets
 //! it with the result of `run_code`, after the text.
 //!
 //! An image is neither redacted nor read: a secret it shows reaches the model's
-//! provider, like the pixels of any render. What termorch judges is where it came
+//! provider, like the pixels of any render. What orcharness judges is where it came
 //! from (DEV-ESC-88): an image that leaves a secret context taints its task
 //! ([`TaintSource::Image`], [`CellImages`]); see docs/agents/images.md.
 use super::host::TurnHandler;
@@ -44,7 +44,7 @@ impl ImageBudget {
 pub(super) struct CellImages {
     /// The sources this cell met, known to the task before or not.
     met: Vec<TaintSource>,
-    /// An image of this cell went to the model through `termorch.show`.
+    /// An image of this cell went to the model through `orcharness.show`.
     shown: bool,
     /// The image sources this cell added.
     added: Vec<TaintSource>,
@@ -99,7 +99,7 @@ pub(super) fn images_dir(scratch: &Path) -> PathBuf {
     scratch.join("images")
 }
 
-/// `termorch.show` params as the journal and the secret scan see them: the base64
+/// `orcharness.show` params as the journal and the secret scan see them: the base64
 /// itself is neither journaled nor scanned (four random letters of it can read
 /// as an `AKIA` key).
 pub(super) fn show_params_summary(params: &Value) -> Value {
@@ -127,7 +127,7 @@ pub(super) fn without_image_data(value: &Value) -> Value {
 }
 
 impl TurnHandler<'_> {
-    /// `termorch.show`: `data` (base64 of the encoded image) and `label`.
+    /// `orcharness.show`: `data` (base64 of the encoded image) and `label`.
     pub(super) fn show_image(&mut self, params: &Value) -> Result<Value, String> {
         let label = params
             .get("label")
@@ -160,7 +160,7 @@ impl TurnHandler<'_> {
     /// the server may have rendered it. Without that, the server's image is its
     /// own, whatever the task already met.
     pub(super) fn taint_mcp_images(&mut self, named: &[String], value: &Value) {
-        let sent = value["termorchImages"]
+        let sent = value["orcharnessImages"]
             .as_array()
             .is_some_and(|outcomes| outcomes.iter().any(|o| o["sent"] == true));
         if !sent {
@@ -187,8 +187,8 @@ impl TurnHandler<'_> {
         self.taint(source);
     }
 
-    /// The images of an MCP result go to the model like `termorch.show`'s; the
-    /// kernel learns in `termorchImages` which ones did, and why not the others.
+    /// The images of an MCP result go to the model like `orcharness.show`'s; the
+    /// kernel learns in `orcharnessImages` which ones did, and why not the others.
     pub(super) fn attach_mcp_images(&mut self, server: &str, tool: &str, value: &mut Value) {
         let mut outcomes = Vec::new();
         let parts = value["content"].as_array().cloned().unwrap_or_default();
@@ -209,7 +209,7 @@ impl TurnHandler<'_> {
             });
         }
         if !outcomes.is_empty() {
-            value["termorchImages"] = json!(outcomes);
+            value["orcharnessImages"] = json!(outcomes);
         }
     }
 
@@ -252,7 +252,7 @@ fn keep(dir: &Path, image: &ToolImage) -> std::io::Result<()> {
     }
     std::fs::create_dir_all(dir)?;
     let partial = dir.join(format!("{}.partial", image.sha256));
-    let mut file = termorch_kernel_platform::private_file(
+    let mut file = orcharness_kernel_platform::private_file(
         std::fs::OpenOptions::new()
             .write(true)
             .create(true)

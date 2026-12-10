@@ -28,7 +28,7 @@ pub enum Decision {
 pub enum RequestKind {
     /// Tool requested by the engine (Claude Code `canUseTool`, Codex approval…).
     Tool,
-    /// `termorch.*` call made from kernel code.
+    /// `orcharness.*` call made from kernel code.
     HostCall,
     /// The user's trust in what a project declares (skills, MCP servers), asked by the
     /// harness before an engine starts; never a request of the engine or the kernel.
@@ -122,7 +122,7 @@ pub enum Confinement {
     /// Seatbelt, AppContainer or Landlock: in Plan, Ask and Auto the kernel has no
     /// network and does not read the home directory; Full access takes it out.
     Sandbox,
-    /// `host` (`termorch-kernel-server` without Landlock): every kernel runs with the rights of
+    /// `host` (`orcharness-kernel-server` without Landlock): every kernel runs with the rights of
     /// the account, whatever the mode.
     Host,
 }
@@ -131,9 +131,9 @@ impl Confinement {
     /// This process's, from its sandbox backend. `None` in a container made for the run
     /// (bench), whose instructions say all of the kernel.
     pub fn current() -> Option<Self> {
-        match termorch_kernel_sandbox::backend() {
-            Some(termorch_kernel_sandbox::CONTAINER) => None,
-            Some(termorch_kernel_sandbox::HOST) => Some(Self::Host),
+        match orcharness_kernel_sandbox::backend() {
+            Some(orcharness_kernel_sandbox::CONTAINER) => None,
+            Some(orcharness_kernel_sandbox::HOST) => Some(Self::Host),
             _ => Some(Self::Sandbox),
         }
     }
@@ -190,7 +190,7 @@ impl PermissionMode {
     /// [`Self::kernel_note`], said apart because the backend decides it as much as the mode.
     pub fn engine_note(self) -> &'static str {
         match self {
-            Self::Plan => "Permission mode: Plan. `run_code` runs without asking, and writing a file with `termorch.write_file` is refused. \
+            Self::Plan => "Permission mode: Plan. `run_code` runs without asking, and writing a file with `orcharness.write_file` is refused. \
                 If you are in an engine-native Plan mode, follow its own workflow and template. Otherwise, follow these instructions. \
                 Read the relevant code with `run_code` before planning or asking questions. Ask only about intent or tradeoffs that change the plan and that the repository cannot answer. \
                 If a question tool is available, ask those questions before presenting the plan, in one call with up to 4 questions and 2 to 4 options each, the recommended option first. \
@@ -466,7 +466,7 @@ pub struct Policy {
     pub denied_paths: Vec<String>,
     /// Worktree prefixes that always require a card, even if fs.write is allowed.
     /// The sandboxed kernel reads them but cannot write them itself (see
-    /// [`Policy::write_protected`]): only `termorch.write_file`, after its card, can.
+    /// [`Policy::write_protected`]): only `orcharness.write_file`, after its card, can.
     pub protected_paths: Vec<String>,
 }
 
@@ -629,7 +629,7 @@ impl Policy {
     /// A path that is not `a/b` style matches no request in [`Policy::evaluate`]
     /// either: it protects nothing, and is left out rather than joined to `worktree`.
     /// In Auto, the lockfiles stay writable: `cargo` or `bun` in a cell updates them, as
-    /// `termorch.write_file` does without a card ([`AUTO_WRITTEN`]).
+    /// `orcharness.write_file` does without a card ([`AUTO_WRITTEN`]).
     pub fn write_protected(&self, worktree: &Path, mode: PermissionMode) -> Vec<PathBuf> {
         self.protected_paths
             .iter()
@@ -643,7 +643,7 @@ impl Policy {
     /// `SandboxProfile`): exactly when the harness's own check refuses the path
     /// `.git` (the default), with the same comparison by component.
     pub fn protects_git(&self) -> bool {
-        starts_with_any(termorch_kernel_sandbox::GIT_ENTRY, &self.denied_paths)
+        starts_with_any(orcharness_kernel_sandbox::GIT_ENTRY, &self.denied_paths)
     }
 }
 
@@ -755,7 +755,7 @@ fn windows_path(path: &str) -> Result<(), String> {
     let ok = !path.contains('\\')
         && path
             .split('/')
-            .all(|name| termorch_kernel_platform::beneath::valid_name(name) && !short(name));
+            .all(|name| orcharness_kernel_platform::beneath::valid_name(name) && !short(name));
     if ok {
         Ok(())
     } else {
@@ -945,7 +945,7 @@ mod tests {
     #[test]
     fn the_plan_note_is_one_line_and_explains_what_the_plan_must_cover() {
         let note = PermissionMode::Plan.engine_note();
-        assert!(note.contains("writing a file with `termorch.write_file` is refused"));
+        assert!(note.contains("writing a file with `orcharness.write_file` is refused"));
         assert!(note.contains("verify the result end to end, with commands and tests"));
         assert!(note.contains("If no question tool is available, give a complete plan using your recommended choices as assumptions. End with assumptions and open questions"));
         assert!(!note.contains(['\n', '\r']));
@@ -1101,13 +1101,13 @@ mod tests {
                 .rule,
             Rule::Allow
         );
-        for termorch in ["../x", "/etc/passwd", "a/../../b", "./a", "", "a/"] {
+        for orcharness in ["../x", "/etc/passwd", "a/../../b", "./a", "", "a/"] {
             assert_eq!(
                 policy
-                    .evaluate(&host("fs.write", json!({"path": termorch})))
+                    .evaluate(&host("fs.write", json!({"path": orcharness})))
                     .rule,
                 Rule::Deny,
-                "{termorch}"
+                "{orcharness}"
             );
         }
         assert_eq!(

@@ -1,15 +1,15 @@
+use orcharness_kernel::permissions::{Decision, StaticApprover};
+use orcharness_kernel::{Harness, HarnessConfig, NullSink};
 use serde_json::json;
 use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::Arc;
-use termorch_kernel::permissions::{Decision, StaticApprover};
-use termorch_kernel::{Harness, HarnessConfig, NullSink};
 
 fn delete(data: &Path, task: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_termorch-kernel"))
+    Command::new(env!("CARGO_BIN_EXE_orcharness-kernel"))
         .args(["task", "delete", task, "--data"])
         .arg(data)
-        .env("TERMORCH_KERNEL_SANDBOX", "none")
+        .env("ORCHARNESS_KERNEL_SANDBOX", "none")
         .output()
         .unwrap()
 }
@@ -25,7 +25,7 @@ fn deleting_an_unknown_task_is_an_error() {
 
 #[test]
 fn task_delete_refuses_an_open_turn_and_removes_a_finished_task() {
-    if termorch_kernel::sandbox::testing::backend_or_skip().is_none() {
+    if orcharness_kernel::sandbox::testing::backend_or_skip().is_none() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();

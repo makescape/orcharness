@@ -1,4 +1,4 @@
-//! Public API prices per model, the only table of them in termorch: the cost of a
+//! Public API prices per model, the only table of them in orcharness: the cost of a
 //! task is an API-equivalent cost even on a subscription (see
 //! `docs/agents/budgets-and-places.md#budgets-and-engine-places`). A model absent
 //! from the table has no price: never one guessed.

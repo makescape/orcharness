@@ -1,14 +1,14 @@
 //! The rule of the union (29/11/2026): on no input does the new masking show a
 //! byte of a secret that the old one hid. The old code is kept here as it was:
-//! the redaction of `termorch-kernel-store` before `redact::ranges` (prefix after
+//! the redaction of `orcharness-kernel-store` before `redact::ranges` (prefix after
 //! prefix, each over the output of the previous one), the exact masking, and the
 //! orders the callers applied them in. Each text is followed byte by byte through
 //! both, and every original byte the old chain replaced must be replaced by the new.
 use super::{sanitize_all, sanitize_ranges, stream, SecretValues, StreamMasker};
+use orcharness_kernel_store::redact::{self, REDACTED};
 use std::ops::Range;
-use termorch_kernel_store::redact::{self, REDACTED};
 
-// ---- The old redaction, verbatim (termorch-kernel-store/src/redact.rs before the union).
+// ---- The old redaction, verbatim (orcharness-kernel-store/src/redact.rs before the union).
 
 const PREFIXES: &[(&str, usize)] = &[
     ("sk-ant-", 16),

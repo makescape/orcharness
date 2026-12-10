@@ -1,4 +1,4 @@
-//! The `termorch-bash` command: parses the options of `run`, takes the credential and the
+//! The `orcharness-bash` command: parses the options of `run`, takes the credential and the
 //! secrets out of the environment by re-executing itself with them on a pipe, starts the
 //! egress proxy and the sandbox, then hands the task to the chosen backend (`claude` or `api`).
 //! The `sandbox-init` entry is the same binary running inside bubblewrap.
@@ -20,10 +20,10 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "usage: termorch-bash run (--task <text> | --task-file <file>) --workdir <dir> [options]
+const USAGE: &str = "usage: orcharness-bash run (--task <text> | --task-file <file>) --workdir <dir> [options]
 
 options:
-  --backend <claude|api>  claude (default): the `claude -p` CLI ($TERMORCH_BASH_CLAUDE, else `claude` in
+  --backend <claude|api>  claude (default): the `claude -p` CLI ($ORCHARNESS_BASH_CLAUDE, else `claude` in
                           the PATH) on the host's Claude login, or the token in CLAUDE_CODE_OAUTH_TOKEN;
                           api: direct Messages API calls with ANTHROPIC_API_KEY (feature `api`)
   --max-turns <n>         turn limit: requests to the model (default 50)
@@ -49,7 +49,7 @@ options:
   --max-timeout <s>       lifetime of a background command; with --no-background, upper bound for
                           `async_after` (default 600)
   --skills-dir <dir>      skills directory (default <workdir>/skills)
-  --journal <file>        new JSONL journal, outside the workdir (default ./termorch-bash-<unix time>-<pid>.jsonl,
+  --journal <file>        new JSONL journal, outside the workdir (default ./orcharness-bash-<unix time>-<pid>.jsonl,
                           or in the temp dir when . is inside the workdir)
   --base-url <url>        api only: base URL (default $ANTHROPIC_BASE_URL, else https://api.anthropic.com)
   --sandbox <kind>        where bash runs: bwrap (default: namespaces, read-only system dirs, workdir
@@ -85,7 +85,7 @@ harness: do not export secrets there in that mode.";
 const KEY_VAR: &str = "ANTHROPIC_API_KEY";
 /// Credential variables, both removed from the re-executed harness.
 const CREDENTIALS: [&str; 2] = [KEY_VAR, claude::TOKEN_VAR];
-const KEY_ON_STDIN: &str = "TERMORCH_BASH_KEY_ON_STDIN";
+const KEY_ON_STDIN: &str = "ORCHARNESS_BASH_KEY_ON_STDIN";
 
 /// Take the credential (`cred`, empty when absent and not `required`) and the
 /// secret values out of this process's environment: the first call
@@ -502,7 +502,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 cwd
             };
             dir.join(format!(
-                "termorch-bash-{}-{}.jsonl",
+                "orcharness-bash-{}-{}.jsonl",
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs()),

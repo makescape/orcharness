@@ -1,4 +1,4 @@
-//! The named pipes of a bridge connection, opened under a folder termorch holds open:
+//! The named pipes of a bridge connection, opened under a folder orcharness holds open:
 //! the agent writes in that folder, so nothing it renames or links is followed.
 use std::ffi::CString;
 use std::fs::File;

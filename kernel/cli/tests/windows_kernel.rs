@@ -1,17 +1,17 @@
 //! Real kernel, real AppContainer, real git on Windows. Skipped (with a message)
 //! when no Python 3 is installed.
 #![cfg(windows)]
+use orcharness_kernel::engine::ScriptedEngine;
+use orcharness_kernel::kernel::{self, ExecHandler, KernelConfig, KernelSupervisor, Outcome};
+use orcharness_kernel::permissions::{Answer, Approver, Card, Decision};
+use orcharness_kernel::protocol::Stream;
+use orcharness_kernel::sandbox::testing;
+use orcharness_kernel::{Harness, HarnessConfig, NullSink};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use termorch_kernel::engine::ScriptedEngine;
-use termorch_kernel::kernel::{self, ExecHandler, KernelConfig, KernelSupervisor, Outcome};
-use termorch_kernel::permissions::{Answer, Approver, Card, Decision};
-use termorch_kernel::protocol::Stream;
-use termorch_kernel::sandbox::testing;
-use termorch_kernel::{Harness, HarnessConfig, NullSink};
 
 fn python() -> Option<PathBuf> {
     let found = kernel::find_python();
@@ -40,7 +40,7 @@ impl ExecHandler for Recorder {
 }
 
 /// Laid out like the real data directory: outside the user's profile (under
-/// `C:\termorch-tmp`), because git needs to `stat` every parent of its working directory.
+/// `C:\orcharness-tmp`), because git needs to `stat` every parent of its working directory.
 struct Fixture {
     _data: tempfile::TempDir,
     secret: tempfile::TempDir,
@@ -329,7 +329,7 @@ fn write_file_reaches_a_subfolder_and_a_protected_one_asks_a_human() {
 out = []
 for path in ["rapport/mois/total.txt", ".github/ci.yml", r".github\deploy.yml", r"Z:\autre.txt"]:
     try:
-        termorch.write_file(path, "x")
+        orcharness.write_file(path, "x")
         out.append("écrit")
     except HostError:
         out.append("refusé")

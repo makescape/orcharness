@@ -1,6 +1,6 @@
-# termorch-rpc
+# orcharness-rpc
 
-The contract between a client of a harness (termorcli, an SSH link, a window) and the harness itself: how a call travels,
+The contract between a client of a harness (orcli, an SSH link, a window) and the harness itself: how a call travels,
 which methods exist, and the plain data of their requests and answers. It holds only `serde` types: anything with
 behaviour, or that holds a type of the harness, stays in `kernel/host`.
 
@@ -24,7 +24,7 @@ Every public item is documented; `#![deny(missing_docs)]` in [`src/lib.rs`](src/
 ## Versions
 
 `PROTOCOL_VERSION` in [`src/lib.rs`](src/lib.rs) is the version of the wire. A harness announces it in its package
-manifest (`harness.json`, `rpcProtocol`) and in `harness_status`; termorcli refuses a package or a daemon of another
+manifest (`harness.json`, `rpcProtocol`) and in `harness_status`; orcli refuses a package or a daemon of another
 version and says which side to update.
 
 Raise it only for an incompatible change: a method or a field removed or renamed, a field whose meaning or type
@@ -39,6 +39,6 @@ older peer can ignore, keeps it; the host then announces the feature with its ow
 of date:
 
 ```sh
-cargo test -p termorch-rpc
-TERMORCH_KERNEL_WRITE_CONTRACT=1 cargo test -p termorch-rpc typescript   # regenerate it
+cargo test -p orcharness-rpc
+ORCHARNESS_KERNEL_WRITE_CONTRACT=1 cargo test -p orcharness-rpc typescript   # regenerate it
 ```

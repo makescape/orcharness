@@ -2,17 +2,17 @@
 //! the engine sandbox: needs `claude auth login` in a terminal, reads the quotas
 //! (`get_usage`, no inference) and spends one tiny Haiku turn in plan mode, where
 //! Claude Code asks `can_use_tool` before `run_code`.
-//! `cargo test -p termorch-kernel-engine-claude --test cli_login -- --ignored --nocapture`
+//! `cargo test -p orcharness-kernel-engine-claude --test cli_login -- --ignored --nocapture`
 //! Seatbelt denials, if any: `log show --last 5m --predicate 'sender == "Sandbox"'`.
 #![cfg(target_os = "macos")]
+use orcharness_kernel_core::permissions::{Decision, PermissionMode, StaticApprover};
+use orcharness_kernel_core::{Harness, HarnessConfig, NullSink};
+use orcharness_kernel_engine_claude::accounts::AccountId;
+use orcharness_kernel_engine_claude::engine::{probe, ClaudeEngine};
+use orcharness_kernel_engine_claude::{ClaudeConfig, EngineSandbox};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
-use termorch_kernel_core::permissions::{Decision, PermissionMode, StaticApprover};
-use termorch_kernel_core::{Harness, HarnessConfig, NullSink};
-use termorch_kernel_engine_claude::accounts::AccountId;
-use termorch_kernel_engine_claude::engine::{probe, ClaudeEngine};
-use termorch_kernel_engine_claude::{ClaudeConfig, EngineSandbox};
 
 #[test]
 #[ignore = "a Haiku turn on the CLI login (~/.claude)"]
@@ -20,7 +20,7 @@ fn the_cli_login_runs_a_plan_turn_under_the_engine_sandbox() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let mut config = ClaudeConfig::for_account(&data, &AccountId::cli());
-    // What `engine_sandbox` of termorch-kernel-core gives with the flag on.
+    // What `engine_sandbox` of orcharness-kernel-core gives with the flag on.
     config.sandbox = Some(EngineSandbox {
         writable: Vec::new(),
         readable: vec![data.join("worktrees")],

@@ -3,7 +3,7 @@
 protocol of Claude Code (SDK MCP server on stdio, can_use_tool, interrupt). No model,
 no network, no credential read.
 
-termorch-bash gives `claude` an allowlisted environment only, so the scenario comes from
+orcharness-bash gives `claude` an allowlisted environment only, so the scenario comes from
 `script.json` next to this file, and every message is logged to `log.jsonl` there.
 
 script.json:

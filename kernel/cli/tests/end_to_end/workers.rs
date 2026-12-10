@@ -1,17 +1,17 @@
 //! Workers (DEV-ESC-71): a scripted coordinator starts workers that write, each a real
 //! task on its own worktree, run here by a scripted host ([`Workers`]).
 use crate::support::{git, python, repo, tempdir, Collect};
+use orcharness_kernel::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use orcharness_kernel::harness::{WorkerSource, WorkerStart, WorkerState};
+use orcharness_kernel::kernel::Interrupter;
+use orcharness_kernel::permissions::{Answer, Approver, Card, Decision, PermissionMode, Scope};
+use orcharness_kernel::{Harness, HarnessConfig, Task};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
-use termorch_kernel::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use termorch_kernel::harness::{WorkerSource, WorkerStart, WorkerState};
-use termorch_kernel::kernel::Interrupter;
-use termorch_kernel::permissions::{Answer, Approver, Card, Decision, PermissionMode, Scope};
-use termorch_kernel::{Harness, HarnessConfig, Task};
 
 /// The human: holds every card until the test answers it.
 #[derive(Default)]
@@ -79,7 +79,7 @@ impl Approver for Gate {
 struct Run {
     state: Arc<Mutex<WorkerState>>,
     interrupter: Interrupter,
-    control: termorch_kernel::harness::TurnControl,
+    control: orcharness_kernel::harness::TurnControl,
     stop: Arc<AtomicBool>,
 }
 
@@ -297,7 +297,7 @@ pub(crate) fn eventually(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 pub(crate) fn write(path: &str, text: &str) -> String {
-    format!("termorch.write_file({path:?}, {text:?})")
+    format!("orcharness.write_file({path:?}, {text:?})")
 }
 
 #[test]
@@ -442,7 +442,7 @@ fn a_worker_card_goes_to_the_human_and_the_coordinator_cannot_answer_it() {
     // are a closed list. Its turns end with the card still pending.
     assert_eq!(at.workers.state("coord-2-w1"), WorkerState::Working);
     let code = format!(
-        "try:\n    termorch.call('card.answer', card={:?}, decision='allow')\nexcept Exception as e:\n    print('refusé', e)",
+        "try:\n    orcharness.call('card.answer', card={:?}, decision='allow')\nexcept Exception as e:\n    print('refusé', e)",
         cards[0].id
     );
     let mut engine =
@@ -546,14 +546,14 @@ fn interrupting_the_coordinator_stops_its_workers_and_keeps_their_worktrees() {
 /// Sub-agents of the coordinator: only there for its declared agents (`codex-review`).
 struct NoAgents;
 
-impl termorch_kernel::harness::AgentSource for NoAgents {
+impl orcharness_kernel::harness::AgentSource for NoAgents {
     fn connect(
         &self,
         engine: &str,
         _worktree: &Path,
         _notes: &str,
         _rules: Option<&str>,
-    ) -> Result<Box<dyn termorch_kernel::engine::Engine>, String> {
+    ) -> Result<Box<dyn orcharness_kernel::engine::Engine>, String> {
         Err(format!("{engine} missing from the test"))
     }
 
@@ -643,8 +643,8 @@ fn a_worker_of_a_bench_case_keeps_its_repository() {
     let created = &kinds(&at.harness, "case-1-w1", "task.created")[0];
     let common = Path::new(created["commonDir"].as_str().unwrap());
     assert_eq!(
-        termorch_kernel::sandbox::resolve_existing(common).unwrap(),
-        termorch_kernel::sandbox::resolve_existing(&repo.join(".git")).unwrap()
+        orcharness_kernel::sandbox::resolve_existing(common).unwrap(),
+        orcharness_kernel::sandbox::resolve_existing(&repo.join(".git")).unwrap()
     );
     at.workers.stop("case-1-w1");
     eventually("worker closed", || {
@@ -690,14 +690,14 @@ impl WorkerSource for KernelWorkers {
 /// The same coordinator's sub-agents, which also withhold `native`.
 struct KernelAgents;
 
-impl termorch_kernel::harness::AgentSource for KernelAgents {
+impl orcharness_kernel::harness::AgentSource for KernelAgents {
     fn connect(
         &self,
         engine: &str,
         _worktree: &Path,
         _notes: &str,
         _rules: Option<&str>,
-    ) -> Result<Box<dyn termorch_kernel::engine::Engine>, String> {
+    ) -> Result<Box<dyn orcharness_kernel::engine::Engine>, String> {
         Err(format!("{engine} missing from the test"))
     }
 
@@ -775,7 +775,7 @@ fn a_kernel_coordinator_starts_no_native_worker() {
 /// engine's defaults, and a model the call names wins.
 #[test]
 fn a_worker_inherits_the_coordinator_model_on_its_engine_only() {
-    use termorch_kernel::engine::ModelChoice;
+    use orcharness_kernel::engine::ModelChoice;
     let Some(at) = setup() else { return };
     let mut task = coordinator(&at, "coord-m");
     task.set_model(&ModelChoice {
@@ -1002,11 +1002,11 @@ fn an_interruption_between_two_tools_holds_until_the_turn_ends() {
 /// stop holds for the session, it is not forgotten when the turn starts.
 #[test]
 fn a_stop_between_kernel_start_and_cell_dispatch_cannot_be_lost() {
-    use termorch_kernel::journal::Event;
-    use termorch_kernel::permissions::StaticApprover;
-    use termorch_kernel::EventSink;
+    use orcharness_kernel::journal::Event;
+    use orcharness_kernel::permissions::StaticApprover;
+    use orcharness_kernel::EventSink;
 
-    struct StopAtStart(Mutex<Option<(termorch_kernel::harness::TurnControl, Interrupter)>>);
+    struct StopAtStart(Mutex<Option<(orcharness_kernel::harness::TurnControl, Interrupter)>>);
     impl EventSink for StopAtStart {
         fn publish(&self, event: &Event) {
             if event.kind == "kernel.started" {
@@ -1056,10 +1056,10 @@ fn a_stopped_silent_cell_ends_even_if_the_interrupt_frame_was_missed() {
     let repository = repo(dir.path());
     let harness = Harness::open(
         HarnessConfig::new(dir.path().join("data")),
-        Arc::new(termorch_kernel::permissions::StaticApprover(
+        Arc::new(orcharness_kernel::permissions::StaticApprover(
             Decision::Allow,
         )),
-        Arc::new(termorch_kernel::harness::NullSink),
+        Arc::new(orcharness_kernel::harness::NullSink),
     )
     .unwrap();
     let mut task = harness

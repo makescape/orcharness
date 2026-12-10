@@ -1,10 +1,10 @@
 //! A machine that had a deleted feature's flag set still opens its host: the retired
-//! names of `flags.json` and of `TERMORCH_KERNEL_FLAGS` are left out, never an error.
+//! names of `flags.json` and of `ORCHARNESS_KERNEL_FLAGS` are left out, never an error.
 //! A binary of its own, as it sets the variable for its whole process. The flags load
 //! before the harness opens: a machine without a sandbox answers why, never a flag.
+use orcharness_kernel_core::flags::FLAGS_ENV;
+use orcharness_kernel_host::HarnessHost;
 use serde_json::json;
-use termorch_kernel_core::flags::FLAGS_ENV;
-use termorch_kernel_host::HarnessHost;
 
 #[test]
 fn retired_flags_in_the_file_and_the_variable_still_let_the_host_open() {
@@ -16,7 +16,7 @@ fn retired_flags_in_the_file_and_the_variable_still_let_the_host_open() {
     .unwrap();
     std::env::set_var(FLAGS_ENV, "review.loop=on,kernel.rlm_state,search.grep=on");
     let host = HarnessHost::open(dir.path().to_path_buf());
-    let status = termorch_kernel_host::rpc::dispatch(&host, "harness_status", json!({})).unwrap();
+    let status = orcharness_kernel_host::rpc::dispatch(&host, "harness_status", json!({})).unwrap();
     let reason = status["reason"].as_str().unwrap_or_default();
     assert!(!reason.contains("flag"), "{status}");
     if status["available"] != true {
@@ -24,7 +24,7 @@ fn retired_flags_in_the_file_and_the_variable_still_let_the_host_open() {
         assert!(reason.contains("sandbox"), "{status}");
         return;
     }
-    let flags = termorch_kernel_host::rpc::dispatch(&host, "harness_flags", json!({})).unwrap();
+    let flags = orcharness_kernel_host::rpc::dispatch(&host, "harness_flags", json!({})).unwrap();
     let names: Vec<&str> = flags
         .as_array()
         .unwrap()

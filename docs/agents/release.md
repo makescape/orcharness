@@ -1,17 +1,17 @@
-## Preparing a release of termorch
+## Preparing a release of orcharness
 
 This page covers what this repository builds and checks for a release. The Codescape app bundle belongs to the
 desktop app (`docs/codeharness-release.md` in the Codescape repository).
 
 ## Version and tags
 
-There is one version, `version` in `[workspace.package]` of the root `Cargo.toml` (0.3.0 today). Every crate takes it
-(`version.workspace = true`); it is read as `termorch_kernel_core::VERSION`, journaled in each `task.created`
-(`termorchVersion`) and returned by `GET /v1/health`. The Claude SDK bridge reads the same field when it is built
+There is one version, `version` in `[workspace.package]` of the root `Cargo.toml` (0.4.0 today). Every crate takes it
+(`version.workspace = true`); it is read as `orcharness_kernel_core::VERSION`, journaled in each `task.created`
+(`orcharnessVersion`) and returned by `GET /v1/health`. The Claude SDK bridge reads the same field when it is built
 (`kernel/claude-sdk/scripts/build.ts`) and writes it as `harnessVersion` in `kernel/claude-sdk/dist/manifest.json`.
 
 A package carries a build id, `<version>+<7-character commit>`, with `.dirty.<UTC time>` appended when tracked files
-have uncommitted changes (`scripts-package.ts`). It is baked into `termorch-kerneld` (`TERMORCH_KERNEL_BUILD_ID`, read by
+have uncommitted changes (`scripts-package.ts`). It is baked into `orcharness-kerneld` (`ORCHARNESS_KERNEL_BUILD_ID`, read by
 `daemon/local.rs`) and written as `version` in the package's `harness.json`, so the manifest and the running daemon
 report the same id.
 
@@ -25,7 +25,7 @@ This repository defines no data compatibility floor. The floor that refuses a do
 
 ## Building the package
 
-The package is what Codescape installs: `bin/termorch-kerneld`, `bin/termorch-kernel-claude-sdk` beside it, the `LICENSE`
+The package is what Codescape installs: `bin/orcharness-kerneld`, `bin/orcharness-kernel-claude-sdk` beside it, the `LICENSE`
 (Apache-2.0) and `NOTICE` that go with any copy, `LICENSE.models-dev` (the MIT text of the catalog the daemon
 embeds), and a `harness.json` manifest that pins each file by SHA-256 and
 executable bit, with the build id, the target triple, the launch program, the RPC protocol and the bridge's SDK
@@ -36,9 +36,9 @@ version.
 bun scripts-package.ts --archive
 ```
 
-`scripts-package.ts` builds `termorch-kerneld` in release mode (`cargo build --release --locked`) for the host triple
+`scripts-package.ts` builds `orcharness-kerneld` in release mode (`cargo build --release --locked`) for the host triple
 reported by `rustc -vV`, refuses a bridge built for another version or target or whose file does not match its
-manifest, and writes the folder `dist/packages/termorch-<build id>-<target>/` (or under `--out <dir>`). With
+manifest, and writes the folder `dist/packages/orcharness-<build id>-<target>/` (or under `--out <dir>`). With
 `--archive` it also writes the `.tar.gz` beside it and prints its path. `--sdk <dir>` takes the bridge from another
 folder. (`packages/harness-client` is something else: the generated TypeScript client of the RPC contract.)
 
@@ -48,12 +48,12 @@ The package is built for the machine that builds it: there is no cross-compilati
 
 macOS on Apple Silicon (`aarch64-apple-darwin`), since 0.2.3 Windows (`x86_64-pc-windows-msvc`), and since 0.2.6 Linux
 (`x86_64-unknown-linux-gnu`) are packaged, each built locally on such a machine. The owner's Linux machine builds the
-Linux package and runs termorcli on it. Each machine publishes its own target
+Linux package and runs orcli on it. Each machine publishes its own target
 (see Publishing).
 
-On Linux, termorcli installs a package by hand: copy the package folder to `~/.local/share/termorcli/harness/<build id>`,
-check it with `termorcli check-package <folder>`, then write the folder name in `~/.local/share/termorcli/harness/current`.
-`termorcli status` then reports the build id. The previous folder stays; writing its name back in `current` returns to
+On Linux, orcli installs a package by hand: copy the package folder to `~/.local/share/orcli/harness/<build id>`,
+check it with `orcli check-package <folder>`, then write the folder name in `~/.local/share/orcli/harness/current`.
+`orcli status` then reports the build id. The previous folder stays; writing its name back in `current` returns to
 it.
 
 ## Continuous integration
@@ -68,18 +68,18 @@ Every check below, and the validation in `AGENTS.md`, runs locally, and so does 
 ```sh
 (cd kernel/claude-sdk && bun install --frozen-lockfile && bun run build)
 archive=$(bun scripts-package.ts --archive)
-TERMORCH_KERNEL_PACKAGE="$archive" TERMORCH_KERNEL_CONTRACT_REQUIRED=1 cargo test -p termorch-kernel-host --test package_smoke
+ORCHARNESS_KERNEL_PACKAGE="$archive" ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1 cargo test -p orcharness-kernel-host --test package_smoke
 ```
 
-`TERMORCH_KERNEL_PACKAGE` names the archive or a package folder; without it the test is skipped, and
-`TERMORCH_KERNEL_CONTRACT_REQUIRED=1` turns any skip (no package, no sandbox, no Python 3) into a failure.
-On Linux the test binary confines through `target/debug/termorch-kernel-sandbox-launch`: in a fresh tree, build it
-first (`cargo build -p termorch-kernel-sandbox --bin termorch-kernel-sandbox-launch`), otherwise the required run fails
-with "launcher termorch-kernel-sandbox-launch not found".
+`ORCHARNESS_KERNEL_PACKAGE` names the archive or a package folder; without it the test is skipped, and
+`ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1` turns any skip (no package, no sandbox, no Python 3) into a failure.
+On Linux the test binary confines through `target/debug/orcharness-kernel-sandbox-launch`: in a fresh tree, build it
+first (`cargo build -p orcharness-kernel-sandbox --bin orcharness-kernel-sandbox-launch`), otherwise the required run fails
+with "launcher orcharness-kernel-sandbox-launch not found".
 
 What runs: the test file is `#![cfg(unix)]`, so on Windows it compiles to zero tests. On macOS or Linux, with a package, it runs three tests against scripted agents
 (`fake_claude.py`, `daemon_codex.py`: no model call, no account), each daemon started as Codescape starts it
-(`--termorch-kerneld --data <folder>`) in a throwaway folder, with `engine.sandbox` and `kernel.python_env` off in its
+(`--orcharness-kerneld --data <folder>`) in a throwaway folder, with `engine.sandbox` and `kernel.python_env` off in its
 data (the scripted agents live in the checkout, which the engine profile denies); the kernel stays in the machine's
 sandbox. What each asserts:
 
@@ -87,10 +87,10 @@ sandbox. What each asserts:
   its execute bit. Not checked: a file of the archive that the manifest does not list (an extra file passes), and
   that a file not marked executable lacks the bit.
 - **Claude** (`the_packaged_claude_bridge_runs_a_turn_with_run_code`): `server_version` equals the manifest's
-  `version`; with `TERMORCH_KERNEL_CLAUDE_SDK` removed, a folder task in Auto ends idle with no `error` update, no
+  `version`; with `ORCHARNESS_KERNEL_CLAUDE_SDK` removed, a folder task in Auto ends idle with no `error` update, no
   `failed` state and no `turn.failed` in its transcript; the transcript contains `total 8` somewhere (the cell's
   output: this can match the tool result alone, it does not prove an assistant answer); the scripted CLI recorded a
-  `run_code` answer that is not an error; and the CLI's recorded parent is `bin/termorch-kernel-claude-sdk` of the
+  `run_code` answer that is not an error; and the CLI's recorded parent is `bin/orcharness-kernel-claude-sdk` of the
   installed copy.
 - **Codex** (`the_packaged_daemon_runs_a_codex_turn_with_run_code`): the same turn checks, then `hello.txt` written
   by the cell holds `bonjour`.
@@ -105,25 +105,25 @@ sandbox. What each asserts:
 
 What it does not prove: the real Claude Code and Codex releases (the contract tests cover
 those), a sign-in, a model answer, the engine sandbox, the Python environment download,
-termorcli's installer and upgrade path, or any target but the runner's.
+orcli's installer and upgrade path, or any target but the runner's.
 
 A green smoke test, green contracts and green SDK checks are not enough. Before a release, run one real turn per
-engine through the candidate package itself, installed for termorcli and run on a disposable data folder
-(`termorcli --data "$(mktemp -d)/data" -p ...`). `tools/bench/native-comparison` does not prove a candidate either: it runs the checkout's debug CLI and
+engine through the candidate package itself, installed for orcli and run on a disposable data folder
+(`orcli --data "$(mktemp -d)/data" -p ...`). `tools/bench/native-comparison` does not prove a candidate either: it runs the checkout's debug CLI and
 bridge.
 
 ## Publishing
 
-Each version's packages are the assets of its GitHub release `vX.Y.Z` on `makescape/termorch`, where termorcli
-downloads them (`termorcli harness update`, and termorcli's `install.sh`). Per target:
+Each version's packages are the assets of its GitHub release `vX.Y.Z` on `makescape/orcharness`, where orcli
+downloads them (`orcli harness update`, and orcli's `install.sh`). Per target:
 
 | Asset | What it is |
 | --- | --- |
-| `termorch-kernel-<target>.tar.gz` | the package (`scripts-package.ts --archive`) |
-| `termorch-kernel-<target>.json` | its `harness.json`, so a client reads the RPC protocol before the archive |
+| `orcharness-kernel-<target>.tar.gz` | the package (`scripts-package.ts --archive`) |
+| `orcharness-kernel-<target>.json` | its `harness.json`, so a client reads the RPC protocol before the archive |
 | `SHA256SUMS` | the SHA-256 of every asset above, all targets of the release |
 
-termorcli takes the newest stable release whose manifest speaks its RPC protocol, checks the archive against
+orcli takes the newest stable release whose manifest speaks its RPC protocol, checks the archive against
 `SHA256SUMS` and every file against `harness.json`, then switches `harness/current`. Integrity rests on GitHub and
 HTTPS: there is no signature (owner decision of 10/12/2026; SHA-256 stays sound against quantum attacks).
 
@@ -133,7 +133,7 @@ bun scripts-release.ts publish [vX.Y.Z] [--add <archive>]... [--dry-run]
 
 - It takes the most recent `vX.Y.Z` tag by default, which must be pushed to `origin`. It builds the host target's
   package from a temporary git worktree of the tag (bridge, then `scripts-package.ts --archive`; a `.dirty` build id is
-  refused), runs the package smoke test on it with `TERMORCH_KERNEL_CONTRACT_REQUIRED=1`, and adds each `--add` archive
+  refused), runs the package smoke test on it with `ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1`, and adds each `--add` archive
   built elsewhere once its `harness.json` carries the tag's build id (checked before any build).
 - It creates the release (a draft first) or completes it, uploads the assets, downloads them back to compare their
   SHA-256, merges `SHA256SUMS` with the one the release already has (a target published from another machine stays),
@@ -150,13 +150,13 @@ archive of another build is refused before any build.
 ## Contract drift
 
 To check a newer Codex, Claude Code or OpenCode release against the contract, install it and run its engine's
-contract tests with `TERMORCH_KERNEL_<ENGINE>` pointing at the program, `TERMORCH_KERNEL_<ENGINE>_CONTRACT_VERSION` set to
-its exact version and `TERMORCH_KERNEL_CONTRACT_REQUIRED=1`:
+contract tests with `ORCHARNESS_KERNEL_<ENGINE>` pointing at the program, `ORCHARNESS_KERNEL_<ENGINE>_CONTRACT_VERSION` set to
+its exact version and `ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1`:
 
 ```sh
-cargo test -p termorch-kernel-engine-codex --test contract
-cargo test -p termorch-kernel-engine-claude --test contract --test sdk_contract   # bridge built first
-cargo test -p termorch-kernel-engine-acp --test opencode
+cargo test -p orcharness-kernel-engine-codex --test contract
+cargo test -p orcharness-kernel-engine-claude --test contract --test sdk_contract   # bridge built first
+cargo test -p orcharness-kernel-engine-acp --test opencode
 ```
 
 The tests are `#![cfg(unix)]`. A pass is evidence for that version on that platform only: to adopt it, follow the
@@ -180,3 +180,4 @@ a pin automatically.
   one, and from 0.2.13 the daemon no longer reads it nor its cache (see [engine programs](engine-programs.md)).
 - 10/12/2026, from 0.3.0: the packages are published on the releases of `makescape/termorch` itself, for termorcli;
   the signed catalogs and `makescape/termorch-releases` (read only by the archived Codescape) were deleted.
+- From 0.4.0, Orcharness packages use the new names and RPC 4. orcli pins the matching contract.

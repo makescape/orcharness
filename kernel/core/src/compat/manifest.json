@@ -4,21 +4,21 @@
   "compatibility": [
     {
       "engine": "codex",
-      "termorchRange": ">=0.1.0",
+      "orcharnessRange": ">=0.1.0",
       "recommendedVersion": "0.164.0",
       "recommendedRange": "=0.164.0",
       "ranges": [{ "range": "=0.164.0", "status": "supported" }]
     },
     {
       "engine": "claude",
-      "termorchRange": ">=0.1.0",
+      "orcharnessRange": ">=0.1.0",
       "recommendedVersion": "2.1.319",
       "recommendedRange": "=2.1.319",
       "ranges": [{ "range": "=2.1.319", "status": "supported" }]
     },
     {
       "engine": "opencode",
-      "termorchRange": ">=0.1.0",
+      "orcharnessRange": ">=0.1.0",
       "recommendedVersion": "2.2.6",
       "recommendedRange": "=2.2.6",
       "ranges": [{ "range": "=2.2.6", "status": "supported" }]

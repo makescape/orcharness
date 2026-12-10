@@ -6,10 +6,10 @@ use crate::harness::resume::recap::recap;
 use crate::harness::task::{kernel_confined, narrow_trust, Held, FOLDER_HISTORY, PLACEMENT};
 use crate::harness::Rules;
 use crate::permissions::PermissionMode;
+use orcharness_kernel_git::Worktree;
+use orcharness_kernel_store::journal::Event;
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use termorch_kernel_git::Worktree;
-use termorch_kernel_store::journal::Event;
 
 pub struct Reopened {
     pub task: Task,
@@ -40,7 +40,7 @@ impl Harness {
             if ran {
                 return Err(HarnessError::Reopen(format!(
                     "{task_id} ran on {name} ({id}), on standby: this version of \
-                     termorch does not include it. Open a new session."
+                     orcharness does not include it. Open a new session."
                 )));
             }
         }
@@ -108,7 +108,7 @@ impl Harness {
         let folder = PathBuf::from(field("worktree")?);
         let git = match git_dir {
             Some(git_dir) => PathBuf::from(git_dir),
-            None => termorch_kernel_git::common_dir(&PathBuf::from(field("repo")?))?,
+            None => orcharness_kernel_git::common_dir(&PathBuf::from(field("repo")?))?,
         };
         self.check_grants(task_id, &folder, &git, confined)?;
         // `task.created.base`, unless a rebase moved it since.
@@ -136,7 +136,7 @@ impl Harness {
                 task_id,
                 Some(cut),
                 "turn.interrupted",
-                json!({ "reason": "termorch stopped before the turn ended" }),
+                json!({ "reason": "orcharness stopped before the turn ended" }),
             )?;
         }
         // Journaled as given to the engine: the journal says what the model was told.
@@ -248,7 +248,7 @@ impl Harness {
     /// changes. Codex has one account, the default one.
     ///
     /// `alias` gives the instance of an engine and account, for a journal that names
-    /// none (older than the instances): the host owns that mapping, termorch knows no
+    /// none (older than the instances): the host owns that mapping, orcharness knows no
     /// engine. Such a journal compares by engine and account only, so reopening it where
     /// it ran notes nothing.
     pub fn record_engine_change(
@@ -377,8 +377,8 @@ mod tests {
 
     #[test]
     fn a_turn_cut_off_by_a_stop_is_closed_in_the_journal_on_reopening() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -456,7 +456,7 @@ mod tests {
     }
 
     fn resolved(path: &Path) -> PathBuf {
-        termorch_kernel_platform::canonicalize(path).unwrap()
+        orcharness_kernel_platform::canonicalize(path).unwrap()
     }
 
     /// A folder that holds the repository of a worktree task opens: the confined kernel
@@ -464,8 +464,8 @@ mod tests {
     /// its start and again when it is reopened.
     #[test]
     fn a_folder_holding_the_repository_of_a_worktree_task_opens_with_its_git_dir_held() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -495,14 +495,14 @@ mod tests {
     }
 
     /// The protection itself, through the platform's sandbox: a cell of a session in the
-    /// folder cannot write the held repository's configuration, which termorch's
+    /// folder cannot write the held repository's configuration, which orcharness's
     /// git would read on the task's worktree. The marker exists before the kernel starts,
     /// so that Linux without namespaces (whose folders on the way to a protected path
     /// take no new entry) can still write it.
     #[test]
     fn a_confined_cell_in_the_folder_cannot_write_the_held_git_dir() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -536,8 +536,8 @@ mod tests {
     /// files, never the git settings that run code (`git_protected`).
     #[test]
     fn a_repository_worked_in_place_keeps_its_git_dir_from_the_kernel() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -567,8 +567,8 @@ mod tests {
     /// and the folder opens all the same, the user's choice.
     #[test]
     fn a_folder_holding_a_task_repository_opens_in_full_access() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -590,8 +590,8 @@ mod tests {
     /// start of a session there and when that session is reopened.
     #[test]
     fn a_task_whose_session_failed_to_start_keeps_its_git_dir_held() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -613,12 +613,12 @@ mod tests {
         harness.close_task(around).unwrap();
     }
 
-    /// `termorch.write_file` runs in the host, outside the sandbox: a held git dir
+    /// `orcharness.write_file` runs in the host, outside the sandbox: a held git dir
     /// is refused to it too, even with a card answered yes.
     #[test]
     fn a_host_write_into_the_held_git_dir_is_refused() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -634,7 +634,7 @@ mod tests {
 
         let mut around = harness.create_task_in_folder(&work, "around-1").unwrap();
         let cell = format!(
-            "try:\n    termorch.write_file('repo/.git/config', '[core]\\n')\n    \
+            "try:\n    orcharness.write_file('repo/.git/config', '[core]\\n')\n    \
              said = 'written'\nexcept Exception:\n    said = 'refused'\n\
              open({marker:?}, 'w').write(said)\n",
             marker = resolved(&marker).display().to_string(),
@@ -662,8 +662,8 @@ mod tests {
     /// whatever their condition: one in the folder is held as its git dir is.
     #[test]
     fn a_file_the_held_configuration_includes_is_held_too() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -689,8 +689,8 @@ mod tests {
     /// start is refused, and nothing of the session is left.
     #[test]
     fn an_absent_file_the_held_configuration_includes_refuses_the_start() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -714,8 +714,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_include_through_a_link_in_the_folder_refuses_a_confined_start() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -741,8 +741,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_absent_include_through_an_alias_of_the_folder_refuses_a_confined_start() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -766,8 +766,8 @@ mod tests {
     /// `config.local`): the folder opens.
     #[test]
     fn an_absent_include_beneath_the_held_git_dir_needs_nothing_more() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -785,8 +785,8 @@ mod tests {
     /// Full access holds nothing: an include no sandbox could hold refuses nothing there.
     #[test]
     fn an_unholdable_include_does_not_refuse_full_access() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -807,8 +807,8 @@ mod tests {
     /// nothing of it: the folder's mark trusts it no more, and it gets no new worktree.
     #[test]
     fn a_session_reopened_without_the_held_task_ends_the_trust_in_its_repository() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -834,8 +834,8 @@ mod tests {
     /// folder's to judge: a confined session in another folder starts.
     #[test]
     fn a_broken_configuration_elsewhere_refuses_nothing_here() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -858,8 +858,8 @@ mod tests {
     /// hold, refuses nothing.
     #[test]
     fn a_resolved_include_is_held_beside_one_that_failed() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -897,8 +897,8 @@ mod tests {
     /// keeps its mode and its confined kernel, and nothing is journaled.
     #[test]
     fn a_mark_that_cannot_be_written_leaves_the_mode_as_it_was() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -927,8 +927,8 @@ mod tests {
     /// writable by them: it keeps getting worktree tasks.
     #[test]
     fn a_repository_held_by_every_session_around_it_keeps_its_worktrees() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -948,8 +948,8 @@ mod tests {
     /// repository is a folder from then on, as before.
     #[test]
     fn a_repository_around_which_a_session_ran_in_full_access_loses_its_worktrees() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -976,8 +976,8 @@ mod tests {
     /// is the git dir its tasks run git with, and the `.git` entry of the checkout.
     #[test]
     fn a_folder_holds_the_git_dir_or_the_git_entry_of_a_linked_checkout() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -1027,8 +1027,8 @@ mod tests {
 
     #[test]
     fn a_folder_task_works_without_git_and_reopens_in_its_folder() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -1068,8 +1068,8 @@ mod tests {
     /// rather than git's « cannot change to ». The journal stays readable.
     #[test]
     fn a_task_whose_folder_is_gone_says_so() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -1365,8 +1365,8 @@ mod tests {
             ]),
             PermissionMode::Auto
         );
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -1391,8 +1391,8 @@ mod tests {
 
     #[test]
     fn a_mode_changed_between_turns_moves_the_kernel_and_survives_a_reopening() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -1458,8 +1458,8 @@ mod tests {
 
     #[test]
     fn two_tasks_of_a_folder_keep_their_own_history() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -1496,8 +1496,8 @@ mod tests {
 
     #[test]
     fn a_closed_task_reopens_on_its_worktree_and_goes_on_counting_turns() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -1568,7 +1568,7 @@ mod tests {
             Arc::new(NullSink),
         )
         .unwrap();
-        let fact = json!({ "source": "termorch", "version": "0.164.0" });
+        let fact = json!({ "source": "orcharness", "version": "0.164.0" });
         harness
             .record_engine_fact("fact-1", "codex", "program", fact.clone())
             .unwrap();
@@ -1616,8 +1616,8 @@ mod tests {
     /// the one line the model reads, and partly over the cap is still written.
     #[test]
     fn variables_come_back_after_a_reopening_and_the_others_are_named() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -1628,7 +1628,7 @@ mod tests {
         let cell = format!(
             "x = 41\nimport os as system\nimport threading\nlock = threading.Lock()\n\
              def twice(v):\n    return 2 * v\nbig = b'0' * {}",
-            termorch_kernel_python::STATE_LIMIT + 1
+            orcharness_kernel_python::STATE_LIMIT + 1
         );
         let mut engine = ScriptedEngine::from_cells(&[cell.as_str()]);
         harness.run_turn(&mut task, "Set", &mut engine).unwrap();
@@ -1684,8 +1684,8 @@ mod tests {
     /// the file is gone. Code that names a secret file keeps the task from saving any.
     #[test]
     fn a_tampered_snapshot_is_refused_without_running_and_secrets_are_never_saved() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -1701,7 +1701,7 @@ mod tests {
         let bytes = std::fs::read(&snapshot).unwrap();
         let header = &bytes[..bytes.iter().position(|b| *b == b'\n').unwrap() + 1];
         // The same layout, a value whose unpickling writes `ran.txt`.
-        let planted = std::process::Command::new(termorch_kernel_python::find_python().unwrap())
+        let planted = std::process::Command::new(orcharness_kernel_python::find_python().unwrap())
             .args([
                 "-I",
                 "-c",
@@ -1779,8 +1779,8 @@ mod tests {
     /// it is not kept and the one before is removed.
     #[test]
     fn a_snapshot_holding_a_known_secret_value_is_not_kept() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -1815,8 +1815,8 @@ mod tests {
     /// its variables stay, and so does the snapshot before it.
     #[test]
     fn a_slow_snapshot_is_abandoned_without_killing_the_kernel() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -1863,8 +1863,8 @@ mod tests {
     /// starts, the model is told, and the snapshot is gone.
     #[test]
     fn a_restore_that_hangs_gives_a_clean_kernel() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -1900,8 +1900,8 @@ mod tests {
     /// cell then gets nothing back.
     #[test]
     fn variables_dropped_on_purpose_never_come_back() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -1965,8 +1965,8 @@ mod tests {
     /// interpreter or another mode than the kernel it would load into.
     #[test]
     fn a_snapshot_of_another_task_python_or_mode_is_refused() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }

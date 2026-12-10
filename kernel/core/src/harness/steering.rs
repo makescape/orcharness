@@ -107,7 +107,7 @@ impl Steering {
             return Ok(());
         };
         let note = harness.secret_values(task_id).map_or_else(
-            || termorch_kernel_store::redact::redact(&text),
+            || orcharness_kernel_store::redact::redact(&text),
             |values| values.sanitize(&text).text,
         );
         // The text is masked at the boundary, before either transport may keep a copy.

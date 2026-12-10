@@ -3,24 +3,24 @@
 use super::{
     claude_usage_windows, claude_windows, now_ms, AccountView, Login, LoginEnd, RuntimeView,
 };
+use orcharness_kernel_engine_claude::accounts::AccountId;
+use orcharness_kernel_engine_claude::{ClaudeConfig, CLAUDE_VERSION};
+use orcharness_kernel_store::journal::Journal;
 use std::path::Path;
 use std::sync::mpsc::Receiver;
-use termorch_kernel_engine_claude::accounts::AccountId;
-use termorch_kernel_engine_claude::{ClaudeConfig, CLAUDE_VERSION};
-use termorch_kernel_store::journal::Journal;
 
 /// The account and its quotas as Claude Code answers them on its control channel,
 /// in its working folder. A failure leaves the windows of the journal.
 fn claude_probe(
     mut config: ClaudeConfig,
-) -> Result<termorch_kernel_engine_claude::engine::AccountProbe, String> {
-    config.mode = termorch_kernel_engine_claude::Mode::Termorch;
+) -> Result<orcharness_kernel_engine_claude::engine::AccountProbe, String> {
+    config.mode = orcharness_kernel_engine_claude::Mode::Orcharness;
     let cwd = config.work_dir.clone();
     std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
-    termorch_kernel_engine_claude::engine::probe(config, &cwd).map_err(|e| e.to_string())
+    orcharness_kernel_engine_claude::engine::probe(config, &cwd).map_err(|e| e.to_string())
 }
 
-/// Same sign-in as `termorch-kernel login --engine claude --account`, without a
+/// Same sign-in as `orcharness-kernel login --engine claude --account`, without a
 /// terminal. `email` prefills Claude's page, for an account added beside others.
 pub fn login_claude(
     data_dir: &Path,
@@ -30,10 +30,10 @@ pub fn login_claude(
     codes: &Receiver<String>,
     on_url: impl Fn(&str) + Send + 'static,
 ) -> Result<LoginEnd, String> {
-    use termorch_kernel_engine_claude::auth::{
+    use orcharness_kernel_engine_claude::auth::{
         login_detached_as, status, AuthError, LOGIN_TIMEOUT,
     };
-    termorch_kernel_engine_claude::accounts::require(data_dir, account)
+    orcharness_kernel_engine_claude::accounts::require(data_dir, account)
         .map_err(|e| e.to_string())?;
     let config = ClaudeConfig::for_account(data_dir, account);
     if status(&config).map_err(|e| e.to_string())?.logged_in {
@@ -58,27 +58,27 @@ pub fn login_claude(
 }
 
 pub fn logout_claude(data_dir: &Path, account: &AccountId) -> Result<(), String> {
-    termorch_kernel_engine_claude::accounts::require(data_dir, account)
+    orcharness_kernel_engine_claude::accounts::require(data_dir, account)
         .map_err(|e| e.to_string())?;
-    termorch_kernel_engine_claude::auth::logout(&ClaudeConfig::for_account(data_dir, account))
+    orcharness_kernel_engine_claude::auth::logout(&ClaudeConfig::for_account(data_dir, account))
         .map_err(|e| e.to_string())
 }
 
 pub fn claude(data_dir: &Path, journal: &Journal, account: &AccountId) -> AccountView {
-    use termorch_kernel_engine_claude::auth::{installed_version, AuthError};
+    use orcharness_kernel_engine_claude::auth::{installed_version, AuthError};
     let named = |view: AccountView| AccountView {
         account: Some(account.to_string()),
         borrowed: account.is_cli(),
         ..view
     };
-    if let Err(e) = termorch_kernel_engine_claude::accounts::require(data_dir, account) {
+    if let Err(e) = orcharness_kernel_engine_claude::accounts::require(data_dir, account) {
         return named(AccountView::failed("claude", e.to_string()));
     }
     let mut config = ClaudeConfig::for_account(data_dir, account);
     let mut version = installed_version(&config);
     if matches!(version, Err(AuthError::Spawn(_))) {
         // Installed since the login shell's PATH was read: « Vérifier à nouveau » finds it.
-        termorch_kernel_platform::shell_path::refresh_login_path();
+        orcharness_kernel_platform::shell_path::refresh_login_path();
         config = ClaudeConfig::for_account(data_dir, account);
         version = installed_version(&config);
     }
@@ -99,7 +99,7 @@ pub fn claude(data_dir: &Path, journal: &Journal, account: &AccountId) -> Accoun
             ..AccountView::failed("claude", error)
         })
     };
-    let status = match termorch_kernel_engine_claude::auth::status(&config) {
+    let status = match orcharness_kernel_engine_claude::auth::status(&config) {
         Ok(status) => status,
         Err(e) => return failed(e.to_string()),
     };
@@ -109,7 +109,7 @@ pub fn claude(data_dir: &Path, journal: &Journal, account: &AccountId) -> Accoun
             ..failed(String::new())
         };
     }
-    // Claude Code tells its quotas itself (`get_usage`): termorch reads no token.
+    // Claude Code tells its quotas itself (`get_usage`): orcharness reads no token.
     let probe = claude_probe(config);
     let (email, organization, subscription) = match &probe {
         Ok(probe) => (
@@ -162,7 +162,7 @@ pub fn claude(data_dir: &Path, journal: &Journal, account: &AccountId) -> Accoun
 mod tests {
     use super::*;
 
-    /// Reads the real quota: `cargo test -p termorch-kernel-host live_usage -- --ignored`.
+    /// Reads the real quota: `cargo test -p orcharness-kernel-host live_usage -- --ignored`.
     #[test]
     #[ignore = "reads the quotas of the signed-in Claude account"]
     fn live_usage_of_the_connected_account() {

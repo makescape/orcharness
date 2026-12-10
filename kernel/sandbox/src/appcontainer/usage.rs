@@ -19,9 +19,9 @@ use windows_sys::Win32::System::JobObjects::{
 };
 
 /// Name of the job, in the session's namespace (`Local\…`).
-pub(crate) const JOB_NAME_ENV: &str = "TERMORCH_KERNEL_LAUNCH_JOB_NAME";
+pub(crate) const JOB_NAME_ENV: &str = "ORCHARNESS_KERNEL_LAUNCH_JOB_NAME";
 /// Bytes of memory the whole tree may commit; allocations beyond fail.
-pub(crate) const JOB_MEMORY_ENV: &str = "TERMORCH_KERNEL_LAUNCH_JOB_MEMORY";
+pub(crate) const JOB_MEMORY_ENV: &str = "ORCHARNESS_KERNEL_LAUNCH_JOB_MEMORY";
 
 /// `JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE` (`Win32_System_SystemServices`).
 const ACCESS: u32 = 0x0004 | 0x0008;

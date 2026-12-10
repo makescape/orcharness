@@ -12,8 +12,8 @@ use std::process::Command;
 use std::sync::Arc;
 
 fn ready() -> bool {
-    termorch_kernel_sandbox::testing::backend_or_skip().is_some()
-        && termorch_kernel_python::find_python().is_some()
+    orcharness_kernel_sandbox::testing::backend_or_skip().is_some()
+        && orcharness_kernel_python::find_python().is_some()
 }
 
 fn open(dir: &Path, on: bool) -> Harness {
@@ -245,7 +245,7 @@ fn interrupted_application_blocks_rebase_and_restore_until_reconciled() {
     let mut task = started(&harness, &repo, "pending-1");
     let from = task.worktree.base.clone();
     let to = git(&repo, &["rev-parse", &task.worktree.checkpoint_ref]);
-    let images = termorch_kernel_git::prepare_apply(&repo, &from, &to).unwrap();
+    let images = orcharness_kernel_git::prepare_apply(&repo, &from, &to).unwrap();
     harness
         .record(
             "pending-1",
@@ -821,7 +821,7 @@ fn a_rebased_task_publishes_one_commit_on_its_new_base() {
         "the project's own move is not in it"
     );
     assert_eq!(
-        git(&bare, &["rev-parse", "refs/heads/termorch/pub-clean-1"]),
+        git(&bare, &["rev-parse", "refs/heads/orcharness/pub-clean-1"]),
         published.commit
     );
 }
@@ -856,8 +856,8 @@ fn publish_refuses_an_unresolved_rebase_as_apply_does() {
     let journaled = kinds(&harness, "pub-marked-1", "task.publish_refused");
     assert_eq!(journaled.len(), 1);
     assert_eq!(journaled[0]["reason"], refused.as_str());
-    assert!(git(&bare, &["for-each-ref", "refs/heads/termorch"]).is_empty());
-    assert!(git(&repo, &["for-each-ref", "refs/heads/termorch"]).is_empty());
+    assert!(git(&bare, &["for-each-ref", "refs/heads/orcharness"]).is_empty());
+    assert!(git(&repo, &["for-each-ref", "refs/heads/orcharness"]).is_empty());
 
     // A turn that resolves the markers: published on the new base.
     let resolved = lines(&[(3, "both 3")]);
@@ -875,7 +875,7 @@ fn publish_refuses_an_unresolved_rebase_as_apply_does() {
     );
 }
 
-/// The `termorch.grep` index of an open task: built for its base when it opens,
+/// The `orcharness.grep` index of an open task: built for its base when it opens,
 /// built again for the new base after a rebase, and for the old one after a
 /// restore that goes back across the rebase.
 #[test]
@@ -905,7 +905,7 @@ fn the_search_index_of_an_open_task_follows_its_base() {
             .search()
             .and_then(|s| s.wait_for_index(std::time::Duration::from_secs(30)))
         {
-            Some(termorch_kernel_search::index::Status::Ready(index)) => index.files.clone(),
+            Some(orcharness_kernel_search::index::Status::Ready(index)) => index.files.clone(),
             other => panic!("index not ready: {}", other.is_some()),
         }
     };

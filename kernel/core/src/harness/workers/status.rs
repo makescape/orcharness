@@ -3,10 +3,10 @@
 use super::{Refusal, WorkerRecord, WorkerReply, WorkerState};
 use crate::engine_tools::MAX_WAIT_SECS;
 use crate::harness::{Harness, Task};
+use orcharness_kernel_store::journal::Event;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use termorch_kernel_store::journal::Event;
 
 /// Between two looks at the workers of a `wait`.
 const POLL: Duration = Duration::from_millis(250);

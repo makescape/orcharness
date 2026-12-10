@@ -1,10 +1,10 @@
 use crate::support::{cell, harness, python, repo, tempdir, Collect};
+use orcharness_kernel::engine::{EngineStep, ScriptedEngine, ToolResult};
+use orcharness_kernel::permissions::{Decision, PermissionMode, StaticApprover};
+use orcharness_kernel::{transcript, Harness};
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
-use termorch_kernel::engine::{EngineStep, ScriptedEngine, ToolResult};
-use termorch_kernel::permissions::{Decision, PermissionMode, StaticApprover};
-use termorch_kernel::{transcript, Harness};
 
 /// A refusing approver: a card in either mode would make the cell fail.
 #[test]
@@ -50,7 +50,7 @@ fn only_full_access_takes_the_kernel_out_of_the_sandbox_and_neither_mode_asks() 
         assert_eq!(cell(&harness, &mut task, &code)["value"], expected, "{id}");
         // DEV-ESC-101: the engine is told what the cell just met, first in the task's context.
         let context = task
-            .project_context(termorch_kernel::harness::RulesFor::Codex)
+            .project_context(orcharness_kernel::harness::RulesFor::Codex)
             .unwrap();
         assert!(context.starts_with(told), "{id}: {context}");
         let events = harness.journal().task_events(id).unwrap();
@@ -63,7 +63,7 @@ fn only_full_access_takes_the_kernel_out_of_the_sandbox_and_neither_mode_asks() 
 
 #[test]
 fn plan_mode_cannot_change_the_worktree_whatever_the_cell_tries() {
-    if python().is_none() || termorch_kernel::sandbox::backend().is_none() {
+    if python().is_none() || orcharness_kernel::sandbox::backend().is_none() {
         return;
     }
     let dir = tempdir();
@@ -76,7 +76,7 @@ fn plan_mode_cannot_change_the_worktree_whatever_the_cell_tries() {
     let path = task.worktree.path.join("written.txt");
     let cell_code = "import os\nprint(sorted(os.listdir('.'))[:1] != [])\n\
 try:\n    open('written.txt', 'w').write('x')\n    print('open-ok')\nexcept OSError:\n    print('open-refused')\n\
-try:\n    termorch.write_file('written.txt', 'x')\n    print('host-ok')\nexcept Exception:\n    print('host-refused')";
+try:\n    orcharness.write_file('written.txt', 'x')\n    print('host-ok')\nexcept Exception:\n    print('host-refused')";
     cell(&harness, &mut task, cell_code);
     let printed = |harness: &Harness| -> String {
         let events = harness.journal().task_events("plan-1").unwrap();
@@ -114,18 +114,18 @@ struct AgentEngine {
     dead: bool,
 }
 
-impl termorch_kernel::engine::Engine for AgentEngine {
+impl orcharness_kernel::engine::Engine for AgentEngine {
     fn name(&self) -> &str {
         "agent"
     }
 
-    fn start_turn(&mut self, consigne: &str) -> Result<(), termorch_kernel::engine::EngineError> {
+    fn start_turn(&mut self, consigne: &str) -> Result<(), orcharness_kernel::engine::EngineError> {
         self.dead = consigne == "Meurs";
         Ok(())
     }
 
-    fn exited(&mut self) -> Option<termorch_kernel::engine::EngineExit> {
-        self.dead.then(|| termorch_kernel::engine::EngineExit {
+    fn exited(&mut self) -> Option<orcharness_kernel::engine::EngineExit> {
+        self.dead.then(|| orcharness_kernel::engine::EngineExit {
             signal: Some(9),
             reason: Some("fin de flux".into()),
             ..Default::default()
@@ -135,9 +135,9 @@ impl termorch_kernel::engine::Engine for AgentEngine {
     fn next(
         &mut self,
         last: Option<ToolResult>,
-    ) -> Result<EngineStep, termorch_kernel::engine::EngineError> {
+    ) -> Result<EngineStep, orcharness_kernel::engine::EngineError> {
         if self.dead {
-            return Err(termorch_kernel::engine::EngineError(
+            return Err(orcharness_kernel::engine::EngineError(
                 "agent arrêté : fin de flux".into(),
             ));
         }
@@ -166,14 +166,14 @@ impl termorch_kernel::engine::Engine for AgentEngine {
 
 struct Agents;
 
-impl termorch_kernel::harness::AgentSource for Agents {
+impl orcharness_kernel::harness::AgentSource for Agents {
     fn connect(
         &self,
         engine: &str,
         _worktree: &Path,
         _notes: &str,
         _rules: Option<&str>,
-    ) -> Result<Box<dyn termorch_kernel::engine::Engine>, String> {
+    ) -> Result<Box<dyn orcharness_kernel::engine::Engine>, String> {
         if engine != "codex" {
             return Err(format!("{engine} n'est pas connecté"));
         }
@@ -193,7 +193,7 @@ except OSError:\n    print('read-only', open('data.csv').readline())";
 
 #[test]
 fn sub_agents_run_in_parallel_read_only_and_report_their_failures() {
-    if python().is_none() || termorch_kernel::sandbox::backend().is_none() {
+    if python().is_none() || orcharness_kernel::sandbox::backend().is_none() {
         return;
     }
     let dir = tempdir();
@@ -258,7 +258,7 @@ fn sub_agents_run_in_parallel_read_only_and_report_their_failures() {
 
 #[test]
 fn a_task_without_a_source_of_agents_refuses_delegate() {
-    if python().is_none() || termorch_kernel::sandbox::backend().is_none() {
+    if python().is_none() || orcharness_kernel::sandbox::backend().is_none() {
         return;
     }
     let dir = tempdir();
@@ -284,7 +284,7 @@ fn a_task_without_a_source_of_agents_refuses_delegate() {
 /// backend (the bench's container included), never run around the accounts' logins.
 #[test]
 fn a_sub_agent_is_never_confined_around_the_data_directory() {
-    if python().is_none() || termorch_kernel::sandbox::backend().is_none() {
+    if python().is_none() || orcharness_kernel::sandbox::backend().is_none() {
         return;
     }
     let dir = tempdir();
@@ -310,7 +310,7 @@ fn a_sub_agent_is_never_confined_around_the_data_directory() {
     assert_eq!(result.payload["status"], "error");
     let output = result.payload["output"].as_str().unwrap();
     assert!(
-        output.contains("delegate") && output.contains("termorch's data"),
+        output.contains("delegate") && output.contains("orcharness's data"),
         "{output}"
     );
     harness.close_task(task).unwrap();
@@ -343,7 +343,7 @@ fn a_confined_kernel_cannot_write_the_worktrees_git_directory_and_the_model_is_t
         "(True, True, True)"
     );
     let context = task
-        .project_context(termorch_kernel::harness::RulesFor::Codex)
+        .project_context(orcharness_kernel::harness::RulesFor::Codex)
         .unwrap();
     assert!(
         context.contains("git directory is read-only") && context.contains("git show HEAD:<path>"),

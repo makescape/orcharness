@@ -20,12 +20,12 @@ const STDERR_SETTLE: Duration = Duration::from_millis(200);
 #[derive(Debug, thiserror::Error)]
 pub enum StreamError {
     #[error(
-        "claude not found or not executable ({0}): install Claude Code or set TERMORCH_KERNEL_CLAUDE"
+        "claude not found or not executable ({0}): install Claude Code or set ORCHARNESS_KERNEL_CLAUDE"
     )]
     Spawn(std::io::Error),
     #[error(
-        "Claude Agent SDK bridge not found or not executable ({0}): reinstall termorch or set \
-         TERMORCH_KERNEL_CLAUDE_SDK; to go back to `claude -p`, turn off the claude.sdk flag (claude.sdk=off){hint}",
+        "Claude Agent SDK bridge not found or not executable ({0}): reinstall orcharness or set \
+         ORCHARNESS_KERNEL_CLAUDE_SDK; to go back to `claude -p`, turn off the claude.sdk flag (claude.sdk=off){hint}",
         hint = bridge_loader_hint(.0)
     )]
     SpawnBridge(std::io::Error),
@@ -72,18 +72,18 @@ pub struct ClaudeProcess {
     shutdown_grace: Duration,
     /// The secrets its environment carries (the CLI's access token, a key): masked in
     /// everything of its stderr that leaves this process.
-    secrets: Vec<termorch_kernel_core::engine_env::SecretValue>,
+    secrets: Vec<orcharness_kernel_core::engine_env::SecretValue>,
 }
 
 /// Masks known secret values in a stream read in pieces: a value cut between two reads
 /// is held back (at most its length less one byte) until the next one completes it.
 pub(crate) struct Masker {
-    secrets: Vec<termorch_kernel_core::engine_env::SecretValue>,
+    secrets: Vec<orcharness_kernel_core::engine_env::SecretValue>,
     carry: Vec<u8>,
 }
 
 impl Masker {
-    pub(crate) fn new(secrets: Vec<termorch_kernel_core::engine_env::SecretValue>) -> Self {
+    pub(crate) fn new(secrets: Vec<orcharness_kernel_core::engine_env::SecretValue>) -> Self {
         let secrets = secrets
             .into_iter()
             .filter(|s| s.expose().len() >= 8)
@@ -102,7 +102,7 @@ impl Masker {
             let mut at = 0;
             while at < bytes.len() {
                 if bytes[at..].starts_with(needle) {
-                    out.extend_from_slice(termorch_kernel_core::engine_exit::REDACTED.as_bytes());
+                    out.extend_from_slice(orcharness_kernel_core::engine_exit::REDACTED.as_bytes());
                     at += needle.len();
                 } else {
                     out.push(bytes[at]);
@@ -160,7 +160,7 @@ impl ClaudeProcess {
     pub fn spawn(mut command: Command) -> Result<Self, StreamError> {
         let secrets = crate::secret_values(&command);
         let tree = command.get_envs().any(|(k, v)| {
-            k == "TERMORCH_KERNEL_SDK_BRIDGE" && v == Some(std::ffi::OsStr::new("1"))
+            k == "ORCHARNESS_KERNEL_SDK_BRIDGE" && v == Some(std::ffi::OsStr::new("1"))
         });
         #[cfg(unix)]
         if tree {
@@ -271,7 +271,7 @@ impl ClaudeProcess {
     }
 
     /// Whether its environment carries `secret`: compared in memory, never shown.
-    pub(crate) fn carries(&self, secret: &termorch_kernel_core::engine_env::SecretValue) -> bool {
+    pub(crate) fn carries(&self, secret: &orcharness_kernel_core::engine_env::SecretValue) -> bool {
         self.secrets.contains(secret)
     }
 
@@ -288,13 +288,13 @@ impl ClaudeProcess {
             .map(|s| s.expose())
             .filter(|s| s.len() >= 8)
         {
-            tail = tail.replace(secret, termorch_kernel_core::engine_exit::REDACTED);
+            tail = tail.replace(secret, orcharness_kernel_core::engine_exit::REDACTED);
         }
         tail
     }
 
     /// How the process ended, `None` while it runs (DEV-ESC-100).
-    pub fn exit(&mut self) -> Option<termorch_kernel_core::engine::EngineExit> {
+    pub fn exit(&mut self) -> Option<orcharness_kernel_core::engine::EngineExit> {
         self.exit_within(SHUTDOWN_GRACE)
     }
 
@@ -303,7 +303,7 @@ impl ClaudeProcess {
     pub fn exit_within(
         &mut self,
         limit: Duration,
-    ) -> Option<termorch_kernel_core::engine::EngineExit> {
+    ) -> Option<orcharness_kernel_core::engine::EngineExit> {
         // Only the Unix branch below may learn more about the process.
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut ended = self.reaped || exited_unreaped(&mut self.child);
@@ -326,7 +326,7 @@ impl ClaudeProcess {
         } else {
             self.stderr_tail()
         };
-        let exit = termorch_kernel_core::engine::EngineExit::of_child(
+        let exit = orcharness_kernel_core::engine::EngineExit::of_child(
             &mut self.child,
             self.closed.as_deref(),
             &stderr,
@@ -337,7 +337,8 @@ impl ClaudeProcess {
 
     fn closed_error(&self, reason: &str) -> StreamError {
         // Short and redacted, as the exit's own tail.
-        let tail = termorch_kernel_core::engine_exit::masked_tail(&self.settled_stderr_tail(), &[]);
+        let tail =
+            orcharness_kernel_core::engine_exit::masked_tail(&self.settled_stderr_tail(), &[]);
         StreamError::Closed(if tail.is_empty() {
             reason.to_owned()
         } else {
@@ -443,7 +444,7 @@ impl ClaudeProcess {
     }
 
     /// [`Self::control`], whose wait also asks `watch` every
-    /// [`termorch_kernel_core::engine::STOP_POLL`] and gives up with [`StreamError::Stopped`]
+    /// [`orcharness_kernel_core::engine::STOP_POLL`] and gives up with [`StreamError::Stopped`]
     /// on the reason it returns: a turn stopped while Claude Code starts. Its answer, if it
     /// comes later, is read as any stray frame.
     pub fn control_watched(
@@ -454,7 +455,7 @@ impl ClaudeProcess {
         watch: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<Value, StreamError> {
         self.next_id += 1;
-        let id = format!("termorch-{}", self.next_id);
+        let id = format!("orcharness-{}", self.next_id);
         let what = request["subtype"].as_str().unwrap_or("control").to_owned();
         let deadline = Instant::now() + timeout;
         let message = json!({ "type": "control_request", "request_id": id, "request": request });
@@ -473,7 +474,7 @@ impl ClaudeProcess {
                     seconds: timeout.as_secs(),
                 });
             }
-            let slice = wait.min(termorch_kernel_core::engine::STOP_POLL);
+            let slice = wait.min(orcharness_kernel_core::engine::STOP_POLL);
             let message = match self.incoming.recv_timeout(slice) {
                 Ok(Incoming::Line(message)) => message,
                 Ok(Incoming::Closed(reason)) => {
@@ -683,7 +684,7 @@ mod tests {
         let mut command = Command::new("sh");
         command
             .args(["-c", "exec 1>&-; sleep 30"])
-            .env("TERMORCH_KERNEL_SDK_BRIDGE", "1");
+            .env("ORCHARNESS_KERNEL_SDK_BRIDGE", "1");
         let mut process = ClaudeProcess::spawn(command).unwrap();
         assert!(
             process.next(Duration::from_secs(5)).is_err(),
@@ -705,7 +706,7 @@ mod tests {
         let bridge = dir.path().join("bridge");
         crate::executable_fixture::write(&bridge, "#!/definitely-absent-interpreter\n", 0o755);
         let mut command = Command::new(&bridge);
-        command.env("TERMORCH_KERNEL_SDK_BRIDGE", "1");
+        command.env("ORCHARNESS_KERNEL_SDK_BRIDGE", "1");
         let error = match ClaudeProcess::spawn(command) {
             Err(StreamError::SpawnBridge(error)) => StreamError::SpawnBridge(error),
             _ => panic!("expected a bridge spawn error"),
@@ -713,7 +714,7 @@ mod tests {
         assert!(error.to_string().contains("ELF loader"));
 
         let mut missing = Command::new(dir.path().join("missing"));
-        missing.env("TERMORCH_KERNEL_SDK_BRIDGE", "1");
+        missing.env("ORCHARNESS_KERNEL_SDK_BRIDGE", "1");
         assert!(matches!(
             ClaudeProcess::spawn(missing),
             Err(StreamError::SpawnBridge(_))
@@ -721,7 +722,7 @@ mod tests {
 
         let mut missing_cwd = Command::new(&bridge);
         missing_cwd
-            .env("TERMORCH_KERNEL_SDK_BRIDGE", "1")
+            .env("ORCHARNESS_KERNEL_SDK_BRIDGE", "1")
             .current_dir(dir.path().join("missing"));
         assert!(matches!(
             ClaudeProcess::spawn(missing_cwd),
@@ -745,7 +746,7 @@ mod shutdown_tests {
             0o755,
         );
         let mut command = Command::new(&program);
-        command.env("TERMORCH_KERNEL_SDK_BRIDGE", "1");
+        command.env("ORCHARNESS_KERNEL_SDK_BRIDGE", "1");
         let process = ClaudeProcess::spawn(command).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let pid = loop {
@@ -863,7 +864,7 @@ mod json_line_tests {
 #[cfg(test)]
 mod masking_tests {
     use super::{ClaudeProcess, Masker, STDERR_TAIL};
-    use termorch_kernel_core::engine_env::SecretValue;
+    use orcharness_kernel_core::engine_env::SecretValue;
 
     const TOKEN: &str = "fake-token-0123456789-abcdef";
 
@@ -878,7 +879,7 @@ mod masking_tests {
             text,
             format!(
                 "before {} after",
-                termorch_kernel_core::engine_exit::REDACTED
+                orcharness_kernel_core::engine_exit::REDACTED
             )
         );
     }

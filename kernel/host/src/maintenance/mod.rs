@@ -3,18 +3,18 @@
 //!
 //! - [`owner`]: the owner, proven by the path and where its links lead: the engine's own
 //!   installer (Claude Code's, Codex standalone, OpenCode's), a global package of npm,
-//!   bun, pnpm or yarn, a Homebrew formula or cask whose `brew --prefix` agrees, termorch's
+//!   bun, pnpm or yarn, a Homebrew formula or cask whose `brew --prefix` agrees, orcharness's
 //!   own copy (`runtime/` of its data), or the user's, updated by hand (mise, WinGet,
 //!   Chocolatey, anything that proves nothing)
 //! - [`action`]: the command that updates it, shown quoted, run without a shell
 //! - [`latest`]: the last version, installer's channel first, npm next, cached an hour
 //! - [`run`]: one update at a time per lock key, killed with its group at its deadline
-//! - [`target`]: the version an update goes to, and what termorch runs after it: never a
-//!   supported program updated out of termorch's reach without a word (DEV-ESC-99)
+//! - [`target`]: the version an update goes to, and what orcharness runs after it: never a
+//!   supported program updated out of orcharness's reach without a word (DEV-ESC-99)
 //!
-//! termorch's copy is never updated here: its version follows termorch's. An update is
+//! orcharness's copy is never updated here: its version follows orcharness's. An update is
 //! refused while a turn of the engine works on this machine, and no turn of it starts
-//! until the update is over. Allowed on an SSH machine and in `termorch-kerneld`, so that a
+//! until the update is over. Allowed on an SSH machine and in `orcharness-kerneld`, so that a
 //! window, or a phone later, triggers it remotely.
 mod action;
 mod latest;
@@ -58,7 +58,7 @@ pub struct UpdateView {
     pub latest_version: Option<String>,
     /// The installed version against it.
     pub status: Advisory,
-    /// Where the update goes and what termorch runs after it (DEV-ESC-99).
+    /// Where the update goes and what orcharness runs after it (DEV-ESC-99).
     pub target: Target,
     /// What `harness_engine_update` runs, quoted for a terminal: to [`Target::version`]
     /// when pinned, else to the latest.
@@ -66,12 +66,12 @@ pub struct UpdateView {
     pub can_update: bool,
     /// An update of this engine runs on this machine now.
     pub updating: bool,
-    /// The command the user runs by hand when termorch does not; never executed.
+    /// The command the user runs by hand when orcharness does not; never executed.
     pub manual_command: Option<String>,
     /// Why no update is offered though the installer could run one: the version it would
-    /// install is broken or unsupported for this termorch (as T3 Code withholds it).
+    /// install is broken or unsupported for this orcharness (as T3 Code withholds it).
     pub blocked: Option<String>,
-    /// What the last update of this engine on this machine did, since termorch started.
+    /// What the last update of this engine on this machine did, since orcharness started.
     pub last: Option<UpdateOutcome>,
 }
 
@@ -94,20 +94,20 @@ pub fn locate(program: &Path) -> Option<Located> {
 }
 
 /// The engine's program of this machine, as the user's terminal finds it: along the
-/// login PATH (Claude Code's shell wrappers skipped, as termorch does), else where its
-/// installer puts it. Never termorch's copy, which is not on the PATH.
+/// login PATH (Claude Code's shell wrappers skipped, as orcharness does), else where its
+/// installer puts it. Never orcharness's copy, which is not on the PATH.
 pub fn machine_program(engine: EngineChoice) -> Option<PathBuf> {
     let product = products::of(engine.id());
-    let path = termorch_kernel_platform::shell_path::login_path();
-    let found = termorch_kernel_platform::shell_path::find_all(product.binary, &path);
+    let path = orcharness_kernel_platform::shell_path::login_path();
+    let found = orcharness_kernel_platform::shell_path::find_all(product.binary, &path);
     let usable = |found: &Path| match product.native {
         Some(products::NativeInstaller::Claude) => {
-            termorch_kernel_engine_claude::usable_program(found)
+            orcharness_kernel_engine_claude::usable_program(found)
         }
         _ => Some(found.to_path_buf()),
     };
     found.iter().find_map(|found| usable(found)).or_else(|| {
-        let home = termorch_kernel_platform::home_dir()?;
+        let home = orcharness_kernel_platform::home_dir()?;
         products::usual_places(&product, &home)
             .into_iter()
             .find(|place| place.is_file())
@@ -133,13 +133,13 @@ fn owner_of(engine: EngineChoice, program: Option<&Path>, data_dir: &Path) -> Ow
     )
 }
 
-/// Why termorch does not update an install of `owner`, said to the user.
+/// Why orcharness does not update an install of `owner`, said to the user.
 fn refusal(engine: EngineChoice, owner: &Owner) -> String {
     let name = name_of(engine);
     match owner {
         Owner::Missing => format!("{name} is not installed on this machine"),
-        Owner::Termorch { .. } => {
-            format!("the copy of {name} installed by termorch follows the version of termorch: it is not updated here")
+        Owner::Orcharness { .. } => {
+            format!("the copy of {name} installed by orcharness follows the version of orcharness: it is not updated here")
         }
         Owner::Manual {
             via: Some(ManualVia::Mise),
@@ -159,14 +159,14 @@ fn refusal(engine: EngineChoice, owner: &Owner) -> String {
             "nothing says who installed {path}: update {name} with the tool that installed it"
         ),
         other => match manual_command(other, Os::current(), None) {
-            Some(command) => format!("termorch does not run this update: run {command} in a terminal"),
-            None => format!("{name} is not updated from termorch"),
+            Some(command) => format!("orcharness does not run this update: run {command} in a terminal"),
+            None => format!("{name} is not updated from orcharness"),
         },
     }
 }
 
 impl HarnessHost {
-    /// What the window shows of the update of `engine`: `program` is the one termorch
+    /// What the window shows of the update of `engine`: `program` is the one orcharness
     /// runs (the machine's, or its own copy), `None` to look it up on the machine
     /// ([`machine_program`]); `installed`, its version if already read, else read here.
     /// The last version is waited for 4 s at most, then comes at a next read.
@@ -336,10 +336,10 @@ impl HarnessHost {
         if let Some(reason) = blocked {
             return Err(reason);
         }
-        // Weighed again now, as the view did: the user saw what termorch runs afterwards.
+        // Weighed again now, as the view did: the user saw what orcharness runs afterwards.
         if target.confirm && !confirmed {
             return Err(target.note.unwrap_or_else(|| {
-                "this update changes the program termorch runs: confirm it".into()
+                "this update changes the program orcharness runs: confirm it".into()
             }));
         }
         // A pinned version runs the same tool; never the latest in its place, unsaid.
@@ -376,8 +376,8 @@ impl HarnessHost {
 }
 
 /// Where the update of the machine's program of `engine` goes ([`target`]), and why it
-/// must not run from termorch: the last version published, unpinned, is broken or
-/// unsupported with this termorch (a pinned version is supported).
+/// must not run from orcharness: the last version published, unpinned, is broken or
+/// unsupported with this orcharness (a pinned version is supported).
 fn target_of(
     engine: EngineChoice,
     owner: &Owner,
@@ -391,7 +391,7 @@ fn target_of(
     let weigh = target::Weigh {
         installed,
         latest,
-        // An engine termorch keeps no copy of runs the machine's program whatever its
+        // An engine orcharness keeps no copy of runs the machine's program whatever its
         // version (Claude Code, the scripted engines of the tests).
         any_version: copy.is_none(),
         copy: copy.and_then(|(version, installed)| installed.then_some(version)),
@@ -412,7 +412,7 @@ fn target_of(
         })
         .map(|compatibility| {
             format!(
-                "the latest published version does not work with this version of termorch: {}",
+                "the latest published version does not work with this version of orcharness: {}",
                 compatibility.message.unwrap_or_default()
             )
         });
@@ -465,7 +465,7 @@ pub(crate) fn rpc(host: &HarnessHost, method: &str, params: Value) -> Result<Val
     #[derive(Deserialize)]
     struct Call {
         engine: String,
-        /// The user saw what termorch runs after an update that is no plain action. An older
+        /// The user saw what orcharness runs after an update that is no plain action. An older
         /// window sends nothing: such an update is refused, never run unsaid.
         #[serde(default)]
         confirmed: bool,

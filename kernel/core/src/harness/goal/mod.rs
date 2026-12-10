@@ -8,10 +8,10 @@ mod prompts;
 
 use super::{Harness, HarnessError, Task};
 use crate::flags::Flag;
+use orcharness_kernel_store::journal::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
-use termorch_kernel_store::journal::Event;
 
 /// Commands a goal may declare as its checks.
 pub const MAX_CHECKS: usize = 8;
@@ -676,7 +676,7 @@ impl Harness {
         Ok(true)
     }
 
-    /// `termorch.goal.*`, from a cell of `task_id`.
+    /// `orcharness.goal.*`, from a cell of `task_id`.
     pub(super) fn goal_call(
         &self,
         task_id: &str,

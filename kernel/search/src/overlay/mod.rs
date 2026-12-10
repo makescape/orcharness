@@ -7,11 +7,11 @@
 pub mod git;
 pub mod watch;
 
+use orcharness_kernel_git::GitError;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use termorch_kernel_git::GitError;
 use watch::Watch;
 
 // A platform watcher can stall while its event loop starts. Keep at most one
@@ -37,7 +37,7 @@ fn bounded_start<T: Send + 'static>(
     }
     let (send, receive) = std::sync::mpsc::sync_channel(1);
     let spawn = std::thread::Builder::new()
-        .name("termorch-kernel-search-watch-start".into())
+        .name("orcharness-kernel-search-watch-start".into())
         .spawn(move || {
             struct Starting(&'static AtomicBool);
             impl Drop for Starting {

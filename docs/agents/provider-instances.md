@@ -1,4 +1,4 @@
-<!-- Decision of 08/11/2026: termorch adopts T3 Code's "provider instances" model. Short rule: AGENTS.md. -->
+<!-- Decision of 08/11/2026: orcharness adopts T3 Code's "provider instances" model. Short rule: AGENTS.md. -->
 
 # Provider instances (T3 Code model)
 
@@ -42,12 +42,12 @@ by a read-only Codex review. T3 paths are relative to the repository root.
 - **Adding**: a three-step assistant, Fournisseur → Identité → Config (Provider → Identity → Config) (or "Sign in" for an ACP agent).
 - **Usage**: quotas read per instance, tokens aggregated by provider type.
 
-## What termorch adopts
+## What orcharness adopts
 
 The diagram shows what each machine owns and where each identity is resolved.
 
 ```
-  console (UI, ce PC)                         termorch-kernel-host (une machine : ce PC, termorch-kerneld ou termorch-kernel-server)
+  console (UI, ce PC)                         orcharness-kernel-host (une machine : ce PC, orcharness-kerneld ou orcharness-kernel-server)
  +----------------------------+   ids    +-----------------------------------------------------------------+
  |  Forfait et usage          | -------> |   providers/           registre d'instances de la machine        |
  |    une carte par instance  |  opaques |                                                                 |
@@ -63,7 +63,7 @@ The diagram shows what each machine owns and where each identity is resolved.
                                                   | valeur résolue, jamais journalisée
                                                   v
  +--------------------------+   driver   +--------------------------+   env filtré   +--------------------+
- |  ENGINES (termorch-kernel-host)   | ---------> |  lancement du moteur     | -------------> |  moteur sandboxé   |
+ |  ENGINES (orcharness-kernel-host)   | ---------> |  lancement du moteur     | -------------> |  moteur sandboxé   |
  |  drivers compilés,       |            |  home de l'instance      |  engine_env +  |  Claude Code,      |
  |  testés par contrat      |            |  + variables déclarées   |  masquage des  |  Codex            |
  +--------------------------+            +--------------------------+  valeurs       +--------------------+
@@ -72,16 +72,16 @@ The diagram shows what each machine owns and where each identity is resolved.
 ```
 
 Key point: an instance configures only an **identity** (home, declared variables, secret). The engine's **rights**
-remain those of termorch, whatever the instance: sandbox, `engine_env`, isolation flags.
+remain those of orcharness, whatever the instance: sandbox, `engine_env`, isolation flags.
 
 ### Model
 
-- **Driver**: an `ENGINES` entry (`termorch-kernel-host/src/engines.rs`), always compiled and contract-tested. No configuration
+- **Driver**: an `ENGINES` entry (`orcharness-kernel-host/src/engines.rs`), always compiled and contract-tested. No configuration
   creates a driver. Each driver declares its capabilities: whether it supports multiple instances, sign-in methods
   (`subscription`, `api-key`, `agent-providers`), the variables it accepts (closed list, for example
   `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, initially never a launcher variable or base URL), and quota reading.
 - **Instance**: `{id, driver, label, home: managed | borrowed, auth, environment, enabled}`. It is stored in
-  `<data>/providers.json` on **its machine** (atomic write, no secret), owned by an `termorch-kernel-host` `providers/` module.
+  `<data>/providers.json` on **its machine** (atomic write, no secret), owned by an `orcharness-kernel-host` `providers/` module.
   Its identifiers remain opaque to the console.
 - **Ids**: the default instance uses the driver id (`claude`, `codex`, `opencode`), without a file entry. Others:
   `<driver>-<slug>`, with `-2` appended on collision. A removed id is never reused (tombstone).
@@ -93,20 +93,20 @@ remain those of termorch, whatever the instance: sandbox, `engine_env`, isolatio
 
 ### Sign-in, by driver
 
-- **Claude, subscription**: keep what termorch does better than T3, sign in within the app (`claude auth login
-  --claudeai`) in the instance's managed home. termorch never reads, passes or renews a token of its own instances.
+- **Claude, subscription**: keep what orcharness does better than T3, sign in within the app (`claude auth login
+  --claudeai`) in the instance's managed home. orcharness never reads, passes or renews a token of its own instances.
   Account and quotas go through the control protocol. The "Compte du CLI" (CLI account) becomes borrowed instance
-  `claude-cli`: termorch never signs it in or out, or deletes it; under the engine sandbox on Linux and Windows it
+  `claude-cli`: orcharness never signs it in or out, or deletes it; under the engine sandbox on Linux and Windows it
   passes only that login's current access token, renewed by the official CLI (`engine-accounts.md`), as Codex's does.
 - **Codex, subscription**: a per-instance managed `CODEX_HOME`, signed in outside the sandbox in that home, which
   keeps and renews its own login (keychain on macOS), as `codex-home` always has. The CLI's **borrowed** login passes
   only its access token (`chatgptAuthTokens`), never a copy of `auth.json` (clarified 08/11/2026). We **do not copy**
-  T3's own OAuth (`managed`): termorch never holds a refresh token. The CLI login becomes borrowed instance `codex-cli`.
+  T3's own OAuth (`managed`): orcharness never holds a refresh token. The CLI login becomes borrowed instance `codex-cli`.
 - **API key** (Anthropic, OpenAI): a driver that declares it accepts it as an instance method. That instance is billed
   to the API, and the card and selector say so. This decision **replaces** "never an API key" for Claude. It does not
   lift the ban on reading or using Claude Code's OAuth token, or on `setup-token` or `CLAUDE_CODE_OAUTH_TOKEN`.
 - **ACP agents (OpenCode)**: initially one instance per agent. Its providers (OpenRouter, keys, local models) remain
-  its own, signed in through its terminal. termorch does not see the key, and the credential group is the agent.
+  its own, signed in through its terminal. orcharness does not see the key, and the credential group is the agent.
 - **Bedrock, Vertex**: not before a separate decision (region, project, renewal, identity files).
 
 ### Secrets
@@ -154,7 +154,7 @@ remain those of termorch, whatever the instance: sandbox, `engine_env`, isolatio
   `instance` alias table supports reading. Import is idempotent, published all at once, and deletes nothing.
 - `escape-<provider>-account-v1` (localStorage, per machine) is converted through aliases, and v1 keys are retained
   during the transition. `harness_engine_accounts*` commands and `harness_claude_*` aliases become adapters. With an
-  older `termorch-kernel-server` without instances, the console falls back to accounts and hides what it cannot do.
+  older `orcharness-kernel-server` without instances, the console falls back to accounts and hides what it cannot do.
 - Usage: quotas per instance (read live). Tokens and costs **per instance**, from the journal, not only by type as in
   T3. Two instances on the same subscription say so (`duplicateOf`), since they share quotas.
 
@@ -176,15 +176,15 @@ authentication.
 - `ModelPicker`: the rail lists instances grouped by driver. The instance name replaces account badges.
 - "Réglages → Connexions" (Settings → Connections): the same card per machine, routed to that machine.
 
-## What termorch does not adopt from T3
+## What orcharness does not adopt from T3
 
-- **Multiple instances do not mean multiple isolated identities.** Fx and ACP share their login in T3: termorch shows
+- **Multiple instances do not mean multiple isolated identities.** Fx and ACP share their login in T3: orcharness shows
   this with the credential group, without implying there are two accounts.
-- **No environment merge without a final filter.** T3 overlays instance variables onto the server environment. termorch
+- **No environment merge without a final filter.** T3 overlays instance variables onto the server environment. orcharness
   starts from an emptied environment, then applies `engine_env`.
 - **No direct call using the Claude Code token** (T3 reads it outside macOS for usage and reset:
   `claudeResetCredits.ts`).
-- **No own ChatGPT OAuth** or refresh token held by termorch.
+- **No own ChatGPT OAuth** or refresh token held by orcharness.
 - **No vault presented as encrypted if it is not.** OS keychain first.
 - **No variable silently cleared** when its secret source disappears. The instance becomes unavailable.
 - **No confusing configuration removal with deleting a home in use.**
@@ -192,7 +192,7 @@ authentication.
 
 ## Proposed migration order
 
-1. `providers/` in `termorch-kernel-host`: model, `providers.json`, ids, aliases, import existing accounts, without changing the
+1. `providers/` in `orcharness-kernel-host`: model, `providers.json`, ids, aliases, import existing accounts, without changing the
    screen. Old calls become adapters.
 2. Locks and removal per instance, with the credential group.
 3. Thread and journal: `instance` on the session, `task.created.instance`, `fromInstance` and `toInstance`, read via
@@ -201,16 +201,16 @@ authentication.
 5. Vault and `api-key` method, with masking and taint, first for Anthropic and OpenAI.
 6. Console: cards per instance, add assistant, `ModelPicker` rail.
 
-Each step is checked with: reading old journals, repeated or interrupted import, older `termorch-kernel-server`, accounts with
+Each step is checked with: reading old journals, repeated or interrupted import, older `orcharness-kernel-server`, accounts with
 the same name, removal during sign-in or a turn, secret rotation and absence of leaks in events.
 
 ## Migration log
 
-**Step 1, completed on 08/11/2026.** `providers/` module in `termorch-kernel-host`:
+**Step 1, completed on 08/11/2026.** `providers/` module in `orcharness-kernel-host`:
 - `model.rs`: `InstanceId`, `Home` (`managed` relative to data, refused if outside it, or `borrowed`), `AuthMethod`,
   `EnvVar` (a value or secret reference, never both), `Instance`, `Availability`, `InstanceView`.
 - `store.rs`: `providers.json`, version 1. It is written in full through a private temporary file (0600), then
-  replaced by rename. An entry termorch cannot read is kept unchanged. An unreadable file is an error, never replaced,
+  replaced by rename. An entry orcharness cannot read is kept unchanged. An unreadable file is an error, never replaced,
   and a file with a newer version is never rewritten. A removed id goes in `removed`.
 - `mod.rs`: implicit instances for each driver (`<driver>-cli` borrowed if `InstanceSpec.borrowed_login`, then
   `<driver>` in `InstanceSpec.home`). Account folder import (`AccountBook.folders`, `AccountBook.home`) is repeated on
@@ -223,13 +223,13 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
 - `InstanceSpec` on each `ENGINES` entry: Claude (`claude-home`, borrowed CLI), Codex (`codex-home`, borrowed CLI) and
   every ACP agent (`acp/<id>`, `agent-providers`).
 - Read: `harness_provider_instances` (RPC), and `loadProviderInstances(host)` in the console, which returns
-  `null` for an older `termorch-kernel-server`. The command is not in `STARTS_WORK`: it is a read, and the import write is only
+  `null` for an older `orcharness-kernel-server`. The command is not in `STARTS_WORK`: it is a read, and the import write is only
   a side effect. No screen changes.
 - Tests: `providers::tests` (11), one branch in `rpc::tests`, `tests/provider-instances.test.ts`.
 
 **Step 5, foundations, completed on 08/11/2026.**
-- Machine vault: `providers/vault.rs` in `termorch-kernel-host`.
-  - On macOS, it is the session keychain: a generic password for service `termorch`, with account equal to the reference
+- Machine vault: `providers/vault.rs` in `orcharness-kernel-host`.
+  - On macOS, it is the session keychain: a generic password for service `orcharness`, with account equal to the reference
     plus a fingerprint of the data directory. It uses the Security framework (`security-framework`, already in the
     tree through rustls), never `security add-generic-password -w`, which would put the value in arguments.
   - Elsewhere, and in tests: one file per secret in `<data>/secrets/` (0700/0600), written completely then renamed,
@@ -242,7 +242,7 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
   - A key written in `providers.json`, or carried by a subscription instance, is refused.
   - A missing key makes the instance unavailable ("key missing from the machine's vault"), with no fallback to an inherited variable. Availability never reads the value.
 - `resolve_env` reads the vault at launch. `mask_for_task` passes values to `Harness::add_known_secrets` in
-  `termorch-kernel-core`:
+  `orcharness-kernel-core`:
   - they are masked in all forms, like values from a `.env`;
   - they are kept separate from file values, so rereading the folder does not drop them;
   - values shorter than 8 characters are refused;
@@ -253,14 +253,14 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
   (`session.rs`: `resolve_env`, then `mask_for_task` at each opening and restart, then `secret_env`) is connected.
 - Still to do: Codex (same field, and Codex does not yet remove inherited `OPENAI_*`; its app-server may request
   `account/login/start {type:"apiKey"}`, to be checked on the pinned version).
-- Not verified: the keychain from the signed app, from `termorch-kerneld` or after recompilation. A recompiled unsigned binary
+- Not verified: the keychain from the signed app, from `orcharness-kerneld` or after recompilation. A recompiled unsigned binary
   will likely ask for macOS access.
 
 **Step 3, completed on 08/11/2026: the session and journal carry the instance.**
 - `task.created` writes `instance` next to `account`. `task.engine_changed` writes `fromInstance` and `toInstance`
   next to `fromAccount` and `toAccount`, which remain written so an older app can read new journals.
-- `termorch-kernel-core` keeps the instance id as an opaque string supplied by the host (`Identity`, `create_task_as`,
-  `create_task_in_folder_as`, `WorkerSource::instance`). It knows no engine and does not depend on `termorch-kernel-host`,
+- `orcharness-kernel-core` keeps the instance id as an opaque string supplied by the host (`Identity`, `create_task_as`,
+  `create_task_in_folder_as`, `WorkerSource::instance`). It knows no engine and does not depend on `orcharness-kernel-host`,
   which calculates the instance through `providers::instance_of`.
 - A journal without an instance, or a change written by an older app, is read through this alias (`journaled_alias`,
   passed to `record_engine_change`). Resuming an old journal where it ran writes nothing, and a change records both sides.
@@ -270,7 +270,7 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
   never the same-named account from the other engine.
 - Still account-based until step 6: console (local sessions, importing machine sessions, `ModelPicker`,
   `harness_start`/`harness_resume`, which do not yet take an instance), transcript projection for an engine change,
-  and CLI `termorch`, which does not write an instance.
+  and CLI `orcharness`, which does not write an instance.
 - An instance not coming from an account (`codex-cli`, or an instance created by the assistant) will require preferring
   the journaled instance (`task_instance`) over calculating `instance_of` when resuming.
 
@@ -281,7 +281,7 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
 - A borrowed login (`cli`) is refused by the host for sign-in, sign-out and removal, for every engine and before any
   lock. Previously, only the console hid these actions.
 - A shared credential group (`credentialBinding`) will be part of the lock key.
-- Codex has multiple accounts (`termorch-kernel-engine-codex/src/accounts.rs`):
+- Codex has multiple accounts (`orcharness-kernel-engine-codex/src/accounts.rs`):
   - `default` remains `codex-home`, with its unchanged fallback to the CLI login;
   - others live in `codex-accounts/<id>/` (`account.json` without a secret) and never borrow this login;
   - `cli` borrows it in `codex-cli`, a home without its own login, and is refused if `~/.codex/auth.json` has no
@@ -296,10 +296,10 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
 - Remaining for step 6:
   - one account per session: switching from Claude "Travail" (Work) → Codex → Claude returns to the default account;
   - duplicate display of `default` and `cli` when `codex-home` is not signed in;
-  - fallback with an older `termorch-kernel-server`, which responds "Codex n’a qu’un compte" (Codex has only one account);
+  - fallback with an older `orcharness-kernel-server`, which responds "Codex n’a qu’un compte" (Codex has only one account);
   - console `SEED`, which still says Codex has no accounts.
 - Not verified: an actual sign-in to a second Codex account, and separate keychain entries per `CODEX_HOME`.
-- Codex no longer receives any `OPENAI*` or `CODEX_*` inherited from termorch's environment, for either the engine or
+- Codex no longer receives any `OPENAI*` or `CODEX_*` inherited from orcharness's environment, for either the engine or
   CLI login renewal. Sole exception: `CODEX_CA_CERTIFICATE`, which only configures TLS trust.
 - Identity variables read by binary 0.149.1 (`CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, `CODEX_AUTH`) were found with
   `strings`, not in its documentation.
@@ -362,7 +362,7 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
     `duplicateOf`, on `InstanceView` and in `harness_engine_accounts`;
   - a sign-in that lands on an account already present is immediately signed out, never the CLI one, with a message
     naming the other one;
-  - an unavailable instance of termorch's own still holds its account: it can be signed out or removed. (Claude's
+  - an unavailable instance of orcharness's own still holds its account: it can be signed out or removed. (Claude's
     borrowed login is no longer unavailable under `engine.sandbox` on Windows and Linux since 02/12/2026, and
     `InstanceSpec::borrowed_refusal` is removed: `engine-accounts.md`.)
 - A default Codex with no own login, borrowing the CLI one, has no action on its row: it "utilise le login de « Compte
@@ -402,9 +402,9 @@ by the window from `apiEndpoints` in `harness_engines`). Addresses are constants
 key is stored as `OPENROUTER_API_KEY`, masked and tainting like the others. Claude Code uses the gateway according to
 OpenRouter documentation: `ANTHROPIC_BASE_URL=https://openrouter.ai/api`, key in `ANTHROPIC_AUTH_TOKEN`, empty
 `ANTHROPIC_API_KEY`, and aliases `~anthropic/claude-*-latest` in `ANTHROPIC_DEFAULT_*_MODEL` and
-`CLAUDE_CODE_SUBAGENT_MODEL` (value chosen by termorch, not specified in the documentation), without fast mode. Its
+`CLAUDE_CODE_SUBAGENT_MODEL` (value chosen by orcharness, not specified in the documentation), without fast mode. Its
 catalog is Claude Code's, mapped to its aliases. Codex receives provider `openrouter` in the instance folder's
-`config.toml`, rewritten at every start (`base_url` from termorch, `env_key = "OPENROUTER_API_KEY"`,
+`config.toml`, rewritten at every start (`base_url` from orcharness, `env_key = "OPENROUTER_API_KEY"`,
 `wire_api = "responses"`), and the key only in the environment, never in the file or through a shell. Its catalog comes
 from `GET /api/v1/models` read by the host (text `openai/*` models with tools; low/medium/high efforts assumed for
 reasoning models); a failure is an error, never an invented list. An OpenRouter instance card says
@@ -430,7 +430,7 @@ longer offered for addition when an engine with the endpoint id is present. API 
 commands, preferences, resumes and model caches as accounts, through `hasIdentities`, without claiming these engines
 have a subscription account book (`hasAccounts`).
 
-Execution uses `POST https://openrouter.ai/api/v1/chat/completions` directly, in `termorch-kernel-host`:
+Execution uses `POST https://openrouter.ai/api/v1/chat/completions` directly, in `orcharness-kernel-host`:
 `Driver::Api` shares no program, installation or maintenance lock with OpenCode. Catalog and text/tools filter belong
 to `model_catalog/openrouter.rs`. Session ids remain `openrouter/<OpenRouter id>`; the request sends the official id
 without this internal prefix. The key stays in the vault, then in the HTTPS Authorization header; no agent config file.
@@ -456,7 +456,7 @@ Sources: [OpenRouter streaming](https://openrouter.ai/docs/api-reference/streami
 
 # Local model catalog (09/11/2026)
 
-`termorch-kernel-host/src/model_catalog/` keeps two embedded public snapshots: `models-dev.json` (community-wide reference,
+`orcharness-kernel-host/src/model_catalog/` keeps two embedded public snapshots: `models-dev.json` (community-wide reference,
 `https://models.dev/api.json?type=all`, MIT license retained alongside it) and `openrouter.json` (official catalog,
 `https://openrouter.ai/api/v1/models`). `snapshot.json` keeps download date, URLs and SHA-256 values; tests check
 fingerprints and schemas. The client app's `bun run models:update` refreshes snapshots for the next build, without a key
@@ -468,8 +468,8 @@ Readers use memory, then a valid file, otherwise the embedded snapshot. There is
 OpenRouter model or starting a turn.
 
 Refresh starts in the background at startup, then checks its schedule every hour: at most one download per source per
-24 h, including failures, with the date persisted across launches. `TERMORCH_KERNEL_MODEL_CATALOG=off` starts no refresh
-(integration test binaries, with `TERMORCH_KERNEL_COMPAT_URL=off`). HTTPS only, no key, 15 s maximum, 32 MiB maximum,
+24 h, including failures, with the date persisted across launches. `ORCHARNESS_KERNEL_MODEL_CATALOG=off` starts no refresh
+(integration test binaries, with `ORCHARNESS_KERNEL_COMPAT_URL=off`). HTTPS only, no key, 15 s maximum, 32 MiB maximum,
 `If-None-Match` when the source provides an ETag. A 304 keeps the data; invalid JSON or network error retains the last
 valid document and records the reason in `error` and logs. Writing uses a synchronized temporary file and atomic
 replacement. Readers do not wait on the network, and two concurrent refreshes in the same host do not duplicate the
@@ -491,7 +491,7 @@ process or trigger a download.
 The native OpenCode driver of 09/11/2026 (`opencode serve` on the user's own profile and providers, its own tools
 behind harness cards, `opencode-native.json`, the `native-opencode/` folder, the `harness_opencode_*` methods and their
 types) is removed. OpenCode runs through its ACP agent ([acp-agents.md](acp-agents.md)) in the app as in the CLI: its
-model is given termorch kernel tools only (`run_code`, and `delegate` when the task delegates), run in the
+model is given orcharness kernel tools only (`run_code`, and `delegate` when the task delegates), run in the
 isolated kernel, and its process runs under the engine sandbox (Linux: a
 network namespace of its own; macOS: the machine's loopback; refused on Windows, where `harness_engines` lists it
 `enabled: false` with its `unavailable` reason). Its login and providers are its own, in `acp/opencode/` of the data
@@ -501,10 +501,10 @@ folder, signed in from its terminal (`terminalLogin` in its descriptor). A facto
 start a new session (`sessions::refuse_native_opencode`): its conversation lived on that driver's server, and its tools
 acted outside the kernel.
 
-Isolation per session (12/11/2026): `TaskView.isolation` (`Isolation` in `termorch-rpc`) is `kernel` (actions only through
+Isolation per session (12/11/2026): `TaskView.isolation` (`Isolation` in `orcharness-rpc`) is `kernel` (actions only through
 `run_code` in the isolated kernel: its sandbox, mode cards, cell journal and taint apply) or `native` (the engine's
 own tools: none of these confine them). `harness_engines` gives the same `isolation` per engine, before a session
-starts. Sole owner: `engines/isolation.rs` in `termorch-kernel-host`, from the registry entry; every engine start
+starts. Sole owner: `engines/isolation.rs` in `orcharness-kernel-host`, from the registry entry; every engine start
 (`Launch::connect`, new, reopened, restarted or worker) checks it against `Engine::uses_native_tools`, refuses a
 mismatch, then journals `engine.<id>.isolation`. An older server sends no `isolation`: a client must not read its
 absence as `kernel`. A kernel session is never offered a native engine for `delegate`, `spawn_task` or `plan_tasks`

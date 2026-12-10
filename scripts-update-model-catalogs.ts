@@ -10,7 +10,7 @@ const sources = [
 ]
 const maxBytes = 32 * 1024 * 1024
 const prepared = await Promise.all(sources.map(async (source) => {
-  const response = await fetch(source.url, { headers: { 'User-Agent': 'termorch' }, signal: AbortSignal.timeout(30_000) })
+  const response = await fetch(source.url, { headers: { 'User-Agent': 'orcharness' }, signal: AbortSignal.timeout(30_000) })
   if (!response.ok) throw new Error(`${source.file}: HTTP ${response.status}`)
   const reader = response.body?.getReader()
   if (!reader) throw new Error(`${source.file}: empty response`)

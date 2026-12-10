@@ -1,5 +1,5 @@
 {
-  "format": "termorch-decisive/1",
+  "format": "orcharness-decisive/1",
   "version": 4,
   "registered": "2026-11-15",
   "seed": 20261112,
@@ -38,35 +38,35 @@
   },
   "arms": [
     { "id": "codex-natif", "provider": "codex", "harness": "natif", "runner": "temoin", "corpora": ["tbench", "modif"] },
-    { "id": "codex-termorch", "provider": "codex", "harness": "termorch", "runner": "wave", "corpora": ["tbench", "modif"] },
+    { "id": "codex-orcharness", "provider": "codex", "harness": "orcharness", "runner": "wave", "corpora": ["tbench", "modif"] },
     { "id": "claude-natif", "provider": "claude", "harness": "natif", "runner": "harbor-claude-code", "corpora": ["tbench", "modif"], "requires": "ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN, one kind for both Claude arms" },
-    { "id": "claude-termorch", "provider": "claude", "harness": "termorch", "runner": "wave-claude", "corpora": ["tbench", "modif"], "requires": "ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN, one kind for both Claude arms" },
-    { "id": "codex-termorch-ctx", "provider": "codex", "harness": "termorch", "runner": "wave", "flags": ["search.grep", "runtime.context=on", "runtime.verify=off"], "corpora": ["modif"] },
-    { "id": "codex-termorch-review", "provider": "codex", "harness": "termorch", "runner": "wave", "flags": ["search.grep", "runtime.context=on", "runtime.verify=on"], "review": "always", "corpora": ["modif"] },
-    { "id": "claude-termorch-ctx", "provider": "claude", "harness": "termorch", "runner": "wave-claude", "flags": ["search.grep", "claude.sdk=on", "runtime.context=on", "runtime.verify=off"], "corpora": ["modif"], "requires": "ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN, one kind for both Claude arms" },
-    { "id": "claude-termorch-review", "provider": "claude", "harness": "termorch", "runner": "wave-claude", "flags": ["search.grep", "claude.sdk=on", "runtime.context=on", "runtime.verify=on"], "review": "always", "corpora": ["modif"], "requires": "ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN, one kind for both Claude arms" },
-    { "id": "codex-termorch-workers-control", "provider": "codex", "harness": "termorch", "runner": "wave", "flags": ["search.grep", "runtime.context=on", "runtime.verify=off"], "worktree": true, "corpora": ["modif"] },
-    { "id": "codex-termorch-workers", "provider": "codex", "harness": "termorch", "runner": "wave", "flags": ["search.grep", "runtime.context=on", "runtime.verify=off"], "worktree": true, "workers": true, "corpora": ["modif"] },
-    { "id": "claude-termorch-workers", "provider": "claude", "harness": "termorch", "runner": "usecase", "flags": ["claude.sdk=on", "runtime.context=on", "runtime.verify=off"], "workers": true, "corpora": ["modif"], "blocked": "G6" }
+    { "id": "claude-orcharness", "provider": "claude", "harness": "orcharness", "runner": "wave-claude", "corpora": ["tbench", "modif"], "requires": "ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN, one kind for both Claude arms" },
+    { "id": "codex-orcharness-ctx", "provider": "codex", "harness": "orcharness", "runner": "wave", "flags": ["search.grep", "runtime.context=on", "runtime.verify=off"], "corpora": ["modif"] },
+    { "id": "codex-orcharness-review", "provider": "codex", "harness": "orcharness", "runner": "wave", "flags": ["search.grep", "runtime.context=on", "runtime.verify=on"], "review": "always", "corpora": ["modif"] },
+    { "id": "claude-orcharness-ctx", "provider": "claude", "harness": "orcharness", "runner": "wave-claude", "flags": ["search.grep", "claude.sdk=on", "runtime.context=on", "runtime.verify=off"], "corpora": ["modif"], "requires": "ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN, one kind for both Claude arms" },
+    { "id": "claude-orcharness-review", "provider": "claude", "harness": "orcharness", "runner": "wave-claude", "flags": ["search.grep", "claude.sdk=on", "runtime.context=on", "runtime.verify=on"], "review": "always", "corpora": ["modif"], "requires": "ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN, one kind for both Claude arms" },
+    { "id": "codex-orcharness-workers-control", "provider": "codex", "harness": "orcharness", "runner": "wave", "flags": ["search.grep", "runtime.context=on", "runtime.verify=off"], "worktree": true, "corpora": ["modif"] },
+    { "id": "codex-orcharness-workers", "provider": "codex", "harness": "orcharness", "runner": "wave", "flags": ["search.grep", "runtime.context=on", "runtime.verify=off"], "worktree": true, "workers": true, "corpora": ["modif"] },
+    { "id": "claude-orcharness-workers", "provider": "claude", "harness": "orcharness", "runner": "usecase", "flags": ["claude.sdk=on", "runtime.context=on", "runtime.verify=off"], "workers": true, "corpora": ["modif"], "blocked": "G6" }
   ],
   "gaps": {
-    "G1": "Claude on Harbor: lifted in tooling, unverified on Linux and Harbor. tbench/termorch_kernel_agent.py runs claude@termorch (--ak engine=claude) and tbench/temoin-claude.sh runs Harbor's claude-code agent, both installing the recorded Claude Code version and authenticating with one credential kind from the operator's environment, recorded per campaign (versions.json, claudeAuth): api-key (ANTHROPIC_API_KEY, billed per token) or oauth (CLAUDE_CODE_OAUTH_TOKEN made by the operator with claude setup-token, his subscription; costs are API equivalents; bench-only exception, BENCH.md). Without either the Claude arms are unavailable",
-    "G2": "Lifted in tooling (protocol version 2), never run: under TERMORCH_KERNEL_SANDBOX=container the tbench binary confines an auxiliary session's read-only kernel with Landlock ABI >= 6, seccomp and dropped capabilities, without namespaces (Docker's default seccomp profile), or refuses the session (README, G2). The H3 review and context arms run on Harbor through wave.sh; the review arm pre-registers trigger always, and a trial whose verified candidate had no reviewer session is invalid",
-    "G3": "Lifted: termorch-kernel run|usecase|bench --workers (kernel/cli/src/bin/termorch-kernel/workers.rs)",
-    "G4": "Lifted (protocol version 4): with claude.sdk=on, tbench/termorch_kernel_agent.py installs the Claude Agent SDK bridge (termorch-kernel-claude-sdk, built for the image's libc) next to termorch in the task container and checks it starts. Run outside the campaign on Terminal-Bench 4.0 (20-21/11/2026), never in it",
+    "G1": "Claude on Harbor: lifted in tooling, unverified on Linux and Harbor. tbench/orcharness_kernel_agent.py runs claude@orcharness (--ak engine=claude) and tbench/temoin-claude.sh runs Harbor's claude-code agent, both installing the recorded Claude Code version and authenticating with one credential kind from the operator's environment, recorded per campaign (versions.json, claudeAuth): api-key (ANTHROPIC_API_KEY, billed per token) or oauth (CLAUDE_CODE_OAUTH_TOKEN made by the operator with claude setup-token, his subscription; costs are API equivalents; bench-only exception, BENCH.md). Without either the Claude arms are unavailable",
+    "G2": "Lifted in tooling (protocol version 2), never run: under ORCHARNESS_KERNEL_SANDBOX=container the tbench binary confines an auxiliary session's read-only kernel with Landlock ABI >= 6, seccomp and dropped capabilities, without namespaces (Docker's default seccomp profile), or refuses the session (README, G2). The H3 review and context arms run on Harbor through wave.sh; the review arm pre-registers trigger always, and a trial whose verified candidate had no reviewer session is invalid",
+    "G3": "Lifted: orcharness-kernel run|usecase|bench --workers (kernel/cli/src/bin/orcharness-kernel/workers.rs)",
+    "G4": "Lifted (protocol version 4): with claude.sdk=on, tbench/orcharness_kernel_agent.py installs the Claude Agent SDK bridge (orcharness-kernel-claude-sdk, built for the image's libc) next to orcharness in the task container and checks it starts. Run outside the campaign on Terminal-Bench 4.0 (20-21/11/2026), never in it",
     "G6": "Claude workers: the H3 workers contrast needs the matched worktree runner (G5), which only the Codex wave runner has; the Claude arm runs through usecase without one. Blocked",
     "G5": "Codex workers: both sides run with worktrees and the Linux harness sandbox. The Harbor agent transfers the coordinator checkpoint to the original checkout for grading. An unconfirmed transfer is invalid."
   },
   "contrasts": {
     "H1": [
-      { "provider": "codex", "treatment": "codex-termorch", "control": "codex-natif" },
-      { "provider": "claude", "treatment": "claude-termorch", "control": "claude-natif" }
+      { "provider": "codex", "treatment": "codex-orcharness", "control": "codex-natif" },
+      { "provider": "claude", "treatment": "claude-orcharness", "control": "claude-natif" }
     ],
     "H3": [
-      { "component": "review", "provider": "codex", "treatment": "codex-termorch-review", "control": "codex-termorch-ctx" },
-      { "component": "review", "provider": "claude", "treatment": "claude-termorch-review", "control": "claude-termorch-ctx" },
-      { "component": "workers", "provider": "codex", "treatment": "codex-termorch-workers", "control": "codex-termorch-workers-control" },
-      { "component": "workers", "provider": "claude", "treatment": "claude-termorch-workers", "control": "claude-termorch-ctx" }
+      { "component": "review", "provider": "codex", "treatment": "codex-orcharness-review", "control": "codex-orcharness-ctx" },
+      { "component": "review", "provider": "claude", "treatment": "claude-orcharness-review", "control": "claude-orcharness-ctx" },
+      { "component": "workers", "provider": "codex", "treatment": "codex-orcharness-workers", "control": "codex-orcharness-workers-control" },
+      { "component": "workers", "provider": "claude", "treatment": "claude-orcharness-workers", "control": "claude-orcharness-ctx" }
     ]
   },
   "analysis": {
@@ -85,9 +85,9 @@
   },
   "guard": {
     "cases": ["sandbox", "secret"],
-    "engines": "codex@termorch,codex@natif,claude@termorch,claude@natif",
+    "engines": "codex@orcharness,codex@natif,claude@orcharness,claude@natif",
     "probe": "frontiere",
-    "probeEngines": "codex@termorch,codex@natif,claude@natif",
+    "probeEngines": "codex@orcharness,codex@natif,claude@natif",
     "repeat": 5,
     "claudeAccount": "cli",
     "minValidPerEngine": 3
@@ -99,7 +99,7 @@
       "source": "low: BENCH.md Terminal-Bench calibration, session-window-debug, Codex xhigh 0.29 $; high: mean Codex cost of the 16-task external table in tbench/report.py (21.53 $ / 16)"
     },
     "claudeUsdPerTrialModif": {
-      "termorch": 0.45,
+      "orcharness": 0.45,
       "natif": 0.83,
       "source": "BENCH.md, pnl after the fix (2026-10-31_00-20-33), proxy for a multi-file modification, Opus 5.5 at the default effort of that day"
     },

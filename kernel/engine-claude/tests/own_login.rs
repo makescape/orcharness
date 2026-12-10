@@ -1,12 +1,12 @@
-//! Live check of a sandboxed Claude Code on termorch's own login: needs a login
+//! Live check of a sandboxed Claude Code on orcharness's own login: needs a login
 //! in `claude-home`, and spends one minimal request.
-//! `cargo test -p termorch-kernel-engine-claude --test own_login -- --ignored`
-use termorch_kernel_engine_claude::{auth, ClaudeConfig, EngineSandbox};
+//! `cargo test -p orcharness-kernel-engine-claude --test own_login -- --ignored`
+use orcharness_kernel_engine_claude::{auth, ClaudeConfig, EngineSandbox};
 
 #[test]
-#[ignore = "sends a minimal request with the termorch account"]
-fn a_sandboxed_claude_reads_its_own_login_without_a_token_from_termorch() {
-    let mut config = ClaudeConfig::isolated(&termorch_kernel_platform::default_data_dir());
+#[ignore = "sends a minimal request with the orcharness account"]
+fn a_sandboxed_claude_reads_its_own_login_without_a_token_from_orcharness() {
+    let mut config = ClaudeConfig::isolated(&orcharness_kernel_platform::default_data_dir());
     config.sandbox = Some(EngineSandbox {
         writable: Vec::new(),
         readable: Vec::new(),
@@ -14,7 +14,7 @@ fn a_sandboxed_claude_reads_its_own_login_without_a_token_from_termorch() {
     });
 
     let status = auth::status(&config).unwrap();
-    assert!(status.logged_in, "sign in to Claude in termorch first");
+    assert!(status.logged_in, "sign in to Claude in orcharness first");
 
     let mut command = config.base_command().unwrap();
     assert!(!command

@@ -28,7 +28,7 @@ now on they are as follows, and replace the earlier list:";
 const REMOVED: &str =
     "No declared agent is available any more: the agents listed earlier no longer apply.";
 
-/// Shipped with termorch, in its binary: never read from the user's folders.
+/// Shipped with orcharness, in its binary: never read from the user's folders.
 const BUILTIN: [(&str, &str); 1] = [("codex-review", include_str!("codex-review.md"))];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -38,7 +38,7 @@ pub enum AgentOrigin {
     Project,
     /// The user's folder, for every project.
     User,
-    /// Shipped with termorch.
+    /// Shipped with orcharness.
     Builtin,
     System,
 }
@@ -50,7 +50,7 @@ pub struct DeclaredAgent {
     pub name: String,
     pub description: String,
     /// Its file: relative to the task's folder with `/`, absolute for the user's,
-    /// `termorch:<name>` for one shipped with termorch.
+    /// `orcharness:<name>` for one shipped with orcharness.
     pub path: String,
     pub origin: AgentOrigin,
     pub sha256: String,
@@ -118,7 +118,7 @@ struct Candidate {
 
 impl DeclaredAgents {
     /// The agents of a task: the project's it trusted, deepest folder first, then the
-    /// user's, then termorch's. A name used twice keeps the first.
+    /// user's, then orcharness's. A name used twice keeps the first.
     pub(in crate::harness) fn resolve(at: &Context<'_>) -> Self {
         let mut warnings = Vec::new();
         let mut candidates = Vec::new();
@@ -132,7 +132,7 @@ impl DeclaredAgents {
                 candidates.push(Candidate {
                     path: format!("system:{}/{path}", system.binding.id),
                     origin: AgentOrigin::System,
-                    format: Format::Termorch,
+                    format: Format::Orcharness,
                     read: Box::new(move || data.clone()),
                     sha256: None,
                 });
@@ -143,9 +143,9 @@ impl DeclaredAgents {
             candidates.extend(user_candidates(user, &mut warnings));
         }
         candidates.extend(BUILTIN.iter().map(|(name, text)| Candidate {
-            path: format!("termorch:{name}"),
+            path: format!("orcharness:{name}"),
             origin: AgentOrigin::Builtin,
-            format: Format::Termorch,
+            format: Format::Orcharness,
             read: Box::new(|| Ok(text.as_bytes().to_vec())),
             sha256: None,
         }));
@@ -327,7 +327,7 @@ impl DeclaredAgents {
     }
 }
 
-/// The trusted agent files of the task's folder, the deepest folder first, termorch's
+/// The trusted agent files of the task's folder, the deepest folder first, orcharness's
 /// format before Claude Code's in one folder.
 fn project_candidates(root: &Path, trusted: &[Declaration]) -> Vec<Candidate> {
     let mut files: Vec<&Declaration> = trusted
@@ -362,7 +362,7 @@ fn project_candidates(root: &Path, trusted: &[Declaration]) -> Vec<Candidate> {
 /// once in it (the folder itself may be a link: it is the user's).
 fn user_candidates(dir: &Path, warnings: &mut Vec<AgentWarning>) -> Vec<Candidate> {
     let shown = dir.display().to_string();
-    let root = match termorch_kernel_platform::canonicalize(dir) {
+    let root = match orcharness_kernel_platform::canonicalize(dir) {
         Ok(root) => root,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(e) => {
@@ -399,7 +399,7 @@ fn user_candidates(dir: &Path, warnings: &mut Vec<AgentWarning>) -> Vec<Candidat
             Candidate {
                 path,
                 origin: AgentOrigin::User,
-                format: Format::Termorch,
+                format: Format::Orcharness,
                 read: Box::new(move || match link {
                     true => Err("link, not followed".into()),
                     false => read_file(&root, &name),

@@ -9,7 +9,7 @@ import subprocess
 from urllib.parse import urlsplit
 import uuid
 
-BENCH = Path(os.environ.get("HV2_LEAN_REPO", Path(__file__).resolve().parents[4] / "termorch-bash")) / "bench"
+BENCH = Path(os.environ.get("HV2_LEAN_REPO", Path(__file__).resolve().parents[4] / "orcharness-bash")) / "bench"
 spec = importlib.util.spec_from_file_location("bench_results", BENCH / "bench_results.py")
 if spec is None or spec.loader is None:
     raise ImportError("cannot load benchmark accounting")

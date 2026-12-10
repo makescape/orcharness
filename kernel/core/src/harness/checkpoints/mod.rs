@@ -12,7 +12,7 @@ pub use fork::Forked;
 pub use restore::{CheckpointRestored, TurnEdit};
 
 use super::HarnessError;
-use termorch_kernel_store::journal::Event;
+use orcharness_kernel_store::journal::Event;
 
 /// A checkpoint of a task the journal knows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,7 +46,7 @@ impl Known {
     /// The journal of the task up to this checkpoint, the end of its turn included.
     fn journal_until(&self, events: &[Event]) -> Vec<Event> {
         let turn = self.turn.filter(|n| *n > 0);
-        let edits = termorch_kernel_store::turn_edits::TurnEdits::read(events);
+        let edits = orcharness_kernel_store::turn_edits::TurnEdits::read(events);
         events
             .iter()
             .filter(|e| edits.keeps(e))

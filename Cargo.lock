@@ -1310,6 +1310,309 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "orcharness-bash"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "orcharness-kernel"
+version = "0.4.0"
+dependencies = [
+ "libc",
+ "orcharness-kernel-api",
+ "orcharness-kernel-bench",
+ "orcharness-kernel-core",
+ "orcharness-kernel-engine-acp",
+ "orcharness-kernel-engine-claude",
+ "orcharness-kernel-engine-codex",
+ "orcharness-kernel-frames",
+ "orcharness-kernel-git",
+ "orcharness-kernel-host",
+ "orcharness-kernel-mcp",
+ "orcharness-kernel-platform",
+ "orcharness-kernel-python",
+ "orcharness-kernel-sandbox",
+ "orcharness-kernel-search",
+ "orcharness-kernel-store",
+ "rcgen",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "orcharness-kernel-api"
+version = "0.4.0"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "orcharness-kernel-core",
+ "orcharness-kernel-platform",
+ "orcharness-kernel-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "orcharness-kernel-bench"
+version = "0.4.0"
+dependencies = [
+ "globset",
+ "libc",
+ "orcharness-kernel-core",
+ "orcharness-kernel-engine-codex",
+ "orcharness-kernel-frames",
+ "orcharness-kernel-git",
+ "orcharness-kernel-mcp",
+ "orcharness-kernel-platform",
+ "orcharness-kernel-python",
+ "orcharness-kernel-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "orcharness-kernel-core"
+version = "0.4.0"
+dependencies = [
+ "aho-corasick",
+ "core-foundation-sys",
+ "icu_casemap",
+ "icu_normalizer",
+ "ignore",
+ "libc",
+ "orcharness-kernel-frames",
+ "orcharness-kernel-git",
+ "orcharness-kernel-mcp",
+ "orcharness-kernel-platform",
+ "orcharness-kernel-python",
+ "orcharness-kernel-sandbox",
+ "orcharness-kernel-search",
+ "orcharness-kernel-store",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "url",
+]
+
+[[package]]
+name = "orcharness-kernel-engine-acp"
+version = "0.4.0"
+dependencies = [
+ "libc",
+ "orcharness-kernel-core",
+ "orcharness-kernel-platform",
+ "orcharness-kernel-python",
+ "orcharness-kernel-sandbox",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "orcharness-kernel-engine-claude"
+version = "0.4.0"
+dependencies = [
+ "libc",
+ "orcharness-kernel-core",
+ "orcharness-kernel-platform",
+ "orcharness-kernel-python",
+ "orcharness-kernel-sandbox",
+ "orcharness-kernel-store",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "orcharness-kernel-engine-codex"
+version = "0.4.0"
+dependencies = [
+ "orcharness-kernel-core",
+ "orcharness-kernel-platform",
+ "orcharness-kernel-python",
+ "orcharness-kernel-sandbox",
+ "orcharness-kernel-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "orcharness-kernel-frames"
+version = "0.4.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "orcharness-kernel-git"
+version = "0.4.0"
+dependencies = [
+ "libc",
+ "orcharness-kernel-platform",
+ "orcharness-kernel-sandbox",
+ "serde",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "orcharness-kernel-host"
+version = "0.4.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "flate2",
+ "getrandom 0.3.4",
+ "html5ever",
+ "ignore",
+ "libc",
+ "orcharness-kernel-api",
+ "orcharness-kernel-core",
+ "orcharness-kernel-engine-acp",
+ "orcharness-kernel-engine-claude",
+ "orcharness-kernel-engine-codex",
+ "orcharness-kernel-git",
+ "orcharness-kernel-platform",
+ "orcharness-kernel-python",
+ "orcharness-kernel-sandbox",
+ "orcharness-kernel-store",
+ "orcharness-rpc",
+ "reqwest",
+ "rusqlite",
+ "security-framework",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "tokio",
+ "zip",
+]
+
+[[package]]
+name = "orcharness-kernel-mcp"
+version = "0.4.0"
+dependencies = [
+ "base64",
+ "libc",
+ "rcgen",
+ "regex",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "sha2",
+ "url",
+]
+
+[[package]]
+name = "orcharness-kernel-platform"
+version = "0.4.0"
+dependencies = [
+ "dunce",
+ "libc",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "orcharness-kernel-python"
+version = "0.4.0"
+dependencies = [
+ "libc",
+ "orcharness-kernel-frames",
+ "orcharness-kernel-platform",
+ "orcharness-kernel-sandbox",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "orcharness-kernel-sandbox"
+version = "0.4.0"
+dependencies = [
+ "landlock",
+ "libc",
+ "orcharness-kernel-platform",
+ "seccompiler",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "orcharness-kernel-search"
+version = "0.4.0"
+dependencies = [
+ "globset",
+ "libc",
+ "memmap2",
+ "notify",
+ "orcharness-kernel-git",
+ "orcharness-kernel-platform",
+ "rayon",
+ "regex",
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "orcharness-kernel-store"
+version = "0.4.0"
+dependencies = [
+ "orcharness-kernel-platform",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "orcharness-rpc"
+version = "0.4.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "ts-rs",
+]
+
+[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2121,309 +2424,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06794f8f6c5c898b3275aebefa6b8a1cb24cd2c6c79397ab15774837a0bc5755"
 dependencies = [
  "winapi-util",
-]
-
-[[package]]
-name = "termorch-bash"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "ureq",
-]
-
-[[package]]
-name = "termorch-kernel"
-version = "0.3.0"
-dependencies = [
- "libc",
- "rcgen",
- "rusqlite",
- "rustls",
- "serde",
- "serde_json",
- "tempfile",
- "termorch-kernel-api",
- "termorch-kernel-bench",
- "termorch-kernel-core",
- "termorch-kernel-engine-acp",
- "termorch-kernel-engine-claude",
- "termorch-kernel-engine-codex",
- "termorch-kernel-frames",
- "termorch-kernel-git",
- "termorch-kernel-host",
- "termorch-kernel-mcp",
- "termorch-kernel-platform",
- "termorch-kernel-python",
- "termorch-kernel-sandbox",
- "termorch-kernel-search",
- "termorch-kernel-store",
- "thiserror",
-]
-
-[[package]]
-name = "termorch-kernel-api"
-version = "0.3.0"
-dependencies = [
- "http-body-util",
- "hyper",
- "hyper-util",
- "libc",
- "serde",
- "serde_json",
- "tempfile",
- "termorch-kernel-core",
- "termorch-kernel-platform",
- "termorch-kernel-store",
- "thiserror",
- "tokio",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "termorch-kernel-bench"
-version = "0.3.0"
-dependencies = [
- "globset",
- "libc",
- "serde",
- "serde_json",
- "tempfile",
- "termorch-kernel-core",
- "termorch-kernel-engine-codex",
- "termorch-kernel-frames",
- "termorch-kernel-git",
- "termorch-kernel-mcp",
- "termorch-kernel-platform",
- "termorch-kernel-python",
- "termorch-kernel-store",
- "thiserror",
-]
-
-[[package]]
-name = "termorch-kernel-core"
-version = "0.3.0"
-dependencies = [
- "aho-corasick",
- "core-foundation-sys",
- "icu_casemap",
- "icu_normalizer",
- "ignore",
- "libc",
- "rcgen",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "termorch-kernel-frames",
- "termorch-kernel-git",
- "termorch-kernel-mcp",
- "termorch-kernel-platform",
- "termorch-kernel-python",
- "termorch-kernel-sandbox",
- "termorch-kernel-search",
- "termorch-kernel-store",
- "thiserror",
- "toml",
- "url",
-]
-
-[[package]]
-name = "termorch-kernel-engine-acp"
-version = "0.3.0"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
- "tempfile",
- "termorch-kernel-core",
- "termorch-kernel-platform",
- "termorch-kernel-python",
- "termorch-kernel-sandbox",
- "thiserror",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "termorch-kernel-engine-claude"
-version = "0.3.0"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "termorch-kernel-core",
- "termorch-kernel-platform",
- "termorch-kernel-python",
- "termorch-kernel-sandbox",
- "termorch-kernel-store",
- "thiserror",
-]
-
-[[package]]
-name = "termorch-kernel-engine-codex"
-version = "0.3.0"
-dependencies = [
- "serde",
- "serde_json",
- "tempfile",
- "termorch-kernel-core",
- "termorch-kernel-platform",
- "termorch-kernel-python",
- "termorch-kernel-sandbox",
- "termorch-kernel-store",
- "thiserror",
-]
-
-[[package]]
-name = "termorch-kernel-frames"
-version = "0.3.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "termorch-kernel-git"
-version = "0.3.0"
-dependencies = [
- "libc",
- "serde",
- "tempfile",
- "termorch-kernel-platform",
- "termorch-kernel-sandbox",
- "thiserror",
-]
-
-[[package]]
-name = "termorch-kernel-host"
-version = "0.3.0"
-dependencies = [
- "base64",
- "chrono",
- "flate2",
- "getrandom 0.3.4",
- "html5ever",
- "ignore",
- "libc",
- "reqwest",
- "rusqlite",
- "security-framework",
- "serde",
- "serde_json",
- "sha2",
- "tar",
- "tempfile",
- "termorch-kernel-api",
- "termorch-kernel-core",
- "termorch-kernel-engine-acp",
- "termorch-kernel-engine-claude",
- "termorch-kernel-engine-codex",
- "termorch-kernel-git",
- "termorch-kernel-platform",
- "termorch-kernel-python",
- "termorch-kernel-sandbox",
- "termorch-kernel-store",
- "termorch-rpc",
- "tokio",
- "zip",
-]
-
-[[package]]
-name = "termorch-kernel-mcp"
-version = "0.3.0"
-dependencies = [
- "base64",
- "libc",
- "rcgen",
- "regex",
- "rustls",
- "rustls-platform-verifier",
- "serde",
- "serde_json",
- "sha2",
- "url",
-]
-
-[[package]]
-name = "termorch-kernel-platform"
-version = "0.3.0"
-dependencies = [
- "dunce",
- "libc",
- "tempfile",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "termorch-kernel-python"
-version = "0.3.0"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "termorch-kernel-frames",
- "termorch-kernel-platform",
- "termorch-kernel-sandbox",
- "thiserror",
-]
-
-[[package]]
-name = "termorch-kernel-sandbox"
-version = "0.3.0"
-dependencies = [
- "landlock",
- "libc",
- "seccompiler",
- "serde_json",
- "tempfile",
- "termorch-kernel-platform",
- "thiserror",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "termorch-kernel-search"
-version = "0.3.0"
-dependencies = [
- "globset",
- "libc",
- "memmap2",
- "notify",
- "rayon",
- "regex",
- "regex-syntax",
- "serde",
- "serde_json",
- "tempfile",
- "termorch-kernel-git",
- "termorch-kernel-platform",
- "thiserror",
-]
-
-[[package]]
-name = "termorch-kernel-store"
-version = "0.3.0"
-dependencies = [
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "termorch-kernel-platform",
- "thiserror",
-]
-
-[[package]]
-name = "termorch-rpc"
-version = "0.3.0"
-dependencies = [
- "serde",
- "serde_json",
- "ts-rs",
 ]
 
 [[package]]

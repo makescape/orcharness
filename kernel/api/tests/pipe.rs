@@ -1,7 +1,7 @@
 //! The API over its Windows transport: a named pipe for the current user.
 #![cfg(windows)]
-use termorch_kernel_api::{bind, get, ApiError};
-use termorch_kernel_store::journal::Journal;
+use orcharness_kernel_api::{bind, get, ApiError};
+use orcharness_kernel_store::journal::Journal;
 
 #[tokio::test]
 async fn the_pipe_answers_and_a_second_server_is_refused() {
@@ -11,7 +11,7 @@ async fn the_pipe_answers_and_a_second_server_is_refused() {
     let path = server.path().to_path_buf();
     assert!(path
         .to_string_lossy()
-        .starts_with(r"\\.\pipe\termorch-kernel-api-"));
+        .starts_with(r"\\.\pipe\orcharness-kernel-api-"));
     assert!(matches!(
         bind(dir.path(), None),
         Err(ApiError::AlreadyRunning(_))

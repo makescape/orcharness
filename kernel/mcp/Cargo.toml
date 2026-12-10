@@ -1,5 +1,5 @@
 [package]
-name = "termorch-kernel-mcp"
+name = "orcharness-kernel-mcp"
 description = "Host-side MCP client (SSE and streamable HTTP over http or https, and stdio launched by the harness with task isolation): a task's MCP servers, called by tools.<server>.<tool> from the kernel."
 version.workspace = true
 edition.workspace = true

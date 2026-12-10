@@ -1,5 +1,5 @@
 //! Back to a checkpoint of a task, or a new task from one, for the window (DEV-ESC-81).
-//! The rule is `termorch-kernel-core`'s (`harness/checkpoints/`); here, the task is held for the
+//! The rule is `orcharness-kernel-core`'s (`harness/checkpoints/`); here, the task is held for the
 //! time of the operation, like a deletion, and never touched while a turn runs.
 //!
 //! An open task is restored by the thread that owns it, between two turns; a closed one,
@@ -11,7 +11,7 @@ use crate::api::ForkView;
 use crate::hub::TaskState;
 use crate::sessions::Hold;
 use crate::HarnessHost;
-use termorch_kernel_core::harness::{CheckpointRestored, Forked, TurnEdit};
+use orcharness_kernel_core::harness::{CheckpointRestored, Forked, TurnEdit};
 
 const RUNNING: &str = "the agent is still working: wait for the end of the turn";
 
@@ -101,7 +101,7 @@ impl HarnessHost {
             }
         })?;
         // The sandbox first, as for a new task: no worktree without it.
-        termorch_kernel_sandbox::require().map_err(|e| e.to_string())?;
+        orcharness_kernel_sandbox::require().map_err(|e| e.to_string())?;
         if self.sessions()?.contains_key(fork_id) {
             return Err(format!("task {fork_id} already exists"));
         }
@@ -137,12 +137,12 @@ mod tests {
     use super::*;
     use crate::attachments::Turn;
     use crate::engines;
+    use orcharness_kernel_core::permissions::{Answer, Decision, Scope};
     use serde_json::Value;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
-    use termorch_kernel_core::permissions::{Answer, Decision, Scope};
 
     fn repository(dir: &Path) -> PathBuf {
         let repo = dir.join("repo");
@@ -235,12 +235,12 @@ mod tests {
 
     #[test]
     fn undo_redo_restore_files_transcripts_and_the_engine_recap() {
+        use orcharness_kernel_core::engine::{EngineStep, ScriptedEngine};
+        use orcharness_kernel_core::permissions::PermissionMode;
+        use orcharness_kernel_store::transcript;
         use serde_json::json;
-        use termorch_kernel_core::engine::{EngineStep, ScriptedEngine};
-        use termorch_kernel_core::permissions::PermissionMode;
-        use termorch_kernel_store::transcript;
 
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -261,41 +261,43 @@ mod tests {
             .unwrap();
         let file = task.worktree.path.join("tracked-by-turn.txt");
         std::fs::write(&file, "before first").unwrap();
-        let run = |task: &mut termorch_kernel_core::Task, prompt: &str, content, attached: bool| {
-            let code = format!(
-                "from pathlib import Path\nPath('tracked-by-turn.txt').write_text({content:?})"
-            );
-            let mut engine = ScriptedEngine::new(vec![
-                EngineStep::UseTool {
-                    id: "write".into(),
-                    name: "run_code".into(),
-                    input: json!({"code":code}),
-                },
-                EngineStep::Say {
-                    text: format!("Answer to {prompt}"),
-                },
-                EngineStep::Done,
-            ]);
-            let attachments = if attached {
-                crate::attachments::decode(vec![crate::attachments::AttachmentInput {
-                    name: "note.txt".into(),
-                    content: "data:text/plain;base64,aGk=".into(),
-                }])
-                .unwrap()
-            } else {
-                Vec::new()
+        let run =
+            |task: &mut orcharness_kernel_core::Task, prompt: &str, content, attached: bool| {
+                let code = format!(
+                    "from pathlib import Path\nPath('tracked-by-turn.txt').write_text({content:?})"
+                );
+                let mut engine = ScriptedEngine::new(vec![
+                    EngineStep::UseTool {
+                        id: "write".into(),
+                        name: "run_code".into(),
+                        input: json!({"code":code}),
+                    },
+                    EngineStep::Say {
+                        text: format!("Answer to {prompt}"),
+                    },
+                    EngineStep::Done,
+                ]);
+                let attachments = if attached {
+                    crate::attachments::decode(vec![crate::attachments::AttachmentInput {
+                        name: "note.txt".into(),
+                        content: "data:text/plain;base64,aGk=".into(),
+                    }])
+                    .unwrap()
+                } else {
+                    Vec::new()
+                };
+                let turn = Turn {
+                    consigne: prompt.into(),
+                    attachments,
+                    ..Turn::mail()
+                };
+                crate::session::run_with_images(harness, task, &mut engine, turn, None, false)
+                    .unwrap();
             };
-            let turn = Turn {
-                consigne: prompt.into(),
-                attachments,
-                ..Turn::mail()
-            };
-            crate::session::run_with_images(harness, task, &mut engine, turn, None, false).unwrap();
-        };
         run(&mut task, "first message", "first turn", false);
         std::fs::write(&file, "between turns").unwrap();
         run(&mut task, "second message", "second turn", true);
-        let attachment_dir = task.worktree.path.join(".termorch-attachments");
+        let attachment_dir = task.worktree.path.join(".orcharness-attachments");
         assert!(attachment_dir.exists());
         harness.close_task(task).unwrap();
 
@@ -370,11 +372,11 @@ mod tests {
     /// of the fork, then undone by its backup.
     #[test]
     fn a_fork_opens_on_its_recap_and_goes_back_between_turns_only() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
             return;
         }
-        if termorch_kernel_python::find_python().is_none() {
-            termorch_kernel_sandbox::testing::skip(
+        if orcharness_kernel_python::find_python().is_none() {
+            orcharness_kernel_sandbox::testing::skip(
                 "the scripted agent is a Python 3 script, not found here",
             );
             return;
@@ -398,7 +400,7 @@ mod tests {
         assert!(fork.worktree && !fork.checkpoint.is_empty());
         assert_eq!(
             PathBuf::from(&fork.repo),
-            termorch_kernel_platform::canonicalize(&repo).unwrap()
+            orcharness_kernel_platform::canonicalize(&repo).unwrap()
         );
         let worktree = data.join("worktrees").join("desk-fork-1");
         assert_eq!(

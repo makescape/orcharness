@@ -1,7 +1,7 @@
 //! Query strings: strict form decoding, bounded numbers, time windows.
 use crate::reply::Fault;
+use orcharness_kernel_core::analysis;
 use std::time::{SystemTime, UNIX_EPOCH};
-use termorch_kernel_core::analysis;
 
 fn now_ms() -> i64 {
     SystemTime::now()

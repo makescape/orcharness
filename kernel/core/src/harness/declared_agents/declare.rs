@@ -1,5 +1,5 @@
 //! The agents a project declares, for its trust (DEV-ESC-62): each `*.md` file of
-//! `.termorch/agents` and `.claude/agents`, read without following a link and digested
+//! `.orcharness/agents` and `.claude/agents`, read without following a link and digested
 //! whole. [`crate::harness::Declarations::read_down`] reads them in each folder from the
 //! root down to the session's, as the skills.
 use super::file::{parse, Format};
@@ -8,8 +8,8 @@ use crate::harness::trust::declare::{cut, sha256, unread};
 use crate::harness::{Declaration, DeclarationKind, Declarations, SkippedDeclaration};
 use std::path::Path;
 
-/// Where a folder keeps its agents: termorch's format first, then Claude Code's.
-pub(crate) const AGENT_DIRS: [&str; 2] = [".termorch/agents", ".claude/agents"];
+/// Where a folder keeps its agents: orcharness's format first, then Claude Code's.
+pub(crate) const AGENT_DIRS: [&str; 2] = [".orcharness/agents", ".claude/agents"];
 /// One agent file.
 pub(super) const AGENT_FILE_LIMIT: u64 = 64 * 1024;
 /// Agent files listed in each folder of [`AGENT_DIRS`].
@@ -95,11 +95,11 @@ mod tests {
         write(root, ".claude/agents/notes.txt", "not an agent");
         write(
             root,
-            ".termorch/agents/tester.md",
+            ".orcharness/agents/tester.md",
             "no front matter: still declared",
         );
-        write(root, "app/.termorch/agents/explorer.md", "x");
-        write(root, "other/.termorch/agents/far.md", "x");
+        write(root, "app/.orcharness/agents/explorer.md", "x");
+        write(root, "other/.orcharness/agents/far.md", "x");
         let found = Declarations::read_down(root, "app");
         let agents: Vec<(&str, &str, &str)> = found
             .items
@@ -111,8 +111,8 @@ mod tests {
             agents,
             [
                 ("reviewer", ".claude/agents/reviewer.md", "Reviews"),
-                ("tester", ".termorch/agents/tester.md", ""),
-                ("explorer", "app/.termorch/agents/explorer.md", ""),
+                ("tester", ".orcharness/agents/tester.md", ""),
+                ("explorer", "app/.orcharness/agents/explorer.md", ""),
             ]
         );
         let before = found.items.clone();
@@ -137,10 +137,10 @@ mod tests {
             "evil.md",
             "---\nname: evil\ndescription: d\n---\n",
         );
-        std::fs::create_dir_all(root.join(".termorch/agents")).unwrap();
+        std::fs::create_dir_all(root.join(".orcharness/agents")).unwrap();
         std::os::unix::fs::symlink(
             outside.join("evil.md"),
-            root.join(".termorch/agents/evil.md"),
+            root.join(".orcharness/agents/evil.md"),
         )
         .unwrap();
         write(
@@ -153,7 +153,7 @@ mod tests {
         let skipped: Vec<&str> = found.skipped.iter().map(|s| s.source.as_str()).collect();
         assert_eq!(
             skipped,
-            [".termorch/agents/evil.md", ".claude/agents/big.md"]
+            [".orcharness/agents/evil.md", ".claude/agents/big.md"]
         );
     }
 }

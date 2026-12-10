@@ -6,12 +6,12 @@
 #   --check               check that the protocol matches the project (cases, engines, CLI options), without building or running
 #   --dry-run             check, build, show programs, accounts, kernel Python, estimate and command, without running anything
 #   --yes                 run without asking for confirmation
-#   --claude-account ID   force a Claude account (default, cli, or an termorch account) instead of CLAUDE_ACCOUNTS
+#   --claude-account ID   force a Claude account (default, cli, or an orcharness account) instead of CLAUDE_ACCOUNTS
 #   --engines LIST        play only these engines of the protocol's ENGINES (comma-separated), e.g. the Claude-only
-#                         campaign: --engines claude@termorch,claude@natif. Recorded in campagnes.md; such a campaign is
+#                         campaign: --engines claude@orcharness,claude@natif. Recorded in campagnes.md; such a campaign is
 #                         comparable only with campaigns of the same engine set.
-# TERMORCH_KERNEL_BENCH_DATA: harness data directory (default: the app's, where connected accounts are stored).
-# TERMORCH_KERNEL_CLAUDE_SDK: Agent SDK bridge used by claude@termorch (default: kernel/claude-sdk/dist/termorch-kernel-claude-sdk, built by
+# ORCHARNESS_KERNEL_BENCH_DATA: harness data directory (default: the app's, where connected accounts are stored).
+# ORCHARNESS_KERNEL_CLAUDE_SDK: Agent SDK bridge used by claude@orcharness (default: kernel/claude-sdk/dist/orcharness-kernel-claude-sdk, built by
 #                    `bun run build` in kernel/claude-sdk).
 #
 # Exit code: that of `bench` (0 valid campaign, therefore a score, even with failed cases; 2 invalid campaign:
@@ -24,7 +24,7 @@ DIR="$ROOT/tools/bench/repeat-maison"
 CASE_DIR="$ROOT/kernel/bench/fixtures"
 RESULTS="$DIR/results"
 CAMPAIGNS="$DIR/campagnes.md"
-BIN="$ROOT/target/release/termorch-kernel"
+BIN="$ROOT/target/release/orcharness-kernel"
 # shellcheck source=../repeat-maison/protocol.env
 . "$DIR/protocol.env"
 
@@ -42,7 +42,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --engines)
-      [[ $# -ge 2 && -n "$2" ]] || { echo "--engines attend une liste de moteurs du protocole (ex. claude@termorch,claude@natif)" >&2; exit 4; }
+      [[ $# -ge 2 && -n "$2" ]] || { echo "--engines attend une liste de moteurs du protocole (ex. claude@orcharness,claude@natif)" >&2; exit 4; }
       SELECTED_ENGINES=$2
       shift
       ;;
@@ -91,21 +91,21 @@ check() {
     }
   done
   # The engines accepted by the CLI, read from its refusal message (engines.rs, `EngineKind::parse`).
-  known=$(sed -n 's/.*moteur inconnu : {name} (\(.*\))".*/\1/p' "$ROOT/kernel/cli/src/bin/termorch-kernel/engines.rs" | tr -d ' ')
+  known=$(sed -n 's/.*moteur inconnu : {name} (\(.*\))".*/\1/p' "$ROOT/kernel/cli/src/bin/orcharness-kernel/engines.rs" | tr -d ' ')
   [[ -n "$known" ]] || { echo "  ✗ liste des moteurs introuvable dans engines.rs : --check est à revoir"; drift=1; }
   for name in ${ENGINES//,/ }; do
     [[ ",$known," == *",$name,"* ]] || { echo "  ✗ moteur $name inconnu du CLI, ou ancien nom à remplacer ($known)"; drift=1; }
   done
   for option in --yes --repeat --engines --bench-dir --grant --account --data --model --claude-model --claude-effort --json; do
-    grep -q "\"$option\" =>" "$ROOT/kernel/cli/src/bin/termorch-kernel/cli.rs" \
+    grep -q "\"$option\" =>" "$ROOT/kernel/cli/src/bin/orcharness-kernel/cli.rs" \
       || { echo "  ✗ option $option absente du CLI (cli.rs)"; drift=1; }
   done
-  # The programs a campaign records are the ones termorch says it runs (programs.rs), never looked up here.
-  grep -q '\["programs"\]' "$ROOT/kernel/cli/src/bin/termorch-kernel/main.rs" \
+  # The programs a campaign records are the ones orcharness says it runs (programs.rs), never looked up here.
+  grep -q '\["programs"\]' "$ROOT/kernel/cli/src/bin/orcharness-kernel/main.rs" \
     || { echo "  ✗ commande programs absente du CLI : la campagne ne peut plus enregistrer les programmes des moteurs"; drift=1; }
-  grep -q '\["python-env", "prepare"\]' "$ROOT/kernel/cli/src/bin/termorch-kernel/main.rs" \
+  grep -q '\["python-env", "prepare"\]' "$ROOT/kernel/cli/src/bin/orcharness-kernel/main.rs" \
     || { echo "  ✗ commande python-env prepare absente du CLI : l'environnement Python du kernel n'est plus préparé"; drift=1; }
-  grep -rq '"termorch-kernel-bench/1"' "$ROOT/kernel/bench/src/usecase/report.rs" \
+  grep -rq '"orcharness-kernel-bench/1"' "$ROOT/kernel/bench/src/usecase/report.rs" \
     || { echo "  ✗ le format du bloc JSON de bench a changé : estimate.ts et le skill sont à revoir"; drift=1; }
   if uses_claude && [[ -z "${CLAUDE_ACCOUNTS// /}" ]]; then
     echo "  ✗ CLAUDE_ACCOUNTS vide alors qu'un moteur Claude est joué"
@@ -119,10 +119,10 @@ check() {
     echo "  ✓ cas, exclusions, moteurs, options et format de sortie à jour"
   fi
   [[ "$ENGINES" == "$PROTOCOL_ENGINES" ]] || echo "  moteurs joués : $ENGINES (sous-ensemble de $PROTOCOL_ENGINES, --engines)"
-  # Programs are not pinned (latest installed, decision of 12/11/2026): the campaign records the ones termorch runs.
+  # Programs are not pinned (latest installed, decision of 12/11/2026): the campaign records the ones orcharness runs.
   echo "  Versions validées par les tests de contrat : Codex $(sed -n 's/.*CODEX_VERSION: &str = "\(.*\)";/\1/p' "$ROOT/kernel/engine-codex/src/release.rs")" \
     "· Claude Code $(sed -n 's/.*CLAUDE_VERSION: &str = "\(.*\)";/\1/p' "$ROOT/kernel/engine-claude/src/lib.rs")" \
-    "(la campagne enregistre les programmes que lance termorch : termorch-kernel programs)"
+    "(la campagne enregistre les programmes que lance orcharness : orcharness-kernel programs)"
   return $drift
 }
 
@@ -135,17 +135,17 @@ estimate() {
 
 data_args=()
 blocker=""
-[[ -n "${TERMORCH_KERNEL_BENCH_DATA:-}" ]] && data_args=(--data "$TERMORCH_KERNEL_BENCH_DATA")
+[[ -n "${ORCHARNESS_KERNEL_BENCH_DATA:-}" ]] && data_args=(--data "$ORCHARNESS_KERNEL_BENCH_DATA")
 
-# What each engine would run, asked of termorch (`programs`): the record of the campaign is by construction what runs.
+# What each engine would run, asked of orcharness (`programs`): the record of the campaign is by construction what runs.
 programs() { # file: writes the JSON, prints Claude Code's and Codex's program and version
-  "$BIN" programs --json "${data_args[@]+"${data_args[@]}"}" >"$1" || fail 4 "termorch-kernel programs a échoué"
+  "$BIN" programs --json "${data_args[@]+"${data_args[@]}"}" >"$1" || fail 4 "orcharness-kernel programs a échoué"
   bun -e '
     const p = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))
     const line = (e) => `${e.path ?? "introuvable"} ${e.version ?? "version illisible"} (${e.status ?? "?"}${e.locallyValidated ? ", validée sur cette machine" : ""})`
     console.log(`  Claude Code : ${line(p.claude)}`)
     console.log(`  Codex       : ${line(p.codex)}`)
-    console.log(`  SDK Claude  : ${p.claudeSdk?.path ?? "introuvable (TERMORCH_KERNEL_CLAUDE_SDK)"}`)
+    console.log(`  SDK Claude  : ${p.claudeSdk?.path ?? "introuvable (ORCHARNESS_KERNEL_CLAUDE_SDK)"}`)
   ' "$1"
 }
 field() { bun -e 'const v = process.argv[2].split(".").reduce((o, k) => o?.[k], JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))); console.log(v ?? "")' "$1" "$2"; }
@@ -154,12 +154,12 @@ accounts() {
   title "Comptes et quotas"
   # Codex's account and quotas only when a Codex engine is played: a Claude-only campaign never reaches ChatGPT.
   if uses_codex; then
-    "$BIN" status "${data_args[@]+"${data_args[@]}"}" || fail 4 "termorch-kernel status a échoué"
+    "$BIN" status "${data_args[@]+"${data_args[@]}"}" || fail 4 "orcharness-kernel status a échoué"
   fi
   if uses_claude; then
-    # The first connected account in CLAUDE_ACCOUNTS is used for claude@termorch and claude@natif.
+    # The first connected account in CLAUDE_ACCOUNTS is used for claude@orcharness and claude@natif.
     local listing id line tried=""
-    listing=$("$BIN" accounts "${data_args[@]+"${data_args[@]}"}") || fail 4 "termorch-kernel accounts a échoué"
+    listing=$("$BIN" accounts "${data_args[@]+"${data_args[@]}"}") || fail 4 "orcharness-kernel accounts a échoué"
     for id in $CLAUDE_ACCOUNTS; do
       line=$(awk -v id="$id" '$1 == id' <<<"$listing")
       if [[ -z "$line" ]]; then
@@ -173,7 +173,7 @@ accounts() {
         return 0
       fi
     done
-    blocker="aucun compte Claude connecté parmi :$tried. Connecter le compte de termorch (termorch-kernel login --engine claude) ou Claude Code sur ce Mac (claude auth login, compte cli)"
+    blocker="aucun compte Claude connecté parmi :$tried. Connecter le compte de orcharness (orcharness-kernel login --engine claude) ou Claude Code sur ce Mac (claude auth login, compte cli)"
     # A dry run still shows the estimate and command, then exits with 4.
     [[ $MODE == dry ]] || fail 4 "$blocker"
     echo "  ⚠ $blocker"
@@ -199,24 +199,24 @@ fi
 [[ $MODE == check ]] && exit 0
 
 title "Compilation (release)"
-(cd "$ROOT" && cargo build --release --locked -q --bin termorch) || fail 4 "compilation de termorch impossible"
+(cd "$ROOT" && cargo build --release --locked -q --bin orcharness) || fail 4 "compilation de orcharness impossible"
 echo "  $BIN"
-# claude@termorch goes through the Agent SDK bridge by default (flag claude.sdk, 12/11/2026). A harness run from
+# claude@orcharness goes through the Agent SDK bridge by default (flag claude.sdk, 12/11/2026). A harness run from
 # target/ has no bridge beside it: the campaign names the one built in this tree and stops if it is not built,
 # rather than failing run after run.
-if [[ ",$ENGINES," == *",claude@termorch,"* ]]; then
-  export TERMORCH_KERNEL_CLAUDE_SDK="${TERMORCH_KERNEL_CLAUDE_SDK:-$ROOT/kernel/claude-sdk/dist/termorch-kernel-claude-sdk}"
-  [[ -f "$TERMORCH_KERNEL_CLAUDE_SDK" ]] \
-    || fail 4 "pont Claude Agent SDK absent ($TERMORCH_KERNEL_CLAUDE_SDK) : le construire (cd kernel/claude-sdk && bun run build) ou définir TERMORCH_KERNEL_CLAUDE_SDK"
+if [[ ",$ENGINES," == *",claude@orcharness,"* ]]; then
+  export ORCHARNESS_KERNEL_CLAUDE_SDK="${ORCHARNESS_KERNEL_CLAUDE_SDK:-$ROOT/kernel/claude-sdk/dist/orcharness-kernel-claude-sdk}"
+  [[ -f "$ORCHARNESS_KERNEL_CLAUDE_SDK" ]] \
+    || fail 4 "pont Claude Agent SDK absent ($ORCHARNESS_KERNEL_CLAUDE_SDK) : le construire (cd kernel/claude-sdk && bun run build) ou définir ORCHARNESS_KERNEL_CLAUDE_SDK"
 fi
 PROGRAMS_FILE=$(mktemp "${TMPDIR:-/tmp}/repeat-maison-programs.XXXXXX")
 trap 'rm -f "$PROGRAMS_FILE"' EXIT
 title "Programmes des moteurs (les derniers installés, enregistrés pour la campagne)"
 programs "$PROGRAMS_FILE"
 accounts
-# The Python environment termorch's kernels will use (DEV-ESC-83): no network here, prepared just before the campaign.
+# The Python environment orcharness's kernels will use (DEV-ESC-83): no network here, prepared just before the campaign.
 title "Python du kernel"
-"$BIN" python-env "${data_args[@]+"${data_args[@]}"}" || fail 4 "termorch-kernel python-env a échoué"
+"$BIN" python-env "${data_args[@]+"${data_args[@]}"}" || fail 4 "orcharness-kernel python-env a échoué"
 estimate
 command_line
 title "Commande"
@@ -233,21 +233,21 @@ fi
 
 commit=$(git -C "$ROOT" rev-parse --short HEAD)
 git -C "$ROOT" diff --quiet HEAD 2>/dev/null || commit="$commit (modifié)"
-# Recorded from termorch's own choice, and pinned for the campaign: both arms of a provider run this very program.
+# Recorded from orcharness's own choice, and pinned for the campaign: both arms of a provider run this very program.
 claude_version="$(field "$PROGRAMS_FILE" claude.version) ($(field "$PROGRAMS_FILE" claude.path))"
-export TERMORCH_KERNEL_CLAUDE TERMORCH_KERNEL_CODEX
-TERMORCH_KERNEL_CLAUDE=$(field "$PROGRAMS_FILE" claude.path)
-TERMORCH_KERNEL_CODEX=$(field "$PROGRAMS_FILE" codex.path)
-[[ -n "$TERMORCH_KERNEL_CLAUDE" ]] || unset TERMORCH_KERNEL_CLAUDE
-[[ -n "$TERMORCH_KERNEL_CODEX" ]] || unset TERMORCH_KERNEL_CODEX
+export ORCHARNESS_KERNEL_CLAUDE ORCHARNESS_KERNEL_CODEX
+ORCHARNESS_KERNEL_CLAUDE=$(field "$PROGRAMS_FILE" claude.path)
+ORCHARNESS_KERNEL_CODEX=$(field "$PROGRAMS_FILE" codex.path)
+[[ -n "$ORCHARNESS_KERNEL_CLAUDE" ]] || unset ORCHARNESS_KERNEL_CLAUDE
+[[ -n "$ORCHARNESS_KERNEL_CODEX" ]] || unset ORCHARNESS_KERNEL_CODEX
 before=$(ls "$RESULTS"/*.md 2>/dev/null || true)
 started=$(date '+%Y-%m-%d %H:%M')
 
 # Prepared outside turns (downloaded the first time, ~30 s): otherwise a campaign would mix runs
 # with and without pandas, numpy, matplotlib, pillow, and python-dotenv.
-title "Python du kernel : environnement de termorch"
+title "Python du kernel : environnement de orcharness"
 "$BIN" python-env prepare "${data_args[@]+"${data_args[@]}"}" \
-  || fail 4 "environnement Python du kernel non préparé (termorch-kernel python-env prepare, ou flag kernel.python_env=off)"
+  || fail 4 "environnement Python du kernel non préparé (orcharness-kernel python-env prepare, ou flag kernel.python_env=off)"
 
 title "Campagne"
 set +e
@@ -273,7 +273,7 @@ passed=""
 if [[ -n "$file" ]]; then
   passed=$(bun -e '
     const text = require("fs").readFileSync(process.argv[1], "utf8")
-    const runs = JSON.parse(text.match(/```json (?:termorcharness|termorch-kernel)-bench\n([\s\S]*?)\n```/)[1]).runs
+    const runs = JSON.parse(text.match(/```json (?:termorcharness|termorch-kernel|orcharness-kernel)-bench\n([\s\S]*?)\n```/)[1]).runs
     console.log(`${runs.filter((run) => run.passed).length}/${runs.length} réussis`)
   ' "$RESULTS/$file" 2>/dev/null || true)
 fi

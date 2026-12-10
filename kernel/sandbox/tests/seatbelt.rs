@@ -3,15 +3,15 @@
 //! every refusal is checked against an allowed twin, so that a broken probe
 //! cannot pass for a sandbox.
 #![cfg(target_os = "macos")]
+use orcharness_kernel_sandbox::{command, default_denied_roots, SandboxProfile, Services};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use termorch_kernel_sandbox::{command, default_denied_roots, SandboxProfile, Services};
 
-/// The interpreter of the probes: `TERMORCH_KERNEL_PYTHON` (termorch's own
+/// The interpreter of the probes: `ORCHARNESS_KERNEL_PYTHON` (orcharness's own
 /// environment, with numpy and pandas, when it points there), else Homebrew's.
 /// `/usr/bin/python3` is left out: it is a shim of the developer tools.
 fn python() -> Option<PathBuf> {
-    std::env::var_os("TERMORCH_KERNEL_PYTHON")
+    std::env::var_os("ORCHARNESS_KERNEL_PYTHON")
         .map(PathBuf::from)
         .into_iter()
         .chain(["/opt/homebrew/bin/python3", "/usr/local/bin/python3"].map(PathBuf::from))
@@ -20,12 +20,12 @@ fn python() -> Option<PathBuf> {
 
 #[track_caller]
 fn ready() -> Option<PathBuf> {
-    if !termorch_kernel_sandbox::testing::seatbelt_or_skip() {
+    if !orcharness_kernel_sandbox::testing::seatbelt_or_skip() {
         return None;
     }
     let found = python();
     if found.is_none() {
-        termorch_kernel_sandbox::testing::skip("no Python 3 outside /usr/bin to probe Seatbelt");
+        orcharness_kernel_sandbox::testing::skip("no Python 3 outside /usr/bin to probe Seatbelt");
     }
     found
 }
@@ -69,7 +69,7 @@ impl Task {
         }
     }
 
-    /// The kernel's profile as `termorch-kernel-python` builds it: worktree and scratch
+    /// The kernel's profile as `orcharness-kernel-python` builds it: worktree and scratch
     /// writable, the interpreter and `readable` (toolchains) readable, the
     /// default roots denied, no service.
     fn kernel(&self, python: &Path, readable: &[PathBuf]) -> SandboxProfile {
@@ -224,7 +224,7 @@ fn a_cell_neither_lists_nor_inspects_processes_outside_its_sandbox() {
         return;
     };
     let task = Task::new();
-    let marker = format!("termorch-marker-{}", std::process::id());
+    let marker = format!("orcharness-marker-{}", std::process::id());
     let outside = Outside::start(&python, &marker);
     std::thread::sleep(std::time::Duration::from_millis(300));
     let pid = outside.0.id().to_string();
@@ -271,8 +271,8 @@ fn a_cell_neither_lists_nor_inspects_processes_outside_its_sandbox() {
 /// `cargo` is a link it reads its name from), and the folder above the `bin` of
 /// the real file (what a toolchain declared for the kernel opens).
 fn installed(name: &str) -> Option<(PathBuf, PathBuf)> {
-    let program = termorch_kernel_sandbox::find_program(std::ffi::OsStr::new(name))?;
-    let real = termorch_kernel_sandbox::resolve_program(std::ffi::OsStr::new(name))?;
+    let program = orcharness_kernel_sandbox::find_program(std::ffi::OsStr::new(name))?;
+    let real = orcharness_kernel_sandbox::resolve_program(std::ffi::OsStr::new(name))?;
     let prefix = real.parent()?.parent()?.to_path_buf();
     Some((program, prefix))
 }
@@ -291,8 +291,8 @@ fn succeeded(what: &str, output: &Output) -> String {
 /// What ordinary cells read of the machine keeps working under the kernel's
 /// profile: the rules on processes and `fcntl` cost them nothing.
 /// node and cargo run when installed, as a toolchain declared for the kernel;
-/// numpy and pandas when the interpreter has them (`TERMORCH_KERNEL_PYTHON` pointing
-/// at termorch's own environment).
+/// numpy and pandas when the interpreter has them (`ORCHARNESS_KERNEL_PYTHON` pointing
+/// at orcharness's own environment).
 #[test]
 fn the_kernel_profile_still_runs_ordinary_programs() {
     let Some(python) = ready() else {
@@ -336,7 +336,7 @@ fn the_kernel_profile_still_runs_ordinary_programs() {
                      print(float((a @ a).sum()), len(pandas.DataFrame({'x': range(5)})))";
         assert_eq!(task.python(&python, numpy, &profile), "27000000.0 5");
     } else {
-        termorch_kernel_sandbox::testing::skip("numpy and pandas missing from this interpreter");
+        orcharness_kernel_sandbox::testing::skip("numpy and pandas missing from this interpreter");
     }
 
     let git = Path::new("/usr/bin/git");
@@ -393,7 +393,7 @@ fn the_kernel_profile_still_runs_ordinary_programs() {
             let output = task.run(&node, &["-e", script], &profile);
             assert_eq!(succeeded("node -e", &output), "true true true");
         }
-        None => termorch_kernel_sandbox::testing::skip("node missing"),
+        None => orcharness_kernel_sandbox::testing::skip("node missing"),
     }
     match cargo {
         Some(((cargo, _), home)) => {
@@ -405,7 +405,7 @@ fn the_kernel_profile_still_runs_ordinary_programs() {
             let output = task.run_with(&cargo, &["--version"], &profile, &env);
             assert!(succeeded("cargo --version", &output).starts_with("cargo "));
         }
-        None => termorch_kernel_sandbox::testing::skip("cargo missing"),
+        None => orcharness_kernel_sandbox::testing::skip("cargo missing"),
     }
 }
 
@@ -507,7 +507,7 @@ fn files_given_to_reads_cannot_change_through_fcntl() {
     let mut args = vec!["-I", "-B", "-c", FCNTL_PROBE];
     args.extend(paths.iter().map(String::as_str));
     // An engine reads the worktree it may not write: the same rule.
-    let engine = termorch_kernel_sandbox::EngineSandbox {
+    let engine = orcharness_kernel_sandbox::EngineSandbox {
         writable: vec![task.scratch.clone()],
         readable: python_prefixes(&python)
             .into_iter()
@@ -565,7 +565,7 @@ impl Repo {
     /// An empty worktree at `<writable>/<beneath>`.
     fn new(beneath: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let base = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+        let base = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
         let writable = base.join("outer");
         let root = writable.join(beneath);
         let scratch = base.join("home");
@@ -734,7 +734,7 @@ fn a_cell_cannot_plant_code_for_git_in_the_worktree() {
     };
     let git = Command::new("/usr/bin/git").arg("--version").output();
     if !git.is_ok_and(|output| output.status.success()) {
-        termorch_kernel_sandbox::testing::skip("git missing (/usr/bin/git --version fails)");
+        orcharness_kernel_sandbox::testing::skip("git missing (/usr/bin/git --version fails)");
         return;
     }
     let python = python.as_path();

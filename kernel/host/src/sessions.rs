@@ -8,13 +8,13 @@ use crate::providers::{self, InstanceId};
 use crate::session::{journaled_alias, EngineSwitch, Origin, Session, Spec, TaskView};
 use crate::workers::HostWorkers;
 use crate::HarnessHost;
+use orcharness_kernel_core::harness::placement as workspace;
+use orcharness_kernel_core::harness::Applied;
+use orcharness_kernel_core::permissions::PermissionMode;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use termorch_kernel_core::harness::placement as workspace;
-use termorch_kernel_core::harness::Applied;
-use termorch_kernel_core::permissions::PermissionMode;
 
 /// Serialize the complete pause/resume/stop operation, including interruption.
 /// A separate lock from admission avoids recursively acquiring the plan lock.
@@ -25,7 +25,7 @@ fn plan_control_lock(data: &Path, task_id: &str) -> Result<std::fs::File, String
     if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("plan command folder replaced by a link".into());
     }
-    termorch_kernel_platform::private_dir(&dir).map_err(|e| e.to_string())?;
+    orcharness_kernel_platform::private_dir(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{:x}.lock", Sha256::digest(task_id.as_bytes())));
     if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("plan command lock replaced by a link".into());
@@ -42,7 +42,7 @@ fn plan_control_lock(data: &Path, task_id: &str) -> Result<std::fs::File, String
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(0x0020_0000);
     }
-    let file = termorch_kernel_platform::private_file(&mut options)
+    let file = orcharness_kernel_platform::private_file(&mut options)
         .open(path)
         .map_err(|e| e.to_string())?;
     #[cfg(windows)]
@@ -161,7 +161,7 @@ impl HarnessHost {
     pub fn plan_state(
         &self,
         task_id: &str,
-    ) -> Result<termorch_rpc::session::PlanControlState, String> {
+    ) -> Result<orcharness_rpc::session::PlanControlState, String> {
         let ready = self.ready_ref()?;
         let plans = ready
             .harness
@@ -184,12 +184,12 @@ impl HarnessHost {
             // Never advanced again: resuming it changes nothing, only a new plan does.
             if retired.contains(&plan.id) {
                 for node in plan.nodes {
-                    if node.state != termorch_kernel_core::harness::NodeState::Done {
-                        holds.push(termorch_rpc::session::PlanHold {
+                    if node.state != orcharness_kernel_core::harness::NodeState::Done {
+                        holds.push(orcharness_rpc::session::PlanHold {
                             plan: plan.id.clone(),
                             node: node.node.id,
                             state: "retired".into(),
-                            reason: termorch_kernel_core::harness::RETIRED_PLAN.into(),
+                            reason: orcharness_kernel_core::harness::RETIRED_PLAN.into(),
                             action: "Declare a new plan for the remaining steps".into(),
                         });
                     }
@@ -198,12 +198,12 @@ impl HarnessHost {
             }
             for node in plan.nodes {
                 let (state, reason, action) = match node.state {
-                    termorch_kernel_core::harness::NodeState::Uncertain => (
+                    orcharness_kernel_core::harness::NodeState::Uncertain => (
                         "uncertain",
                         "The outcome of the attempt is not confirmed".to_owned(),
                         "Reconcile the attempt and its worker before going on",
                     ),
-                    termorch_kernel_core::harness::NodeState::Pending => {
+                    orcharness_kernel_core::harness::NodeState::Pending => {
                         let hold = events.iter().rev().find(|event| {
                             event.kind == "plan.held"
                                 && event.payload["plan"] == plan.id
@@ -219,7 +219,7 @@ impl HarnessHost {
                             "Resolve the reported hold, then resume the plan",
                         )
                     }
-                    termorch_kernel_core::harness::NodeState::Failed { error }
+                    orcharness_kernel_core::harness::NodeState::Failed { error }
                         if events.iter().rev().find(|event| {
                             event.kind == "plan.node"
                                 && event.payload["plan"] == plan.id
@@ -231,7 +231,7 @@ impl HarnessHost {
                         ),
                     _ => continue,
                 };
-                holds.push(termorch_rpc::session::PlanHold {
+                holds.push(orcharness_rpc::session::PlanHold {
                     plan: plan.id.clone(),
                     node: node.node.id,
                     state: state.into(),
@@ -240,7 +240,7 @@ impl HarnessHost {
                 });
             }
         }
-        Ok(termorch_rpc::session::PlanControlState {
+        Ok(orcharness_rpc::session::PlanControlState {
             paused: ready
                 .harness
                 .plan_is_paused(task_id)
@@ -253,7 +253,7 @@ impl HarnessHost {
     pub fn plan_state(
         &self,
         _task_id: &str,
-    ) -> Result<termorch_rpc::session::PlanControlState, String> {
+    ) -> Result<orcharness_rpc::session::PlanControlState, String> {
         Err("orchestration unavailable on this machine".into())
     }
 
@@ -261,9 +261,9 @@ impl HarnessHost {
     pub fn plan_control(
         &self,
         task_id: &str,
-        action: termorch_rpc::session::PlanAction,
-    ) -> Result<termorch_rpc::session::PlanControlState, String> {
-        use termorch_rpc::session::PlanAction;
+        action: orcharness_rpc::session::PlanAction,
+    ) -> Result<orcharness_rpc::session::PlanControlState, String> {
+        use orcharness_rpc::session::PlanAction;
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
         let _control = plan_control_lock(&ready.data_dir, task_id)?;
@@ -293,22 +293,22 @@ impl HarnessHost {
     pub fn plan_control(
         &self,
         _task_id: &str,
-        _action: termorch_rpc::session::PlanAction,
-    ) -> Result<termorch_rpc::session::PlanControlState, String> {
+        _action: orcharness_rpc::session::PlanAction,
+    ) -> Result<orcharness_rpc::session::PlanControlState, String> {
         Err("orchestration unavailable on this machine".into())
     }
 
     /// A goal for an open session; its thread starts the first turn when idle.
     pub fn goal_set(
         &self,
-        call: termorch_rpc::session::GoalSet,
-    ) -> Result<termorch_kernel_core::harness::GoalState, String> {
+        call: orcharness_rpc::session::GoalSet,
+    ) -> Result<orcharness_kernel_core::harness::GoalState, String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
-        let defaults = termorch_kernel_core::harness::GoalLimits::default();
+        let defaults = orcharness_kernel_core::harness::GoalLimits::default();
         let limits = call
             .limits
-            .map(|l| termorch_kernel_core::harness::GoalLimits {
+            .map(|l| orcharness_kernel_core::harness::GoalLimits {
                 continuations: l.continuations.unwrap_or(defaults.continuations),
                 seconds: l.seconds.unwrap_or(defaults.seconds),
                 tokens: l.tokens,
@@ -319,7 +319,7 @@ impl HarnessHost {
             .harness
             .set_goal(
                 &call.task_id,
-                termorch_kernel_core::harness::GoalSpec {
+                orcharness_kernel_core::harness::GoalSpec {
                     objective: call.objective,
                     checks: call.checks.unwrap_or_default(),
                     limits,
@@ -333,15 +333,15 @@ impl HarnessHost {
     pub fn goal_control(
         &self,
         task_id: &str,
-        action: termorch_rpc::session::GoalAction,
-    ) -> Result<termorch_kernel_core::harness::GoalState, String> {
-        use termorch_kernel_core::harness::GoalAction;
+        action: orcharness_rpc::session::GoalAction,
+    ) -> Result<orcharness_kernel_core::harness::GoalState, String> {
+        use orcharness_kernel_core::harness::GoalAction;
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
         let action = match action {
-            termorch_rpc::session::GoalAction::Pause => GoalAction::Pause,
-            termorch_rpc::session::GoalAction::Resume => GoalAction::Resume,
-            termorch_rpc::session::GoalAction::Clear => GoalAction::Clear,
+            orcharness_rpc::session::GoalAction::Pause => GoalAction::Pause,
+            orcharness_rpc::session::GoalAction::Resume => GoalAction::Resume,
+            orcharness_rpc::session::GoalAction::Clear => GoalAction::Clear,
         };
         if action == GoalAction::Resume {
             self.with_session(task_id, |_| ())?;
@@ -359,7 +359,7 @@ impl HarnessHost {
     pub fn goal_get(
         &self,
         task_id: &str,
-    ) -> Result<Option<termorch_kernel_core::harness::GoalState>, String> {
+    ) -> Result<Option<orcharness_kernel_core::harness::GoalState>, String> {
         self.ready_ref()?
             .harness
             .goal(task_id)
@@ -565,14 +565,14 @@ impl HarnessHost {
         &self,
         new: &New<'_>,
         permission_mode: PermissionMode,
-        runtime: Option<&termorch_kernel_core::harness::RuntimeOptions>,
+        runtime: Option<&orcharness_kernel_core::harness::RuntimeOptions>,
     ) -> Result<(Spec, crate::prepare::Print), String> {
         let ready = self.ready_ref()?;
         let engine = new.engine;
         self.refuse_held(new.task_id)?;
         self.refuse_during_update(engine.id())?;
         // Sandbox before anything: no worktree, no engine without it.
-        termorch_kernel_sandbox::require().map_err(|e| e.to_string())?;
+        orcharness_kernel_sandbox::require().map_err(|e| e.to_string())?;
         // The instance named wins over the account; either must be ready, never replaced.
         let account = engine_account(engine, Some(new.account.clone()));
         let bound = self.bind_instance(engine, new.instance, &account)?;
@@ -590,7 +590,7 @@ impl HarnessHost {
             return Err("The system changed since it was selected. Refresh the catalog and choose it again.".into());
         }
         if system.is_some()
-            && (engine.is_native() || termorch_kernel_sandbox::host_reason().is_some())
+            && (engine.is_native() || orcharness_kernel_sandbox::host_reason().is_some())
         {
             return Err("This engine or this machine cannot enforce the restrictions of the orchestration system".into());
         }
@@ -664,8 +664,8 @@ impl HarnessHost {
         workers: bool,
         system: Option<&str>,
         system_digest: Option<&str>,
-        runtime: Option<termorch_kernel_core::harness::RuntimeOptions>,
-        model: Option<termorch_kernel_core::engine::ModelChoice>,
+        runtime: Option<orcharness_kernel_core::harness::RuntimeOptions>,
+        model: Option<orcharness_kernel_core::engine::ModelChoice>,
     ) -> Result<TaskView, String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
@@ -795,7 +795,7 @@ impl HarnessHost {
             .refuse_standby(&task_id)
             .map_err(|e| e.to_string())?;
         let repo = created_repo(ready.harness.journal(), &task_id)?;
-        termorch_kernel_sandbox::require().map_err(|e| e.to_string())?;
+        orcharness_kernel_sandbox::require().map_err(|e| e.to_string())?;
         if let Some(identity) = identity {
             let queue = crate::session::queue::Queue {
                 harness: Arc::clone(&ready.harness),
@@ -894,8 +894,8 @@ impl HarnessHost {
     pub fn publish_changes(
         &self,
         task_id: &str,
-        request: &termorch_kernel_core::harness::PublishRequest,
-    ) -> Result<termorch_kernel_core::harness::Published, String> {
+        request: &orcharness_kernel_core::harness::PublishRequest,
+    ) -> Result<orcharness_kernel_core::harness::Published, String> {
         self.during_publication(task_id, |harness| {
             harness
                 .publish_changes(task_id, request)
@@ -906,7 +906,7 @@ impl HarnessHost {
     fn during_publication<T>(
         &self,
         task_id: &str,
-        publish: impl FnOnce(&termorch_kernel_core::Harness) -> Result<T, String>,
+        publish: impl FnOnce(&orcharness_kernel_core::Harness) -> Result<T, String>,
     ) -> Result<T, String> {
         let _held = self.hold(task_id, Hold::Publish, |session| {
             if session
@@ -957,8 +957,11 @@ impl HarnessHost {
 
     /// The prompts of the MCP servers of the open task `task_id` (issue #146), read by its
     /// thread between two turns.
-    pub fn mcp_prompts(&self, task_id: &str) -> Result<Vec<termorch_rpc::mcp::McpPrompt>, String> {
-        use termorch_rpc::mcp::{McpPrompt, McpPromptArgument};
+    pub fn mcp_prompts(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<orcharness_rpc::mcp::McpPrompt>, String> {
+        use orcharness_rpc::mcp::{McpPrompt, McpPromptArgument};
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
         let mut answer = None;
@@ -1014,13 +1017,13 @@ impl HarnessHost {
     /// Connects the MCP server `name` of the open task `task_id` now, on its thread
     /// between two turns (issue #156), and gives its status after it. `None` when that
     /// cannot be now (a turn runs, or another operation holds the task): the switch
-    /// [`termorch_kernel_core::harness::Harness::mcp_connect`] turned stays, and the
+    /// [`orcharness_kernel_core::harness::Harness::mcp_connect`] turned stays, and the
     /// turn's next use connects it.
     pub(crate) fn mcp_connect_now(
         &self,
         task_id: &str,
         name: &str,
-    ) -> Result<Option<termorch_kernel_core::mcp::Status>, String> {
+    ) -> Result<Option<orcharness_kernel_core::mcp::Status>, String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
         let mut answer = None;
@@ -1190,8 +1193,8 @@ impl HarnessHost {
         task_id: &str,
         expected_turn: u32,
         agent_id: &str,
-    ) -> Result<termorch_rpc::session::InterruptAgentResult, String> {
-        use termorch_rpc::session::{InterruptAgentResult, InterruptAgentStatus};
+    ) -> Result<orcharness_rpc::session::InterruptAgentResult, String> {
+        use orcharness_rpc::session::{InterruptAgentResult, InterruptAgentStatus};
         let ready = self.ready_ref()?;
         let (isolation, control) = self.with_session(task_id, |session| {
             (session.view().isolation, session.turn_control().clone())
@@ -1201,7 +1204,7 @@ impl HarnessHost {
                 InterruptAgentStatus::Unsupported,
                 Some("this engine does not hand its subagents to the harness"),
             )
-        } else if termorch_kernel_sandbox::host_reason().is_some() {
+        } else if orcharness_kernel_sandbox::host_reason().is_some() {
             (
                 InterruptAgentStatus::Unsupported,
                 Some("isolated delegation is unavailable on this machine"),
@@ -1235,7 +1238,7 @@ impl HarnessHost {
         &self,
         task_id: &str,
         command: String,
-    ) -> Result<termorch_kernel_core::harness::UserShellResult, String> {
+    ) -> Result<orcharness_kernel_core::harness::UserShellResult, String> {
         let _work = self.ready_ref()?.reset.enter()?;
         let mut answer = None;
         let _held = self.hold(task_id, Hold::UserShell, |session| {
@@ -1255,8 +1258,8 @@ impl HarnessHost {
         task_id: &str,
         expected_turn: u32,
         text: String,
-    ) -> Result<termorch_kernel_core::engine::SteeringResult, String> {
-        use termorch_kernel_core::engine::SteeringResult;
+    ) -> Result<orcharness_kernel_core::engine::SteeringResult, String> {
+        use orcharness_kernel_core::engine::SteeringResult;
         let (engine, steering) = self.with_session(task_id, |session| {
             (session.view().engine, session.steering())
         })?;
@@ -1356,7 +1359,7 @@ impl HarnessHost {
     pub fn answer(
         &self,
         card_id: &str,
-        answer: termorch_kernel_core::permissions::Answer,
+        answer: orcharness_kernel_core::permissions::Answer,
     ) -> Result<(), String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
@@ -1366,7 +1369,7 @@ impl HarnessHost {
     pub fn answer_question(
         &self,
         id: &str,
-        answers: termorch_kernel_core::questions::QuestionAnswers,
+        answers: orcharness_kernel_core::questions::QuestionAnswers,
     ) -> Result<(), String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
@@ -1396,11 +1399,11 @@ fn release_later(
 ) {
     let spawned = machine.spawn("prepared-release", move |_| {
         if let Err(error) = reaper.release(&task_id) {
-            eprintln!("[termorch] prepared task {task_id} not removed: {error}");
+            eprintln!("[orcharness] prepared task {task_id} not removed: {error}");
         }
     });
     if let Err(error) = spawned {
-        eprintln!("[termorch] prepared task not removed: {error}");
+        eprintln!("[orcharness] prepared task not removed: {error}");
     }
 }
 
@@ -1425,7 +1428,7 @@ pub(crate) struct EngineTarget {
 /// it last (or none did): an instance is one engine's. `None`: a journal older than
 /// the instances, whose account says it.
 fn resume_instance(
-    harness: &termorch_kernel_core::harness::Harness,
+    harness: &orcharness_kernel_core::harness::Harness,
     task_id: &str,
     engine: EngineChoice,
 ) -> Result<Option<InstanceId>, String> {
@@ -1442,7 +1445,7 @@ fn resume_instance(
 /// name it otherwise: what it keeps may lag behind the journal. An account is one
 /// engine's: towards another engine, its default one, never a homonym of the other's.
 fn resume_account(
-    harness: &termorch_kernel_core::harness::Harness,
+    harness: &orcharness_kernel_core::harness::Harness,
     task_id: &str,
     engine: EngineChoice,
     account: Option<AccountId>,
@@ -1467,7 +1470,7 @@ fn resume_account(
 /// native), removed on 01/12/2026, is not reopened: its conversation lived on that driver's
 /// server and its tools acted outside the kernel. A new session starts it again.
 fn refuse_native_opencode(
-    journal: &termorch_kernel_store::journal::Journal,
+    journal: &orcharness_kernel_store::journal::Journal,
     task_id: &str,
 ) -> Result<(), String> {
     let native = journal
@@ -1487,7 +1490,7 @@ fn refuse_native_opencode(
 /// The repository of a task that can be resumed. A worker started in another project
 /// (a removed feature) never reopens: refused here, as `reopen_task` refuses it.
 fn created_repo(
-    journal: &termorch_kernel_store::journal::Journal,
+    journal: &orcharness_kernel_store::journal::Journal,
     task_id: &str,
 ) -> Result<PathBuf, String> {
     let created = journal

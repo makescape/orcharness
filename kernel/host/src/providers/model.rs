@@ -74,9 +74,9 @@ impl fmt::Display for InstanceId {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Home {
-    /// A folder of the data directory, made and erased by termorch: relative, below it.
+    /// A folder of the data directory, made and erased by orcharness: relative, below it.
     Managed(String),
-    /// The machine's own CLI login: termorch uses it, never signs it in or out, never
+    /// The machine's own CLI login: orcharness uses it, never signs it in or out, never
     /// erases it.
     Borrowed,
 }
@@ -94,14 +94,14 @@ impl Home {
                 .all(|component| matches!(component, Component::Normal(_)));
         if !below {
             return Err(format!(
-                "invalid instance folder: {relative:?} leaves the termorch data"
+                "invalid instance folder: {relative:?} leaves the orcharness data"
             ));
         }
         Ok(Some(data_dir.join(path)))
     }
 }
 
-pub use termorch_rpc::providers::{AuthMethod, Endpoint};
+pub use orcharness_rpc::providers::{AuthMethod, Endpoint};
 
 /// An environment variable of an instance: a literal, or a reference to a secret of
 /// the machine's vault. Never a value of a secret in the file.
@@ -138,7 +138,7 @@ pub struct Instance {
     /// endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<Endpoint>,
-    /// Never written by termorch. For the drivers of termorch's own endpoints, an entry naming
+    /// Never written by orcharness. For the drivers of orcharness's own endpoints, an entry naming
     /// an address of its own is unavailable: they only send to their constants. For the
     /// OpenAI-compatible driver (`super::declarative`), the HTTPS address it calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,7 +157,7 @@ fn enabled() -> bool {
     true
 }
 
-pub use termorch_rpc::providers::Availability;
+pub use orcharness_rpc::providers::Availability;
 
 /// An instance as the window sees it: no secret, no path of the machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

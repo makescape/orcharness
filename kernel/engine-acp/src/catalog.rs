@@ -3,9 +3,9 @@
 //! Nothing is sent to a model. An agent that declares none runs on its own choice.
 use crate::rpc::{self, AgentProcess};
 use crate::{check, AcpConfig, PROTOCOL_VERSION};
+use orcharness_kernel_core::engine::ModelInfo;
+use orcharness_kernel_core::permissions::PermissionMode;
 use serde_json::{json, Value};
-use termorch_kernel_core::engine::ModelInfo;
-use termorch_kernel_core::permissions::PermissionMode;
 
 /// The model of an agent that names none: its own choice.
 pub const DEFAULT_MODEL: &str = "default";
@@ -61,7 +61,7 @@ pub fn session_models(answer: &Value) -> (ModelSlot, Vec<(String, String, String
     }
 }
 
-/// Every mode is termorch's: the kernel and the cards hold them, whatever the agent knows.
+/// Every mode is orcharness's: the kernel and the cards hold them, whatever the agent knows.
 fn info(id: String, name: String, description: String) -> ModelInfo {
     ModelInfo {
         name: if name.is_empty() { id.clone() } else { name },
@@ -100,7 +100,7 @@ pub(crate) fn initialize(process: &mut AgentProcess, config: &AcpConfig) -> Resu
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "clientCapabilities": check::client_capabilities(),
-                "clientInfo": { "name": "termorch", "title": "termorch", "version": termorch_kernel_core::VERSION },
+                "clientInfo": { "name": "orcharness", "title": "orcharness", "version": orcharness_kernel_core::VERSION },
             }),
             config.request_timeout,
         )
@@ -110,9 +110,9 @@ pub(crate) fn initialize(process: &mut AgentProcess, config: &AcpConfig) -> Resu
 }
 
 /// The models the agent offers: it is started and opens a session in an empty folder,
-/// without termorch's MCP server nor the engine sandbox, as Claude Code's catalog is read.
+/// without orcharness's MCP server nor the engine sandbox, as Claude Code's catalog is read.
 pub fn models(config: &AcpConfig) -> Result<Vec<ModelInfo>, String> {
-    termorch_kernel_sandbox::require().map_err(|e| e.to_string())?;
+    orcharness_kernel_sandbox::require().map_err(|e| e.to_string())?;
     let mut config = config.clone();
     config.sandbox = None;
     let cwd = config.work_dir.join("catalog");

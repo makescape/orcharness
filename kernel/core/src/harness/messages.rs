@@ -10,7 +10,7 @@ impl Harness {
     }
 }
 
-pub(super) const INSTRUCTIONS: &str = "Only `run_code` can send your messages to the user. Call `termorch.say(text)` for progress, questions or other interim messages, and call `termorch.say(text, final=True)` with your complete answer in a successful cell before ending every turn. The harness ignores ordinary assistant text. Use Python output to inspect data yourself and keep it out of the chat.";
+pub(super) const INSTRUCTIONS: &str = "Only `run_code` can send your messages to the user. Call `orcharness.say(text)` for progress, questions or other interim messages, and call `orcharness.say(text, final=True)` with your complete answer in a successful cell before ending every turn. The harness ignores ordinary assistant text. Use Python output to inspect data yourself and keep it out of the chat.";
 
 /// After an engine error the session survives (`Engine::continuable_failure`): what the next
 /// turn asks. The cut response never ran its tool call, so the model checks before redoing.
@@ -31,7 +31,7 @@ pub(super) const CONTINUE_REVIEW_AFTER_CUT: &str = "Your response hit the output
 #[cfg(feature = "orchestration")]
 pub(super) const CONTINUE_SUMMARY_AFTER_CUT: &str = "Your response hit the output limit and was cut off. Continue the historical summary in smaller steps and return it under the original requirements.";
 
-pub(super) const REQUEST_FINAL: &str = "Your turn ended without a final message. Send the complete answer to the user's request now with `termorch.say(text, final=True)` in a `run_code` cell. Ordinary assistant text will be ignored.";
+pub(super) const REQUEST_FINAL: &str = "Your turn ended without a final message. Send the complete answer to the user's request now with `orcharness.say(text, final=True)` in a `run_code` cell. Ordinary assistant text will be ignored.";
 
 #[derive(Default)]
 pub(in crate::harness) struct ExplicitMessages {

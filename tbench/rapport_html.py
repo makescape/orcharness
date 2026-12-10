@@ -1,10 +1,10 @@
-"""HTML report for the Terminal-Bench audit: how termorch's harness compares with Codex.
+"""HTML report for the Terminal-Bench audit: how orcharness's harness compares with Codex.
 
     python3 -I tbench/rapport_html.py poc-testing-tmp/tbench > poc-testing-tmp/tbench/rapport.html
 
 Reads Harbor jobs (`jobs/*/*/result.json`) and the tables in `AUDIT.md` (fixes, failure analysis).
 Standalone page: no remote scripts or styles. Jobs `t*` are native Codex controls; the others are
-termorch. A task that termorch succeeds at least once counts as successful; the per-run rate is shown
+orcharness. A task that orcharness succeeds at least once counts as successful; the per-run rate is shown
 alongside it so the variance is not hidden.
 """
 
@@ -102,16 +102,16 @@ def trial(path: Path) -> dict:
     return row
 
 
-def category(task: str, termorch: list, codex: list, audit: dict) -> str:
-    pending = any(not t["done"] for t in termorch)
-    passed = any(t.get("ok") for t in termorch)
+def category(task: str, orcharness: list, codex: list, audit: dict) -> str:
+    pending = any(not t["done"] for t in orcharness)
+    passed = any(t.get("ok") for t in orcharness)
     codex_passed = any(t.get("ok") for t in codex)
     klass = re.sub(r"\*", "", audit.get(task, {}).get("classe", "")).lower()
     if passed:
         return "corrigee" if "harness" in klass else "reussie"
     if pending:
         return "en-cours"
-    if not termorch:
+    if not orcharness:
         return "non-triee"
     if "harness" in klass:
         return "harness"
@@ -188,11 +188,11 @@ def main() -> None:
     rows, counts = [], defaultdict(int)
     for task in tasks:
         trials = by_task.get(task, [])
-        termorch = [t for t in trials if not t["codex"]]
+        orcharness = [t for t in trials if not t["codex"]]
         codex = [t for t in trials if t["codex"]]
-        cat = category(task, termorch, codex, audit)
+        cat = category(task, orcharness, codex, audit)
         counts[cat] += 1
-        rows.append((task, termorch, codex, cat))
+        rows.append((task, orcharness, codex, cat))
 
     played = [r for r in rows if r[1]]
     solved = [r for r in rows if r[3] in ("reussie", "corrigee")]
@@ -215,10 +215,10 @@ def main() -> None:
     w = out.append
     w("<!doctype html><html lang='fr'><head><meta charset='utf-8'>")
     w("<meta name='viewport' content='width=device-width, initial-scale=1'>")
-    w("<title>termorch face à Terminal-Bench 4.0</title><style>")
+    w("<title>orcharness face à Terminal-Bench 4.0</title><style>")
     w(STYLE)
     w("</style></head><body><main>")
-    w("<header><h1>termorch face à Terminal-Bench 4.0</h1>")
+    w("<header><h1>orcharness face à Terminal-Bench 4.0</h1>")
     w(
         f"<p class='lede'>{len(played)} tâches jouées sur {len(tasks)} (sans GPU) · "
         f"{len(pending)} en cours · généré le {now}</p></header>"
@@ -233,10 +233,10 @@ def main() -> None:
     w(f"<section class='verdict {verdict_tone}'><h2>Verdict</h2><p class='big'>{verdict}</p><p>")
     w(
         f"Les {len(fixes)} défauts trouvés sont corrigés et commités ; les deux tâches qu'ils bloquaient passent. "
-        f"Codex natif n'a été joué que comme témoin, sur {len(both)} tâches que termorch avait ratées (donc les plus "
-        f"dures) : il en réussit {both_cdx}, termorch {both_esc} en les rejouant, avec le même modèle "
+        f"Codex natif n'a été joué que comme témoin, sur {len(both)} tâches que orcharness avait ratées (donc les plus "
+        f"dures) : il en réussit {both_cdx}, orcharness {both_esc} en les rejouant, avec le même modèle "
         "(<code>gpt-6.1-sol</code>, effort <code>xhigh</code>, recherche web coupée). Quand les deux échouent, "
-        "c'est le plus souvent sur exactement les mêmes tests : la limite vient du modèle, pas de termorch."
+        "c'est le plus souvent sur exactement les mêmes tests : la limite vient du modèle, pas de orcharness."
     )
     if pending:
         w(f" Encore en cours : {', '.join(html.escape(p) for p in pending)}.")
@@ -244,12 +244,12 @@ def main() -> None:
 
     w("<section class='stats'>")
     stats = [
-        (f"{len(solved)}/{len(tasks)}", "tâches réussies au moins une fois par termorch"),
-        (f"{esc_ok}/{esc_n}", "essais termorch réussis (toutes vagues, binaires anciens compris)"),
-        (f"{both_esc} vs {both_cdx}", f"termorch vs Codex sur les {len(both)} tâches témoins (échecs de termorch rejoués)"),
+        (f"{len(solved)}/{len(tasks)}", "tâches réussies au moins une fois par orcharness"),
+        (f"{esc_ok}/{esc_n}", "essais orcharness réussis (toutes vagues, binaires anciens compris)"),
+        (f"{both_esc} vs {both_cdx}", f"orcharness vs Codex sur les {len(both)} tâches témoins (échecs de orcharness rejoués)"),
         (f"{cdx_ok}/{cdx_n}", "essais Codex réussis sur ces tâches témoins"),
         (f"{rayane_ok}/{len(rayane)}", f"tâches de Rayane réussies (Codex : {rayane_codex}/{len(rayane) * 5} essais)"),
-        (str(len(flagged)), "essais termorch arrêtés par le harness, tous avant correctif"),
+        (str(len(flagged)), "essais orcharness arrêtés par le harness, tous avant correctif"),
     ]
     for value, text in stats:
         w(f"<div class='stat'><b>{value}</b><span>{text}</span></div>")
@@ -274,14 +274,14 @@ def main() -> None:
             w(f"<button data-cat='{key}'>{name}</button>")
     w("</div></div><div class='scroll'><table id='t'><thead><tr>")
     for i, head in enumerate(
-        ["Tâche", "Verdict", "termorch", "Codex", "Taux termorch", "Taux Codex", "Coût termorch", "Coût Codex", "Cause et suite"]
+        ["Tâche", "Verdict", "orcharness", "Codex", "Taux orcharness", "Taux Codex", "Coût orcharness", "Coût Codex", "Cause et suite"]
     ):
         w(f"<th data-i='{i}' aria-sort='none'>{head}</th>")
     w("</tr></thead><tbody>")
-    for task, termorch, codex, cat in rows:
+    for task, orcharness, codex, cat in rows:
         name, tone = label[cat]
         a = audit.get(task, {})
-        eo, en = rate(termorch)
+        eo, en = rate(orcharness)
         co, cn = rate(codex)
         ref = RAYANE.get(task)
         ref_html = f"<span class='ref' title='Codex chez Rayane : {ref[0]}/5'>R {ref[0]}/5</span>" if ref else ""
@@ -290,11 +290,11 @@ def main() -> None:
         detail = f"<details><summary>{inline(a.get('classe', ''))}</summary><p>{cause}</p><p class='muted'>Suite : {suite}</p></details>" if a else ""
         w(f"<tr data-cat='{cat}'><td><code>{html.escape(task)}</code> {ref_html}</td>")
         w(f"<td data-v='{cat}'><span class='pill {tone}'>{name}</span></td>")
-        w(f"<td>{' '.join(chip(t) for t in termorch) or '<span class=muted>non jouée</span>'}</td>")
+        w(f"<td>{' '.join(chip(t) for t in orcharness) or '<span class=muted>non jouée</span>'}</td>")
         w(f"<td>{' '.join(chip(t) for t in codex) or '<span class=muted>pas de témoin</span>'}</td>")
         w(f"<td data-v='{eo / en if en else -1:.3f}'>{f'{eo}/{en}' if en else ''}</td>")
         w(f"<td data-v='{co / cn if cn else -1:.3f}'>{f'{co}/{cn}' if cn else ''}</td>")
-        ec, cc = money([t.get("cost") for t in termorch]), money([t.get("cost") for t in codex])
+        ec, cc = money([t.get("cost") for t in orcharness]), money([t.get("cost") for t in codex])
         w(f"<td data-v='{ec[:-2].replace(',', '.') or -1}'>{ec}</td><td data-v='{cc[:-2].replace(',', '.') or -1}'>{cc}</td>")
         w(f"<td class='cause'>{detail}</td></tr>")
     w("</tbody></table></div>")
@@ -351,15 +351,15 @@ def versus(rows: list) -> str:
     def pct(a: int, b: int) -> str:
         return f"{a}/{b} ({round(100 * a / b)} %)" if b else ""
 
-    head = "<tr><th></th><th>termorch</th><th>Codex CLI</th><th>Lecture</th></tr>"
+    head = "<tr><th></th><th>orcharness</th><th>Codex CLI</th><th>Lecture</th></tr>"
     body = [
         ("<b>Liste de Rayane</b> : 16 tâches", "", "", ""),
         ("Tâches réussies", f"{r_solved}/{len(ray)}", f"{sum(1 for r in ray if RAYANE[r[0]][0])}/{len(ray)}", "parité"),
         ("Essais réussis", pct(ro, rn), pct(r_codex, len(ray) * 5),
-         "Codex : 5 essais par tâche chez Rayane ; termorch : 1 à 4 essais ici, les échecs sont rejoués"),
+         "Codex : 5 essais par tâche chez Rayane ; orcharness : 1 à 4 essais ici, les échecs sont rejoués"),
         ("Coût moyen d'un essai", eur(r_cost_esc), eur(r_cost_codex),
          f"chez Rayane, « Unharnessed » : {eur(r_cost_free)} ; coûts relevés par Rayane, barème non vérifié"),
-        (f"<b>Témoins</b> : {len(both)} tâches ratées par termorch au 1er passage, jouées par les deux ici", "", "", ""),
+        (f"<b>Témoins</b> : {len(both)} tâches ratées par orcharness au 1er passage, jouées par les deux ici", "", "", ""),
         ("Tâches réussies au moins une fois", f"{e_tasks}/{len(both)}", f"{c_tasks}/{len(both)}",
          "échantillon biaisé vers les tâches dures"),
         ("Essais réussis", pct(eo, en), pct(co, cn), "même modèle, même effort, même machine"),
@@ -368,7 +368,7 @@ def versus(rows: list) -> str:
     ]
     out = ["<section><h2>Face à Codex CLI</h2>",
            "<p>Même modèle (<code>gpt-6.1-sol</code>, effort <code>xhigh</code>, recherche web coupée). Codex CLI "
-           "0.164.0 est l'agent <code>codex</code> de Harbor ; termorch est le harness de ce dépôt avec son kernel.</p>",
+           "0.164.0 est l'agent <code>codex</code> de Harbor ; orcharness est le harness de ce dépôt avec son kernel.</p>",
            "<div class='scroll'><table class='fixes'><thead>", head, "</thead><tbody>"]
     for label_, a, b, note in body:
         if not a and not b:
@@ -377,9 +377,9 @@ def versus(rows: list) -> str:
             out.append(f"<tr><td>{label_}</td><td><b>{a}</b></td><td><b>{b}</b></td><td class='muted'>{note}</td></tr>")
     out.append("</tbody></table></div>")
     out.append(
-        "<p><strong>En clair :</strong> à modèle égal, termorch résout les mêmes tâches que Codex CLI et rate les "
+        "<p><strong>En clair :</strong> à modèle égal, orcharness résout les mêmes tâches que Codex CLI et rate les "
         "mêmes, souvent sur exactement les mêmes tests. Sur les 16 tâches de Rayane, il coûte moins cher par essai. "
-        "Ce banc ne dit pas que termorch réussit mieux que Codex : avec 2 essais par tâche, l'écart restant tient dans "
+        "Ce banc ne dit pas que orcharness réussit mieux que Codex : avec 2 essais par tâche, l'écart restant tient dans "
         "la variance. Pour un taux comparable, il faudrait jouer Codex sur les 63 tâches, 3 à 5 essais chacun.</p>"
     )
     out.append("</section>")
@@ -387,7 +387,7 @@ def versus(rows: list) -> str:
 
 
 LIMITS = [
-    "Deux essais par tâche au plus, souvent un seul côté termorch : un 0/2 n'est pas un 0/5. Les tâches classées "
+    "Deux essais par tâche au plus, souvent un seul côté orcharness : un 0/2 n'est pas un 0/5. Les tâches classées "
     "« variance » ont réussi au moins une fois chez l'un ou l'autre.",
     "Codex est joué dans nos conditions (Codex 0.164.0, même modèle, effort <code>xhigh</code>, recherche web "
     "coupée) ; le classement public peut utiliser une autre configuration.",

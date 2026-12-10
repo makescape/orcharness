@@ -1,11 +1,11 @@
 //! Session titles and archive state projected from the journal.
 
 use super::{Harness, HarnessError};
-use serde_json::json;
-use termorch_kernel_store::{
+use orcharness_kernel_store::{
     journal::{Event, JournalError},
     turn_edits::TurnEdits,
 };
+use serde_json::json;
 
 pub(super) const MAX_TITLE_CHARS: usize = 120;
 
@@ -145,7 +145,7 @@ mod tests {
 
     #[test]
     fn auto_titles_are_opt_in_and_never_overwrite_a_title_set_during_generation() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();

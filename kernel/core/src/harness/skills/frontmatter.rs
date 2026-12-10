@@ -5,7 +5,7 @@
 //! (a map such as `metadata`, or the rest of a value). Anything else is a warning for
 //! the user, never a stop.
 
-/// What termorch uses of the front matter.
+/// What orcharness uses of the front matter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::harness) struct Frontmatter {
     pub name: String,

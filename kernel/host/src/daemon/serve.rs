@@ -11,6 +11,10 @@ use super::STARTS_WORK;
 use crate::reset::UpdateReservation;
 use crate::rpc::{dispatch, dispatch_client, Request, Response};
 use crate::HarnessHost;
+use orcharness_rpc::methods::{
+    SERVER_METHODS, SERVER_SHUTDOWN, SERVER_SHUTDOWN_FOR_UPDATE, SERVER_VERSION, SUBSCRIBE,
+};
+use orcharness_rpc::Event;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
@@ -24,10 +28,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use termorch_rpc::methods::{
-    SERVER_METHODS, SERVER_SHUTDOWN, SERVER_SHUTDOWN_FOR_UPDATE, SERVER_VERSION, SUBSCRIBE,
-};
-use termorch_rpc::Event;
 
 /// A writer stuck on a client that reads nothing ends instead of living on.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -107,7 +107,7 @@ pub struct Daemon {
 /// sequence (bounded): one that ignores the end of its input, and what it started,
 /// would otherwise outlive the daemon.
 pub(crate) fn exit_after_cleanups() -> ! {
-    use termorch_kernel_core::mcp::{finish_cleanups, EXIT_CLEANUP_LIMIT};
+    use orcharness_kernel_core::mcp::{finish_cleanups, EXIT_CLEANUP_LIMIT};
     finish_cleanups(EXIT_CLEANUP_LIMIT);
     std::process::exit(0);
 }
@@ -225,13 +225,13 @@ impl Daemon {
     fn handle(&self, out: &Outbox, request: Request, client: &crate::reset::gate::Client) {
         let outcome = match request.method.as_str() {
             SERVER_VERSION => Ok(json!(self.version)),
-            SERVER_METHODS => Ok(termorch_rpc::methods::declared()),
+            SERVER_METHODS => Ok(orcharness_rpc::methods::declared()),
             // Every connection gets the events, its own subscription replaced when it
             // subscribes again. Its key is its client's address, unique while it is connected.
             SUBSCRIBE => {
                 let sink = out.clone();
                 let params = if request.params.is_null() {
-                    Ok(termorch_rpc::session::SessionList::default())
+                    Ok(orcharness_rpc::session::SessionList::default())
                 } else {
                     serde_json::from_value(request.params)
                         .map_err(|e| format!("invalid subscription parameters: {e}"))
@@ -270,7 +270,9 @@ impl Daemon {
             .reset(request.params, client)
             .and_then(|(report, _reservation)| {
                 if !out.send(&Response::of(request.id, Ok(report))) || !out.flush(FLUSH_TIMEOUT) {
-                    return Err("reset done but answer not sent: restart termorch to go on".into());
+                    return Err(
+                        "reset done but answer not sent: restart orcharness to go on".into(),
+                    );
                 }
                 self.remove_socket();
                 exit_after_cleanups();
@@ -345,9 +347,9 @@ mod shutdown_tests {
     #[cfg(unix)]
     #[test]
     fn plain_shutdown_reaps_the_installer_and_the_next_preparation_succeeds() {
+        use orcharness_kernel_python::python_env::{prepare, Index, Recipe};
         use std::fs;
         use std::process::Command;
-        use termorch_kernel_python::python_env::{prepare, Index, Recipe};
 
         let root = tempfile::tempdir().unwrap();
         let base = root.path().join("python3");
@@ -441,7 +443,7 @@ esac
             fs::read_to_string(root.path().join("work")).unwrap(),
             old_work
         );
-        termorch_kernel_python::python_env::remove(&prepared.env.dir).unwrap();
+        orcharness_kernel_python::python_env::remove(&prepared.env.dir).unwrap();
     }
 
     #[test]
@@ -480,7 +482,7 @@ mod tests {
         let daemon = Daemon::new(
             HarnessHost::open(data.clone()),
             "test".into(),
-            data.join("termorch-kerneld.sock"),
+            data.join("orcharness-kerneld.sock"),
         );
         let ready = daemon.host.ready_ref().unwrap();
         let caller = ready.reset.client().unwrap();
@@ -530,7 +532,7 @@ mod tests {
             std::fs::write(runtime.join("login-reaped"), "done").unwrap();
             Ok(crate::accounts::LoginEnd::Cancelled)
         });
-        let daemon = Daemon::new(host, "test".into(), data.join("termorch-kerneld.sock"));
+        let daemon = Daemon::new(host, "test".into(), data.join("orcharness-kerneld.sock"));
         let client = daemon.host.ready_ref().unwrap().reset.client().unwrap();
         let (server, reader) = UnixStream::pair().unwrap();
         reader

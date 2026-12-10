@@ -1,7 +1,7 @@
-//! Termorch's MCP server, as far as it answers without the engine: everything but `tools/call`.
+//! Orcharness's MCP server, as far as it answers without the engine: everything but `tools/call`.
 use crate::MCP_SERVER;
+use orcharness_kernel_core::engine::{tool_input_schema, Capabilities};
 use serde_json::{json, Value};
-use termorch_kernel_core::engine::{tool_input_schema, Capabilities};
 
 /// Name of the tool that runs a cell, for every provider.
 pub const TOOL_NAME: &str = "run_code";
@@ -91,12 +91,12 @@ mod tests {
     }
 
     /// A server with `codemode: false`: the bridge server lists its tools after
-    /// termorch's, and the engine serves their calls.
+    /// orcharness's, and the engine serves their calls.
     #[test]
     fn the_bridge_lists_and_serves_a_native_mcp_tool() {
         let native = Capabilities {
             mcp: true,
-            mcp_tools: vec![termorch_kernel_core::engine::ToolSpec {
+            mcp_tools: vec![orcharness_kernel_core::engine::ToolSpec {
                 name: "gh_get-issue".into(),
                 description: "Get one issue".into(),
                 input_schema: json!({ "type": "object" }),

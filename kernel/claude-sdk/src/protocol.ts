@@ -2,12 +2,12 @@ import { EventEmitter } from 'node:events'
 import { z } from 'zod'
 import packageJson from '../package.json'
 
-// 2: `--termorch-sdk-harness-compaction`, and a kept session no longer turns compaction off.
-export const VERSION = 3
+// 4: Orcharness bridge options use the --orcharness-sdk- prefix.
+export const VERSION = 4
 export const SDK_VERSION = z.string().regex(/^\d+\.\d+\.\d+$/)
   .parse(packageJson.dependencies['@anthropic-ai/claude-agent-sdk'])
 
-// termorch's own tools, and the native MCP tools of a server with `codemode: false`
+// orcharness's own tools, and the native MCP tools of a server with `codemode: false`
 // named as OpenCode names them (`gh_get-issue`): what an API tool name takes.
 export const toolDefinition = z.object({
   name: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
@@ -36,24 +36,24 @@ export function argumentsFor(args: string[]) {
   const values = new Map<string, string>()
   const switches = new Set(['-p', '--verbose', '--no-session-persistence', '--disable-slash-commands',
     '--include-partial-messages', '--strict-mcp-config', '--exclude-dynamic-system-prompt-sections',
-    '--setting-sources=', '--safe-mode', '--termorch-sdk-harness-compaction'])
-  const pairs = new Set(['--termorch-sdk-cli', '--output-format', '--input-format', '--model', '--effort',
+    '--setting-sources=', '--safe-mode', '--orcharness-sdk-harness-compaction'])
+  const pairs = new Set(['--orcharness-sdk-cli', '--output-format', '--input-format', '--model', '--effort',
     '--fast-mode', '--append-system-prompt', '--tools', '--mcp-config', '--permission-mode',
-    '--permission-prompt-tool', '--allowedTools', '--termorch-sdk-resume', '--termorch-sdk-session'])
+    '--permission-prompt-tool', '--allowedTools', '--orcharness-sdk-resume', '--orcharness-sdk-session'])
   for (let i = 0; i < args.length; i++) {
     const key = args[i]
     if (switches.has(key)) continue
     if (!pairs.has(key) || i + 1 === args.length) throw new Error(`Unsupported SDK bridge argument: ${key}`)
     values.set(key, args[++i])
   }
-  const executable = values.get('--termorch-sdk-cli')
+  const executable = values.get('--orcharness-sdk-cli')
   if (!executable || !executable.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(executable)) {
     throw new Error('An absolute Claude Code executable is required')
   }
   if (values.get('--tools') !== '') throw new Error('Built-in tools must be disabled')
-  // A kept session is not one termorch compacts: only the harness's compaction turns Claude Code's off.
+  // A kept session is not one orcharness compacts: only the harness's compaction turns Claude Code's off.
   return { executable, values, persistent: !args.includes('--no-session-persistence'),
-    harnessCompaction: args.includes('--termorch-sdk-harness-compaction') }
+    harnessCompaction: args.includes('--orcharness-sdk-harness-compaction') }
 }
 
 /** A queue preserves user messages while a previous turn awaits tool results. */

@@ -68,7 +68,7 @@ const CHANGES_THROUGH_FCNTL: &str = "(deny system-fcntl (fcntl-command 80) (fcnt
 // `Pool`, `ProcessPoolExecutor`, joblib), POSIX shared memory and pseudo-terminals.
 // A named semaphore outlives the kernel that made it (killing it closes its handles,
 // not its names) and counts against a machine-wide quota: a cell could leave enough
-// behind for unrelated applications to get `ENOSPC`, and termorch can neither bound
+// behind for unrelated applications to get `ENOSPC`, and orcharness can neither bound
 // nor reclaim them. A named segment, even under a fixed shape such as OpenMP's
 // `/__KMP_REGISTERED_LIB_<pid>`, is a byte channel between sandboxes of the same user.
 // `tests/seatbelt.rs` keeps `multiprocessing.Lock()` failing.
@@ -112,7 +112,7 @@ fn regex_escape(path: &str) -> String {
 pub fn seatbelt_policy(profile: &SandboxProfile) -> Result<String, SandboxError> {
     // Seatbelt matches resolved paths (/var → /private/var on macOS).
     let resolve = |path: &PathBuf| -> Result<String, SandboxError> {
-        let resolved = termorch_kernel_platform::canonicalize(path)
+        let resolved = orcharness_kernel_platform::canonicalize(path)
             .map_err(|_| SandboxError::Missing(path.clone()))?;
         let text = resolved
             .to_str()
@@ -155,7 +155,7 @@ pub fn seatbelt_policy(profile: &SandboxProfile) -> Result<String, SandboxError>
         let mut node = PathBuf::from(resolve(&existing.to_path_buf())?);
         node.extend(rest.iter().rev());
         let mut found = vec![node];
-        if let Ok(target) = termorch_kernel_platform::canonicalize(path) {
+        if let Ok(target) = orcharness_kernel_platform::canonicalize(path) {
             if target != found[0] {
                 found.push(target);
             }
@@ -396,7 +396,7 @@ mod tests {
             "task paths must be re-allowed after the home denial"
         );
         assert!(policy.contains(
-            &*termorch_kernel_platform::canonicalize(&worktree)
+            &*orcharness_kernel_platform::canonicalize(&worktree)
                 .unwrap()
                 .to_string_lossy()
         ));
@@ -419,7 +419,7 @@ mod tests {
         assert!(!policy.contains("network-inbound") && !policy.contains("network-bind"));
         // The home stays denied; only the account directory comes back.
         let deny = policy.find("(deny file-read*").unwrap();
-        let account = termorch_kernel_platform::canonicalize(&account).unwrap();
+        let account = orcharness_kernel_platform::canonicalize(&account).unwrap();
         let allow = policy
             .find(&format!(
                 "(allow file-write* (subpath \"{}\"",
@@ -577,7 +577,7 @@ mod tests {
             loopback_ports: Vec::new(),
         };
         let policy = seatbelt_policy(&profile(".claude.json")).unwrap();
-        let home = termorch_kernel_platform::canonicalize(&home).unwrap();
+        let home = orcharness_kernel_platform::canonicalize(&home).unwrap();
         let home = home.to_str().unwrap();
         let rule = format!(
             "(allow file-read* file-write* (regex #\"^{}/\\.claude\\.json(\\.[^/]+)?$\"))",

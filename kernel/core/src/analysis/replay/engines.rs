@@ -4,10 +4,10 @@ use super::{short, text, TaskCheck};
 use crate::analysis::Severity;
 use crate::engine::DELEGATE_TOOL;
 use crate::engine_tools::WORKER_TOOLS;
+use orcharness_kernel_store::journal::Event;
 use serde_json::Value;
-use termorch_kernel_store::journal::Event;
 
-/// The tool every termorch session of Claude Code has.
+/// The tool every orcharness session of Claude Code has.
 const RUN_CODE_TOOL: &str = "run_code";
 
 impl TaskCheck<'_> {
@@ -31,7 +31,7 @@ impl TaskCheck<'_> {
                 self.claude_cost.add(payload);
                 self.summary.cost_usd = self.claude_cost.total();
             }
-            "engine.claude.init" if self.engine_is("termorch-claude") => {
+            "engine.claude.init" if self.engine_is("orcharness-claude") => {
                 let tools: Vec<&str> = payload
                     .get("tools")
                     .and_then(Value::as_array)
@@ -100,7 +100,7 @@ impl TaskCheck<'_> {
                 } else {
                     method
                 };
-                let message = format!("engine request refused by termorch: {method}");
+                let message = format!("engine request refused by orcharness: {method}");
                 self.report(Severity::Info, "engine.declined", event, message);
             }
             _ => {}

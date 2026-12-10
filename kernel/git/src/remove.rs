@@ -6,18 +6,18 @@ use crate::GitError;
 use std::ffi::OsStr;
 use std::path::Path;
 
-/// Removes the checkpoint ref of a deleted task from termorch's own repository of
+/// Removes the checkpoint ref of a deleted task from orcharness's own repository of
 /// a folder (`git_dir`). Its commits go with git's next garbage collection.
 pub fn remove_checkpoints(git_dir: &Path, task_id: &str) -> Result<(), GitError> {
     validate_task_id(task_id)?;
-    let git_dir = termorch_kernel_platform::canonicalize(git_dir).map_err(GitError::Spawn)?;
+    let git_dir = orcharness_kernel_platform::canonicalize(git_dir).map_err(GitError::Spawn)?;
     // These commands only touch refs. Override core.worktree for this invocation
     // because the original folder can be gone while its private history remains.
     let git = |args: &[&str]| git_separate(&git_dir, &git_dir, args, &[]);
-    let checkpoints = format!("refs/termorch/checkpoints/{task_id}");
+    let checkpoints = format!("refs/orcharness/checkpoints/{task_id}");
     git(&["update-ref", "-d", &checkpoints])?;
     for name in ["before", "after", "from", "to"] {
-        let reference = format!("refs/termorch/apply/{task_id}/{name}");
+        let reference = format!("refs/orcharness/apply/{task_id}/{name}");
         git(&["update-ref", "-d", &reference])?;
     }
     remove_plan_refs(task_id, git)
@@ -33,7 +33,7 @@ fn remove_plan_refs(
     task_id: &str,
     git: impl Fn(&[&str]) -> Result<String, GitError>,
 ) -> Result<(), GitError> {
-    let prefix = format!("refs/termorch/plans/{task_id}/");
+    let prefix = format!("refs/orcharness/plans/{task_id}/");
     let refs = git(&["for-each-ref", "--format=%(refname)", &prefix])?;
     for reference in refs.lines() {
         if reference.starts_with(&prefix) {
@@ -68,7 +68,7 @@ pub fn remove_task(repo: &Path, path: &Path, task_id: &str) -> Result<(), GitErr
     }
     if repository {
         git_direct(repo, ["worktree", "prune"], &[])?;
-        let checkpoints = format!("refs/termorch/checkpoints/{task_id}");
+        let checkpoints = format!("refs/orcharness/checkpoints/{task_id}");
         if git_direct(
             repo,
             ["rev-parse", "--verify", "--quiet", &checkpoints],
@@ -79,7 +79,7 @@ pub fn remove_task(repo: &Path, path: &Path, task_id: &str) -> Result<(), GitErr
             git_direct(repo, ["update-ref", "-d", &checkpoints], &[])?;
         }
         for name in ["before", "after", "from", "to"] {
-            let reference = format!("refs/termorch/apply/{task_id}/{name}");
+            let reference = format!("refs/orcharness/apply/{task_id}/{name}");
             git_direct(repo, ["update-ref", "-d", &reference], &[])?;
         }
         remove_plan_commits(repo, task_id)?;
@@ -106,7 +106,7 @@ mod tests {
         let commit = worktree.freeze_now("plan base", &scratch).unwrap();
         // Pins as earlier versions wrote them for their automatic plans.
         for owner in ["plan-owner", "plan-owner-other"] {
-            let reference = format!("refs/termorch/plans/{owner}/{commit}");
+            let reference = format!("refs/orcharness/plans/{owner}/{commit}");
             git(
                 &repo,
                 ["update-ref", reference.as_str(), commit.as_str()],
@@ -121,13 +121,17 @@ mod tests {
 
         let refs = git(
             &repo,
-            ["for-each-ref", "--format=%(refname)", "refs/termorch/plans"],
+            [
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/orcharness/plans",
+            ],
             &[],
         )
         .unwrap();
         assert_eq!(
             refs.trim(),
-            format!("refs/termorch/plans/plan-owner-other/{commit}")
+            format!("refs/orcharness/plans/plan-owner-other/{commit}")
         );
     }
 
@@ -155,7 +159,7 @@ mod tests {
             &worktree.commit_of(&worktree.checkpoint_ref).unwrap(),
         )
         .unwrap();
-        let refs = || git(&repo, ["for-each-ref", "refs/termorch"], &[]).unwrap();
+        let refs = || git(&repo, ["for-each-ref", "refs/orcharness"], &[]).unwrap();
         assert!(refs().contains("t-1"));
 
         remove_task(&repo, &path, "t-1").unwrap();

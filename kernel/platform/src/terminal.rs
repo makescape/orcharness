@@ -1,6 +1,6 @@
-//! Opens a script in a terminal window of the user's: for what needs a TTY that termorch
+//! Opens a script in a terminal window of the user's: for what needs a TTY that orcharness
 //! does not hold, such as an agent's provider login, whose key is typed there and never
-//! crosses termorch. macOS opens it with Terminal; Linux tries `$TERMINAL`, then the usual
+//! crosses orcharness. macOS opens it with Terminal; Linux tries `$TERMINAL`, then the usual
 //! emulators; elsewhere, or when none is found, the caller shows the command to run.
 use std::ffi::OsString;
 use std::io;

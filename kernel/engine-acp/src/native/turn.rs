@@ -3,8 +3,8 @@
 use super::{err, permission, NativeAcpEngine};
 use crate::engine::turn::{model_activity, turn_tokens};
 use crate::rpc::{self, Incoming};
+use orcharness_kernel_core::engine::{DeltaKind, EngineError, EngineStep};
 use serde_json::{json, Value};
-use termorch_kernel_core::engine::{DeltaKind, EngineError, EngineStep};
 
 const METHOD_NOT_FOUND: i64 = -32601;
 const REFUSED: i64 = -32000;
@@ -49,8 +49,8 @@ impl NativeAcpEngine {
             return Ok(());
         };
         if method != "session/request_permission" {
-            // It was told it has neither files nor terminals of termorch's.
-            let text = format!("{method} not supported by termorch");
+            // It was told it has neither files nor terminals of orcharness's.
+            let text = format!("{method} not supported by orcharness");
             return self
                 .process()?
                 .respond_error(&id, METHOD_NOT_FOUND, &text)
@@ -134,12 +134,12 @@ impl NativeAcpEngine {
                     });
                 }
             }
-            // Usage, modes, plans, commands and notices change nothing termorch holds.
+            // Usage, modes, plans, commands and notices change nothing orcharness holds.
             _ => {}
         }
         if let Some(deadline) = waited_for.filter(|_| self.prompt_accepted) {
             if let Some(at) =
-                termorch_kernel_core::engine::live_activity(deadline, std::time::Instant::now())
+                orcharness_kernel_core::engine::live_activity(deadline, std::time::Instant::now())
             {
                 self.last_activity = Some(at);
             }
@@ -156,7 +156,7 @@ impl NativeAcpEngine {
             Ok(result) => result,
             Err(error) => {
                 let text = error.to_string();
-                self.refusal = termorch_kernel_core::refusal::classify_text(&text);
+                self.refusal = orcharness_kernel_core::refusal::classify_text(&text);
                 self.failed = Some(with_login_hint(self.config.agent.name, text));
                 return;
             }
@@ -207,7 +207,7 @@ impl NativeAcpEngine {
 }
 
 /// A failed prompt that reads like a missing sign-in says how to sign in, in French. The
-/// sign-in happens in the agent itself: termorch never handles its credentials.
+/// sign-in happens in the agent itself: orcharness never handles its credentials.
 fn with_login_hint(agent: &str, text: String) -> String {
     let lower = text.to_lowercase();
     let login = [

@@ -1,4 +1,4 @@
-//! A search as the model asks for it (`termorch.grep(...)` in Python), with
+//! A search as the model asks for it (`orcharness.grep(...)` in Python), with
 //! every bound checked before anything runs. Same shape as Cursor's grep tool.
 use serde::Deserialize;
 use serde_json::Value;

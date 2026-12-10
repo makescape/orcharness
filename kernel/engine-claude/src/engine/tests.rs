@@ -2,8 +2,8 @@ use super::*;
 use std::process::Command;
 
 fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
-    let Some(python) = termorch_kernel_python::find_python() else {
-        termorch_kernel_sandbox::testing::skip("Python unavailable for the scripted transport");
+    let Some(python) = orcharness_kernel_python::find_python() else {
+        orcharness_kernel_sandbox::testing::skip("Python unavailable for the scripted transport");
         return None;
     };
     let mut command = Command::new(python);
@@ -25,7 +25,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
         web_search_version: None,
         turn_timeout,
         deadline: None,
-        activity_window: termorch_kernel_core::engine::ACTIVITY_WINDOW,
+        activity_window: orcharness_kernel_core::engine::ACTIVITY_WINDOW,
         last_activity: None,
         last_progress: Instant::now(),
         awaiting_answer: false,
@@ -68,18 +68,18 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
 }
 
 #[test]
-fn only_an_unanswered_main_thread_output_cut_in_termorch_kernel_mode_triggers_recovery() {
+fn only_an_unanswered_main_thread_output_cut_in_orcharness_kernel_mode_triggers_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let Some(mut engine) = scripted(dir.path(), "hang") else {
         return;
     };
     for (mode, parent, block, stop, expected) in [
-        (Mode::Termorch, None, "thinking", "max_tokens", true),
-        (Mode::Termorch, None, "text", "max_tokens", false),
-        (Mode::Termorch, None, "tool_use", "max_tokens", false),
-        (Mode::Termorch, None, "thinking", "end_turn", false),
+        (Mode::Orcharness, None, "thinking", "max_tokens", true),
+        (Mode::Orcharness, None, "text", "max_tokens", false),
+        (Mode::Orcharness, None, "tool_use", "max_tokens", false),
+        (Mode::Orcharness, None, "thinking", "end_turn", false),
         (
-            Mode::Termorch,
+            Mode::Orcharness,
             Some("parent"),
             "thinking",
             "max_tokens",
@@ -236,8 +236,8 @@ fn mail_claude_acceptance_waits_for_provider_content_and_resets_each_turn() {
 
 #[test]
 fn web_search_only_advertises_websearch_and_reports_usage() {
-    if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-        || termorch_kernel_sandbox::unwrapped()
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+        || orcharness_kernel_sandbox::unwrapped()
     {
         return;
     }
@@ -248,7 +248,7 @@ fn web_search_only_advertises_websearch_and_reports_usage() {
     // The fake transport is deliberately unsandboxed. Production builds a
     // fresh engine profile in connect_web_search.
     engine.web_search = Some(
-        termorch_kernel_core::engine::WebSearchSandbox::new(dir.path(), &dir.path().join("data"))
+        orcharness_kernel_core::engine::WebSearchSandbox::new(dir.path(), &dir.path().join("data"))
             .unwrap(),
     );
     let search = engine.web_search.as_ref().unwrap();
@@ -310,7 +310,7 @@ fn a_turn_refused_by_a_used_up_window_says_which_and_when_it_reopens() {
     }
     assert_eq!(
         engine.refusal(),
-        Some(termorch_kernel_core::refusal::Refusal::Quota {
+        Some(orcharness_kernel_core::refusal::Refusal::Quota {
             limit: Some("seven_day".into()),
             resets_at_ms: Some(1_800_000_000_000),
         })
@@ -328,7 +328,7 @@ fn a_turn_refused_by_a_used_up_window_says_which_and_when_it_reopens() {
         .unwrap();
     assert_eq!(
         engine.refusal(),
-        Some(termorch_kernel_core::refusal::Refusal::RateLimited {
+        Some(orcharness_kernel_core::refusal::Refusal::RateLimited {
             retry_after_ms: None
         })
     );
@@ -397,10 +397,10 @@ fn a_bridge_that_ends_before_initialize_falls_back_once_to_the_shipped_one() {
     let bridge = |folder: &str, script: String| {
         let folder = dir.path().join(folder);
         std::fs::create_dir_all(&folder).unwrap();
-        let path = folder.join("termorch-kernel-claude-sdk");
+        let path = folder.join("orcharness-kernel-claude-sdk");
         std::fs::write(&path, &script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let metadata = json!({ "executable": "termorch-kernel-claude-sdk",
+        let metadata = json!({ "executable": "orcharness-kernel-claude-sdk",
             "protocolVersion": crate::sdk::PROTOCOL_VERSION,
             "sha256": format!("{:x}", Sha256::digest(script.as_bytes())) });
         std::fs::write(folder.join(crate::sdk::METADATA), metadata.to_string()).unwrap();
@@ -410,7 +410,7 @@ fn a_bridge_that_ends_before_initialize_falls_back_once_to_the_shipped_one() {
     let chosen = bridge(
         "data",
         format!(
-            "#!/bin/sh\nread line\necho \"error: unknown option '--termorch-sdk-harness-compaction' {FAKE_KEY}\" >&2\nexit 2\n"
+            "#!/bin/sh\nread line\necho \"error: unknown option '--orcharness-sdk-harness-compaction' {FAKE_KEY}\" >&2\nexit 2\n"
         ),
     );
     let shipped = bridge(
@@ -511,19 +511,19 @@ fn a_bridge_ending_before_the_answer_is_seen_whichever_comes_first() {
 /// Code is given, with a program installed elsewhere than the data.
 #[test]
 fn a_search_never_reads_the_data_directory_whatever_its_engine_had() {
-    if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-        || termorch_kernel_sandbox::unwrapped()
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+        || orcharness_kernel_sandbox::unwrapped()
     {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let private = dir.path().join("private");
-    let search = termorch_kernel_core::engine::WebSearchSandbox::new(dir.path(), &data).unwrap();
+    let search = orcharness_kernel_core::engine::WebSearchSandbox::new(dir.path(), &data).unwrap();
     // Its engine unconfined, then confined with a denied folder of its own.
     let parents = [
         None,
-        Some(termorch_kernel_sandbox::EngineSandbox {
+        Some(orcharness_kernel_sandbox::EngineSandbox {
             denied: vec![private.clone()],
             ..Default::default()
         }),

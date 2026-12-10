@@ -4,7 +4,7 @@
 //! model is asked and nothing is charged; it works signed out.
 //!
 //! ```text
-//! cargo run -p termorch-kernel-engine-claude --example start_timing -- <data dir> [options]
+//! cargo run -p orcharness-kernel-engine-claude --example start_timing -- <data dir> [options]
 //!   --no-sandbox     without the engine sandbox (the comparison point)
 //!   --no-bridge      `claude -p` instead of the Agent SDK bridge
 //!   --bridge <path>  the bridge to use (default: kernel/claude-sdk/dist of this checkout)
@@ -24,15 +24,15 @@
 //! `<data dir>` is a harness data directory: the default account's `claude-home` in it is
 //! used as it is, so a signed-in folder gives the signed-in timings. Never point it at a
 //! folder a running daemon holds unless that is what is being measured.
+use orcharness_kernel_engine_claude::engine::mcp_reply;
+use orcharness_kernel_engine_claude::stream::ClaudeProcess;
+use orcharness_kernel_engine_claude::{auth, ClaudeConfig, Mode, MCP_SERVER};
 use serde_json::json;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use termorch_kernel_engine_claude::engine::mcp_reply;
-use termorch_kernel_engine_claude::stream::ClaudeProcess;
-use termorch_kernel_engine_claude::{auth, ClaudeConfig, Mode, MCP_SERVER};
 
 fn main() {
-    termorch_kernel_sandbox::run_launcher_if_asked();
+    orcharness_kernel_sandbox::run_launcher_if_asked();
     let mut arguments = std::env::args().skip(1);
     let Some(data) = arguments.next().map(PathBuf::from) else {
         eprintln!(
@@ -43,7 +43,7 @@ fn main() {
     let (mut sandbox, mut bridge, mut runs, mut status) = (true, true, 3, true);
     let mut bridge_path = PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../claude-sdk/dist/termorch-kernel-claude-sdk"
+        "/../claude-sdk/dist/orcharness-kernel-claude-sdk"
     ))
     .with_extension(std::env::consts::EXE_EXTENSION);
     let mut extra: Vec<(String, String)> = Vec::new();
@@ -68,14 +68,14 @@ fn main() {
                 let words: Vec<String> = arguments.by_ref().collect();
                 std::fs::create_dir_all(data.join("claude-home")).unwrap();
                 let home =
-                    termorch_kernel_platform::canonicalize(data.join("claude-home")).unwrap();
+                    orcharness_kernel_platform::canonicalize(data.join("claude-home")).unwrap();
                 let program = PathBuf::from(&words[0]);
-                let profile = termorch_kernel_sandbox::EngineSandbox::default()
+                let profile = orcharness_kernel_sandbox::EngineSandbox::default()
                     .profile(&program, std::slice::from_ref(&home));
                 let mut command =
-                    termorch_kernel_sandbox::command(&program, &words[1..], &profile).unwrap();
+                    orcharness_kernel_sandbox::command(&program, &words[1..], &profile).unwrap();
                 command.current_dir(&home);
-                termorch_kernel_sandbox::set_home(&mut command, &home, &home);
+                orcharness_kernel_sandbox::set_home(&mut command, &home, &home);
                 let start = Instant::now();
                 let status = command.status();
                 println!();
@@ -92,21 +92,21 @@ fn main() {
         }
     }
     std::fs::create_dir_all(&data).unwrap();
-    let data = termorch_kernel_platform::canonicalize(&data).unwrap();
+    let data = orcharness_kernel_platform::canonicalize(&data).unwrap();
     let worktree = data.join("worktrees").join("start-timing");
     std::fs::create_dir_all(&worktree).unwrap();
 
     let mut config = ClaudeConfig::isolated(&data);
-    config.mode = Mode::Termorch;
+    config.mode = Mode::Orcharness;
     if sandbox {
-        config.sandbox = Some(termorch_kernel_sandbox::EngineSandbox {
+        config.sandbox = Some(orcharness_kernel_sandbox::EngineSandbox {
             writable: Vec::new(),
             readable: vec![data.join("worktrees")],
             denied: Vec::new(),
         });
     }
     if bridge {
-        config.sdk_bridge = Some(termorch_kernel_platform::canonicalize(&bridge_path).unwrap());
+        config.sdk_bridge = Some(orcharness_kernel_platform::canonicalize(&bridge_path).unwrap());
     }
     println!(
         "sandbox={sandbox} bridge={bridge} program={:?} data={}",
@@ -117,7 +117,7 @@ fn main() {
         println!("-- run {run}");
         if prepared {
             let start = Instant::now();
-            let engine = termorch_kernel_engine_claude::engine::ClaudeEngine::connect_started(
+            let engine = orcharness_kernel_engine_claude::engine::ClaudeEngine::connect_started(
                 config.clone(),
                 Duration::from_secs(60),
                 worktree.clone(),

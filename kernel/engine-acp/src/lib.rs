@@ -1,21 +1,21 @@
 //! Agents of the Agent Client Protocol (<https://agentclientprotocol.com>, version 1):
-//! JSON-RPC 2.0 over the agent's stdio, termorch being the client. One agent process
+//! JSON-RPC 2.0 over the agent's stdio, orcharness being the client. One agent process
 //! per task, one ACP session in it: the conversation spans turns, like a Codex thread.
 //!
-//! The model acts only through termorch's kernel:
-//! - `run_code` (and `delegate`) is an MCP server termorch hosts, handed to the agent in
+//! The model acts only through orcharness's kernel:
+//! - `run_code` (and `delegate`) is an MCP server orcharness hosts, handed to the agent in
 //!   `session/new`; the agent reaches it through a stdio bridge ([`bridge`]), the only
 //!   transport every ACP agent has, which needs no port the engine sandbox would refuse;
-//! - `fs/*` and `terminal/*`, which termorch declares, become `run_code` cells written by
-//!   termorch ([`client`]): the policy, the cards of the mode and the kernel apply to them;
-//! - `session/request_permission` is answered by termorch ([`check::permission_answer`]):
+//! - `fs/*` and `terminal/*`, which orcharness declares, become `run_code` cells written by
+//!   orcharness ([`client`]): the policy, the cards of the mode and the kernel apply to them;
+//! - `session/request_permission` is answered by orcharness ([`check::permission_answer`]):
 //!   the card is the one of the cell that does the work, never a second one.
 //!
 //! ACP does not list an agent's own tools. An agent is started only if it is an entry
 //! of [`AGENTS`] answering `initialize` with the name and validated version of that
 //! entry ([`check::check_initialize`]), launched with the arguments and environment
-//! that keep it on termorch's tools ([`opencode`]); during a turn, one of its tools that edits, runs or reads without
-//! going through termorch stops the session ([`check::Tracker`]).
+//! that keep it on orcharness's tools ([`opencode`]); during a turn, one of its tools that edits, runs or reads without
+//! going through orcharness stops the session ([`check::Tracker`]).
 pub mod bridge;
 pub mod catalog;
 pub mod check;
@@ -34,26 +34,26 @@ pub mod setup;
 #[path = "../../cli/tests/support/executable.rs"]
 mod executable_fixture;
 
-pub use termorch_kernel_sandbox::EngineSandbox;
+pub use orcharness_kernel_sandbox::EngineSandbox;
 
+use orcharness_kernel_core::engine_env;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-use termorch_kernel_core::engine_env;
 
 /// Whether this build compiles the native ACP agents ([`native`], feature `agy`), whose
 /// modules then count in the contracts of this crate.
 pub const NATIVE: bool = cfg!(feature = "agy");
 
-/// The ACP version termorch speaks (`protocolVersion` of `initialize`).
+/// The ACP version orcharness speaks (`protocolVersion` of `initialize`).
 pub const PROTOCOL_VERSION: u64 = 1;
 
-/// Name of the MCP server termorch hosts for the agent; the model sees `run_code` and
+/// Name of the MCP server orcharness hosts for the agent; the model sees `run_code` and
 /// `delegate` under it. Neutral, like Claude Code's (DEV-ESC-60).
 pub const MCP_SERVER: &str = "kernel";
 
-/// An ACP agent termorch knows: how it is found and started, and what it must say it is.
+/// An ACP agent orcharness knows: how it is found and started, and what it must say it is.
 #[derive(Debug)]
 pub struct AcpAgent {
     /// Its id in the registry, the journal (`engine.<id>.…` events), the commands and
@@ -63,7 +63,7 @@ pub struct AcpAgent {
     /// Key of the logo the window draws; an unknown key gets the generic one.
     pub logo: &'static str,
     /// The program on this machine (its own login lives with it), given the data
-    /// directory, where termorch may have installed it.
+    /// directory, where orcharness may have installed it.
     pub program: fn(&Path) -> OsString,
     /// Its arguments: ACP over stdio; with `env`, its own editing and shell tools off.
     pub args: &'static [&'static str],
@@ -74,13 +74,13 @@ pub struct AcpAgent {
     pub version: &'static str,
     /// Its own variables, given its folder in the data directory, whose subfolders it
     /// creates: where it keeps its configuration, login and data, and what keeps it on
-    /// termorch's tools. Set on top of the launch environment.
+    /// orcharness's tools. Set on top of the launch environment.
     pub env: fn(&Path) -> std::io::Result<AgentEnv>,
     /// It talks to a server of its own on the loopback: under the engine sandbox it gets
     /// `Services::EngineLoopback` (Seatbelt: the machine's loopback; Linux: a network
     /// namespace of its own, the machine's ports of [`AcpConfig::loopback_ports`] forwarded).
     pub loopback: bool,
-    /// What termorch does for it outside its sessions: install it, read its version, and
+    /// What orcharness does for it outside its sessions: install it, read its version, and
     /// its providers' connections ([`setup`]); `None`: nothing, its user does it.
     pub setup: Option<&'static setup::AgentSetup>,
 }
@@ -90,14 +90,14 @@ pub struct AcpAgent {
 /// gives a network namespace of its own (`loopback_status`); an AppContainer never
 /// can. Never unsandboxed instead.
 pub fn loopback_confinable() -> bool {
-    termorch_kernel_sandbox::loopback_status().is_ok()
+    orcharness_kernel_sandbox::loopback_status().is_ok()
 }
 
 /// The refusal of an agent with a local server ([`AcpAgent::loopback`]) where
 /// [`loopback_confinable`] is false: the missing prerequisite and what to do, in the
 /// user's language.
 pub fn loopback_unsandboxable(agent: &str) -> String {
-    let missing = termorch_kernel_sandbox::loopback_status()
+    let missing = orcharness_kernel_sandbox::loopback_status()
         .err()
         .unwrap_or("sandbox loopback unavailable");
     format!(
@@ -115,7 +115,7 @@ pub fn no_env(_: &Path) -> std::io::Result<AgentEnv> {
     Ok(Vec::new())
 }
 
-/// The ACP agents termorch can start, one registry entry each (`termorch-kernel-host`), each
+/// The ACP agents orcharness can start, one registry entry each (`orcharness-kernel-host`), each
 /// validated by its contract test.
 pub static AGENTS: &[AcpAgent] = &[opencode::OPENCODE];
 
@@ -136,8 +136,8 @@ fn starting() -> std::sync::MutexGuard<'static, ()> {
 
 /// `name` along the PATH of the user's login shell, else the bare name.
 pub fn program_on_path(name: &str) -> OsString {
-    let path = termorch_kernel_platform::shell_path::login_path();
-    termorch_kernel_platform::shell_path::find_all(name, &path)
+    let path = orcharness_kernel_platform::shell_path::login_path();
+    orcharness_kernel_platform::shell_path::find_all(name, &path)
         .into_iter()
         .next()
         .map_or_else(|| name.into(), PathBuf::into_os_string)
@@ -151,13 +151,13 @@ pub struct AcpConfig {
     /// Added to the agent's environment.
     pub env: Vec<(OsString, OsString)>,
     /// Vault values applied last, never rendered by Debug nor written to configuration.
-    pub secret_env: termorch_kernel_core::engine_env::SecretEnv,
+    pub secret_env: orcharness_kernel_core::engine_env::SecretEnv,
     /// The agent's folder in the data directory: its temporary files and the bridge
     /// of the MCP server, the only one it may write under the engine sandbox.
     pub work_dir: PathBuf,
     /// Kernel helpers announced to the model, from the flags.
-    pub capabilities: termorch_kernel_core::engine::Capabilities,
-    /// The project rules termorch read for the task (`Task::rules`).
+    pub capabilities: orcharness_kernel_core::engine::Capabilities,
+    /// The project rules orcharness read for the task (`Task::rules`).
     pub rules: Option<String>,
     /// Operator note after the instructions (the recap of a reopened task).
     pub extra_instructions: Option<String>,
@@ -174,7 +174,7 @@ pub struct AcpConfig {
     /// The versions `initialize` may answer ([`check::check_initialize`]): the agent's
     /// validated one alone, as the contract test runs it. The app, the CLI and the bench
     /// ([`opencode::on_machine`]) set the version of the program they chose, the machine's
-    /// latest when termorch runs it (DEV-ESC-82, `termorch_kernel_core::engine_program`).
+    /// latest when orcharness runs it (DEV-ESC-82, `orcharness_kernel_core::engine_program`).
     pub accepted_versions: Vec<String>,
 }
 
@@ -210,9 +210,9 @@ impl AcpConfig {
         self
     }
 
-    /// Instructions of termorch mode, the same block as every engine gets.
+    /// Instructions of orcharness mode, the same block as every engine gets.
     pub fn instructions(&self) -> String {
-        termorch_kernel_core::engine::compose_instructions(
+        orcharness_kernel_core::engine::compose_instructions(
             &self.capabilities.instructions(),
             self.rules.as_deref(),
             self.extra_instructions.as_deref(),
@@ -223,7 +223,7 @@ impl AcpConfig {
     /// directory is its folder: each session gets the task's in `session/new`.
     pub fn command(&self) -> std::io::Result<Command> {
         std::fs::create_dir_all(&self.work_dir)?;
-        termorch_kernel_platform::restrict_dir(&self.work_dir)?;
+        orcharness_kernel_platform::restrict_dir(&self.work_dir)?;
         let (program, leading) = self
             .program
             .split_first()
@@ -236,14 +236,14 @@ impl AcpConfig {
                     )));
                 }
                 let binary =
-                    termorch_kernel_sandbox::resolve_program(program).ok_or_else(|| {
+                    orcharness_kernel_sandbox::resolve_program(program).ok_or_else(|| {
                         std::io::Error::other(format!("{} not found: {program:?}", self.agent.name))
                     })?;
                 let tmp = self.work_dir.join("tmp");
                 std::fs::create_dir_all(&tmp)?;
                 let mut profile = sandbox.profile(&binary, std::slice::from_ref(&self.work_dir));
                 if self.agent.loopback {
-                    profile.services = termorch_kernel_sandbox::Services::EngineLoopback;
+                    profile.services = orcharness_kernel_sandbox::Services::EngineLoopback;
                     profile.loopback_ports = self.loopback_ports.clone();
                     if self.agent.id == opencode::OPENCODE.id {
                         profile
@@ -251,7 +251,7 @@ impl AcpConfig {
                             .extend(opencode::local_ports(&self.work_dir));
                     }
                 }
-                let command = termorch_kernel_sandbox::command(&binary, leading, &profile)
+                let command = orcharness_kernel_sandbox::command(&binary, leading, &profile)
                     .map_err(std::io::Error::other)?;
                 (command, Some(tmp))
             }
@@ -273,7 +273,7 @@ impl AcpConfig {
         command.current_dir(&self.work_dir);
         if let Some(tmp) = sandbox_tmp {
             command.env("TMPDIR", tmp);
-            termorch_kernel_sandbox::set_home(command, &self.work_dir, tmp);
+            orcharness_kernel_sandbox::set_home(command, &self.work_dir, tmp);
         }
         command.envs(self.setup_agent_env()?);
         Ok(())
@@ -281,7 +281,7 @@ impl AcpConfig {
 
     fn setup_agent_env(&self) -> std::io::Result<AgentEnv> {
         std::fs::create_dir_all(&self.work_dir)?;
-        termorch_kernel_platform::restrict_dir(&self.work_dir)?;
+        orcharness_kernel_platform::restrict_dir(&self.work_dir)?;
         let mut env = (self.agent.env)(&self.work_dir)?;
         env.extend_from_slice(&self.env);
         Ok(env)
@@ -344,7 +344,7 @@ pub fn apply_inherited_env(command: &mut Command) {
     // A program installed by npm needs `node` from the login shell's PATH.
     command
         .env_clear()
-        .env("PATH", termorch_kernel_platform::shell_path::login_path());
+        .env("PATH", orcharness_kernel_platform::shell_path::login_path());
     for &name in INHERITED_ENV {
         if let Some(value) =
             std::env::var_os(name).filter(|value| engine_env::passes(name.as_ref(), value))
@@ -429,7 +429,7 @@ mod tests {
             Some(value) => std::env::set_var("LC_TIME", value),
             None => std::env::remove_var("LC_TIME"),
         }
-        let path = termorch_kernel_platform::shell_path::login_path();
+        let path = orcharness_kernel_platform::shell_path::login_path();
         for command in commands {
             let command = command.unwrap();
             let env: std::collections::HashMap<_, _> = command.get_envs().collect();
@@ -491,11 +491,11 @@ mod tests {
         config.sandbox = Some(EngineSandbox::default());
         assert_eq!(
             loopback_confinable(),
-            termorch_kernel_sandbox::loopback_status().is_ok()
+            orcharness_kernel_sandbox::loopback_status().is_ok()
         );
         let refusal = loopback_unsandboxable("Essai");
         assert!(refusal.contains("engine.sandbox"), "{refusal}");
-        if let Err(missing) = termorch_kernel_sandbox::loopback_status() {
+        if let Err(missing) = orcharness_kernel_sandbox::loopback_status() {
             assert!(refusal.contains(missing), "{refusal}");
         }
         let result = config.command().map(drop).map_err(|e| e.to_string());
@@ -515,7 +515,7 @@ mod tests {
         let mut config = AcpConfig::new(&AGENT, dir.path());
         config.rules = Some("# Project rules\nUse tabs.".into());
         let text = config.instructions();
-        assert!(text.starts_with(termorch_kernel_core::engine::INSTRUCTIONS));
+        assert!(text.starts_with(orcharness_kernel_core::engine::INSTRUCTIONS));
         assert!(text.contains("Use tabs."));
     }
 }

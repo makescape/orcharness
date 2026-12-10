@@ -1,9 +1,9 @@
 //! Whether an engine's program is installed, and in which version.
+use orcharness_kernel_engine_claude::CLAUDE_VERSION;
 use serde::Serialize;
-use termorch_kernel_engine_claude::CLAUDE_VERSION;
 
 /// The engine's program: Codex and an ACP agent a version the compatibility manifest
-/// supports (or termorch's copy), Claude Code any version.
+/// supports (or orcharness's copy), Claude Code any version.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeView {
@@ -11,7 +11,7 @@ pub struct RuntimeView {
     pub state: &'static str,
     pub found: Option<String>,
     pub expected: &'static str,
-    /// Official command to run by hand; `None` when termorch installs it itself.
+    /// Official command to run by hand; `None` when orcharness installs it itself.
     pub install_command: Option<String>,
 }
 
@@ -38,7 +38,7 @@ impl RuntimeView {
     }
 
     /// The program `programs` chose: ready when there is one; else `outdated` when the
-    /// machine has one in a version termorch does not run, `missing` without any.
+    /// machine has one in a version orcharness does not run, `missing` without any.
     pub(super) fn chosen(choice: &crate::programs::Choice) -> Self {
         let expected = choice.validated;
         match (&choice.chosen, &choice.machine) {
@@ -69,8 +69,8 @@ impl RuntimeView {
     }
 
     /// The official installer, without a version: it installs the latest, which is what
-    /// Claude Code updates itself to anyway and what termorch runs, and links it from
-    /// `~/.local/bin/claude`, where `termorch_kernel_engine_claude::default_program` looks first.
+    /// Claude Code updates itself to anyway and what orcharness runs, and links it from
+    /// `~/.local/bin/claude`, where `orcharness_kernel_engine_claude::default_program` looks first.
     pub(super) fn with_claude_command(mut self) -> Self {
         if self.state != "ready" {
             self.install_command = Some(

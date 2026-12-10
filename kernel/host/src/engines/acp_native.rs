@@ -1,20 +1,20 @@
-//! The native ACP agents (`termorch_kernel_engine_acp::native`, `docs/agents/acp-native-agents.md`):
+//! The native ACP agents (`orcharness_kernel_engine_acp::native`, `docs/agents/acp-native-agents.md`):
 //! one registry entry each, `native` and on trial. Its tools are its own, behind the harness's
 //! cards; it runs on its user's own profile and login, outside the engine sandbox, and keeps its
-//! own sign-in: termorch has no account for it and never reads its credentials.
+//! own sign-in: orcharness has no account for it and never reads its credentials.
 use super::{Connection, Driver, EngineChoice, EngineIdentity, Entry, TURN_TIMEOUT};
 use crate::programs::{Machine, Managed, ProgramSpec};
+use orcharness_kernel_core::engine::{Engine, ModelInfo};
+use orcharness_kernel_core::permissions::PermissionMode;
+use orcharness_kernel_engine_acp::native::{self, agy::AGY, NativeAcpEngine};
+use orcharness_kernel_engine_acp::AcpAgent;
 use std::path::Path;
-use termorch_kernel_core::engine::{Engine, ModelInfo};
-use termorch_kernel_core::permissions::PermissionMode;
-use termorch_kernel_engine_acp::native::{self, agy::AGY, NativeAcpEngine};
-use termorch_kernel_engine_acp::AcpAgent;
 
 /// The entries of the native agents, after every other engine.
 pub(super) fn entries() -> Vec<Entry> {
     vec![entry(
         &AGY,
-        "TERMORCH_KERNEL_AGY",
+        "ORCHARNESS_KERNEL_AGY",
         "agy",
         |at| connect(&AGY, at),
         |_, data_dir| models(&AGY, data_dir),
@@ -69,7 +69,7 @@ fn native_notes(notes: Option<&str>) -> Option<String> {
 fn config(
     agent: &'static AcpAgent,
     data_dir: &Path,
-) -> Result<termorch_kernel_engine_acp::AcpConfig, String> {
+) -> Result<orcharness_kernel_engine_acp::AcpConfig, String> {
     let program = EngineChoice::parse(agent.id)?.program(data_dir);
     super::acp::config(agent, data_dir, program.as_ref())
 }
@@ -118,7 +118,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_host_chooses_agy_without_passing_unrelated_secrets_to_its_version_probe() {
-        const CHILD: &str = "TERMORCH_KERNEL_TEST_AGY_PROBE_DATA";
+        const CHILD: &str = "ORCHARNESS_KERNEL_TEST_AGY_PROBE_DATA";
         const TOKEN: &str = "CLOUDFLARE_API_TOKEN";
         if let Some(data) = std::env::var_os(CHILD) {
             assert_eq!(std::env::var(TOKEN).as_deref(), Ok("dummy"));
@@ -155,7 +155,7 @@ mod tests {
                 .1,
             ])
             .env(CHILD, dir.path().join("data"))
-            .env("TERMORCH_KERNEL_AGY", program)
+            .env("ORCHARNESS_KERNEL_AGY", program)
             .env(TOKEN, "dummy")
             .status()
             .unwrap();

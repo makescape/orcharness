@@ -1,10 +1,10 @@
 //! What worked and what failed over a window, in numbers: the question the
 //! back office answers first. `check` says what a correct run never does; this
 //! says how runs ended, sub-agents included, and why the last ones failed.
+use orcharness_kernel_store::journal::Event;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use termorch_kernel_store::journal::Event;
 
 /// Latest failures kept in a report.
 const MAX_FAILURES: usize = 100;

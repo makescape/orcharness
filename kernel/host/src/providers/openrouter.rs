@@ -3,14 +3,14 @@
 //! HTTPS only, to the official address; the key goes in the
 //! `Authorization` header and nowhere else, never in an error. A failure is an error
 //! with its reason, never an invented list.
+use orcharness_kernel_core::engine::ModelInfo;
+use orcharness_kernel_core::engine_env::SecretValue;
+use orcharness_kernel_core::permissions::PermissionMode;
 use serde_json::Value;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use termorch_kernel_core::engine::ModelInfo;
-use termorch_kernel_core::engine_env::SecretValue;
-use termorch_kernel_core::permissions::PermissionMode;
 
 pub const KEY_URL: &str = "https://openrouter.ai/api/v1/key";
 /// The plan an OpenRouter instance shows instead of a subscription.
@@ -24,7 +24,7 @@ const EFFORTS: &[&str] = &["low", "medium", "high"];
 /// `GET url` with the key, as JSON. 401 or 403: the key is refused.
 fn get(url: &str, key: &SecretValue) -> Result<Value, String> {
     let client = reqwest::blocking::Client::builder()
-        .user_agent("termorch-desktop")
+        .user_agent("orcharness-desktop")
         .connect_timeout(TIMEOUT)
         .timeout(TIMEOUT)
         .https_only(true)
@@ -185,7 +185,7 @@ mod tests {
             description: String::new(),
             efforts: Vec::new(),
             default_effort: None,
-            fast: Some(termorch_kernel_core::engine::FastTier {
+            fast: Some(orcharness_kernel_core::engine::FastTier {
                 id: "fast".into(),
                 description: String::new(),
             }),

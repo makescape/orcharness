@@ -1,20 +1,20 @@
 //! The model catalog of the account, read without any inference.
 
 use crate::config::{run_bounded, write_private, CodexConfig};
+use orcharness_kernel_core::engine::{FastTier, ModelInfo};
+use orcharness_kernel_core::permissions::PermissionMode;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use termorch_kernel_core::engine::{FastTier, ModelInfo};
-use termorch_kernel_core::permissions::PermissionMode;
 
-/// Model catalog written in the engine's home with termorch's tool restrictions.
-pub const MODEL_CATALOG_FILE: &str = "termorch-model-catalog.json";
+/// Model catalog written in the engine's home with orcharness's tool restrictions.
+pub const MODEL_CATALOG_FILE: &str = "orcharness-model-catalog.json";
 
 pub(crate) const SEND_MESSAGE_TO_USER_ASYNC: &str = "send_message_to_user_async";
 
 /// Where the Codex CLI keeps the catalog of its account.
 const CLI_CATALOG_FILE: &str = "models_cache.json";
 
-/// `ultra` delegates to sub-agents, which termorch turns off (`write_model_catalog`).
+/// `ultra` delegates to sub-agents, which orcharness turns off (`write_model_catalog`).
 const DELEGATING_EFFORT: &str = "ultra";
 
 /// The first tier Codex offers on top of the standard speed (`service_tiers`).
@@ -77,7 +77,7 @@ impl CodexConfig {
     /// With a borrowed login, `codex_home` has no account: `debug models` falls
     /// back there on the list bundled in the binary, which lacks models of the
     /// account. The CLI keeps the account's catalog in its cache, without any
-    /// credential. Another version than the ones termorch drives may not read it: it is
+    /// credential. Another version than the ones orcharness drives may not read it: it is
     /// then left aside.
     fn cli_catalog(&self) -> Option<Value> {
         if self.codex_home.join("auth.json").exists() {
@@ -169,12 +169,12 @@ mod tests {
         // Another version may not read it: its own list is safer.
         write("0.0.1");
         assert!(config.cli_catalog().is_none());
-        // Unless termorch runs that version, the machine's being supported (DEV-ESC-82).
+        // Unless orcharness runs that version, the machine's being supported (DEV-ESC-82).
         config.accepted_versions = vec!["0.0.1".into()];
         assert!(config.cli_catalog().is_some());
         config.accepted_versions = vec![CODEX_VERSION.into()];
 
-        // An account of termorch's own refreshes its catalog by itself.
+        // An account of orcharness's own refreshes its catalog by itself.
         write(CODEX_VERSION);
         std::fs::write(home.join("auth.json"), "{}").unwrap();
         assert!(config.cli_catalog().is_none());

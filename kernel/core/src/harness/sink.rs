@@ -1,6 +1,6 @@
 //! Publication port: events reach the UI only once they are on disk.
 use crate::engine::DeltaKind;
-use termorch_kernel_store::journal::Event;
+use orcharness_kernel_store::journal::Event;
 
 /// Receives events after they are committed to the journal (a client, the CLI…).
 pub trait EventSink: Send + Sync {

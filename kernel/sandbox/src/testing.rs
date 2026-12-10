@@ -4,15 +4,15 @@
 //! still reported `ok`. The skip is therefore written straight to the stderr of
 //! the test binary, which libtest does not capture (`eprintln!` would vanish
 //! with the output of a passing test): `cargo test` prints one `SKIPPED` line per
-//! skipped test, with its reason. Under `TERMORCH_KERNEL_CONTRACT_REQUIRED=1` a skip
+//! skipped test, with its reason. Under `ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1` a skip
 //! fails the test instead.
 
 use std::fmt::Display;
 use std::io::Write;
 use std::panic::Location;
 
-/// `TERMORCH_KERNEL_CONTRACT_REQUIRED=1`: nothing may be skipped (CI of the contracts).
-pub const REQUIRED_ENV: &str = "TERMORCH_KERNEL_CONTRACT_REQUIRED";
+/// `ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1`: nothing may be skipped (CI of the contracts).
+pub const REQUIRED_ENV: &str = "ORCHARNESS_KERNEL_CONTRACT_REQUIRED";
 
 /// Skips the calling test for `reason`, or fails it under [`REQUIRED_ENV`].
 /// The caller returns right after.
@@ -32,7 +32,7 @@ pub fn skip(reason: impl Display) {
 }
 
 /// Set in the child of [`run_with_home`]: the fake home it runs with.
-const CHILD_HOME: &str = "TERMORCH_KERNEL_TEST_CHILD_HOME";
+const CHILD_HOME: &str = "ORCHARNESS_KERNEL_TEST_CHILD_HOME";
 
 /// In the child of [`run_with_home`], the fake home that is its `HOME`; `None` in a
 /// test process of its own.
@@ -90,7 +90,7 @@ pub fn seatbelt_or_skip() -> bool {
 }
 
 /// The one folder under which tests that run a real sandboxed kernel make their data:
-/// `%SystemDrive%\termorch-tmp` on Windows, the system temporary folder elsewhere.
+/// `%SystemDrive%\orcharness-tmp` on Windows, the system temporary folder elsewhere.
 ///
 /// Git cannot run in an AppContainer under `C:\Users` (it cannot `stat` it), so on Windows
 /// such tests stay outside the profile, as the data directory does (`docs/agents/windows.md`),
@@ -103,7 +103,7 @@ pub fn sandbox_temp_root() -> std::path::PathBuf {
     #[cfg(windows)]
     {
         let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
-        let root = std::path::PathBuf::from(format!(r"{drive}\termorch-tmp"));
+        let root = std::path::PathBuf::from(format!(r"{drive}\orcharness-tmp"));
         std::fs::create_dir_all(&root).expect("folder of the sandboxed tests");
         for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -135,7 +135,7 @@ pub fn sandbox_temp_root() -> std::path::PathBuf {
 }
 
 /// The start of every test folder's name under [`sandbox_temp_root`].
-pub const SANDBOX_TEST_PREFIX: &str = "termorch-test-";
+pub const SANDBOX_TEST_PREFIX: &str = "orcharness-test-";
 
 /// The prefix of this test process's folders: [`SANDBOX_TEST_PREFIX`], then its pid, which
 /// [`sandbox_temp_root`] reads to know whether the folder is still in use.

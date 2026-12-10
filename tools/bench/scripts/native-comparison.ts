@@ -8,8 +8,8 @@ import protocol from '../native-comparison/protocol.json'
 import { armArgs, armProblems, programChanges, programs, reviewFile, reviewPolicy, runProblem, type Arm } from './runtime-rules'
 
 const root = resolve(import.meta.dir, '../../..')
-const binary = join(root, 'target/debug/termorch-kernel')
-const sdk = join(root, 'kernel/claude-sdk/dist/termorch-kernel-claude-sdk')
+const binary = join(root, 'target/debug/orcharness-kernel')
+const sdk = join(root, 'kernel/claude-sdk/dist/orcharness-kernel-claude-sdk')
 const arg = (name: string) => {
   const index = process.argv.indexOf(name)
   if (index < 0) return undefined
@@ -17,7 +17,7 @@ const arg = (name: string) => {
   if (!value || value.startsWith('--')) throw new Error(`Missing ${name} value`)
   return value
 }
-const data = resolve(arg('--data') ?? `/tmp/termorch-native-${new Date().toISOString().replaceAll(':', '-')}`)
+const data = resolve(arg('--data') ?? `/tmp/orcharness-native-${new Date().toISOString().replaceAll(':', '-')}`)
 const pilot = process.argv.includes('--pilot')
 const repeats = pilot ? 1 : protocol.repeat
 if (!protocol.model.startsWith('claude-opus-') || protocol.effort !== 'medium') throw new Error('Claude reference benchmarks require Opus medium')
@@ -49,12 +49,12 @@ console.log(`Estimate: ${(total('tokens') / 1e6).toFixed(2)} M tokens, ${Math.ce
 console.log(`Example command: ${JSON.stringify(jobs[0] && command(jobs[0]))}`)
 if (!process.argv.includes('--run')) {
   if (existsSync(binary)) {
-    const probe = mkdtempSync(join(tmpdir(), 'termorch-native-programs-'))
+    const probe = mkdtempSync(join(tmpdir(), 'orcharness-native-programs-'))
     try {
       const found = programs(binary, probe).claude
-      console.log(`Claude Code termorch would run: ${found.path ?? 'not found'} ${found.version ?? 'unreadable version'}`)
+      console.log(`Claude Code orcharness would run: ${found.path ?? 'not found'} ${found.version ?? 'unreadable version'}`)
     } finally { rmSync(probe, { recursive: true, force: true }) }
-  } else console.log(`termorch absent (${binary}): cargo build --bin termorch`)
+  } else console.log(`orcharness absent (${binary}): cargo build --bin orcharness`)
   console.log(`Claude SDK bridge: ${existsSync(sdk) ? sdk : 'absent (bun --cwd kernel/claude-sdk run build)'}`)
   process.exit(0)
 }
@@ -62,11 +62,11 @@ const sdkPackage = JSON.parse(await readFile(join(root, 'kernel/claude-sdk/packa
 if (sdkPackage.dependencies['@anthropic-ai/claude-agent-sdk'] !== protocol.sdkVersion) throw new Error('SDK pin mismatch')
 // Refuse to mix a new campaign into a previous run, even an interrupted one.
 await mkdir(data, { mode: 0o700 })
-// The Claude Code termorch runs, recorded once and fixed for the campaign: both arms run this very program.
+// The Claude Code orcharness runs, recorded once and fixed for the campaign: both arms run this very program.
 const probeData = join(data, 'programs-probe')
 const recorded = programs(binary, probeData)
 const cli = recorded.claude.path
-if (!cli || !recorded.claude.version) throw new Error('Claude Code not found by termorch-kernel programs')
+if (!cli || !recorded.claude.version) throw new Error('Claude Code not found by orcharness-kernel programs')
 const cases = join(data, 'cases')
 await mkdir(cases)
 for (const trigger of new Set((protocol.arms as Arm[]).flatMap((a) => a.review ?? []))) await writeFile(reviewFile(data, trigger), reviewPolicy(trigger), { mode: 0o600 })
@@ -103,7 +103,7 @@ for (const path of new TextDecoder().decode(sourceInventory.stdout).trim().split
   }
 }
 const results: unknown[] = []
-const metadata = { format: 'termorch-native-comparison/1', pilot, protocol, programs: recorded, source, hashes, started: new Date().toISOString(), results }
+const metadata = { format: 'orcharness-native-comparison/1', pilot, protocol, programs: recorded, source, hashes, started: new Date().toISOString(), results }
 const persist = () => writeFile(join(data, 'campaign.json'), JSON.stringify(metadata, null, 2), { mode: 0o600 })
 await persist()
 let totalCost = 0
@@ -117,14 +117,14 @@ for (const [index, job] of jobs.entries()) {
   const command = commandOf(job)
   console.log(`[${index + 1}/${jobs.length}] ${job.name}/${job.arm.id}/${job.repeat}`)
   await writeFile(join(job.dir, 'command.json'), JSON.stringify(command), { mode: 0o600 })
-  const child = Bun.spawn(command, { cwd: root, env: { ...process.env, TERMORCH_KERNEL_CLAUDE: cli, TERMORCH_KERNEL_CLAUDE_SDK: sdk },
+  const child = Bun.spawn(command, { cwd: root, env: { ...process.env, ORCHARNESS_KERNEL_CLAUDE: cli, ORCHARNESS_KERNEL_CLAUDE_SDK: sdk },
     stdout: Bun.file(join(job.dir, 'run.log')), stderr: Bun.file(join(job.dir, 'stderr.log')) })
   const exit = await child.exited
   const audit = Bun.spawnSync([binary, 'journal', 'check', '--data', job.dir, '--json'], { cwd: root })
   await writeFile(join(job.dir, 'audit.json'), audit.stdout, { mode: 0o600 })
   const reports = await readdir(join(job.dir, 'reports')).catch(() => [])
   const markdown = reports.length === 1 ? await readFile(join(job.dir, 'reports', reports[0]!), 'utf8') : ''
-  const record = markdown.match(/```json (?:termorcharness|termorch-kernel)-bench\s*([\s\S]*?)```/)?.[1]
+  const record = markdown.match(/```json (?:termorcharness|termorch-kernel|orcharness-kernel)-bench\s*([\s\S]*?)```/)?.[1]
   const parsed = record ? JSON.parse(record) : null
   results.push({ case: job.name, arm: job.arm.id, repeat: job.repeat, exit, auditExit: audit.exitCode, record: parsed })
   await persist()

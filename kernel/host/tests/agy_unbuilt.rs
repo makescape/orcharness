@@ -1,16 +1,16 @@
 //! A build without the feature `agy` knows no Antigravity: every call that names an
 //! engine refuses `agy`, no listing shows it (an agy instance an agy build saved
 //! included), and a fake `agy` that writes a marker is never run: found on the login
-//! `PATH` first, then named by `TERMORCH_KERNEL_AGY`. On every platform. A binary of its own,
+//! `PATH` first, then named by `ORCHARNESS_KERNEL_AGY`. On every platform. A binary of its own,
 //! as it sets `PATH` for its whole process.
 #![cfg(not(feature = "agy"))]
 #[cfg(unix)]
 #[path = "../../cli/tests/support/executable.rs"]
 mod executable_fixture;
+use orcharness_kernel_host::rpc::dispatch;
+use orcharness_kernel_host::HarnessHost;
 use serde_json::{json, Value};
 use std::path::Path;
-use termorch_kernel_host::rpc::dispatch;
-use termorch_kernel_host::HarnessHost;
 
 #[test]
 fn agy_is_unknown_everywhere_and_never_runs() {
@@ -66,7 +66,7 @@ fn agy_is_unknown_everywhere_and_never_runs() {
     let mut paths = vec![bin.clone()];
     paths.extend(std::env::split_paths(&path));
     std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
-    std::env::remove_var("TERMORCH_KERNEL_AGY");
+    std::env::remove_var("ORCHARNESS_KERNEL_AGY");
     let repo = dir.path().join("repo");
     std::fs::create_dir(&repo).unwrap();
     // Saved by a build with agy (renamed, so kept in the book), beside an instance of an
@@ -87,12 +87,12 @@ fn agy_is_unknown_everywhere_and_never_runs() {
     // Discovery on the login `PATH`, as a machine that installed agy: the fake must be on
     // it. Shadowed by an agy the login shell puts first, the marker could not witness that
     // path: that half is skipped with the program in the way, a failure under
-    // `TERMORCH_KERNEL_CONTRACT_REQUIRED=1`.
-    let login = termorch_kernel_platform::shell_path::login_path();
-    let found = termorch_kernel_platform::shell_path::find_all("agy", &login);
+    // `ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1`.
+    let login = orcharness_kernel_platform::shell_path::login_path();
+    let found = orcharness_kernel_platform::shell_path::find_all("agy", &login);
     let same = |a: &Path, b: &Path| {
-        termorch_kernel_platform::canonicalize(a).ok()
-            == termorch_kernel_platform::canonicalize(b).ok()
+        orcharness_kernel_platform::canonicalize(a).ok()
+            == orcharness_kernel_platform::canonicalize(b).ok()
     };
     assert!(
         found.iter().any(|program| same(program, &agy)),
@@ -101,13 +101,13 @@ fn agy_is_unknown_everywhere_and_never_runs() {
     if same(&found[0], &agy) {
         every_path(&host, &repo, &data);
     } else {
-        termorch_kernel_sandbox::testing::skip(format_args!(
+        orcharness_kernel_sandbox::testing::skip(format_args!(
             "{} comes before the fake agy on the login PATH",
             found[0].display()
         ));
     }
     // Named by its variable, which wins over the `PATH`.
-    std::env::set_var("TERMORCH_KERNEL_AGY", &agy);
+    std::env::set_var("ORCHARNESS_KERNEL_AGY", &agy);
     every_path(&host, &repo, &data);
 
     assert!(

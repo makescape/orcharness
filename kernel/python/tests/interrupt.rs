@@ -4,8 +4,8 @@
 use std::process::Command;
 
 fn protocol_case(name: &str) {
-    let python =
-        termorch_kernel_python::find_python().expect("Python 3 required for interrupt regressions");
+    let python = orcharness_kernel_python::find_python()
+        .expect("Python 3 required for interrupt regressions");
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/interrupt_protocol.py");
     let output = Command::new(python)
         .args(["-I", "-B", script, &format!("InterruptProtocol.{name}")])

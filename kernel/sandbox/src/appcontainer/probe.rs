@@ -12,9 +12,9 @@
 //! `.sandbox-probe` (`validate_task_id` allows `a-z`, `0-9` and `-` only), the trial
 //! folder is created exclusively, and only it is removed. Left behind by a host that dies
 //! during the trial: that folder, and the AppContainer profile named after it
-//! (`termorch.kernel.<fingerprint>`: a key under `HKCU\Software\Classes\Local
+//! (`orcharness.kernel.<fingerprint>`: a key under `HKCU\Software\Classes\Local
 //! Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings` and
-//! `%LOCALAPPDATA%\Packages\termorch.kernel.<fingerprint>`). Neither runs nor grants
+//! `%LOCALAPPDATA%\Packages\orcharness.kernel.<fingerprint>`). Neither runs nor grants
 //! anything, and no later trial reuses them. The program dies with the launcher's job,
 //! and the launcher with its parent.
 
@@ -39,7 +39,7 @@ const PROGRAM: &str = r"System32\hostname.exe";
 /// What a Windows process cannot start without: the kernel's list (`spawn.rs`).
 const ESSENTIALS: [&str; 4] = ["SystemRoot", "windir", "ComSpec", "PATHEXT"];
 const ADVICE: &str = "nothing is refused for all that, tasks start as before; if their \
-                      kernel fails to start too, install termorch and Python outside \
+                      kernel fails to start too, install orcharness and Python outside \
                       C:\\Users (an AppContainer reads nothing there) or switch the task to full access";
 
 /// What the trial launch came to ([`windows_diagnosis`]).
@@ -118,7 +118,7 @@ fn trial(
     }
     let parent = scratch.join(PARENT);
     let prepared = std::fs::create_dir_all(&parent)
-        .and_then(|()| termorch_kernel_platform::restrict_dir(&parent));
+        .and_then(|()| orcharness_kernel_platform::restrict_dir(&parent));
     if let Err(error) = prepared {
         let error = format!("folder {}: {error}", parent.display());
         return (Outcome::NotTried(error), None, Vec::new());
@@ -132,7 +132,7 @@ fn trial(
         let error = format!("folder {}: {error}", folder.display());
         return (Outcome::NotTried(error), None, Vec::new());
     }
-    let container = termorch_kernel_platform::canonicalize(&folder)
+    let container = orcharness_kernel_platform::canonicalize(&folder)
         .ok()
         .map(|resolved| container_name(&[resolved], Services::None));
     let outcome = match cancelled() {

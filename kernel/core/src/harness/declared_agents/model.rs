@@ -1,5 +1,5 @@
 //! The model of a declared agent: as written, then resolved against the engine's own
-//! catalog (`harness_models`, the same the model picker shows), never a list of termorch's.
+//! catalog (`harness_models`, the same the model picker shows), never a list of orcharness's.
 //!
 //! - absent or `inherit`: the task's engine, on the model and effort of its session
 //!   (the engine's defaults while the host named none);
@@ -99,7 +99,7 @@ impl ModelSpec {
                 engine: CLAUDE_CODE_ENGINE.to_owned(),
                 model: text.to_owned(),
             }),
-            Format::Termorch => Err(format!(
+            Format::Orcharness => Err(format!(
                 "model \"{text}\" without an engine: write engine:model, strong or fast; the agent takes the default model"
             )),
         }
@@ -258,7 +258,7 @@ mod tests {
 
     #[test]
     fn roles_come_from_the_catalog_of_the_engine() {
-        let (strong, warning) = run("codex:strong", Format::Termorch).unwrap();
+        let (strong, warning) = run("codex:strong", Format::Orcharness).unwrap();
         assert_eq!(warning, None);
         assert_eq!(
             (
@@ -268,13 +268,13 @@ mod tests {
             ),
             ("codex", Some("gpt-a"), Some("high"))
         );
-        let (fast, _) = run("codex:rapide", Format::Termorch).unwrap();
+        let (fast, _) = run("codex:rapide", Format::Orcharness).unwrap();
         assert_eq!(fast.effort.as_deref(), Some("low"));
         assert_eq!(fast.model.as_deref(), Some("gpt-a"));
-        let (exact, warning) = run("codex:gpt-mini", Format::Termorch).unwrap();
+        let (exact, warning) = run("codex:gpt-mini", Format::Orcharness).unwrap();
         assert_eq!((exact.model.as_deref(), warning), (Some("gpt-mini"), None));
         // Another engine as a bare `delegate` runs it: no catalog read.
-        let (default, warning) = run("codex:default", Format::Termorch).unwrap();
+        let (default, warning) = run("codex:default", Format::Orcharness).unwrap();
         assert_eq!(
             (default.engine.as_str(), default.model, warning),
             ("codex", None, None)
@@ -283,13 +283,13 @@ mod tests {
 
     #[test]
     fn what_cannot_be_checked_is_a_warning_and_a_missing_engine_leaves_the_agent_out() {
-        let (inherit, warning) = run("", Format::Termorch).unwrap();
+        let (inherit, warning) = run("", Format::Orcharness).unwrap();
         assert_eq!(
             (inherit.engine.as_str(), inherit.model, warning),
             ("claude", None, None)
         );
         // The task's engine (claude) cannot list its models: the default one.
-        let (role, warning) = run("fort", Format::Termorch).unwrap();
+        let (role, warning) = run("fort", Format::Orcharness).unwrap();
         assert_eq!(role.model, None);
         assert!(warning.unwrap().contains("unreadable (not signed in)"));
         // Claude Code's own files name its models without an engine.
@@ -299,14 +299,14 @@ mod tests {
             ("claude", Some("haiku"))
         );
         assert!(warning.unwrap().contains("without a check"));
-        let (unknown, warning) = run("codex:gpt-9", Format::Termorch).unwrap();
+        let (unknown, warning) = run("codex:gpt-9", Format::Orcharness).unwrap();
         assert_eq!(unknown.model, None);
         assert!(warning.unwrap().contains("missing from the codex catalog"));
-        assert!(run("opencode:x", Format::Termorch)
+        assert!(run("opencode:x", Format::Orcharness)
             .unwrap_err()
             .contains("missing from this machine (codex, claude)"));
-        assert!(ModelSpec::parse("haiku", Format::Termorch).is_err());
-        assert!(ModelSpec::parse("codex:", Format::Termorch).is_err());
+        assert!(ModelSpec::parse("haiku", Format::Orcharness).is_err());
+        assert!(ModelSpec::parse("codex:", Format::Orcharness).is_err());
     }
 
     #[test]
@@ -314,7 +314,7 @@ mod tests {
         let source = Source::default();
         let mut catalogs = Catalogs::default();
         for text in ["codex:strong", "codex:fast", "codex:gpt-a"] {
-            let spec = ModelSpec::parse(text, Format::Termorch).unwrap();
+            let spec = ModelSpec::parse(text, Format::Orcharness).unwrap();
             resolve(&spec, &source, &mut catalogs).unwrap();
         }
         assert_eq!(*source.0.lock().unwrap(), 1);

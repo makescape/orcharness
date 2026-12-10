@@ -3,6 +3,8 @@
 use crate::limits::Setup;
 use crate::python::{kernel_path, python_prefix, system_path};
 use crate::{python_env, Event, Kernel, KernelConfig, KernelError, KERNEL_SOURCE};
+use orcharness_kernel_frames::{self as protocol, FromKernel, ToKernel};
+use orcharness_kernel_sandbox::{self as sandbox, SandboxError, SandboxProfile};
 use std::ffi::{OsStr, OsString};
 use std::io::{PipeReader, PipeWriter, Read, Write};
 #[cfg(unix)]
@@ -13,15 +15,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use termorch_kernel_frames::{self as protocol, FromKernel, ToKernel};
-use termorch_kernel_sandbox::{self as sandbox, SandboxError, SandboxProfile};
 
 const STDERR_TAIL: usize = 16 * 1024;
 
 fn install_script(runtime_dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(runtime_dir)?;
-    termorch_kernel_platform::restrict_dir(runtime_dir)?;
-    let path = runtime_dir.join("termorch_kernel_python.py");
+    orcharness_kernel_platform::restrict_dir(runtime_dir)?;
+    let path = runtime_dir.join("orcharness_kernel_python.py");
     // The embedded source is the only trusted copy: checked on every spawn, and
     // replaced whole when it differs, never truncated in place. A kernel of the
     // same data directory may be reading it at its start (two sub-agents at
@@ -32,11 +32,11 @@ fn install_script(runtime_dir: &Path) -> std::io::Result<PathBuf> {
     }
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let partial = runtime_dir.join(format!(
-        ".termorch_kernel_python.py.{}.{}",
+        ".orcharness_kernel_python.py.{}.{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::SeqCst)
     ));
-    let mut file = termorch_kernel_platform::private_file(
+    let mut file = orcharness_kernel_platform::private_file(
         std::fs::OpenOptions::new().write(true).create_new(true),
     )
     .open(&partial)?;
@@ -53,16 +53,16 @@ fn install_script(runtime_dir: &Path) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Credentials and settings of the engines and of termorch: a kernel in full
+/// Credentials and settings of the engines and of orcharness: a kernel in full
 /// access gets the user's environment, but it has no use for these. An ACP agent
-/// does not inherit them either (`termorch-kernel-engine-acp`): it runs on its own login.
+/// does not inherit them either (`orcharness-kernel-engine-acp`): it runs on its own login.
 pub fn is_engine_variable(name: &std::ffi::OsStr) -> bool {
     const PREFIXES: [&str; 8] = [
         "ANTHROPIC",
         "CLAUDE",
         "CMUX",
         "CODEX",
-        "TERMORCH",
+        "ORCHARNESS",
         "OPENAI",
         "OPENROUTER",
         "OPENCODE",
@@ -231,7 +231,7 @@ impl Kernel {
     fn launch(config: &KernelConfig, setup: &Setup) -> Result<Launched, KernelError> {
         let config = &with_home_checked(config);
         let script = install_script(&config.runtime_dir).map_err(KernelError::Spawn)?;
-        // Outside the sandbox, the task's own environment over termorch's: what the
+        // Outside the sandbox, the task's own environment over orcharness's: what the
         // kernel installs never reaches the one every task shares.
         let python = match (&config.python_env, config.sandboxed) {
             (Some(env), false) => env.own_python().map_err(|error| {
@@ -471,7 +471,7 @@ fn set_environment(
         // The container or the host is the sandbox: cells inherit the image's
         // environment (PATH, CARGO_HOME, JAVA_HOME…) like a shell in it would, but
         // not the engines' variables (provider keys), as in full access; no cell of
-        // the bench or of termorch-kernel-server reads one. This is about inheritance
+        // the bench or of orcharness-kernel-server reads one. This is about inheritance
         // only: where the OS lets it, an unwrapped cell may still read another
         // process's initial environment (Linux `/proc/<pid>/environ`).
         // The image's PATH order is kept: no /usr/bin ahead of it.
@@ -508,7 +508,7 @@ fn set_environment(
                 .env("XDG_CACHE_HOME", config.scratch_dir.join(".cache"))
                 .env("MPLCONFIGDIR", config.scratch_dir.join(".matplotlib"))
                 .env("GIT_CONFIG_GLOBAL", config.scratch_dir.join(".gitconfig"))
-                .env("TERMORCH_KERNEL_SCRATCH", &config.scratch_dir);
+                .env("ORCHARNESS_KERNEL_SCRATCH", &config.scratch_dir);
         }
         // What a Windows process cannot start without.
         #[cfg(windows)]
@@ -529,7 +529,7 @@ fn set_environment(
         {
             command
                 .env("MPLCONFIGDIR", config.scratch_dir.join(".matplotlib"))
-                .env("TERMORCH_KERNEL_FONT_CACHE", cache);
+                .env("ORCHARNESS_KERNEL_FONT_CACHE", cache);
         }
     }
 }

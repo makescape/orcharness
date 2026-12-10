@@ -1,5 +1,5 @@
 //! The methods of the harness surface, the one list of them: their names and whether one
-//! starts work. `termorch-kernel-host` serves exactly these in `rpc::dispatch`, which a test
+//! starts work. `orcharness-kernel-host` serves exactly these in `rpc::dispatch`, which a test
 //! there checks both ways; [`STARTS_WORK`] is read from this table.
 //!
 //! A new method goes here first, then into `dispatch`.
@@ -145,7 +145,7 @@ pub const METHODS: &[Method] = &[
     works("harness_engine_install"),
     works("harness_engine_login_terminal"),
     works("harness_engine_sign_out"),
-    // Reading the program writes nothing; removing termorch's copy does (DEV-ESC-82).
+    // Reading the program writes nothing; removing orcharness's copy does (DEV-ESC-82).
     reads("harness_engine_maintenance"),
     works("harness_engine_runtime_remove"),
     // Project trust.
@@ -267,7 +267,7 @@ mod tests {
         }
     }
 
-    /// The list `termorch-kernel-host` kept by hand before the table, name for name.
+    /// The list `orcharness-kernel-host` kept by hand before the table, name for name.
     #[test]
     fn starts_work_is_the_list_the_daemon_kept() {
         let former: BTreeSet<&str> = [

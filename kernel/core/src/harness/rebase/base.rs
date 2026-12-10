@@ -5,9 +5,9 @@
 //! reader of a task's base (changes view, apply, fork, reopen, workers) goes
 //! through [`Bases`]: a journal without a rebase gives `task.created.base`.
 
+use orcharness_kernel_store::journal::Event;
 use serde_json::Value;
 use std::collections::HashMap;
-use termorch_kernel_store::journal::Event;
 
 /// A rebase laid out with its conflicts: until a checkpoint without its
 /// markers exists, apply (and publish) refuse.

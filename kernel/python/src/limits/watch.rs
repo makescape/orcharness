@@ -55,7 +55,7 @@ impl Watch {
         });
         let watcher = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
-            .name("termorch-kernel-limits".into())
+            .name("orcharness-kernel-limits".into())
             .spawn(move || watcher.run(&events))?;
         Ok(Self {
             shared,

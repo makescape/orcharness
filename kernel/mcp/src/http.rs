@@ -204,7 +204,7 @@ pub fn request(
         .find(|(name, _)| name.eq_ignore_ascii_case("host"))
         .map_or_else(|| url.host_header(), |(_, value)| (*value).to_owned());
     let mut head = format!(
-        "{method} {} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: termorch-kernel-mcp/{}\r\n",
+        "{method} {} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: orcharness-kernel-mcp/{}\r\n",
         url.path,
         env!("CARGO_PKG_VERSION")
     );

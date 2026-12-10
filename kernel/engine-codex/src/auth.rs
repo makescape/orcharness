@@ -69,14 +69,14 @@ impl std::fmt::Debug for CliLogin {
 /// stops serving: nothing here can renew it.
 pub const GIVEN_LOGIN_EXPIRED: &str =
     "ChatGPT access token expired: given without a refresh token \
-     (--codex-login-file), termorch does not renew it; run again with a fresh token";
+     (--codex-login-file), orcharness does not renew it; run again with a fresh token";
 
 /// Where the Codex CLI keeps its login.
 pub fn cli_home() -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
-        .or_else(|| termorch_kernel_platform::home_dir().map(|home| home.join(".codex")))
+        .or_else(|| orcharness_kernel_platform::home_dir().map(|home| home.join(".codex")))
 }
 
 /// `None` for an API key, or when the CLI keeps its tokens in the system keyring.

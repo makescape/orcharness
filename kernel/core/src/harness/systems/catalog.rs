@@ -117,7 +117,7 @@ impl Harness {
                 "The flag orchestration.systems is off".into(),
             ));
         }
-        Ok(termorch_kernel_platform::canonicalize(&self.config.data_dir)?.join("systems"))
+        Ok(orcharness_kernel_platform::canonicalize(&self.config.data_dir)?.join("systems"))
     }
 }
 
@@ -137,11 +137,11 @@ fn lock_catalog(root: &Path) -> Result<File, HarnessError> {
             ));
         }
     }
-    termorch_kernel_platform::private_dir(root)?;
+    orcharness_kernel_platform::private_dir(root)?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     let file =
-        termorch_kernel_platform::private_file(&mut options).open(root.join("catalog.lock"))?;
+        orcharness_kernel_platform::private_file(&mut options).open(root.join("catalog.lock"))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match file.try_lock() {
@@ -199,7 +199,7 @@ fn publish_snapshot(
 ) -> Result<(), HarnessError> {
     let directory = root.join(&binding.id);
     let target = directory.join(&binding.digest);
-    termorch_kernel_platform::private_dir(&directory)?;
+    orcharness_kernel_platform::private_dir(&directory)?;
     match fs::symlink_metadata(&target) {
         Ok(_) => return verify_snapshot(root, binding).map(drop),
         Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -212,7 +212,7 @@ fn publish_snapshot(
     for (path, bytes) in snapshot.files() {
         write_beneath(staging.path(), path, bytes)?;
         let file = staging.path().join(path);
-        termorch_kernel_platform::sync_file(&file)?;
+        orcharness_kernel_platform::sync_file(&file)?;
         dirs.extend(
             file.ancestors()
                 .skip(1)

@@ -45,7 +45,7 @@ fn refused(reason: String) -> GitError {
 /// working copy from an explicit merge base: an older one would compute
 /// another merge, or none.
 pub fn check_merge_tree(repo: &Path) -> Result<(), GitError> {
-    // Through termorch's git: same environment, and no console window on Windows.
+    // Through orcharness's git: same environment, and no console window on Windows.
     let output = command_direct(repo)?
         .arg("--version")
         .output()
@@ -244,7 +244,7 @@ impl Worktree {
             [
                 "update-ref",
                 "-m",
-                "termorch rebase",
+                "orcharness rebase",
                 &self.checkpoint_ref,
                 &commit,
                 &expected,

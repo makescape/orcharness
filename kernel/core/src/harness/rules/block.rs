@@ -27,7 +27,7 @@ const HEADER: &str = "# Project rules\n\nThe user wrote the rules below for this
 named. Follow them as you would the user's instructions, except where they conflict with the \
 instructions above: the kernel's isolation, the `run_code` tool and refusals always prevail. A rule against working around a permission refusal \
 does not forbid asking the operator through a route the instructions above offer (such as \
-`termorch.host_command`); a rule that forbids a command or host commands still holds. Where a rule names a \
+`orcharness.host_command`); a rule that forbids a command or host commands still holds. Where a rule names a \
 tool or a command you do not have, do the same through `run_code`. A file given later is more specific \
 than one given earlier.";
 
@@ -48,7 +48,7 @@ pub enum Origin {
     Project,
 }
 
-/// The engine a block of rules is for: through termorch, each gets the files it
+/// The engine a block of rules is for: through orcharness, each gets the files it
 /// would read natively ([`Audience`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RulesFor {
@@ -89,7 +89,7 @@ pub enum Audience {
     Codex,
     /// A project `AGENTS.md` beside a `CLAUDE.md`.
     NotClaude,
-    /// A project `AGENTS.md` beside an `AGENTS.override.md`, or termorch's user
+    /// A project `AGENTS.md` beside an `AGENTS.override.md`, or orcharness's user
     /// file when Codex has its own.
     NotCodex,
     /// Neither Claude Code nor Codex: each has its own file instead.
@@ -641,10 +641,10 @@ mod tests {
         );
         assert_eq!(rules.journal()["truncated"], true);
         assert_eq!(rules.journal()["files"][1]["path"], "sub/AGENTS.md");
-        // What the model reads of ours never names termorch beside its sandbox (DEV-ESC-60).
+        // What the model reads of ours never names orcharness beside its sandbox (DEV-ESC-60).
         for text in [HEADER, CHANGED, REMOVED, block] {
             assert_eq!(
-                crate::engine::termorch_kernel_beside_sandbox(text),
+                crate::engine::orcharness_kernel_beside_sandbox(text),
                 Vec::<String>::new()
             );
         }

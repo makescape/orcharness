@@ -1,8 +1,8 @@
 //! Each transcript compared with the projection of its whole task.
 use super::{sort, Finding, Report, Severity};
+use orcharness_kernel_store::journal::{Journal, JournalError};
+use orcharness_kernel_store::transcript::{self, Sync};
 use std::path::Path;
-use termorch_kernel_store::journal::{Journal, JournalError};
-use termorch_kernel_store::transcript::{self, Sync};
 
 /// Compares the transcript of every task of the report with its journal.
 /// The whole task is reprojected, whatever the window of the report.

@@ -4,9 +4,9 @@
 use super::*;
 use crate::attachments::Turn;
 use crate::engines::{self, AccountId};
+use orcharness_kernel_core::permissions::{Answer, Decision, Scope};
 use std::sync::Arc;
 use std::time::Instant;
-use termorch_kernel_core::permissions::{Answer, Decision, Scope};
 
 fn script(path: &Path, body: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -108,7 +108,7 @@ fn an_update_started_runs_in_the_background_and_the_view_keeps_its_outcome() {
 }
 
 #[test]
-fn termorch_kernel_s_copy_and_an_unproven_install_are_never_updated() {
+fn orcharness_kernel_s_copy_and_an_unproven_install_are_never_updated() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let host = HarnessHost::open(data.clone());
@@ -118,7 +118,7 @@ fn termorch_kernel_s_copy_and_an_unproven_install_are_never_updated() {
     updatable(&copy, &dir.path().join("state"), &seen);
     let refused = host.update_engine_at(codex, &copy, false).unwrap_err();
     assert!(
-        refused.contains("follows the version of termorch"),
+        refused.contains("follows the version of orcharness"),
         "{refused}"
     );
     let view = host
@@ -126,7 +126,7 @@ fn termorch_kernel_s_copy_and_an_unproven_install_are_never_updated() {
         .unwrap();
     assert_eq!(
         serde_json::to_value(&view.owner).unwrap()["kind"],
-        "termorch"
+        "orcharness"
     );
     assert!(!view.can_update && view.latest_version.is_none());
     assert_eq!(view.status, Advisory::Unknown);
@@ -172,11 +172,11 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 /// it starts.
 #[test]
 fn an_update_waits_for_the_turns_of_its_engine_and_the_turns_for_it() {
-    if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
         return;
     }
-    if termorch_kernel_python::find_python().is_none() {
-        termorch_kernel_sandbox::testing::skip(
+    if orcharness_kernel_python::find_python().is_none() {
+        orcharness_kernel_sandbox::testing::skip(
             "the scripted agent is a Python 3 script, not found here",
         );
         return;
@@ -296,17 +296,17 @@ fn an_update_waits_for_the_turns_of_its_engine_and_the_turns_for_it() {
 }
 
 /// DEV-ESC-99: a supported Codex of Homebrew, whose `brew upgrade` takes no version and
-/// whose last version is unknown here. termorch would no longer take it afterwards, with no
+/// whose last version is unknown here. orcharness would no longer take it afterwards, with no
 /// copy to fall back on: the view says so before the click, and the host refuses the
 /// update until it is confirmed.
 #[test]
-fn an_update_out_of_termorch_kernel_s_reach_is_said_and_refused_unconfirmed() {
+fn an_update_out_of_orcharness_kernel_s_reach_is_said_and_refused_unconfirmed() {
     let dir = tempfile::tempdir().unwrap();
     let host = HarnessHost::open(dir.path().join("data"));
     let codex = EngineChoice::parse("codex").unwrap();
     let seen = dir.path().join("seen");
     let program = keg(dir.path(), "codex", &seen);
-    let supported = termorch_kernel_engine_codex::CODEX_VERSION;
+    let supported = orcharness_kernel_engine_codex::CODEX_VERSION;
     std::fs::write(dir.path().join("state"), supported).unwrap();
 
     let view = host
@@ -365,7 +365,7 @@ fn the_rpc_names_the_engine_and_refuses_an_unknown_one() {
 
 /// The owners of this machine's engines, read without updating anything (`--version`,
 /// `brew --prefix`, `brew info`), no network in a test:
-/// `cargo test -p termorch-kernel-host the_owners_of_this_machine -- --ignored --nocapture`.
+/// `cargo test -p orcharness-kernel-host the_owners_of_this_machine -- --ignored --nocapture`.
 #[test]
 #[ignore = "reads the installs of this machine"]
 fn the_owners_of_this_machine() {

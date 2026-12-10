@@ -1,4 +1,4 @@
-//! A session whose engine ends, with the scripted ACP agent of `termorch-kernel-engine-acp`:
+//! A session whose engine ends, with the scripted ACP agent of `orcharness-kernel-engine-acp`:
 //! killed between two turns, dead at every start, dead during a turn.
 use crate::attachments::Turn;
 use crate::engines::{self, AccountId};
@@ -6,11 +6,11 @@ use crate::hub::TaskState;
 use crate::session::TaskView;
 use crate::workspace::Placement;
 use crate::HarnessHost;
+use orcharness_kernel_core::permissions::PermissionMode;
+use orcharness_kernel_store::journal::Event;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
-use termorch_kernel_core::permissions::PermissionMode;
-use termorch_kernel_store::journal::Event;
 
 fn repository(dir: &Path) -> PathBuf {
     let repo = dir.join("project");
@@ -122,9 +122,9 @@ impl Bench {
     /// `settings`: more `KEY=VALUE` settings of the scripted agent.
     fn start_with(task: &'static str, kind: &str, settings: &[&str]) -> Option<Self> {
         // Skipped, and said, without a sandbox backend.
-        termorch_kernel_sandbox::testing::backend_or_skip()?;
-        if termorch_kernel_python::find_python().is_none() {
-            termorch_kernel_sandbox::testing::skip(
+        orcharness_kernel_sandbox::testing::backend_or_skip()?;
+        if orcharness_kernel_python::find_python().is_none() {
+            orcharness_kernel_sandbox::testing::skip(
                 "the scripted agent is a Python 3 script, not found here",
             );
             return None;
@@ -372,8 +372,8 @@ fn an_engine_that_dies_during_a_turn_fails_it_with_the_cause_then_the_next_turn_
 /// engine starts, at the first start and at a restart, a rotated key included.
 #[test]
 fn the_key_of_an_instance_is_masked_at_every_start_of_its_engine() {
-    if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-        || termorch_kernel_python::find_python().is_none()
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+        || orcharness_kernel_python::find_python().is_none()
     {
         return;
     }
@@ -453,7 +453,7 @@ fn a_resumed_session_goes_on_with_the_model_journaled_for_its_engine() {
         return;
     };
     let mut chosen = turn("On m2");
-    chosen.model = Some(termorch_kernel_core::engine::ModelChoice {
+    chosen.model = Some(orcharness_kernel_core::engine::ModelChoice {
         model: Some("m2".into()),
         effort: Some("high".into()),
         fast: None,
@@ -493,7 +493,7 @@ fn a_journaled_model_refused_when_the_turn_starts_fails_it_then_the_defaults_run
         return;
     };
     let mut chosen = turn("On m2");
-    chosen.model = Some(termorch_kernel_core::engine::ModelChoice {
+    chosen.model = Some(orcharness_kernel_core::engine::ModelChoice {
         model: Some("m2".into()),
         effort: Some("high".into()),
         fast: None,
@@ -560,7 +560,7 @@ fn a_recovered_message_runs_on_the_journaled_model_before_the_resume_names_anoth
         return;
     };
     let m = |model: &str| {
-        Some(termorch_kernel_core::engine::ModelChoice {
+        Some(orcharness_kernel_core::engine::ModelChoice {
             model: Some(model.into()),
             effort: None,
             fast: None,
@@ -626,23 +626,23 @@ fn a_recovered_message_runs_on_the_journaled_model_before_the_resume_names_anoth
 /// Its defaults (no model) are always there.
 struct Picky {
     catalog: &'static [&'static str],
-    set: Option<termorch_kernel_core::engine::ModelChoice>,
+    set: Option<orcharness_kernel_core::engine::ModelChoice>,
 }
 
-impl termorch_kernel_core::engine::Engine for Picky {
+impl orcharness_kernel_core::engine::Engine for Picky {
     fn name(&self) -> &str {
         "picky"
     }
     fn set_model(
         &mut self,
-        choice: &termorch_kernel_core::engine::ModelChoice,
-    ) -> Result<(), termorch_kernel_core::engine::EngineError> {
+        choice: &orcharness_kernel_core::engine::ModelChoice,
+    ) -> Result<(), orcharness_kernel_core::engine::EngineError> {
         if choice
             .model
             .as_deref()
             .is_some_and(|model| !self.catalog.contains(&model))
         {
-            return Err(termorch_kernel_core::engine::EngineError(
+            return Err(orcharness_kernel_core::engine::EngineError(
                 "model missing from the catalog".into(),
             ));
         }
@@ -652,23 +652,25 @@ impl termorch_kernel_core::engine::Engine for Picky {
     fn start_turn(
         &mut self,
         _consigne: &str,
-    ) -> Result<(), termorch_kernel_core::engine::EngineError> {
+    ) -> Result<(), orcharness_kernel_core::engine::EngineError> {
         Ok(())
     }
     fn next(
         &mut self,
-        _last: Option<termorch_kernel_core::engine::ToolResult>,
-    ) -> Result<termorch_kernel_core::engine::EngineStep, termorch_kernel_core::engine::EngineError>
-    {
-        Ok(termorch_kernel_core::engine::EngineStep::Done)
+        _last: Option<orcharness_kernel_core::engine::ToolResult>,
+    ) -> Result<
+        orcharness_kernel_core::engine::EngineStep,
+        orcharness_kernel_core::engine::EngineError,
+    > {
+        Ok(orcharness_kernel_core::engine::EngineStep::Done)
     }
 }
 
-fn picky_harness(dir: &Path) -> (termorch_kernel_core::Harness, PathBuf) {
-    use termorch_kernel_core::permissions::{Decision, StaticApprover};
-    use termorch_kernel_core::{HarnessConfig, NullSink};
+fn picky_harness(dir: &Path) -> (orcharness_kernel_core::Harness, PathBuf) {
+    use orcharness_kernel_core::permissions::{Decision, StaticApprover};
+    use orcharness_kernel_core::{HarnessConfig, NullSink};
     let repo = repository(dir);
-    let harness = termorch_kernel_core::Harness::open(
+    let harness = orcharness_kernel_core::Harness::open(
         HarnessConfig::new(dir.join("data")),
         std::sync::Arc::new(StaticApprover(Decision::Allow)),
         std::sync::Arc::new(NullSink),
@@ -683,9 +685,9 @@ fn picky_harness(dir: &Path) -> (termorch_kernel_core::Harness, PathBuf) {
 /// session's: the next turn without a model runs on the defaults.
 #[test]
 fn a_model_the_engine_refuses_never_blocks_the_next_message() {
-    use termorch_kernel_core::engine::ModelChoice;
-    if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-        || termorch_kernel_python::find_python().is_none()
+    use orcharness_kernel_core::engine::ModelChoice;
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+        || orcharness_kernel_python::find_python().is_none()
     {
         return;
     }
@@ -706,7 +708,7 @@ fn a_model_the_engine_refuses_never_blocks_the_next_message() {
         catalog: &["m2"],
         set: None,
     };
-    let notices = |harness: &termorch_kernel_core::Harness| {
+    let notices = |harness: &orcharness_kernel_core::Harness| {
         harness
             .journal()
             .task_events("picky")
@@ -752,20 +754,22 @@ fn a_model_the_engine_refuses_never_blocks_the_next_message() {
 /// it is set back to its default model, and the notice says both are the defaults.
 #[test]
 fn claude_refusing_the_journaled_effort_after_its_model_keeps_neither() {
-    use termorch_kernel_core::engine::{Engine, ModelChoice};
-    use termorch_kernel_engine_claude::engine::ClaudeEngine;
-    if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+    use orcharness_kernel_core::engine::{Engine, ModelChoice};
+    use orcharness_kernel_engine_claude::engine::ClaudeEngine;
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
         return;
     }
-    let Some(python) = termorch_kernel_python::find_python() else {
-        termorch_kernel_sandbox::testing::skip("the fake CLI is a Python 3 script, not found here");
+    let Some(python) = orcharness_kernel_python::find_python() else {
+        orcharness_kernel_sandbox::testing::skip(
+            "the fake CLI is a Python 3 script, not found here",
+        );
         return;
     };
     let dir = tempfile::tempdir().unwrap();
     let (harness, repo) = picky_harness(dir.path());
     let mut task = harness.create_task(&repo, "claude-effort", "HEAD").unwrap();
     let log = dir.path().join("fake.log");
-    let mut config = termorch_kernel_engine_claude::ClaudeConfig::isolated(dir.path());
+    let mut config = orcharness_kernel_engine_claude::ClaudeConfig::isolated(dir.path());
     // Its settings through `env`: other tests of this process run other fakes.
     config.program = vec![
         "/usr/bin/env".into(),
@@ -774,7 +778,7 @@ fn claude_refusing_the_journaled_effort_after_its_model_keeps_neither() {
         "FAKE_REFUSE_EFFORT=1".into(),
         format!(
             "FAKE_CLAUDE_VERSION={}",
-            termorch_kernel_engine_claude::CLAUDE_VERSION
+            orcharness_kernel_engine_claude::CLAUDE_VERSION
         )
         .into(),
         python.into(),
@@ -836,11 +840,13 @@ fn claude_refusing_the_journaled_effort_after_its_model_keeps_neither() {
 /// defaults, as for a turn without images.
 #[test]
 fn a_turn_with_images_whose_model_is_refused_releases_them_and_resets_the_choice() {
+    use orcharness_kernel_core::engine::{
+        Engine, EngineError, EngineStep, ModelChoice, ToolResult,
+    };
+    use orcharness_kernel_core::image::ToolImage;
     use std::sync::{Arc, Mutex};
-    use termorch_kernel_core::engine::{Engine, EngineError, EngineStep, ModelChoice, ToolResult};
-    use termorch_kernel_core::image::ToolImage;
-    if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-        || termorch_kernel_python::find_python().is_none()
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+        || orcharness_kernel_python::find_python().is_none()
     {
         return;
     }
@@ -937,13 +943,13 @@ fn a_turn_with_images_whose_model_is_refused_releases_them_and_resets_the_choice
     harness.close_task(task).unwrap();
 }
 
-/// Under `runtime.context`, the engine knows termorch compacts before it starts on
+/// Under `runtime.context`, the engine knows orcharness compacts before it starts on
 /// the session it loads again: the SDK bridge reads that setting once, as it starts.
 #[test]
 fn a_session_loaded_again_knows_the_runtime_context_before_it_starts() {
+    use orcharness_kernel_core::engine::{Engine, EngineError, EngineStep, ToolResult};
     use std::sync::{Arc, Mutex};
-    use termorch_kernel_core::engine::{Engine, EngineError, EngineStep, ToolResult};
-    if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
         return;
     }
     struct Recording(Arc<Mutex<Vec<&'static str>>>);
@@ -977,7 +983,7 @@ fn a_session_loaded_again_knows_the_runtime_context_before_it_starts() {
     let mut task = harness
         .create_task(&repo, "resume-runtime", "HEAD")
         .unwrap();
-    let options = termorch_kernel_core::harness::RuntimeOptions {
+    let options = orcharness_kernel_core::harness::RuntimeOptions {
         context: true,
         ..Default::default()
     };

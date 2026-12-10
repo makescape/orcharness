@@ -11,9 +11,9 @@ use crate::harness::resume::{fork_recap, journaled_account, journaled_instance, 
 use crate::harness::taint::Taint;
 use crate::harness::task::{Identity, Start, PLACEMENT};
 use crate::harness::{Harness, HarnessError, KernelPython, Task};
+use orcharness_kernel_git::{export_tree, Worktree};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use termorch_kernel_git::{export_tree, Worktree};
 
 pub struct Forked {
     pub task: Task,
@@ -130,7 +130,7 @@ impl Harness {
         let (repo, created) = (field("repo")?, field("base")?);
         let base = base.unwrap_or(created);
         let user = self.user_rules(start.engine())?;
-        let repo = termorch_kernel_platform::canonicalize(repo)?;
+        let repo = orcharness_kernel_platform::canonicalize(repo)?;
         let _placement = PLACEMENT.lock().unwrap_or_else(|p| p.into_inner());
         self.check_worktree_start(&repo, task_id, &start)?;
         let (path, scratch) = self.worktree_slot(&repo, task_id)?;
@@ -154,8 +154,8 @@ impl Harness {
             .as_str()
             .map(PathBuf::from)
             .unwrap_or_default();
-        let folder = termorch_kernel_platform::canonicalize(&folder).unwrap_or(folder);
-        let sessions = termorch_kernel_platform::canonicalize(data.join("sessions"));
+        let folder = orcharness_kernel_platform::canonicalize(&folder).unwrap_or(folder);
+        let sessions = orcharness_kernel_platform::canonicalize(data.join("sessions"));
         if !sessions.is_ok_and(|root| folder.starts_with(root)) {
             return Err(HarnessError::Fork(format!(
                 "{} is a folder of yours, worked in place: a fork would work there along with the \
@@ -172,8 +172,9 @@ impl Harness {
         // Before the session folder, the export and the index are made: where the fork and
         // its history will be, judged where links lead (a `repos` moved by a link).
         let confined = self.confined_start(start.mode, start.system.as_ref());
-        let dest = termorch_kernel_sandbox::resolve_existing(&data.join("sessions").join(task_id))
-            .map_err(termorch_kernel_python::KernelError::Sandbox)?;
+        let dest =
+            orcharness_kernel_sandbox::resolve_existing(&data.join("sessions").join(task_id))
+                .map_err(orcharness_kernel_python::KernelError::Sandbox)?;
         // The source's history, then the fork's own (named after its folder), whose entry
         // may lead elsewhere by itself.
         self.check_grants(task_id, &dest, &history, confined)?;
@@ -210,8 +211,8 @@ mod tests {
     /// Refused before anything is made: no folder, no journal for the fork.
     #[test]
     fn a_task_run_in_place_in_a_container_or_absent_is_not_forked() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }

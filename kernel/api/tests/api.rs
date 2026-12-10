@@ -1,13 +1,13 @@
 //! The API over a real socket and a real journal, written the way the harness
 //! writes it (journal first, then the transcript).
 #![cfg(unix)]
+use orcharness_kernel_api::{bind, get, ApiError};
+use orcharness_kernel_store::journal::Journal;
+use orcharness_kernel_store::transcript::{self, Transcripts};
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use termorch_kernel_api::{bind, get, ApiError};
-use termorch_kernel_store::journal::Journal;
-use termorch_kernel_store::transcript::{self, Transcripts};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
@@ -30,7 +30,7 @@ fn data() -> tempfile::TempDir {
             (
                 Some(1),
                 "turn.started",
-                json!({ "consigne": "Calcule les ventes", "engine": "termorch" }),
+                json!({ "consigne": "Calcule les ventes", "engine": "orcharness" }),
             ),
             (
                 Some(1),
@@ -102,7 +102,7 @@ async fn every_route_answers_from_the_journal() {
     assert_eq!(
         health,
         json!({
-            "api": "v1", "termorchVersion": termorch_kernel_core::VERSION,
+            "api": "v1", "orcharnessVersion": orcharness_kernel_core::VERSION,
             "readOnly": true, "lastSeq": 6,
         })
     );

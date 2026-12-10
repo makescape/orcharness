@@ -6,9 +6,9 @@
 //!
 //! A borrowed login that cannot run on this machine (Claude's with the engine sandbox
 //! under AppContainer and Landlock: listed unavailable, with its reason) holds no
-//! account for this rule. termorch can neither run it nor sign it out, so counting
+//! account for this rule. orcharness can neither run it nor sign it out, so counting
 //! it would leave its account usable nowhere: the same account signed in as one of
-//! termorch's own is then the only usable listing of it, and no duplicate.
+//! orcharness's own is then the only usable listing of it, and no duplicate.
 //!
 //! Identities come from reads already made (the account views, a sign-in), kept in
 //! `<data>/provider-identities.json`: a listing never starts an engine to compare. An
@@ -85,7 +85,7 @@ pub(crate) fn known(data_dir: &Path) -> BTreeMap<String, Identity> {
 /// effort: a failure only says it, a listing then flags nothing for it.
 pub(crate) fn remember(data_dir: &Path, id: &InstanceId, identity: Option<Identity>) {
     if let Err(error) = write(data_dir, id, identity) {
-        eprintln!("[termorch] identity of instance {id} not saved: {error}");
+        eprintln!("[orcharness] identity of instance {id} not saved: {error}");
     }
 }
 
@@ -108,7 +108,7 @@ fn write(data_dir: &Path, id: &InstanceId, identity: Option<Identity>) -> std::i
     let text = serde_json::to_string_pretty(&Known { instances: all })?;
     let temp = data_dir.join(format!(".{FILE}.{}.tmp", std::process::id()));
     let written = (|| {
-        let mut file = termorch_kernel_platform::private_file(
+        let mut file = orcharness_kernel_platform::private_file(
             std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -322,7 +322,7 @@ mod tests {
 
     /// A host whose engines start without their profile.
     fn host_without_engine_sandbox(data_dir: &Path) -> HarnessHost {
-        use termorch_kernel_core::flags::{write_file, Flag};
+        use orcharness_kernel_core::flags::{write_file, Flag};
         write_file(data_dir, Flag::EngineSandbox, Some(false)).unwrap();
         HarnessHost::open(data_dir.to_path_buf())
     }
@@ -458,7 +458,7 @@ mod tests {
 
     /// The dead end this rule had: the CLI's login listed unavailable (it cannot run in
     /// the engine's sandbox) still made the same account, signed in as one of
-    /// termorch's own, its duplicate, hidden wherever an instance is chosen. Whatever
+    /// orcharness's own, its duplicate, hidden wherever an instance is chosen. Whatever
     /// the platform: the views are made here.
     #[test]
     fn a_borrowed_login_out_of_reach_makes_no_duplicate() {
@@ -498,7 +498,7 @@ mod tests {
         };
         let unavailable = || Availability::Unavailable("outside the sandbox".into());
         // Out of reach: the default instance is the account's one usable listing, and
-        // the rule goes on between termorch's own instances.
+        // the rule goes on between orcharness's own instances.
         assert_eq!(
             flagged(unavailable(), Availability::Ready),
             [None, None, Some("claude".to_owned())]
@@ -512,7 +512,7 @@ mod tests {
                 Some("claude-cli".to_owned())
             ]
         );
-        // Only the borrowed login: an instance of termorch's own that is unavailable
+        // Only the borrowed login: an instance of orcharness's own that is unavailable
         // can be signed out or removed, so it still holds its account.
         assert_eq!(
             flagged(unavailable(), unavailable()),

@@ -1,11 +1,11 @@
-//! What of termorch's own environment an engine process never gets (DEV-ESC-97):
-//! the variables that make its launcher load code termorch did not choose. Codex,
+//! What of orcharness's own environment an engine process never gets (DEV-ESC-97):
+//! the variables that make its launcher load code orcharness did not choose. Codex,
 //! Claude Code and ACP agents installed by npm, pnpm or Bun start through `node`
-//! or a Bun executable, and a terminal may hand termorch a `NODE_OPTIONS` that
+//! or a Bun executable, and a terminal may hand orcharness a `NODE_OPTIONS` that
 //! preloads a file of its own (cmux: `--require` of a file under `/var/folders`).
 //! Under the engine sandbox that file is unreadable and the engine dies at
 //! start; outside it, the engine would run code that is neither its own nor
-//! termorch's. Each engine crate applies [`withhold`] to every process of an
+//! orcharness's. Each engine crate applies [`withhold`] to every process of an
 //! engine it starts, whatever the mode; the harness journals the names with
 //! `turn.started` (`engineEnvWithheld`), never a value.
 use std::ffi::{OsStr, OsString};

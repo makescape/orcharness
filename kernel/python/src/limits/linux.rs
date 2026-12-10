@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const ROOT: &str = "/sys/fs/cgroup";
-const PREFIX: &str = "termorch-kernel-";
+const PREFIX: &str = "orcharness-kernel-";
 
 /// A cgroup made for one kernel, removed when dropped.
 pub(crate) struct Cgroup {
@@ -110,7 +110,7 @@ impl Drop for Cgroup {
     }
 }
 
-/// Removes the cgroups of termorch processes gone without removing theirs.
+/// Removes the cgroups of orcharness processes gone without removing theirs.
 fn sweep(parent: &Path) {
     let Ok(entries) = std::fs::read_dir(parent) else {
         return;

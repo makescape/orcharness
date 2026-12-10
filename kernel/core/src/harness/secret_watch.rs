@@ -30,11 +30,11 @@ use super::fs::{list_beneath, EntryKind};
 use super::secrets::{read, with_seen, MAX_DEPTH, MAX_ENTRIES, MAX_FILES, SKIPPED};
 use crate::secret_values::{parse, SecretValues};
 use crate::taint::is_secret_path;
+use orcharness_kernel_frames::Stream;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
-use termorch_kernel_frames::Stream;
 
 /// What `lstat` says of an entry, enough to know it changed without reading it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +110,7 @@ pub(in crate::harness) fn stamp(root: &Path, relative: &str) -> Option<Stamp> {
         #[cfg(windows)]
         usn: match kind.is_dir() {
             true => None,
-            false => termorch_kernel_platform::change_number(&root.join(relative)),
+            false => orcharness_kernel_platform::change_number(&root.join(relative)),
         },
     })
 }
@@ -248,7 +248,7 @@ pub(in crate::harness) struct CellSecrets<'a> {
     /// The secret files the cell changed.
     touched: Vec<String>,
     /// Values the host learned are secret during the cell, no file holding them (an
-    /// identity's credential sent by `termorch.service`): masked for the rest of the cell,
+    /// identity's credential sent by `orcharness.service`): masked for the rest of the cell,
     /// then for the rest of the task ([`Self::take_provided`]).
     provided: Vec<(String, Vec<String>)>,
     /// The output not published yet, in order: until the next look, or, once a
@@ -348,7 +348,7 @@ impl<'a> CellSecrets<'a> {
         }
     }
 
-    /// `termorch.write_file` of a secret file: its values are known before the
+    /// `orcharness.write_file` of a secret file: its values are known before the
     /// call is journaled. True when the values changed.
     pub fn written(&mut self, path: &str, text: &str) -> bool {
         self.touch(path);
@@ -541,7 +541,7 @@ mod tests {
 
     /// What one look costs per chunk of output, for a repository's usual tree
     /// and a large one. Measured with
-    /// `cargo test --release -p termorch-kernel-core a_look_per_chunk -- --nocapture`.
+    /// `cargo test --release -p orcharness-kernel-core a_look_per_chunk -- --nocapture`.
     #[test]
     fn a_look_per_chunk_stays_cheap() {
         for (top, sub) in [(10, 15), (40, 50)] {
@@ -609,7 +609,7 @@ mod tests {
         {
             let probe = root.join(".probe-usn");
             std::fs::write(&probe, "x").unwrap();
-            let exact = termorch_kernel_platform::change_number(&probe).is_some();
+            let exact = orcharness_kernel_platform::change_number(&probe).is_some();
             std::fs::remove_file(probe).unwrap();
             exact
         }

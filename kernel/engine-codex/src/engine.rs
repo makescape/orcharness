@@ -1,28 +1,28 @@
 //! `Engine` over a Codex app-server thread. The model sees one tool,
 //! `run_code`, declared as a dynamic tool; each call becomes a harness
 //! `UseTool` and its result is sent back as the dynamic tool response.
-//! Any other approval Codex asks for is declined: fail closed. In termorch mode
+//! Any other approval Codex asks for is declined: fail closed. In orcharness mode
 //! the Codex version must be the one chosen (`CodexConfig::accepted_versions`) and
 //! the tool list sent to the model is checked (`tools`) before any tool call is
 //! honored, on every thread, whether its version was validated or not.
 use super::client::{AppServer, Message};
 use super::tools::{ToolSet, INERT_WEB_SEARCH_TOOLS};
 use super::{auth, CodexConfig, Mode, CODEX_VERSION};
-use serde_json::{json, Map, Value};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-use termorch_kernel_core::engine::{
+use orcharness_kernel_core::engine::{
     compose_instructions, DeltaKind, Engine, EngineError, EngineStep, ModelChoice, SteeringPoll,
     SteeringResult, StoppedUsage, ToolResult, WebSearchSandbox,
 };
-use termorch_kernel_core::harness::AgentDeadline;
-use termorch_kernel_core::image::ToolImage;
-use termorch_kernel_core::permissions::PermissionMode;
-use termorch_kernel_core::usage::{self, TokenUsage, FAST_SUFFIX};
+use orcharness_kernel_core::harness::AgentDeadline;
+use orcharness_kernel_core::image::ToolImage;
+use orcharness_kernel_core::permissions::PermissionMode;
+use orcharness_kernel_core::usage::{self, TokenUsage, FAST_SUFFIX};
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const TOOL_NAME: &str = "run_code";
 
-pub use termorch_kernel_core::engine::{
+pub use orcharness_kernel_core::engine::{
     render_result, turn_limit_note, Capabilities, INSTRUCTIONS, NATIVE_INSTRUCTIONS,
     TOOL_DESCRIPTION,
 };
@@ -32,11 +32,11 @@ pub fn tool_spec(capabilities: &Capabilities) -> Value {
         "type": "function",
         "name": TOOL_NAME,
         "description": capabilities.tool_description(),
-        "inputSchema": termorch_kernel_core::engine::tool_input_schema(),
+        "inputSchema": orcharness_kernel_core::engine::tool_input_schema(),
     })
 }
 
-/// `dynamicTools` of a termorch thread.
+/// `dynamicTools` of a orcharness thread.
 fn tool_specs(capabilities: &Capabilities) -> Value {
     let mut tools = vec![tool_spec(capabilities)];
     // `delegate`, then the worker tools, as the task has them.
@@ -51,13 +51,13 @@ fn tool_specs(capabilities: &Capabilities) -> Value {
     Value::Array(tools)
 }
 
-/// `thread/start` of a task. In termorch mode the instructions are termorch's, then the
-/// project rules exactly as termorch read them, which Codex no longer reads itself
+/// `thread/start` of a task. In orcharness mode the instructions are orcharness's, then the
+/// project rules exactly as orcharness read them, which Codex no longer reads itself
 /// (`project_doc_max_bytes=0`): the same block Claude Code gets.
 fn thread_start_params(config: &CodexConfig, cwd: &std::path::Path) -> Value {
     let note = config.extra_instructions.as_deref();
     let mut params = match config.mode {
-        Mode::Termorch => json!({
+        Mode::Orcharness => json!({
             "cwd": cwd,
             "ephemeral": true,
             "approvalPolicy": "untrusted",
@@ -69,7 +69,7 @@ fn thread_start_params(config: &CodexConfig, cwd: &std::path::Path) -> Value {
                 config.rules.as_deref(),
                 note,
             ),
-            "serviceName": "termorch",
+            "serviceName": "orcharness",
         }),
         // Native Codex reads the project's AGENTS.md itself, as shipped.
         Mode::Native => json!({
@@ -78,11 +78,11 @@ fn thread_start_params(config: &CodexConfig, cwd: &std::path::Path) -> Value {
             "approvalPolicy": "never",
             "sandbox": "workspace-write",
             "developerInstructions": compose_instructions(NATIVE_INSTRUCTIONS, None, note),
-            "serviceName": "termorch",
+            "serviceName": "orcharness",
         }),
     };
-    // Termorch mode needs the raw `additional_tools` item to check the tool list.
-    if config.trace || config.mode == Mode::Termorch {
+    // Orcharness mode needs the raw `additional_tools` item to check the tool list.
+    if config.trace || config.mode == Mode::Orcharness {
         params["experimentalRawEvents"] = json!(true);
     }
     if let Some(model) = &config.model {
@@ -195,7 +195,7 @@ pub(crate) fn web_search_config(
     let mut sandbox = search.profile_paths();
     sandbox.denied.extend(parent);
     config.sandbox = Some(sandbox);
-    config.mode = Mode::Termorch;
+    config.mode = Mode::Orcharness;
     Ok(config)
 }
 
@@ -212,17 +212,17 @@ pub struct CodexEngine {
     turn_completed: bool,
     /// The running turn's stop ([`Engine::watch_stop`]), watched once `turn/start` was
     /// answered (the turn Codex accepted).
-    stop_probe: termorch_kernel_core::engine::StopProbe,
+    stop_probe: orcharness_kernel_core::engine::StopProbe,
     /// The last `account/rateLimits/updated` snapshot: names a used-up window.
     rate_limits: Option<Value>,
     /// The warning threshold each quota window was last journaled past, by window
     /// (`codex-secondary`), with the reset it was for ([`quota_threshold`]).
     quota_warned: std::collections::HashMap<String, (Option<i64>, i64)>,
     /// Why the provider refused the failed turn ([`crate::refusal::classify`]).
-    refusal: Option<termorch_kernel_core::refusal::Refusal>,
+    refusal: Option<orcharness_kernel_core::refusal::Refusal>,
     /// The turn timeout, counted from `turn/start` or the last tool result sent back.
     deadline: Option<Instant>,
-    /// [`termorch_kernel_core::engine::ACTIVITY_WINDOW`]; zero for an engine bounded by a
+    /// [`orcharness_kernel_core::engine::ACTIVITY_WINDOW`]; zero for an engine bounded by a
     /// sub-call's deadline (`connect_until` with one, a web search).
     activity_window: Duration,
     /// The last notification of the running turn that carries new output of its model
@@ -231,7 +231,7 @@ pub struct CodexEngine {
     last_activity: Option<Instant>,
     /// Server request waiting for the harness' tool result.
     pending_call: Option<PendingCall>,
-    /// Tool list of the thread, once checked (termorch mode).
+    /// Tool list of the thread, once checked (orcharness mode).
     tools: Option<ToolSet>,
     /// Sent with the next `turn/start`.
     turn_model: ModelChoice,
@@ -260,7 +260,7 @@ fn err(error: impl std::fmt::Display) -> EngineError {
 
 impl CodexEngine {
     /// Connects and refuses to go on without a ChatGPT sign-in. Call `set_cwd`
-    /// with the task worktree before the first turn. Without termorch's sandbox
+    /// with the task worktree before the first turn. Without orcharness's sandbox
     /// nothing is spawned, not even `codex debug models`.
     pub fn connect(config: CodexConfig, turn_timeout: Duration) -> Result<Self, EngineError> {
         Self::connect_until(config, turn_timeout, None)
@@ -280,17 +280,17 @@ impl CodexEngine {
         deadline: Option<AgentDeadline>,
         search: Option<WebSearchSandbox>,
     ) -> Result<Self, EngineError> {
-        termorch_kernel_sandbox::require().map_err(err)?;
+        orcharness_kernel_sandbox::require().map_err(err)?;
         // Its turn timeout is then the sub-call's own deadline: activity never extends it.
         let activity_window = match deadline {
             Some(_) => Duration::ZERO,
-            None => termorch_kernel_core::engine::ACTIVITY_WINDOW,
+            None => orcharness_kernel_core::engine::ACTIVITY_WINDOW,
         };
         let check_version = |version: Option<&str>| {
-            if config.mode == Mode::Termorch && !config.accepts(version) {
+            if config.mode == Mode::Orcharness && !config.accepts(version) {
                 return Err(EngineError(format!(
-                    "Codex {} is not a version termorch runs ({}): install \
-                     version {CODEX_VERSION} from termorch, or validate the new one with the contract test",
+                    "Codex {} is not a version orcharness runs ({}): install \
+                     version {CODEX_VERSION} from orcharness, or validate the new one with the contract test",
                     version.unwrap_or("of unknown version"),
                     config.accepted_versions.join(", ")
                 )));
@@ -344,7 +344,7 @@ impl CodexEngine {
         let account = auth::account(&mut server).map_err(err)?;
         if account.kind.is_none() && account.requires_openai_auth {
             return Err(EngineError(
-                "no ChatGPT account signed in: sign in under Plan and usage, or run `termorch-kernel login`".into(),
+                "no ChatGPT account signed in: sign in under Plan and usage, or run `orcharness-kernel login`".into(),
             ));
         }
         Ok(Self {
@@ -398,8 +398,8 @@ impl CodexEngine {
     }
 
     /// How long the spent turn timeout still waits after the model's last output
-    /// ([`termorch_kernel_core::engine::turn_deadline`]). The host and the CLI keep
-    /// [`termorch_kernel_core::engine::ACTIVITY_WINDOW`]; tests shorten it.
+    /// ([`orcharness_kernel_core::engine::turn_deadline`]). The host and the CLI keep
+    /// [`orcharness_kernel_core::engine::ACTIVITY_WINDOW`]; tests shorten it.
     pub fn set_activity_window(&mut self, window: Duration) {
         self.activity_window = window;
     }
@@ -537,7 +537,7 @@ impl CodexEngine {
             Some(result) => self.server.respond(id, result).map_err(err)?,
             None => self
                 .server
-                .respond_error(id, -32601, &format!("{method} refused by termorch"))
+                .respond_error(id, -32601, &format!("{method} refused by orcharness"))
                 .map_err(err)?,
         }
         Ok(Some(EngineStep::Event {
@@ -546,7 +546,7 @@ impl CodexEngine {
         }))
     }
 
-    /// Stops the turn: the tool list of the thread is not what termorch allows.
+    /// Stops the turn: the tool list of the thread is not what orcharness allows.
     fn refuse_tools(&mut self, reason: String) -> EngineError {
         self.interrupt();
         self.deadline = None;
@@ -576,7 +576,7 @@ impl CodexEngine {
                         .map(|item| serde_json::from_value(item.clone()))
                         .collect::<Result<Vec<_>, _>>()
                         .ok()?;
-                    termorch_kernel_core::questions::prepare_questions(questions)
+                    orcharness_kernel_core::questions::prepare_questions(questions)
                 });
                 let Some(questions) = questions else {
                     self.server
@@ -593,7 +593,7 @@ impl CodexEngine {
             }
             Message::Request { id, method, .. }
                 if method == "item/tool/call"
-                    && self.config.mode == Mode::Termorch
+                    && self.config.mode == Mode::Orcharness
                     && self.tools.is_none() =>
             {
                 let text = "Refused by the harness: the tool list of this thread was not verified.";
@@ -646,7 +646,8 @@ impl CodexEngine {
             }
             Message::Request { id, method, params } => self.decline(&id, &method, &params),
             Message::Notification { method, params }
-                if method == "rawResponseItem/completed" && self.config.mode == Mode::Termorch =>
+                if method == "rawResponseItem/completed"
+                    && self.config.mode == Mode::Orcharness =>
             {
                 let item = &params["item"];
                 // Full Responses sends its tool definitions separately from input
@@ -864,7 +865,7 @@ fn forbidden_search_call(item: &Value) -> Option<String> {
 }
 
 /// The closed list of notifications that show the model of the running turn writing new
-/// content, and so extend its turn timeout ([`termorch_kernel_core::engine::turn_deadline`]): its
+/// content, and so extend its turn timeout ([`orcharness_kernel_core::engine::turn_deadline`]): its
 /// text, plan and reasoning deltas, with a `delta` that is not empty. Each carries `threadId`
 /// and `turnId` in the app-server schema (0.172.0, `codex app-server generate-json-schema`);
 /// only those of this thread and this turn count. Everything else extends nothing: items
@@ -1055,9 +1056,9 @@ impl Engine for CodexEngine {
         &self,
         worktree: &Path,
         data_dir: &Path,
-        deadline: &termorch_kernel_core::harness::AgentDeadline,
+        deadline: &orcharness_kernel_core::harness::AgentDeadline,
     ) -> Option<Result<Box<dyn Engine>, EngineError>> {
-        (self.config.mode == Mode::Termorch).then(|| {
+        (self.config.mode == Mode::Orcharness).then(|| {
             let mut config = self.config.clone();
             config.model = self.turn_model.model.clone().or(config.model);
             let mut engine = Self::connect_web_search(config, worktree, data_dir, deadline)?;
@@ -1067,7 +1068,7 @@ impl Engine for CodexEngine {
     }
 
     fn supports_runtime(&self) -> bool {
-        self.config.mode == Mode::Termorch
+        self.config.mode == Mode::Orcharness
     }
     // v0.164's thread/resume cannot enable experimentalRawEvents: do not skip
     // attestation or advertise native resume until a newer contract proves it.
@@ -1101,7 +1102,7 @@ impl Engine for CodexEngine {
         Ok(())
     }
     fn takes_rules(&self) -> bool {
-        self.config.mode == Mode::Termorch
+        self.config.mode == Mode::Orcharness
     }
 
     fn name(&self) -> &str {
@@ -1113,10 +1114,10 @@ impl Engine for CodexEngine {
     }
 
     fn withheld_env(&self) -> Vec<String> {
-        termorch_kernel_core::engine_env::withheld()
+        orcharness_kernel_core::engine_env::withheld()
     }
 
-    fn exited(&mut self) -> Option<termorch_kernel_core::engine::EngineExit> {
+    fn exited(&mut self) -> Option<orcharness_kernel_core::engine::EngineExit> {
         self.server.exit()
     }
 
@@ -1206,7 +1207,7 @@ impl Engine for CodexEngine {
         Ok(())
     }
 
-    fn refusal(&self) -> Option<termorch_kernel_core::refusal::Refusal> {
+    fn refusal(&self) -> Option<orcharness_kernel_core::refusal::Refusal> {
         self.refusal.clone()
     }
 
@@ -1280,7 +1281,7 @@ impl Engine for CodexEngine {
         self.turn_tokens.clear();
         self.last_request_tokens = None;
         self.queued =
-            (!images.is_empty()).then(|| termorch_kernel_core::engine::user_images(&images));
+            (!images.is_empty()).then(|| orcharness_kernel_core::engine::user_images(&images));
         Ok(())
     }
 
@@ -1312,7 +1313,7 @@ impl Engine for CodexEngine {
         })
     }
 
-    fn watch_stop(&mut self, stop: termorch_kernel_core::engine::StopProbe) {
+    fn watch_stop(&mut self, stop: orcharness_kernel_core::engine::StopProbe) {
         self.stop_probe = stop;
     }
 
@@ -1411,7 +1412,7 @@ impl CodexEngine {
             let step = message.map(|m| self.handle(m)).transpose()?.flatten();
             if fresh {
                 if let Some(at) =
-                    termorch_kernel_core::engine::live_activity(deadline, Instant::now())
+                    orcharness_kernel_core::engine::live_activity(deadline, Instant::now())
                 {
                     self.last_activity = Some(at);
                 }
@@ -1446,7 +1447,7 @@ impl CodexEngine {
     /// and its stop watched (`stopped_turn`). Only the receive loop waits for it.
     fn turn_deadline(&self) -> Option<Instant> {
         self.deadline.map(|deadline| {
-            termorch_kernel_core::engine::turn_deadline(
+            orcharness_kernel_core::engine::turn_deadline(
                 deadline,
                 self.turn_timeout,
                 true,
@@ -1512,7 +1513,7 @@ mod tests {
     fn a_native_mcp_tool_is_a_dynamic_tool_of_the_thread() {
         let capabilities = Capabilities {
             mcp: true,
-            mcp_tools: vec![termorch_kernel_core::engine::ToolSpec {
+            mcp_tools: vec![orcharness_kernel_core::engine::ToolSpec {
                 name: "gh_get-issue".into(),
                 description: "Get one issue".into(),
                 input_schema: json!({ "type": "object" }),
@@ -1560,8 +1561,8 @@ mod tests {
     /// one Codex is given, with a program installed elsewhere than the data.
     #[test]
     fn a_search_never_reads_the_data_directory_whatever_its_engine_had() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_sandbox::unwrapped()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_sandbox::unwrapped()
         {
             return;
         }
@@ -1572,7 +1573,7 @@ mod tests {
         // Its engine unconfined, then confined with a denied folder of its own.
         let parents = [
             None,
-            Some(termorch_kernel_sandbox::EngineSandbox {
+            Some(orcharness_kernel_sandbox::EngineSandbox {
                 denied: vec![private.clone()],
                 ..Default::default()
             }),
@@ -1625,11 +1626,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn web_search_falls_back_to_fake_codex_and_validates_the_result() {
+        use orcharness_kernel_core::engine::ScriptedEngine;
+        use orcharness_kernel_core::harness::AgentDeadline;
+        use orcharness_kernel_core::permissions::{Decision, StaticApprover};
+        use orcharness_kernel_core::{Harness, HarnessConfig, NullSink};
         use std::sync::Arc;
-        use termorch_kernel_core::engine::ScriptedEngine;
-        use termorch_kernel_core::harness::AgentDeadline;
-        use termorch_kernel_core::permissions::{Decision, StaticApprover};
-        use termorch_kernel_core::{Harness, HarnessConfig, NullSink};
 
         fn fallback(
             data: &Path,
@@ -1653,7 +1654,7 @@ mod tests {
                 )
                 .into(),
                 format!("FAKE_VERSION={}", CODEX_VERSION).into(),
-                termorch_kernel_python::find_python()
+                orcharness_kernel_python::find_python()
                     .expect("fixture needs Python")
                     .into(),
                 concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_app_server.py").into(),
@@ -1674,13 +1675,15 @@ mod tests {
             Ok(Box::new(engine))
         }
 
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_sandbox::unwrapped()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_sandbox::unwrapped()
         {
             return;
         }
-        let Some(python) = termorch_kernel_python::find_python() else {
-            termorch_kernel_sandbox::testing::skip("Python unavailable for the scripted transport");
+        let Some(python) = orcharness_kernel_python::find_python() else {
+            orcharness_kernel_sandbox::testing::skip(
+                "Python unavailable for the scripted transport",
+            );
             return;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -1707,7 +1710,7 @@ mod tests {
         ] {
             std::fs::write(data.join("fixture-mode"), mode).unwrap();
             // The parent models a driver without native web search, such as ACP.
-            let mut parent = ScriptedEngine::from_cells(&["termorch.web_search('test search')"]);
+            let mut parent = ScriptedEngine::from_cells(&["orcharness.web_search('test search')"]);
             harness.run_turn(&mut task, "Search", &mut parent).unwrap();
             let events = harness.journal().task_events(&task.id).unwrap();
             let outcome = &events
@@ -1802,13 +1805,15 @@ mod tests {
         extra_tool: &str,
         user_input: &str,
     ) -> Option<(Result<String, EngineError>, Vec<Value>)> {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_sandbox::unwrapped()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_sandbox::unwrapped()
         {
             return None;
         }
-        let Some(python) = termorch_kernel_python::find_python() else {
-            termorch_kernel_sandbox::testing::skip("Python unavailable for the scripted transport");
+        let Some(python) = orcharness_kernel_python::find_python() else {
+            orcharness_kernel_sandbox::testing::skip(
+                "Python unavailable for the scripted transport",
+            );
             return None;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -1969,7 +1974,7 @@ mod tests {
         assert_eq!(tokens.total(), 1300);
     }
 
-    /// The rules block reaches `developerInstructions` as termorch gave it, in termorch
+    /// The rules block reaches `developerInstructions` as orcharness gave it, in orcharness
     /// mode only: native Codex reads the project's files itself.
     #[test]
     fn the_project_rules_go_as_is_into_the_developer_instructions() {

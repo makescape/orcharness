@@ -3,7 +3,7 @@
 //! (its core, its kernel, its engines) would make the bench compare one harness with itself.
 
 const MANIFEST: &str = include_str!("../Cargo.toml");
-const ALLOWED: &[&str] = &["termorch-rpc"];
+const ALLOWED: &[&str] = &["orcharness-rpc"];
 
 #[test]
 fn depends_on_no_crate_of_the_full_harness() {
@@ -21,7 +21,7 @@ fn depends_on_no_crate_of_the_full_harness() {
             continue;
         };
         let name = name.trim().trim_end_matches(".workspace");
-        if name.starts_with("termorch") && !ALLOWED.contains(&name) {
+        if name.starts_with("orcharness") && !ALLOWED.contains(&name) {
             offending.push(format!("{section} {name}"));
         }
     }

@@ -1,17 +1,17 @@
 //! Admission shared by every host of one canonical machine directory.
+use orcharness_kernel_python::python_env::PreparationStop;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use termorch_kernel_python::python_env::PreparationStop;
 
-pub(crate) const CLOSED: &str = "reset running: wait for its end, then restart termorch";
+pub(crate) const CLOSED: &str = "reset running: wait for its end, then restart orcharness";
 pub(crate) const UPDATING: &str = "update running: admission paused for a moment";
 /// How long an update waits for the host's own short work before it is refused.
 const UPDATE_DRAIN: Duration = Duration::from_secs(5);
 /// The background job of an engine's update, followed by the engine's id.
-pub(crate) const ENGINE_UPDATE_JOB: &str = "termorch-update-";
+pub(crate) const ENGINE_UPDATE_JOB: &str = "orcharness-update-";
 static MACHINES: LazyLock<Mutex<HashMap<PathBuf, Weak<Machine>>>> = LazyLock::new(Mutex::default);
 
 #[derive(Default)]
@@ -23,7 +23,7 @@ struct State {
     calls: usize,
     stop: bool,
     jobs: Vec<Job>,
-    harnesses: Vec<Weak<termorch_kernel_core::Harness>>,
+    harnesses: Vec<Weak<orcharness_kernel_core::Harness>>,
     approvers: Vec<Weak<crate::approver::UiApprover>>,
     clients: usize,
 }
@@ -55,7 +55,7 @@ pub(crate) struct Reservation {
 pub struct UpdateReservation(Arc<Machine>);
 
 pub(crate) fn machine(path: &Path) -> Arc<Machine> {
-    let canonical = termorch_kernel_platform::canonicalize(path)
+    let canonical = orcharness_kernel_platform::canonicalize(path)
         .or_else(|_| super::fs::original(path).map_err(std::io::Error::other))
         .unwrap_or_else(|_| path.to_owned());
     let path = canonical.as_path();
@@ -100,7 +100,7 @@ impl Machine {
     ) -> Result<Reservation, String> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.closed || state.updating {
-            return Err("a reset is already running: wait, then restart termorch".into());
+            return Err("a reset is already running: wait, then restart orcharness".into());
         }
         self.refuse_clients(&state, caller)?;
         state.closed = true;
@@ -130,7 +130,7 @@ impl Machine {
         if held.is_none() {
             let path =
                 super::fs::sibling(data, &format!(".reset-host-{}.lock", std::process::id()));
-            let file = termorch_kernel_platform::private_file(
+            let file = orcharness_kernel_platform::private_file(
                 std::fs::OpenOptions::new()
                     .create(true)
                     .truncate(false)
@@ -142,7 +142,7 @@ impl Machine {
             let file = match file {
                 Ok(file) => file,
                 Err(error) => {
-                    eprintln!("[termorch] host lock not created, reset unavailable: {error}");
+                    eprintln!("[orcharness] host lock not created, reset unavailable: {error}");
                     return Ok(());
                 }
             };
@@ -163,7 +163,7 @@ impl Machine {
     }
     pub(crate) fn register(
         self: &Arc<Self>,
-        harness: &Arc<termorch_kernel_core::Harness>,
+        harness: &Arc<orcharness_kernel_core::Harness>,
         approver: &Arc<crate::approver::UiApprover>,
     ) {
         let machine = Arc::downgrade(self);
@@ -207,7 +207,7 @@ impl Machine {
     pub(crate) fn reserve(self: &Arc<Self>) -> Result<Reservation, String> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.closed || state.updating {
-            return Err("a reset is already running: wait, then restart termorch".into());
+            return Err("a reset is already running: wait, then restart orcharness".into());
         }
         state.closed = true;
         state.reset_active = true;
@@ -306,7 +306,7 @@ impl Machine {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         self.refuse_clients(&state, caller)?;
         if !state.closed || state.reset_active || state.calls > 0 || !state.jobs.is_empty() {
-            return Err("reset resume refused: restart termorch".into());
+            return Err("reset resume refused: restart orcharness".into());
         }
         state.reset_active = true;
         Ok(Reservation {
@@ -499,8 +499,8 @@ mod update_tests {
     #[cfg(unix)]
     #[test]
     fn a_session_rebuild_blocks_update_after_session_admission_ends() {
-        use termorch_kernel_core::harness::PythonSource;
-        use termorch_kernel_python::{locate_python, python_env, Located};
+        use orcharness_kernel_core::harness::PythonSource;
+        use orcharness_kernel_python::{locate_python, python_env, Located};
 
         let Some(Located::Machine(base)) = locate_python() else {
             eprintln!("test skipped: no machine Python");
@@ -553,7 +553,7 @@ mod update_tests {
     /// shutdown back (the job used to start and only then return Skipped).
     #[test]
     fn disabled_python_preparation_registers_no_background_job() {
-        use termorch_kernel_core::flags::{write_file, Flag};
+        use orcharness_kernel_core::flags::{write_file, Flag};
 
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("data");

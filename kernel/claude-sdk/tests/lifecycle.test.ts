@@ -9,7 +9,7 @@ const main = join(import.meta.dir, '../src/main.ts')
 
 async function run(input: string | null): Promise<{ code: number; ms: number; stderr: string }> {
   const started = performance.now()
-  const child = Bun.spawn([process.execPath, main, '--termorch-sdk-cli', '/bin/true', '--tools', '', '--no-session-persistence'],
+  const child = Bun.spawn([process.execPath, main, '--orcharness-sdk-cli', '/bin/true', '--tools', '', '--no-session-persistence'],
     { stdin: 'pipe', stdout: 'ignore', stderr: 'pipe' })
   if (input !== null) child.stdin.write(input)
   child.stdin.end()
@@ -32,7 +32,7 @@ test('the end of its input ends the bridge', async () => {
 })
 
 test('a refused frame ends the bridge with an error the host can read', async () => {
-  // A user message whose uuid is not one: what termorch 0.2.0 sent on every turn.
+  // A user message whose uuid is not one: what orcharness 0.2.0 sent on every turn.
   const frame = { type: 'user', uuid: 'task-5ac-416e-419a-acf0-8d6d21156e05', parent_tool_use_id: null, session_id: '',
     message: { role: 'user', content: 'hello' } }
   const result = await run(`${JSON.stringify(frame)}\n`)
@@ -56,7 +56,7 @@ function fakeCli(): Fake {
 /** A bridge on the fake CLI, initialized as the host does: it answers the tools list. `withToolsList` can send
  * more frames in the same write as that answer. */
 async function bridge(fake: Fake, env: Record<string, string> = {}, withToolsList: unknown[] = []) {
-  const child = Bun.spawn([process.execPath, main, '--termorch-sdk-cli', fake.cli, '--tools', '', '--no-session-persistence'],
+  const child = Bun.spawn([process.execPath, main, '--orcharness-sdk-cli', fake.cli, '--tools', '', '--no-session-persistence'],
     { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: { ...process.env, FAKE_SIGNED_IN: '1', FAKE_LOG: fake.log, ...env } })
   const send = (...values: unknown[]) => {
     child.stdin.write(values.map(value => `${JSON.stringify(value)}\n`).join('')); child.stdin.flush()
@@ -126,7 +126,7 @@ test('a shutdown read with the tools list starts no Claude Code', async () => {
 
 test('an initialize cut by a shutdown still gets its reply', async () => {
   const fake = fakeCli()
-  const child = Bun.spawn([process.execPath, main, '--termorch-sdk-cli', fake.cli, '--tools', '', '--no-session-persistence'],
+  const child = Bun.spawn([process.execPath, main, '--orcharness-sdk-cli', fake.cli, '--tools', '', '--no-session-persistence'],
     { stdin: 'pipe', stdout: 'pipe', stderr: 'ignore', env: { ...process.env, FAKE_SIGNED_IN: '1', FAKE_LOG: fake.log } })
   child.stdin.write(`${JSON.stringify({ type: 'control_request', request_id: 'h1', request: { subtype: 'initialize' } })}\n`)
   child.stdin.flush()
@@ -157,7 +157,7 @@ test('an initialize cut by a shutdown still gets its reply', async () => {
 const lateHost = `
 import json, subprocess, sys, time
 bun, main, delay = sys.argv[1], sys.argv[2], float(sys.argv[3])
-p = subprocess.Popen([bun, main, '--termorch-sdk-cli', '/bin/true', '--tools', '', '--no-session-persistence'],
+p = subprocess.Popen([bun, main, '--orcharness-sdk-cli', '/bin/true', '--tools', '', '--no-session-persistence'],
                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 p.stdin.write((json.dumps({'type': 'control_request', 'request_id': 'x' * (4 * 1024 * 1024),
                            'request': {'subtype': 'get_usage'}}) + '\\n').encode())

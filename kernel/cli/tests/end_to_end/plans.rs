@@ -2,12 +2,12 @@
 //! carried on across a stop of the harness in the middle, without a duplicate.
 use crate::support::Collect;
 use crate::workers::{answer, coordinator, eventually, kinds, setup, tool, write, Gate, Workers};
+use orcharness_kernel::engine::ScriptedEngine;
+use orcharness_kernel::harness::{replay_plans, NodeState, WorkerSource, WorkerState};
+use orcharness_kernel::{Harness, HarnessConfig};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use termorch_kernel::engine::ScriptedEngine;
-use termorch_kernel::harness::{replay_plans, NodeState, WorkerSource, WorkerState};
-use termorch_kernel::{Harness, HarnessConfig};
 
 fn plan(c: &str) -> Value {
     json!({ "tasks": [
@@ -300,7 +300,7 @@ fn a_stop_of_the_turn_ends_wait_at_once() {
         "wait ended {after:?} after the stop"
     );
     assert!(
-        matches!(ran, Err(termorch_kernel::HarnessError::Stopped(_))),
+        matches!(ran, Err(orcharness_kernel::HarnessError::Stopped(_))),
         "{ran:?}"
     );
     let waited = answer(&at.harness, "plan-s", "wait");

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 pub const MAX_RESTARTS: usize = 3;
 pub const RESTART_WINDOW: Duration = Duration::from_secs(5 * 60);
 
-/// How long a process whose output closed gets to exit before termorch stops it.
+/// How long a process whose output closed gets to exit before orcharness stops it.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// Lines of stderr kept, and the longest one.
 const STDERR_LINES: usize = 5;
@@ -33,17 +33,17 @@ pub struct EngineExit {
     /// The last lines it wrote on stderr, redacted.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub stderr: String,
-    /// What termorch saw: its output closing, or why termorch stopped it.
+    /// What orcharness saw: its output closing, or why orcharness stopped it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Termorch stopped it for a cap (the task's budget, the time limit of a turn): its
+    /// Orcharness stopped it for a cap (the task's budget, the time limit of a turn): its
     /// restart is not a crash and does not count against [`RestartBudget`].
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cap: bool,
 }
 
 impl EngineExit {
-    /// Termorch stopped the process itself, for `reason`; `cap` when for a cap.
+    /// Orcharness stopped the process itself, for `reason`; `cap` when for a cap.
     pub fn stopped(reason: &str, cap: bool) -> Self {
         Self {
             reason: Some(first_line(reason)),
@@ -103,7 +103,7 @@ impl EngineExit {
         }
     }
 
-    /// For the window and the errors, in French: `code 3`, `signal 9`, why termorch stopped
+    /// For the window and the errors, in French: `code 3`, `signal 9`, why orcharness stopped
     /// it, and its last line on stderr.
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
@@ -128,7 +128,7 @@ impl EngineExit {
 
 fn first_line(text: &str) -> String {
     let line = text.lines().next().unwrap_or_default().trim();
-    cut(&termorch_kernel_store::redact::redact(line))
+    cut(&orcharness_kernel_store::redact::redact(line))
 }
 
 fn cut(line: &str) -> String {
@@ -139,7 +139,7 @@ fn cut(line: &str) -> String {
 }
 
 /// What a masked value becomes.
-pub use termorch_kernel_store::redact::REDACTED;
+pub use orcharness_kernel_store::redact::REDACTED;
 
 /// [`stderr_tail`] with each of `values` masked first: what a program wrote last on
 /// stderr, short, without the secrets it was given in its environment (a value under
@@ -147,7 +147,7 @@ pub use termorch_kernel_store::redact::REDACTED;
 pub fn masked_tail(stderr: &str, values: &[&str]) -> String {
     let mut text = stderr.to_owned();
     for value in values.iter().filter(|v| v.len() >= 8) {
-        text = text.replace(value, termorch_kernel_store::redact::REDACTED);
+        text = text.replace(value, orcharness_kernel_store::redact::REDACTED);
     }
     stderr_tail(&text)
 }
@@ -161,7 +161,7 @@ fn stderr_tail(stderr: &str) -> String {
         .collect();
     let kept = &lines[lines.len().saturating_sub(STDERR_LINES)..];
     let text = kept.iter().map(|l| cut(l)).collect::<Vec<_>>().join("\n");
-    termorch_kernel_store::redact::redact(&text)
+    orcharness_kernel_store::redact::redact(&text)
 }
 
 /// A restart [`RestartBudget::admit`] allows.
@@ -183,7 +183,7 @@ pub struct Restart {
 /// - Measures: the engine restarts of one session after an exit that is not a cap, over
 ///   the window; a stop for a cap (a budget, the turn timeout) is not counted.
 /// - Origin: DEV-ESC-100 (08/11/2026), chosen "like 3 kernel crashes in 5 minutes"
-///   (`termorch-kernel-python/src/supervisor.rs`), so that an engine dying at every start
+///   (`orcharness-kernel-python/src/supervisor.rs`), so that an engine dying at every start
 ///   cannot loop (`docs/agents/engine-restarts.md`); no measurement is written for them.
 /// - At the limit: `task.engine_restart_refused`, the turn is not run, and the message says
 ///   to retry in a few minutes or to change engine.

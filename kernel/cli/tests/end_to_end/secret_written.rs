@@ -3,18 +3,18 @@
 //! on it waits for the end of the cell, when the file's value is known, and
 //! leaves masked. No chunk, no host call and no event shown to the console
 //! carries the value, whatever wrote the file.
-use crate::secret_values::{plain_forms, written_by_termorch, Recording};
+use crate::secret_values::{plain_forms, written_by_orcharness, Recording};
 use crate::support::{git, python, tempdir, Collect};
+use orcharness_kernel::kernel::{ExecHandler, KernelSupervisor, Outcome};
+use orcharness_kernel::permissions::{Decision, PermissionMode, StaticApprover};
+use orcharness_kernel::protocol::Stream;
+use orcharness_kernel::redact::REDACTED;
+use orcharness_kernel::taint::TaintSource;
+use orcharness_kernel::{Harness, HarnessConfig, Task};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use termorch_kernel::kernel::{ExecHandler, KernelSupervisor, Outcome};
-use termorch_kernel::permissions::{Decision, PermissionMode, StaticApprover};
-use termorch_kernel::protocol::Stream;
-use termorch_kernel::redact::REDACTED;
-use termorch_kernel::taint::TaintSource;
-use termorch_kernel::{Harness, HarnessConfig, Task};
 
 /// A repository without any secret file, which ignores them: `kernel.files`
 /// does not list an ignored `.env`.
@@ -89,7 +89,7 @@ fn base64_is_pythons() {
 /// No form of `value` in the journal (SQLite and WAL), the transcripts, nor
 /// any event the console was shown.
 fn assert_nowhere(data: &Path, sink: &Collect, value: &str) {
-    let files = written_by_termorch(data);
+    let files = written_by_orcharness(data);
     assert!(files
         .iter()
         .any(|(p, _)| p.to_string_lossy().contains("journal.sqlite3")));
@@ -153,13 +153,13 @@ fn a_dotenv_written_then_printed_in_the_same_cell_never_reaches_the_journal() {
          open('pkg/notes.md', 'w').write('ordinary')\n\
          print('second')\n\
          time.sleep(0.4)\n\
-         termorch.info()\n\
+         orcharness.info()\n\
          open('.e' + 'nv', 'w').write('API_TOKEN=' + v + '\\n')\n\
          print('raw', v)\n\
          sys.stdout.write('cut ' + v[:7]); sys.stdout.flush(); time.sleep(0.2)\n\
          sys.stdout.write(v[7:] + ' end\\n'); sys.stdout.flush()\n\
          print('b64', base64.b64encode(v.encode()).decode())\n\
-         termorch.info()\n\
+         orcharness.info()\n\
          print('last')\n\
          v",
         make_value("dotenv")
@@ -264,7 +264,7 @@ fn a_dotenv_written_then_printed_in_the_same_cell_never_reaches_the_journal() {
 /// Inside the sandbox, every other way a cell may write a secret file: a
 /// subprocess in new folders, `shutil.copy`, a rename from a temporary file,
 /// a write still in the buffer when it prints (its value cut between two
-/// chunks), a file removed before the end of the cell, and `termorch.write_file`.
+/// chunks), a file removed before the end of the cell, and `orcharness.write_file`.
 #[test]
 fn a_secret_file_written_any_other_way_is_masked_before_its_value_is_journaled() {
     if python().is_none() {
@@ -317,7 +317,7 @@ fn a_secret_file_written_any_other_way_is_masked_before_its_value_is_journaled()
             // a file gone before the host reads the output is not known (limit).
             "open('.e' + 'nv.staging', 'w').write('SESSION_SECRET=' + v)\n\
              print('removed', v)\n\
-             termorch.info()\n\
+             orcharness.info()\n\
              os.remove('.e' + 'nv.staging')"
                 .into(),
         ),
@@ -325,7 +325,7 @@ fn a_secret_file_written_any_other_way_is_masked_before_its_value_is_journaled()
             "host",
             "deploy/.env.ci",
             "os.makedirs('deploy')\n\
-             termorch.write_file('deploy/.e' + 'nv.ci', 'CI_TOKEN=' + v + '\\n')\n\
+             orcharness.write_file('deploy/.e' + 'nv.ci', 'CI_TOKEN=' + v + '\\n')\n\
              print('host', v)"
                 .into(),
         ),
@@ -359,7 +359,7 @@ fn a_secret_file_written_any_other_way_is_masked_before_its_value_is_journaled()
         .unwrap();
     assert!(
         call.payload.to_string().contains(REDACTED),
-        "termorch.write_file is masked before it runs"
+        "orcharness.write_file is masked before it runs"
     );
     let values: Vec<String> = cells
         .iter()

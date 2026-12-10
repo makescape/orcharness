@@ -1,8 +1,8 @@
-//! Why Codex refused a turn ([`termorch_kernel_core::refusal`]), from the `codexErrorInfo`
+//! Why Codex refused a turn ([`orcharness_kernel_core::refusal`]), from the `codexErrorInfo`
 //! of the failed turn's `error` (app-server v2 `TurnError`), and for a used-up window
 //! its name and reset time from the last `account/rateLimits/updated` of the session.
+use orcharness_kernel_core::refusal::Refusal;
 use serde_json::Value;
-use termorch_kernel_core::refusal::Refusal;
 
 /// `error` is the failed turn's `TurnError`; `limits` the last `RateLimitSnapshot` seen.
 pub(crate) fn classify(error: &Value, limits: Option<&Value>) -> Option<Refusal> {

@@ -3,8 +3,8 @@ use super::fs;
 use std::io::Write;
 use std::path::Path;
 
-pub(super) const MARKER: &str = ".termorch-data-owner";
-const CONTENT: &[u8] = b"termorch data directory v1\n";
+pub(super) const MARKER: &str = ".orcharness-data-owner";
+const CONTENT: &[u8] = b"orcharness data directory v1\n";
 
 // Exact top-level names only. Never accept an arbitrary prefix or a project file.
 const ENTRIES: &[&str] = &[
@@ -22,7 +22,7 @@ const ENTRIES: &[&str] = &[
     "index",
     "runtime",
     "runtime-context",
-    // Variables of task kernels kept for a reopening (`termorch-kernel-python` `state.rs`).
+    // Variables of task kernels kept for a reopening (`orcharness-kernel-python` `state.rs`).
     "kernel-state",
     "systems",
     "worked-folders",
@@ -67,9 +67,9 @@ const ENTRIES: &[&str] = &[
     "compat-validations.json",
     "compat-validations.lock",
     "api.sock",
-    "termorch-kerneld.sock",
+    "orcharness-kerneld.sock",
     "termorch-kerneld.lock",
-    "termorch-kerneld.log",
+    "orcharness-kerneld.log",
     "server.lock",
 ];
 
@@ -88,7 +88,7 @@ fn inspect(data: &Path) -> Result<Vec<std::ffi::OsString>, String> {
     unknown.sort();
     if !unknown.is_empty() {
         return Err(format!(
-            "reset refused: entries not managed by termorch: {}",
+            "reset refused: entries not managed by orcharness: {}",
             unknown.join(", ")
         ));
     }
@@ -97,14 +97,14 @@ fn inspect(data: &Path) -> Result<Vec<std::ffi::OsString>, String> {
 
 /// Called before the host creates files. It never refuses an opening: ownership only
 /// gates a factory reset ([`verify`]). It claims a root that is new (empty) or already
-/// holds termorch's journal, never a git repository; any other root stays unclaimed, so a
+/// holds orcharness's journal, never a git repository; any other root stays unclaimed, so a
 /// reset of it is refused.
 pub(crate) fn opening(data: &Path) -> Result<(), String> {
     // A filesystem root, the home folder or a folder of the user's tools is never a data
     // directory: refused before anything is written there.
     fs::protect(data)?;
     if !fs::exists(data)? {
-        termorch_kernel_platform::private_dir(data).map_err(|e| e.to_string())?;
+        orcharness_kernel_platform::private_dir(data).map_err(|e| e.to_string())?;
     }
     if fs::exists(&data.join(MARKER))? {
         return Ok(());
@@ -118,7 +118,7 @@ pub(crate) fn opening(data: &Path) -> Result<(), String> {
         // Never a reason to refuse the opening: without its marker the directory only
         // cannot be reset. Another opening that claimed it first is as good.
         if let Err(error) = claim(data) {
-            eprintln!("[termorch] ownership marker not saved, reset unavailable: {error}");
+            eprintln!("[orcharness] ownership marker not saved, reset unavailable: {error}");
         }
     }
     Ok(())
@@ -138,21 +138,25 @@ fn claim(data: &Path) -> Result<(), String> {
 }
 
 /// Before a reset: the root must be claimed, hold no git repository, and every top-level
-/// entry must be one termorch writes (unrelated files may have appeared since opening).
+/// entry must be one orcharness writes (unrelated files may have appeared since opening).
 pub(super) fn verify(data: &Path) -> Result<(), String> {
     if fs::exists(&data.join(".git"))? {
         return Err("reset refused: this data folder is a git repository".into());
     }
     inspect(data)?;
     let path = data.join(MARKER);
-    let meta = std::fs::symlink_metadata(&path)
-        .map_err(|e| format!("termorch ownership not confirmed ({}): {e}", path.display()))?;
+    let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+        format!(
+            "orcharness ownership not confirmed ({}): {e}",
+            path.display()
+        )
+    })?;
     if !meta.is_file()
         || meta.file_type().is_symlink()
         || meta.len() != CONTENT.len() as u64
         || std::fs::read(path).map_err(|e| e.to_string())? != CONTENT
     {
-        return Err("invalid termorch ownership marker: no folder deleted".into());
+        return Err("invalid orcharness ownership marker: no folder deleted".into());
     }
     Ok(())
 }

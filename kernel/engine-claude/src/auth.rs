@@ -1,6 +1,6 @@
 //! Sign-in delegated to `claude auth` in the isolated `CLAUDE_CONFIG_DIR`:
 //! Claude Code runs the OAuth flow and keeps the tokens (macOS keychain):
-//! termorch never reads them (the CLI's access token aside: [`crate::accounts`]).
+//! orcharness never reads them (the CLI's access token aside: [`crate::accounts`]).
 //! Quotas come from `engine::probe`.
 use super::ClaudeConfig;
 use serde_json::Value;
@@ -37,7 +37,7 @@ pub fn installed_version(config: &ClaudeConfig) -> Result<Option<String>, AuthEr
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
     #[error(
-        "claude not found or not executable ({0}): install Claude Code or set TERMORCH_KERNEL_CLAUDE"
+        "claude not found or not executable ({0}): install Claude Code or set ORCHARNESS_KERNEL_CLAUDE"
     )]
     Spawn(std::io::Error),
     #[error("claude auth {command}: timed out after {seconds} s")]
@@ -47,7 +47,7 @@ pub enum AuthError {
     #[error("Claude sign-in cancelled")]
     Cancelled,
     #[error(
-        "the CLI account signs in and out in a terminal (`claude auth login`), not from termorch"
+        "the CLI account signs in and out in a terminal (`claude auth login`), not from orcharness"
     )]
     Borrowed,
 }
@@ -110,7 +110,7 @@ fn run(command: &mut Command, name: &str, timeout: Duration) -> Result<String, A
     if !output.status.success() && stdout.trim().is_empty() {
         return Err(AuthError::Failed {
             command: name.into(),
-            detail: termorch_kernel_core::engine_exit::masked_tail(
+            detail: orcharness_kernel_core::engine_exit::masked_tail(
                 &String::from_utf8_lossy(&output.stderr),
                 &secrets.iter().map(|s| s.expose()).collect::<Vec<_>>(),
             ),
@@ -139,7 +139,7 @@ pub fn cli_status(config: &ClaudeConfig) -> Result<Status, AuthError> {
 /// Asks the CLI's own Claude Code, on the host and in its own configuration, to renew
 /// its login: `claude auth status --text` renews a token within 5 minutes of its expiry
 /// without a model call (measured with 2.1.334; `--json` renews nothing). A single-use
-/// refresh token must have a single user: termorch never renews it itself.
+/// refresh token must have a single user: orcharness never renews it itself.
 pub(crate) fn renew_cli_login(config: &ClaudeConfig) -> Result<(), AuthError> {
     let mut command = config
         .on_the_host()

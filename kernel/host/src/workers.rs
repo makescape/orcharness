@@ -7,12 +7,12 @@ use crate::engines::{EngineChoice, ENGINE_IDS};
 use crate::hub::{Hub, TaskState};
 use crate::providers::Bound;
 use crate::session::{Origin, Session, Spec, Worker};
+use orcharness_kernel_core::flags::Flags;
+use orcharness_kernel_core::harness::{placement, WorkerSource, WorkerStart, WorkerState};
+use orcharness_kernel_core::{Harness, Task};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use termorch_kernel_core::flags::Flags;
-use termorch_kernel_core::harness::{placement, WorkerSource, WorkerStart, WorkerState};
-use termorch_kernel_core::{Harness, Task};
 
 pub(crate) type Sessions = Arc<Mutex<HashMap<String, Session>>>;
 

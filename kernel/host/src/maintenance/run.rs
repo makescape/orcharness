@@ -15,7 +15,7 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// What is kept of each stream of an update.
 const OUTPUT_MAX_BYTES: usize = 8 * 1024;
 
-pub use termorch_rpc::programs::UpdateOutcome;
+pub use orcharness_rpc::programs::UpdateOutcome;
 
 /// The updates running on a host, by lock key, with their engine, and the last one each
 /// engine finished, which the maintenance view shows once the call that started it
@@ -67,7 +67,7 @@ impl Updates {
         running.values().any(|of| *of == engine)
     }
 
-    /// Some engine updates now: termorch itself does not restart meanwhile (DEV-ESC-90).
+    /// Some engine updates now: orcharness itself does not restart meanwhile (DEV-ESC-90).
     pub fn any(&self) -> bool {
         let running = self.running.lock().unwrap_or_else(|p| p.into_inner());
         !running.is_empty()
@@ -135,7 +135,7 @@ fn shown(ran: &process::Ran) -> String {
         })
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>();
-    termorch_kernel_store::redact::redact(&parts.join("\n\n"))
+    orcharness_kernel_store::redact::redact(&parts.join("\n\n"))
 }
 
 /// The reason an updater prints last, usually on stderr: its last line, else stdout's.
@@ -143,7 +143,7 @@ fn last_line(ran: &process::Ran) -> Option<String> {
     [&ran.stderr, &ran.stdout].into_iter().find_map(|tail| {
         let text = plain(&tail.text());
         let line = text.lines().map(str::trim).rfind(|line| !line.is_empty())?;
-        Some(termorch_kernel_store::redact::redact(line))
+        Some(orcharness_kernel_store::redact::redact(line))
     })
 }
 
@@ -171,7 +171,7 @@ fn failure(ran: &process::Ran, timeout: Duration) -> Option<String> {
 fn command(program: &Path, acp: bool) -> Command {
     let mut command = Command::new(program);
     if acp {
-        termorch_kernel_engine_acp::apply_inherited_env(&mut command);
+        orcharness_kernel_engine_acp::apply_inherited_env(&mut command);
         // The native updater locates the machine's installation in the user's home.
         for name in ["HOME", "USERPROFILE"] {
             if let Some(value) = std::env::var_os(name) {
@@ -179,7 +179,7 @@ fn command(program: &Path, acp: bool) -> Command {
             }
         }
     } else {
-        command.env("PATH", termorch_kernel_platform::shell_path::login_path());
+        command.env("PATH", orcharness_kernel_platform::shell_path::login_path());
     }
     command.env("NO_COLOR", "1");
     command

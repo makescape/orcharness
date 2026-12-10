@@ -1,12 +1,12 @@
 //! A task's change published as one commit on a new branch of its repository,
-//! pushed to `origin` (flag `changes.publish`, owner `termorch-kernel-core`'s
+//! pushed to `origin` (flag `changes.publish`, owner `orcharness-kernel-core`'s
 //! `harness/publish`). Plumbing only: the commit is made from the latest
 //! checkpoint's tree with the task's base as its single parent, and the only
-//! ref ever written is the new `refs/heads/termorch/<slug>`. The working copy, the
+//! ref ever written is the new `refs/heads/orcharness/<slug>`. The working copy, the
 //! index, HEAD and every existing branch stay as they are; checkpoint commits
 //! never leave the machine. Network commands run with the user's own credential
 //! helpers and SSH agent, never interactively, within a deadline, and what they
-//! print reaches termorch with any credential of a URL replaced.
+//! print reaches orcharness with any credential of a URL replaced.
 
 use crate::command::command_whole;
 use crate::GitError;
@@ -18,7 +18,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Every published branch lives under it: never a name of the user's own.
-pub const BRANCH_PREFIX: &str = "termorch/";
+pub const BRANCH_PREFIX: &str = "orcharness/";
 const SLUG_LIMIT: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
@@ -98,7 +98,7 @@ pub fn branch_ref(slug: &str) -> String {
     format!("refs/heads/{BRANCH_PREFIX}{slug}")
 }
 
-/// An object id termorch resolved itself: never taken for an option or a revision expression.
+/// An object id orcharness resolved itself: never taken for an option or a revision expression.
 fn object_id(id: &str) -> Result<&str, GitError> {
     if matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit()) {
         Ok(id)
@@ -512,7 +512,7 @@ pub fn create_branch(repo: &Path, reference: &str, commit: &str) -> Result<(), P
     let args = [
         "update-ref",
         "-m",
-        "termorch: publication",
+        "orcharness: publication",
         "--end-of-options",
         reference,
         object_id(commit)?,
@@ -522,7 +522,7 @@ pub fn create_branch(repo: &Path, reference: &str, commit: &str) -> Result<(), P
     Ok(())
 }
 
-/// Removes `reference` if it still points at `commit`: what termorch just made, nothing else.
+/// Removes `reference` if it still points at `commit`: what orcharness just made, nothing else.
 pub fn remove_branch(repo: &Path, reference: &str, commit: &str) -> Result<(), GitError> {
     let args = [
         "update-ref",
@@ -753,7 +753,7 @@ pub fn redact_credentials(text: &str) -> String {
     out
 }
 
-/// A remote URL as termorch may show or journal it: no userinfo at all, a user
+/// A remote URL as orcharness may show or journal it: no userinfo at all, a user
 /// name of an scp-like address (`git@host:path`) included.
 pub fn display_url(url: &str) -> String {
     if let Some(at) = url.find("://") {
@@ -791,7 +791,7 @@ mod tests {
         assert_eq!(slug_for_task("desk-1731.A"), "desk-1731-a");
         assert_eq!(slug_for_task("..."), "task");
         assert!(validate_slug(&slug_for_task("Desk_42")).is_ok());
-        assert_eq!(branch_ref("x"), "refs/heads/termorch/x");
+        assert_eq!(branch_ref("x"), "refs/heads/orcharness/x");
     }
 
     #[test]
@@ -906,7 +906,7 @@ mod tests {
         there(&["init", "-q"]);
         there(&["config", "receive.denyCurrentBranch", "updateInstead"]);
         there(&["config", "filter.own.smudge", &spy]);
-        there(&["symbolic-ref", "HEAD", "refs/heads/termorch/y"]);
+        there(&["symbolic-ref", "HEAD", "refs/heads/orcharness/y"]);
         std::fs::write(checkout.join(".git/info/attributes"), "* filter=own\n").unwrap();
         config(&["remote", "set-url", "origin", checkout.to_str().unwrap()]);
         let reference = branch_ref("y");

@@ -14,8 +14,8 @@ use super::{implicit, reference_for, view, Vault};
 use crate::engines::{AccountId, EngineChoice};
 use crate::hub::TaskState;
 use crate::HarnessHost;
+use orcharness_kernel_core::engine_env::SecretValue;
 use std::path::Path;
-use termorch_kernel_core::engine_env::SecretValue;
 
 /// The folder of the instances' own homes, in the data directory.
 pub const HOMES: &str = "instances";
@@ -23,7 +23,7 @@ pub const HOMES: &str = "instances";
 const MAX_KEY: usize = 512;
 const MAX_LABEL: usize = 64;
 
-pub use termorch_rpc::providers::{InstanceAdd, InstanceUpdate};
+pub use orcharness_rpc::providers::{InstanceAdd, InstanceUpdate};
 
 fn label(value: &str) -> Result<String, String> {
     let value = value.trim();
@@ -133,10 +133,10 @@ fn driver_of(data_dir: &Path, book: &Book, id: &InstanceId) -> Result<EngineChoi
 fn make_home(data_dir: &Path, id: &InstanceId) -> Result<String, String> {
     let root = data_dir.join(HOMES);
     std::fs::create_dir_all(&root).map_err(|e| format!("{} : {e}", root.display()))?;
-    termorch_kernel_platform::restrict_dir(&root).map_err(|e| e.to_string())?;
+    orcharness_kernel_platform::restrict_dir(&root).map_err(|e| e.to_string())?;
     let home = root.join(id.as_str());
     std::fs::create_dir(&home).map_err(|e| format!("{} : {e}", home.display()))?;
-    termorch_kernel_platform::restrict_dir(&home).map_err(|e| e.to_string())?;
+    orcharness_kernel_platform::restrict_dir(&home).map_err(|e| e.to_string())?;
     Ok(format!("{HOMES}/{id}"))
 }
 
@@ -196,7 +196,7 @@ impl HarnessHost {
     /// adds is an entry the driver takes; `models` absent asks the endpoint for them.
     pub fn add_provider_endpoint(
         &self,
-        add: termorch_rpc::modules::EndpointAdd,
+        add: orcharness_rpc::modules::EndpointAdd,
     ) -> Result<InstanceView, String> {
         let data_dir = self.ready_ref()?.data_dir.clone();
         super::declarative::flag_on(&data_dir)?;
@@ -373,7 +373,7 @@ impl HarnessHost {
         if implicit(engine).iter().any(|(i, _)| *i == id) {
             return Err(match entry.home {
                 Home::Borrowed => {
-                    "the CLI account belongs to its program: termorch does not remove it".into()
+                    "the CLI account belongs to its program: orcharness does not remove it".into()
                 }
                 Home::Managed(_) => format!(
                     "the default instance of {} cannot be removed: disable it",
@@ -416,7 +416,7 @@ impl HarnessHost {
             })?;
         }
         // A declarative instance is written by hand: its `home` may name any folder of
-        // the data directory, and termorch never made it, so it is never erased.
+        // the data directory, and orcharness never made it, so it is never erased.
         let home = match super::declarative::is(engine) {
             true => None,
             false => entry.home.managed_dir(&data_dir)?,
@@ -581,7 +581,7 @@ mod tests {
             })
             .unwrap_err();
         assert!(!refused.contains(KEY));
-        if termorch_kernel_sandbox::require().is_ok() {
+        if orcharness_kernel_sandbox::require().is_ok() {
             host.remove_provider_instance(view.id.as_str()).unwrap();
             assert!(!folder.exists());
         }
@@ -600,7 +600,7 @@ mod tests {
         assert!(!written(data).contains("claude-cle"));
         std::fs::remove_file(data.join(crate::providers::vault::DIR)).unwrap();
 
-        // A book of a newer termorch is never written over.
+        // A book of a newer orcharness is never written over.
         std::fs::write(
             store::path(data),
             r#"{"version": 99, "instances": {}, "removed": []}"#,

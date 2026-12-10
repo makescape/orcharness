@@ -4,8 +4,8 @@ fn main() -> Result<(), String> {
     if args.len() != 2 {
         return Err("usage: validate-codex <codex-program> <data-folder>".into());
     }
-    termorch_kernel_host::compat::validation::runner::run(
-        termorch_kernel_host::engines::EngineChoice::parse("codex")?,
+    orcharness_kernel_host::compat::validation::runner::run(
+        orcharness_kernel_host::engines::EngineChoice::parse("codex")?,
         std::path::Path::new(&args[0]),
         std::path::Path::new(&args[1]),
     )

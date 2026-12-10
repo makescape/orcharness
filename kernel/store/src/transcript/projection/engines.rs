@@ -236,7 +236,7 @@ fn claude_compaction(p: &Value) -> String {
 }
 
 /// `engine.<agent>.<what>` of an ACP agent (DEV-ESC-69): its reasoning, a refusal and
-/// a permission termorch declined. Its own tool calls stay out: the one that does the
+/// a permission orcharness declined. Its own tool calls stay out: the one that does the
 /// work is the `run_code` cell, already in the thread, and any other stops the session.
 fn acp(emit: &Emit, kind: &str) -> Vec<Entry> {
     let Some(what) = kind

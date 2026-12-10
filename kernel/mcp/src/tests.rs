@@ -372,7 +372,7 @@ done
 "#;
 
 /// Runs the command as given: the harness's launcher is tested in
-/// termorch-kernel-core. Counts the processes started.
+/// orcharness-kernel-core. Counts the processes started.
 #[cfg(unix)]
 fn plain_launcher() -> (Launcher, Arc<std::sync::atomic::AtomicUsize>) {
     let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -745,8 +745,10 @@ fn a_server_s_own_bound_replaces_the_hub_s() {
 #[cfg(unix)]
 #[test]
 fn a_dropped_server_waits_on_the_doubling_ladder_without_limit() {
-    let dir =
-        std::env::temp_dir().join(format!("termorch-kernel-mcp-ladder-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "orcharness-kernel-mcp-ladder-{}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let broken = dir.join("broken");
     // Starts once; while `broken` exists, every later start fails.
@@ -817,7 +819,7 @@ const STOPPED_WITHIN: Duration = Duration::from_millis(700);
 #[test]
 fn finish_cleanups_waits_for_a_server_stopped_aside() {
     let dir = std::env::temp_dir().join(format!(
-        "termorch-kernel-mcp-cleanup-{}",
+        "orcharness-kernel-mcp-cleanup-{}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
@@ -954,7 +956,7 @@ fn a_notification_flood_defeats_neither_stop_nor_deadline() {
     assert!(begun.elapsed() < STOPPED_WITHIN, "{:?}", begun.elapsed());
 }
 
-/// An SSE server that pings during a call, then accepts termorch's answer to the
+/// An SSE server that pings during a call, then accepts orcharness's answer to the
 /// ping without ever answering it: the Stop still ends the call at once.
 #[test]
 fn a_stop_ends_a_call_whose_ping_answer_the_sse_server_holds() {
@@ -1283,7 +1285,7 @@ fn a_stdio_server_without_launcher_or_whose_launch_fails_never_runs() {
 #[cfg(unix)]
 #[test]
 fn dropping_the_hub_stops_the_server_and_its_children() {
-    let dir = std::env::temp_dir().join(format!("termorch-kernel-mcp-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("orcharness-kernel-mcp-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let pid_file = dir.join("child.pid");
     let script = format!(
@@ -1321,7 +1323,8 @@ fn dropping_the_hub_stops_the_server_and_its_children() {
 #[test]
 fn a_server_is_stopped_by_its_stdin_then_sigterm_then_sigkill() {
     use crate::stdio::{StdioServer, CLOSE_GRACE, FORCE_KILL_AFTER};
-    let dir = std::env::temp_dir().join(format!("termorch-kernel-mcp-stop-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("orcharness-kernel-mcp-stop-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let stop = |name: &str, script: &str| {
         let said = dir.join(name);

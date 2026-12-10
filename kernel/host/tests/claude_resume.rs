@@ -1,11 +1,15 @@
 //! A Claude Code task goes on in its own conversation through the daemon: closed, then
-//! `harness_resume` on a new `termorch-kerneld`, or its engine dead and started again, Claude
+//! `harness_resume` on a new `orcharness-kerneld`, or its engine dead and started again, Claude
 //! Code gets `--resume` with the session the task journaled, never a recap. It starts from
 //! the recap after an engine switch, a checkpoint restore, or a session Claude Code refuses;
 //! deleting the task removes the transcripts it kept. The scripted Claude Code
 //! (`fake_claude.py`, `claude -p`) keeps its sessions as Claude Code does, so no model runs.
 // The local daemon refuses to start when the server feature enables the SSH host backend.
 #![cfg(all(unix, not(feature = "server")))]
+use orcharness_kernel_core::flags::{write_file, Flag};
+use orcharness_kernel_host::daemon::client::{Client, CALL_LIMIT};
+use orcharness_kernel_host::daemon::local;
+use orcharness_kernel_sandbox::testing::{backend_or_skip, skip};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -13,12 +17,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use termorch_kernel_core::flags::{write_file, Flag};
-use termorch_kernel_host::daemon::client::{Client, CALL_LIMIT};
-use termorch_kernel_host::daemon::local;
-use termorch_kernel_sandbox::testing::{backend_or_skip, skip};
 
-const TERMORCH_KERNELD: &str = env!("CARGO_BIN_EXE_termorch-kerneld");
+const ORCHARNESS_KERNELD: &str = env!("CARGO_BIN_EXE_orcharness-kerneld");
 const FAKE_CLAUDE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../engine-claude/tests/fake_claude.py"
@@ -52,7 +52,7 @@ impl Write for Input {
     }
 }
 
-/// `termorch-kerneld --stdio`, its Claude Code and Codex the scripted ones.
+/// `orcharness-kerneld --stdio`, its Claude Code and Codex the scripted ones.
 struct Daemon {
     child: Child,
     input: Input,
@@ -68,12 +68,12 @@ impl Drop for Daemon {
 
 impl Daemon {
     fn start(setup: &Setup) -> Self {
-        let mut child = Command::new(TERMORCH_KERNELD)
+        let mut child = Command::new(ORCHARNESS_KERNELD)
             .arg(local::STDIO_ARG)
             .arg("--data")
             .arg(&setup.data)
-            .env("TERMORCH_KERNEL_CLAUDE", &setup.claude)
-            .env("TERMORCH_KERNEL_CODEX", &setup.codex)
+            .env("ORCHARNESS_KERNEL_CLAUDE", &setup.claude)
+            .env("ORCHARNESS_KERNEL_CODEX", &setup.codex)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -167,7 +167,10 @@ impl Daemon {
         self.input.0.lock().unwrap().take();
         let deadline = Instant::now() + WAIT;
         while self.child.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "termorch-kerneld does not stop");
+            assert!(
+                Instant::now() < deadline,
+                "orcharness-kerneld does not stop"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -197,7 +200,7 @@ impl Setup {
     /// `-p` process kills the daemon that started it before any prompt).
     fn new() -> Option<Self> {
         backend_or_skip()?;
-        let Some(python) = termorch_kernel_python::find_python() else {
+        let Some(python) = orcharness_kernel_python::find_python() else {
             skip("the fake Claude Code is a Python 3 script, not found here");
             return None;
         };
@@ -227,7 +230,7 @@ impl Setup {
                  fi\n\
                  FAKE_LOG='{root}/claude.log' FAKE_SIGNED_IN=1 FAKE_TURN=${{FAKE_TURN:-tool}} \
                  FAKE_CLAUDE_VERSION='{version}' exec '{python}' '{FAKE_CLAUDE}' \"$@\"\n",
-                version = termorch_kernel_engine_claude::CLAUDE_VERSION,
+                version = orcharness_kernel_engine_claude::CLAUDE_VERSION,
                 root = root.display(),
                 python = python.display(),
             ),
@@ -238,7 +241,7 @@ impl Setup {
             format!(
                 "#!/bin/sh\nexec '{}' '{FAKE_CODEX}' FAKE_VERSION={} FAKE_TURN=tool 'FAKE_LOG={}' \"$@\"\n",
                 python.display(),
-                termorch_kernel_engine_codex::CODEX_VERSION,
+                orcharness_kernel_engine_codex::CODEX_VERSION,
                 root.join("codex.log").display()
             ),
         );
@@ -287,7 +290,7 @@ impl Setup {
             .collect()
     }
 
-    /// The transcripts Claude Code kept in termorch's folder of the account.
+    /// The transcripts Claude Code kept in orcharness's folder of the account.
     fn transcripts(&self) -> Vec<PathBuf> {
         let projects = self.data.join("claude-home/projects");
         let Ok(folders) = std::fs::read_dir(projects) else {
@@ -412,7 +415,7 @@ fn a_closed_claude_task_resumes_in_its_own_session_through_the_daemon() {
     assert!(!system(&launches[1]).contains(RECAP));
     let prompts = setup.prompts();
     assert!(
-        prompts[1].starts_with(termorch_kernel_core::engine::RESUMED_NOTE)
+        prompts[1].starts_with(orcharness_kernel_core::engine::RESUMED_NOTE)
             && prompts[1].ends_with("MARKER-NEXT"),
         "{prompts:?}"
     );
@@ -468,7 +471,7 @@ fn a_restarted_claude_engine_goes_on_in_its_own_session() {
     assert_eq!(flag(&launches[1], "--resume"), Some(session));
     let prompts = setup.prompts();
     assert!(
-        prompts[1].starts_with(termorch_kernel_core::engine::RESUMED_NOTE),
+        prompts[1].starts_with(orcharness_kernel_core::engine::RESUMED_NOTE),
         "{prompts:?}"
     );
 }
@@ -488,7 +491,7 @@ fn started_from_the_recap(setup: &Setup, refused: Option<&str>) {
     );
     let prompt = setup.prompts().pop().unwrap();
     assert!(
-        !prompt.contains(termorch_kernel_core::engine::RESUMED_NOTE),
+        !prompt.contains(orcharness_kernel_core::engine::RESUMED_NOTE),
         "{prompt}"
     );
 }

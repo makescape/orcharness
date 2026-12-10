@@ -1,13 +1,13 @@
-//! The project rules: read once by termorch, each engine with the files it reads natively,
+//! The project rules: read once by orcharness, each engine with the files it reads natively,
 //! journaled with their digests, and given again when they change.
 use crate::support::{git, python, repo, tempdir, Collect};
+use orcharness_kernel::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use orcharness_kernel::harness::{Audience, NativeUserRules, RulesFor};
+use orcharness_kernel::permissions::{Confinement, Decision, PermissionMode, StaticApprover};
+use orcharness_kernel::{Harness, HarnessConfig};
 use serde_json::json;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use termorch_kernel::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use termorch_kernel::harness::{Audience, NativeUserRules, RulesFor};
-use termorch_kernel::permissions::{Confinement, Decision, PermissionMode, StaticApprover};
-use termorch_kernel::{Harness, HarnessConfig};
 
 /// Keeps the consigne of each turn as the engine got it, and answers nothing.
 /// `native`: it reads the project's files itself, as a native engine of the bench.
@@ -37,7 +37,7 @@ impl Engine for Heard {
 #[derive(Default)]
 struct Agents(Mutex<Vec<(String, Option<String>)>>);
 
-impl termorch_kernel::harness::AgentSource for Agents {
+impl orcharness_kernel::harness::AgentSource for Agents {
     fn connect(
         &self,
         engine: &str,
@@ -64,7 +64,7 @@ fn open(dir: &Path, user: &Path) -> Harness {
 
 #[test]
 fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() {
-    if python().is_none() || termorch_kernel::sandbox::backend().is_none() {
+    if python().is_none() || orcharness_kernel::sandbox::backend().is_none() {
         return;
     }
     let dir = tempdir();
@@ -76,7 +76,7 @@ fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() 
     std::fs::write(repo.join("app/CLAUDE.md"), "App rule.\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "rules"]);
-    let user = dir.path().join("config/termorch/AGENTS.md");
+    let user = dir.path().join("config/orcharness/AGENTS.md");
     std::fs::create_dir_all(user.parent().unwrap()).unwrap();
     std::fs::write(&user, "Answer in French.\n").unwrap();
 
@@ -95,7 +95,7 @@ fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() 
     assert_eq!(&files[1..], ["AGENTS.md", "docs/style.md", "app/CLAUDE.md"]);
     let block = task
         .rules()
-        .block(termorch_kernel::harness::RulesFor::Codex)
+        .block(orcharness_kernel::harness::RulesFor::Codex)
         .unwrap()
         .to_owned();
     for rule in [
@@ -203,7 +203,7 @@ fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() 
     let task = harness.reopen_task("rules-1").unwrap().task;
     assert!(task
         .rules()
-        .block(termorch_kernel::harness::RulesFor::Codex)
+        .block(orcharness_kernel::harness::RulesFor::Codex)
         .unwrap()
         .contains("Answer in English."));
     let events = harness.journal().task_events("rules-1").unwrap();

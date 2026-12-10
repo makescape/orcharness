@@ -8,11 +8,11 @@ use super::*;
 use crate::engines::AccountId;
 use crate::providers::{Availability, InstanceUpdate};
 use crate::HarnessHost;
+use orcharness_kernel_core::engine::{Capabilities, EngineStep, ModelChoice, ToolResult};
 use serde_json::json;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::mpsc;
-use termorch_kernel_core::engine::{Capabilities, EngineStep, ModelChoice, ToolResult};
 
 const KEY: &str = "sk-compat-never-shown-0123456789";
 const ID: &str = "openai-compatible-mock";
@@ -201,7 +201,7 @@ fn malformed_entries_are_refused_with_their_reason() {
         let error = check(&instance(value)).unwrap_err();
         assert!(error.contains(reason), "{case}: {error}");
     }
-    // A termorch endpoint does not go with an address of its own.
+    // A orcharness endpoint does not go with an address of its own.
     let mut value = entry();
     value["endpoint"] = json!("openrouter");
     assert!(check(&instance(value)).unwrap_err().contains("endpoint"));
@@ -223,7 +223,7 @@ fn with_the_flag_off_a_declarative_instance_is_what_it_was_before_the_driver() {
     assert_eq!(view.driver, DRIVER);
     assert_eq!(
         unavailable(&view),
-        "engine \"openai-compatible\" unknown to this version of termorch"
+        "engine \"openai-compatible\" unknown to this version of orcharness"
     );
     // The driver's name is refused as an unknown engine's, nothing is written.
     let unknown = EngineChoice::parse(DRIVER).unwrap_err();
@@ -335,7 +335,7 @@ fn removing_a_declarative_instance_takes_its_key_and_never_erases_a_folder() {
 /// kernel-isolated as any). No other session is offered it.
 #[test]
 fn a_declarative_session_offers_its_own_driver_to_its_agents() {
-    use termorch_kernel_core::harness::AgentSource;
+    use orcharness_kernel_core::harness::AgentSource;
     let (dir, host) = machine(true, &[(ID, entry())]);
     store_key(&host);
     let engine = host.engine_named(DRIVER).unwrap();

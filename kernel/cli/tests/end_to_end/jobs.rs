@@ -1,9 +1,9 @@
 use crate::support::{cell, harness_with_flags, python, repo, tempdir, Collect};
+use orcharness_kernel::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use orcharness_kernel::permissions::PermissionMode;
 use serde_json::json;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use termorch_kernel::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use termorch_kernel::permissions::PermissionMode;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
@@ -18,7 +18,7 @@ fn jobs_are_on_by_default_write_the_worktree_and_keep_their_own_scratch() {
         &h,
         &mut t,
         r#"
-job = termorch.start_job(['/bin/sh', '-c', 'sleep 1; echo written > made.txt; echo marker > "$TERMORCH_KERNEL_JOB_SCRATCH/output"; cat "$TERMORCH_KERNEL_JOB_SCRATCH/output"'])
+job = orcharness.start_job(['/bin/sh', '-c', 'sleep 1; echo written > made.txt; echo marker > "$ORCHARNESS_KERNEL_JOB_SCRATCH/output"; cat "$ORCHARNESS_KERNEL_JOB_SCRATCH/output"'])
 job.id
 "#,
     );
@@ -58,9 +58,9 @@ job.id
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn harness_with_short_cells(dir: &Path) -> termorch_kernel::Harness {
-    use termorch_kernel::permissions::{Decision, StaticApprover};
-    use termorch_kernel::{Harness, HarnessConfig};
+fn harness_with_short_cells(dir: &Path) -> orcharness_kernel::Harness {
+    use orcharness_kernel::permissions::{Decision, StaticApprover};
+    use orcharness_kernel::{Harness, HarnessConfig};
     let mut config = HarnessConfig::new(dir.join("data"));
     config.exec_timeout = std::time::Duration::from_secs(1);
     Harness::open(
@@ -86,7 +86,7 @@ fn job_wait_pauses_the_cell_wall_clock_only_while_blocked() {
         &mut t,
         r#"
 from pathlib import Path
-h = termorch.run('while [ ! -f go ]; do sleep 0.05; done; sleep 2; exit 7', timeout=15)
+h = orcharness.run('while [ ! -f go ]; do sleep 0.05; done; sleep 2; exit 7', timeout=15)
 h.wait(0.15)['status']
 "#,
     );
@@ -122,7 +122,11 @@ fn an_interrupt_or_turn_stop_releases_a_pending_job_wait() {
         let root = repo(directory.path());
         let mut t = h.create_task(&root, "interrupt-job", "HEAD").unwrap();
         h.set_mode(&mut t, PermissionMode::Full).unwrap();
-        let result = cell(&h, &mut t, "h = termorch.run('sleep 20', timeout=25); h.id");
+        let result = cell(
+            &h,
+            &mut t,
+            "h = orcharness.run('sleep 20', timeout=25); h.id",
+        );
         assert_eq!(result["value"], "'1-1'", "{result}");
         let interrupter = t.interrupter();
         let control = t.turn_control();
@@ -207,30 +211,30 @@ fn polling_job_status_reuses_host_replies_including_completed_waits() {
     let results = Arc::new(Mutex::new(Vec::new()));
     let mut engine = Recording(
         ScriptedEngine::from_cells(&[
-            "job = termorch.run('while [ ! -f go ]; do sleep 0.05; done; exit 7', timeout=30)",
+            "job = orcharness.run('while [ ! -f go ]; do sleep 0.05; done; exit 7', timeout=30)",
             r#"
 from pathlib import Path
 import time
-same_job = termorch.job(job.id)
+same_job = orcharness.job(job.id)
 assert same_job.running
 time.sleep(0.3)  # Expire the kernel's cache while the job is still running.
-before = termorch._next
+before = orcharness._next
 for _ in range(12):
     assert same_job.running
-    assert termorch.call('rlm.job_status', id=job.id)['status'] == 'running'
-assert 1 <= termorch._next - before < 8
+    assert orcharness.call('rlm.job_status', id=job.id)['status'] == 'running'
+assert 1 <= orcharness._next - before < 8
 assert job.wait(0.05)['status'] == 'running'
 Path('go').touch()
 print(job.wait(10)['exitCode'])
 "#,
             r#"
-before = termorch._next
+before = orcharness._next
 for _ in range(12):
     result = same_job.status()
     assert result['status'] == 'failed'
     result['status'] = 'running'
     assert job.wait(5)['exitCode'] == 7
-assert termorch._next == before
+assert orcharness._next == before
 print('terminal status reused')
 "#,
         ]),
@@ -285,8 +289,8 @@ fn the_wait_reminder_is_english_and_skipped_after_a_cell_that_waited() {
     let results = Arc::new(Mutex::new(Vec::new()));
     let mut engine = Recording(
         ScriptedEngine::from_cells(&[
-            "print(termorch.run('true', timeout=30).wait(10)['status'])",
-            "termorch.run('true', timeout=30)",
+            "print(orcharness.run('true', timeout=30).wait(10)['status'])",
+            "orcharness.run('true', timeout=30)",
         ]),
         Arc::clone(&results),
     );
@@ -302,7 +306,7 @@ fn the_wait_reminder_is_english_and_skipped_after_a_cell_that_waited() {
     h.set_mode(&mut t2, PermissionMode::Full).unwrap();
     let results = Arc::new(Mutex::new(Vec::new()));
     let mut engine = Recording(
-        ScriptedEngine::from_cells(&["termorch.run('true', timeout=30)"]),
+        ScriptedEngine::from_cells(&["orcharness.run('true', timeout=30)"]),
         Arc::clone(&results),
     );
     h.run_turn(&mut t2, "Run once", &mut engine).unwrap();
@@ -330,8 +334,8 @@ fn only_the_commands_a_cell_did_not_wait_for_are_told_after_it() {
     let mut engine = Recording(
         ScriptedEngine::from_cells(&[r#"
 import time
-waited = termorch.run('true', timeout=30)
-other = termorch.run('true', timeout=30)
+waited = orcharness.run('true', timeout=30)
+other = orcharness.run('true', timeout=30)
 print(waited.wait(10)['status'])
 time.sleep(1)  # `other` ends meanwhile; reading its status would tell its end.
 "#]),
@@ -358,7 +362,7 @@ time.sleep(1)  # `other` ends meanwhile; reading its status would tell its end.
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn termorch_kernel_run_takes_a_command_line_and_its_end_comes_with_the_next_result() {
+fn orcharness_kernel_run_takes_a_command_line_and_its_end_comes_with_the_next_result() {
     let Some(_) = python() else { return };
     let directory = tempdir();
     let h = harness_with_flags(directory.path(), &[], Arc::default());
@@ -367,7 +371,7 @@ fn termorch_kernel_run_takes_a_command_line_and_its_end_comes_with_the_next_resu
     let results = Arc::new(Mutex::new(Vec::new()));
     let mut engine = Recording(
         ScriptedEngine::from_cells(&[
-            "build = termorch.run('sleep 0.3 && echo built > out.txt && echo done', timeout=30)\nprint(build.id)",
+            "build = orcharness.run('sleep 0.3 && echo built > out.txt && echo done', timeout=30)\nprint(build.id)",
             "print(build.wait(10)['status'])",
             "print(open('out.txt').read())",
         ]),
@@ -387,7 +391,7 @@ fn termorch_kernel_run_takes_a_command_line_and_its_end_comes_with_the_next_resu
     assert!(!results[2].contains("Background commands finished"));
     assert!(results[2].contains("built"), "{}", results[2]);
     drop(results);
-    let tail = cell(&h, &mut t, "termorch.job('1-1').output()");
+    let tail = cell(&h, &mut t, "orcharness.job('1-1').output()");
     assert!(tail["value"].as_str().unwrap().contains("done"), "{tail}");
     h.close_task(t).unwrap();
 }
@@ -401,13 +405,16 @@ fn a_command_keeps_plan_mode_read_only_and_bad_commands_are_refused() {
     let root = repo(directory.path());
     let mut t = h.create_task(&root, "plan-run", "HEAD").unwrap();
     for (code, refusal) in [
-        ("termorch.run('')", "nonempty command"),
-        ("termorch.run('true', timeout=0)", "timeout from 1 to 86400"),
+        ("orcharness.run('')", "nonempty command"),
         (
-            "termorch.run('true', timeout=86401)",
+            "orcharness.run('true', timeout=0)",
             "timeout from 1 to 86400",
         ),
-        ("termorch.run(42)", "string or a list"),
+        (
+            "orcharness.run('true', timeout=86401)",
+            "timeout from 1 to 86400",
+        ),
+        ("orcharness.run(42)", "string or a list"),
     ] {
         let refused = cell(&h, &mut t, code);
         assert!(
@@ -419,7 +426,7 @@ fn a_command_keeps_plan_mode_read_only_and_bad_commands_are_refused() {
     let status = cell(
         &h,
         &mut t,
-        "termorch.run('echo no > denied.txt').wait(10)['status']",
+        "orcharness.run('echo no > denied.txt').wait(10)['status']",
     );
     assert_eq!(status["value"], "'failed'", "{status}");
     assert!(!t.worktree.path.join("denied.txt").exists());
@@ -433,7 +440,7 @@ fn jobs_off_leave_no_command_helper() {
     let h = harness_with_flags(directory.path(), &["kernel.jobs=off"], Arc::default());
     let root = repo(directory.path());
     let mut t = h.create_task(&root, "no-jobs", "HEAD").unwrap();
-    let missing = cell(&h, &mut t, "termorch.run('true')");
+    let missing = cell(&h, &mut t, "orcharness.run('true')");
     assert!(
         missing["error"]
             .as_str()
@@ -458,7 +465,7 @@ fn a_large_combined_output_is_drained_and_reported_as_truncated() {
             &mut t,
             r#"
 import sys
-job = termorch.start_job([sys.executable, '-I', '-u', '-c', """import sys,time,pathlib
+job = orcharness.start_job([sys.executable, '-I', '-u', '-c', """import sys,time,pathlib
 print('a' * 1400000)
 print('b' * 1400000, file=sys.stderr)
 print('LIVE MARKER')
@@ -509,13 +516,13 @@ fn job_timeout_kills_descendants_and_masks_split_output() {
         &mut t,
         r#"
 import shlex, sys
-child = 'echo ready > "$TERMORCH_KERNEL_JOB_SCRATCH/child"; sleep 2; touch "$TERMORCH_KERNEL_JOB_SCRATCH/escaped"'
+child = 'echo ready > "$ORCHARNESS_KERNEL_JOB_SCRATCH/child"; sleep 2; touch "$ORCHARNESS_KERNEL_JOB_SCRATCH/escaped"'
 if sys.platform.startswith('linux'):
     descendant = 'setsid /bin/sh -c ' + shlex.quote(child)
 else:
     descendant = '/bin/sh -c ' + shlex.quote(child)
 work = 'v=$(cut -d= -f2 .env); printf "%.10s" "$v"; sleep 0.1; printf "%s\\n" "${v#??????????}"; '
-job = termorch.start_job(['/bin/sh', '-c', work + descendant + ' & wait'], timeout=1)
+job = orcharness.start_job(['/bin/sh', '-c', work + descendant + ' & wait'], timeout=1)
 job.id
 "#,
     );
@@ -554,8 +561,8 @@ fn a_timed_out_job_gets_sigterm_before_its_group_is_killed() {
         &h,
         &mut t,
         r#"
-work = 'trap "echo cleaned > \"$TERMORCH_KERNEL_JOB_SCRATCH/cleaned\"; exit 0" TERM; while :; do sleep 0.1; done'
-job = termorch.start_job(['/bin/sh', '-c', work], timeout=1)
+work = 'trap "echo cleaned > \"$ORCHARNESS_KERNEL_JOB_SCRATCH/cleaned\"; exit 0" TERM; while :; do sleep 0.1; done'
+job = orcharness.start_job(['/bin/sh', '-c', work], timeout=1)
 job.id
 "#,
     );
@@ -573,7 +580,7 @@ job.id
     h.close_task(t).unwrap();
 }
 
-// Background commands (`termorch.run`) have no Windows backend yet (docs/agents/kernel-jobs.md).
+// Background commands (`orcharness.run`) have no Windows backend yet (docs/agents/kernel-jobs.md).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn job_wakes_are_on_by_default_deduplicated_and_can_be_turned_off() {
@@ -662,9 +669,9 @@ fn interrupted_job_is_recovered_once() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn a_command_gets_cpu_time_for_its_own_timeout_and_a_cap_that_stops_it_is_named() {
-    use termorch_kernel::kernel::Cap;
-    use termorch_kernel::permissions::{Decision, StaticApprover};
-    use termorch_kernel::{Harness, HarnessConfig};
+    use orcharness_kernel::kernel::Cap;
+    use orcharness_kernel::permissions::{Decision, StaticApprover};
+    use orcharness_kernel::{Harness, HarnessConfig};
     let Some(_) = python() else { return };
     let directory = tempdir();
     let mut config = HarnessConfig::new(directory.path().join("data"));
@@ -685,10 +692,10 @@ fn a_command_gets_cpu_time_for_its_own_timeout_and_a_cap_that_stops_it_is_named(
         ScriptedEngine::from_cells(&[
             burn,
             // 2 s of CPU: over a cell's 1 s, within the 3 s of a 30 s command.
-            "s = termorch.run(burn(2), timeout=30).wait()\nprint(s['status'], s['exitCode'])",
+            "s = orcharness.run(burn(2), timeout=30).wait()\nprint(s['status'], s['exitCode'])",
             // 20 s of CPU: over the 1 s of a 10 s command. Not waited for, so the notice
             // after the cell tells its end (a wait returns `limit` itself).
-            "import time\ntermorch.run(burn(20), timeout=10)\ntime.sleep(4)",
+            "import time\norcharness.run(burn(20), timeout=10)\ntime.sleep(4)",
         ]),
         Arc::clone(&results),
     );
@@ -740,7 +747,7 @@ fn a_cell_past_the_time_limit_names_what_was_lost_and_how_to_run_longer() {
         assert!(
             error.contains(said)
                 && error.contains("1 s")
-                && error.contains("termorch.run(command, timeout=600)"),
+                && error.contains("orcharness.run(command, timeout=600)"),
             "{result}"
         );
     }

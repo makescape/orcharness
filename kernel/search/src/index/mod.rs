@@ -119,7 +119,7 @@ impl IndexHandle {
         let cancel = Arc::new(AtomicBool::new(false));
         let (shared, stop) = (state.clone(), cancel.clone());
         std::thread::Builder::new()
-            .name("termorch-index".into())
+            .name("orcharness-index".into())
             .spawn(move || {
                 let result = obtain(&config, &worktree, &common_dir, &commit, &stop);
                 if let Ok(mut state) = shared.lock() {

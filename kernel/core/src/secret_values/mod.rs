@@ -1,6 +1,6 @@
 //! Secret values known by their file (DEV-ESC-84): the redaction of
-//! `termorch-kernel-store` knows token formats only, so a secret of the task's folder
-//! encoded in base64, in hexadecimal or reversed got past it. Termorch reads the
+//! `orcharness-kernel-store` knows token formats only, so a secret of the task's folder
+//! encoded in base64, in hexadecimal or reversed got past it. Orcharness reads the
 //! files marked secret of the task's folder ([`crate::taint::is_secret_path`],
 //! read by `harness/secrets.rs`) and masks each of their values in every form
 //! it may take ([`forms`]) in what reaches the model and the journal.
@@ -26,9 +26,9 @@ pub use forms::Form;
 pub use stream::StreamMasker;
 
 use aho_corasick::{AhoCorasick, MatchKind};
+use orcharness_kernel_store::redact;
 use serde_json::Value;
 use std::ops::Range;
-use termorch_kernel_store::redact;
 
 /// A match: the file the value comes from and the form it was found in.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -398,8 +398,8 @@ pub fn merge(hits: &mut Vec<Hit>, found: Vec<Hit>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orcharness_kernel_store::redact::REDACTED;
     use serde_json::json;
-    use termorch_kernel_store::redact::REDACTED;
 
     const VALUE: &str = "Zx9-s3cr3t-Value-0123";
 
@@ -550,7 +550,7 @@ mod tests {
         assert!(!shown.contains(VALUE) && shown.contains(".env"), "{shown}");
     }
 
-    /// Measured with `cargo test --release -p termorch-kernel-core masking_a_megabyte -- --nocapture`.
+    /// Measured with `cargo test --release -p orcharness-kernel-core masking_a_megabyte -- --nocapture`.
     #[test]
     fn masking_a_megabyte_with_twenty_values_stays_cheap() {
         let found: Vec<(String, Vec<String>)> = (0..20)

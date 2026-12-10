@@ -1,36 +1,36 @@
 //! How a stdio MCP server starts, one owner for every driver (CLI,
-//! `termorch-kernel-host`). Owner decision, 08/12/2026, as OpenCode does
+//! `orcharness-kernel-host`). Owner decision, 08/12/2026, as OpenCode does
 //! (`packages/core/src/mcp/stdio.ts`): a plain process with the user's rights, no
 //! sandbox, whatever declared it (the user's `mcp.json`, an agent's own file, a
 //! trusted project, an orchestration package, `--mcp`, a driver). It gets the
 //! daemon's whole environment plus its declared `env`, and works in the task's
 //! folder. Its calls follow the user's MCP permission rules ([`crate::mcp_permissions`]).
+/// For a daemon about to exit: the servers a stop left to end aside get their whole
+/// shutdown sequence first ([`EXIT_CLEANUP_LIMIT`]).
+pub use orcharness_kernel_mcp::finish_cleanups;
+/// A server's name, for a driver that checks it at its border (`orcharness-kernel-host`).
+pub use orcharness_kernel_mcp::valid_name as valid_server_name;
+/// Remote servers' OAuth and statuses, for a host that keeps credentials and shows
+/// them to a client.
+pub use orcharness_kernel_mcp::{CredentialStore, LoginState, Registration, Status};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-/// For a daemon about to exit: the servers a stop left to end aside get their whole
-/// shutdown sequence first ([`EXIT_CLEANUP_LIMIT`]).
-pub use termorch_kernel_mcp::finish_cleanups;
-/// A server's name, for a driver that checks it at its border (`termorch-kernel-host`).
-pub use termorch_kernel_mcp::valid_name as valid_server_name;
-/// Remote servers' OAuth and statuses, for a host that keeps credentials and shows
-/// them to a client.
-pub use termorch_kernel_mcp::{CredentialStore, LoginState, Registration, Status};
 
 /// How long an exiting daemon waits for [`finish_cleanups`]: one stdio server's whole
 /// sequence (2 s of grace, 2 s after SIGTERM) and a margin.
 pub const EXIT_CLEANUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
-use termorch_kernel_mcp::{Launcher, ServerSpec};
+use orcharness_kernel_mcp::{Launcher, ServerSpec};
 
 /// The command of a stdio server, in `folder` (the task's; `None` leaves the
-/// daemon's): what `termorch-kernel-mcp` starts. An unknown program starts nothing.
+/// daemon's): what `orcharness-kernel-mcp` starts. An unknown program starts nothing.
 pub fn stdio_server_command(spec: &ServerSpec, folder: Option<&Path>) -> Result<Command, String> {
     let argv = spec
         .command
         .as_deref()
         .filter(|argv| !argv.is_empty())
         .ok_or_else(|| format!("MCP server {}: no stdio command", spec.name))?;
-    let found = termorch_kernel_sandbox::find_program(argv[0].as_ref()).ok_or_else(|| {
+    let found = orcharness_kernel_sandbox::find_program(argv[0].as_ref()).ok_or_else(|| {
         format!(
             "MCP server {}: command not found \"{}\"",
             spec.name, argv[0]
@@ -68,14 +68,14 @@ mod tests {
     #[test]
     fn a_stdio_server_gets_the_daemon_environment_its_env_and_the_folder() {
         let dir = tempfile::tempdir().unwrap();
-        let folder = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+        let folder = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
         let script = "printf '%s|%s|%s|%s' \"$(pwd -P)\" \"$HOME\" \"$PATH\" \"$PROBE_TOKEN\"";
         let spec = ServerSpec::stdio("probe", vec!["sh".into(), "-c".into(), script.into()])
             .unwrap()
             .with_env(vec![("PROBE_TOKEN".into(), "given".into())])
             .unwrap();
         let mut command = stdio_server_command(&spec, Some(folder.as_path())).unwrap();
-        let program = termorch_kernel_sandbox::find_program("sh".as_ref()).unwrap();
+        let program = orcharness_kernel_sandbox::find_program("sh".as_ref()).unwrap();
         assert_eq!(command.get_program(), program.as_os_str());
         let output = command.output().unwrap();
         assert!(output.status.success());
@@ -90,7 +90,7 @@ mod tests {
 
     #[test]
     fn an_unknown_program_starts_nothing() {
-        let spec = ServerSpec::parse(r#"x=stdio:["termorch-no-such-server-x"]"#).unwrap();
+        let spec = ServerSpec::parse(r#"x=stdio:["orcharness-no-such-server-x"]"#).unwrap();
         let error = stdio_server_command(&spec, None).unwrap_err();
         assert!(error.contains("not found"), "{error}");
     }

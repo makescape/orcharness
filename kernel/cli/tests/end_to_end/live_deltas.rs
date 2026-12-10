@@ -3,14 +3,14 @@
 //! and what waited is shown before the step that ends the deltas, the end of the turn
 //! included, or its failure.
 use crate::support::{git, tempdir};
+use orcharness_kernel::engine::{DeltaKind, Engine, EngineError, EngineStep, ToolResult};
+use orcharness_kernel::journal::Event;
+use orcharness_kernel::permissions::{Decision, StaticApprover};
+use orcharness_kernel::redact::REDACTED;
+use orcharness_kernel::{EventSink, Harness, HarnessConfig};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use termorch_kernel::engine::{DeltaKind, Engine, EngineError, EngineStep, ToolResult};
-use termorch_kernel::journal::Event;
-use termorch_kernel::permissions::{Decision, StaticApprover};
-use termorch_kernel::redact::REDACTED;
-use termorch_kernel::{EventSink, Harness, HarnessConfig};
 
 /// No known token format: only its file says it is a secret.
 const VALUE: &str = "Tr0ub4dor-and-3-horses";

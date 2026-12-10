@@ -1,7 +1,7 @@
-//! Context hooks: commands the user lists in `hooks.json` of their termorch folder
-//! (`$XDG_CONFIG_HOME/termorch`, else `~/.config/termorch`), whose output every engine gets
+//! Context hooks: commands the user lists in `hooks.json` of their orcharness folder
+//! (`$XDG_CONFIG_HOME/orcharness`, else `~/.config/orcharness`), whose output every engine gets
 //! with the message, as Claude Code gives a `SessionStart` or `UserPromptSubmit` hook's
-//! `additionalContext` to its model (termorch #189).
+//! `additionalContext` to its model (orcharness #189).
 //!
 //! Only the commands listed there run, never the hooks of `~/.claude/settings.json`: an Orca
 //! or impeccable hook there acts on other applications. A listed command runs on the host,
@@ -22,7 +22,7 @@
 //! and the thread says so (`task.hook_context`); the message still goes. The journal keeps
 //! each command's outcome and size, never its text.
 //!
-//! `PreToolUse` entries guard tool calls, as Claude Code's do (termorch #214): before a
+//! `PreToolUse` entries guard tool calls, as Claude Code's do (orcharness #214): before a
 //! cell (`run_code`) or a host command (`Bash`, its argv as one shell line) a command whose
 //! `matcher` names that tool gets the call (`tool_name`, `tool_input`) and refuses it by
 //! exiting with 2 (its standard error is the reason the model reads) or by printing
@@ -45,9 +45,22 @@ const MAX_TIMEOUT: u64 = 60;
 /// Bytes of context one command may give.
 pub(crate) const CONTEXT_LIMIT: usize = 16 * 1024;
 
-/// The user's context hooks, for every project: `hooks.json` beside their rules.
+/// The user's hooks for every project. Keep the existing guards until the user supplies
+/// a hooks file under the new configuration directory.
 pub fn user_hooks_path() -> Option<PathBuf> {
-    Some(super::rules::user_config_dir()?.join("hooks.json"))
+    let dir = super::rules::user_config_dir()?;
+    let preferred = dir.join("hooks.json");
+    if std::fs::symlink_metadata(&preferred)
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        for name in ["termorch", "termorcharness"] {
+            let former = dir.with_file_name(name).join("hooks.json");
+            if std::fs::symlink_metadata(&former).is_ok() {
+                return Some(former);
+            }
+        }
+    }
+    Some(preferred)
 }
 
 #[derive(Deserialize)]
@@ -461,7 +474,7 @@ mod tests {
     fn listed_commands_give_their_context_to_the_messages_they_concern() {
         use crate::permissions::{Decision, StaticApprover};
         use std::sync::Arc;
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -547,8 +560,8 @@ mod tests {
     fn a_pre_tool_use_guard_refuses_a_cell_before_it_runs() {
         use crate::permissions::{Decision, StaticApprover};
         use std::sync::Arc;
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }

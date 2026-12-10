@@ -15,7 +15,7 @@
 //! - [`user`]: the user's file, changed one server at a time from the window
 //! - [`view`]: what the window reads, and the values of variables
 //!
-//! The task's [`termorch_kernel_mcp::Hub`] holds the servers; the model calls them from
+//! The task's [`orcharness_kernel_mcp::Hub`] holds the servers; the model calls them from
 //! the kernel through `tools.<server>.<tool>(...)`, or as native tools for a server with
 //! `codemode: false` ([`Harness::native_mcp_tools`]), each call decided by the user's
 //! permission rules (the `permissions` of the same files, a trusted project's last,
@@ -41,12 +41,12 @@ pub use opencode::global_files as opencode_mcp_files;
 pub(crate) use opencode::project_permissions as opencode_project_permissions;
 pub(crate) use opencode::project_servers as opencode_project_servers;
 use opencode::Timeout;
+use orcharness_kernel_mcp::{Hub, ServerSpec, Status, Timeouts};
 pub use prompts::{McpPromptArgument, McpPromptView};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use termorch_kernel_mcp::{Hub, ServerSpec, Status, Timeouts};
 pub use user::{native_mcp_files, NativeMcp};
 use view::{tool, variables_of, view, McpTimeoutView};
 pub use view::{
@@ -56,7 +56,7 @@ pub use view::{
 
 /// Files of a project read for their servers, the later winning a name: the common
 /// format, then OpenCode's, in OpenCode's own order. A server of `.codex/config.toml`
-/// takes the user's trust too, but termorch does not load it.
+/// takes the user's trust too, but orcharness does not load it.
 const PROJECT_FILES: [&str; 6] = [
     ".claude/settings.json",
     ".mcp.json",
@@ -113,7 +113,7 @@ pub(super) fn native_cell(server: &str, tool: &str, input: &Value) -> String {
     };
     let quoted = |text: &str| serde_json::to_string(text).unwrap_or_default();
     format!(
-        "print(_termorch_kernel_native_mcp({}, {}, {}))",
+        "print(_orcharness_kernel_native_mcp({}, {}, {}))",
         quoted(server),
         quoted(tool),
         quoted(&arguments.to_string())
@@ -158,7 +158,7 @@ fn resource_tools() -> [crate::engine::ToolSpec; 2] {
 pub(super) fn native_resource_cell(tool: &str, input: &Value) -> String {
     let quoted = |text: &str| serde_json::to_string(text).unwrap_or_default();
     format!(
-        "print(_termorch_kernel_native_resources({}, {}))",
+        "print(_orcharness_kernel_native_resources({}, {}))",
         quoted(tool),
         quoted(&input.to_string())
     )
@@ -204,7 +204,7 @@ fn place(slots: &mut Vec<Declared>, slot: Declared) {
     slots.push(slot);
 }
 
-/// The user's servers: OpenCode's global files, then termorch's own `mcp.json`, each
+/// The user's servers: OpenCode's global files, then orcharness's own `mcp.json`, each
 /// file's in its order; their `mcp.timeout` merged in that order; the files that do not
 /// read, as `(source, file, reason)`.
 #[derive(Default)]
@@ -362,7 +362,7 @@ pub(super) fn parse_system(
 
 impl Harness {
     /// The user's servers ([`UserLevel`]): OpenCode's global files
-    /// (`HarnessConfig::opencode_mcp`), then termorch's own `mcp.json`.
+    /// (`HarnessConfig::opencode_mcp`), then orcharness's own `mcp.json`.
     fn user_level(&self) -> UserLevel {
         let mut level = UserLevel::default();
         let opencode = self
@@ -404,7 +404,7 @@ impl Harness {
     }
 
     /// « Réglages → MCP »: the user's servers (OpenCode's global ones, then those of
-    /// termorch's file, then the agents' own, [`Self::user_rows`]), then those of
+    /// orcharness's file, then the agents' own, [`Self::user_rows`]), then those of
     /// `folders`' projects and of every project with a trust decision, each with its trust.
     pub fn mcp_settings(&self, folders: &[&Path]) -> Result<McpSettings, HarnessError> {
         let mut level = self.user_level();
@@ -462,7 +462,7 @@ impl Harness {
                             project_entry(root, &d.source, &d.name, &server, files)
                         }),
                         false => Err(format!(
-                            "{}: up for your trust, but termorch does not load this format (Codex)",
+                            "{}: up for your trust, but orcharness does not load this format (Codex)",
                             d.source
                         )),
                     };
@@ -572,7 +572,7 @@ impl Harness {
     }
 
     /// The user's servers outside a task: `servers` (OpenCode's global files, then
-    /// termorch's `mcp.json`) one per name, the later winning; then each agent's own
+    /// orcharness's `mcp.json`) one per name, the later winning; then each agent's own
     /// (Claude Code's, then Codex's, [`user::native_servers`]) under a name none of those
     /// holds, as a task of that engine gets them ([`Self::declared_servers`]: the agent's
     /// file is the lowest source). Claude Code and Codex never meet in one task, so a name
@@ -602,14 +602,14 @@ impl Harness {
         rows
     }
 
-    /// Why `name` cannot be changed in termorch's own file: it is not there, and
-    /// another source (an agent's file, OpenCode's) declares it, which termorch
+    /// Why `name` cannot be changed in orcharness's own file: it is not there, and
+    /// another source (an agent's file, OpenCode's) declares it, which orcharness
     /// never writes.
     fn not_in_own_file(&self, name: &str) -> String {
         let rows = self.user_rows(self.user_level().servers);
         match rows.iter().find(|row| row.name == name) {
             Some(row) => format!(
-                "{name} is declared by {} ({}): termorch does not edit that file, change it there",
+                "{name} is declared by {} ({}): orcharness does not edit that file, change it there",
                 row.source,
                 row.file.as_deref().unwrap_or_default()
             ),
@@ -722,7 +722,7 @@ impl Harness {
             }
             Err(error) => return Ok(probe(Vec::new(), Status::Failed { error })),
         };
-        let mut hub = self.hub(vec![spec], termorch_kernel_platform::home_dir(), None);
+        let mut hub = self.hub(vec![spec], orcharness_kernel_platform::home_dir(), None);
         let listed = hub.tools(Some(name), &|| false);
         let status = hub.controls().status(name).unwrap_or(Status::Pending);
         Ok(match listed {
@@ -780,7 +780,7 @@ impl Harness {
     }
 
     /// The MCP permission rules of `task`, in the order they apply: the user's
-    /// (`user_rules`, OpenCode's global files then termorch's `mcp.json`), then each
+    /// (`user_rules`, OpenCode's global files then orcharness's `mcp.json`), then each
     /// of its project's files the user trusted, in [`PROJECT_FILES`] order, last. A file
     /// whose `permissions` the user approved but that changed or went since (edited,
     /// emptied, deleted: the kernel can write the worktree) keeps what it refused or asked
@@ -844,7 +844,7 @@ impl Harness {
 
     /// The servers `task` may reach now, each source replacing a lower one's server of
     /// the same name whole: the session's agent's own, OpenCode's global files,
-    /// termorch's `mcp.json`, the trusted project's files in [`PROJECT_FILES`] order;
+    /// orcharness's `mcp.json`, the trusted project's files in [`PROJECT_FILES`] order;
     /// then an orchestration package's (names not taken only) and those given to the
     /// harness (`--mcp`), which replace any. A server that cannot be built is left out,
     /// with its reason. The user's global `mcp.timeout` goes under every file's server.
@@ -853,7 +853,7 @@ impl Harness {
         let mut skipped = Vec::new();
         let mut skip = |name: &str, source: &str, reason: String| {
             // A name that is no server name may be any text of the file: never shown.
-            let name = match name.is_empty() || termorch_kernel_mcp::valid_name(name) {
+            let name = match name.is_empty() || orcharness_kernel_mcp::valid_name(name) {
                 true => name,
                 false => "?",
             };
@@ -884,7 +884,7 @@ impl Harness {
                 Err(reason) => skip("", source, reason),
             }
         }
-        // OpenCode's global files, then termorch's own: a name there is its own,
+        // OpenCode's global files, then orcharness's own: a name there is its own,
         // even off or not reading.
         let level = self.user_level();
         level.readable()?;
@@ -911,7 +911,7 @@ impl Harness {
         for declared in declared {
             let (name, source) = (declared.name.as_str(), declared.source.as_str());
             let entry = match PROJECT_FILES.contains(&source) {
-                false => Err("Codex format: termorch does not load it".to_owned()),
+                false => Err("Codex format: orcharness does not load it".to_owned()),
                 true => {
                     project_server(root, source, name).and_then(|server| {
                         // The referenced files are read once, for the digest and the server.
@@ -1062,7 +1062,7 @@ impl Harness {
     /// description and input schema, masked as every listing is. Those servers are
     /// reached now, within their startup and catalog bounds; one out of reach gives no
     /// native tool and stays reachable from the kernel's `tools`. A name taken by one of
-    /// termorch's own tools, or longer than [`NATIVE_NAME_LIMIT`], is left out. A
+    /// orcharness's own tools, or longer than [`NATIVE_NAME_LIMIT`], is left out. A
     /// tool a server lists twice is offered once; two different tools of one name among
     /// all those offered are both left out, journaled (`mcp.collision`), and stay
     /// reachable from `tools` ([`crate::mcp_permissions::collisions`]). A schema that is not
@@ -1309,7 +1309,7 @@ impl Harness {
 }
 
 /// The OAuth credential scope of every server of the user's own files (agents', OpenCode's,
-/// termorch's): one account per name and URL for all of them.
+/// orcharness's): one account per name and URL for all of them.
 const USER_SCOPE: &str = "user";
 
 /// Who declared a server of `source` for `task`, for its OAuth credential
@@ -1339,7 +1339,7 @@ fn same_declaration(a: &Entry, b: &Entry) -> bool {
 
 /// Two declarations a logout treats alike: one remote URL as written and the same OAuth
 /// settings (client, scope, metadata, callback), so one credential
-/// ([`termorch_kernel_mcp::credential_reference`]: scope, name and URL); headers do not
+/// ([`orcharness_kernel_mcp::credential_reference`]: scope, name and URL); headers do not
 /// separate accounts. Not for a login: it sends the declaration's headers.
 fn same_account(a: &Entry, b: &Entry) -> bool {
     match (&a.kind, &b.kind) {
@@ -1352,7 +1352,7 @@ fn same_account(a: &Entry, b: &Entry) -> bool {
 
 /// `view` with the status its hub gives `name` (`connected`, `pending`, `failed`…),
 /// projected with the rest of the payload.
-fn with_status(view: &mut Value, controls: Option<&termorch_kernel_mcp::Controls>, name: &str) {
+fn with_status(view: &mut Value, controls: Option<&orcharness_kernel_mcp::Controls>, name: &str) {
     if let Some(status) = controls.and_then(|c| c.status(name)) {
         view["status"] = status.view();
     }

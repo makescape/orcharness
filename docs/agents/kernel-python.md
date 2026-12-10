@@ -4,33 +4,33 @@
 words in the user's language describing the cell. It is carried in the `tool_use` input in the stored transcript and
 live `entries` updates. Only `code` is sent to the kernel, and permissions are independent of the title.
 
-DEV-ESC-83, 08/11/2026. The in-house bench on 08/11 (commit 71ad78a, 80 runs) counted 20 of 182 termorch cells failing
+DEV-ESC-83, 08/11/2026. The in-house bench on 08/11 (commit 71ad78a, 80 runs) counted 20 of 182 orcharness cells failing
 because of the environment, not the task: `ModuleNotFoundError` 10 times (`pandas`, `dotenv`), `python` not found 5 times
-(Codex runs `python …`, Homebrew's `bin` only has `python3`), `rg` not found 3 times (Codex, despite `termorch.grep`). The
+(Codex runs `python …`, Homebrew's `bin` only has `python3`), `rg` not found 3 times (Codex, despite `orcharness.grep`). The
 kernel ran on the machine's Python (Homebrew 3.14), while the instructions promise DataFrames.
 
 ### Which interpreter a kernel uses
 
-Sole owner of the choice: `harness/python.rs` in `termorch-kernel-core` (`Harness::kernel_python`), called when each task opens
+Sole owner of the choice: `harness/python.rs` in `orcharness-kernel-core` (`Harness::kernel_python`), called when each task opens
 (create, resume, fork, worker); the kernel keeps it for the task's entire life, including restarts. In order:
 
 1. `HarnessConfig::python`, set by the driver (`configured`);
-2. what `locate_python` in `termorch-kernel-python` finds when it is not the machine's Python: `TERMORCH_KERNEL_PYTHON` (`explicit`), an
+2. what `locate_python` in `orcharness-kernel-python` finds when it is not the machine's Python: `ORCHARNESS_KERNEL_PYTHON` (`explicit`), an
    activated venv or conda first on PATH (`environment`), Python in a container made for the run (`container`,
    Terminal-Bench bench);
-3. termorch's environment, if complete and the `kernel.python_env` flag is active (`managed`);
+3. orcharness's environment, if complete and the `kernel.python_env` flag is active (`managed`);
 4. otherwise the machine's Python as found, as before (`machine`).
 
 `task.created.python` journals this choice (`executable`, `source`, `version`, `env`: fingerprint, `packages`),
-`kernel.started` gives the launched interpreter (`executable`), as do `harness_status` / `termorch-kernel status`.
+`kernel.started` gives the launched interpreter (`executable`), as do `harness_status` / `orcharness-kernel status`.
 
-### termorch's environment
+### orcharness's environment
 
-Sole owner: `python_env/` in `termorch-kernel-python` (`mod.rs`: lock, fingerprint, lookup; `install.rs`: preparation;
+Sole owner: `python_env/` in `orcharness-kernel-python` (`mod.rs`: lock, fingerprint, lookup; `install.rs`: preparation;
 `process.rs`: commands with a clean environment). A venv made with `python -m venv` and the machine's Python, in
 `<données>/runtime/python-env/<empreinte>/`, under the `runtime` folder the kernel profile already reads (Seatbelt,
 Landlock, AppContainer: no additional rights, the venv is read-only there; `python_prefix` adds the base installation,
-as before). On Windows, in `C:\termorch\runtime\python-env\…`, interpreter `Scripts\python.exe`.
+as before). On Windows, in `C:\orcharness\runtime\python-env\…`, interpreter `Scripts\python.exe`.
 
 - **Packages**: pandas, numpy, matplotlib, pillow, python-dotenv and their dependencies, pinned in
   `kernel/python/python/requirements.lock` with the sha256 of every published file (all platforms, CPython
@@ -42,11 +42,11 @@ as before). On Windows, in `C:\termorch\runtime\python-env\…`, interpreter `Sc
   lock creates a new one. Environments from another lock are removed after a successful installation; those using
   another base Python remain.
 - **Preparation** (`python_env::prepare`): refused without at least CPython 3.11, or from a venv. An `.install.lock`
-  file (exclusive lock) serializes installations in the same data folder (window and `termorch-kerneld`). Each attempt
+  file (exclusive lock) serializes installations in the same data folder (window and `orcharness-kerneld`). Each attempt
   uses its own `.part` and `.work` directories:
   `python -I -m venv`, then `python -I -m pip install --isolated --require-hashes --only-binary=:all: --no-deps
   --no-cache-dir --disable-pip-version-check --index-url https://pypi.org/simple -r requirements.lock`, then import each
-  package (versions read by `importlib.metadata`), then matplotlib's font cache (DEV-ESC-96), then the `termorch-env.json`
+  package (versions read by `importlib.metadata`), then matplotlib's font cache (DEV-ESC-96), then the `orcharness-env.json`
   manifest with the content fingerprint and read-only state (DEV-ESC-95), then **one rename** to `<empreinte>`.
   Preparation cleans up its staging on return, including cancellation by `server_shutdown`. A direct process exit
   can leave staging on disk. A later attempt uses new paths, and a successful installation prunes stale directories.
@@ -67,10 +67,10 @@ as before). On Windows, in `C:\termorch\runtime\python-env\…`, interpreter `Sc
 ### When
 
 Never during a turn (network, ~30 s). **Decision**: prepared in the background when the host opens, by the window
-(`Local::open`), `termorch-kerneld` and `termorch-kernel-server` (`HarnessHost::prepare_python_env_in_background`, not
-`HarnessHost::open`, which tests call without network), and by `termorch-kernel python-env prepare`, which
+(`Local::open`), `orcharness-kerneld` and `orcharness-kernel-server` (`HarnessHost::prepare_python_env_in_background`, not
+`HarnessHost::open`, which tests call without network), and by `orcharness-kernel python-env prepare`, which
 `tools/bench/scripts/repeat-maison.sh` runs before the campaign (a failure stops the campaign with 4: otherwise it would mix
-runs with and without packages). `termorch-kernel python-env` reports, without network, what a kernel opened now will use.
+runs with and without packages). `orcharness-kernel python-env` reports, without network, what a kernel opened now will use.
 An existing environment costs only one interpreter probe (once per process and file).
 
 **Fallback**: while the environment is incomplete (preparation in progress, offline, failure, Python too old, missing
@@ -78,8 +78,8 @@ An existing environment costs only one interpreter probe (once per process and f
 and the model is told. A successful or failed installation is journaled without a task (`python.env`, `outcome`
 `installed` or `failed` with the error), and retried on the next open, never in a loop.
 
-**Turn off**: `kernel.python_env` flag (beta, on by default; `flags set kernel.python_env off`, `TERMORCH_KERNEL_FLAGS`, `--flag`):
-no preparation or use, journaled in `task.created.flags`. `TERMORCH_KERNEL_PYTHON` keeps priority without turning off the flag.
+**Turn off**: `kernel.python_env` flag (beta, on by default; `flags set kernel.python_env off`, `ORCHARNESS_KERNEL_FLAGS`, `--flag`):
+no preparation or use, journaled in `task.created.flags`. `ORCHARNESS_KERNEL_PYTHON` keeps priority without turning off the flag.
 
 ### What the model reads
 
@@ -87,7 +87,7 @@ A sentence in English, based on the interpreter actually used (`KernelPython::no
 (`Task::project_context`, before the rules, after the kernel sentence from DEV-ESC-101, `permission-modes.md`;
 `agent_context` for a sub-agent):
 
-- termorch environment: "The kernel runs Python 3.14.9 with pandas 3.1.1, numpy 2.5.4, matplotlib 3.11.2, pillow 13.0.0
+- orcharness environment: "The kernel runs Python 3.14.9 with pandas 3.1.1, numpy 2.5.4, matplotlib 3.11.2, pillow 13.0.0
   and python-dotenv 1.2.4 installed. In a subprocess, `python` and `python3` are this same interpreter. Every task
   shares these packages and none can change them; with full access, `python -m pip install` adds a package for this task
   only." (the last sentence since DEV-ESC-95, 08/11/2026; previously: "Do not install packages into it: every task
@@ -98,19 +98,19 @@ A sentence in English, based on the interpreter actually used (`KernelPython::no
 - bench container: nothing, its prompt stays as is.
 
 `INSTRUCTIONS` also says that neither `rg` nor `grep` on the command line is guaranteed in the kernel and that search
-must be done from Python, never through `subprocess`, and, when `termorch.grep` is available, to prefer it over `rg`
-(`GREP_NOT_RG`). Since 09/12/2026 `termorch.grep` is on by default (flag `search.grep`, as OpenCode, Codex and Pi ship a
+must be done from Python, never through `subprocess`, and, when `orcharness.grep` is available, to prefer it over `rg`
+(`GREP_NOT_RG`). Since 09/12/2026 `orcharness.grep` is on by default (flag `search.grep`, as OpenCode, Codex and Pi ship a
 ripgrep search that respects `.gitignore`): in a real session a model searched a repository from Python with `os.walk`,
 went down the `target/` folders of its worktrees (89 GB) and swallowed the interrupt in a bare `except:`, so its cell was
 killed at 60 s. No `rg` launcher in the venv `bin`: ripgrep is not a Python package, and a launcher would need to bundle
-another binary per platform, while `termorch.grep` already does this, journaled and bounded. The container bench prompt
+another binary per platform, while `orcharness.grep` already does this, journaled and bounded. The container bench prompt
 (`container_instructions`, `TOOL_DESCRIPTION`) and native mode do not change.
 
 ### An environment that does not change (DEV-ESC-95)
 
 08/11/2026. The environment is shared by every task. Under the sandbox (Plan, Ask, Auto), the kernel cannot write to it;
 in Full access it is no longer sandboxed, and a model `pip install` would have changed the environment for every later
-task without termorch knowing (manifest and fingerprint unchanged).
+task without orcharness knowing (manifest and fingerprint unchanged).
 
 **Decision: both protections together.** Read-only alone leaves the model with a `pip install` that fails with
 `[Errno 13] Permission denied` in `site-packages`, with no way forward; a task venv alone does not prevent a user process
@@ -122,7 +122,7 @@ from writing to the shared environment, and already open tasks would see the cha
   touched (`chmod` would follow `bin/python3` to the machine's Python). Only the installer lifts it: to rebuild, remove
   (`python_env::remove`, `prune`) or refresh the font cache.
 - **Content fingerprint** (`Manifest::contents`): sha256 of relative paths, sizes and modification times of every file
-  (a link is recorded by its target), except `__pycache__`, the manifest and `termorch-fonts/`. One `stat` per file, no
+  (a link is recorded by its target), except `__pycache__`, the manifest and `orcharness-fonts/`. One `stat` per file, no
   reads: 20 to 44 ms in release build on the real environment (about 4,900 files except `__pycache__`), once per task
   open (`kernel_python`), never at kernel startup or restart. CLI debug build: `python-env` goes from 0.05 to 0.09 s.
 - **`find`** returns `Lookup::Ready`, `Absent` or `Altered { dir, reason }` (manifest missing or unreadable, different
@@ -136,7 +136,7 @@ from writing to the shared environment, and already open tasks would see the cha
 - **Task venv in Full access** (`python_env/overlay.rs`, `TaskEnv`, `KernelConfig::python_env`): a kernel outside the
   sandbox launches a task-specific venv instead of the shared environment, in `<données>/scratch/<tâche>/python-env`, made
   on first startup by `python -I -m venv --without-pip` from the same base Python (same `home`, same layout), whose
-  `site-packages` points to the shared environment in `termorch-shared.pth`. It sees the same packages; `python -m pip
+  `site-packages` points to the shared environment in `orcharness-shared.pth`. It sees the same packages; `python -m pip
   install` (pip comes from the shared environment) writes into the task's; pip leaves a shared package as "outside
   environment" when asked to remove or update it (the task version takes precedence). Measured: 51 ms the first time,
   0.08 ms afterwards. Its `bin` is first on the kernel PATH: subprocess `python` is the task's. `kernel.started.executable`
@@ -155,10 +155,10 @@ may take a moment." to output when this takes over 5 s (slow disk).
   with `MPLCONFIGDIR` in the working folder and only the system PATH, as for a sandboxed kernel (neither Homebrew's
   `fc-list` nor `system_profiler`, in `/usr/sbin`); fonts under the user's HOME, which a sandboxed kernel never reads,
   are excluded. The cache and `fonts.json` (folders searched or containing a font, outside the environment, with their
-  modification times) go in the environment's `termorch-fonts/`, read-only. Failure does not fail preparation
+  modification times) go in the environment's `orcharness-fonts/`, read-only. Failure does not fail preparation
   (`fonts: "failed: …"` in `python.env`): kernels then build their own, as before.
 - **At sandboxed kernel startup**: the host only names the cache (`spawn.rs`, `fonts::fresh_cache`, in
-  `TERMORCH_KERNEL_FONT_CACHE`) and points `MPLCONFIGDIR` at `<kernel HOME>/.matplotlib`; the kernel copies it there itself
+  `ORCHARNESS_KERNEL_FONT_CACHE`) and points `MPLCONFIGDIR` at `<kernel HOME>/.matplotlib`; the kernel copies it there itself
   (`_seed_font_cache`, full copy then rename), never over one the task already has. Until 28/11/2026 the host made that
   copy, outside the sandbox, into a folder a cell can replace with a link, under a temporary name it could predict: a
   cell could make the host overwrite any file of the user at the next kernel start. The host now writes nothing there.
@@ -223,10 +223,10 @@ output.
 
 ### What the macOS profile allows besides files
 
-`seatbelt_policy` (`termorch-kernel-sandbox/src/seatbelt.rs`) writes the rule on processes for the kernel
+`seatbelt_policy` (`orcharness-kernel-sandbox/src/seatbelt.rs`) writes the rule on processes for the kernel
 (`Services::None`, and `Services::Network`, which no profile asks for since stdio MCP servers run outside the sandbox,
 08/12/2026), not for engines; the rule on `fcntl` for every profile. Tests run under the real `sandbox-exec`, in
-`termorch-kernel-sandbox/tests/seatbelt.rs`; measured on macOS 26.6.
+`orcharness-kernel-sandbox/tests/seatbelt.rs`; measured on macOS 26.6.
 
 - **Processes** (29/11/2026): before, a cell read the command line of every process of the user (`KERN_PROCARGS2`)
   and listed them all (`KERN_PROC_ALL`, `proc_listpids`). Now `process-info*` (libproc) answers only for a process of
@@ -241,13 +241,13 @@ output.
   Tests: `a_cell_neither_lists_nor_inspects_processes_outside_its_sandbox`, and
   `the_kernel_profile_still_runs_ordinary_programs` for what must keep working (`platform`, `os.cpu_count()`,
   `multiprocessing.cpu_count()`, `/bin/sh`, `git --version` and `git status`, `uname -a`, `sw_vers`, `node -e` and
-  `cargo --version` when installed, numpy and pandas when `TERMORCH_KERNEL_PYTHON` names termorch's environment).
+  `cargo --version` when installed, numpy and pandas when `ORCHARNESS_KERNEL_PYTHON` names orcharness's environment).
 
 - **`multiprocessing`**: the primitives built on POSIX named semaphores (`multiprocessing.Lock`, `Pool`,
   `ProcessPoolExecutor`, joblib) do not work in a confined cell: `Lock()` raises `PermissionError`. They stay closed
   on purpose (decision of 29/11/2026, after review): a named semaphore outlives the kernel that made it and counts
   against a machine-wide quota, so a cell could leave enough behind for unrelated applications to get `ENOSPC`, with no
-  way for termorch to bound or reclaim them; and a shared name, like the shared memory OpenMP registers itself in,
+  way for orcharness to bound or reclaim them; and a shared name, like the shared memory OpenMP registers itself in,
   is a channel between sandboxes of the same user. POSIX shared memory and pseudo-terminals stay closed too. Threads
   and `subprocess` work. Test: `multiprocessing_locks_stay_closed_in_a_cell` (an unconfined control succeeds first).
 - **`fcntl`** (29/11/2026): reproduced here, before the fix, under the kernel profile and the engine profile: a file
@@ -279,15 +279,15 @@ output.
 
 01/12/2026. Before, a task reopened after the harness restarted got a new kernel and the recap said every variable was
 gone. Now the task kernel's variables come back, best effort, with stdlib `pickle` only (no `dill`). Sole owner:
-`state.rs` in `termorch-kernel-python` (`KernelSupervisor::keep_state`, `save_state`, `discard_state`, the load in
-`ensure_started`); the kernel's half is `_snapshot` and `_restore` in `kernel/termorch_kernel_python.py`. Off on
+`state.rs` in `orcharness-kernel-python` (`KernelSupervisor::keep_state`, `save_state`, `discard_state`, the load in
+`ensure_started`); the kernel's half is `_snapshot` and `_restore` in `kernel/orcharness_kernel_python.py`. Off on
 Windows (`keep_state` does nothing): no file opens there without following a link, so the exchange files in the
 kernel's folder could not be read safely. On Linux and macOS it is on, with no flag.
 
 - **When**: at the end of every turn in which a cell ran (`Harness::save_kernel_state`, an idle point), and when the task
   closes. Not after each cell. Journaled as `kernel.snapshot` (names saved, names skipped with a reason, bytes, duration,
   or `error`: `failed`, `secrets`, `timed_out`, `lost`).
-- **What**: each top-level name on its own, except `_`-prefixed ones and `termorch`, `HostError`. A module bound
+- **What**: each top-level name on its own, except `_`-prefixed ones and `orcharness`, `HostError`. A module bound
   to a name (`import pandas as pd`) is kept by its name and imported again. Skipped, with a closed reason: a function or
   class defined in a cell (`defined_in_cell`: pickle saves those by reference only), anything pickle refuses
   (`unpicklable`: open files, sockets, locks, generators, instances of a cell's classes), a value over what is left of
@@ -305,7 +305,7 @@ kernel's folder could not be read safely. On Linux and macOS it is on, with no f
   Not bounded: what pickle itself keeps while it writes (its memo of the objects already written), and any other
   reducer that copies its object whole before pickle writes a byte (a library not listed above, with no class of one
   of them in its object's bases; a tensor nested two levels deep).
-- **Where**: the kernel writes `.termorch-snapshot` in its own scratch directory: a first line, then records
+- **Where**: the kernel writes `.orcharness-snapshot` in its own scratch directory: a first line, then records
   (kind, name, length, blob), no pickle around them; it answers with the file's sha256. The harness opens it without
   following a link nor waiting on a FIFO (`O_NOFOLLOW | O_NONBLOCK`), only if it is a regular file, checks the hash,
   looks for the task's known secret values in it, then writes `<données>/kernel-state/<tâche>/snapshot` (private: 0700
@@ -313,7 +313,7 @@ kernel's folder could not be read safely. On Linux and macOS it is on, with no f
   leaves the old snapshot whole. Nothing is written when the stored header already has that hash and the same names
   left out (its turn then stays the earlier one, whose values these are). That folder is
   outside every sandboxed process's writable roots. The header binds the payload's hash to the task, the interpreter
-  path, its `major.minor`, termorch's environment and the mode (sandboxed, read-only).
+  path, its `major.minor`, orcharness's environment and the mode (sandboxed, read-only).
 - **Time**: a snapshot may take as long as a cell (`exec_timeout`), then it is interrupted, then abandoned after the
   interrupt's grace: the snapshot step never kills the kernel, its variables stay, the old snapshot stays
   (`timed_out`). The kernel goes on with the snapshot until it ends, and the next cell waits behind it: that wait
@@ -327,7 +327,7 @@ kernel's folder could not be read safely. On Linux and macOS it is on, with no f
 - **Load**: only the first kernel of a task's supervisor, so at a reopening, and never a background command's or a
   sub-agent's kernel. The harness never unpickles. A header that does not match is refused (`other_task`,
   `python_changed`, `mode_changed`), a payload whose hash differs is refused (`damaged`) without being given to the
-  kernel; the kernel checks the hash again on the bytes it loads (copied as `.termorch-restore`, read once, then
+  kernel; the kernel checks the hash again on the bytes it loads (copied as `.orcharness-restore`, read once, then
   deleted), and every record's frame before it loads any. Each value loads on its own; a failure is `load_failed`. A
   load that takes longer than a cell or stops the kernel (memory cap) kills that new kernel; a clean one starts, not
   counted as a crash. Every refused snapshot is deleted, so the next opening does not meet it again.
@@ -355,17 +355,17 @@ kernel's folder could not be read safely. On Linux and macOS it is on, with no f
   (also: not tried again),
   `a_restore_that_hangs_gives_a_clean_kernel`, `variables_dropped_on_purpose_never_come_back`,
   `a_snapshot_of_another_task_python_or_mode_is_refused`; `a_rebase_removes_the_saved_kernel_variables`
-  (`rebase/tests.rs`); in `termorch-kernel-python`, `the_kernel_loads_a_snapshot_only_when_its_hash_matches`,
+  (`rebase/tests.rs`); in `orcharness-kernel-python`, `the_kernel_loads_a_snapshot_only_when_its_hash_matches`,
   `the_harness_keeps_only_checked_bytes_without_secrets_and_once`, `a_fifo_in_place_of_the_kernel_s_file_is_refused_at_once`,
   `only_the_task_kernel_keeps_its_variables`, `a_cpu_flag_of_the_last_cell_does_not_end_the_snapshot`; the deletion and
-  reset tests. Its DataFrame case runs only with pandas: `TERMORCH_KERNEL_PYTHON=<termorch's environment>/bin/python`
+  reset tests. Its DataFrame case runs only with pandas: `ORCHARNESS_KERNEL_PYTHON=<orcharness's environment>/bin/python`
   (run on 01/12/2026, pandas 3.1.1).
 
 ### Gaps and not yet done
 
-- An older termorch still open (another `termorch-kerneld` build) can see the environment removed by another lock it uses; conversely,
+- An older orcharness still open (another `orcharness-kerneld` build) can see the environment removed by another lock it uses; conversely,
   its `prune` cannot remove a read-only environment and leaves remnants.
-- "Réglages → Sandbox" (Settings → Sandbox) shows the interpreter through `harness_status`, without saying whether it is termorch's environment or
+- "Réglages → Sandbox" (Settings → Sandbox) shows the interpreter through `harness_status`, without saying whether it is orcharness's environment or
   showing preparation in progress.
 - The CLI (`python-env`, `demo`, `run`) that finds an altered environment starts rebuilding it then exits: the process is
   interrupted, and the next command (`python-env prepare`, host open) starts from scratch.
@@ -373,7 +373,7 @@ kernel's folder could not be read safely. On Linux and macOS it is on, with no f
   fail (failure journaled, tasks remain on machine Python until the next attempt).
 - Variables kept across a restart (above): off on Windows; not run on macOS; measured on Linux (Landlock) only.
 - Not verified on Windows (venv through the `Scripts\python.exe` launcher in AppContainer, task venv, read-only attribute)
-  or Linux (Landlock, `python3-venv`, `lib64`): `termorch-kernel-python` passes clippy for `x86_64-pc-windows-msvc`, the workspace
+  or Linux (Landlock, `python3-venv`, `lib64`): `orcharness-kernel-python` passes clippy for `x86_64-pc-windows-msvc`, the workspace
   passes clippy under Linux (Docker), no tests ran there.
 
 ### Integers of more than 4300 digits
@@ -406,12 +406,12 @@ which then no longer matched the real output. 5 of the 10 listed the injected co
 
 ### Reporting an environment problem (DEV-TOAUTH-49)
 
-Since 09/12/2026 a cell may call `termorch.report(kind, detail)` when the environment, not the task, gets in the
+Since 09/12/2026 a cell may call `orcharness.report(kind, detail)` when the environment, not the task, gets in the
 way: a missing file, a credential that does not work, a tool that fails without an error. The operator then fixes the
 environment instead of guessing from a failed run. The call is the host method `problem.report`, allowed without a
 card in every mode (`READ_ONLY_HOST_METHODS`) and journaled as `host.call` like any other. It records
 `problem.reported` with `{kind, detail}` and returns `None` at once: the cell and the turn go on. Nothing notifies or
-wakes the operator; the thread shows it as a notice, and the bench's `termorch-kernel-bench/1` record lists the run's
+wakes the operator; the thread shows it as a notice, and the bench's `orcharness-kernel-bench/1` record lists the run's
 reports (its workers' included) under `problems`.
 
 - `kind` is one word of letters, digits, `-` or `_`, 32 characters at most (`file`, `credential`, `tool`): a label an

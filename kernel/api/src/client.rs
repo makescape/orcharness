@@ -30,7 +30,7 @@ pub async fn get(socket: &Path, target: &str) -> Result<ApiResponse, ApiError> {
         hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
     tokio::spawn(connection);
     let request = Request::get(target)
-        .header(hyper::header::HOST, "termorch")
+        .header(hyper::header::HOST, "orcharness")
         .body(Full::new(Bytes::new()))
         .map_err(|e| ApiError::Response(e.to_string()))?;
     let response = sender.send_request(request).await?;

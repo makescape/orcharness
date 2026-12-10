@@ -1,6 +1,6 @@
-# @termorch/harness-client
+# @orcharness/harness-client
 
-The TypeScript contract between a client (Codescape, a future mobile app) and the termorch: the
+The TypeScript contract between a client (Codescape, a future mobile app) and the orcharness: the
 request and response envelopes, the method names (`HarnessMethod`, `ConnectionMethod`),
 `PROTOCOL_VERSION` and the plain data types that cross the boundary.
 
@@ -10,12 +10,12 @@ request and response envelopes, the method names (`HarnessMethod`, `ConnectionMe
 ## Regenerate
 
 ```sh
-TERMORCH_KERNEL_WRITE_CONTRACT=1 cargo test -p termorch-rpc typescript
+ORCHARNESS_KERNEL_WRITE_CONTRACT=1 cargo test -p orcharness-rpc typescript
 ```
 
-Without `TERMORCH_KERNEL_WRITE_CONTRACT`, the test `typescript::the_typescript_contract_is_current` fails, naming the first
+Without `ORCHARNESS_KERNEL_WRITE_CONTRACT`, the test `typescript::the_typescript_contract_is_current` fails, naming the first
 different line, whenever the versioned file no longer matches the Rust types.
 
 ## Consumers
 
-Install this directory as `@termorch/harness-client` with Bun. Consumers resolve it through their package manager.
+Install this directory as `@orcharness/harness-client` with Bun. Consumers resolve it through their package manager.

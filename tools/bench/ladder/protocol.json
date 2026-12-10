@@ -1,5 +1,5 @@
 {
-  "format": "termorch-ladder-protocol/1",
+  "format": "orcharness-ladder-protocol/1",
   "version": 1,
   "tiers": [
     { "id": "L1", "cases": ["slug", "wordfreq"], "maxRunUsd": 1 },

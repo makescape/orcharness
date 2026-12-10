@@ -36,7 +36,7 @@ pub enum Skip {
 #[cfg(unix)]
 pub struct Root(OwnedFd);
 #[cfg(windows)]
-pub struct Root(termorch_kernel_platform::beneath::Dir);
+pub struct Root(orcharness_kernel_platform::beneath::Dir);
 
 #[cfg(unix)]
 fn open_at(dir: i32, name: &CString, flags: i32) -> std::io::Result<OwnedFd> {
@@ -61,7 +61,7 @@ fn open_at(dir: i32, name: &CString, flags: i32) -> std::io::Result<OwnedFd> {
 #[cfg(windows)]
 impl Root {
     pub fn open(path: &Path) -> std::io::Result<Self> {
-        termorch_kernel_platform::beneath::Dir::open(path).map(Self)
+        orcharness_kernel_platform::beneath::Dir::open(path).map(Self)
     }
 
     fn open_file(&self, parts: &[&str]) -> Result<std::fs::File, Skip> {
@@ -85,7 +85,7 @@ impl Root {
 
     fn links(file: &std::fs::File) -> Result<u64, Skip> {
         let (links, reparse) =
-            termorch_kernel_platform::beneath::link_state(file).map_err(|_| Skip::Unreadable)?;
+            orcharness_kernel_platform::beneath::link_state(file).map_err(|_| Skip::Unreadable)?;
         if reparse {
             return Err(Skip::NotRegular);
         }

@@ -9,14 +9,14 @@
 //! for every task, in the store the host gave (`HarnessConfig::mcp_credentials`).
 use super::super::{Harness, HarnessError, Task};
 use crate::harness::shown;
+use orcharness_kernel_mcp::{
+    Controls, Login, LoginOptions, LoginState, Registration, ServerSpec, Status, WeakControls,
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use termorch_kernel_mcp::{
-    Controls, Login, LoginOptions, LoginState, Registration, ServerSpec, Status, WeakControls,
-};
 
 /// Logins kept after they ended, for a client that asks how one went.
 const ENDED_LOGINS_KEPT: Duration = Duration::from_secs(10 * 60);
@@ -237,7 +237,9 @@ impl Harness {
         }
     }
 
-    fn credentials(&self) -> Result<&Arc<dyn termorch_kernel_mcp::CredentialStore>, HarnessError> {
+    fn credentials(
+        &self,
+    ) -> Result<&Arc<dyn orcharness_kernel_mcp::CredentialStore>, HarnessError> {
         self.config.mcp_credentials.as_ref().ok_or_else(|| {
             HarnessError::Mcp("no credential vault: OAuth sign-in is not possible here".into())
         })
@@ -330,7 +332,7 @@ impl Harness {
         source: Option<&str>,
     ) -> Result<bool, HarnessError> {
         let spec = self.remote_server(name, task, source, true)?;
-        let removed = termorch_kernel_mcp::logout(&**self.credentials()?, &spec)
+        let removed = orcharness_kernel_mcp::logout(&**self.credentials()?, &spec)
             .map_err(|e| HarnessError::Mcp(shown::text(&e)))?;
         self.journal.append(
             "",

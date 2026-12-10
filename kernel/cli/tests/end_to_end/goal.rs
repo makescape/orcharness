@@ -1,14 +1,14 @@
 //! The goal loop (`docs/agents/goal-loop.md`) driven as the CLI and the host drive it:
 //! `goal_next` after every turn, with a scripted engine whose prompts are kept.
 use crate::support::{cell, harness_with_flags, python, repo, tempdir};
+use orcharness_kernel::engine::{Engine, EngineError, EngineStep, ToolResult};
+use orcharness_kernel::harness::{GoalAction, GoalLimits, GoalSpec, GoalStatus, GoalStep};
+use orcharness_kernel::permissions::PermissionMode;
+use orcharness_kernel::{Harness, Task};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use termorch_kernel::engine::{Engine, EngineError, EngineStep, ToolResult};
-use termorch_kernel::harness::{GoalAction, GoalLimits, GoalSpec, GoalStatus, GoalStep};
-use termorch_kernel::permissions::PermissionMode;
-use termorch_kernel::{Harness, Task};
 
 fn code(text: &str) -> EngineStep {
     EngineStep::UseTool {
@@ -131,7 +131,7 @@ fn a_long_benchmark_objective_reaches_every_goal_turn_in_full() {
     h.close_task(task).unwrap();
 }
 
-// Background commands (`termorch.run`) have no Windows backend yet (docs/agents/kernel-jobs.md).
+// Background commands (`orcharness.run`) have no Windows backend yet (docs/agents/kernel-jobs.md).
 #[cfg(not(windows))]
 #[test]
 fn a_claim_is_accepted_only_once_the_checks_pass() {
@@ -145,11 +145,11 @@ fn a_claim_is_accepted_only_once_the_checks_pass() {
     let (mut engine, prompts) = Turns::new(vec![
         vec![
             code("open('out.txt', 'w').write('ko')"),
-            code("termorch.goal.complete('wrote out.txt')"),
+            code("orcharness.goal.complete('wrote out.txt')"),
         ],
         vec![
             code("open('out.txt', 'w').write('ok')"),
-            code("termorch.goal.complete('fixed out.txt')"),
+            code("orcharness.goal.complete('fixed out.txt')"),
         ],
     ]);
     assert_eq!(drive(&h, &mut t, &mut engine, 2), GoalStatus::Completed);
@@ -175,7 +175,7 @@ fn a_claim_is_accepted_only_once_the_checks_pass() {
     h.close_task(t).unwrap();
 }
 
-// Background commands (`termorch.run`) have no Windows backend yet (docs/agents/kernel-jobs.md).
+// Background commands (`orcharness.run`) have no Windows backend yet (docs/agents/kernel-jobs.md).
 #[cfg(not(windows))]
 #[test]
 fn a_claim_on_an_unchanged_worktree_is_not_checked_again_and_three_block_the_goal() {
@@ -189,7 +189,7 @@ fn a_claim_on_an_unchanged_worktree_is_not_checked_again_and_three_block_the_goa
     let claim = || {
         vec![
             code("print('looking')"),
-            code("termorch.goal.complete('done, I think')"),
+            code("orcharness.goal.complete('done, I think')"),
         ]
     };
     let (mut engine, prompts) = Turns::new(vec![claim(), claim(), claim(), claim()]);
@@ -219,7 +219,7 @@ fn three_turns_without_action_block_the_goal_with_the_last_answer() {
     h.close_task(t).unwrap();
 }
 
-// Background commands (`termorch.run`) have no Windows backend yet (docs/agents/kernel-jobs.md).
+// Background commands (`orcharness.run`) have no Windows backend yet (docs/agents/kernel-jobs.md).
 #[cfg(not(windows))]
 #[test]
 fn a_turn_that_only_started_a_command_waits_for_it() {
@@ -231,10 +231,10 @@ fn a_turn_that_only_started_a_command_waits_for_it() {
     h.set_goal(&t.id, spec("Build", &["test -f built"]))
         .unwrap();
     let (mut engine, prompts) = Turns::new(vec![
-        vec![code("termorch.run('sleep 0.5 && touch built')")],
+        vec![code("orcharness.run('sleep 0.5 && touch built')")],
         vec![
             code("import os; print(os.path.exists('built'))"),
-            code("termorch.goal.complete('built')"),
+            code("orcharness.goal.complete('built')"),
         ],
     ]);
     assert_eq!(drive(&h, &mut t, &mut engine, 2), GoalStatus::Completed);
@@ -245,7 +245,7 @@ fn a_turn_that_only_started_a_command_waits_for_it() {
     // The command's end opens the next turn's prompt, once.
     let prompts = prompts.lock().unwrap();
     assert!(
-        prompts[1].contains("[Termorch background commands finished]"),
+        prompts[1].contains("[Orcharness background commands finished]"),
         "{}",
         prompts[1]
     );
@@ -352,15 +352,15 @@ fn the_model_cannot_claim_before_working_nor_in_plan_mode_and_may_block() {
     let root = repo(directory.path());
     let mut t = h.create_task(&root, "goal-claim", "HEAD").unwrap();
     assert_eq!(
-        cell(&h, &mut t, "termorch.goal.get()")["value"],
+        cell(&h, &mut t, "orcharness.goal.get()")["value"],
         json!(null)
     );
-    assert!(cell(&h, &mut t, "termorch.goal.complete('x')")["error"]
+    assert!(cell(&h, &mut t, "orcharness.goal.complete('x')")["error"]
         .as_str()
         .unwrap()
         .contains("no active goal"));
     h.set_goal(&t.id, spec("Ship it", &[])).unwrap();
-    let early = cell(&h, &mut t, "termorch.goal.complete('done')");
+    let early = cell(&h, &mut t, "orcharness.goal.complete('done')");
     assert!(
         early["error"]
             .as_str()
@@ -368,10 +368,10 @@ fn the_model_cannot_claim_before_working_nor_in_plan_mode_and_may_block() {
             .contains("nothing was done"),
         "{early}"
     );
-    let got = cell(&h, &mut t, "termorch.goal.get()['objective']");
+    let got = cell(&h, &mut t, "orcharness.goal.get()['objective']");
     assert_eq!(got["value"], "'Ship it'");
     h.set_mode(&mut t, PermissionMode::Plan).unwrap();
-    let planned = cell(&h, &mut t, "termorch.goal.complete('done')");
+    let planned = cell(&h, &mut t, "orcharness.goal.complete('done')");
     assert!(
         planned["error"].as_str().unwrap().contains("plan mode"),
         "{planned}"
@@ -379,7 +379,7 @@ fn the_model_cannot_claim_before_working_nor_in_plan_mode_and_may_block() {
     cell(
         &h,
         &mut t,
-        "termorch.goal.block('needs the production password')",
+        "orcharness.goal.block('needs the production password')",
     );
     let goal = h.goal(&t.id).unwrap().unwrap();
     assert_eq!(goal.status, GoalStatus::Blocked);
@@ -404,7 +404,7 @@ fn without_the_flag_there_is_no_goal() {
     let mut t = h.create_task(&root, "goal-off", "HEAD").unwrap();
     assert!(h.set_goal(&t.id, spec("Anything", &[])).is_err());
     assert_eq!(h.goal_next(&mut t).unwrap(), GoalStep::Idle);
-    let missing = cell(&h, &mut t, "termorch.goal");
+    let missing = cell(&h, &mut t, "orcharness.goal");
     assert!(
         missing["error"]
             .as_str()
@@ -445,7 +445,7 @@ fn a_goal_turn_that_cannot_start_pauses_the_goal() {
     .unwrap();
     let (mut engine, prompts) = Turns::new(vec![]);
     let mut attempts = 0;
-    // The CLI's loop (`goal_loop` in `kernel/cli/src/bin/termorch-kernel/runs.rs`).
+    // The CLI's loop (`goal_loop` in `kernel/cli/src/bin/orcharness-kernel/runs.rs`).
     loop {
         match h.goal_next(&mut task).unwrap() {
             GoalStep::Continue(prompt) => {

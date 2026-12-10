@@ -93,9 +93,9 @@ mod tests {
     use crate::harness::{EventSink, HarnessConfig};
     use crate::permissions::{Decision, StaticApprover};
     use crate::secret_values::SecretValues;
+    use orcharness_kernel_store::journal::Event;
+    use orcharness_kernel_store::redact::REDACTED;
     use std::sync::{Arc, Mutex};
-    use termorch_kernel_store::journal::Event;
-    use termorch_kernel_store::redact::REDACTED;
 
     const VALUE: &str = "Zx9-s3cr3t-Value-0123";
 
@@ -128,7 +128,7 @@ mod tests {
     /// an assistant entry settles a preview in the window.
     #[test]
     fn a_usage_event_makes_no_entry_that_settles_a_preview() {
-        use termorch_kernel_store::transcript::{project, Role};
+        use orcharness_kernel_store::transcript::{project, Role};
         for engine in ["claude", "codex", "opencode", "openrouter", "some-agent"] {
             let event = Event {
                 seq: 1,

@@ -1,9 +1,9 @@
-//! DEV-TOAUTH-49: `termorch.report(kind, detail)` keeps an environment problem for
+//! DEV-TOAUTH-49: `orcharness.report(kind, detail)` keeps an environment problem for
 //! the operator as `problem.reported`, masked and bounded, and the turn goes on.
 use crate::secret_values::{harness, plain_forms, repo_with_env, Recording};
 use crate::support::{python, tempdir};
-use termorch_kernel::journal::Event;
-use termorch_kernel::redact::REDACTED;
+use orcharness_kernel::journal::Event;
+use orcharness_kernel::redact::REDACTED;
 
 /// No known token format: only its file says it is a secret.
 const VALUE: &str = "Tr0ub4dor-and-3-horses";
@@ -26,7 +26,7 @@ fn a_reported_problem_is_journaled_masked_and_the_turn_goes_on() {
     let h = harness(dir.path());
     let mut task = h.create_task(&repo, "report-1", "HEAD").unwrap();
     let report = "v = [l.split('=', 1)[1].strip() for l in open('.e' + 'nv')][0]\n\
-                  r = termorch.report('credential', 'the database refused ' + 'x' * 1960 + v)\n\
+                  r = orcharness.report('credential', 'the database refused ' + 'x' * 1960 + v)\n\
                   print('after', r)";
     let (mut engine, read) = Recording::new(&[report, "print('next cell')"]);
     h.run_turn(&mut task, "Vérifie", &mut engine).unwrap();
@@ -47,11 +47,11 @@ fn a_reported_problem_is_journaled_masked_and_the_turn_goes_on() {
     );
     assert!(!detail.contains(&VALUE[..10]), "{detail}");
     // The operator reads it in the thread; nothing is sent elsewhere.
-    let notices: Vec<String> = termorch_kernel_store::transcript::project(&events)
+    let notices: Vec<String> = orcharness_kernel_store::transcript::project(&events)
         .into_iter()
         .flat_map(|entry| entry.content)
         .filter_map(|block| match block {
-            termorch_kernel_store::transcript::Block::Notice { kind, text }
+            orcharness_kernel_store::transcript::Block::Notice { kind, text }
                 if kind == "problem.reported" =>
             {
                 Some(text)
@@ -84,8 +84,8 @@ fn an_oversized_detail_is_cut_and_a_kind_that_is_not_a_word_is_refused() {
     let h = harness(dir.path());
     let mut task = h.create_task(&repo, "report-2", "HEAD").unwrap();
     let cells = [
-        "termorch.report('tool', 'é' * 10_000)",
-        "termorch.report('a missing file', 'x')",
+        "orcharness.report('tool', 'é' * 10_000)",
+        "orcharness.report('a missing file', 'x')",
     ];
     let (mut engine, read) = Recording::new(&cells);
     h.run_turn(&mut task, "Vérifie", &mut engine).unwrap();

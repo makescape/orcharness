@@ -190,7 +190,7 @@ mod tests {
             ]
         );
         assert_eq!(texts(value, Form::Json), ["p@ss/w\\\"rd+12"]);
-        // Nothing to termorch: no form that repeats the value as is.
+        // Nothing to orcharness: no form that repeats the value as is.
         assert!(texts("abcdefgh12", Form::UrlEncoded).is_empty());
         assert!(texts("abcdefgh12", Form::Json).is_empty());
     }

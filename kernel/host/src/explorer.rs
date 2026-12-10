@@ -4,17 +4,17 @@
 //! and a link is shown as one, never followed.
 use crate::files::{is_git_dir, relative_path, task_folder};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use orcharness_kernel_core::harness::{list_beneath, read_beneath, EntryKind};
+use orcharness_kernel_store::journal::Journal;
 use std::io::ErrorKind;
 use std::path::Path;
-use termorch_kernel_core::harness::{list_beneath, read_beneath, EntryKind};
-use termorch_kernel_store::journal::Journal;
 
 /// Entries of a folder at most; beyond, the explorer says the list is cut.
 pub const MAX_ENTRIES: usize = 2000;
 /// A `.gitignore` past this size is not one a person wrote: it is skipped.
 const MAX_IGNORE_BYTES: u64 = 256 * 1024;
 
-pub use termorch_rpc::files::{DirEntry, Kind, TaskDir};
+pub use orcharness_rpc::files::{DirEntry, Kind, TaskDir};
 
 /// The folder asked, relative to the task's folder: `""` is the folder itself,
 /// an absolute path is accepted inside it, and nothing else.

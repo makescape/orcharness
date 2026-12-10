@@ -5,18 +5,18 @@ use crate::engines::EngineChoice;
 use crate::hub::TaskState;
 use crate::session::Session;
 use crate::{activity, api, changes, engines, explorer, files, hub, HarnessHost};
+use orcharness_kernel_core::engine::{Engine, ModelInfo};
+use orcharness_kernel_core::flags::Flag;
+use orcharness_kernel_core::harness::placement as workspace;
+use orcharness_kernel_core::harness::usage_summary;
+use orcharness_kernel_core::harness::{AgentSource, FolderCatalog, RulesFor, SessionMetadata};
+use orcharness_kernel_store::journal::{Event, UsageQuery};
+use orcharness_kernel_store::transcript;
+use orcharness_kernel_store::transcript::Entry;
+use orcharness_rpc::session::{SessionListing, SubscribedTask};
+use orcharness_rpc::usage::{CostSplit, UsageBucket, UsageProvider, UsageSummary};
 use std::collections::BTreeMap;
 use std::path::Path;
-use termorch_kernel_core::engine::{Engine, ModelInfo};
-use termorch_kernel_core::flags::Flag;
-use termorch_kernel_core::harness::placement as workspace;
-use termorch_kernel_core::harness::usage_summary;
-use termorch_kernel_core::harness::{AgentSource, FolderCatalog, RulesFor, SessionMetadata};
-use termorch_kernel_store::journal::{Event, UsageQuery};
-use termorch_kernel_store::transcript;
-use termorch_kernel_store::transcript::Entry;
-use termorch_rpc::session::{SessionListing, SubscribedTask};
-use termorch_rpc::usage::{CostSplit, UsageBucket, UsageProvider, UsageSummary};
 
 /// Kinds of event one read of [`HarnessHost::journal_of_kinds`] takes.
 const MAX_KINDS: usize = 16;
@@ -79,7 +79,7 @@ fn now_ms() -> i64 {
 impl HarnessHost {
     pub fn status(&self) -> api::StatusView {
         let ready = self.ready_ref().and_then(|ready| {
-            termorch_kernel_sandbox::require()
+            orcharness_kernel_sandbox::require()
                 .map(|_| ready)
                 .map_err(|e| e.to_string())
         });
@@ -90,13 +90,13 @@ impl HarnessHost {
                     runtime_protocol: 1,
                     review_protocol: REVIEW_PROTOCOL,
                     question_protocol: 1,
-                    approvals: termorch_rpc::session::ApprovalCapabilities {
+                    approvals: orcharness_rpc::session::ApprovalCapabilities {
                         card_payload_protocol: 1,
                         card_write_diff_protocol: 1,
                         denial_note_protocol: 1,
                         project_rule_protocol: 1,
                     },
-                    steering: termorch_rpc::session::SteeringCapabilities {
+                    steering: orcharness_rpc::session::SteeringCapabilities {
                         steer_protocol: 1,
                         steering_engines: if ready.flags.on(Flag::ClaudeSdk) {
                             vec!["codex", "claude"]
@@ -104,10 +104,10 @@ impl HarnessHost {
                             vec!["codex"]
                         },
                     },
-                    shell: termorch_rpc::session::ShellCapabilities {
+                    shell: orcharness_rpc::session::ShellCapabilities {
                         user_shell_protocol: 1,
                     },
-                    agents: termorch_rpc::session::AgentCapabilities {
+                    agents: orcharness_rpc::session::AgentCapabilities {
                         codex_checklist_protocol: 1,
                         agent_interrupt_protocol: 1,
                     },
@@ -122,38 +122,38 @@ impl HarnessHost {
                     goal_protocol: ready.harness.goal_enabled().then_some(1),
                     prepare_protocol: Some(1),
                     engine_switch_protocol: Some(1),
-                    rpc_protocol: termorch_rpc::PROTOCOL_VERSION,
+                    rpc_protocol: orcharness_rpc::PROTOCOL_VERSION,
                     available: true,
                     reason: None,
                     sandbox: status.sandbox,
-                    sandbox_reason: termorch_kernel_sandbox::host_reason()
-                        .or_else(termorch_kernel_sandbox::partial_reason),
+                    sandbox_reason: orcharness_kernel_sandbox::host_reason()
+                        .or_else(orcharness_kernel_sandbox::partial_reason),
                     python: status.python,
                     // Absolute (`HarnessHost::open`), for another shell to follow.
                     data_dir: Some(status.data_dir),
-                    engine_sandbox: termorch_kernel_core::engine::engine_sandboxed(&ready.flags),
+                    engine_sandbox: orcharness_kernel_core::engine::engine_sandboxed(&ready.flags),
                     engine_sandbox_source: Some(ready.flags.source(Flag::EngineSandbox)),
-                    version: termorch_kernel_core::VERSION,
+                    version: orcharness_kernel_core::VERSION,
                 }
             }
             Err(reason) => api::StatusView {
                 runtime_protocol: 1,
                 review_protocol: REVIEW_PROTOCOL,
                 question_protocol: 1,
-                approvals: termorch_rpc::session::ApprovalCapabilities {
+                approvals: orcharness_rpc::session::ApprovalCapabilities {
                     card_payload_protocol: 1,
                     card_write_diff_protocol: 1,
                     denial_note_protocol: 1,
                     project_rule_protocol: 1,
                 },
-                steering: termorch_rpc::session::SteeringCapabilities {
+                steering: orcharness_rpc::session::SteeringCapabilities {
                     steer_protocol: 1,
                     steering_engines: vec![],
                 },
-                shell: termorch_rpc::session::ShellCapabilities {
+                shell: orcharness_rpc::session::ShellCapabilities {
                     user_shell_protocol: 1,
                 },
-                agents: termorch_rpc::session::AgentCapabilities {
+                agents: orcharness_rpc::session::AgentCapabilities {
                     codex_checklist_protocol: 1,
                     agent_interrupt_protocol: 1,
                 },
@@ -166,7 +166,7 @@ impl HarnessHost {
                 goal_protocol: None,
                 prepare_protocol: None,
                 engine_switch_protocol: None,
-                rpc_protocol: termorch_rpc::PROTOCOL_VERSION,
+                rpc_protocol: orcharness_rpc::PROTOCOL_VERSION,
                 available: false,
                 reason: Some(reason),
                 sandbox: None,
@@ -175,7 +175,7 @@ impl HarnessHost {
                 data_dir: None,
                 engine_sandbox: false,
                 engine_sandbox_source: None,
-                version: termorch_kernel_core::VERSION,
+                version: orcharness_kernel_core::VERSION,
             },
         }
     }
@@ -228,7 +228,7 @@ impl HarnessHost {
         let home = engine.map_or("", EngineChoice::id);
         // As a session: a sub-agent's kernel is read-only, which a host left without
         // sandbox cannot enforce, so no `delegate` there, and no agent.
-        let delegates = termorch_kernel_sandbox::host_reason().is_none();
+        let delegates = orcharness_kernel_sandbox::host_reason().is_none();
         let agents = delegates.then_some(&source as &dyn AgentSource);
         ready
             .harness
@@ -440,7 +440,7 @@ impl HarnessHost {
             since_ms,
             until_ms,
             read_at_ms: now_ms(),
-            prices_as_of: termorch_kernel_core::harness::PRICES_AS_OF.to_owned(),
+            prices_as_of: orcharness_kernel_core::harness::PRICES_AS_OF.to_owned(),
             buckets: summary.buckets.into_iter().map(bucket).collect(),
             providers: summary
                 .providers
@@ -472,12 +472,12 @@ impl HarnessHost {
         before_seq: Option<i64>,
         task_id: Option<&str>,
         kind: Option<&str>,
-    ) -> Result<Vec<termorch_kernel_store::journal::Event>, String> {
+    ) -> Result<Vec<orcharness_kernel_store::journal::Event>, String> {
         let ready = self.ready_ref()?;
         let journal = ready.harness.journal();
         // A task prepared ahead of its first message is not a session yet: only a read
         // that names it sees it (`prepare`). Rare and few: the page is not filled again.
-        let listed = |mut events: Vec<termorch_kernel_store::journal::Event>| {
+        let listed = |mut events: Vec<orcharness_kernel_store::journal::Event>| {
             if ready.prepared.any() {
                 events.retain(|e| !ready.prepared.hides(&e.task_id));
             }
@@ -528,7 +528,7 @@ impl HarnessHost {
         task_id: &str,
         kinds: &[String],
         limit: u32,
-    ) -> Result<Vec<termorch_kernel_store::journal::Event>, String> {
+    ) -> Result<Vec<orcharness_kernel_store::journal::Event>, String> {
         if kinds.is_empty() || kinds.len() > MAX_KINDS {
             return Err(format!("1 to {MAX_KINDS} event types"));
         }

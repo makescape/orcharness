@@ -2,16 +2,16 @@
 //! (`CodexInstallation.ts` of pingdotgg/t3code). The only owner of that choice: sessions,
 //! catalogs, accounts and « Réglages » all ask [`choose`].
 //!
-//! - an engine termorch installs (Codex, an ACP agent with a release): the machine's program,
+//! - an engine orcharness installs (Codex, an ACP agent with a release): the machine's program,
 //!   along the PATH of the login shell, if the compatibility manifest (`compat/`) says its
 //!   version is `supported`, or if it is newer than the validated one and the manifest
 //!   neither refuses nor excludes it (`unknown`, `graceful`: the user keeps the latest
-//!   version, run without guarantee, decision of 11/11/2026); else termorch's copy of the
+//!   version, run without guarantee, decision of 11/11/2026); else orcharness's copy of the
 //!   validated version, in `runtime/<engine>/` of the data directory, if it is there;
 //!   else none, to install;
-//! - an engine termorch does not install (Claude Code): the machine's, whatever its version,
+//! - an engine orcharness does not install (Claude Code): the machine's, whatever its version,
 //!   the manifest only advising, as T3 Code does;
-//! - the variable that names a program (`TERMORCH_KERNEL_CODEX`, `TERMORCH_KERNEL_OPENCODE`, `TERMORCH_KERNEL_CLAUDE`)
+//! - the variable that names a program (`ORCHARNESS_KERNEL_CODEX`, `ORCHARNESS_KERNEL_OPENCODE`, `ORCHARNESS_KERNEL_CLAUDE`)
 //!   comes first, as in the CLI and the contract tests.
 //!
 //! The engine then accepts the version chosen alone (`accepted_versions` of its config): a
@@ -26,9 +26,9 @@ pub use runtime::{prune, remove, root};
 pub use view::{EngineMaintenance, ManagedView, ManifestView, ProgramView};
 
 use crate::compat::{self, Compatibility, Manifest, Status};
+use orcharness_kernel_core::engine_program::{self, Word};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use termorch_kernel_core::engine_program::{self, Word};
 
 /// Where the machine's program of an engine is looked for, after its variable.
 pub enum Machine {
@@ -38,14 +38,14 @@ pub enum Machine {
     OnPath(&'static str),
 }
 
-/// termorch's copy of an engine's validated version, if termorch installs one.
+/// orcharness's copy of an engine's validated version, if orcharness installs one.
 pub enum Managed {
-    /// termorch installs nothing: the machine's program runs whatever its version.
+    /// orcharness installs nothing: the machine's program runs whatever its version.
     None,
     /// Where the copy's program is, or would be, on this machine.
     At(fn(&Path) -> Option<PathBuf>),
     /// An ACP agent's release (`setup` of its entry).
-    Release(fn() -> Option<termorch_kernel_engine_acp::setup::Release>),
+    Release(fn() -> Option<orcharness_kernel_engine_acp::setup::Release>),
 }
 
 /// How an engine of the registry finds its program.
@@ -54,7 +54,7 @@ pub struct ProgramSpec {
     pub env: &'static str,
     pub machine: Machine,
     pub managed: Managed,
-    /// The version its contract test validated: the one of termorch's copy.
+    /// The version its contract test validated: the one of orcharness's copy.
     pub validated: &'static str,
     /// The model-free test suite this driver uses to validate an exact local version.
     pub contract: Option<&'static crate::compat::contracts::Contract>,
@@ -73,8 +73,8 @@ impl ProgramSpec {
         match self.machine {
             Machine::Find(find) => find(),
             Machine::OnPath(name) => {
-                let path = termorch_kernel_platform::shell_path::login_path();
-                termorch_kernel_platform::shell_path::find_all(name, &path)
+                let path = orcharness_kernel_platform::shell_path::login_path();
+                orcharness_kernel_platform::shell_path::find_all(name, &path)
                     .into_iter()
                     .take(1)
                     .collect()
@@ -83,7 +83,7 @@ impl ProgramSpec {
     }
 }
 
-pub use termorch_rpc::programs::Source;
+pub use orcharness_rpc::programs::Source;
 
 /// A program seen on the machine, and how its version stands.
 #[derive(Debug, Clone, PartialEq)]
@@ -104,7 +104,7 @@ pub struct Choice {
     pub chosen: Option<Program>,
     /// The first program of the machine, chosen or not.
     pub machine: Option<Program>,
-    /// termorch's copy on this machine, where it is or would be; `None`: termorch installs none.
+    /// orcharness's copy on this machine, where it is or would be; `None`: orcharness installs none.
     pub managed: Option<PathBuf>,
     pub validated: &'static str,
     /// The engine checks no version (Claude Code): the manifest only advises.
@@ -128,14 +128,14 @@ impl Choice {
                 version: Some(version),
                 ..
             }) => format!(
-                " ({} {version} found, not checked with termorch)",
+                " ({} {version} found, not checked with orcharness)",
                 self.name
             ),
             _ => String::new(),
         };
         Err(format!(
-            "{} is not installed on this machine in a version termorch runs{found}: \
-             install version {} from termorch (Plan and usage)",
+            "{} is not installed on this machine in a version orcharness runs{found}: \
+             install version {} from orcharness (Plan and usage)",
             self.name, self.validated
         ))
     }
@@ -158,7 +158,7 @@ impl Choice {
     }
 }
 
-/// A private folder of termorch's where programs read their version.
+/// A private folder of orcharness's where programs read their version.
 fn scratch(data_dir: &Path) -> PathBuf {
     data_dir.join("programs")
 }
@@ -224,7 +224,7 @@ fn choose_with(
     read: impl Fn(&Path) -> Result<Option<String>, String>,
 ) -> Choice {
     let seen = |path: PathBuf| -> Option<Program> {
-        // A program that does not answer is not one termorch runs.
+        // A program that does not answer is not one orcharness runs.
         let version = read(&path).ok()?;
         let compatibility = manifest.resolve(weigh.engine, weigh.name, version.as_deref());
         let newer = newer_unrefused(version.as_deref(), compatibility.status, weigh.validated);
@@ -277,7 +277,7 @@ fn choose_with(
         // Checked by its sha256 at its installation: the validated version.
         let version = weigh.validated.to_owned();
         return Choice {
-            source: Source::Termorch,
+            source: Source::Orcharness,
             chosen: Some(Program {
                 path: copy,
                 compatibility: manifest.resolve(weigh.engine, weigh.name, Some(&version)),
@@ -289,8 +289,8 @@ fn choose_with(
     choice
 }
 
-/// A version termorch runs: the manifest supports it, or it is newer than the validated
-/// one and the manifest neither refuses nor excludes it (`termorch_kernel_core::engine_program`,
+/// A version orcharness runs: the manifest supports it, or it is newer than the validated
+/// one and the manifest neither refuses nor excludes it (`orcharness_kernel_core::engine_program`,
 /// the rule the CLI's Codex follows too).
 fn runs(program: &Program, validated: &str) -> bool {
     engine_program::runs(
@@ -302,7 +302,7 @@ fn runs(program: &Program, validated: &str) -> bool {
 
 /// Newer than `validated`, and only unchecked (`unknown`) or partly supported
 /// (`graceful`): never a version the manifest says broken or out of range, never an
-/// older one (termorch's copy of the validated version is then taken).
+/// older one (orcharness's copy of the validated version is then taken).
 fn newer_unrefused(version: Option<&str>, status: Status, validated: &str) -> bool {
     engine_program::runs_unchecked(version, validated, word(status))
 }
@@ -317,7 +317,7 @@ fn advise(mut compatibility: Compatibility, any_version: bool) -> Compatibility 
     if any_version && compatibility.status != Status::Supported {
         compatibility.message = compatibility
             .message
-            .map(|message| format!("{message} termorch runs it anyway, without guarantee."));
+            .map(|message| format!("{message} orcharness runs it anyway, without guarantee."));
     }
     compatibility
 }
@@ -330,9 +330,9 @@ mod tests {
     fn manifest() -> Manifest {
         Manifest::parse(
             json!({ "version": 2, "compatibility": [
-                { "engine": "codex", "termorchRange": ">=0.1.0", "recommendedVersion": "0.164.0",
+                { "engine": "codex", "orcharnessRange": ">=0.1.0", "recommendedVersion": "0.164.0",
                   "ranges": [{ "range": ">=0.164.0 <0.170.0", "status": "supported" }, { "range": "<0.150.0", "status": "broken" }, { "range": ">=0.180.0", "status": "broken" }] },
-                { "engine": "claude", "termorchRange": ">=0.1.0", "ranges": [{ "range": "=2.1.319", "status": "supported" }] },
+                { "engine": "claude", "orcharnessRange": ">=0.1.0", "ranges": [{ "range": "=2.1.319", "status": "supported" }] },
             ]})
             .to_string()
             .as_bytes(),
@@ -408,7 +408,7 @@ mod tests {
         let (program, accepted) = choice.require().unwrap();
         assert_eq!((program, accepted), (machine, vec!["0.164.0".to_owned()]));
         assert_eq!(choice.journal()["status"], "supported");
-        // A newer version runs, unchecked, before termorch's copy.
+        // A newer version runs, unchecked, before orcharness's copy.
         let newer = fake(dir.path(), "codex-neuf", "echo 'codex-cli 0.166.0'");
         let choice = choose_with(
             weigh("codex", vec![newer.clone()], Some(copy.clone())),
@@ -429,13 +429,13 @@ mod tests {
             &manifest(),
             read,
         );
-        assert_eq!(choice.source, Source::Termorch);
+        assert_eq!(choice.source, Source::Orcharness);
         assert_eq!(choice.require().unwrap(), (copy, vec!["0.164.0".into()]));
         assert_eq!(choice.machine.unwrap().compatibility.status, Status::Broken);
     }
 
     #[test]
-    fn an_older_version_gives_way_to_termorch_kernel_s_copy_or_to_an_installation() {
+    fn an_older_version_gives_way_to_orcharness_kernel_s_copy_or_to_an_installation() {
         let dir = tempfile::tempdir().unwrap();
         let machine = fake(dir.path(), "codex", "echo 'codex-cli 0.160.0'");
         let copy = fake(dir.path(), "copie", "exit 9");
@@ -444,7 +444,7 @@ mod tests {
             &manifest(),
             read,
         );
-        assert_eq!(choice.source, Source::Termorch);
+        assert_eq!(choice.source, Source::Orcharness);
         // The copy is the validated version, checked at its installation: never run to tell.
         assert_eq!(
             choice.require().unwrap(),

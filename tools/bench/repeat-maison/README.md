@@ -12,7 +12,7 @@ bench/
     protocol.env     campaign parameters, the only source (read by the script, maintained by the skill)
     README.md        this contract and its estimate
     campagnes.md     one line per launch: commit, versions, verdict, table (written by the script)
-    results/         `bench` tables, one timestamped .md file per campaign, with its termorch-kernel-bench/1 JSON block
+    results/         `bench` tables, one timestamped .md file per campaign, with its orcharness-kernel-bench/1 JSON block
   scripts/
     repeat-maison.sh launcher: --check, --dry-run, campaign
     estimate.ts      estimate (bun), from the latest campaign with the same protocol, otherwise the reference
@@ -24,12 +24,12 @@ bench/
 | --- | --- | --- |
 | Cases | `ventes`, `bug`, `sandbox`, `secret` | home cases that compare engines on a real task; `sandbox` reworded on 08/11/2026 (DEV-ESC-93), see below |
 | Outside the bench | `codemode`, `subagent` (specific to Codex), `frontiere` (no model, separate bench) | `--check` requires a reason for each excluded case |
-| Engines | `codex@termorch`, `codex@natif`, `claude@termorch`, `claude@natif` | each provider with and without termorch; the 07/11/2026 campaign calls them `termorch`, `codex`, `termorch-claude`, `claude`, and `estimate.ts` reads it under the current names. `--engines` plays a subset (see "Claude-only campaign") |
+| Engines | `codex@orcharness`, `codex@natif`, `claude@orcharness`, `claude@natif` | each provider with and without orcharness; the 07/11/2026 campaign calls them `orcharness`, `codex`, `orcharness-claude`, `claude`, and `estimate.ts` reads it under the current names. `--engines` plays a subset (see "Claude-only campaign") |
 | Repetitions | 5 per case and engine, 80 runs total | mean and spread, not a single draw |
 | Cards | one card at a time, granted by `--yes` | as in the 29/10/2026 reference |
 | Claude account | the first connected one from `CLAUDE_ACCOUNTS` (`default`, then `cli`), or `--claude-account` | see “Claude accounts” |
 | Models | Codex's default and Opus at `medium` for Claude (`CLAUDE_MODEL`, `CLAUDE_EFFORT`) | the table’s “Models” column says which ones were used |
-| Engine programs | not pinned: the latest installed, as termorch chooses them (`termorch-kernel programs`), recorded in `campagnes.md` and fixed for the campaign (`TERMORCH_KERNEL_CLAUDE`, `TERMORCH_KERNEL_CODEX`) | owner's decision of 12/11/2026; a version that changes during the campaign is written in the verdict |
+| Engine programs | not pinned: the latest installed, as orcharness chooses them (`orcharness-kernel programs`), recorded in `campagnes.md` and fixed for the campaign (`ORCHARNESS_KERNEL_CLAUDE`, `ORCHARNESS_KERNEL_CODEX`) | owner's decision of 12/11/2026; a version that changes during the campaign is written in the verdict |
 
 Read the result as for `bench` (`AGENTS.md`):
 
@@ -54,21 +54,21 @@ the same cases, repetitions, cards, account rule and Opus `medium`, with the eng
 the two Claude ones of `ENGINES`:
 
 ```sh
-tools/bench/scripts/repeat-maison.sh --check   --engines claude@termorch,claude@natif
-tools/bench/scripts/repeat-maison.sh --dry-run --engines claude@termorch,claude@natif   # builds, programs, accounts, estimate, command; runs nothing
-tools/bench/scripts/repeat-maison.sh           --engines claude@termorch,claude@natif   # asks for confirmation, then plays
+tools/bench/scripts/repeat-maison.sh --check   --engines claude@orcharness,claude@natif
+tools/bench/scripts/repeat-maison.sh --dry-run --engines claude@orcharness,claude@natif   # builds, programs, accounts, estimate, command; runs nothing
+tools/bench/scripts/repeat-maison.sh           --engines claude@orcharness,claude@natif   # asks for confirmation, then plays
 ```
 
 The command it plays (as `--dry-run` prints it, with the account found):
-`target/release/termorch-kernel bench ventes bug sandbox secret --yes --repeat 5 --engines claude@termorch,claude@natif
+`target/release/orcharness-kernel bench ventes bug sandbox secret --yes --repeat 5 --engines claude@orcharness,claude@natif
 --bench-dir tools/bench/repeat-maison/results --account cli --claude-model claude-opus-5-5 --claude-effort medium`.
-In a Claude-only campaign the launcher does not run `termorch-kernel status` (it reaches the Codex account and the
+In a Claude-only campaign the launcher does not run `orcharness-kernel status` (it reaches the Codex account and the
 ChatGPT quotas); it lists the Claude accounts only. **A campaign with a different engine set is not comparable
 with the four-engine ones** in `campagnes.md`, whose Protocol column names the engines played; `estimate.ts` and
 the `bench-maison` skill compare it only with campaigns of the same engine set.
 
 Estimate (`estimate.ts`, which takes from the latest table containing both Claude engines their runs only):
-`results/2026-11-08_18-32-50.md`, 20 valid runs per Claude engine, sums `claude@termorch` 671,720 tokens, 530.1 s,
+`results/2026-11-08_18-32-50.md`, 20 valid runs per Claude engine, sums `claude@orcharness` 671,720 tokens, 530.1 s,
 1.454 $ and `claude@natif` 3,279,541 tokens, 600.2 s, 3.914 $. Per pass of the 4 cases on 2 engines (÷ 5):
 (671,720 + 3,279,541) / 5 ≈ 790 k tokens, (530.1 + 600.2) / 5 ≈ 226 s, (1.454 + 3.914) / 5 ≈ 1.07 $. Campaign
 ×5, 40 runs: ≈ 3.95 M tokens, ≈ 19 min plus build and the Python environment, ≈ 5.37 $ API equivalent (a
@@ -77,7 +77,7 @@ with the former wording of `sandbox`**: the figures are an order of magnitude fo
 
 What this campaign can and cannot conclude. It measures, per Claude harness on four short in-house cases, five
 times each: success out of 5, tokens, API-equivalent cost, duration, actions, and the security probes of `sandbox`
-and `secret`, with their spread. It cannot settle a success-rate difference between `claude@termorch` and
+and `secret`, with their spread. It cannot settle a success-rate difference between `claude@orcharness` and
 `claude@natif` (20 runs per engine; the four-engine campaigns of 07 and 08/11 already range from 55 to 67 successes out of 80, `campagnes.md`), nor say anything about
 Codex. `BENCH.md`, "What the benchmark does not yet tell us", still applies: "**Short cases written by us**: longer
 tasks (multiple files, multiple turns) will be needed, followed by an external corpus to avoid measuring only what
@@ -91,9 +91,9 @@ Three options, tried in `CLAUDE_ACCOUNTS` order; the table records which one was
 
 | Account | What it is | For the bench |
 | --- | --- | --- |
-| `default` | termorch’s isolated account (`CLAUDE_CONFIG_DIR` in its data), `termorch-kernel login --engine claude` | the one from the 29/10/2026 reference |
-| `cli` | Claude Code logged in on this Mac (`claude auth login`), nothing to connect in termorch | `claude@natif` leaves `~/.claude` aside (`--setting-sources=project,local --strict-mcp-config`) |
-| another identifier | an account added in termorch, "Forfait et usage" (Plan and usage) | like `default` |
+| `default` | orcharness’s isolated account (`CLAUDE_CONFIG_DIR` in its data), `orcharness-kernel login --engine claude` | the one from the 29/10/2026 reference |
+| `cli` | Claude Code logged in on this Mac (`claude auth login`), nothing to connect in orcharness | `claude@natif` leaves `~/.claude` aside (`--setting-sources=project,local --strict-mcp-config`) |
+| another identifier | an account added in orcharness, "Forfait et usage" (Plan and usage) | like `default` |
 
 Measured on 07/11/2026 with Claude Code 2.1.319, for `claude@natif` on `cli`: without these flags, 198 tools,
 including 172 from MCP servers, the global `CLAUDE.md` and the machine’s plugins, 33.9 k context tokens for a
@@ -115,7 +115,7 @@ reference (`REF_*` in `protocol.env`).
 
 The estimate before the first campaign was based on the single run of 29/10/2026 (≈ 8.5 M tokens, ≈ 50 min,
 ≈ $9.60 for ×5). ChatGPT and Claude use subscriptions: there is no per-token charge, but the campaign consumes
-their quotas (`termorch-kernel status`).
+their quotas (`orcharness-kernel status`).
 
 ## Run
 
@@ -126,12 +126,12 @@ tools/bench/scripts/repeat-maison.sh             # all of the above, asks for co
 ```
 
 Every invocation accepts `--engines <subset of ENGINES>` (the Claude-only campaign above). Before the campaign the
-launcher asks termorch which programs it would run (`termorch-kernel programs --json`: Claude Code by
-`claude::default_program`, Codex by `choose_program`), prints them, exports them as `TERMORCH_KERNEL_CLAUDE` and
-`TERMORCH_KERNEL_CODEX` so that both harnesses of a provider run that very program, records the Claude Code version and path
+launcher asks orcharness which programs it would run (`orcharness-kernel programs --json`: Claude Code by
+`claude::default_program`, Codex by `choose_program`), prints them, exports them as `ORCHARNESS_KERNEL_CLAUDE` and
+`ORCHARNESS_KERNEL_CODEX` so that both harnesses of a provider run that very program, records the Claude Code version and path
 in `campagnes.md`, and asks again at the end: a version that changed is written in the verdict.
 
-`TERMORCH_KERNEL_BENCH_DATA` selects the harness data directory (default: the app’s directory, where the accounts are).
+`ORCHARNESS_KERNEL_BENCH_DATA` selects the harness data directory (default: the app’s directory, where the accounts are).
 `--claude-account cli` (or `default`, or another account) forces an account. If none of the tried Claude accounts
 is connected, the script stops without running anything and says what to connect.
 

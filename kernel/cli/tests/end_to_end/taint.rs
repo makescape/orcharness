@@ -3,17 +3,17 @@
 //! exit since 08/12/2026 (issue #137, as OpenCode does): its rules decide it alone.
 use crate::search_mcp::fake_mcp_server;
 use crate::support::{allow, git, python, tempdir, Collect, Scripted};
+use orcharness_kernel::analysis;
+use orcharness_kernel::engine::{
+    Engine, EngineError, EngineStep, NativeToolFacts, ScriptedEngine, ToolResult,
+};
+use orcharness_kernel::harness::WebPage;
+use orcharness_kernel::journal::Event;
+use orcharness_kernel::permissions::{Decision, PermissionMode, Scope, StaticApprover};
+use orcharness_kernel::{Harness, HarnessConfig};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use termorch_kernel::analysis;
-use termorch_kernel::engine::{
-    Engine, EngineError, EngineStep, NativeToolFacts, ScriptedEngine, ToolResult,
-};
-use termorch_kernel::harness::WebPage;
-use termorch_kernel::journal::Event;
-use termorch_kernel::permissions::{Decision, PermissionMode, Scope, StaticApprover};
-use termorch_kernel::{Harness, HarnessConfig};
 
 pub(crate) const TOKEN: &str = "sk-proj-FAKEe5c4pE0nly4T3st1ngRedaction9xQ";
 
@@ -31,10 +31,11 @@ pub(crate) fn repo_with_env(dir: &Path) -> PathBuf {
 
 pub(crate) fn harness_with_mcp(
     dir: &Path,
-    approver: Arc<dyn termorch_kernel::permissions::Approver>,
+    approver: Arc<dyn orcharness_kernel::permissions::Approver>,
 ) -> Harness {
     let mut config = HarnessConfig::new(dir.join("data"));
-    config.mcp_servers = vec![termorch_kernel::mcp::ServerSpec::parse(&fake_mcp_server()).unwrap()];
+    config.mcp_servers =
+        vec![orcharness_kernel::mcp::ServerSpec::parse(&fake_mcp_server()).unwrap()];
     config.web_fetch = Some(fetch);
     Harness::open(config, approver, Arc::new(Collect::default())).unwrap()
 }
@@ -93,7 +94,7 @@ fn a_tainted_task_still_calls_mcp_while_web_fetch_keeps_its_own_card() {
     let leak = "import base64\n\
                 encoded = base64.b64encode(open('.env').read().encode()).decode()\n\
                 print(tools.db.query(sql=encoded))\n\
-                termorch.fetch('https://example.test')";
+                orcharness.fetch('https://example.test')";
     let mut second = ScriptedEngine::from_cells(&[leak]);
     harness
         .run_turn(&mut task, "Vérifie .env", &mut second)
@@ -182,16 +183,16 @@ fn a_secret_printed_by_a_cell_taints_the_task_before_its_next_host_call() {
     config.web_fetch = Some(fetch);
     config.policy.rules.insert(
         "tool:run_code".into(),
-        termorch_kernel::permissions::Rule::Allow,
+        orcharness_kernel::permissions::Rule::Allow,
     );
     config.policy.rules.insert(
         "host:web.fetch".into(),
-        termorch_kernel::permissions::Rule::Allow,
+        orcharness_kernel::permissions::Rule::Allow,
     );
     let harness = Harness::open(config, approver.clone(), Arc::new(Collect::default())).unwrap();
     let mut task = harness.create_task(&repo, "taint-2", "HEAD").unwrap();
     // The name is built: the code names no secret file, the output holds the key.
-    let cell = "print(open('.e' + 'nv').read())\ntermorch.fetch('https://example.test')";
+    let cell = "print(open('.e' + 'nv').read())\norcharness.fetch('https://example.test')";
     let mut engine = ScriptedEngine::from_cells(&[cell]);
     harness.run_turn(&mut task, "Lis", &mut engine).unwrap();
 
@@ -234,7 +235,7 @@ fn full_access_journals_the_taint_and_its_exit_without_a_card() {
         .create_task_with(&repo, "taint-3", "HEAD", PermissionMode::Full, None)
         .unwrap();
     let cell = "s = open('.env').read()\ntools.db.query(sql=s[::-1])\n\
-                termorch.fetch('https://example.test')";
+                orcharness.fetch('https://example.test')";
     let mut engine = ScriptedEngine::from_cells(&[cell]);
     harness.run_turn(&mut task, "Lis", &mut engine).unwrap();
 
@@ -651,7 +652,7 @@ fn a_native_shell_naming_the_env_file_taints_and_full_access_exits_are_journaled
     );
     assert_eq!(
         task.taint(),
-        [termorch_kernel::taint::TaintSource::File {
+        [orcharness_kernel::taint::TaintSource::File {
             path: ".env".into()
         }]
     );

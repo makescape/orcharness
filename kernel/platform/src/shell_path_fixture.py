@@ -3,8 +3,8 @@ import os
 import signal
 import sys
 
-folder, termorch = sys.argv[1:]
-if termorch == "yes":
+folder, orcharness = sys.argv[1:]
+if orcharness == "yes":
     os.setsid()
 with open(folder + "/holder.tmp", "w") as state:
     state.write(f"{os.getpid()} {os.getpgrp()} {os.getsid(0)}\n")

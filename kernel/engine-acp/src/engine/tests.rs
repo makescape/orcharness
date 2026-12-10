@@ -20,8 +20,8 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<AcpEngine> {
 
 /// [`scripted`], with more settings of the fake agent (`FAKE_…`).
 fn scripted_with(dir: &std::path::Path, mode: &str, env: &[(&str, &str)]) -> Option<AcpEngine> {
-    let Some(python) = termorch_kernel_python::find_python() else {
-        termorch_kernel_sandbox::testing::skip("Python unavailable for the scripted transport");
+    let Some(python) = orcharness_kernel_python::find_python() else {
+        orcharness_kernel_sandbox::testing::skip("Python unavailable for the scripted transport");
         return None;
     };
     let mut command = Command::new(python);
@@ -42,7 +42,7 @@ fn scripted_with(dir: &std::path::Path, mode: &str, env: &[(&str, &str)]) -> Opt
     let init = catalog::initialize(&mut process, &config).unwrap();
     let turn_timeout = Duration::from_secs(5);
     Some(AcpEngine {
-        name: format!("termorch-{}", config.agent.id),
+        name: format!("orcharness-{}", config.agent.id),
         config,
         withheld_env: Vec::new(),
         process: Some(process),
@@ -55,7 +55,7 @@ fn scripted_with(dir: &std::path::Path, mode: &str, env: &[(&str, &str)]) -> Opt
         load_tried: false,
         turn_timeout,
         deadline: None,
-        activity_window: termorch_kernel_core::engine::ACTIVITY_WINDOW,
+        activity_window: orcharness_kernel_core::engine::ACTIVITY_WINDOW,
         last_activity: None,
         prompt_accepted: false,
         model_refused: false,

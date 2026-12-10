@@ -7,7 +7,7 @@ pub const REDACTED: &str = "[secret expurgé]";
 
 /// (prefix, minimum length of the token body after the prefix)
 ///
-/// The formats `termorch-kernel-mcp` masks (`TOKEN_PREFIXES`), with a body long enough that
+/// The formats `orcharness-kernel-mcp` masks (`TOKEN_PREFIXES`), with a body long enough that
 /// a word of code (`hf_model`, `npm_config_cache`) is not one. Left out, as words of free
 /// text would match them: `eyJ` (any base64 JSON), `ASIA` (`ASIA_PACIFIC_...`), and the bare
 /// `sk_` and `rk_` (`desk_...`); Stripe's live keys are here by their full prefix.
@@ -46,7 +46,7 @@ pub fn redact(text: &str) -> String {
 
 /// Where [`redact`] replaces in `text`: the byte ranges of its private keys and
 /// tokens of a known format, found in `text` as it is, sorted, and merged when
-/// they overlap or touch. Another masking (the known values of `termorch-kernel-core`)
+/// they overlap or touch. Another masking (the known values of `orcharness-kernel-core`)
 /// adds its own ranges to these before [`replace`], so that neither cuts what the
 /// other would have found.
 pub fn ranges(text: &str) -> Vec<Range<usize>> {
@@ -199,7 +199,7 @@ fn pem_ranges(text: &str) -> Vec<Range<usize>> {
 
 /// The base64 of an image never reaches the journal: a `data:image/…;base64,`
 /// URL, the `data` of an MCP image part, the `source.data` of an image block.
-/// Termorch journals its own images by sha256 (`kernel.image`); this catches what
+/// Orcharness journals its own images by sha256 (`kernel.image`); this catches what
 /// an engine event or a tool result could carry anyway.
 pub fn strip_images(value: &mut Value) {
     match value {
@@ -299,7 +299,7 @@ mod tests {
         assert!(out.starts_with("key [secret expurgé] end"));
     }
 
-    /// The formats `termorch-kernel-mcp` masks in a server's command or URL are masked in a
+    /// The formats `orcharness-kernel-mcp` masks in a server's command or URL are masked in a
     /// cell's output and the journal too. Built at run time: no literal token in the source.
     #[test]
     fn token_formats_of_the_mcp_masking_are_redacted() {

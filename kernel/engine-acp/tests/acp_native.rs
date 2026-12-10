@@ -1,14 +1,14 @@
 //! Contract of the native ACP driver (`docs/agents/acp-native-agents.md`) against a scripted
 //! agent, on every platform: cards before acting, `allow_once` never always, refusals, tool
 //! facts, unasked edits, the process tree, and the agent's identity.
+use orcharness_kernel_core::engine::{Engine, EngineStep, ModelChoice, ToolResult};
+use orcharness_kernel_core::permissions::PermissionMode;
+use orcharness_kernel_engine_acp::native::agy::{AGY, AGY_VERSION};
+use orcharness_kernel_engine_acp::native::{self, NativeAcpEngine};
+use orcharness_kernel_engine_acp::{no_env, AcpAgent, AcpConfig};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use termorch_kernel_core::engine::{Engine, EngineStep, ModelChoice, ToolResult};
-use termorch_kernel_core::permissions::PermissionMode;
-use termorch_kernel_engine_acp::native::agy::{AGY, AGY_VERSION};
-use termorch_kernel_engine_acp::native::{self, NativeAcpEngine};
-use termorch_kernel_engine_acp::{no_env, AcpAgent, AcpConfig};
 
 static AGENT: AcpAgent = AcpAgent {
     id: "fake-native",
@@ -46,7 +46,8 @@ impl Run {
     }
 
     fn config(&self, settings: &[String]) -> AcpConfig {
-        let python = termorch_kernel_python::find_python().expect("python for the scripted agent");
+        let python =
+            orcharness_kernel_python::find_python().expect("python for the scripted agent");
         let mut config = AcpConfig::new(&AGENT, &self.data);
         config.program = vec![
             python.into_os_string(),
@@ -66,7 +67,7 @@ impl Run {
         engine
     }
 
-    /// What the agent got back from termorch for its requests.
+    /// What the agent got back from orcharness for its requests.
     fn answers(&self) -> Vec<Value> {
         std::fs::read_to_string(&self.log)
             .unwrap_or_default()
@@ -121,23 +122,23 @@ fn said(steps: &[EngineStep]) -> String {
 #[test]
 fn agy_keeps_its_linux_profile_environment_and_safe_node_options() {
     const TEST: &str = "agy_keeps_its_linux_profile_environment_and_safe_node_options";
-    const DBUS: &str = "unix:path=/tmp/termorch-test-dbus";
-    const RUNTIME: &str = "/tmp/termorch-test-runtime";
+    const DBUS: &str = "unix:path=/tmp/orcharness-test-dbus";
+    const RUNTIME: &str = "/tmp/orcharness-test-runtime";
     if std::env::var("DBUS_SESSION_BUS_ADDRESS").as_deref() != Ok(DBUS) {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", TEST])
             .env("DBUS_SESSION_BUS_ADDRESS", DBUS)
             .env("XDG_RUNTIME_DIR", RUNTIME)
             .env("NODE_OPTIONS", "--use-system-ca")
-            .env("NODE_EXTRA_CA_CERTS", "/tmp/termorch-test-ca.pem")
-            .env("NODE_PATH", "/tmp/termorch-test-modules")
+            .env("NODE_EXTRA_CA_CERTS", "/tmp/orcharness-test-ca.pem")
+            .env("NODE_PATH", "/tmp/orcharness-test-modules")
             .status()
             .unwrap();
         assert!(status.success());
         return;
     }
 
-    use termorch_kernel_engine_acp::native::agy::AGY;
+    use orcharness_kernel_engine_acp::native::agy::AGY;
     let run = Run::new();
     let mut config = run.config(&[
         format!("FAKE_NAME={}", AGY.agent_name),
@@ -150,7 +151,7 @@ fn agy_keeps_its_linux_profile_environment_and_safe_node_options() {
         test "${{DBUS_SESSION_BUS_ADDRESS:-}}" = '{DBUS}' &&
         test "${{XDG_RUNTIME_DIR:-}}" = '{RUNTIME}' &&
         test "${{NODE_OPTIONS:-}}" = '--use-system-ca' &&
-        test "${{NODE_EXTRA_CA_CERTS:-}}" = '/tmp/termorch-test-ca.pem' &&
+        test "${{NODE_EXTRA_CA_CERTS:-}}" = '/tmp/orcharness-test-ca.pem' &&
         test -z "${{NODE_PATH+x}}" || exit 1
         exec "$@"
         "#
@@ -242,7 +243,7 @@ fn a_request_without_a_reject_option_is_refused_without_a_card() {
 }
 
 #[test]
-fn it_gets_neither_files_nor_terminals_of_termorch() {
+fn it_gets_neither_files_nor_terminals_of_orcharness() {
     let run = Run::new();
     let mut engine = run.engine("fs");
     let (_, error) = turn(&mut engine, true);
@@ -376,12 +377,12 @@ fn a_stop_kills_what_its_own_tools_started() {
 }
 
 /// A 1x1 PNG, as a user joins it.
-fn capture() -> termorch_kernel_core::image::ToolImage {
-    let png = termorch_kernel_core::image::decode_base64(
+fn capture() -> orcharness_kernel_core::image::ToolImage {
+    let png = orcharness_kernel_core::image::decode_base64(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
     )
     .unwrap();
-    termorch_kernel_core::image::ToolImage::check(png, "capture.png").unwrap()
+    orcharness_kernel_core::image::ToolImage::check(png, "capture.png").unwrap()
 }
 
 #[test]
@@ -429,19 +430,19 @@ fn an_agent_that_does_not_take_images_refuses_them_naming_the_capability() {
     engine.attach_images(Vec::new()).unwrap();
 }
 
-/// The candidate program (`TERMORCH_KERNEL_AGY`, which `validate-engine agy` sets) answers
+/// The candidate program (`ORCHARNESS_KERNEL_AGY`, which `validate-engine agy` sets) answers
 /// `initialize` as Antigravity, in the version under test
-/// (`TERMORCH_KERNEL_AGY_CONTRACT_VERSION`, else `AGY_VERSION`). No account needed. Without a
-/// candidate it is skipped, failed under `TERMORCH_KERNEL_CONTRACT_REQUIRED=1`.
+/// (`ORCHARNESS_KERNEL_AGY_CONTRACT_VERSION`, else `AGY_VERSION`). No account needed. Without a
+/// candidate it is skipped, failed under `ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1`.
 #[test]
 fn the_candidate_answers_initialize_as_agy() {
-    let Some(program) = std::env::var_os("TERMORCH_KERNEL_AGY") else {
-        termorch_kernel_sandbox::testing::skip(
-            "TERMORCH_KERNEL_AGY missing: give the agy program to validate",
+    let Some(program) = std::env::var_os("ORCHARNESS_KERNEL_AGY") else {
+        orcharness_kernel_sandbox::testing::skip(
+            "ORCHARNESS_KERNEL_AGY missing: give the agy program to validate",
         );
         return;
     };
-    let version = std::env::var("TERMORCH_KERNEL_AGY_CONTRACT_VERSION")
+    let version = std::env::var("ORCHARNESS_KERNEL_AGY_CONTRACT_VERSION")
         .unwrap_or_else(|_| AGY_VERSION.into());
     let dir = tempfile::tempdir().unwrap();
     let config = AcpConfig::new(&AGY, dir.path()).with_program(program, vec![version]);

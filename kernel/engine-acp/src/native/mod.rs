@@ -20,16 +20,16 @@ mod turn;
 use crate::catalog::{session_models, ModelSlot, DEFAULT_MODEL};
 use crate::rpc::{self, AgentProcess};
 use crate::{AcpAgent, AcpConfig, PROTOCOL_VERSION};
+use orcharness_kernel_core::engine::{
+    Engine, EngineError, EngineExit, EngineStep, ModelChoice, ModelInfo, ToolResult,
+};
+use orcharness_kernel_core::permissions::PermissionMode;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use termorch_kernel_core::engine::{
-    Engine, EngineError, EngineExit, EngineStep, ModelChoice, ModelInfo, ToolResult,
-};
-use termorch_kernel_core::permissions::PermissionMode;
 
-/// The native agents termorch can start, one registry entry each (`termorch-kernel-host`).
+/// The native agents orcharness can start, one registry entry each (`orcharness-kernel-host`).
 /// Never in [`crate::AGENTS`]: the kernel driver does not start them.
 pub static NATIVE_AGENTS: &[&AcpAgent] = &[&agy::AGY];
 
@@ -71,7 +71,7 @@ fn initialize(process: &mut AgentProcess, config: &AcpConfig) -> Result<Value, S
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "clientCapabilities": {},
-                "clientInfo": { "name": "termorch", "title": "termorch", "version": termorch_kernel_core::VERSION },
+                "clientInfo": { "name": "orcharness", "title": "orcharness", "version": orcharness_kernel_core::VERSION },
             }),
             config.request_timeout,
         )
@@ -84,7 +84,7 @@ fn initialize(process: &mut AgentProcess, config: &AcpConfig) -> Result<Value, S
 pub fn check(agent: &AcpAgent, accepted: &[String], answer: &Value) -> Result<(), String> {
     if answer["protocolVersion"].as_u64() != Some(PROTOCOL_VERSION) {
         return Err(format!(
-            "{} speaks ACP protocol {}, termorch version {PROTOCOL_VERSION}",
+            "{} speaks ACP protocol {}, orcharness version {PROTOCOL_VERSION}",
             agent.name, answer["protocolVersion"]
         ));
     }
@@ -93,7 +93,7 @@ pub fn check(agent: &AcpAgent, accepted: &[String], answer: &Value) -> Result<()
     let known = version.is_some_and(|version| accepted.iter().any(|v| v == version));
     if name != Some(agent.agent_name) || !known {
         return Err(format!(
-            "agent {} {} refused: termorch launches {} {}",
+            "agent {} {} refused: orcharness launches {} {}",
             name.unwrap_or("no name"),
             version.unwrap_or("no version"),
             agent.agent_name,
@@ -206,10 +206,10 @@ pub struct NativeAcpEngine {
     stopped: Option<String>,
     exit: Option<EngineExit>,
     failed: Option<String>,
-    refusal: Option<termorch_kernel_core::refusal::Refusal>,
-    stop_probe: termorch_kernel_core::engine::StopProbe,
+    refusal: Option<orcharness_kernel_core::refusal::Refusal>,
+    stop_probe: orcharness_kernel_core::engine::StopProbe,
     /// The images the user joined to the next prompt, when the agent takes them.
-    images: Vec<termorch_kernel_core::image::ToolImage>,
+    images: Vec<orcharness_kernel_core::image::ToolImage>,
 }
 
 impl NativeAcpEngine {
@@ -225,7 +225,7 @@ impl NativeAcpEngine {
         let withheld_env = crate::withheld_env(&command);
         let (process, tree, init) = start(&config, command).map_err(EngineError)?;
         Ok(Self {
-            name: format!("termorch-{}", config.agent.id),
+            name: format!("orcharness-{}", config.agent.id),
             config,
             withheld_env,
             tree,
@@ -237,7 +237,7 @@ impl NativeAcpEngine {
             mode: PermissionMode::Ask,
             turn_timeout,
             deadline: None,
-            activity_window: termorch_kernel_core::engine::ACTIVITY_WINDOW,
+            activity_window: orcharness_kernel_core::engine::ACTIVITY_WINDOW,
             last_activity: None,
             prompt_accepted: false,
             model_refused: false,
@@ -365,7 +365,7 @@ impl NativeAcpEngine {
 
     fn turn_deadline(&self) -> Option<Instant> {
         self.deadline.map(|deadline| {
-            termorch_kernel_core::engine::turn_deadline(
+            orcharness_kernel_core::engine::turn_deadline(
                 deadline,
                 self.turn_timeout,
                 self.prompt_accepted,
@@ -482,7 +482,7 @@ impl Engine for NativeAcpEngine {
     /// refused before anything is sent otherwise.
     fn attach_images(
         &mut self,
-        images: Vec<termorch_kernel_core::image::ToolImage>,
+        images: Vec<orcharness_kernel_core::image::ToolImage>,
     ) -> Result<(), EngineError> {
         crate::engine::takes_images(&self.init, self.config.agent.name, &images)?;
         self.images = images;
@@ -523,7 +523,7 @@ impl Engine for NativeAcpEngine {
         self.prompt = Some(id);
         if !images.is_empty() {
             self.steps
-                .push_back(termorch_kernel_core::engine::user_images(&images));
+                .push_back(orcharness_kernel_core::engine::user_images(&images));
         }
         self.text.clear();
         self.thought.clear();
@@ -536,7 +536,7 @@ impl Engine for NativeAcpEngine {
         Ok(())
     }
 
-    fn refusal(&self) -> Option<termorch_kernel_core::refusal::Refusal> {
+    fn refusal(&self) -> Option<orcharness_kernel_core::refusal::Refusal> {
         self.refusal.clone()
     }
 
@@ -548,7 +548,7 @@ impl Engine for NativeAcpEngine {
         self.model_refused
     }
 
-    fn watch_stop(&mut self, stop: termorch_kernel_core::engine::StopProbe) {
+    fn watch_stop(&mut self, stop: orcharness_kernel_core::engine::StopProbe) {
         self.stop_probe = stop;
     }
 

@@ -1,24 +1,24 @@
 //! Claude subscription through the official Claude Code CLI, the way t3code
 //! does it: Claude Code keeps the login (`claude auth login`, OAuth in the
-//! browser, tokens in the macOS keychain) and termorch only drives it over
-//! stream-json. termorch never sees the tokens of its own accounts; of the CLI's
+//! browser, tokens in the macOS keychain) and orcharness only drives it over
+//! stream-json. orcharness never sees the tokens of its own accounts; of the CLI's
 //! login it passes only the current access token, on Linux and Windows ([`accounts`]).
 //!
-//! Two transports reach that binary. In termorch mode the default since 12/11/2026 is the
-//! public Agent SDK through the `termorch-kernel-claude-sdk` bridge ([`sdk`], flag `claude.sdk`),
+//! Two transports reach that binary. In orcharness mode the default since 12/11/2026 is the
+//! public Agent SDK through the `orcharness-kernel-claude-sdk` bridge ([`sdk`], flag `claude.sdk`),
 //! which is what t3code, Synara and OpenCode use; with the flag off, and always for the
-//! native and bypass modes, termorch runs `claude -p` itself.
+//! native and bypass modes, orcharness runs `claude -p` itself.
 //!
-//! The account is isolated with `CLAUDE_CONFIG_DIR` under the termorch data dir
+//! The account is isolated with `CLAUDE_CONFIG_DIR` under the orcharness data dir
 //! (not `HOME`, which would hide the keychain entry), one folder per account
 //! ([`accounts`]); the CLI's own login is used without it on macOS, and under the engine
 //! sandbox on Linux and Windows by its current access token alone. The child environment
 //! drops every inherited `CLAUDE*`, `ANTHROPIC*` and `CMUX*` variable: an API
 //! key or the parent Claude Code session must not leak into the engine.
 //!
-//! In termorch mode Claude Code gets no built-in tool (`--tools ""`) and one MCP
-//! server hosted by termorch on the same stdio (`type: sdk`), so the model's
-//! only tool is `run_code`, run in termorch's kernel.
+//! In orcharness mode Claude Code gets no built-in tool (`--tools ""`) and one MCP
+//! server hosted by orcharness on the same stdio (`type: sdk`), so the model's
+//! only tool is `run_code`, run in orcharness's kernel.
 pub mod accounts;
 pub mod auth;
 mod context;
@@ -30,57 +30,57 @@ pub mod stream;
 #[path = "../../cli/tests/support/executable.rs"]
 mod executable_fixture;
 
-pub use termorch_kernel_sandbox::EngineSandbox;
+pub use orcharness_kernel_sandbox::EngineSandbox;
 
+use orcharness_kernel_core::flags::{Flag, Flags};
+use orcharness_kernel_core::permissions::Confinement;
 use serde_json::json;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-use termorch_kernel_core::flags::{Flag, Flags};
-use termorch_kernel_core::permissions::Confinement;
 
-/// Name of the MCP server termorch hosts; Claude calls the tool `mcp__kernel__run_code`.
+/// Name of the MCP server orcharness hosts; Claude calls the tool `mcp__kernel__run_code`.
 /// Neutral on purpose (DEV-ESC-60): the model reads it in every tool name.
 pub const MCP_SERVER: &str = "kernel";
 
 /// The Claude Code version validated by the contract test (`tests/contract.rs`) in CI,
 /// which installs this one; the test itself checks whatever version is installed.
-/// The contract tests prefer it when the native installer kept it; termorch itself
+/// The contract tests prefer it when the native installer kept it; orcharness itself
 /// runs the machine's current version and offers to install the latest, so this
 /// one is never required. Bump it after that test passes.
 pub const CLAUDE_VERSION: &str = "2.1.319";
 
 /// The model-free suites that validate an installed Claude Code (`tests/contract.rs`,
-/// `tests/sdk_contract.rs`), and the sources a local result of them holds for: termorch-kernel-host
-/// records and reads such results, the CLI reads them (`termorch_kernel_core::compat::validation`),
+/// `tests/sdk_contract.rs`), and the sources a local result of them holds for: orcharness-kernel-host
+/// records and reads such results, the CLI reads them (`orcharness_kernel_core::compat::validation`),
 /// with this one digest.
-pub static CONTRACT: termorch_kernel_core::compat::validation::Contract =
-    termorch_kernel_core::compat::validation::Contract::new(
-        "termorch-kernel-engine-claude",
+pub static CONTRACT: orcharness_kernel_core::compat::validation::Contract =
+    orcharness_kernel_core::compat::validation::Contract::new(
+        "orcharness-kernel-engine-claude",
         "contract",
-        "TERMORCH_KERNEL_CLAUDE_CONTRACT_VERSION",
+        "ORCHARNESS_KERNEL_CLAUDE_CONTRACT_VERSION",
         &[
-            termorch_kernel_core::contract_source!("src/accounts.rs"),
-            termorch_kernel_core::contract_source!("src/auth.rs"),
-            termorch_kernel_core::contract_source!("src/context.rs"),
-            termorch_kernel_core::contract_source!("src/engine/account.rs"),
-            termorch_kernel_core::contract_source!("src/engine/catalog.rs"),
-            termorch_kernel_core::contract_source!("src/engine/control.rs"),
-            termorch_kernel_core::contract_source!("src/engine/events.rs"),
-            termorch_kernel_core::contract_source!("src/engine/input.rs"),
-            termorch_kernel_core::contract_source!("src/engine/mcp.rs"),
-            termorch_kernel_core::contract_source!("src/engine/mod.rs"),
-            termorch_kernel_core::contract_source!("src/engine/plan_preview.rs"),
-            termorch_kernel_core::contract_source!("src/engine/refusal.rs"),
-            termorch_kernel_core::contract_source!("src/engine/tests.rs"),
-            termorch_kernel_core::contract_source!("src/engine/usage.rs"),
-            termorch_kernel_core::contract_source!("src/lib.rs"),
-            termorch_kernel_core::contract_source!("src/stream.rs"),
-            termorch_kernel_core::contract_source!("src/sdk.rs"),
-            termorch_kernel_core::contract_source!("tests/sdk_contract.rs"),
-            termorch_kernel_core::contract_source!("tests/contract.rs"),
-            termorch_kernel_core::contract_source!("Cargo.toml"),
+            orcharness_kernel_core::contract_source!("src/accounts.rs"),
+            orcharness_kernel_core::contract_source!("src/auth.rs"),
+            orcharness_kernel_core::contract_source!("src/context.rs"),
+            orcharness_kernel_core::contract_source!("src/engine/account.rs"),
+            orcharness_kernel_core::contract_source!("src/engine/catalog.rs"),
+            orcharness_kernel_core::contract_source!("src/engine/control.rs"),
+            orcharness_kernel_core::contract_source!("src/engine/events.rs"),
+            orcharness_kernel_core::contract_source!("src/engine/input.rs"),
+            orcharness_kernel_core::contract_source!("src/engine/mcp.rs"),
+            orcharness_kernel_core::contract_source!("src/engine/mod.rs"),
+            orcharness_kernel_core::contract_source!("src/engine/plan_preview.rs"),
+            orcharness_kernel_core::contract_source!("src/engine/refusal.rs"),
+            orcharness_kernel_core::contract_source!("src/engine/tests.rs"),
+            orcharness_kernel_core::contract_source!("src/engine/usage.rs"),
+            orcharness_kernel_core::contract_source!("src/lib.rs"),
+            orcharness_kernel_core::contract_source!("src/stream.rs"),
+            orcharness_kernel_core::contract_source!("src/sdk.rs"),
+            orcharness_kernel_core::contract_source!("tests/sdk_contract.rs"),
+            orcharness_kernel_core::contract_source!("tests/contract.rs"),
+            orcharness_kernel_core::contract_source!("Cargo.toml"),
             (
                 "bridge/main.ts",
                 include_bytes!(concat!(
@@ -151,8 +151,8 @@ impl CacheTtl {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    /// termorch: no Claude Code tool, `run_code` in termorch's kernel.
-    Termorch,
+    /// orcharness: no Claude Code tool, `run_code` in orcharness's kernel.
+    Orcharness,
     /// Claude Code as shipped: its tools, its Bash sandbox, edits accepted,
     /// every other permission prompt denied. The baseline of the benchmark.
     Native,
@@ -164,7 +164,7 @@ pub enum Mode {
 impl Mode {
     pub fn name(self) -> &'static str {
         match self {
-            Mode::Termorch => "termorch-claude",
+            Mode::Orcharness => "orcharness-claude",
             Mode::Native => "claude",
             Mode::Bypass => "claude-bypass",
         }
@@ -189,7 +189,7 @@ pub struct ClaudeConfig {
     pub resume_session: Option<String>,
     /// The id of the new session (`--session-id`, the SDK's `sessionId`).
     pub requested_session: Option<String>,
-    /// termorch compacts the context itself (`runtime.context`): Claude Code's own
+    /// orcharness compacts the context itself (`runtime.context`): Claude Code's own
     /// automatic compaction is off. Never only because the session is kept.
     pub harness_compaction: bool,
     /// Program and leading args; the Claude Code binary normally, a fake in tests.
@@ -203,16 +203,16 @@ pub struct ClaudeConfig {
     /// account has none of its own ([`ClaudeConfig::on_cli_login`]); `None` otherwise.
     pub cli_fallback: Option<PathBuf>,
     /// Working and temporary folder of a sandboxed Claude Code: `config_dir`,
-    /// except for the CLI's login, whose folder termorch does not write.
+    /// except for the CLI's login, whose folder orcharness does not write.
     pub work_dir: PathBuf,
     pub mode: Mode,
     /// Operator note appended to the harness instructions (use-case specific).
     pub extra_instructions: Option<String>,
-    /// The project rules termorch read for the task (`Task::rules`), termorch mode
+    /// The project rules orcharness read for the task (`Task::rules`), orcharness mode
     /// only: there Claude Code reads no `CLAUDE.md` (`--setting-sources=`, `--safe-mode`).
     pub rules: Option<String>,
-    /// Kernel helpers announced to the model (termorch mode), from the flags.
-    pub capabilities: termorch_kernel_core::engine::Capabilities,
+    /// Kernel helpers announced to the model (orcharness mode), from the flags.
+    pub capabilities: orcharness_kernel_core::engine::Capabilities,
     pub model: Option<String>,
     /// `--effort` (low … max); `None` keeps Claude Code's choice.
     pub effort: Option<String>,
@@ -227,7 +227,7 @@ pub struct ClaudeConfig {
     pub auto_may_skip_classifier: bool,
     /// Startup handshake and auth commands.
     pub request_timeout: Duration,
-    /// Longest silence of Claude Code while termorch waits for the model (termorch mode only,
+    /// Longest silence of Claude Code while orcharness waits for the model (orcharness mode only,
     /// where every tool runs in the harness): past it, the request is taken for stalled,
     /// interrupted, and the turn continues. 300 s since 29/11/2026 (6 minutes before), the
     /// value pi 1.7.0 gives a model request without activity of its HTTP stream before it
@@ -246,27 +246,27 @@ pub struct ClaudeConfig {
     /// what a real Claude Code sends in between is not recorded here.
     /// It restarts from the prompt, a tool result sent back, and each foreground frame
     /// (`events::foreground_progress`: text, thinking, tool use; never a ping), and is not
-    /// counted while a tool call waits on termorch. At expiry the request is interrupted
+    /// counted while a tool call waits on orcharness. At expiry the request is interrupted
     /// and, once Claude Code confirms, the turn continues (`Claude request stalled`, one of the
     /// continuations of `MAX_CONTINUED`, which stays 4: one Terminal-Bench turn met five
     /// stalled streams, so it is not aligned on pi's 3 retries); unconfirmed, the turn fails.
     /// The turn timeout takes precedence. Set on this field; the host and the CLI keep 300 s.
     /// Once the prompt was accepted, a requested stop does not wait for it (`STOP_POLL`).
     pub stall_timeout: Duration,
-    /// Flag `engine.sandbox`: Claude Code itself runs under Seatbelt (termorch
+    /// Flag `engine.sandbox`: Claude Code itself runs under Seatbelt (orcharness
     /// mode only; native mode starts its own Bash sandbox, which cannot be nested).
     pub sandbox: Option<EngineSandbox>,
-    /// termorch mode only; `None` keeps Claude Code's choice. Native Claude Code
+    /// orcharness mode only; `None` keeps Claude Code's choice. Native Claude Code
     /// always keeps its own, the baseline of the benchmark.
     pub prompt_cache_ttl: Option<CacheTtl>,
     /// The API key of an instance billed to the API ([`API_KEY_ENV`] only), set last,
-    /// after every inherited `ANTHROPIC*` is removed and [`termorch_kernel_core::engine_env::withhold`]:
+    /// after every inherited `ANTHROPIC*` is removed and [`orcharness_kernel_core::engine_env::withhold`]:
     /// the host resolves it from its vault. Never with the CLI's login. `Debug` shows
     /// its name only. The bench binary (feature `tbench`) also accepts the operator's
     /// OAuth token in `OAUTH_TOKEN_ENV` instead of the key, never both.
-    pub secret_env: termorch_kernel_core::engine_env::SecretEnv,
+    pub secret_env: orcharness_kernel_core::engine_env::SecretEnv,
     /// A gateway reached instead of Anthropic's API, with the instance's key in
-    /// [`AUTH_TOKEN_ENV`]: its address and model aliases are termorch's constants.
+    /// [`AUTH_TOKEN_ENV`]: its address and model aliases are orcharness's constants.
     pub gateway: Option<Gateway>,
 }
 
@@ -316,12 +316,12 @@ impl Gateway {
     }
 }
 
-/// Where Claude Code reads its published model catalog from; termorch names no address
+/// Where Claude Code reads its published model catalog from; orcharness names no address
 /// there under an AppContainer ([`ClaudeConfig::base_command`], `docs/agents/windows.md`).
 pub const PUBLISHED_CATALOG_ENV: &str = "CLAUDE_CODE_MODEL_CATALOG_URL";
 /// Set (to anything) in the harness's own environment, Claude Code keeps its published
 /// catalog under an AppContainer too: to measure the wait again with another version.
-pub const PUBLISHED_CATALOG_KEPT_ENV: &str = "TERMORCH_KERNEL_CLAUDE_PUBLISHED_CATALOG";
+pub const PUBLISHED_CATALOG_KEPT_ENV: &str = "ORCHARNESS_KERNEL_CLAUDE_PUBLISHED_CATALOG";
 
 /// The only variable [`ClaudeConfig::secret_env`] may set in a build for the user: never
 /// an OAuth token of Claude Code (`CLAUDE_CODE_OAUTH_TOKEN`), never a base URL.
@@ -329,7 +329,7 @@ pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 
 /// Where a sandboxed Claude Code on the CLI's login gets that login's current access
 /// token, on Linux and Windows ([`accounts::CLI_TOKEN_ONLY`]): read from the CLI's own
-/// file at each start, never from [`ClaudeConfig::secret_env`], never kept by termorch.
+/// file at each start, never from [`ClaudeConfig::secret_env`], never kept by orcharness.
 pub const CLI_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 /// The scopes of [`CLI_TOKEN_ENV`]'s login, space-separated, as Claude Code reads them.
 pub const CLI_SCOPES_ENV: &str = "CLAUDE_CODE_OAUTH_SCOPES";
@@ -341,7 +341,7 @@ pub const CLI_RATE_LIMIT_TIER_ENV: &str = "CLAUDE_CODE_RATE_LIMIT_TIER";
 /// Bench binary only (feature `tbench`, `tools/bench/decisive/README.md`, G1): the Claude Code
 /// OAuth token the operator made with `claude setup-token` and handed to the benchmark,
 /// as Harbor's own `claude-code` agent takes it. The default build takes no such token
-/// from a user or a vault: termorch never collects a Claude token. Its only one is the
+/// from a user or a vault: orcharness never collects a Claude token. Its only one is the
 /// CLI's own current access token, read from the CLI's file ([`CLI_TOKEN_ENV`]).
 #[cfg(feature = "tbench")]
 pub const OAUTH_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
@@ -353,7 +353,7 @@ const CREDENTIAL_ENV: &[&str] = &[API_KEY_ENV];
 const CREDENTIAL_ENV: &[&str] = &[API_KEY_ENV, OAUTH_TOKEN_ENV];
 
 /// The Claude Code binary: the machine's current one, whatever its version, as the
-/// user's own `claude` runs it (decision of 12/11/2026). `TERMORCH_KERNEL_CLAUDE`, then
+/// user's own `claude` runs it (decision of 12/11/2026). `ORCHARNESS_KERNEL_CLAUDE`, then
 /// `~/.local/bin/claude` (the native installer's link to its current version), then
 /// `claude` along the PATH of the user's login shell, which an app started from the
 /// desktop does not inherit (as T3 Code finds it). Shell wrappers found in the PATH
@@ -363,9 +363,9 @@ const CREDENTIAL_ENV: &[&str] = &[API_KEY_ENV, OAUTH_TOKEN_ENV];
 /// longer runs (the contract tests find `CLAUDE_VERSION` by [`native_installer_version`]).
 pub fn default_program() -> OsString {
     machine_program(
-        std::env::var_os("TERMORCH_KERNEL_CLAUDE"),
-        termorch_kernel_platform::home_dir().as_deref(),
-        termorch_kernel_platform::shell_path::login_path,
+        std::env::var_os("ORCHARNESS_KERNEL_CLAUDE"),
+        orcharness_kernel_platform::home_dir().as_deref(),
+        orcharness_kernel_platform::shell_path::login_path,
     )
     .map_or_else(|| "claude".into(), PathBuf::into_os_string)
 }
@@ -384,7 +384,7 @@ fn machine_program(
     home.map(|home| home.join(format!(".local/bin/claude{exe}")))
         .filter(|native| native.exists())
         .or_else(|| {
-            termorch_kernel_platform::shell_path::find_all("claude", &login_path())
+            orcharness_kernel_platform::shell_path::find_all("claude", &login_path())
                 .into_iter()
                 .find_map(|found| usable_program(&found))
         })
@@ -392,11 +392,11 @@ fn machine_program(
 
 /// The file the native installer keeps for `version`
 /// (`~/.local/share/claude/versions/<version>`), when it is there. For the contract
-/// tests, which validate [`CLAUDE_VERSION`] by default: termorch itself runs the
+/// tests, which validate [`CLAUDE_VERSION`] by default: orcharness itself runs the
 /// machine's current program ([`default_program`]), never this one by preference.
 pub fn native_installer_version(version: &str) -> Option<PathBuf> {
     let exe = std::env::consts::EXE_SUFFIX;
-    termorch_kernel_platform::home_dir()
+    orcharness_kernel_platform::home_dir()
         .map(|home| {
             home.join(".local/share/claude/versions")
                 .join(format!("{version}{exe}"))
@@ -404,15 +404,15 @@ pub fn native_installer_version(version: &str) -> Option<PathBuf> {
         .filter(|found| found.is_file())
 }
 
-/// A found `claude` termorch can start: not a shell script wrapping the real one, and
+/// A found `claude` orcharness can start: not a shell script wrapping the real one, and
 /// on Windows an executable, an npm shim being followed to the one it starts. Also the
-/// rule by which termorch-kernel-host finds the `claude` of the machine to update (DEV-ESC-82).
+/// rule by which orcharness-kernel-host finds the `claude` of the machine to update (DEV-ESC-82).
 pub fn usable_program(found: &Path) -> Option<PathBuf> {
     if cfg!(windows) {
         let extension = found.extension()?.to_ascii_lowercase();
         return match extension.to_str()? {
             "exe" => Some(found.to_path_buf()),
-            "cmd" => termorch_kernel_platform::shell_path::npm_shim_executable(found),
+            "cmd" => orcharness_kernel_platform::shell_path::npm_shim_executable(found),
             _ => None,
         };
     }
@@ -455,7 +455,7 @@ fn inherited_identity(name: &str) -> bool {
 /// API key or a gateway's), to mask them in whatever its program writes back.
 pub(crate) fn secret_values(
     command: &Command,
-) -> Vec<termorch_kernel_core::engine_env::SecretValue> {
+) -> Vec<orcharness_kernel_core::engine_env::SecretValue> {
     command
         .get_envs()
         // Whatever the case: on Windows a variable set over an inherited one of another
@@ -468,7 +468,7 @@ pub(crate) fn secret_values(
         })
         .filter_map(|(_, value)| value?.to_str())
         .filter(|value| !value.is_empty())
-        .map(|value| termorch_kernel_core::engine_env::SecretValue::new(value.to_owned()))
+        .map(|value| orcharness_kernel_core::engine_env::SecretValue::new(value.to_owned()))
         .collect()
 }
 
@@ -487,7 +487,7 @@ impl ClaudeConfig {
             config_dir,
             account: accounts::AccountId::default(),
             cli_fallback: Some(data_dir.to_path_buf()),
-            mode: Mode::Termorch,
+            mode: Mode::Orcharness,
             extra_instructions: None,
             rules: None,
             capabilities: Default::default(),
@@ -507,7 +507,7 @@ impl ClaudeConfig {
 
     /// Claude Code keeps its session on disk: asked for (`persist_session`, by the host or
     /// `runtime.context`), and never on the CLI account, whose folder is the machine's
-    /// `~/.claude`, outside what termorch removes.
+    /// `~/.claude`, outside what orcharness removes.
     pub fn keeps_sessions(&self) -> bool {
         self.persist_session && !self.account.is_cli()
     }
@@ -519,8 +519,8 @@ impl ClaudeConfig {
     }
 
     /// Program with the isolated config dir and a cleaned environment. Claude
-    /// Code reads and renews its own login there: termorch never hands it a token.
-    /// The CLI's login runs without `CLAUDE_CONFIG_DIR`, in a folder termorch leaves as
+    /// Code reads and renews its own login there: orcharness never hands it a token.
+    /// The CLI's login runs without `CLAUDE_CONFIG_DIR`, in a folder orcharness leaves as
     /// it is, except under the engine sandbox on Linux and Windows
     /// ([`accounts::CLI_TOKEN_ONLY`]): there it runs in `claude-cli` with the CLI's current
     /// access token, renewed first by the CLI on the host when it is about to expire.
@@ -530,14 +530,14 @@ impl ClaudeConfig {
 
     fn base_command_excluding(&self, excluded: Option<&Path>) -> std::io::Result<Command> {
         let cli = self.account.is_cli();
-        // Claude Code keeps its own files in a folder of termorch's: every account's,
+        // Claude Code keeps its own files in a folder of orcharness's: every account's,
         // and the CLI's login when only its token reaches the sandbox.
         let token_only = self.cli_token_only();
         let own_dir = !cli || token_only;
         let claude_dir = self.claude_dir();
         if own_dir {
             std::fs::create_dir_all(claude_dir)?;
-            termorch_kernel_platform::restrict_dir(claude_dir)?;
+            orcharness_kernel_platform::restrict_dir(claude_dir)?;
         }
         let (program, leading) = self
             .program
@@ -545,14 +545,14 @@ impl ClaudeConfig {
             .ok_or_else(|| std::io::Error::other("empty claude program"))?;
         let mut sandbox_tmp = None;
         let mut command = match (&self.sandbox, self.mode) {
-            (Some(sandbox), Mode::Termorch) => {
+            (Some(sandbox), Mode::Orcharness) => {
                 let binary =
-                    termorch_kernel_sandbox::resolve_program(program).ok_or_else(|| {
+                    orcharness_kernel_sandbox::resolve_program(program).ok_or_else(|| {
                         std::io::Error::other(format!("claude not found: {program:?}"))
                     })?;
                 let tmp = self.work_dir.join("tmp");
                 std::fs::create_dir_all(&tmp)?;
-                termorch_kernel_platform::restrict_dir(&self.work_dir)?;
+                orcharness_kernel_platform::restrict_dir(&self.work_dir)?;
                 let mut writable = vec![claude_dir.to_path_buf()];
                 if !own_dir {
                     writable.push(self.work_dir.clone());
@@ -562,14 +562,14 @@ impl ClaudeConfig {
                 if !own_dir {
                     profile.writable_siblings = vec![accounts::cli_config_file()];
                 }
-                let mut command = termorch_kernel_sandbox::command(&binary, leading, &profile)
+                let mut command = orcharness_kernel_sandbox::command(&binary, leading, &profile)
                     .map_err(std::io::Error::other)?;
                 // The inherited directory is not readable here; agent sessions
                 // then move to the task worktree.
                 command.env("TMPDIR", &tmp).current_dir(&self.work_dir);
                 // The CLI's login on macOS is found from the real home.
                 if own_dir {
-                    termorch_kernel_sandbox::set_home(&mut command, claude_dir, &tmp);
+                    orcharness_kernel_sandbox::set_home(&mut command, claude_dir, &tmp);
                 }
                 sandbox_tmp = Some(tmp);
                 command
@@ -581,19 +581,19 @@ impl ClaudeConfig {
             }
         };
         // Without regard to case: Windows reads `anthropic_api_key` as `ANTHROPIC_API_KEY`,
-        // and a second identity must never sit beside the one termorch sets.
+        // and a second identity must never sit beside the one orcharness sets.
         for (key, _) in std::env::vars_os() {
             if inherited_identity(&key.to_string_lossy()) {
                 command.env_remove(&key);
             }
         }
         // npm's and pnpm's `claude` may start through `node`.
-        termorch_kernel_core::engine_env::withhold(&mut command);
+        orcharness_kernel_core::engine_env::withhold(&mut command);
         if own_dir {
             command.env("CLAUDE_CONFIG_DIR", claude_dir);
         }
         // npm's `claude` needs `node` from the login shell's PATH.
-        command.env("PATH", termorch_kernel_platform::shell_path::login_path());
+        command.env("PATH", orcharness_kernel_platform::shell_path::login_path());
         if let Some(tmp) = sandbox_tmp {
             // Otherwise Claude Code uses /tmp/claude-<uid>, shared with every other
             // Claude Code session of the machine and denied by the profile.
@@ -658,7 +658,7 @@ impl ClaudeConfig {
             }
             // Without its plan, Claude Code 2.1.340 on a token alone runs Sonnet 5.5 as its
             // default while the CLI on its own Max login, and the catalog this process
-            // lists, say Opus 5.5 (09/12/2026, termorch#204).
+            // lists, say Opus 5.5 (09/12/2026, orcharness#204).
             if let Some(plan) = login.subscription_type {
                 command.env(CLI_SUBSCRIPTION_ENV, plan);
             }
@@ -731,7 +731,7 @@ impl ClaudeConfig {
             command.arg("--no-session-persistence");
         }
         let (session, resume) = match self.sdk_bridge {
-            Some(_) => ("--termorch-sdk-session", "--termorch-sdk-resume"),
+            Some(_) => ("--orcharness-sdk-session", "--orcharness-sdk-resume"),
             None => ("--session-id", "--resume"),
         };
         if let Some(id) = self
@@ -748,9 +748,9 @@ impl ClaudeConfig {
             command.arg(session).arg(id);
         }
         if self.sdk_bridge.is_some() && self.harness_compaction {
-            command.arg("--termorch-sdk-harness-compaction");
+            command.arg("--orcharness-sdk-harness-compaction");
         }
-        if self.mode == Mode::Termorch {
+        if self.mode == Mode::Orcharness {
             // Text as it is written, for the window: `stream_event`.
             command.arg("--include-partial-messages");
         }
@@ -763,23 +763,23 @@ impl ClaudeConfig {
         if let Some(effort) = &self.effort {
             command.arg("--effort").arg(effort);
         }
-        if let (Some(ttl), Mode::Termorch) = (self.prompt_cache_ttl, self.mode) {
+        if let (Some(ttl), Mode::Orcharness) = (self.prompt_cache_ttl, self.mode) {
             command.env("CLAUDE_CODE_PROMPT_CACHE_TTL", ttl.as_str());
         }
         // The same rules block as every engine gets; native Claude Code reads the
         // project's CLAUDE.md itself, as shipped.
         let (base, rules) = match self.mode {
-            Mode::Termorch => (self.capabilities.instructions(), self.rules.as_deref()),
+            Mode::Orcharness => (self.capabilities.instructions(), self.rules.as_deref()),
             Mode::Native | Mode::Bypass => (
-                termorch_kernel_core::engine::NATIVE_INSTRUCTIONS.to_owned(),
+                orcharness_kernel_core::engine::NATIVE_INSTRUCTIONS.to_owned(),
                 None,
             ),
         };
         let note = self.extra_instructions.as_deref();
-        let instructions = termorch_kernel_core::engine::compose_instructions(&base, rules, note);
+        let instructions = orcharness_kernel_core::engine::compose_instructions(&base, rules, note);
         command.arg("--append-system-prompt").arg(instructions);
         match self.mode {
-            Mode::Termorch => {
+            Mode::Orcharness => {
                 let server = json!({ "mcpServers": { MCP_SERVER: {
                     "type": "sdk", "name": MCP_SERVER, "timeout": tool_timeout.as_millis() as u64,
                 } } });
@@ -851,7 +851,7 @@ mod tests {
 
     #[test]
     fn an_instance_api_key_is_set_after_the_inherited_ones_are_removed() {
-        use termorch_kernel_core::engine_env::{SecretEnv, SecretValue};
+        use orcharness_kernel_core::engine_env::{SecretEnv, SecretValue};
         std::env::set_var("ANTHROPIC_BASE_URL", "https://outside.invalid");
         let dir = tempfile::tempdir().unwrap();
         let mut config = ClaudeConfig::isolated(dir.path());
@@ -885,7 +885,7 @@ mod tests {
     /// else, and outside the sandbox, its environment says nothing of it.
     #[test]
     fn the_published_catalog_gets_no_address_under_an_appcontainer_only() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -907,7 +907,7 @@ mod tests {
     /// bearer token, `ANTHROPIC_API_KEY` explicitly empty, the model aliases.
     #[test]
     fn a_gateway_gets_its_address_its_token_and_an_empty_api_key() {
-        use termorch_kernel_core::engine_env::{SecretEnv, SecretValue};
+        use orcharness_kernel_core::engine_env::{SecretEnv, SecretValue};
         std::env::set_var("ANTHROPIC_AUTH_TOKEN", "inherited-token");
         let dir = tempfile::tempdir().unwrap();
         let mut config = ClaudeConfig::isolated(dir.path());
@@ -971,7 +971,7 @@ mod tests {
     #[cfg(not(feature = "tbench"))]
     #[test]
     fn the_default_build_never_hands_claude_code_an_oauth_token() {
-        use termorch_kernel_core::engine_env::{SecretEnv, SecretValue};
+        use orcharness_kernel_core::engine_env::{SecretEnv, SecretValue};
         let dir = tempfile::tempdir().unwrap();
         let mut config = ClaudeConfig::isolated(dir.path());
         let token = SecretValue::new("sk-ant-oat01-FAKE".into());
@@ -999,7 +999,7 @@ mod tests {
     #[cfg(feature = "tbench")]
     #[test]
     fn the_bench_binary_hands_claude_code_the_operators_oauth_token_alone() {
-        use termorch_kernel_core::engine_env::{SecretEnv, SecretValue};
+        use orcharness_kernel_core::engine_env::{SecretEnv, SecretValue};
         let dir = tempfile::tempdir().unwrap();
         let mut config = ClaudeConfig::isolated(dir.path());
         let secret = |name: &str, value: &str| (name.to_owned(), SecretValue::new(value.into()));
@@ -1035,12 +1035,18 @@ mod tests {
     /// identity is removed as its uppercase form is, on every platform.
     #[test]
     fn an_inherited_identity_is_removed_whatever_its_case() {
-        std::env::set_var("anthropic_api_key_termorch_kernel_test", "x");
-        std::env::set_var("Claude_Code_OAuth_Token_Termorch_Test", "x");
+        std::env::set_var("anthropic_api_key_orcharness_kernel_test", "x");
+        std::env::set_var("Claude_Code_OAuth_Token_Orcharness_Test", "x");
         let dir = tempfile::tempdir().unwrap();
         let command = ClaudeConfig::isolated(dir.path()).base_command().unwrap();
-        assert!(withheld(&command, "anthropic_api_key_termorch_kernel_test"));
-        assert!(withheld(&command, "Claude_Code_OAuth_Token_Termorch_Test"));
+        assert!(withheld(
+            &command,
+            "anthropic_api_key_orcharness_kernel_test"
+        ));
+        assert!(withheld(
+            &command,
+            "Claude_Code_OAuth_Token_Orcharness_Test"
+        ));
         assert!(inherited_identity("cmux_hook") && !inherited_identity("PATH"));
     }
 
@@ -1094,11 +1100,11 @@ mod tests {
     }
 
     /// The CLI's login runs on Claude Code's default configuration, with the same
-    /// isolation as any termorch session: no settings, hooks, MCP servers, slash
+    /// isolation as any orcharness session: no settings, hooks, MCP servers, slash
     /// commands nor saved transcript of the user's, and no stray key in the way.
     #[test]
-    fn the_cli_account_keeps_the_default_config_and_termorch_kernel_isolation() {
-        std::env::set_var("ANTHROPIC_API_KEY_TERMORCH_KERNEL_TEST", "x");
+    fn the_cli_account_keeps_the_default_config_and_orcharness_kernel_isolation() {
+        std::env::set_var("ANTHROPIC_API_KEY_ORCHARNESS_KERNEL_TEST", "x");
         let dir = tempfile::tempdir().unwrap();
         let mut config = ClaudeConfig::for_account(dir.path(), &accounts::AccountId::cli());
         config.program = vec!["claude".into()];
@@ -1133,7 +1139,7 @@ mod tests {
             !envs.iter().any(|(k, _)| k == "HOME"),
             "the real home stays"
         );
-        assert!(envs.contains(&("ANTHROPIC_API_KEY_TERMORCH_KERNEL_TEST".into(), None)));
+        assert!(envs.contains(&("ANTHROPIC_API_KEY_ORCHARNESS_KERNEL_TEST".into(), None)));
     }
 
     /// The CLI account never keeps a session in the user's `~/.claude`, whatever asks for
@@ -1143,7 +1149,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = ClaudeConfig::for_account(dir.path(), &accounts::AccountId::cli());
         config.program = vec!["/bin/sh".into()];
-        config.sdk_bridge = Some(dir.path().join("termorch-kernel-claude-sdk"));
+        config.sdk_bridge = Some(dir.path().join("orcharness-kernel-claude-sdk"));
         config.persist_session = true;
         config.harness_compaction = true;
         config.requested_session = Some("11111111-2222-4333-a444-555555555555".into());
@@ -1159,7 +1165,7 @@ mod tests {
             args.iter().any(|a| a == "--no-session-persistence"),
             "{args:?}"
         );
-        for flag in ["--termorch-sdk-session", "--termorch-sdk-resume"] {
+        for flag in ["--orcharness-sdk-session", "--orcharness-sdk-resume"] {
             assert!(!args.iter().any(|a| a == flag), "{flag}: {args:?}");
         }
     }
@@ -1204,7 +1210,7 @@ mod tests {
         }
     }
 
-    /// The rules block reaches `--append-system-prompt` as termorch gave it, in termorch
+    /// The rules block reaches `--append-system-prompt` as orcharness gave it, in orcharness
     /// mode only, where Claude Code reads no `CLAUDE.md` of its own.
     #[test]
     fn the_project_rules_go_as_is_into_the_appended_system_prompt() {
@@ -1228,16 +1234,16 @@ mod tests {
                 .unwrap();
             (args[at + 1].clone(), args)
         };
-        let (termorch, args) = appended(Mode::Termorch);
+        let (orcharness, args) = appended(Mode::Orcharness);
         assert_eq!(
-            termorch,
-            termorch_kernel_core::engine::compose_instructions(
-                &termorch_kernel_core::engine::Capabilities::default().instructions(),
+            orcharness,
+            orcharness_kernel_core::engine::compose_instructions(
+                &orcharness_kernel_core::engine::Capabilities::default().instructions(),
                 Some(rules),
                 Some("recap")
             )
         );
-        assert!(termorch.contains(rules));
+        assert!(orcharness.contains(rules));
         for flag in ["--setting-sources=", "--safe-mode"] {
             assert!(args.iter().any(|a| a == flag), "{flag}");
         }
@@ -1246,10 +1252,10 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_ttl_is_passed_to_termorch_kernel_only_and_termorch_kernel_keeps_its_prompt_static()
-    {
+    fn the_cache_ttl_is_passed_to_orcharness_kernel_only_and_orcharness_kernel_keeps_its_prompt_static(
+    ) {
         let dynamic = "--exclude-dynamic-system-prompt-sections".to_owned();
-        let (args, ttl) = agent(Mode::Termorch, Some(CacheTtl::FiveMinutes));
+        let (args, ttl) = agent(Mode::Orcharness, Some(CacheTtl::FiveMinutes));
         assert_eq!(ttl.as_deref(), Some("5m"));
         assert!(args.contains(&dynamic));
         let (args, ttl) = agent(Mode::Native, Some(CacheTtl::FiveMinutes));
@@ -1287,7 +1293,7 @@ mod tests {
         let unread = || panic!("the login PATH is read only without a native claude");
         // The link itself: the maintenance owner `~/.local/bin/claude` is detected by it.
         assert_eq!(machine_program(None, Some(&home), unread), Some(native));
-        // `TERMORCH_KERNEL_CLAUDE` still comes first.
+        // `ORCHARNESS_KERNEL_CLAUDE` still comes first.
         assert_eq!(
             machine_program(Some("/named/claude".into()), Some(&home), unread),
             Some(PathBuf::from("/named/claude"))

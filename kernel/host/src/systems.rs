@@ -1,8 +1,8 @@
 //! The RPC methods of the orchestration package catalog: import, list and revoke.
 use crate::HarnessHost;
+use orcharness_kernel_core::harness::systems::CatalogEntry;
+use orcharness_rpc::systems::SystemView;
 use std::path::Path;
-use termorch_kernel_core::harness::systems::CatalogEntry;
-use termorch_rpc::systems::SystemView;
 
 impl HarnessHost {
     pub fn import_system(&self, path: &Path) -> Result<SystemView, String> {
@@ -79,7 +79,7 @@ mod tests {
     #[test]
     fn revocation_closes_only_bound_sessions_when_the_journal_is_unavailable() {
         let dir = tempfile::tempdir().unwrap();
-        let root = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+        let root = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
         let data = root.join("data");
         let package = root.join("package");
         std::fs::create_dir(&data).unwrap();

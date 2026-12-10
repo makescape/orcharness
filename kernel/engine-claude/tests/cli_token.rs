@@ -1,5 +1,5 @@
 //! The CLI's login under the engine sandbox on Linux (`accounts::CLI_TOKEN_ONLY`): Claude
-//! Code runs in termorch's `claude-cli` with the CLI's current access token alone,
+//! Code runs in orcharness's `claude-cli` with the CLI's current access token alone,
 //! renewed first by the CLI itself on the host when it is about to expire. A fake Claude
 //! Code records what it gets; the tokens are fakes.
 //!
@@ -8,12 +8,12 @@
 #[path = "../../cli/tests/support/executable.rs"]
 mod executable_fixture;
 
+use orcharness_kernel_engine_claude::accounts::{AccountId, CLI_RENEW_FAILED};
+use orcharness_kernel_engine_claude::engine::ClaudeEngine;
+use orcharness_kernel_engine_claude::{ClaudeConfig, EngineSandbox, Mode};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use termorch_kernel_engine_claude::accounts::{AccountId, CLI_RENEW_FAILED};
-use termorch_kernel_engine_claude::engine::ClaudeEngine;
-use termorch_kernel_engine_claude::{ClaudeConfig, EngineSandbox, Mode};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -101,7 +101,7 @@ impl Setup {
     /// The CLI's account under the engine sandbox, its credentials expiring as given.
     fn new(access: &str, expires_in: Duration, expired: bool) -> Option<Self> {
         let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        termorch_kernel_sandbox::testing::backend_or_skip()?;
+        orcharness_kernel_sandbox::testing::backend_or_skip()?;
         let home = home();
         for leftover in ["renewals", "renew-mode", "cli-signed-out"] {
             let _ = std::fs::remove_file(home.join(leftover));
@@ -234,7 +234,8 @@ fn the_access_token_is_masked_in_what_the_engine_writes_on_stderr() {
     };
     let mut command = setup.config.base_command().unwrap();
     command.arg("crash");
-    let mut process = termorch_kernel_engine_claude::stream::ClaudeProcess::spawn(command).unwrap();
+    let mut process =
+        orcharness_kernel_engine_claude::stream::ClaudeProcess::spawn(command).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let exit = loop {
         if let Some(exit) = process.exit() {
@@ -265,7 +266,7 @@ fn the_default_account_without_a_login_runs_on_the_signed_in_cli() {
     named.cli_fallback = None;
     assert!(ClaudeEngine::connect(named, Duration::from_secs(5)).is_err());
     // A chosen account never falls back: signed out, it is refused.
-    let work = termorch_kernel_engine_claude::accounts::create(&data, "Travail").unwrap();
+    let work = orcharness_kernel_engine_claude::accounts::create(&data, "Travail").unwrap();
     let mut work = ClaudeConfig::for_account(&data, &AccountId::parse(&work.id).unwrap());
     work.program = config.program.clone();
     work.sandbox = config.sandbox.clone();
@@ -335,7 +336,7 @@ case "$1 $2 $3" in
     exec {python} {fake} "$@" ;;
 esac
 "#,
-        version = termorch_kernel_engine_claude::CLAUDE_VERSION,
+        version = orcharness_kernel_engine_claude::CLAUDE_VERSION,
         python = python.display(),
         fake = fake.display(),
     );
@@ -354,19 +355,21 @@ esac
 /// any turn.
 #[test]
 fn a_token_the_cli_renewed_while_claude_ran_restarts_it_on_the_current_one() {
-    use termorch_kernel_core::engine::Engine;
+    use orcharness_kernel_core::engine::Engine;
     let Some(mut setup) = Setup::new("fake-access-revoked", Duration::from_secs(3600), false)
     else {
         return;
     };
-    let Some(python) = termorch_kernel_python::find_python() else {
-        termorch_kernel_sandbox::testing::skip("the fake CLI is a Python 3 script, not found here");
+    let Some(python) = orcharness_kernel_python::find_python() else {
+        orcharness_kernel_sandbox::testing::skip(
+            "the fake CLI is a Python 3 script, not found here",
+        );
         return;
     };
     setup.config.program = vec![conversing(setup.dir.path(), &setup.claude_cli(), &python).into()];
     let cwd = setup.dir.path().to_path_buf();
     let turn = |engine: &mut ClaudeEngine| -> Result<(), String> {
-        use termorch_kernel_core::engine::EngineStep;
+        use orcharness_kernel_core::engine::EngineStep;
         engine.start_turn("Hello").map_err(|e| e.0)?;
         loop {
             match engine.next(None) {
@@ -511,7 +514,7 @@ fn with_the_refusal_fallback_the_token_carries_its_login_s_scopes_on_both_transp
         setup.config.refusal_fallback = true;
         let env = if bridge {
             // The fake stands for the bridge: it records what the bridge would pass on.
-            setup.config.mode = Mode::Termorch;
+            setup.config.mode = Mode::Orcharness;
             setup.config.sdk_bridge = Some(setup.config.program[0].clone().into());
             let cwd = setup.dir.path().to_path_buf();
             let output = setup
@@ -557,7 +560,7 @@ fn without_the_fallback_or_without_scopes_no_scopes_are_passed() {
     }
 }
 
-/// 09/12/2026 (termorch#204): on the token alone Claude Code ran Sonnet 5.5 by
+/// 09/12/2026 (orcharness#204): on the token alone Claude Code ran Sonnet 5.5 by
 /// default, the CLI on its own Max login Opus 5.5. The login's plan and tier go with the
 /// token, on both transports; a value that is not a plain word does not.
 #[test]
@@ -575,7 +578,7 @@ fn the_token_carries_its_login_s_plan_and_tier_on_both_transports() {
         )
         .unwrap();
         let env = if bridge {
-            setup.config.mode = Mode::Termorch;
+            setup.config.mode = Mode::Orcharness;
             setup.config.sdk_bridge = Some(setup.config.program[0].clone().into());
             let cwd = setup.dir.path().to_path_buf();
             let output = setup

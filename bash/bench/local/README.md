@@ -1,6 +1,6 @@
 # Quick local comparison
 
-termorch-bash (`claude` backend, bubblewrap sandbox, a single `bash` tool) against `claude -p` alone
+orcharness-bash (`claude` backend, bubblewrap sandbox, a single `bash` tool) against `claude -p` alone
 (Claude Code with its native tools), same model, same `claude` binary, same OAuth login of the host.
 
 - `tasks/tNN-*/`: `task.md` (instructions), `setup.sh <workdir>` (fresh, deterministic starting folder),
@@ -17,19 +17,19 @@ termorch-bash (`claude` backend, bubblewrap sandbox, a single `bash` tool) again
 --no-session-persistence --disable-slash-commands --strict-mcp-config --setting-sources= --safe-mode
 --permission-mode acceptEdits --allowedTools Bash Read Edit Write Glob Grep NotebookEdit TodoWrite
 --disallowedTools WebSearch WebFetch`, started in the temporary workdir (`/tmp/lhbench-*`), without
-`CLAUDE.md`, MCP or hooks (OAuth login kept). termorch-bash arm: `termorch-bash run --model M
+`CLAUDE.md`, MCP or hooks (OAuth login kept). orcharness-bash arm: `orcharness-bash run --model M
 --max-turns N --sandbox bwrap`. No token is read, printed or stored; `CLAUDE_CODE_OAUTH_TOKEN` and
 `ANTHROPIC_*` are removed from the environment of both arms.
 
-With `--effort L`, the `claude -p` arm receives `CLAUDE_CODE_EFFORT_LEVEL=L` and the termorch-bash arm
-`--effort L` (termorch-bash passes only a filtered environment to `claude`). Cache TTL: termorch-bash
+With `--effort L`, the `claude -p` arm receives `CLAUDE_CODE_EFFORT_LEVEL=L` and the orcharness-bash arm
+`--effort L` (orcharness-bash passes only a filtered environment to `claude`). Cache TTL: orcharness-bash
 writes for 5 min by default (`--cache-ttl 5m`, $5/M instead of $8/M for 1 h), `claude -p` keeps the
 subscription's default (1 h); the value appears in the journal's `start` line (`cache_ttl`).
 
 ## Ablations on the Messages API
 
 The historical comparison uses the `lean,native` arms on Claude Code OAuth. The optional `lean-api` arm
-uses the termorch-bash binary built with the Cargo feature `api`, the `--api-base` endpoint (Anthropic
+uses the orcharness-bash binary built with the Cargo feature `api`, the `--api-base` endpoint (Anthropic
 by default) and the `ANTHROPIC_API_KEY` key. The model is chosen with `--model`. The cap per request is
 8,192 output tokens. `--effort` configures the OAuth arms. The [FreeHand control is collected in Harbor](../README.md#freehand-harbor-control).
 
@@ -71,24 +71,24 @@ into the workdir); `verify.sh` runs the tests on a private copy of the workdir a
 - `t23-big-spec`: full implementation of the `miniq` query engine from its specification
   (README) and a skeleton.
 
-## termorch-kernel bench cases (t10 to t12) and comparison
+## orcharness-kernel bench cases (t10 to t12) and comparison
 
 `t10-tc-bug`, `t11-tc-ventes` and `t12-tc-inventory` take the three cases of
 `tools/bench/native-comparison` (same repositories, same instructions, same oracles; the two turns of
 `ventes` are merged into a single instruction). `tc-bench.sh` replays their bun harness (`native` and `sdk-only` arms)
 from a working copy; `compare_tc.py` sets their results (`campaign.json`) next to those of `run.py`
-(termorch-bash before/after, native `claude -p`). The costs of the two harnesses are comparable only with a comparable
+(orcharness-bash before/after, native `claude -p`). The costs of the two harnesses are comparable only with a comparable
 prompt cache: their native arm has a prompt prefix different from ours (added instructions, settings) and its cost depends on the state of the cache at the time of the run (first run cold).
 
-## Batch t10 to t23 (termorch-kernel cases + three big tasks)
+## Batch t10 to t23 (orcharness-kernel cases + three big tasks)
 
-`compare_big.py` aggregates two repetitions of `run.py` (termorch-bash and `claude -p` arms) and a
-termorch-kernel sdk-only campaign (`campaign.json`). The ladder cases and the code-mode workload are in `bash/bench/tc/`
+`compare_big.py` aggregates two repetitions of `run.py` (orcharness-bash and `claude -p` arms) and a
+orcharness-kernel sdk-only campaign (`campaign.json`). The ladder cases and the code-mode workload are in `bash/bench/tc/`
 (see `PROVENANCE.md`). t21 to t23 are longer in-house tasks (`meta.json`: 2400 s, 100 turns).
 
-## termorch-kernel pilot cases (t24 to t28)
+## orcharness-kernel pilot cases (t24 to t28)
 
-The five cases of termorch-kernel's pilot bench (`tools/bench/pilot/`, campaign of 03/12/2026), imported by
+The five cases of orcharness-kernel's pilot bench (`tools/bench/pilot/`, campaign of 03/12/2026), imported by
 `bash/bench/tc/import.sh` (see `bash/bench/tc/PROVENANCE.md`):
 
 - `t24-pilot-multifile`: migration of `ledger` from floating-point euros to integer cents, four files and the tests;
@@ -104,7 +104,7 @@ t27 and t28 replay the repository and the oracle of t24. `meta.json` gives all t
 
 The pilot's oracles, references and mutants are in this repository only encrypted (`bash/bench/tc/pilot/hidden.enc`, copied
 as is). `verify.sh` and `ref.sh` call `bash/bench/tc/pilotcase.py`, which unseals only the useful part of the case
-(`oracle.py`, or `reference/` for the selfcheck) with termorch-kernel's `pilot-vault.ts`, run by `bun`
+(`oracle.py`, or `reference/` for the selfcheck) with orcharness-kernel's `pilot-vault.ts`, run by `bun`
 (`bash/bench/tc/pilot_unseal.ts`, no cryptography copied), in a private folder (0700) outside the workdir. The
 verifier judges a private copy of the workdir, prints only the verdict (`PASS`, or `FAIL:` and the public label of the
 check) and removes the private folder whatever happens (exception, SIGTERM, SIGINT, SIGHUP; a SIGKILL can leave a
@@ -112,8 +112,8 @@ check) and removes the private folder whatever happens (exception, SIGTERM, SIGI
 
 Two variables:
 
-- `LH_TERMORCH_DIR` (required): a termorch-kernel checkout that holds `tools/bench/scripts/pilot-vault.ts`;
-- `LH_PILOT_KEY_FILE` (default `~/.config/termorch-pilot/vault.key`): the key file, passed on `bun`'s standard
+- `LH_ORCHARNESS_DIR` (required): a orcharness-kernel checkout that holds `tools/bench/scripts/pilot-vault.ts`;
+- `LH_PILOT_KEY_FILE` (default `~/.config/orcharness-pilot/vault.key`): the key file, passed on `bun`'s standard
   input only, never read by the bench scripts nor printed.
 
 Limit: the pilot keeps its key out of any file because the native arms read the whole home folder. Here the
@@ -127,19 +127,19 @@ The Stop is the pilot's (`stopAfterActions` 2), once the second tool of turn 1 h
 
 - `claude -p` arm: as soon as `run.py` reads the `tool_use` block of this tool in the stream, it sends Claude Code's
   interruption (`control_request` `interrupt`, what a user's Stop does);
-- termorch-bash arm: `run.py` passes `--stop-file <file>` (outside the workdir) and rereads the journal every 20 ms;
-  at the second `tool_start` line, it creates the file. termorch-bash then stops the running bash command (bwrap),
+- orcharness-bash arm: `run.py` passes `--stop-file <file>` (outside the workdir) and rereads the journal every 20 ms;
+  at the second `tool_start` line, it creates the file. orcharness-bash then stops the running bash command (bwrap),
   sends the same interruption, journals a `stop` line (`lag_ms`: delay between the creation of the file and
   the interruption) and removes the file.
 
 Turn 2 (`continue`) resumes the same session. For t27, in the same process: `claude -p` receives a second user
-message, termorch-bash `--then continue`. For t28, the process is closed then started again on the session opened at
-turn 1: `--session-id <uuid>` then `--resume <uuid>`, for both arms (termorch-bash then writes a second journal,
+message, orcharness-bash `--then continue`. For t28, the process is closed then started again on the session opened at
+turn 1: `--session-id <uuid>` then `--resume <uuid>`, for both arms (orcharness-bash then writes a second journal,
 `journal-2.jsonl`). The transcript of this session is Claude Code's, in its own folder
-(`~/.claude/projects/`); termorch-bash keeps no memory (PRD 05, decision of 03/12/2026).
+(`~/.claude/projects/`); orcharness-bash keeps no memory (PRD 05, decision of 03/12/2026).
 
 Each run records `stops_planned`, `stops_fired`, `stop_lag_ms`, `late_stops` and `restarts`. A late Stop (the counted
-tool had already finished: termorch-bash had journaled its `tool` line before the file was created, or Claude Code
+tool had already finished: orcharness-bash had journaled its `tool` line before the file was created, or Claude Code
 returned its result without an error after the interruption) is counted separately, never as a failure, like the
 pilot's `lateStop`. A run whose Stop never fired is invalid, as in the pilot: its turn 2 is not played, it
 counts as not successful, and the next `run.py run` on the same folder replays it.
@@ -149,19 +149,19 @@ counts as not successful, and the next `run.py run` on the same folder replays i
 From the workspace root:
 
 ```sh
-cargo build --release -p termorch-bash                     # the termorch-bash arm's binary (target/release)
-export LH_TERMORCH_DIR=<termorch-kernel checkout>
-export LH_PILOT_KEY_FILE=~/.config/termorch-pilot/vault.key   # the default value
+cargo build --release -p orcharness-bash                     # the orcharness-bash arm's binary (target/release)
+export LH_ORCHARNESS_DIR=<orcharness-kernel checkout>
+export LH_PILOT_KEY_FILE=~/.config/orcharness-pilot/vault.key   # the default value
 bash bash/bench/local/selfcheck.sh                       # without a model: failing start, reference and mutants
-cargo build -p termorch-bash                               # target/debug/termorch-bash, for test_run.py
+cargo build -p orcharness-bash                               # target/debug/orcharness-bash, for test_run.py
 python3 -I -B -m unittest discover -s bash/bench/local -t bash/bench/local   # Stop, continue, restart (fake claude)
 T=t24-pilot-multifile,t25-pilot-tool-heavy,t26-pilot-long-context,t27-pilot-stop-continue,t28-pilot-resume-restart
 for i in 1 2 3; do python3 bash/bench/local/run.py run --out .work/pilot-$i --tasks $T --effort medium --offset $i; done
-python3 bash/bench/local/compare_pilot.py "$LH_TERMORCH_DIR/tools/bench/pilot/results/2026-12-03-pilot.json" \
+python3 bash/bench/local/compare_pilot.py "$LH_ORCHARNESS_DIR/tools/bench/pilot/results/2026-12-03-pilot.json" \
   .work/pilot-1 .work/pilot-2 .work/pilot-3 --md .work/pilot-comparaison.md
 ```
 
-Three repetitions like the pilot (Opus 5.5, effort `medium`): 3 × (5 termorch-bash runs + 5 `claude -p` runs), that is
+Three repetitions like the pilot (Opus 5.5, effort `medium`): 3 × (5 orcharness-bash runs + 5 `claude -p` runs), that is
 30 paid runs, of which 12 have two turns (plus one replay per invalid run).
 
 ## Schmid's metrics, ablations, and image and long tasks (PRD 07)
@@ -175,7 +175,7 @@ The report adds, for each transport, a table per arm:
 - share of cache read: cache read / (cache read + cache written), over all attempts;
 - bash calls and commands per call: each command of a `bash` call is split on `&&`, `||`, `;`, `|` and
   line ends (`split_commands` of `run.py`), without cutting quoted strings, comments,
-  `$((...))` or a heredoc's body. The `tool` lines of the termorch-bash journal count if they have no
+  `$((...))` or a heredoc's body. The `tool` lines of the orcharness-bash journal count if they have no
   `tool` key or have `tool: "bash"` (a `view_media` call does not count); for `claude -p`, they are the
   `tool_use` blocks of the stream's `Bash` tool;
 - prefix in bytes: `system_bytes + tools_bytes` of the journal's first `start` line, that is the system prompt and

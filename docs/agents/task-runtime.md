@@ -7,16 +7,16 @@ A second exception, granted on 21/11/2026: the goal loop, designed in [goal-loop
 
 ## Scope and ownership
 
-`termorch-kernel-core/src/harness/runtime/` owns the task loop, around each engine's inference loop.
+`orcharness-kernel-core/src/harness/runtime/` owns the task loop, around each engine's inference loop.
 The kernel runs tools; it does not decide when the task ends or what history is sent to the provider. Claude keeps
 its inference loop in the official binary launched by the public SDK. Codex keeps its loop in the app-server.
 This is not a direct model API client like the harness described by MiaAI_lab.
 
 ```
-Console / CLI / termorch-kernel-server
+Console / CLI / orcharness-kernel-server
              |
              v
- termorch-kernel-core : context -> candidate -> declared tests -> review -> correction (0..2)
+ orcharness-kernel-core : context -> candidate -> declared tests -> review -> correction (0..2)
              |                                          |
              v                                          v
  Engine (Codex / Claude SDK)                    Independent auxiliary engine
@@ -55,9 +55,9 @@ CLI example, after building the bridge:
 
 ```sh
 (cd kernel/claude-sdk && bun run build)
-cargo build --bin termorch
-TERMORCH_KERNEL_CLAUDE_SDK=/absolute/path/termorch-kernel-claude-sdk target/debug/termorch-kernel run /path/to/project \
-  "Implement the requested change" --engine claude@termorch --account cli --data /tmp/runtime-example \
+cargo build --bin orcharness
+ORCHARNESS_KERNEL_CLAUDE_SDK=/absolute/path/orcharness-kernel-claude-sdk target/debug/orcharness-kernel run /path/to/project \
+  "Implement the requested change" --engine claude@orcharness --account cli --data /tmp/runtime-example \
   --flag runtime.context=on --flag runtime.verify=on
 ```
 
@@ -66,7 +66,7 @@ TERMORCH_KERNEL_CLAUDE_SDK=/absolute/path/termorch-kernel-claude-sdk target/debu
 The elapsed-time note is not a flag. Each experiment below defaults to off. Enable them per machine or per CLI run with the usual flag sources.
 
 - `runtime.editable_context` works with `runtime.context` on compatible kernel engines that can rebuild from the
-  harness journal, including Codex in termorch mode. The kernel's `$HOME/termorch-context.json` lists recent
+  harness journal, including Codex in orcharness mode. The kernel's `$HOME/orcharness-context.json` lists recent
   journaled tool stdout, indexed by result sequence. Shorten a string in `outputs` to summarize it or replace it
   with `""` to remove that stdout from future context. The next user turn validates the draft and rebuilds the
   model's context from the journal with the accepted changes. Job wakes and automatic goal continuations leave the
@@ -76,7 +76,7 @@ The elapsed-time note is not a flag. Each experiment below defaults to off. Enab
   malformed, oversized or expanding draft is rejected and the previous history stays in use. Claude SDK and other
   native session resume paths keep their session identity and do not receive the editable view.
 - Elapsed time (always on, DEV-TOAUTH-48, 09/12/2026): every turn's completed kernel tool results carry
-  `[termorch] Turn elapsed: <n>s.`, so the model paces itself on a real signal. It shows no invented budget
+  `[orcharness] Turn elapsed: <n>s.`, so the model paces itself on a real signal. It shows no invented budget
   or countdown: a real limit appears only through the budget and calls-left notes below, when they apply.
 - `runtime.meter` replaces that line with a fuller note: the latest measured context and cache reads, cumulative
   task usage and estimated cost, and the elapsed turn time (still said once). Missing figures are `unknown`.
@@ -90,21 +90,21 @@ The elapsed-time note is not a flag. Each experiment below defaults to off. Enab
   record changes between API requests in `engine.<id>.request_trace`. The Claude SDK provides the adapter handoff, while its
   provider requests remain internal to the SDK.
 - `kernel.generic_prompt` removes the Python large-integer advice from the kernel instructions in both local and
-  container runs. Set `TERMORCH_KERNEL_FLAGS=kernel.generic_prompt=on` to measure a run without that hint.
+  container runs. Set `ORCHARNESS_KERNEL_FLAGS=kernel.generic_prompt=on` to measure a run without that hint.
 
 ## Explicit chat messages
 
 Set `kernel.explicit_messages` to `true` in the harness data directory's `flags.json` or launch with
-`TERMORCH_KERNEL_FLAGS=kernel.explicit_messages=on`. The flag is experimental and defaults to off.
+`ORCHARNESS_KERNEL_FLAGS=kernel.explicit_messages=on`. The flag is experimental and defaults to off.
 
-In termorch mode, `termorch.say(text)` publishes progress from a Python cell. `termorch.say(text, final=True)` stages
+In orcharness mode, `orcharness.say(text)` publishes progress from a Python cell. `orcharness.say(text, final=True)` stages
 the answer from a successful cell. The harness publishes the final answer after configured verification and the Git
 checkpoint. Provider assistant text is ignored, and Python output appears in the execution activity. If the engine
 ends without staging an answer, the harness requests it once and reports an error if it is still missing.
 
 ## Programmable review
 
-`ReviewConfig` in `termorch-kernel-core` belongs to the caller, never the model. It is validated then journaled
+`ReviewConfig` in `orcharness-kernel-core` belongs to the caller, never the model. It is validated then journaled
 (`verification.configured`) and read for each candidate, including after reopening. Fields: `trigger` (`always`;
 `on_failure`, default; `manual`), `reviewer` (`inherit`, default; `engine` with engine/model/effort; `agent` with
 declared name), `instructions`, `checks`, `maxCells` (0..32, default 24: with 8, reviewers ran out before running the work) and `maxCorrections` (0..2, default 2). If
@@ -121,7 +121,7 @@ requires an explicit `request_review`, consumed once and kept across restart; co
 reviewed. A skipped review remains `unverified`, even if checks pass. A refused check remains `needs_human`.
 `maxCorrections: 0` allows a review without automatic correction.
 
-What the reviewer is asked is termorch's own (`REVIEW_GUIDANCE`, `review_prompt` in `runtime/verification.rs`), the
+What the reviewer is asked is orcharness's own (`REVIEW_GUIDANCE`, `review_prompt` in `runtime/verification.rs`), the
 caller's `instructions` coming on top: check each explicit requirement of the objective one by one (output files,
 formats, paths, numbers, constraints) and run the commands or tests it names; and when a result rests on a choice the
 objective leaves open, decide which reading the objective and its materials support, say why and state exactly what
@@ -174,7 +174,7 @@ reviewer's Plan mode; actual authorization remains in Rust. Any announced or cal
 Settings sources are empty, hooks are disabled, no HTTP interception.
 
 The bridge starts the selected official binary and retains the chosen home/account. It does not read or renew any OAuth
-token and opens no credentials file. It hands Claude Code the environment termorch built for it (`env:
+token and opens no credentials file. It hands Claude Code the environment orcharness built for it (`env:
 { ...process.env }` in `kernel/claude-sdk/src/main.ts`): for the CLI account under the engine sandbox on Linux and Windows, that
 environment carries the CLI login's current access token (`CLAUDE_CODE_OAUTH_TOKEN`, `engine-accounts.md`). Cache settings and identities remain those of the existing adapter. The root process and its descendants
 are stopped together. The bridge protocol/version is checked at initialization. The SDK version is derived from the only
@@ -187,13 +187,13 @@ The user does not need a Bun installation or package resolution. Packages remain
 rules described in [claude-runtime-context.md](claude-runtime-context.md); this implementation does not constitute
 Anthropic's commercial approval.
 
-**Default transport since 12/11/2026.** In termorch mode Claude goes through the bridge unless `claude.sdk` is turned
-off (`flags.json`, `TERMORCH_KERNEL_FLAGS=claude.sdk=off`, `--flag claude.sdk=off`, or `termorch-kernel flags set claude.sdk off`),
-which returns to `claude -p`. The decision aligns termorch with T3 Code, Synara and OpenCode, which drive Claude Code
+**Default transport since 12/11/2026.** In orcharness mode Claude goes through the bridge unless `claude.sdk` is turned
+off (`flags.json`, `ORCHARNESS_KERNEL_FLAGS=claude.sdk=off`, `--flag claude.sdk=off`, or `orcharness-kernel flags set claude.sdk off`),
+which returns to `claude -p`. The decision aligns orcharness with T3 Code, Synara and OpenCode, which drive Claude Code
 through the same SDK; it is not a measured gain: on 12/11/2026 the two transports were indistinguishable on macOS
 (`BENCH.md` (historical report, out of the tree since 23/11/2026: `git show 0ec8fec^:BENCH.md`), 30/30 and 20/20 runs). Native and bypass sessions, the model catalogue and the account probe still use the
 CLI directly. A bridge that is missing or does not start is an error that names the places searched and the way back,
-never a silent return to `claude -p`: `termorch` run from a build tree needs `TERMORCH_KERNEL_CLAUDE_SDK`. Not yet run on
+never a silent return to `claude -p`: `orcharness` run from a build tree needs `ORCHARNESS_KERNEL_CLAUDE_SDK`. Not yet run on
 Windows, desktop Linux or an SSH machine; an SSH machine whose server predates the change keeps `claude -p`. Under the
 SDK no tool-call timeout is set on Claude Code's side (the CLI path passes one in `--mcp-config`): the kernel's cell
 timeout and the turn deadline, both in Rust, bound a call on either path, except the time a cell waits on a host call
@@ -228,9 +228,9 @@ A task's Claude Code keeps its sessions by default since 01/12/2026 (parity gap 
 `--no-session-persistence`, except on the CLI account, whose folder is the machine's `~/.claude`. Sub-agents, auxiliary
 sessions and web searches keep none, and the CLI account never does, whatever asks (`runtime.context` included:
 `ClaudeConfig::keeps_sessions`). The session id is chosen before Claude Code starts (`--session-id`, the bridge's
-`--termorch-sdk-session`), journaled as `engine.claude.session` with the notes of its instructions and the folder of
-its transcripts (`caches`: `<CLAUDE_CONFIG_DIR>/projects`, in termorch's data folder). A reopened task or a
-restarted engine loads it back once, in the same task folder (`--resume`, the bridge's `--termorch-sdk-resume`),
+`--orcharness-sdk-session`), journaled as `engine.claude.session` with the notes of its instructions and the folder of
+its transcripts (`caches`: `<CLAUDE_CONFIG_DIR>/projects`, in orcharness's data folder). A reopened task or a
+restarted engine loads it back once, in the same task folder (`--resume`, the bridge's `--orcharness-sdk-resume`),
 with those notes so its system prompt is the same and its cache still holds; the first prompt starts with
 `RESUMED_NOTE`, never a recap. Claude Code's `total_cost_usd` goes on from the earlier turns of a resumed session
 (measured on Claude Code 2.1.334 against a local mock API: 0.0041, then 0.0082 after `--resume`), so the journaled
@@ -238,7 +238,7 @@ with those notes so its system prompt is the same and its cache still holds; the
 Claude Code end at once ("No conversation found with session ID", `startup_failure_reason: resume_target_not_found`,
 same measurement): `restore_session` starts it and sees that, journals `engine.claude.resume` with `loaded: false`, and
 the engine goes on in a new session with the recap. Keeping a session no longer turns off Claude Code's own compaction:
-only `runtime.context`, which compacts itself, does (`--termorch-sdk-harness-compaction`). A resumed session gets
+only `runtime.context`, which compacts itself, does (`--orcharness-sdk-harness-compaction`). A resumed session gets
 that setting before Claude Code starts on it (`enable_runtime` before `restore_session`). The bridge speaks protocol 2
 since. Its build writes `bridge.json` beside it (`kernel/claude-sdk/scripts/build.ts`: `executable`, `protocolVersion`,
 `sdkVersion`, and `sha256`, the binary's, which binds the metadata to that very build). The package reads it once,
@@ -255,7 +255,7 @@ is checked again (`sdk::still_speaks`), and a bridge replaced since, that answer
 that ends before it answers (its output closes, or its input is closed when the request is written: `EPIPE`; an
 older build refusing an argument it does not know), makes that launch fall back once to the shipped bridge
 (`sdk::shipped`), with a log line that names the kind of refusal only, never the bridge's stderr (a key may be there); never when
-`TERMORCH_KERNEL_CLAUDE_SDK` names the bridge. Whatever installs a bridge in `runtime/claude-sdk` must copy its
+`ORCHARNESS_KERNEL_CLAUDE_SDK` names the bridge. Whatever installs a bridge in `runtime/claude-sdk` must copy its
 `bridge.json` with it.
 
 What ends every native session of the task before it (`native_session`, `ENDS_SESSIONS`): a checkpoint restored, a
@@ -333,19 +333,19 @@ reason for 64 is written anywhere: it came unmeasured with the extraction of thi
 126 runs) used at most 12 actions in a whole run. It bounds a model that loops inside one turn, and what that spends:
 each call is another provider request that reads the whole context again. The CLI sets it with `--max-tool-calls <n>`;
 the machine host (desktop, SSH) has no setting and keeps 64; Terminal-Bench lifts it to 2000
-(`tbench/termorch_kernel_agent.py`).
+(`tbench/orcharness_kernel_agent.py`).
 
 - **Warning.** On the last `TOOL_CALLS_WARNING` (5) calls of a turn, each completed result carries a note in
   English, headed `--- turn limit ---`: how many calls remain and the limit, a request to wrap up and give the final
-  answer (with `termorch.say(text, final=True)` when `kernel.explicit_messages` is on; after the last call it says
-  that even `termorch.say` is a call), and that a call past the limit is not run and stops the turn. The turn loop
+  answer (with `orcharness.say(text, final=True)` when `kernel.explicit_messages` is on; after the last call it says
+  that even `orcharness.say` is a call), and that a call past the limit is not run and stops the turn. The turn loop
   sets it as the field `turnLimit` of the result; `turn_limit_note` (`engine.rs`) gives it to each engine apart from
   the cell's text. Claude Code (direct CLI and SDK bridge) and ACP agents get it as a separate MCP text block after
   the cell's text and images; Codex as a separate `inputText` item of the dynamic tool response. The direct OpenRouter
   engine has one text per tool message: there the note stays text, appended after the cut output
   (`render_result_with_note`). In every case it is still text the model reads, not a structured signal. A line of the
   cell's stdout, value or error that holds the header is rewritten `--- turn limit (printed by the cell) ---`, so
-  the output cannot carry a second real header; a cell can still print a sentence starting with `[termorch]`.
+  the output cannot carry a second real header; a cell can still print a sentence starting with `[orcharness]`.
   Earlier results carry no warning (only the elapsed-time note), and the instructions do not change: the prompt cache is not affected. A refused call
   carries no note. Five is a margin chosen, not measured: meant to leave room to check the work, give the answer (a
   call of its own in explicit mode) and redo a failed cell.
@@ -353,7 +353,7 @@ the machine host (desktop, SSH) has no setting and keeps 64; Terminal-Bench lift
   the next completed result, once per limit and turn (`budget_note`, details in
   [budgets-and-places.md](budgets-and-places.md), "Model note"). It travels in the same `turnLimit` field, under the
   one header: the elapsed-time (or meter) note first, then the budget note, the calls left last, each its own
-  `[termorch]` paragraph. A task without a budget never sees it.
+  `[orcharness]` paragraph. A task without a budget never sees it.
 - **Rebuilt context.** With `runtime.context` on, the result is journaled with its `turnLimit` (`tool.result`), but
   the context rebuilt from the journal leaves the field out (`project_range`, `harness/runtime/context.rs`): a note
   on calls left or on the budget speaks of the turn as it was, and a later turn must not read it as current.
@@ -388,7 +388,7 @@ Sub-agents (`delegate`) have their own bound, `MAX_CELLS` (60, unmeasured, `harn
 refused with a request for the report, and the sub-agent is stopped after five more (`MAX_DENIED_AFTER_LIMIT`). The
 reviewer has `maxCells` (above).
 
-**A response cut by the output limit.** termorch never sees the provider's request; it reads what the engine
+**A response cut by the output limit.** orcharness never sees the provider's request; it reads what the engine
 reports and continues the same engine session with a new prompt:
 
 | Case | Continuations per turn | Prompt sent | `cause` |
@@ -404,7 +404,7 @@ was cut again, with no cell; the attempts each took about 20 minutes and 128,000
 (commit 94728aa, was 2): one turn met five stalled API streams. 3 with d66e0cb, unmeasured (the server flag behind
 `resumable` was off). What a continuation costs: one more request that reads the session's whole context again
 (mostly from the cache), plus what the model writes. What is lost: a reasoning cut loses the reasoning; Claude Code
-drops it and termorch sends none of it back (a prompt quoting it was refused as `[reasoning_extraction]`). A cut
+drops it and orcharness sends none of it back (a prompt quoting it was refused as `[reasoning_extraction]`). A cut
 tool call never reaches the kernel: Claude Code reports the error instead of the call, nothing runs, and the
 continuation says so. Whether Claude Code keeps the cut text in its own history is not verified. Each continuation
 journals `runtime.turn_continued` (`error`, `attempt`, `max`, `cause`) after the budget and the runtime's room are
@@ -414,18 +414,18 @@ and the engine's error otherwise. Claude Code had already ended that request, so
 message goes on in the same session.
 
 Codex runs its own loop in the app-server; its protocol (0.172.0) has no error code for an output cut, and a dynamic
-tool call reaches termorch only with its complete arguments. A turn Codex reports as failed is not continued unless its
+tool call reaches orcharness only with its complete arguments. A turn Codex reports as failed is not continued unless its
 refusal is temporary (above); the next message goes on in the same thread. What Codex does itself with a cut response is not verified. The direct
 OpenRouter engine fails the turn on `finish_reason: length`.
 
 Tests: `kernel/cli/tests/end_to_end/tool_call_limit.rs` (scripted engine: the note on the last five calls only, the call past the
-limit not run, checkpoint before `turn.failed`, the next message); in `termorch-kernel-engine-claude/tests/claude.rs`
+limit not run, checkpoint before `turn.failed`, the next message); in `orcharness-kernel-engine-claude/tests/claude.rs`
 (fake Claude Code `FAKE_TURN=tools`, `cut_tool`, `cut_once`, `cut_always`)
 `the_tool_call_limit_interrupts_claude_code_and_the_next_message_keeps_its_session`,
 `a_tool_call_cut_in_its_arguments_never_runs_and_the_turn_continues`,
 `after_the_continuations_are_spent_the_next_message_goes_on_in_the_same_session`,
 `a_response_cut_by_the_output_limit_continues_in_the_same_turn`, `continuations_stop_after_four_and_the_turn_fails`,
-`two_reasoning_cuts_fail_after_one_continuation`; in `termorch-kernel-engine-codex/tests/codex.rs` (fake app-server
+`two_reasoning_cuts_fail_after_one_continuation`; in `orcharness-kernel-engine-codex/tests/codex.rs` (fake app-server
 `FAKE_TURN=tools`, `fail_once`) `the_tool_call_limit_interrupts_the_codex_turn_and_the_next_message_keeps_the_thread`
 and `a_failed_codex_turn_is_not_continued_and_the_next_message_keeps_the_thread`. The end-to-end tests also cover a
 background command running at the limit and a native turn with a confirmed and an unconfirmed stop; the engine tests
@@ -743,7 +743,7 @@ Tests (fakes with a lifetime of their own, 20 to 30 s, so a missed stop fails in
   `tools`: the open call answered "Operation aborted", the same process and session take the next message) and
   `a_stop_before_the_first_frame_is_seen_at_once_and_keeps_the_session` (`stall_once`),
   `..._on_a_new_agent` (fake ACP agent) and `..._in_the_kept_thread` (fake Codex `hang_once`); in the host,
-  through `termorch-kerneld` and the scripted Codex (`tests/termorch-kerneld.rs`),
+  through `orcharness-kerneld` and the scripted Codex (`tests/orcharness-kerneld.rs`),
   `harness_stop_ends_a_silent_turn_and_the_session_takes_the_next_message` (`server_methods` lists it; ended within
   3 s of the Stop; a second Stop and a Stop with no turn harmless; the next two messages run to their end in the same
   thread, the message sent at once after an idle Stop gets its cell's whole result),
@@ -758,7 +758,7 @@ Tests (fakes with a lifetime of their own, 20 to 30 s, so a missed stop fails in
   result not given) in `kernel/cli/tests/end_to_end/stop.rs`;
   `session::tests::a_user_stop_raises_no_turn_stop_on_native_opencode` (the decision only, on
   `Isolation::Native`; no native turn was stopped through `harness_stop`: read in the code). The
-  `termorch-kerneld` cell test also checks that no reply ever reached the withheld call, and the `runtime.context` one that
+  `orcharness-kerneld` cell test also checks that no reply ever reached the withheld call, and the `runtime.context` one that
   the next prompt went to a new thread (the fake gives each thread its own id).
 
 The SDK bridge path of Claude Code was not run (bridge not built here), and no real engine was stopped.

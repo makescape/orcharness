@@ -2,7 +2,7 @@
 //! the journal projected as a conversation (the shape of Cursor's
 //! `agent-transcripts`). The journal stays the source of truth: a transcript
 //! holds nothing the journal does not, is already redacted, and can always be
-//! rebuilt from it ([`rebuild`], `termorch-kernel journal transcript --rebuild`).
+//! rebuilt from it ([`rebuild`], `orcharness-kernel journal transcript --rebuild`).
 //!
 //! Each line is an [`Entry`] that carries the `seq` of the journal event it
 //! comes from, so a reader can tell how far the file is up to date.

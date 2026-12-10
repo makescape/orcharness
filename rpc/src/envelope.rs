@@ -1,6 +1,6 @@
 //! One call per line of JSON: `{"id", "method", "params"}` in, `{"id", "result"}` or
 //! `{"id", "error"}` out, and `{"event": …}` lines pushed in between. The same for
-//! `termorch-kernel-server` behind `ssh` and for `termorch-kerneld` behind its socket.
+//! `orcharness-kernel-server` behind `ssh` and for `orcharness-kerneld` behind its socket.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

@@ -11,23 +11,23 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
 
-/// Opt-in for [`CONTAINER`]: `TERMORCH_KERNEL_SANDBOX=container`.
-pub const SANDBOX_ENV: &str = "TERMORCH_KERNEL_SANDBOX";
+/// Opt-in for [`CONTAINER`]: `ORCHARNESS_KERNEL_SANDBOX=container`.
+pub const SANDBOX_ENV: &str = "ORCHARNESS_KERNEL_SANDBOX";
 /// Backend of a Linux container made for one run (Terminal-Bench, CI): the
 /// container is the boundary, so children run unwrapped and see its whole
 /// file system and network. Never chosen implicitly.
 pub const CONTAINER: &str = "container";
 /// Whether this build has [`CONTAINER`] at all: only the Terminal-Bench binary
-/// (`--features tbench`). Without it, `TERMORCH_KERNEL_SANDBOX=container` is ignored and
+/// (`--features tbench`). Without it, `ORCHARNESS_KERNEL_SANDBOX=container` is ignored and
 /// Linux fails closed.
 pub const CONTAINER_BUILD: bool = cfg!(feature = "container");
-/// Fallback of `termorch-kernel-server` on a machine reached over SSH whose kernel cannot
+/// Fallback of `orcharness-kernel-server` on a machine reached over SSH whose kernel cannot
 /// confine (no Landlock ABI 4 or user namespaces, see `settle_server_backend`), or
-/// when asked with `TERMORCH_KERNEL_SANDBOX=host`: children run unwrapped, with the rights of
+/// when asked with `ORCHARNESS_KERNEL_SANDBOX=host`: children run unwrapped, with the rights of
 /// the account the user logged in with, as T3 Code and Orca do. Plan mode and
 /// read-only sub-agents promise what it cannot hold: refused there.
 pub const HOST: &str = "host";
-/// Whether this build has [`HOST`] at all: only `termorch-kernel-server`.
+/// Whether this build has [`HOST`] at all: only `orcharness-kernel-server`.
 pub const HOST_BUILD: bool = cfg!(feature = "host");
 /// Native backend of Windows.
 pub const APPCONTAINER: &str = "appcontainer";
@@ -35,8 +35,8 @@ pub const APPCONTAINER: &str = "appcontainer";
 /// has them; Landlock and seccomp alone where the namespaces are refused, a
 /// partial confinement [`partial_reason`] says (see `linux`).
 pub const LANDLOCK: &str = "landlock";
-/// `TERMORCH_KERNEL_SANDBOX=none`: no backend on any platform, macOS included. Only
-/// ever makes termorch refuse; the tests use it to prove nothing starts then.
+/// `ORCHARNESS_KERNEL_SANDBOX=none`: no backend on any platform, macOS included. Only
+/// ever makes orcharness refuse; the tests use it to prove nothing starts then.
 pub const NONE: &str = "none";
 
 pub fn backend() -> Option<&'static str> {
@@ -79,7 +79,7 @@ fn linux_available() -> bool {
 /// The native backend when there is one; elsewhere the container backend only when asked for and
 /// actually inside a container, so a forgotten variable on a workstation still
 /// fails closed. Linux's own backend comes after the explicit choices (probed
-/// only then), so that the bench in its container and `termorch-kernel-server` keep theirs.
+/// only then), so that the bench in its container and `orcharness-kernel-server` keep theirs.
 fn choose_backend(
     native: Option<&'static str>,
     opt_in: Option<&OsStr>,
@@ -101,17 +101,17 @@ fn choose_backend(
     linux().then_some(LANDLOCK)
 }
 
-/// Why `termorch-kernel-server` runs [`HOST`], kept by `settle_server_backend`.
+/// Why `orcharness-kernel-server` runs [`HOST`], kept by `settle_server_backend`.
 static HOST_REASON: OnceLock<&'static str> = OnceLock::new();
 /// The reason of [`HOST`] chosen by its variable rather than for want of a sandbox.
-const HOST_ASKED: &str = "TERMORCH_KERNEL_SANDBOX=host: no sandbox, as asked";
+const HOST_ASKED: &str = "ORCHARNESS_KERNEL_SANDBOX=host: no sandbox, as asked";
 
-/// The backend of `termorch-kernel-server`, chosen once when its daemon starts, before any
+/// The backend of `orcharness-kernel-server`, chosen once when its daemon starts, before any
 /// thread: it may set [`SANDBOX_ENV`], which every child inherits. This machine's own
 /// backend when it confines (Landlock, probed as the Linux app does), so that Plan and
 /// read-only sub-agents hold there too; otherwise [`HOST`], with the reason the Linux
 /// app would refuse with, kept for [`host_reason`]. An explicit choice wins:
-/// `TERMORCH_KERNEL_SANDBOX=host` forces the fallback, `none` refuses everything.
+/// `ORCHARNESS_KERNEL_SANDBOX=host` forces the fallback, `none` refuses everything.
 #[cfg(feature = "host")]
 pub fn settle_server_backend() -> Option<&'static str> {
     let asked = std::env::var_os(SANDBOX_ENV);
@@ -122,7 +122,7 @@ pub fn settle_server_backend() -> Option<&'static str> {
     backend()
 }
 
-/// `Some(reason)` when `termorch-kernel-server` falls back to [`HOST`]; `None` when it keeps
+/// `Some(reason)` when `orcharness-kernel-server` falls back to [`HOST`]; `None` when it keeps
 /// what [`backend`] gives (`native`, probed only without an explicit choice).
 #[cfg(any(feature = "host", test))]
 fn server_fallback(
@@ -160,7 +160,7 @@ pub fn partial_reason() -> Option<&'static str> {
     None
 }
 
-/// Children run without any wrapper: the boundary is outside termorch.
+/// Children run without any wrapper: the boundary is outside orcharness.
 pub fn unwrapped() -> bool {
     matches!(backend(), Some(CONTAINER | HOST))
 }
@@ -173,7 +173,7 @@ fn in_container() -> bool {
 /// Why [`backend`] is `None`, for the error shown before anything is created.
 pub fn unsupported_reason() -> &'static str {
     if std::env::var_os(SANDBOX_ENV).is_some_and(|v| v == NONE) {
-        return "TERMORCH_KERNEL_SANDBOX=none: sandbox refused, as asked";
+        return "ORCHARNESS_KERNEL_SANDBOX=none: sandbox refused, as asked";
     }
     #[cfg(target_os = "linux")]
     let linux = linux::status().err();
@@ -181,13 +181,13 @@ pub fn unsupported_reason() -> &'static str {
     let linux: Option<&'static str> = None;
     let asked = std::env::var_os(SANDBOX_ENV).is_some_and(|v| v == CONTAINER);
     if asked && !CONTAINER_BUILD {
-        "TERMORCH_KERNEL_SANDBOX=container: mode reserved for the Terminal-Bench bench, absent from this binary (built without the `tbench` feature)"
+        "ORCHARNESS_KERNEL_SANDBOX=container: mode reserved for the Terminal-Bench bench, absent from this binary (built without the `tbench` feature)"
     } else if asked && !in_container() {
-        "TERMORCH_KERNEL_SANDBOX=container outside a container (neither /.dockerenv nor /run/.containerenv)"
+        "ORCHARNESS_KERNEL_SANDBOX=container outside a container (neither /.dockerenv nor /run/.containerenv)"
     } else if let Some(reason) = linux {
         reason
     } else {
-        "Seatbelt (macOS), AppContainer (Windows, launcher termorch-kernel-sandbox-launch required), Landlock (Linux) or, in a dedicated container, TERMORCH_KERNEL_SANDBOX=container"
+        "Seatbelt (macOS), AppContainer (Windows, launcher orcharness-kernel-sandbox-launch required), Landlock (Linux) or, in a dedicated container, ORCHARNESS_KERNEL_SANDBOX=container"
     }
 }
 
@@ -356,7 +356,7 @@ mod tests {
             Some(expected)
         );
         assert_eq!(probed.replace(false), !CONTAINER_BUILD);
-        // termorch-kernel-server keeps the account's rights.
+        // orcharness-kernel-server keeps the account's rights.
         let host = Some(OsStr::new(HOST));
         let expected = if HOST_BUILD { HOST } else { LANDLOCK };
         assert_eq!(choose_backend(None, host, false, landlock), Some(expected));
@@ -365,8 +365,8 @@ mod tests {
     }
 
     #[test]
-    fn termorch_kernel_server_keeps_the_machine_sandbox_and_falls_back_to_host_only_with_a_reason()
-    {
+    fn orcharness_kernel_server_keeps_the_machine_sandbox_and_falls_back_to_host_only_with_a_reason(
+    ) {
         let refusal = || "Linux: kernel without Landlock";
         let never = || -> Option<&'static str> { panic!("probed despite an explicit choice") };
         // Landlock there: kept, as in the Linux app.
@@ -385,7 +385,7 @@ mod tests {
             server_fallback(Some(OsStr::new(NONE)), never, refusal),
             None
         );
-        // Any other value is no choice of termorch-kernel-server's: probed as without one.
+        // Any other value is no choice of orcharness-kernel-server's: probed as without one.
         assert_eq!(
             server_fallback(Some(OsStr::new(CONTAINER)), || None, refusal),
             Some("Linux: kernel without Landlock")
@@ -395,7 +395,7 @@ mod tests {
         }
     }
 
-    /// Meaningful on Linux, inside a container, with `TERMORCH_KERNEL_SANDBOX=container`
+    /// Meaningful on Linux, inside a container, with `ORCHARNESS_KERNEL_SANDBOX=container`
     /// (the bench check runs these test binaries there); a no-op elsewhere.
     fn container_opt_in_inside_a_container() -> bool {
         !cfg!(target_os = "macos")

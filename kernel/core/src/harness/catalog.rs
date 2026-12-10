@@ -39,7 +39,7 @@ pub struct FolderCatalog {
 impl Harness {
     /// What a task started in `folder` on `engine` would list: its project's skills and
     /// agents only once the user trusted them as they are, the user's skills of that
-    /// engine, the user's and termorch's own agents, resolved against `agents`, its
+    /// engine, the user's and orcharness's own agents, resolved against `agents`, its
     /// source of sub-agents; no agent without one, as a task that cannot delegate.
     /// Nothing is journaled, nothing started.
     ///
@@ -88,10 +88,10 @@ impl Harness {
     /// as its placement decides: the repository's checkout for a worktree, the folder
     /// itself otherwise.
     fn task_root(&self, folder: &Path) -> Result<(PathBuf, String), HarnessError> {
-        let folder = termorch_kernel_platform::canonicalize(folder)?;
+        let folder = orcharness_kernel_platform::canonicalize(folder)?;
         match placement::placement(&self.config.data_dir, &folder).map_err(HarnessError::Trust)? {
             Placement::Worktree => {
-                let root = termorch_kernel_git::repository_root(&folder)?;
+                let root = orcharness_kernel_git::repository_root(&folder)?;
                 let dir = relative_dir(&root, &folder);
                 Ok((root, dir))
             }
@@ -154,13 +154,13 @@ mod tests {
         );
         write(
             &project,
-            ".termorch/agents/tester.md",
+            ".orcharness/agents/tester.md",
             &front("tester", "model: codex:default\n"),
         );
         // On an engine the task cannot delegate to: a task leaves it out, so does the list.
         write(
             &project,
-            ".termorch/agents/far.md",
+            ".orcharness/agents/far.md",
             &front("far", "model: opencode:default\n"),
         );
         write(&user, "skills/zeta/SKILL.md", &front("zeta", ""));
@@ -176,7 +176,7 @@ mod tests {
         let approver = Arc::new(StaticApprover(Decision::Allow));
         let harness = Harness::open(config, approver, Arc::new(NullSink)).unwrap();
 
-        // Untrusted: the user's and termorch's only.
+        // Untrusted: the user's and orcharness's only.
         let catalog = harness
             .folder_catalog(&project, RulesFor::Claude, Some(&Source))
             .unwrap();
@@ -236,8 +236,8 @@ mod tests {
     }
 
     /// The user's skills are those of the engine the session runs on: Claude Code's
-    /// folder for Claude, Codex's for Codex, each name once, termorch's for another
-    /// engine. (Issue #102: every engine got termorch's, so none of the user's.)
+    /// folder for Claude, Codex's for Codex, each name once, orcharness's for another
+    /// engine. (Issue #102: every engine got orcharness's, so none of the user's.)
     #[test]
     fn the_user_s_skills_are_those_of_the_session_s_engine() {
         use crate::harness::NativeUserSkills;
@@ -254,11 +254,11 @@ mod tests {
         write(&home, ".codex/skills/review/SKILL.md", &front("review", ""));
         write(
             &home,
-            ".config/termorch/skills/own/SKILL.md",
+            ".config/orcharness/skills/own/SKILL.md",
             &front("own", ""),
         );
         let mut config = HarnessConfig::new(dir.path().join("data"));
-        config.user_skills = Some(home.join(".config/termorch/skills"));
+        config.user_skills = Some(home.join(".config/orcharness/skills"));
         config.native_user_skills = [
             (RulesFor::Claude, ".claude/skills"),
             (RulesFor::Codex, ".agents/skills"),

@@ -3,12 +3,12 @@
 //! entry, a directory, a link, a path that climbs out or is absolute. Its sha256 was
 //! checked before, so a refusal says the release changed shape, not that it was forged.
 use flate2::read::GzDecoder;
+use orcharness_kernel_engine_acp::setup::Archive;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Component, Path};
-use termorch_kernel_engine_acp::setup::Archive;
 
-/// Larger than any program termorch installs (OpenCode 2.2.6: 259 MB on Linux).
+/// Larger than any program orcharness installs (OpenCode 2.2.6: 259 MB on Linux).
 const MAX_PROGRAM: u64 = 1024 * 1024 * 1024;
 
 fn text(error: impl std::fmt::Display) -> String {

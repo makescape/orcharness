@@ -6,7 +6,7 @@ use std::{fs, io::ErrorKind, path::Path};
 const MAX_PARTIAL: usize = 512;
 const MAX_ENTRIES: usize = 200;
 
-pub use termorch_rpc::files::{Browse, BrowseEntry};
+pub use orcharness_rpc::files::{Browse, BrowseEntry};
 
 /// `~` and `~/…` start from the account's home directory; nothing means that directory itself.
 fn expand(partial: &str, home: Option<&Path>) -> Result<String, String> {
@@ -85,7 +85,7 @@ mod tests {
     fn tree() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         for dir in [
-            "Code/termorch/.git",
+            "Code/orcharness/.git",
             "Code/colis",
             "code-old",
             ".cache",
@@ -93,7 +93,7 @@ mod tests {
         ] {
             fs::create_dir_all(root.path().join(dir)).unwrap();
         }
-        fs::write(root.path().join("Code/termorch.txt"), "not a folder").unwrap();
+        fs::write(root.path().join("Code/orcharness.txt"), "not a folder").unwrap();
         root
     }
 
@@ -141,10 +141,10 @@ mod tests {
     fn a_repository_is_marked_and_files_stay_out() {
         let root = tree();
         let listing = browse("~/Code/", Some(root.path())).unwrap();
-        assert_eq!(names(&listing), ["colis", "termorch"]);
+        assert_eq!(names(&listing), ["colis", "orcharness"]);
         assert!(!listing.entries[0].git);
         assert!(listing.entries[1].git);
-        assert!(listing.entries[1].path.ends_with("termorch"));
+        assert!(listing.entries[1].path.ends_with("orcharness"));
     }
 
     #[test]
@@ -153,7 +153,7 @@ mod tests {
         let listing = browse("~/nowhere/", Some(root.path())).unwrap();
         assert!(listing.entries.is_empty());
         assert!(posix(Path::new(&listing.parent)).ends_with("nowhere"));
-        assert!(browse("code/termorch", Some(root.path())).is_err());
+        assert!(browse("code/orcharness", Some(root.path())).is_err());
         assert!(browse("~other/code", Some(root.path())).is_err());
         assert!(browse("~/", None).is_err());
         assert!(browse(&"/a".repeat(300), None).is_err());

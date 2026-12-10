@@ -1,4 +1,4 @@
-//! The search of one task's worktree: what `termorch.grep` runs. Phase 1 reads
+//! The search of one task's worktree: what `orcharness.grep` runs. Phase 1 reads
 //! every file git sees; phase 2 (flag `search.index`) reads only the index
 //! candidates of the base commit plus the files changed since. Both read the
 //! same files in the same order, so they give the same reply.
@@ -19,7 +19,7 @@ pub enum SearchError {
     #[error(transparent)]
     Request(#[from] RequestError),
     #[error("git: {0}")]
-    Git(#[from] termorch_kernel_git::GitError),
+    Git(#[from] orcharness_kernel_git::GitError),
     #[error("worktree: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -143,7 +143,7 @@ impl WorktreeSearch {
     }
 
     fn plan_scan(&self, filter: &PathFilter, index: IndexState) -> Result<Plan, SearchError> {
-        let listing = termorch_kernel_git::files::list(&self.root)?;
+        let listing = orcharness_kernel_git::files::list(&self.root)?;
         Ok(Plan {
             paths: listing
                 .paths

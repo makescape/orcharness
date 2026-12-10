@@ -1,7 +1,7 @@
 //! The recap of the earlier turns given to an engine that starts a new conversation.
 
+use orcharness_kernel_store::journal::Event;
 use serde_json::Value;
-use termorch_kernel_store::journal::Event;
 
 /// Longest recap given to the engine; the oldest turns go first.
 const RECAP_MAX_CHARS: usize = 12_000;
@@ -60,7 +60,7 @@ impl PastTurn {
             part.push_str(&format!("Turn {n} failed: {failure}\n"));
         } else if self.interrupted || !self.ended {
             part.push_str(&format!(
-                "Turn {n} was cut off when termorch stopped: its last cell may not have \
+                "Turn {n} was cut off when orcharness stopped: its last cell may not have \
                  finished and no checkpoint covers it. Check the worktree before going on.\n"
             ));
         }
@@ -171,7 +171,8 @@ const REOPENED: &str = "This task was reopened after the harness restarted. Your
     memory by earlier cells are gone, except the variables the first cell's result says were \
     restored.";
 
-const RESTARTED: &str = "Your engine process stopped and termorch started a new one: your earlier \
+const RESTARTED: &str =
+    "Your engine process stopped and orcharness started a new one: your earlier \
     conversation is gone; below is what the journal kept of it. The worktree still holds every \
     change of the earlier turns. The Python kernel was not restarted with the engine: what \
     earlier cells kept in memory is still there, unless a cell result says the kernel restarted.";
@@ -221,7 +222,7 @@ pub fn switched_recap(events: &[Event], from: &str, to: &str) -> String {
 }
 
 fn recap_after(head: &str, events: &[Event]) -> String {
-    let edits = termorch_kernel_store::turn_edits::TurnEdits::read(events);
+    let edits = orcharness_kernel_store::turn_edits::TurnEdits::read(events);
     let events: Vec<_> = events
         .iter()
         .filter(|event| edits.keeps(event))
@@ -820,7 +821,7 @@ mod tests {
         let recap = recap(&events);
         assert!(!recap.contains("Turn 1 was cut off"));
         assert!(recap.contains("Your last message in turn 2:\nWriting median"));
-        assert!(recap.contains("Turn 2 was cut off when termorch stopped"));
+        assert!(recap.contains("Turn 2 was cut off when orcharness stopped"));
     }
 
     #[test]

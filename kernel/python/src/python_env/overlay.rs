@@ -15,9 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// In the task's `site-packages`: the shared one's path, one line.
-pub const PTH: &str = "termorch-shared.pth";
+pub const PTH: &str = "orcharness-shared.pth";
 
-/// The environment a task's kernel takes from termorch's.
+/// The environment a task's kernel takes from orcharness's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskEnv {
     /// The shared environment the kernel's interpreter belongs to.

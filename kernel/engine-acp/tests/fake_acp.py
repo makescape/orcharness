@@ -10,7 +10,7 @@ FAKE_MODELS=1            declares a model option and a `plan` mode in `session/n
 FAKE_REFUSE_MODEL=m      `session/set_config_option` and `session/set_model` refuse the model m
 FAKE_TURN=tool           permission for run_code, one run_code through MCP, a reply, usage
 FAKE_TURN=client         an edit and a command of its own, through fs/* and terminal/*
-FAKE_TURN=own            a tool of its own that edits without termorch
+FAKE_TURN=own            a tool of its own that edits without orcharness
 FAKE_TURN=fetch          asks permission to fetch a page
 FAKE_TURN=text           a reply only
 FAKE_TURN=wait           a reply once the file FAKE_RELEASE (default `<FAKE_LOG>.release`) exists,
@@ -139,7 +139,7 @@ def turn(rid, params):
         ask("session/request_permission", {"sessionId": session, "toolCall": call, "options": [
             {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
             {"optionId": "reject", "name": "Reject", "kind": "reject_once"}]})
-        code = "termorch.write_file('hello.txt', 'bonjour\\n')\nprint(6 * 7)"
+        code = "orcharness.write_file('hello.txt', 'bonjour\\n')\nprint(6 * 7)"
         result = state["mcp"].call("tools/call", {"name": "run_code", "arguments": {"code": code}})
         log({"tool_result": result})
         update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"})
@@ -172,7 +172,7 @@ def turn(rid, params):
         update(session, dict(run, sessionUpdate="tool_call"))
         created = ask("terminal/create", {"sessionId": session, "command": "sh",
                                           "args": ["-c", "echo outside; echo error >&2; exit 3"],
-                                          "env": [{"name": "TERMORCH_KERNEL_FAKE", "value": "1"}]})
+                                          "env": [{"name": "ORCHARNESS_KERNEL_FAKE", "value": "1"}]})
         if "result" in created:
             tid = created["result"]["terminalId"]
             ask("terminal/output", {"sessionId": session, "terminalId": tid})
@@ -238,7 +238,7 @@ def turn(rid, params):
         call = {"toolCallId": "q1", "title": "run_code", "kind": "other", "status": "pending"}
         update(session, dict(call, sessionUpdate="tool_call"))
         if os.path.exists(marker):
-            code = "termorch.write_file('partial.txt', 'half\\n')\nprint('written')"
+            code = "orcharness.write_file('partial.txt', 'half\\n')\nprint('written')"
             state["mcp"].call("tools/call", {"name": "run_code", "arguments": {"code": code}})
             update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "q1", "status": "completed"})
             os.remove(marker)
@@ -246,7 +246,7 @@ def turn(rid, params):
                   "message": "You've hit your weekly limit · resets Nov 30, 4am"}})
             return
         code = ("text = open('partial.txt').read()\n"
-                "termorch.write_file('done.txt', text + 'fin\\n')\nprint(text.strip())")
+                "orcharness.write_file('done.txt', text + 'fin\\n')\nprint(text.strip())")
         result = state["mcp"].call("tools/call", {"name": "run_code", "arguments": {"code": code}})
         update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "q1", "status": "completed"})
         text(session, "Resumed: " + result["result"]["content"][0]["text"].split("\n")[0])

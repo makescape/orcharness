@@ -1,10 +1,10 @@
 //! The manifest of a factory reset, written before it starts: what it will remove and the
 //! phases done, so an interrupted reset resumes where it stopped.
 use super::fs;
+use orcharness_rpc::reset::ResetReport;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use termorch_rpc::reset::ResetReport;
 
 pub(super) const PHASES: [&str; 7] = [
     "gate",
@@ -82,7 +82,7 @@ impl Manifest {
                 return Err("invalid Git repository in the manifest".into());
             }
             for task in tasks {
-                termorch_kernel_git::validate_task_id(task).map_err(|e| e.to_string())?;
+                orcharness_kernel_git::validate_task_id(task).map_err(|e| e.to_string())?;
             }
         }
         for reference in &self.keychain_references {
@@ -97,13 +97,13 @@ impl Manifest {
             return Err("invalid keychain inventory".into());
         }
         for account in &self.claude_accounts {
-            let id = termorch_kernel_engine_claude::accounts::AccountId::parse(account)
+            let id = orcharness_kernel_engine_claude::accounts::AccountId::parse(account)
                 .map_err(|e| e.to_string())?;
             if id.is_cli() || account == "codex-cli" {
                 return Err("borrowed account in the manifest: refused".into());
             }
             if self.claude_homes.get(account)
-                != Some(&termorch_kernel_engine_claude::accounts::account_dir(
+                != Some(&orcharness_kernel_engine_claude::accounts::account_dir(
                     data, &id,
                 ))
             {

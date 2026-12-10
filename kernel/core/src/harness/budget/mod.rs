@@ -244,7 +244,7 @@ mod tests {
         .unwrap();
         let mut spend = Spend::default();
         spend.start_turn();
-        let source = json!({ "source": "engine", "engine": "termorch-claude" });
+        let source = json!({ "source": "engine", "engine": "orcharness-claude" });
         let long = [usage("gpt-6.2-sol", 300_000, 0)];
         harness
             .count("u", &mut spend, 1, source.clone(), &long)
@@ -259,7 +259,7 @@ mod tests {
 
         let written = usages(&harness, "u");
         assert_eq!(written.len(), 3);
-        assert_eq!(written[0]["engine"], "termorch-claude");
+        assert_eq!(written[0]["engine"], "orcharness-claude");
         // The floor of the long request: 1.5 $, as the budget counted it.
         let models = &written[1]["models"];
         assert!((models[0]["usd"].as_f64().unwrap() - 1.5).abs() < 1e-9);

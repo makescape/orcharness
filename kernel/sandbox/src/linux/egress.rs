@@ -168,7 +168,7 @@ pub(crate) fn start_helper(plan: &Plan, lane: Lane) -> Result<(OwnedFd, libc::pi
             };
             let confined = confine(&own);
             if let Err(reason) = confined {
-                eprintln!("termorch-kernel-sandbox-launch: network egress: {reason}");
+                eprintln!("orcharness-kernel-sandbox-launch: network egress: {reason}");
                 std::process::exit(SETUP_FAILED);
             }
             let (answer, workers) = lane.helper(plan.loopback_ports.clone());
@@ -886,7 +886,7 @@ fn start_forwarder(
             };
             let confined = confine(&nothing);
             if let Err(reason) = confined {
-                eprintln!("termorch-kernel-sandbox-launch: network relay: {reason}");
+                eprintln!("orcharness-kernel-sandbox-launch: network relay: {reason}");
                 std::process::exit(SETUP_FAILED);
             }
             let forwarder = Forwarder::new(listeners, helper, LIMITS);

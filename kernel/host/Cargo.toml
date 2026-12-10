@@ -1,5 +1,5 @@
 [package]
-name = "termorch-kernel-host"
+name = "orcharness-kernel-host"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,43 +7,43 @@ publish.workspace = true
 
 [features]
 default = ["orchestration"]
-# Forwarded to termorch-kernel-core: workers, plans and the review loop (frozen, see termorch-kernel-core).
-orchestration = ["termorch-kernel-core/orchestration"]
-# termorch-kernel-server: the sandbox backend of an SSH host.
-server = ["termorch-kernel-sandbox/host"]
+# Forwarded to orcharness-kernel-core: workers, plans and the review loop (frozen, see orcharness-kernel-core).
+orchestration = ["orcharness-kernel-core/orchestration"]
+# orcharness-kernel-server: the sandbox backend of an SSH host.
+server = ["orcharness-kernel-sandbox/host"]
 # Antigravity (`agy`), the native ACP agent on standby: its registry entry exists only in a
 # build with this feature (`docs/agents/acp-native-agents.md`). Off by default.
-agy = ["termorch-kernel-engine-acp/agy"]
+agy = ["orcharness-kernel-engine-acp/agy"]
 
 [[bin]]
-name = "termorch-kernel-server"
-path = "src/bin/termorch-kernel-server.rs"
+name = "orcharness-kernel-server"
+path = "src/bin/orcharness-kernel-server.rs"
 required-features = ["server"]
 
-# termorch-kernel-server from the outside, on Linux (DEV-ESC-86): `cd harness && cargo test -p termorch-kernel-host
-# --features server --test termorch_kernel_server`, never with the app.
+# orcharness-kernel-server from the outside, on Linux (DEV-ESC-86): `cd harness && cargo test -p orcharness-kernel-host
+# --features server --test orcharness_kernel_server`, never with the app.
 [[test]]
-name = "termorch_kernel_server"
+name = "orcharness_kernel_server"
 required-features = ["server"]
 
-# termorch-kerneld: the daemon of this machine, with its sandbox (DEV-ESC-46). The app starts
+# orcharness-kerneld: the daemon of this machine, with its sandbox (DEV-ESC-46). The app starts
 # its own executable instead; this binary serves the tests and a machine without window.
 [[bin]]
-name = "termorch-kerneld"
-path = "src/bin/termorch-kerneld.rs"
+name = "orcharness-kerneld"
+path = "src/bin/orcharness-kerneld.rs"
 
 [dependencies]
-termorch-kernel-api.workspace = true
-termorch-kernel-core.workspace = true
-termorch-kernel-engine-acp.workspace = true
-termorch-kernel-engine-claude.workspace = true
-termorch-kernel-engine-codex.workspace = true
-termorch-kernel-git.workspace = true
-termorch-kernel-python.workspace = true
-termorch-kernel-platform.workspace = true
-termorch-rpc.workspace = true
-termorch-kernel-sandbox.workspace = true
-termorch-kernel-store.workspace = true
+orcharness-kernel-api.workspace = true
+orcharness-kernel-core.workspace = true
+orcharness-kernel-engine-acp.workspace = true
+orcharness-kernel-engine-claude.workspace = true
+orcharness-kernel-engine-codex.workspace = true
+orcharness-kernel-git.workspace = true
+orcharness-kernel-python.workspace = true
+orcharness-kernel-platform.workspace = true
+orcharness-rpc.workspace = true
+orcharness-kernel-sandbox.workspace = true
+orcharness-kernel-store.workspace = true
 ignore.workspace = true
 base64.workspace = true
 # `clock`: the local time zone of the schedules, daylight saving time included; `serde`: their state.

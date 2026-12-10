@@ -26,7 +26,7 @@ export function kernelServer(definitions: Definition[], call: Call, warn: (text:
     const schema = objectSchema(definition)
     if (schema instanceof Error) {
       if (definition.name === 'run_code') throw schema
-      warn(`[termorch] ${schema.message}\n`)
+      warn(`[orcharness] ${schema.message}\n`)
       continue
     }
     kernel.instance.registerTool(definition.name, { description: definition.description, inputSchema: schema },

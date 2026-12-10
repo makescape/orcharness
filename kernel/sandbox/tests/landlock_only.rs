@@ -1,29 +1,29 @@
 //! The read-only kernel of the bench container, without namespaces (feature
 //! `container`): what it cannot do to the task's files and processes, with real
 //! processes and Python as the probe. Meant for Docker's default seccomp profile,
-//! as root and as another uid, with `TERMORCH_KERNEL_SANDBOX=container`; skipped (and
+//! as root and as another uid, with `ORCHARNESS_KERNEL_SANDBOX=container`; skipped (and
 //! said) anywhere else.
 #![cfg(all(target_os = "linux", feature = "container"))]
+use orcharness_kernel_sandbox::testing::skip;
+use orcharness_kernel_sandbox::{
+    container_read_only, container_read_only_command, default_denied_roots, SandboxProfile,
+    Services, CONTAINER,
+};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use termorch_kernel_sandbox::testing::skip;
-use termorch_kernel_sandbox::{
-    container_read_only, container_read_only_command, default_denied_roots, SandboxProfile,
-    Services, CONTAINER,
-};
 
 /// Set in the child of the fail-closed test, which runs alone with a broken launcher.
-const BROKEN_LAUNCHER_CHILD: &str = "TERMORCH_KERNEL_TEST_BROKEN_LAUNCHER";
+const BROKEN_LAUNCHER_CHILD: &str = "ORCHARNESS_KERNEL_TEST_BROKEN_LAUNCHER";
 
 #[track_caller]
 fn container_or_skip() -> bool {
-    if termorch_kernel_sandbox::backend() != Some(CONTAINER) {
+    if orcharness_kernel_sandbox::backend() != Some(CONTAINER) {
         skip(format_args!(
-            "tests the container's read-only kernel: TERMORCH_KERNEL_SANDBOX=container in a \
+            "tests the container's read-only kernel: ORCHARNESS_KERNEL_SANDBOX=container in a \
              Linux container, backend here: {}",
-            termorch_kernel_sandbox::backend().unwrap_or("none")
+            orcharness_kernel_sandbox::backend().unwrap_or("none")
         ));
         return false;
     }
@@ -53,7 +53,7 @@ struct Tree {
 
 fn tree() -> Tree {
     let dir = tempfile::tempdir().unwrap();
-    let root = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+    let root = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
     let task = root.join("task");
     let scratch = root.join("scratch");
     std::fs::create_dir_all(task.join(".git")).unwrap();
@@ -70,7 +70,7 @@ fn tree() -> Tree {
     }
 }
 
-/// The read-only kernel's profile, as `termorch-kernel-python` builds it: the scratch
+/// The read-only kernel's profile, as `orcharness-kernel-python` builds it: the scratch
 /// directory writable, the task readable, the default denied roots, no network.
 fn profile(tree: &Tree) -> SandboxProfile {
     SandboxProfile {
@@ -390,8 +390,8 @@ attempt('fd9', lambda: os.fstat(9))
 /// never started unconfined. Run in a child of its own: the probe is once per process.
 #[test]
 fn a_launcher_that_cannot_confine_refuses_the_kernel() {
-    if termorch_kernel_sandbox::backend() != Some(CONTAINER) {
-        skip("tests the refusal of the container's read-only kernel: TERMORCH_KERNEL_SANDBOX=container");
+    if orcharness_kernel_sandbox::backend() != Some(CONTAINER) {
+        skip("tests the refusal of the container's read-only kernel: ORCHARNESS_KERNEL_SANDBOX=container");
         return;
     }
     if std::env::var_os(BROKEN_LAUNCHER_CHILD).is_none() {
@@ -402,7 +402,7 @@ fn a_launcher_that_cannot_confine_refuses_the_kernel() {
                 "--nocapture",
             ])
             .env(BROKEN_LAUNCHER_CHILD, "1")
-            .env("TERMORCH_KERNEL_SANDBOX_LAUNCHER", "/bin/false")
+            .env("ORCHARNESS_KERNEL_SANDBOX_LAUNCHER", "/bin/false")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);

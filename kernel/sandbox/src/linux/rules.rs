@@ -18,7 +18,7 @@ pub(crate) const MIN_ABI: i32 = 4;
 /// Landlock ABI 6 (Linux 6.12): the signal and abstract Unix socket scopes,
 /// required by the mode without namespaces (`landlock_only`).
 pub(crate) const SCOPED_ABI: i32 = 6;
-/// The ABI of the rights termorch asks for, tested on Linux 7.2 (ABI 10). What a
+/// The ABI of the rights orcharness asks for, tested on Linux 7.2 (ABI 10). What a
 /// kernel between [`MIN_ABI`] and it lacks is left out (`BestEffort`): device
 /// ioctls (5), the signal and abstract Unix socket scopes (6), which the PID
 /// namespace and seccomp hold anyway.
@@ -381,7 +381,7 @@ fn walk(
         return;
     };
     for entry in entries.flatten() {
-        let Ok(path) = termorch_kernel_platform::canonicalize(entry.path()) else {
+        let Ok(path) = orcharness_kernel_platform::canonicalize(entry.path()) else {
             continue;
         };
         if denied.iter().any(|root| {
@@ -406,7 +406,7 @@ mod tests {
     #[test]
     fn the_system_is_granted_around_the_denied_roots() {
         let dir = tempfile::tempdir().unwrap();
-        let root = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+        let root = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
         let home = root.join("home");
         for path in [
             "home/u/.ssh",
@@ -437,7 +437,7 @@ mod tests {
     #[test]
     fn a_readable_home_is_granted_around_what_it_holds_denied() {
         let dir = tempfile::tempdir().unwrap();
-        let root = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+        let root = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
         let home = root.join("home/u");
         for path in [
             "home/u/.ssh",
@@ -502,7 +502,7 @@ mod tests {
     #[test]
     fn a_held_file_replaced_by_rename_before_the_walk_stays_held() {
         let dir = tempfile::tempdir().unwrap();
-        let wt = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+        let wt = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
         std::fs::write(wt.join(".env"), "old").unwrap();
         std::fs::write(wt.join("README.md"), "").unwrap();
         let (read, write) = granted_after(std::slice::from_ref(&wt), &[wt.join(".env")], || {
@@ -524,7 +524,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let wt = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+        let wt = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
         std::fs::create_dir_all(wt.join("config")).unwrap();
         std::fs::write(wt.join("config/secret"), "").unwrap();
         std::fs::set_permissions(wt.join("config"), std::fs::Permissions::from_mode(0o0)).unwrap();
@@ -537,7 +537,7 @@ mod tests {
     #[test]
     fn without_namespaces_a_writable_root_is_granted_around_what_it_holds() {
         let dir = tempfile::tempdir().unwrap();
-        let root = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+        let root = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
         let wt = root.join("wt");
         for folder in ["wt/.git/hooks", "wt/src", "wt/.github/workflows", "other"] {
             std::fs::create_dir_all(root.join(folder)).unwrap();

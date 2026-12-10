@@ -2,7 +2,7 @@
 //! the same entries, which is what lets `journal check` compare a file with
 //! the journal.
 //!
-//! - [`harness`]: termorch's loop (consigne, messages, `run_code`), stateful
+//! - [`harness`]: orcharness's loop (consigne, messages, `run_code`), stateful
 //! - [`engines`]: what the engines report about themselves, stateless
 mod emit;
 mod engines;
@@ -243,7 +243,7 @@ mod tests {
                 ("runtime.turn_continued", CUT_NOTICE),
                 (
                     "turn.interrupted",
-                    "turn interrupted: termorch stopped before it ended",
+                    "turn interrupted: orcharness stopped before it ended",
                 ),
                 ("turn.failed", "cut"),
             ],

@@ -2,9 +2,9 @@
 //! Coordination mail is retired: only old journals still hold `mail.sent` events,
 //! and the wake path admits a task's own finished background commands (`kernel.jobs`).
 use super::{Harness, HarnessError};
+use orcharness_kernel_store::journal::Event;
 use serde_json::json;
 use std::collections::HashSet;
-use termorch_kernel_store::journal::Event;
 
 const WAKE_WINDOW_MS: i64 = 30 * 60 * 1000;
 const MAX_WAKES: usize = 10;
@@ -82,7 +82,7 @@ impl Harness {
             return Err(HarnessError::Mail("invalid request hash".into()));
         }
         // Images first, as in `record`: see there.
-        termorch_kernel_store::redact::strip_images(&mut request);
+        orcharness_kernel_store::redact::strip_images(&mut request);
         if let Some(values) = self.secret_values(task) {
             values.sanitize_value(&mut request);
         }

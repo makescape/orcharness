@@ -1,5 +1,5 @@
-//! The harness surface, one call by its method name (`termorch_rpc::METHODS`): for
-//! `termorch-kernel-server` and `termorch-kerneld` as one line of JSON, and for a client that
+//! The harness surface, one call by its method name (`orcharness_rpc::METHODS`): for
+//! `orcharness-kernel-server` and `orcharness-kerneld` as one line of JSON, and for a client that
 //! embeds the harness through its one call `harness_call`. A client sends the same names
 //! and fields wherever the harness runs. `subscribe` belongs to the connection, not here.
 use crate::api::{
@@ -11,13 +11,13 @@ use crate::engines::EngineChoice;
 use crate::logins::{account_id, email};
 use crate::workspace::Placement;
 use crate::HarnessHost;
+use orcharness_kernel_core::permissions::PermissionMode;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use termorch_kernel_core::permissions::PermissionMode;
 
-pub use termorch_rpc::envelope::{Request, Response};
+pub use orcharness_rpc::envelope::{Request, Response};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,9 +36,9 @@ struct CheckpointCall {
 #[serde(rename_all = "camelCase")]
 struct TurnFields {
     #[serde(default)]
-    runtime: Option<termorch_kernel_core::harness::RuntimeOptions>,
+    runtime: Option<orcharness_kernel_core::harness::RuntimeOptions>,
     #[serde(default)]
-    review: Option<termorch_kernel_core::harness::ReviewConfig>,
+    review: Option<orcharness_kernel_core::harness::ReviewConfig>,
     #[serde(default)]
     request_review: bool,
     consigne: String,
@@ -73,7 +73,7 @@ impl TurnFields {
 /// Plan mode promises a read-only kernel, which nothing enforces on an SSH host left
 /// without sandbox (`host`); with Landlock there, it holds as in the Linux app.
 fn refuse_plan(mode: Option<PermissionMode>) -> Result<(), String> {
-    match (mode, termorch_kernel_sandbox::host_reason()) {
+    match (mode, orcharness_kernel_sandbox::host_reason()) {
         (Some(PermissionMode::Plan), Some(reason)) => Err(format!(
             "Plan mode does not exist on this machine: nothing isolates the agent's code there ({reason})"
         )),
@@ -81,9 +81,9 @@ fn refuse_plan(mode: Option<PermissionMode>) -> Result<(), String> {
     }
 }
 
-/// `termorch-kernel-server`: this machine is reached over SSH, whatever its sandbox. Its
+/// `orcharness-kernel-server`: this machine is reached over SSH, whatever its sandbox. Its
 /// localhost and its terminals are not the window's.
-const REMOTE: bool = termorch_kernel_sandbox::HOST_BUILD;
+const REMOTE: bool = orcharness_kernel_sandbox::HOST_BUILD;
 
 fn args<T: DeserializeOwned>(params: Value) -> Result<T, String> {
     serde_json::from_value(params).map_err(invalid_params)
@@ -305,7 +305,7 @@ fn previous_resume(
 /// only beside it. `None`: the message names none, an ordinary send.
 fn send_engine(
     host: &HarnessHost,
-    named: termorch_rpc::session::SendEngine,
+    named: orcharness_rpc::session::SendEngine,
 ) -> Result<Option<crate::sessions::EngineTarget>, String> {
     let Some(engine) = named.engine else {
         if named.account.is_some() || named.instance.is_some() {
@@ -326,7 +326,7 @@ fn send_engine(
 
 /// The life of a task: start, resume, send, interrupt, close, delete, answer a card.
 fn turn_edit(host: &HarnessHost, params: Value, redo: bool) -> Result<Value, String> {
-    use termorch_rpc::session::{TurnEdit, TurnTask};
+    use orcharness_rpc::session::{TurnEdit, TurnTask};
     let call: TurnTask = args(params)?;
     let edited = host.edit_turn(&task_id(&call.task_id)?, redo)?;
     json(TurnEdit {
@@ -344,15 +344,15 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 task_id: String,
                 repo: String,
                 engine: String,
-                /// Absent (termorcli omits it): the default account.
+                /// Absent (orcli omits it): the default account.
                 #[serde(default)]
                 account: Option<String>,
-                /// The provider instance, which wins over `account`; termorcli omits it.
+                /// The provider instance, which wins over `account`; orcli omits it.
                 #[serde(default)]
                 instance: Option<String>,
                 placement: Placement,
                 permission_mode: PermissionMode,
-                /// Workers on (mode dev `workers`); termorcli omits it.
+                /// Workers on (mode dev `workers`); orcli omits it.
                 #[serde(default)]
                 workers: bool,
                 system: Option<String>,
@@ -393,7 +393,7 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
         // A session about to start: set up now, so that `harness_start` on the same task
         // only runs its first turn. The fields of `harness_start` without a message.
         "harness_prepare" => {
-            let call: termorch_rpc::session::Prepare = args(params)?;
+            let call: orcharness_rpc::session::Prepare = args(params)?;
             let mode: PermissionMode = serde_json::from_value(Value::String(call.permission_mode))
                 .map_err(invalid_params)?;
             let placement: Placement =
@@ -424,15 +424,15 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             json(host.apply_changes(&task_id(&call.task_id)?)?)
         }
         "harness_session_title_set" => {
-            let call: termorch_rpc::session::SessionTitleSet = args(params)?;
+            let call: orcharness_rpc::session::SessionTitleSet = args(params)?;
             json(host.set_session_title(&task_id(&call.task_id)?, &call.title)?)
         }
         "harness_session_archive_set" => {
-            let call: termorch_rpc::session::SessionArchiveSet = args(params)?;
+            let call: orcharness_rpc::session::SessionArchiveSet = args(params)?;
             json(host.set_session_archived(&task_id(&call.task_id)?, call.archived)?)
         }
         "harness_compact" => {
-            let call: termorch_rpc::session::TurnTask = args(params)?;
+            let call: orcharness_rpc::session::TurnTask = args(params)?;
             json(host.compact(&task_id(&call.task_id)?)?)
         }
         "harness_undo_turn" => turn_edit(host, params, false),
@@ -528,7 +528,7 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             struct Call {
                 task_id: String,
                 #[serde(flatten)]
-                engine: termorch_rpc::session::SendEngine,
+                engine: orcharness_rpc::session::SendEngine,
                 #[serde(flatten)]
                 turn: TurnFields,
             }
@@ -566,17 +566,17 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             json(host.stop(&task_id(&call.task_id)?)?)
         }
         "harness_wake_set" => {
-            let call: termorch_rpc::session::WakeSet = args(params)?;
+            let call: orcharness_rpc::session::WakeSet = args(params)?;
             host.wake_set(&task_id(&call.task_id)?, call.on)?;
             Ok(Value::Null)
         }
         "harness_goal_set" => {
-            let mut call: termorch_rpc::session::GoalSet = args(params)?;
+            let mut call: orcharness_rpc::session::GoalSet = args(params)?;
             call.task_id = task_id(&call.task_id)?;
             json(host.goal_set(call)?)
         }
         "harness_goal_control" => {
-            let call: termorch_rpc::session::GoalControl = args(params)?;
+            let call: orcharness_rpc::session::GoalControl = args(params)?;
             json(host.goal_control(&task_id(&call.task_id)?, call.action)?)
         }
         "harness_goal_get" => {
@@ -584,7 +584,7 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             json(host.goal_get(&task_id(&call.task_id)?)?)
         }
         "harness_plan_control" => {
-            let call: termorch_rpc::session::PlanControl = args(params)?;
+            let call: orcharness_rpc::session::PlanControl = args(params)?;
             json(host.plan_control(&task_id(&call.task_id)?, call.action)?)
         }
         "harness_plan_state" => {
@@ -600,7 +600,7 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             json(host.delete(&task_id(&call.task_id)?)?)
         }
         "harness_interrupt_agent" => {
-            let call: termorch_rpc::session::InterruptAgent = args(params)?;
+            let call: orcharness_rpc::session::InterruptAgent = args(params)?;
             let id = task_id(&call.task_id)?;
             if call.agent_id.is_empty()
                 || call.agent_id.len() > 1024
@@ -612,7 +612,7 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             json(host.interrupt_agent(&id, call.expected_turn, &call.agent_id)?)
         }
         "harness_user_shell" => {
-            use termorch_rpc::session::{UserShellCall, UserShellView};
+            use orcharness_rpc::session::{UserShellCall, UserShellView};
             let call: UserShellCall = args(params)?;
             let id = task_id(&call.task_id)?;
             if call.command.trim().is_empty()
@@ -630,8 +630,8 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             })
         }
         "harness_steer" => {
-            use termorch_kernel_core::engine::SteeringResult;
-            use termorch_rpc::session::{SteerResult, SteerStatus, SteerTurn};
+            use orcharness_kernel_core::engine::SteeringResult;
+            use orcharness_rpc::session::{SteerResult, SteerStatus, SteerTurn};
             let call: SteerTurn = args(params)?;
             let id = task_id(&call.task_id)?;
             if call.text.trim().is_empty()
@@ -651,7 +651,7 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             json(SteerResult { status })
         }
         "harness_project_rule_revoke" => {
-            let call: termorch_rpc::session::ProjectRuleRevoke = args(params)?;
+            let call: orcharness_rpc::session::ProjectRuleRevoke = args(params)?;
             let project = project_path(&call.project)?;
             json(
                 host.ready_ref()?
@@ -661,11 +661,11 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             )
         }
         "harness_answer_question" => {
-            let call: termorch_rpc::session::AnswerQuestion = args(params)?;
+            let call: orcharness_rpc::session::AnswerQuestion = args(params)?;
             json(host.answer_question(&call.question_id, call.answers)?)
         }
         "harness_answer" => {
-            let call: termorch_rpc::session::AnswerCard = args(params)?;
+            let call: orcharness_rpc::session::AnswerCard = args(params)?;
             json(host.answer(
                 &call.card_id,
                 answer(&call.decision, &call.scope, call.note.as_deref())?,
@@ -676,9 +676,9 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
 }
 
 fn project_rule_view(
-    rule: termorch_kernel_core::permissions::ProjectRuleMatch,
-) -> termorch_rpc::session::ProjectRuleMatchView {
-    termorch_rpc::session::ProjectRuleMatchView {
+    rule: orcharness_kernel_core::permissions::ProjectRuleMatch,
+) -> orcharness_rpc::session::ProjectRuleMatchView {
+    orcharness_rpc::session::ProjectRuleMatchView {
         server: rule.server,
         tool: rule.tool,
         endpoint_sha256: rule.endpoint_sha256,
@@ -690,7 +690,7 @@ fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Strin
     match method {
         "harness_status" => json(host.status()),
         "harness_project_rules" => {
-            use termorch_rpc::session::{ProjectRuleView, ProjectRulesCall};
+            use orcharness_rpc::session::{ProjectRuleView, ProjectRulesCall};
             let call: ProjectRulesCall = args(params)?;
             let project = project_path(&call.project)?;
             let rules = host
@@ -709,8 +709,8 @@ fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Strin
             )
         }
         "harness_card_payload" => {
-            use termorch_kernel_core::permissions::CardWriteDiff;
-            use termorch_rpc::session::{CardPayloadCall, CardPayloadView, CardWriteDiffView};
+            use orcharness_kernel_core::permissions::CardWriteDiff;
+            use orcharness_rpc::session::{CardPayloadCall, CardPayloadView, CardWriteDiffView};
             let call: CardPayloadCall = args(params)?;
             let payload = host.ready_ref()?.approver.card_payload(&call.card_id)?;
             json(CardPayloadView {
@@ -729,7 +729,7 @@ fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Strin
             })
         }
         "harness_sessions" => {
-            let call: termorch_rpc::session::SessionList = if params.is_null() {
+            let call: orcharness_rpc::session::SessionList = if params.is_null() {
                 Default::default()
             } else {
                 args(params)?
@@ -749,7 +749,7 @@ fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Strin
             json(host.activity(call.since_ms, call.utc_offset_minutes)?)
         }
         "harness_usage_summary" => {
-            let call: termorch_rpc::usage::UsageSummaryCall = args(params)?;
+            let call: orcharness_rpc::usage::UsageSummaryCall = args(params)?;
             json(host.usage_summary(call.since_ms, call.until_ms)?)
         }
         // The registry of this machine: the engines its sessions can run on.
@@ -817,7 +817,7 @@ fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Strin
             let call: Call = args(params)?;
             json(crate::browse::browse(
                 &call.partial,
-                termorch_kernel_platform::home_dir().as_deref(),
+                orcharness_kernel_platform::home_dir().as_deref(),
             )?)
         }
         "harness_folder_kind" => {
@@ -1017,7 +1017,7 @@ fn mcp(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String>
 
 /// A task's MCP servers and the OAuth login of a remote one (issue #136).
 fn mcp_task(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
-    use termorch_rpc::mcp::{
+    use orcharness_rpc::mcp::{
         McpLoginPaste, McpLoginRef, McpServerRef, McpTaskServer, McpTaskServers,
     };
     let server = |call: McpTaskServer| -> Result<(String, String), String> {
@@ -1070,7 +1070,7 @@ fn mcp_task(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             json(host.mcp_prompts(&task_id(&call.task_id)?)?)
         }
         "harness_mcp_prompt" => {
-            let call: termorch_rpc::mcp::McpPromptCall = args(params)?;
+            let call: orcharness_rpc::mcp::McpPromptCall = args(params)?;
             let arguments = call.arguments.unwrap_or_default();
             let bounded = |text: &str| text.len() <= 64 * 1024 && !text.contains('\0');
             if !bounded(&call.name) || !arguments.iter().all(|(k, v)| bounded(k) && bounded(v)) {
@@ -1084,7 +1084,7 @@ fn mcp_task(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 arguments,
             };
             let text = host.mcp_prompt(&task_id(&call.task_id)?, ask)?;
-            json(termorch_rpc::mcp::McpPromptText { text })
+            json(orcharness_rpc::mcp::McpPromptText { text })
         }
         other => Err(format!("unknown method: {other}")),
     }
@@ -1142,7 +1142,7 @@ fn accounts(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 email: Option<String>,
             }
             let call: Call = args(params)?;
-            // `termorch-kerneld` runs on this machine: ChatGPT's localhost is the window's.
+            // `orcharness-kerneld` runs on this machine: ChatGPT's localhost is the window's.
             if REMOTE && call.provider.provider != "claude" {
                 return Err("only Claude signs in from the app on a remote machine".into());
             }
@@ -1232,7 +1232,7 @@ fn engine_setup(host: &HarnessHost, method: &str, params: Value) -> Result<Value
     let Engine { engine } = args(params.clone())?;
     let engine = EngineChoice::parse(&engine)?;
     match method {
-        // The program this machine runs for the engine, its compatibility and termorch's
+        // The program this machine runs for the engine, its compatibility and orcharness's
         // copy (DEV-ESC-82): read here, on the machine of the session.
         "harness_engine_maintenance" => {
             #[derive(Deserialize)]
@@ -1255,7 +1255,7 @@ fn engine_setup(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         "harness_engine_runtime_remove" => json(host.remove_engine_runtime(engine)?),
         "harness_engine_install" => json(host.install_engine(engine, |_, _| {})?),
         "harness_engine_login_terminal" => {
-            // `termorch-kerneld` runs on the PC: its terminal is the user's, as in the window.
+            // `orcharness-kerneld` runs on the PC: its terminal is the user's, as in the window.
             json(if REMOTE {
                 host.engine_login_script(engine)?
             } else {
@@ -1298,16 +1298,16 @@ pub(crate) fn dispatch_client(
 fn systems(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
     match method {
         "harness_system_import" => {
-            let call: termorch_rpc::systems::SystemImport = args(params)?;
+            let call: orcharness_rpc::systems::SystemImport = args(params)?;
             json(host.import_system(std::path::Path::new(&dir_path(&call.path)?))?)
         }
         "harness_systems" => json(host.systems()?),
         "harness_system_inspect" => {
-            let call: termorch_rpc::systems::SystemRef = args(params)?;
+            let call: orcharness_rpc::systems::SystemRef = args(params)?;
             json(host.inspect_system(&call.id)?)
         }
         "harness_system_revoke" => {
-            let call: termorch_rpc::systems::SystemRef = args(params)?;
+            let call: orcharness_rpc::systems::SystemRef = args(params)?;
             json(host.revoke_system(&call.id)?)
         }
         _ => unreachable!("dispatch only passes catalog methods"),
@@ -1421,7 +1421,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_mcp_prompts"
         | "harness_mcp_prompt" => mcp(host, method, params),
         // Updates an engine's program with the tool that installed it (DEV-ESC-82): on an
-        // SSH machine and in `termorch-kerneld` too, so that a window or a phone triggers it remotely.
+        // SSH machine and in `orcharness-kerneld` too, so that a window or a phone triggers it remotely.
         "harness_engine_update" => crate::maintenance::rpc(host, method, params),
         // Places of the machine's engines, for « Exécution et file » (DEV-ESC-45).
         "harness_engine_places" | "harness_set_engine_limit" => {
@@ -1519,7 +1519,7 @@ mod tests {
                 .unwrap()
                 .request_digest
         );
-        if host.ready_ref().is_ok() && termorch_kernel_sandbox::require().is_ok() {
+        if host.ready_ref().is_ok() && orcharness_kernel_sandbox::require().is_ok() {
             let status = serde_json::to_value(host.status()).unwrap();
             assert_eq!(status["engineSwitchProtocol"], 1);
         }
@@ -1629,7 +1629,7 @@ mod tests {
         assert!(text.contains("4000x10 px, over 3000 px"), "{text}");
         let heavy = format!(
             "data:image/png;base64,{}",
-            "A".repeat(termorch_kernel_core::image::MAX_USER_IMAGE_BYTES / 3 * 4 + 8)
+            "A".repeat(orcharness_kernel_core::image::MAX_USER_IMAGE_BYTES / 3 * 4 + 8)
         );
         let text = refused(json!([{ "content": heavy }]));
         assert!(text.contains("refused: more than"), "{text}");
@@ -1761,7 +1761,7 @@ mod tests {
         assert!(turn.request_review);
         assert!(matches!(
             turn.review.unwrap().trigger,
-            termorch_kernel_core::harness::ReviewTrigger::Manual
+            orcharness_kernel_core::harness::ReviewTrigger::Manual
         ));
         let invalid: TurnFields =
             args(json!({"consigne":"Review","attachments":[],"review":{"maxCorrections":3}}))
@@ -1794,7 +1794,7 @@ mod tests {
 
     /// Installing an engine and signing an ACP agent's provider out, by the names of the
     /// console: an id that reads as an option never reaches the agent, and an engine
-    /// termorch does not install says so. (The terminal login is tested without a window,
+    /// orcharness does not install says so. (The terminal login is tested without a window,
     /// in `engine_setup`.)
     #[test]
     fn engine_setup_is_reached_by_the_names_of_the_console() {
@@ -2090,9 +2090,9 @@ mod tests {
     /// `None` when it cannot run here, said by a `SKIPPED` line.
     fn mcp_task(dir: &std::path::Path, url: &str, task: &str) -> Option<HarnessHost> {
         use crate::engines::{self, AccountId};
-        termorch_kernel_sandbox::testing::backend_or_skip()?;
-        if termorch_kernel_python::find_python().is_none() {
-            termorch_kernel_sandbox::testing::skip(
+        orcharness_kernel_sandbox::testing::backend_or_skip()?;
+        if orcharness_kernel_python::find_python().is_none() {
+            orcharness_kernel_sandbox::testing::skip(
                 "the scripted agent is a Python 3 script, not found here",
             );
             return None;
@@ -2176,9 +2176,9 @@ mod tests {
         crate::engines::EngineChoice,
         std::path::PathBuf,
     )> {
-        termorch_kernel_sandbox::testing::backend_or_skip()?;
-        if termorch_kernel_python::find_python().is_none() {
-            termorch_kernel_sandbox::testing::skip(
+        orcharness_kernel_sandbox::testing::backend_or_skip()?;
+        if orcharness_kernel_python::find_python().is_none() {
+            orcharness_kernel_sandbox::testing::skip(
                 "the scripted agent is a Python 3 script, not found here",
             );
             return None;
@@ -2238,7 +2238,7 @@ mod tests {
         engine: crate::engines::EngineChoice,
         dir: &std::path::Path,
         task: &str,
-        model: Option<termorch_kernel_core::engine::ModelChoice>,
+        model: Option<orcharness_kernel_core::engine::ModelChoice>,
     ) {
         let repo = dir.join(task);
         std::fs::create_dir_all(&repo).unwrap();
@@ -2332,7 +2332,7 @@ mod tests {
         start_off(&host, engine, dir.path(), "desk-mcp-off-3", &["docs"]);
         assert!(journaled(&host, "desk-mcp-off-3", "session.prepared", ""));
         assert_off_then_back_on(&host, "desk-mcp-off-3");
-        let model = termorch_kernel_core::engine::ModelChoice {
+        let model = orcharness_kernel_core::engine::ModelChoice {
             model: Some("m1".into()),
             ..Default::default()
         };
@@ -2385,7 +2385,7 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        let servers = |e: &termorch_kernel_store::journal::Event| e.kind == "mcp.servers";
+        let servers = |e: &orcharness_kernel_store::journal::Event| e.kind == "mcp.servers";
         let harness = &host.ready_ref().unwrap().harness;
         let lists = harness.journal().task_events(task).unwrap();
         assert!(
@@ -2548,7 +2548,7 @@ mod tests {
     fn mcp_servers_are_kept_by_the_names_of_the_console_without_a_value() {
         let dir = tempfile::tempdir().unwrap();
         let host = HarnessHost::open(dir.path().join("data"));
-        let config = json!({ "type": "remote", "url": "https://h.example/mcp", "headers": { "Authorization": "Bearer literal-token-0123456789", "X-Key": "{env:TERMORCH_KERNEL_TEST_NO_SUCH_VAR}" } });
+        let config = json!({ "type": "remote", "url": "https://h.example/mcp", "headers": { "Authorization": "Bearer literal-token-0123456789", "X-Key": "{env:ORCHARNESS_KERNEL_TEST_NO_SUCH_VAR}" } });
         let call = json!({ "name": "api", "config": config });
         dispatch(&host, "harness_mcp_add", call.clone()).unwrap();
         assert!(dispatch(&host, "harness_mcp_add", call).is_err());
@@ -2569,7 +2569,7 @@ mod tests {
         // A missing `{env:…}` reads as empty, as in OpenCode: named, never missing.
         assert_eq!(
             server["variables"],
-            json!(["TERMORCH_KERNEL_TEST_NO_SUCH_VAR"])
+            json!(["ORCHARNESS_KERNEL_TEST_NO_SUCH_VAR"])
         );
         assert_eq!(server["missing"], json!([]));
         assert_eq!(server["source"], "user");
@@ -2586,8 +2586,8 @@ mod tests {
     /// started there (its mode decides), not to this read.
     #[test]
     fn a_folder_holding_a_worktree_task_s_repository_is_a_folder() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -2642,7 +2642,7 @@ Body.
         assert!(skills.iter().all(|s| s["name"] != "review"), "untrusted");
         assert!(!read.to_string().contains("Body."));
         let agents = read["agents"].as_array().unwrap();
-        if termorch_kernel_sandbox::host_reason().is_none() {
+        if orcharness_kernel_sandbox::host_reason().is_none() {
             let review = agents.iter().find(|a| a["name"] == "codex-review").unwrap();
             assert_eq!(review["engine"], "codex");
             assert_eq!(review["access"], "read");
@@ -2859,7 +2859,7 @@ Body.
 
     #[test]
     fn rpc_validates_question_answers_without_consuming_the_pending_request() {
-        use termorch_kernel_core::permissions::Approver;
+        use orcharness_kernel_core::permissions::Approver;
         let dir = tempfile::tempdir().unwrap();
         let host = HarnessHost::open(dir.path().to_path_buf());
         let ready = host.ready_ref().unwrap();
@@ -2886,7 +2886,7 @@ Body.
         ));
         let status = dispatch(&host, "harness_status", json!({})).unwrap();
         assert_eq!(status["questionProtocol"], 1);
-        assert_eq!(status["rpcProtocol"], termorch_rpc::PROTOCOL_VERSION);
+        assert_eq!(status["rpcProtocol"], orcharness_rpc::PROTOCOL_VERSION);
         let snapshot = serde_json::to_value(host.subscribe(|_| true).unwrap()).unwrap();
         assert_eq!(snapshot["questions"][0]["id"], "q1");
         assert_eq!(snapshot["cards"], json!([]));
@@ -2914,11 +2914,11 @@ Body.
             .contains("already handled"));
     }
 
-    /// What termorcli calls: each method is in the table and reaches a handler, whatever
+    /// What orcli calls: each method is in the table and reaches a handler, whatever
     /// its parameters (a refusal of them is not "unknown method").
     #[test]
-    fn every_method_termorcli_calls_is_served() {
-        const TERMORCLI: [&str; 27] = [
+    fn every_method_orcli_calls_is_served() {
+        const ORCLI: [&str; 27] = [
             "harness_status",
             "harness_engines",
             "harness_provider_instances",
@@ -2949,9 +2949,9 @@ Body.
         ];
         let dir = tempfile::tempdir().unwrap();
         let host = HarnessHost::open(dir.path().to_path_buf());
-        for name in TERMORCLI {
+        for name in ORCLI {
             assert!(
-                termorch_rpc::methods::find(name).is_some(),
+                orcharness_rpc::methods::find(name).is_some(),
                 "{name} missing from METHODS"
             );
             // Invalid parameters: refused before any work, never as an unknown method.
@@ -3002,8 +3002,8 @@ Body.
         assert!(dispatch(&host, "unknown", Value::Null).is_err());
         let status = dispatch(&host, "harness_status", Value::Null).unwrap();
         // The version of a machine is read with its status, available or not.
-        assert_eq!(status["version"], termorch_kernel_core::VERSION);
-        assert_eq!(status["rpcProtocol"], termorch_rpc::PROTOCOL_VERSION);
+        assert_eq!(status["version"], orcharness_kernel_core::VERSION);
+        assert_eq!(status["rpcProtocol"], orcharness_rpc::PROTOCOL_VERSION);
     }
 
     /// A period the usage page cannot read is refused with why, before the journal.
@@ -3034,7 +3034,7 @@ Body.
         assert_eq!(read["buckets"], json!([]));
         assert_eq!(
             read["pricesAsOf"],
-            termorch_kernel_core::harness::PRICES_AS_OF
+            orcharness_kernel_core::harness::PRICES_AS_OF
         );
         let closed = HarnessHost::unavailable("harness unavailable");
         assert_eq!(call(&closed, 0, DAY).unwrap_err(), "harness unavailable");
@@ -3069,7 +3069,7 @@ Body.
             since - QUARTER,
             "old",
             "turn.started",
-            json!({ "engine": "termorch-codex" }),
+            json!({ "engine": "orcharness-codex" }),
         );
         let old = json!({ "source": "engine", "added": { "usd": 0.5 }, "models": [model("gpt-6.2-sol", None)] });
         insert(since + 1, "old", "budget.usage", old);
@@ -3106,7 +3106,7 @@ Body.
         );
     }
 
-    /// The method table (`termorch_rpc::METHODS`) is what `dispatch` serves, both ways: a
+    /// The method table (`orcharness_rpc::METHODS`) is what `dispatch` serves, both ways: a
     /// method routed here but absent from the table fails, and so does one of the table
     /// that nothing routes, or that its handler has no arm for. Read from the sources, as
     /// the console's tests read the commands of `lib.rs`: running every method would
@@ -3125,7 +3125,7 @@ Body.
             .step_by(2)
             .filter(|literal| literal.starts_with("harness_"))
             .collect();
-        let table: BTreeSet<&str> = termorch_rpc::METHODS.iter().map(|m| m.name).collect();
+        let table: BTreeSet<&str> = orcharness_rpc::METHODS.iter().map(|m| m.name).collect();
         let unlisted: Vec<_> = routed.difference(&table).collect();
         assert!(
             unlisted.is_empty(),
@@ -3408,7 +3408,7 @@ Body.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             if host.sessions().unwrap()["desk-parent-w1"].view().state
-                == termorch_rpc::session::TaskState::Closed
+                == orcharness_rpc::session::TaskState::Closed
             {
                 break;
             }
@@ -3484,12 +3484,12 @@ Body.
     }
 
     /// `harness_status.dataDir` is absolute, the daemon's own folder, even when it was
-    /// given relative (`TERMORCH_KERNEL_DATA=state/data`): another shell that follows it
+    /// given relative (`ORCHARNESS_KERNEL_DATA=state/data`): another shell that follows it
     /// reaches the same data, never a folder of its own current directory.
     #[cfg(unix)]
     #[test]
     fn harness_status_publishes_the_absolute_data_dir() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -3505,8 +3505,8 @@ Body.
         let host = HarnessHost::open(relative.clone());
         // The local API's address keeps the spelling given: the CLI's `--data <same
         // relative path>` reaches that API.
-        let health = termorch_kernel_api::get_blocking(
-            &termorch_kernel_api::socket_path(&relative),
+        let health = orcharness_kernel_api::get_blocking(
+            &orcharness_kernel_api::socket_path(&relative),
             "/v1/health",
         )
         .unwrap();
@@ -3515,8 +3515,8 @@ Body.
         let published = std::path::PathBuf::from(status["dataDir"].as_str().unwrap());
         assert!(published.is_absolute(), "{published:?}");
         assert_eq!(
-            termorch_kernel_platform::canonicalize(&published).unwrap(),
-            termorch_kernel_platform::canonicalize(dir.path().join("data")).unwrap()
+            orcharness_kernel_platform::canonicalize(&published).unwrap(),
+            orcharness_kernel_platform::canonicalize(dir.path().join("data")).unwrap()
         );
     }
 
@@ -3525,8 +3525,8 @@ Body.
     #[cfg(unix)]
     #[test]
     fn a_confined_codex_from_a_relative_data_dir_finds_its_home() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_sandbox::unwrapped()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_sandbox::unwrapped()
         {
             return;
         }
@@ -3563,7 +3563,7 @@ Body.
             .unwrap();
         let mut config = crate::engines::codex_config(&ready.data_dir, None).unwrap();
         config.program = vec![fake.into_os_string()];
-        config.sandbox = Some(termorch_kernel_sandbox::EngineSandbox::default());
+        config.sandbox = Some(orcharness_kernel_sandbox::EngineSandbox::default());
         let output = config
             .command()
             .unwrap()

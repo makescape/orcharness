@@ -26,14 +26,14 @@ use super::model::{Instance, InstanceId};
 use super::store;
 use crate::engines::{self, ApiTarget, Connection, EngineChoice, EngineIdentity};
 use crate::model_catalog::openrouter::Model;
+use orcharness_kernel_core::engine::{Engine, ModelInfo};
+use orcharness_kernel_core::engine_env::SecretValue;
+use orcharness_kernel_core::flags::{Flag, Flags, FLAGS_ENV};
+use orcharness_kernel_core::permissions::PermissionMode;
 use serde_json::Value;
 use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
-use termorch_kernel_core::engine::{Engine, ModelInfo};
-use termorch_kernel_core::engine_env::SecretValue;
-use termorch_kernel_core::flags::{Flag, Flags, FLAGS_ENV};
-use termorch_kernel_core::permissions::PermissionMode;
 
 /// The driver id of the declarative instances, in `providers.json` and the journal.
 pub const DRIVER: &str = "openai-compatible";
@@ -57,7 +57,7 @@ pub(super) fn is(engine: EngineChoice) -> bool {
     engine.id() == DRIVER
 }
 
-/// The flag as the machine says it now (`flags.json`, `TERMORCH_KERNEL_FLAGS`): applied without a
+/// The flag as the machine says it now (`flags.json`, `ORCHARNESS_KERNEL_FLAGS`): applied without a
 /// restart. Flags that cannot be read count as off, with their reason.
 pub(crate) fn flag_on(data_dir: &Path) -> Result<(), String> {
     let env = std::env::var(FLAGS_ENV).ok();
@@ -128,7 +128,8 @@ pub(crate) struct Declared {
 pub(super) fn check(instance: &Instance) -> Result<Declared, String> {
     if instance.endpoint.is_some() {
         return Err(
-            "declarative instance: no termorch endpoint (endpoint), its address is baseUrl".into(),
+            "declarative instance: no orcharness endpoint (endpoint), its address is baseUrl"
+                .into(),
         );
     }
     let base = base_url(instance.base_url.as_ref())?;
@@ -176,7 +177,7 @@ fn base_url(value: Option<&Value>) -> Result<String, String> {
         .map_err(|e| format!("declarative instance: baseUrl unreadable ({e})"))?;
     if url.scheme() != "https" {
         return Err(format!(
-            "declarative instance: baseUrl in {}:// refused, termorch only sends a key over https://",
+            "declarative instance: baseUrl in {}:// refused, orcharness only sends a key over https://",
             url.scheme()
         ));
     }
@@ -290,7 +291,7 @@ fn discover(
     key: &SecretValue,
 ) -> Result<Vec<DeclaredModel>, String> {
     let client = reqwest::blocking::Client::builder()
-        .user_agent("termorch-desktop")
+        .user_agent("orcharness-desktop")
         .https_only(https)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(DISCOVERY_TIMEOUT)
@@ -429,7 +430,7 @@ pub(crate) fn models(identity: &EngineIdentity, data_dir: &Path) -> Result<Vec<M
 pub(crate) fn connect(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
     if !at.flags.on(Flag::ProvidersDeclarative) {
         return Err(format!(
-            "{OFF} for this harness (turned on since it opened? restart termorch)"
+            "{OFF} for this harness (turned on since it opened? restart orcharness)"
         ));
     }
     let (declared, key) = bound(at.identity, at.data_dir)?;

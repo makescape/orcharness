@@ -2,16 +2,16 @@
 //! the harness (cell, card, checkpoint), the startup check, the client methods and the
 //! agent's own tools. No model, no account, no network.
 #![cfg(unix)]
+use orcharness_kernel_core::engine::{Engine, ModelChoice};
+use orcharness_kernel_core::permissions::{Answer, Approver, Card, Decision, PermissionMode};
+use orcharness_kernel_core::{Harness, HarnessConfig, NullSink};
+use orcharness_kernel_engine_acp::engine::AcpEngine;
+use orcharness_kernel_engine_acp::{catalog, AcpAgent, AcpConfig, EngineSandbox};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use termorch_kernel_core::engine::{Engine, ModelChoice};
-use termorch_kernel_core::permissions::{Answer, Approver, Card, Decision, PermissionMode};
-use termorch_kernel_core::{Harness, HarnessConfig, NullSink};
-use termorch_kernel_engine_acp::engine::AcpEngine;
-use termorch_kernel_engine_acp::{catalog, AcpAgent, AcpConfig, EngineSandbox};
 
 static AGENT: AcpAgent = AcpAgent {
     id: "fake",
@@ -21,7 +21,7 @@ static AGENT: AcpAgent = AcpAgent {
     args: &[],
     agent_name: "fake-acp",
     version: "1.0.0",
-    env: termorch_kernel_engine_acp::no_env,
+    env: orcharness_kernel_engine_acp::no_env,
     loopback: false,
     setup: None,
 };
@@ -49,9 +49,9 @@ struct Fake {
 impl Fake {
     #[track_caller]
     fn new(env: &[(&str, &str)]) -> Option<Self> {
-        termorch_kernel_sandbox::testing::backend_or_skip()?;
-        let Some(python) = termorch_kernel_python::find_python() else {
-            termorch_kernel_sandbox::testing::skip(
+        orcharness_kernel_sandbox::testing::backend_or_skip()?;
+        let Some(python) = orcharness_kernel_python::find_python() else {
+            orcharness_kernel_sandbox::testing::skip(
                 "the scripted agent is a Python 3 script, not found here",
             );
             return None;
@@ -188,7 +188,7 @@ fn a_scripted_agent_runs_a_whole_turn_cell_card_and_checkpoint() {
     let text = result.unwrap()["result"]["content"][0]["text"].clone();
     assert!(text.as_str().unwrap().contains("42"), "{text}");
 
-    // The agent got termorch's MCP server over stdio, and only termorch's tools.
+    // The agent got orcharness's MCP server over stdio, and only orcharness's tools.
     let tools = fake
         .log()
         .into_iter()
@@ -211,7 +211,7 @@ fn a_scripted_agent_runs_a_whole_turn_cell_card_and_checkpoint() {
     assert!(prompt[0]["text"]
         .as_str()
         .unwrap()
-        .starts_with(termorch_kernel_core::engine::INSTRUCTIONS));
+        .starts_with(orcharness_kernel_core::engine::INSTRUCTIONS));
     assert_eq!(prompt[1]["text"], "Compute");
     let init = &fake.received("initialize")[0];
     assert_eq!(init["clientCapabilities"]["terminal"], true);
@@ -252,7 +252,7 @@ fn a_scripted_agent_runs_a_whole_turn_cell_card_and_checkpoint() {
 }
 
 /// The cost the agent gives in `usage_update` (the session's whole, in USD) counts against
-/// the task's budget, turn by turn: the model has no price of termorch's. Another
+/// the task's budget, turn by turn: the model has no price of orcharness's. Another
 /// currency is no cost, and the price table, which knows no such model, counts nothing.
 #[test]
 fn the_cost_the_agent_reports_in_dollars_counts_against_the_budget() {
@@ -314,7 +314,7 @@ fn a_restored_session_is_loaded_and_its_replay_is_not_journaled_again() {
     engine.restore_session("S0").unwrap();
     harness.run_turn(&mut task, "Compute", &mut engine).unwrap();
     assert_eq!(engine.runtime_session().as_deref(), Some("S0"));
-    // Loaded in the task folder with termorch's MCP server, never a new session.
+    // Loaded in the task folder with orcharness's MCP server, never a new session.
     let loaded = fake.received("session/load");
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0]["sessionId"], "S0");
@@ -394,7 +394,7 @@ fn a_session_the_agent_no_longer_has_starts_a_new_one_with_the_instructions() {
     );
     let prompt = fake.received("session/prompt")[0]["prompt"].to_string();
     assert!(
-        prompt.contains("termorch") && !prompt.contains("This conversation was resumed"),
+        prompt.contains("orcharness") && !prompt.contains("This conversation was resumed"),
         "{prompt}"
     );
     let usage = events(&harness, "acp-gone", "budget.usage");
@@ -562,7 +562,7 @@ fn a_refused_card_is_an_error_for_the_agent_and_nothing_is_written() {
         write["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("refused by termorch"),
+            .contains("refused by orcharness"),
         "{write}"
     );
 }
@@ -604,7 +604,7 @@ fn a_fetch_is_refused_and_the_instructions_go_to_the_system_prompt() {
     assert!(system["content"][0]["text"]
         .as_str()
         .unwrap()
-        .starts_with(termorch_kernel_core::engine::INSTRUCTIONS));
+        .starts_with(orcharness_kernel_core::engine::INSTRUCTIONS));
     let prompt = &fake.received("session/prompt")[0]["prompt"];
     assert_eq!(prompt.as_array().unwrap().len(), 1);
     // Nothing given: not measured.
@@ -658,12 +658,12 @@ fn the_model_and_plan_mode_go_to_the_session() {
 /// Under the engine sandbox the agent reaches no local port, but the bridge's pipes in
 /// its own folder: the turn runs the same.
 #[test]
-fn the_agent_runs_under_the_engine_sandbox_and_reaches_termorch_kernel_through_its_folder() {
+fn the_agent_runs_under_the_engine_sandbox_and_reaches_orcharness_kernel_through_its_folder() {
     // The bridge's named pipes: Seatbelt and Landlock, not an AppContainer.
-    match termorch_kernel_sandbox::testing::backend_or_skip() {
-        Some("seatbelt" | termorch_kernel_sandbox::LANDLOCK) => {}
+    match orcharness_kernel_sandbox::testing::backend_or_skip() {
+        Some("seatbelt" | orcharness_kernel_sandbox::LANDLOCK) => {}
         Some(other) => {
-            termorch_kernel_sandbox::testing::skip(format_args!(
+            orcharness_kernel_sandbox::testing::skip(format_args!(
                 "the bridge's named pipes need Seatbelt or Landlock, backend here: {other}"
             ));
             return;
@@ -705,7 +705,7 @@ fn the_agent_runs_under_the_engine_sandbox_and_reaches_termorch_kernel_through_i
 }
 
 /// Stops the turn of `control` after `after`, from another thread, as the host's close does.
-fn stop_after(control: termorch_kernel_core::harness::TurnControl, after: Duration) {
+fn stop_after(control: orcharness_kernel_core::harness::TurnControl, after: Duration) {
     std::thread::spawn(move || {
         std::thread::sleep(after);
         control.stop("the session was closed");
@@ -718,7 +718,7 @@ fn stop_after(control: termorch_kernel_core::harness::TurnControl, after: Durati
 #[test]
 fn a_stop_reaches_a_silent_agent_and_the_next_message_runs_on_a_new_one() {
     // Never released, and its own lifetime: a stop not seen fails the test at 30 s.
-    let release = std::env::temp_dir().join("termorch-acp-never-released");
+    let release = std::env::temp_dir().join("orcharness-acp-never-released");
     let Some(mut fake) = Fake::new(&[
         ("FAKE_TURN", "wait"),
         ("FAKE_LIFETIME", "30"),
@@ -742,7 +742,7 @@ fn a_stop_reaches_a_silent_agent_and_the_next_message_runs_on_a_new_one() {
         started.elapsed()
     );
     assert!(
-        matches!(error, termorch_kernel_core::HarnessError::Stopped(_)),
+        matches!(error, orcharness_kernel_core::HarnessError::Stopped(_)),
         "{error}"
     );
     // `session/cancel`, then the kill: the agent is not waited for.
@@ -767,7 +767,7 @@ fn until_the_end(
     engine: &mut AcpEngine,
     started: std::time::Instant,
 ) -> (Result<(), String>, Vec<String>, Duration) {
-    use termorch_kernel_core::engine::EngineStep;
+    use orcharness_kernel_core::engine::EngineStep;
     let mut said = Vec::new();
     let end = loop {
         match engine.next(None) {
@@ -837,7 +837,7 @@ fn an_agent_turn_that_keeps_producing_past_the_turn_timeout_is_not_cut() {
 /// existed: the same error, and the agent stopped as a cap.
 #[test]
 fn a_silent_agent_turn_is_cut_at_the_turn_timeout_as_before() {
-    let release = std::env::temp_dir().join("termorch-acp-never-released");
+    let release = std::env::temp_dir().join("orcharness-acp-never-released");
     let Some(fake) = Fake::new(&[
         ("FAKE_TURN", "wait"),
         ("FAKE_LIFETIME", "30"),
@@ -898,7 +898,7 @@ fn an_agent_turn_that_falls_silent_is_cut_the_activity_window_after_its_last_chu
 fn stop_after_marker(
     log: std::path::PathBuf,
     marker: &'static str,
-    control: termorch_kernel_core::harness::TurnControl,
+    control: orcharness_kernel_core::harness::TurnControl,
 ) -> std::thread::JoinHandle<std::time::Instant> {
     std::thread::spawn(move || {
         let waited = std::time::Instant::now();
@@ -939,7 +939,7 @@ fn a_stop_is_seen_within_a_second_in_an_agent_turn_its_activity_extends() {
         .unwrap_err();
     let after = stopper.join().unwrap().elapsed();
     assert!(
-        matches!(error, termorch_kernel_core::HarnessError::Stopped(_)),
+        matches!(error, orcharness_kernel_core::HarnessError::Stopped(_)),
         "{error}"
     );
     // `STOP_POLL`, then the cleanup; the extended deadline was 4 s after the stop.
@@ -967,7 +967,7 @@ fn an_agent_turn_that_never_stops_producing_is_cut_at_four_turn_timeouts() {
 /// as a cap does (`LiveEngine::ready`).
 #[test]
 fn after_a_user_stop_the_same_task_runs_the_next_message_on_a_new_agent() {
-    let release = std::env::temp_dir().join("termorch-acp-never-released");
+    let release = std::env::temp_dir().join("orcharness-acp-never-released");
     let Some(mut fake) = Fake::new(&[
         ("FAKE_TURN", "wait"),
         ("FAKE_LIFETIME", "30"),
@@ -999,7 +999,7 @@ fn after_a_user_stop_the_same_task_runs_the_next_message_on_a_new_agent() {
         started.elapsed()
     );
     assert!(
-        matches!(&error, termorch_kernel_core::HarnessError::Stopped(r) if r == "stopped by the user"),
+        matches!(&error, orcharness_kernel_core::HarnessError::Stopped(r) if r == "stopped by the user"),
         "{error}"
     );
     drop(admitted);

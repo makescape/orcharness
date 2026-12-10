@@ -3,7 +3,7 @@ use crate::command::git_direct;
 use crate::GitError;
 use std::path::Path;
 
-/// Removes only registrations below the recorded termorch worktree root and termorch's
+/// Removes only registrations below the recorded orcharness worktree root and orcharness's
 /// recorded task checkpoint refs. Does not remove worktree files or prune unrelated entries.
 pub fn reset_repository(
     common: &Path,
@@ -19,8 +19,8 @@ pub fn reset_repository(
             stderr: "worktree root replaced by a link: cleanup skipped".into(),
         });
     }
-    let worktrees =
-        termorch_kernel_platform::canonicalize(worktrees).unwrap_or_else(|_| worktrees.to_owned());
+    let worktrees = orcharness_kernel_platform::canonicalize(worktrees)
+        .unwrap_or_else(|_| worktrees.to_owned());
     let meta = std::fs::symlink_metadata(common).map_err(GitError::Spawn)?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return Err(GitError::Failed {
@@ -62,7 +62,7 @@ pub fn reset_repository(
                 else {
                     continue;
                 };
-                let owner = termorch_kernel_platform::canonicalize(owner)
+                let owner = orcharness_kernel_platform::canonicalize(owner)
                     .unwrap_or_else(|_| owner.to_owned());
                 if owner.parent() == Some(worktrees.as_path())
                     && owner.file_name().is_some_and(|id| {
@@ -79,10 +79,10 @@ pub fn reset_repository(
         Err(e) => return Err(GitError::Spawn(e)),
     }
     for task in tasks {
-        let reference = format!("refs/termorch/checkpoints/{task}");
+        let reference = format!("refs/orcharness/checkpoints/{task}");
         git_direct(common, ["update-ref", "-d", &reference], &[])?;
         for name in ["before", "after", "from", "to"] {
-            let reference = format!("refs/termorch/apply/{task}/{name}");
+            let reference = format!("refs/orcharness/apply/{task}/{name}");
             git_direct(common, ["update-ref", "-d", &reference], &[])?;
         }
         crate::remove::remove_plan_commits(common, task)?;
@@ -116,7 +116,7 @@ mod tests {
         other_task.checkpoint("other reset", &scratch).unwrap();
         let other_ref = git_direct(
             &repo,
-            ["rev-parse", "refs/termorch/checkpoints/other-task"],
+            ["rev-parse", "refs/orcharness/checkpoints/other-task"],
             &[],
         )
         .unwrap();
@@ -135,16 +135,16 @@ mod tests {
             [
                 "for-each-ref",
                 "--format=%(refname)",
-                "refs/termorch/checkpoints/",
+                "refs/orcharness/checkpoints/",
             ],
             &[],
         )
         .unwrap();
-        assert_eq!(refs.trim(), "refs/termorch/checkpoints/other-task");
+        assert_eq!(refs.trim(), "refs/orcharness/checkpoints/other-task");
         assert_eq!(
             git_direct(
                 &repo,
-                ["rev-parse", "refs/termorch/checkpoints/other-task"],
+                ["rev-parse", "refs/orcharness/checkpoints/other-task"],
                 &[]
             )
             .unwrap(),

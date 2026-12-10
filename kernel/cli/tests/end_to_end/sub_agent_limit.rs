@@ -2,13 +2,13 @@
 //! hard bound, whatever kind of action it repeats; its coordinator's turn goes on with
 //! what it said.
 use crate::support::{harness, repo, tempdir, Collect};
+use orcharness_kernel::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use orcharness_kernel::harness::AgentSource;
+use orcharness_kernel::permissions::{Decision, StaticApprover};
 use serde_json::json;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use termorch_kernel::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use termorch_kernel::harness::AgentSource;
-use termorch_kernel::permissions::{Decision, StaticApprover};
 
 /// Says something once, then acts without end: a refused tool call, or a request for a
 /// native permission, never a cell (no kernel needed).

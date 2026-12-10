@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 pub struct HomeAccess {
     pub path: PathBuf,
     /// The hidden paths whose content must have no other name: the secret stores, and
-    /// the folders of termorch's data that hold logins and secrets. Also denied by
+    /// the folders of orcharness's data that hold logins and secrets. Also denied by
     /// the caller (`KernelConfig::denied_roots`).
     pub hidden: Vec<PathBuf>,
 }
@@ -54,10 +54,10 @@ fn walk(
         // be when it leads nowhere yet.
         let hop = path.parent()?.join(std::fs::read_link(path).ok()?);
         let hop = match (hop.parent(), hop.file_name()) {
-            (Some(parent), Some(name)) => termorch_kernel_sandbox::resolve_existing(parent)
+            (Some(parent), Some(name)) => orcharness_kernel_sandbox::resolve_existing(parent)
                 .ok()?
                 .join(name),
-            _ => termorch_kernel_sandbox::resolve_existing(&hop).ok()?,
+            _ => orcharness_kernel_sandbox::resolve_existing(&hop).ok()?,
         };
         targets.insert(hop.clone());
         return walk(&hop, targets, walked);
@@ -97,7 +97,8 @@ mod tests {
             path: home.clone(),
             hidden: vec![home.join(".ssh"), home.join(".netrc")],
         };
-        let config = termorch_kernel_platform::canonicalize(home.join("dotfiles/config")).unwrap();
+        let config =
+            orcharness_kernel_platform::canonicalize(home.join("dotfiles/config")).unwrap();
         assert_eq!(access.check(), Some(vec![config]));
         std::fs::hard_link(home.join(".ssh/id_ed25519"), home.join("lab/session")).unwrap();
         assert_eq!(access.check(), None);
@@ -106,7 +107,7 @@ mod tests {
     #[test]
     fn every_link_of_a_chain_is_hidden_at_its_own_path() {
         let dir = tempfile::tempdir().unwrap();
-        let home = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+        let home = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
         for folder in [".codex", "aliases", "vault"] {
             std::fs::create_dir_all(home.join(folder)).unwrap();
         }

@@ -7,13 +7,13 @@
 //! No cookie in time, an overflow (`need_rescan`) or a watcher error: git.
 use super::{git, Changes};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use orcharness_kernel_git::GitError;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use termorch_kernel_git::GitError;
 
 /// Longest wait for the cookie before asking git instead.
 pub const BARRIER: Duration = Duration::from_millis(500);
@@ -60,8 +60,8 @@ fn relative(root: &Path, path: &Path) -> Option<String> {
 impl Watch {
     pub fn start(root: &Path, cookies: &Path) -> notify::Result<Self> {
         std::fs::create_dir_all(cookies)?;
-        let root = termorch_kernel_platform::canonicalize(root)?;
-        let cookies = termorch_kernel_platform::canonicalize(cookies)?;
+        let root = orcharness_kernel_platform::canonicalize(root)?;
+        let cookies = orcharness_kernel_platform::canonicalize(cookies)?;
         let shared: Arc<(Mutex<Shared>, Condvar)> = Arc::default();
         let (events, cookie_dir, watched) = (shared.clone(), cookies.clone(), root.clone());
         let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
@@ -209,7 +209,7 @@ impl Watch {
             .cloned()
             .collect();
         if !unknown.is_empty() {
-            let ignored = termorch_kernel_git::files::ignored(root, &unknown)?;
+            let ignored = orcharness_kernel_git::files::ignored(root, &unknown)?;
             for path in unknown {
                 let is_ignored = ignored.contains(&path);
                 known.ignored.insert(path, is_ignored);

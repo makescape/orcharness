@@ -1,6 +1,6 @@
 use super::*;
+use orcharness_kernel_sandbox::testing::skip;
 use std::process::Command;
-use termorch_kernel_sandbox::testing::skip;
 
 fn probe_of(minor: &str, version: &str) -> Probe {
     Probe {
@@ -109,11 +109,11 @@ fn an_environment_is_made_whole_from_checked_wheels_then_found_again() {
     assert_eq!(
         env.manifest.packages,
         [Package {
-            name: "termorchtest".into(),
+            name: "orcharnesstest".into(),
             version: "1.0".into()
         }]
     );
-    assert_eq!(env.packages_phrase(), "termorchtest 1.0");
+    assert_eq!(env.packages_phrase(), "orcharnesstest 1.0");
     assert_eq!(
         left_in(&root(&data)),
         [".install.lock", env.manifest.fingerprint.as_str()]
@@ -134,7 +134,7 @@ fn an_environment_is_made_whole_from_checked_wheels_then_found_again() {
         .args([
             "-I",
             "-c",
-            "import termorchtest, sys; print(termorchtest.VALUE, sys.prefix)",
+            "import orcharnesstest, sys; print(orcharnesstest.VALUE, sys.prefix)",
         ])
         .output()
         .unwrap();
@@ -225,7 +225,7 @@ fn an_altered_environment_is_seen_set_aside_and_made_again() {
         left_in(&root(&data)),
         [".install.lock", again.env.manifest.fingerprint.as_str()]
     );
-    // Made by a termorch older than the check: not taken either.
+    // Made by a orcharness older than the check: not taken either.
     integrity::unlock(&again.env.dir).unwrap();
     let mut old = again.env.manifest.clone();
     old.contents = None;
@@ -287,7 +287,7 @@ fn a_task_installs_into_its_own_environment_never_the_shared_one() {
     let (data, wheels) = (dir.path().join("data"), dir.path().join("wheels"));
     std::fs::create_dir_all(&wheels).unwrap();
     let recipe = testing::recipe(&python, &wheels);
-    testing::wheel(&python, &wheels, "termorchextra");
+    testing::wheel(&python, &wheels, "orcharnessextra");
     let Some(prepared) = prepared(&data, &python, &recipe) else {
         return;
     };
@@ -319,11 +319,11 @@ fn a_task_installs_into_its_own_environment_never_the_shared_one() {
         "--no-index",
         "--find-links",
         wheels.to_str().unwrap(),
-        "termorchextra",
+        "orcharnessextra",
     ])
     .unwrap();
     // Asked to remove a shared package, pip leaves it: outside its environment.
-    let _ = pip(&["uninstall", "-y", "termorchtest"]);
+    let _ = pip(&["uninstall", "-y", "orcharnesstest"]);
     let imports = |python: &Path, module: &str| {
         Command::new(python)
             .args(["-I", "-c", &format!("import {module}")])
@@ -332,10 +332,10 @@ fn a_task_installs_into_its_own_environment_never_the_shared_one() {
             .unwrap()
             .success()
     };
-    assert!(imports(&own, "termorchtest"));
-    assert!(imports(&own, "termorchextra"));
-    assert!(imports(&env.python, "termorchtest"));
-    assert!(!imports(&env.python, "termorchextra"));
+    assert!(imports(&own, "orcharnesstest"));
+    assert!(imports(&own, "orcharnessextra"));
+    assert!(imports(&env.python, "orcharnesstest"));
+    assert!(!imports(&env.python, "orcharnessextra"));
     let probe = probe(&python).unwrap();
     assert_eq!(
         find(&data, &probe, recipe.lock),
@@ -354,10 +354,10 @@ fn a_wheel_that_does_not_match_the_lock_leaves_nothing_behind() {
     let dir = tempfile::tempdir().unwrap();
     let (data, wheels) = (dir.path().join("data"), dir.path().join("wheels"));
     std::fs::create_dir_all(&wheels).unwrap();
-    testing::wheel(&python, &wheels, "termorchtest");
+    testing::wheel(&python, &wheels, "orcharnesstest");
     let recipe = testing::with_lock(
         &format!(
-            "termorchtest==1.0 \\\n    --hash=sha256:{}\n",
+            "orcharnesstest==1.0 \\\n    --hash=sha256:{}\n",
             "0".repeat(64)
         ),
         &wheels,
@@ -375,7 +375,7 @@ fn a_wheel_that_does_not_match_the_lock_leaves_nothing_behind() {
 }
 
 /// The real installation, from pypi.org (network, ~1 min): run by hand,
-/// `cargo test -p termorch-kernel-python the_real_lock -- --ignored --nocapture`.
+/// `cargo test -p orcharness-kernel-python the_real_lock -- --ignored --nocapture`.
 #[test]
 #[ignore = "network: downloads the lock's packages from pypi.org"]
 fn the_real_lock_installs_from_pypi_and_imports() {

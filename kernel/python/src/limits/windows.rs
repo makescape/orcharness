@@ -3,14 +3,14 @@
 //! on); its accounting gives the CPU time of every process it ever held.
 
 use super::{Meter, Usage};
+use orcharness_kernel_sandbox::appcontainer::JobUsage;
 use std::sync::atomic::{AtomicU64, Ordering};
-use termorch_kernel_sandbox::appcontainer::JobUsage;
 
 /// A name no other process uses: this process's id and a counter.
 pub(crate) fn job_name() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     format!(
-        "termorch-kernel-{}-{}",
+        "orcharness-kernel-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::SeqCst)
     )

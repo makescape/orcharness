@@ -1,5 +1,5 @@
-//! The harness as a host: in a client's own process, in `termorch-kerneld` beside it, or in
-//! `termorch-kernel-server` on a machine reached over SSH. Commands in, events out; it
+//! The harness as a host: in a client's own process, in `orcharness-kerneld` beside it, or in
+//! `orcharness-kernel-server` on a machine reached over SSH. Commands in, events out; it
 //! knows nothing of the client's interface.
 //!
 //! - [`hub`]: the channel and the projection of committed journal events
@@ -13,7 +13,7 @@
 //! - [`install`]: the pinned Codex, or an ACP agent's release, for a machine that has none
 //! - [`engine_setup`]: installing an engine, and the providers of an ACP agent (OpenCode)
 //! - [`compat`]: the compatibility manifest of the engines' programs (DEV-ESC-82)
-//! - [`programs`]: which program of an engine runs on this machine, and termorch's copies
+//! - [`programs`]: which program of an engine runs on this machine, and orcharness's copies
 //! - [`maintenance`]: who installed an engine's program, its last version, its update
 //! - [`activity`]: turns and tokens per day, read from the journal
 //! - [`changes`]: the diff of a task, base to latest checkpoint
@@ -25,7 +25,7 @@
 //! - [`reset`]: factory reset admission, durable recovery, quarantine and purge
 //! - [`secret_identities`]: the values of the secret broker's identities, in the machine's vault
 //! - [`api`]: the DTOs and input checks of that surface
-//! - [`rpc`]: the same surface as JSON lines, for `termorch-kernel-server` and `termorch-kerneld`
+//! - [`rpc`]: the same surface as JSON lines, for `orcharness-kernel-server` and `orcharness-kerneld`
 //! - [`daemon`]: those daemons, their socket, gate and clients (DEV-ESC-46)
 
 pub mod logins;
@@ -41,15 +41,15 @@ pub fn configure_web(config: &mut HarnessConfig) {
 
 use crate::approver::UiApprover;
 use crate::hub::Hub;
+use orcharness_kernel_core::flags::{Flag, Flags, FLAGS_ENV};
+use orcharness_kernel_core::{Harness, HarnessConfig};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use termorch_kernel_core::flags::{Flag, Flags, FLAGS_ENV};
-use termorch_kernel_core::{Harness, HarnessConfig};
 
-pub use termorch_kernel_core::harness::placement as workspace;
+pub use orcharness_kernel_core::harness::placement as workspace;
 
 pub mod accounts;
 pub mod activity;
@@ -91,16 +91,16 @@ pub mod workers;
 mod executable_fixture;
 
 /// Overrides the data directory (tests, a second profile).
-pub const DATA_ENV: &str = "TERMORCH_KERNEL_DATA";
+pub const DATA_ENV: &str = "ORCHARNESS_KERNEL_DATA";
 /// A card left unanswered this long is refused.
 const CARD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// Same directory as `termorch`, so logins and the journal are shared.
+/// Same directory as `orcharness`, so logins and the journal are shared.
 pub fn default_data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os(DATA_ENV) {
         return dir.into();
     }
-    termorch_kernel_platform::default_data_dir()
+    orcharness_kernel_platform::default_data_dir()
 }
 
 struct Ready {
@@ -159,9 +159,9 @@ impl HarnessHost {
             );
         }
         reset::ownership::opening(&data_dir)?;
-        termorch_kernel_platform::private_dir(&data_dir).map_err(|e| e.to_string())?;
+        orcharness_kernel_platform::private_dir(&data_dir).map_err(|e| e.to_string())?;
         let data_dir =
-            termorch_kernel_platform::canonicalize(data_dir).map_err(|e| e.to_string())?;
+            orcharness_kernel_platform::canonicalize(data_dir).map_err(|e| e.to_string())?;
         let reset_data_dir = data_dir;
         let reset = reset::gate::machine(&reset_data_dir);
         let _opening = reset.enter()?;
@@ -175,7 +175,7 @@ impl HarnessHost {
         // alone uses canonical identity.
         let api_data_dir = opened_data_dir;
         let data_dir = match api_data_dir.is_relative() {
-            true => termorch_kernel_sandbox::resolve_existing(&api_data_dir)
+            true => orcharness_kernel_sandbox::resolve_existing(&api_data_dir)
                 .map_err(|e| e.to_string())?,
             false => api_data_dir.clone(),
         };
@@ -188,9 +188,9 @@ impl HarnessHost {
         config.standby_engines = engines::STANDBY;
         configure_web(&mut config);
         // The user's rules of this machine, besides each project's: the file each agent
-        // reads natively for that engine, else termorch's.
-        config.user_rules = termorch_kernel_core::harness::user_rules_path();
-        config.native_user_rules = termorch_kernel_core::harness::native_user_rules();
+        // reads natively for that engine, else orcharness's.
+        config.user_rules = orcharness_kernel_core::harness::user_rules_path();
+        config.native_user_rules = orcharness_kernel_core::harness::native_user_rules();
         // MCP servers of `mcp.json` in the data directory, of OpenCode's global files and
         // of trusted projects (DEV-ESC-64).
         config.declared_mcp = true;
@@ -198,25 +198,25 @@ impl HarnessHost {
         // never read the user's OpenCode, Claude Code or Codex files.
         config.native_mcp = match cfg!(test) {
             true => Vec::new(),
-            false => termorch_kernel_core::harness::native_mcp_files(),
+            false => orcharness_kernel_core::harness::native_mcp_files(),
         };
         config.opencode_mcp = match cfg!(test) {
             true => Vec::new(),
-            false => termorch_kernel_core::harness::opencode_mcp_files(),
+            false => orcharness_kernel_core::harness::opencode_mcp_files(),
         };
-        config.user_skills = termorch_kernel_core::harness::user_skills_path();
-        config.native_user_skills = termorch_kernel_core::harness::native_user_skills();
+        config.user_skills = orcharness_kernel_core::harness::user_skills_path();
+        config.native_user_skills = orcharness_kernel_core::harness::native_user_skills();
         // The user's declared agents, for `delegate(agent=…)` (DEV-ESC-70).
-        config.user_agents = termorch_kernel_core::harness::user_agents_path();
-        // The commands the user lists for context (termorch #189), never in a test.
+        config.user_agents = orcharness_kernel_core::harness::user_agents_path();
+        // The commands the user lists for context (orcharness #189), never in a test.
         config.user_hooks = match cfg!(test) {
             true => None,
-            false => termorch_kernel_core::harness::user_hooks_path(),
+            false => orcharness_kernel_core::harness::user_hooks_path(),
         };
         // Turns each engine may run at once, kept by « Exécution et file » (DEV-ESC-45).
         let limits = places::read(&data_dir);
         if let Some(error) = limits.error() {
-            eprintln!("[termorch] {error}");
+            eprintln!("[orcharness] {error}");
         }
         config.max_agents = limits.applied().clone();
         // The identities' credentials of the secret broker, in the instances' vault.
@@ -229,13 +229,13 @@ impl HarnessHost {
         )));
         let harness =
             Harness::open(config, approver.clone(), hub.clone()).map_err(|e| e.to_string())?;
-        // Preseeded termorch configuration now has its journal; claim it only after
+        // Preseeded orcharness configuration now has its journal; claim it only after
         // rechecking every top-level entry, before starting background writers.
         reset::ownership::opening(&reset_data_dir)?;
         // The back office reads the journal through it. Without it the app works the same;
-        // another launch, or `termorch-kernel api serve`, may already hold the socket.
+        // another launch, or `orcharness-kernel api serve`, may already hold the socket.
         if let Err(error) = Self::start_api(&api_data_dir, &reset) {
-            eprintln!("[termorch] local API not started: {error}");
+            eprintln!("[orcharness] local API not started: {error}");
         }
         model_catalog::start_managed(&data_dir, &reset)?;
         // Experimental `sandbox.windows_guard`, never executed: the known preconditions of
@@ -248,10 +248,10 @@ impl HarnessHost {
                 use std::io::Write;
                 let _ = writeln!(
                     std::io::stderr(),
-                    "[termorch] sandbox.windows_guard: {sentence}"
+                    "[orcharness] sandbox.windows_guard: {sentence}"
                 );
             };
-            match termorch_kernel_sandbox::windows_preconditions(&data_dir).as_deref() {
+            match orcharness_kernel_sandbox::windows_preconditions(&data_dir).as_deref() {
                 Some([]) => say(
                     "known AppContainer preconditions met (launcher found, data outside \
                      C:\\Users)",
@@ -268,13 +268,13 @@ impl HarnessHost {
             // A broken stderr must not stop the host, nor its thread, for an advisory line.
             let say = |sentence: &str| {
                 use std::io::Write;
-                let _ = writeln!(std::io::stderr(), "[termorch] {sentence}");
+                let _ = writeln!(std::io::stderr(), "[orcharness] {sentence}");
             };
             let scratch = data_dir.join("scratch");
             let spawned = reset.spawn("sandbox-probe", move |machine| {
                 let stopped = || machine.wait(std::time::Duration::ZERO);
                 if let Some(sentence) =
-                    termorch_kernel_sandbox::windows_trial_launch(&scratch, &stopped)
+                    orcharness_kernel_sandbox::windows_trial_launch(&scratch, &stopped)
                 {
                     say(&sentence);
                 }
@@ -322,10 +322,10 @@ impl HarnessHost {
         self.0.as_ref().map_err(Clone::clone)
     }
 
-    /// Prepares termorch's Python environment for the kernels (DEV-ESC-83) on a thread of
+    /// Prepares orcharness's Python environment for the kernels (DEV-ESC-83) on a thread of
     /// its own, never in a turn: a download of about 30 s the first time, nothing once it
     /// is there. Until it is complete, a new task takes the machine's Python and its
-    /// engine is told so. Called by the window, `termorch-kerneld` and `termorch-kernel-server` when they
+    /// engine is told so. Called by the window, `orcharness-kerneld` and `orcharness-kernel-server` when they
     /// open; not by `open`, which tests call without a network.
     pub fn prepare_python_env_in_background(&self) {
         let Ok(ready) = self.ready_ref() else {
@@ -339,21 +339,21 @@ impl HarnessHost {
             ready
                 .reset
                 .spawn("python-env", move |_| match harness.prepare_python_env() {
-                    Ok(termorch_kernel_core::harness::PythonEnvOutcome::Ready(prepared))
+                    Ok(orcharness_kernel_core::harness::PythonEnvOutcome::Ready(prepared))
                         if prepared.installed =>
                     {
                         eprintln!(
-                            "[termorch] kernel Python environment ready in {} s: {}",
+                            "[orcharness] kernel Python environment ready in {} s: {}",
                             prepared.duration.as_secs(),
                             prepared.env.dir.display()
                         )
                     }
                     Ok(_) => {}
                     // Journaled (`python.env`): kernels keep the machine's Python.
-                    Err(error) => eprintln!("[termorch] {error}"),
+                    Err(error) => eprintln!("[orcharness] {error}"),
                 });
         if let Err(error) = spawned {
-            eprintln!("[termorch] Python environment not prepared: {error}");
+            eprintln!("[orcharness] Python environment not prepared: {error}");
         }
     }
 }

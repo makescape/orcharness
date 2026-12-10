@@ -72,7 +72,7 @@ impl Tls {
     }
 
     /// The TLS session over `socket`; the handshake happens on the first write.
-    /// Also the secret broker's (`termorch-kernel-core`), so both share one verification.
+    /// Also the secret broker's (`orcharness-kernel-core`), so both share one verification.
     pub fn wrap(
         &self,
         socket: TcpStream,

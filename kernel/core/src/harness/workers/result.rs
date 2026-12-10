@@ -6,10 +6,10 @@ use crate::harness::secrets::values_strict;
 use crate::harness::{Harness, HarnessError, Task};
 use crate::secret_values::{parse::values_of, SecretValues};
 use crate::taint::{is_secret_path, TaintSource};
+use orcharness_kernel_store::journal::Event;
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::Arc;
-use termorch_kernel_store::journal::Event;
 
 /// Of the patch, for the model: beyond, the coordinator reads it with git in its kernel.
 const PATCH_LIMIT: usize = 16 * 1024;
@@ -161,7 +161,7 @@ fn range(events: &[Event]) -> Option<(&str, String, &str)> {
 /// them; a side that cannot be read is an error.
 fn committed(repo: &Path, base: String, last: &str) -> Result<Vec<(String, Vec<String>)>, String> {
     let read = |args: &[&str]| {
-        termorch_kernel_git::read_history(repo, None, args).map_err(|e| e.to_string())
+        orcharness_kernel_git::read_history(repo, None, args).map_err(|e| e.to_string())
     };
     let changed = read(&[
         "diff",
@@ -241,7 +241,7 @@ fn diff(events: &[Event]) -> String {
     let Some(last) = last.filter(|commit| *commit != base) else {
         return format!("no change from its base {base} yet");
     };
-    let read = |args: &[&str]| termorch_kernel_git::read_history(Path::new(repo), None, args);
+    let read = |args: &[&str]| orcharness_kernel_git::read_history(Path::new(repo), None, args);
     let diff = ["--no-color", "--no-ext-diff", "--no-textconv"];
     let files = read(&[&["diff", "--name-status"][..], &diff, &[base, last]].concat());
     let patch = read(&[&["diff"][..], &diff, &[base, last]].concat());

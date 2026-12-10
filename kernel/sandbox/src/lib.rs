@@ -5,17 +5,17 @@
 //! Landlock and seccomp alone, a partial confinement ([`partial_reason`]).
 //! Anywhere else, or on a kernel without Landlock, it fails closed: there is no
 //! unsandboxed mode. The one exception is a
-//! container made for the run, declared with `TERMORCH_KERNEL_SANDBOX=container` (see
+//! container made for the run, declared with `ORCHARNESS_KERNEL_SANDBOX=container` (see
 //! [`CONTAINER`]), which exists only in the bench build (feature `container`,
 //! harness feature `tbench`): the default build ignores it. The other one is an
-//! SSH host whose kernel cannot confine, where `termorch-kernel-server` falls back to
-//! `TERMORCH_KERNEL_SANDBOX=host` (see [`HOST`], feature `host`): children run with the
-//! rights of the user's account. With Landlock there, `termorch-kernel-server` keeps it.
+//! SSH host whose kernel cannot confine, where `orcharness-kernel-server` falls back to
+//! `ORCHARNESS_KERNEL_SANDBOX=host` (see [`HOST`], feature `host`): children run with the
+//! rights of the user's account. With Landlock there, `orcharness-kernel-server` keeps it.
 //! In the bench container, the read-only kernel of an auxiliary session is the
 //! one child still confined ([`container_read_only_command`], Linux, feature
 //! `container`): Landlock and seccomp without namespaces, or refused.
 //! Callers check [`require`] before spawning any process, engines included:
-//! a refused sandbox starts nothing. `TERMORCH_KERNEL_SANDBOX=none` refuses on every
+//! a refused sandbox starts nothing. `ORCHARNESS_KERNEL_SANDBOX=none` refuses on every
 //! platform, to check exactly that.
 
 mod backend;
@@ -147,7 +147,7 @@ pub const GIT_SETTINGS: [&str; 4] = ["config", "config.worktree", "commondir", "
 pub struct EngineSandbox {
     pub writable: Vec<PathBuf>,
     pub readable: Vec<PathBuf>,
-    /// Never readable, on top of [`default_denied_roots`]: termorch's data
+    /// Never readable, on top of [`default_denied_roots`]: orcharness's data
     /// directory, where the accounts keep their logins, wherever it lies.
     pub denied: Vec<PathBuf>,
 }
@@ -227,7 +227,7 @@ fn link_folders(path: &Path) -> Vec<PathBuf> {
         if walked.is_symlink() {
             if let Some(folder) = walked
                 .parent()
-                .and_then(|p| termorch_kernel_platform::canonicalize(p).ok())
+                .and_then(|p| orcharness_kernel_platform::canonicalize(p).ok())
             {
                 folders.push(folder);
             }
@@ -305,7 +305,7 @@ fn dependencies_outside(package: &Path, found: &mut Vec<PathBuf>) {
                 .filter(|a| a.file_name().is_none_or(|n| n != "node_modules"))
                 .map(|a| a.join("node_modules").join(&name))
                 .find(|candidate| candidate.is_dir())
-                .and_then(|candidate| termorch_kernel_platform::canonicalize(&candidate).ok());
+                .and_then(|candidate| orcharness_kernel_platform::canonicalize(&candidate).ok());
             let Some(dependency) = resolved else {
                 continue;
             };
@@ -394,7 +394,7 @@ fn shim_target(shim: &Path) -> Option<ShimTarget> {
             .find(|path| path.is_file())
     };
     let named = relative().or_else(|| marked.filter(|p| p.is_absolute()))?;
-    let target = termorch_kernel_platform::canonicalize(&named).ok()?;
+    let target = orcharness_kernel_platform::canonicalize(&named).ok()?;
     (target.is_file() && target != shim).then_some(ShimTarget { named, target })
 }
 
@@ -410,15 +410,15 @@ fn interpreter(program: &Path) -> Option<PathBuf> {
         if name.contains('/') {
             PathBuf::from(name)
         } else {
-            let path = termorch_kernel_platform::shell_path::login_path();
-            termorch_kernel_platform::shell_path::find_all(name, &path)
+            let path = orcharness_kernel_platform::shell_path::login_path();
+            orcharness_kernel_platform::shell_path::find_all(name, &path)
                 .into_iter()
                 .next()?
         }
     } else {
         first.to_path_buf()
     };
-    termorch_kernel_platform::canonicalize(&found)
+    orcharness_kernel_platform::canonicalize(&found)
         .ok()
         .filter(|p| p.is_file())
 }
@@ -504,7 +504,7 @@ pub fn set_home(command: &mut Command, home: &Path, temporary: &Path) {
 /// Absolute, resolved path of `program`: as given when it contains a `/`,
 /// otherwise the first match in the PATH. Seatbelt needs the real file.
 pub fn resolve_program(program: &OsStr) -> Option<PathBuf> {
-    find_program(program).and_then(|found| termorch_kernel_platform::canonicalize(&found).ok())
+    find_program(program).and_then(|found| orcharness_kernel_platform::canonicalize(&found).ok())
 }
 
 /// Where `program` is, links not followed: as given when it contains a `/`,
@@ -554,7 +554,7 @@ fn resolve_through(path: &Path, hops: u32) -> Result<PathBuf, SandboxError> {
             rest.components()
                 .any(|part| part == std::path::Component::ParentDir)
         };
-        match termorch_kernel_platform::canonicalize(folder) {
+        match orcharness_kernel_platform::canonicalize(folder) {
             Ok(_) if ambiguous() => {
                 return Err(refused(
                     "\"..\" after a missing folder: unknown destination".into(),
@@ -621,7 +621,7 @@ pub fn refuse_around(root: &Path, denied: &[PathBuf]) -> Result<(), SandboxError
         let held = resolve_existing(held)?;
         if held.starts_with(&resolved) {
             return Err(SandboxError::InvalidPath(format!(
-                "{} holds {}, which the sandbox must refuse (termorch account data, personal folders...): launch refused, choose a folder that does not hold it",
+                "{} holds {}, which the sandbox must refuse (orcharness account data, personal folders...): launch refused, choose a folder that does not hold it",
                 resolved.display(),
                 held.display()
             )));
@@ -641,11 +641,11 @@ pub fn check_profile(profile: &SandboxProfile) -> Result<(), SandboxError> {
         refuse_around(root, &profile.denied)?;
         refuse_around(root, &own)?;
     }
-    // The user's home alone may hold denied paths (its secret stores, termorch's
+    // The user's home alone may hold denied paths (its secret stores, orcharness's
     // data): Landlock grants it around them (`linux::rules::readable_around`). Any other
     // readable root around a denied one stays a mistake, refused.
     let home = cfg!(target_os = "linux")
-        .then(termorch_kernel_platform::home_dir)
+        .then(orcharness_kernel_platform::home_dir)
         .flatten()
         .and_then(|home| resolve_existing(&home).ok());
     for root in &profile.readable {
@@ -721,7 +721,7 @@ fn user_profile() -> Option<PathBuf> {
     (found && path.is_absolute()).then_some(path)
 }
 
-/// Refuses a task folder that holds `data_dir`, termorch's data and the accounts'
+/// Refuses a task folder that holds `data_dir`, orcharness's data and the accounts'
 /// logins in it (`codex-home/auth.json`…): granted whole, it would hand them to the
 /// sandboxed child, since no rule takes back part of a granted folder everywhere.
 /// Before anything of a task is written; [`check_profile`] holds it again at launch.
@@ -730,7 +730,7 @@ pub fn refuse_enclosing(folder: &Path, data_dir: &Path) -> Result<(), SandboxErr
     let data = resolve_existing(data_dir)?;
     if data.starts_with(&folder) {
         return Err(SandboxError::InvalidPath(format!(
-            "{} holds termorch's data ({}), including the accounts' logins: choose a folder that does not hold it",
+            "{} holds orcharness's data ({}), including the accounts' logins: choose a folder that does not hold it",
             folder.display(),
             data.display()
         )));
@@ -807,7 +807,7 @@ mod tests {
     #[test]
     fn a_packaged_program_reads_its_whole_node_modules_tree_and_its_interpreter() {
         let dir = tempfile::tempdir().unwrap();
-        let root = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+        let root = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
         // pnpm's layout: the package in its store, nested in the global `node_modules`.
         let global = root.join("global/node_modules");
         let package = global.join(".pnpm/tool@1/node_modules/@scope/tool");
@@ -816,11 +816,11 @@ mod tests {
         std::fs::write(&script, "#!/usr/bin/env -S sh -e\nexit 0\n").unwrap();
         let support = program_support(&script);
         assert_eq!(support[0], global);
-        let path = termorch_kernel_platform::shell_path::login_path();
-        let sh = termorch_kernel_platform::shell_path::find_all("sh", &path)[0].clone();
+        let path = orcharness_kernel_platform::shell_path::login_path();
+        let sh = orcharness_kernel_platform::shell_path::find_all("sh", &path)[0].clone();
         assert_eq!(
             support[1..],
-            [termorch_kernel_platform::canonicalize(&sh).unwrap()]
+            [orcharness_kernel_platform::canonicalize(&sh).unwrap()]
         );
 
         // An interpreter named by its path; a native binary has none.
@@ -828,7 +828,7 @@ mod tests {
         std::fs::write(&direct, "#!/bin/sh\nexit 0\n").unwrap();
         assert_eq!(
             program_support(&direct),
-            [termorch_kernel_platform::canonicalize(Path::new("/bin/sh")).unwrap()]
+            [orcharness_kernel_platform::canonicalize(Path::new("/bin/sh")).unwrap()]
         );
         let native = root.join("native");
         std::fs::write(&native, b"\xcf\xfa\xed\xfe binary").unwrap();
@@ -846,7 +846,7 @@ mod tests {
     #[test]
     fn a_native_program_inside_node_modules_reads_its_tree() {
         let dir = tempfile::tempdir().unwrap();
-        let root = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+        let root = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
         let global = root.join("global/node_modules");
         let native = global.join("@scope/tool-linux-x64/bin/tool");
         write(&native, "\x7fELF native");
@@ -862,7 +862,7 @@ mod tests {
     #[test]
     fn a_pnpm_shim_reads_what_it_runs_its_dependencies_and_the_links_on_the_way() {
         let dir = tempfile::tempdir().unwrap();
-        let root = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+        let root = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
         // pnpm 11's global virtual store: one folder per package, its dependencies
         // linked beside it, the native one an alias of another version.
         let links = root.join("store/links/@scope/tool");
@@ -871,7 +871,7 @@ mod tests {
         write(
             &tool.join("package.json"),
             r#"{"optionalDependencies": {"@scope/tool-native": "npm:@scope/tool@1-native",
-                "@scope/tool-other": "1", "../../termorch": "1", "@scope/root": "1"}}"#,
+                "@scope/tool-other": "1", "../../orcharness": "1", "@scope/root": "1"}}"#,
         );
         // A link out to `/` opens nothing: it is above every denied root.
         std::os::unix::fs::symlink("/", links.join("1/h1/node_modules/@scope/root")).unwrap();
@@ -897,7 +897,7 @@ mod tests {
                  exec node \"{named}\" \"$@\"\n# cmd-shim-target=/elsewhere/tool.js\n"
             ),
         );
-        let sh = termorch_kernel_platform::canonicalize(Path::new("/bin/sh")).unwrap();
+        let sh = orcharness_kernel_platform::canonicalize(Path::new("/bin/sh")).unwrap();
         let expected = [
             sh.clone(),
             links.join("1/h1/node_modules"),
@@ -932,7 +932,7 @@ mod enclosing {
     #[test]
     fn a_task_folder_holding_the_data_directory_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("var/termorch");
+        let data = dir.path().join("var/orcharness");
         let inside = data.join("sessions/a");
         let beside = dir.path().join("var/projet");
         for path in [&inside, &beside] {
@@ -940,7 +940,7 @@ mod enclosing {
         }
         for folder in [dir.path(), &dir.path().join("var"), &data] {
             let error = refuse_enclosing(folder, &data).unwrap_err().to_string();
-            assert!(error.contains("termorch's data"), "{error}");
+            assert!(error.contains("orcharness's data"), "{error}");
         }
         for folder in [&inside, &beside] {
             assert!(refuse_enclosing(folder, &data).is_ok(), "{folder:?}");
@@ -968,7 +968,7 @@ mod enclosing {
             };
             crate::command(Path::new("/bin/true"), &[] as &[&str], &profile).map(drop)
         };
-        let error = launch(granted.join("lib/termorch"))
+        let error = launch(granted.join("lib/orcharness"))
             .unwrap_err()
             .to_string();
         assert!(error.contains("launch refused"), "{error}");
@@ -992,12 +992,12 @@ mod enclosing {
     fn future_and_relative_denied_roots_are_kept_and_absolute() {
         #[cfg(target_os = "linux")]
         {
-            let absent = PathBuf::from("/run/termorch-absent-root");
+            let absent = PathBuf::from("/run/orcharness-absent-root");
             assert!(kept_roots(vec![absent.clone()]).contains(&absent));
         }
-        let relative = resolve_existing(Path::new("termorch-absent-first/x")).unwrap();
+        let relative = resolve_existing(Path::new("orcharness-absent-first/x")).unwrap();
         assert!(relative.is_absolute(), "{relative:?}");
-        assert!(relative.ends_with("termorch-absent-first/x"));
+        assert!(relative.ends_with("orcharness-absent-first/x"));
     }
 
     /// A denied root to come behind a link that leads nowhere yet is judged where the link
@@ -1006,7 +1006,7 @@ mod enclosing {
     #[test]
     fn a_future_denied_root_behind_a_dangling_link_is_judged_where_it_leads() {
         let dir = tempfile::tempdir().unwrap();
-        let root = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+        let root = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
         let elsewhere = root.join("elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();
         let link = root.join("future");
@@ -1110,7 +1110,7 @@ mod enclosing {
         }
         let dir = tempfile::tempdir().unwrap();
         let prefix = dir.path().join("usr-local");
-        let data = prefix.join("var/termorch");
+        let data = prefix.join("var/orcharness");
         let account = data.join("codex-home");
         std::fs::create_dir_all(&account).unwrap();
         let skills = dir.path().join("skills");

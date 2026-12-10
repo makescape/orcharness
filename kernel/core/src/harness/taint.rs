@@ -4,8 +4,8 @@
 //! provenance in the recipient turn thread before the engine receives the prompt.
 use super::{Harness, HarnessError};
 use crate::taint::{TaintSource, MAX_SOURCES};
+use orcharness_kernel_store::journal::Event;
 use serde_json::json;
-use termorch_kernel_store::journal::Event;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Taint {

@@ -4,17 +4,17 @@
 //! A limit changed from the window applies at once, without a restart: a turn in line
 //! that now has a place starts, a running turn is never stopped.
 //!
-//! The rule of the line is `termorch-kernel-core`'s (`harness/places.rs`); this module only keeps
+//! The rule of the line is `orcharness-kernel-core`'s (`harness/places.rs`); this module only keeps
 //! the limits of the machine and reads the state of its places.
 use crate::engines::{self, EngineChoice};
 use crate::HarnessHost;
+use orcharness_kernel_core::harness::EnginePlaces;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use termorch_kernel_core::harness::EnginePlaces;
 
 /// Name of the file in the data directory of the machine.
 pub const LIMITS_FILE: &str = "engine-limits.json";
@@ -120,7 +120,7 @@ fn write(data_dir: &Path, limits: &BTreeMap<String, usize>) -> std::io::Result<(
         limits: limits.clone(),
     })?;
     let written = (|| {
-        let mut out = termorch_kernel_platform::private_file(
+        let mut out = orcharness_kernel_platform::private_file(
             std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)

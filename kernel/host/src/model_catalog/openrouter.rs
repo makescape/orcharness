@@ -1,7 +1,7 @@
 //! Official OpenRouter text models supporting client tools.
+use orcharness_kernel_core::engine::ModelInfo;
+use orcharness_kernel_core::permissions::PermissionMode;
 use serde_json::{json, Value};
-use termorch_kernel_core::engine::ModelInfo;
-use termorch_kernel_core::permissions::PermissionMode;
 
 #[derive(Debug, Clone)]
 pub struct Model {

@@ -1,6 +1,6 @@
 //! OpenCode's permissions for MCP tools (owner decision, 08/12/2026, issue #137): a list
 //! of rules `{action, resource, effect}` (`packages/schema/src/permission.ts`), read from
-//! the `permissions` array of OpenCode's files and of termorch's own `mcp.json`, a
+//! the `permissions` array of OpenCode's files and of orcharness's own `mcp.json`, a
 //! trusted project's included. For an MCP tool the action is its name in OpenCode's
 //! registry, `<server>_<tool>` sanitized ([`tool_name`]), and the resource is `"*"`
 //! (`packages/core/src/tool/mcp.ts`). The last rule that matches decides

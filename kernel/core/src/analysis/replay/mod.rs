@@ -4,10 +4,10 @@ mod engines;
 mod turns;
 
 use super::{Finding, Severity, TaskSummary};
+use orcharness_kernel_store::journal::Event;
+use orcharness_kernel_store::redact;
 use serde_json::Value;
 use std::collections::HashMap;
-use termorch_kernel_store::journal::Event;
-use termorch_kernel_store::redact;
 use turns::Turn;
 
 pub(super) fn text<'a>(value: &'a Value, key: &str) -> &'a str {

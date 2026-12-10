@@ -3,11 +3,11 @@ real token.
 
     cargo build && python3 -I -B -m unittest discover -s bench -t bench
 
-The Harbor modules and the pinned termorch-kernel adapter are replaced by stubs. The simulated
-task runs the termorch-bash adapter's real setup, run and post-run steps with a local stand-in for
+The Harbor modules and the pinned orcharness-kernel adapter are replaced by stubs. The simulated
+task runs the orcharness-bash adapter's real setup, run and post-run steps with a local stand-in for
 the task container (bash in a temporary directory), a stand-in `docker` that runs `docker exec`
-locally, the built `target/debug/termorch-bash` and tests/fake_claude.py as `claude`. The
-termorch-kernel arm runs a client through the real OAuth relay to a local mock of the API.
+locally, the built `target/debug/orcharness-bash` and tests/fake_claude.py as `claude`. The
+orcharness-kernel arm runs a client through the real OAuth relay to a local mock of the API.
 """
 
 import asyncio
@@ -52,7 +52,7 @@ def install_stubs() -> None:
             self.model_name = model_name
             self.skills_dir = None
 
-    class TermorchAgent:
+    class TermorcharnessAgent:
         """The pinned adapter, as far as the OAuth subclass relies on it: `_get_env` for its
         credential (checked as `oauth_token_env` does), the token in the exec's environment only."""
 
@@ -74,7 +74,7 @@ def install_stubs() -> None:
         async def run(self, instruction, environment, context):
             token = self._get_env("CLAUDE_CODE_OAUTH_TOKEN") or ""
             if not token.startswith("sk-ant-oat") or self._get_env("ANTHROPIC_API_KEY"):
-                raise RuntimeError("termorch-kernel agent: no single setup-token credential")
+                raise RuntimeError("orcharness-kernel agent: no single setup-token credential")
             context.result = await self.exec_as_agent(environment, command=instruction,
                                                       env={"CLAUDE_CODE_OAUTH_TOKEN": token})
 
@@ -89,7 +89,7 @@ def install_stubs() -> None:
     module("harbor.agents.capabilities", AgentCapabilities=AgentCapabilities)
     module("harbor.environments.base", BaseEnvironment=object)
     module("harbor.models.agent.context", AgentContext=types.SimpleNamespace)
-    module("termorch_kernel_agent", TermorchAgent=TermorchAgent)
+    module("termorcharness_agent", TermorcharnessAgent=TermorcharnessAgent)
 
 
 install_stubs()
@@ -97,9 +97,9 @@ install_stubs()
 os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
 sys.path.insert(0, str(HERE))
 import bench_results  # noqa: E402
-import termorch_bash_agent as agent  # noqa: E402
+import orcharness_bash_agent as agent  # noqa: E402
 import oauth_relay  # noqa: E402
-import termorch_oauth_agent as oauth  # noqa: E402
+import orcharness_oauth_agent as oauth  # noqa: E402
 
 
 def line(harness, task, success, tokens, turns=3, journal=None):
@@ -110,20 +110,20 @@ def line(harness, task, success, tokens, turns=3, journal=None):
 
 
 class PureParts(unittest.TestCase):
-    def test_launch_args_run_termorch_bash_on_the_host_with_bash_in_the_container(self):
-        args = agent.launch_args(binary=Path("/opt/lh/termorch-bash"), task_file=Path("/tmp/x/task.md"),
-                                 journal=Path("/logs/t/termorch-bash.jsonl"), model="claude-opus-5-5",
+    def test_launch_args_run_orcharness_bash_on_the_host_with_bash_in_the_container(self):
+        args = agent.launch_args(binary=Path("/opt/lh/orcharness-bash"), task_file=Path("/tmp/x/task.md"),
+                                 journal=Path("/logs/t/orcharness-bash.jsonl"), model="claude-opus-5-5",
                                  max_tool_calls=7, cache=False, skills_dir="/skills", container="c" * 64,
                                  workdir="/app", user="1000:1000")
         command = " ".join(args)
         self.assertIn("run --backend claude --task-file /tmp/x/task.md", command)
-        # The tool-call limit binds, as termorch-kernel's: one request more is never reached.
+        # The tool-call limit binds, as orcharness-kernel's: one request more is never reached.
         self.assertIn("--max-tool-calls 7 --max-turns 8", command)
         self.assertIn(f"--sandbox docker:1000:1000@{'c' * 64} --workdir /app", command)
         self.assertIn("--no-cache --skills-dir /skills", command)
         self.assertNotIn("api", args)
         # Harbor refuses a task with skills to an agent that does not declare them.
-        self.assertTrue(agent.TermorchBashAgent.capabilities.skills)
+        self.assertTrue(agent.OrcharnessBashAgent.capabilities.skills)
 
     def test_the_default_gateway_is_read_from_the_route_table(self):
         route = "Iface\tDestination\tGateway\tFlags\neth0\t000011AC\t00000000\t0001\neth0\t00000000\t010011AC\t0003\n"
@@ -133,9 +133,9 @@ class PureParts(unittest.TestCase):
     def test_the_oauth_agent_needs_a_relay(self):
         for relay in (None, "", "host", "a b:1", "h:x"):
             with self.assertRaises(ValueError):
-                oauth.TermorchOauthAgent(relay=relay)
+                oauth.OrcharnessOauthAgent(relay=relay)
         # Harbor decodes `--ak relay=8788` as JSON: an int.
-        self.assertEqual(oauth.TermorchOauthAgent(relay=8788).relay_port, "8788")
+        self.assertEqual(oauth.OrcharnessOauthAgent(relay=8788).relay_port, "8788")
 
     def test_the_masker_hides_a_token_cut_across_chunks(self):
         masker = oauth_relay.Masker(b"SECRET")
@@ -158,13 +158,13 @@ class PureParts(unittest.TestCase):
         family, sockaddr = oauth_relay.public_address("1.1.1.1", 443)
         self.assertEqual((family, sockaddr), (socket.AF_INET, ("1.1.1.1", 443)))
 
-    def test_cache_writes_not_split_are_priced_at_one_hour_as_termorch_kernel_does(self):
+    def test_cache_writes_not_split_are_priced_at_one_hour_as_orcharness_kernel_does(self):
         cost = lambda lines: bench_results.lean_cost(lines, "anthropic/claude-opus-5-5")  # noqa: E731
         # 1 M written, 600 k of them said 5 min: 0.6 * 5 + 0.4 * 8.
         split = {"role": "assistant", "model": "claude-opus-5-5", "cache_write_tokens": 1_000_000,
                  "cache_write_5m_tokens": 600_000, "cache_write_1h_tokens": 400_000}
         self.assertAlmostEqual(cost([split]), 6.2)
-        # A request of Claude Code not split: 1 M at the one-hour rate, 8 $, as termorch-kernel counts it.
+        # A request of Claude Code not split: 1 M at the one-hour rate, 8 $, as orcharness-kernel counts it.
         claude = {"role": "assistant", "message_id": "msg1", "cache_write_tokens": 1_000_000}
         self.assertAlmostEqual(cost([claude]), 8.0)
         # The api backend (no message_id) asks 5 min writes only, even in an older line not split: 5 $.
@@ -206,15 +206,15 @@ class PureParts(unittest.TestCase):
         self.assertEqual(cost([]), 0.0)
 
     def test_a_task_played_twice_is_refused(self):
-        twice = [line("termorch-bash", "t0", False, 1), line("termorch-bash", "t0", True, 1)]
-        term = [line("termorch-kernel", "t0", True, 1)]
+        twice = [line("orcharness-bash", "t0", False, 1), line("orcharness-bash", "t0", True, 1)]
+        term = [line("orcharness-kernel", "t0", True, 1)]
         # Whatever their order, two verdicts for one task never reach the report.
         for lean in (twice, twice[::-1]):
-            with self.assertRaisesRegex(ValueError, "several trials for termorch-bash/t0"):
+            with self.assertRaisesRegex(ValueError, "several trials for orcharness-bash/t0"):
                 bench_results.report([lean, term])
-        ok, message = bench_results.repro(twice, [line("termorch-bash", "t0", True, 1)])
+        ok, message = bench_results.repro(twice, [line("orcharness-bash", "t0", True, 1)])
         self.assertFalse(ok)
-        self.assertIn("termorch-bash/t0", message)
+        self.assertIn("orcharness-bash/t0", message)
 
     def test_jsonl_lines_split_on_newlines_only(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -224,9 +224,9 @@ class PureParts(unittest.TestCase):
             self.assertEqual(bench_results.read_jsonl(path), [{"text": "a b"}, {"n": 2}])
 
     def test_a_report_without_a_comparable_task_is_an_error(self):
-        lean = [line("termorch-bash", "t0", False, 1)]
+        lean = [line("orcharness-bash", "t0", False, 1)]
         lean[0]["infra_error"] = "NoJournal"
-        term = [line("termorch-kernel", "t0", True, 1)]
+        term = [line("orcharness-kernel", "t0", True, 1)]
         with self.assertRaisesRegex(ValueError, "no task judged"):
             bench_results.report([lean, term])
         with tempfile.TemporaryDirectory() as tmp:
@@ -243,14 +243,14 @@ class PureParts(unittest.TestCase):
         run = lambda harness, tasks, n: [line(harness, t, i < n, 1) for i, t in enumerate(tasks)]  # noqa: E731
         ten = [f"t{i}" for i in range(10)]
         self.assertFalse(bench_results.repro([], [])[0])
-        self.assertFalse(bench_results.repro(run("termorch-bash", ten, 5), run("termorch-kernel", ten, 5))[0])
-        self.assertFalse(bench_results.repro(run("termorch-bash", ten[:5], 5), run("termorch-bash", ten[5:], 5))[0])
+        self.assertFalse(bench_results.repro(run("orcharness-bash", ten, 5), run("orcharness-kernel", ten, 5))[0])
+        self.assertFalse(bench_results.repro(run("orcharness-bash", ten[:5], 5), run("orcharness-bash", ten[5:], 5))[0])
         # A full run against a one-task ONLY run: never reproducible, even on their common task.
-        ok, message = bench_results.repro(run("termorch-bash", ten, 1), run("termorch-bash", ten[:1], 1))
+        ok, message = bench_results.repro(run("orcharness-bash", ten, 1), run("orcharness-bash", ten[:1], 1))
         self.assertFalse(ok)
         self.assertIn("different scopes", message)
         # Successes of trials with an infrastructure error do not count...
-        first, second = run("termorch-bash", ten, 6), run("termorch-bash", ten, 5)
+        first, second = run("orcharness-bash", ten, 6), run("orcharness-bash", ten, 5)
         first[5]["infra_error"] = "NonZeroAgentExitCodeError"
         ok, message = bench_results.repro(first, second)
         self.assertTrue(ok, message)
@@ -261,7 +261,7 @@ class PureParts(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("incomplete: depending on 2 unjudged task(s), the gap would range from 0 to 2", message)
         # A task unjudged on one side only moves the gap one way: known to stay within tolerance.
-        first, second = run("termorch-bash", ten, 5), run("termorch-bash", ten, 4)
+        first, second = run("orcharness-bash", ten, 5), run("orcharness-bash", ten, 4)
         first[9]["infra_error"] = "ApiError"
         second[9]["success"] = True
         ok, message = bench_results.repro(first, second)
@@ -270,7 +270,7 @@ class PureParts(unittest.TestCase):
     def test_a_job_played_elsewhere_is_checked_against_the_contract(self):
         with tempfile.TemporaryDirectory() as tmp:
             job = Path(tmp)
-            fake_termorch_trial(job, "task-a", reward=1.0)
+            fake_orcharness_trial(job, "task-a", reward=1.0)
             expected = {"agent.model_name": "anthropic/claude-opus-5-5", "agent.kwargs.max_tool_calls": "300",
                         "agent.kwargs.engine": "claude", "agent.kwargs.claude_auth": "oauth",
                         "agent.kwargs.turn_timeout": "9000", "agent.kwargs.claude_version": "2.1.319",
@@ -290,11 +290,11 @@ class PureParts(unittest.TestCase):
             [gap] = bench_results.contract_gaps(job, expected)
             self.assertIn("agent.kwargs.effort = 'max', outside the contract", gap)
             # A second trial of the same task, and another task version than the other arm's.
-            fake_termorch_trial(job / "again", "task-a", reward=0.0)
+            fake_orcharness_trial(job / "again", "task-a", reward=0.0)
             shutil.move(job / "again/task-a__abc1234", job / "task-a__def5678")
             reference = job / "lean"
             (reference / "task-a__x").mkdir(parents=True)
-            write_result(reference / "task-a__x", "task-a", "termorch_bash_agent:TermorchBashAgent", 1.0)
+            write_result(reference / "task-a__x", "task-a", "orcharness_bash_agent:OrcharnessBashAgent", 1.0)
             gaps = bench_results.contract_gaps(job, expected, reference)
             self.assertIn("task-a: 2 attempts, contract 1", gaps)
             self.assertIn(f"task-a: task_checksum 'aaa', None in {reference}", gaps)
@@ -325,15 +325,15 @@ class PureParts(unittest.TestCase):
             for task, (record, stop) in journals.items():
                 trial = job / f"{task}__abc1234"
                 (trial / "agent").mkdir(parents=True)
-                (trial / "agent" / "termorch-bash.jsonl").write_text(
+                (trial / "agent" / "orcharness-bash.jsonl").write_text(
                     json.dumps(record) + "\n" + json.dumps({"role": "summary", "stop": stop}) + "\n")
-                write_result(trial, task, "termorch_bash_agent:TermorchBashAgent", 0.0)
-            rows = {r["task_id"]: r for r in bench_results.collect("termorch-bash", job)}
+                write_result(trial, task, "orcharness_bash_agent:OrcharnessBashAgent", 0.0)
+            rows = {r["task_id"]: r for r in bench_results.collect("orcharness-bash", job)}
         self.assertEqual({t: r["infra_error"] for t, r in rows.items()},
                          {"key": "ApiError", "net": "ApiError", "long": None, "login": "ClaudeError",
                           "tools": "ToolCheck", "output": None})
 
-    def test_missing_image_tools_are_installed_like_termorch_kernel_does(self):
+    def test_missing_image_tools_are_installed_like_orcharness_kernel_does(self):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp)
             log = bin_dir / "apt.log"
@@ -349,7 +349,7 @@ class PureParts(unittest.TestCase):
         self.assertIn("ripgrep", installed.split())
         self.assertNotIn("git", installed.split())
 
-    def test_cost_uses_termorch_kernel_prices_and_never_guesses(self):
+    def test_cost_uses_orcharness_kernel_prices_and_never_guesses(self):
         # 1 M of each kind, the writes said 5 min: 4 + 0.20 + 5 + 20.
         line = {"role": "assistant", "input_tokens": 10**6, "cache_read_tokens": 10**6, "cache_write_tokens": 10**6,
                 "cache_write_5m_tokens": 10**6, "output_tokens": 10**6}
@@ -379,7 +379,7 @@ class PureParts(unittest.TestCase):
     def test_terminal_provider_failure_is_classified_identically_in_both_journals(self):
         with tempfile.TemporaryDirectory() as tmp:
             job = Path(tmp)
-            fake_termorch_trial(job, "offline", reward=0.0)
+            fake_orcharness_trial(job, "offline", reward=0.0)
             agent = job / "offline__abc1234" / "agent"
             message = "HTTP 503: temporarily unavailable"
             with closing(sqlite3.connect(agent / "journal.sqlite3")) as db:
@@ -387,8 +387,8 @@ class PureParts(unittest.TestCase):
                            ("turn.failed", json.dumps({"error": message})))
                 db.commit()
             records = [{"role": "error", "error": message}, {"role": "summary", "stop": "api_error"}]
-            (agent / "termorch-bash.jsonl").write_text("\n".join(map(json.dumps, records)))
-            for arm in ("termorch-kernel", "termorch-kernel-verify", "termorch-bash"):
+            (agent / "orcharness-bash.jsonl").write_text("\n".join(map(json.dumps, records)))
+            for arm in ("orcharness-kernel", "orcharness-kernel-verify", "orcharness-bash"):
                 [row] = bench_results.collect(arm, job)
                 self.assertEqual(row["infra_error"], "ApiError", arm)
                 self.assertEqual(row["outcome"], "provider_failure", arm)
@@ -398,8 +398,8 @@ class PureParts(unittest.TestCase):
             root = Path(tmp)
             task = "t01-bugfix-stats"
             baseline, witness = root / "baseline", root / "freehand"
-            fake_termorch_trial(baseline, task, reward=1.0)
-            fake_termorch_trial(witness, task, reward=1.0)
+            fake_orcharness_trial(baseline, task, reward=1.0)
+            fake_orcharness_trial(witness, task, reward=1.0)
             model, effort, checksum = "anthropic/claude-opus-5-5", "medium", "a" * 64
             for job in (baseline, witness):
                 result_file = next(job.glob("*__*/result.json"))
@@ -422,7 +422,7 @@ class PureParts(unittest.TestCase):
             with mock.patch.object(bench_results, "FREEHAND_PAYLOAD",
                                    {"prompt.md": hashlib.sha256(payload).hexdigest()}):
                 candidate = bench_results.collect("freehand", witness)
-                reference = bench_results.collect("termorch-kernel", baseline)
+                reference = bench_results.collect("orcharness-kernel", baseline)
                 self.assertEqual(candidate[0]["input_tokens"], 50)
                 self.assertEqual(candidate[0]["cache_read_tokens"], 15)
                 self.assertEqual(candidate[0]["cache_write_tokens"], 5)
@@ -468,22 +468,22 @@ class PureParts(unittest.TestCase):
             self.assertEqual(invalid.returncode, 1)
             self.assertNotIn("mock-proxy-secret", invalid.stdout + invalid.stderr)
 
-    def test_termorch_kernel_trial_is_read_from_its_journal(self):
+    def test_orcharness_kernel_trial_is_read_from_its_journal(self):
         with tempfile.TemporaryDirectory() as tmp:
             job = Path(tmp)
-            fake_termorch_trial(job, "task-a", reward=0.0)
-            [row] = bench_results.collect("termorch-kernel", job)
+            fake_orcharness_trial(job, "task-a", reward=0.0)
+            [row] = bench_results.collect("orcharness-kernel", job)
             # The verify arm is the same harness: same journal, its own name.
-            [verify] = bench_results.collect("termorch-kernel-verify", job)
-        self.assertEqual(verify | {"harness": "termorch-kernel"}, row)
+            [verify] = bench_results.collect("orcharness-kernel-verify", job)
+        self.assertEqual(verify | {"harness": "orcharness-kernel"}, row)
         self.assertEqual(set(bench_results.FIELDS) - set(row), set())
         self.assertEqual((row["turns"], row["input_tokens"], row["cache_read_tokens"], row["cache_write_tokens"],
                           row["output_tokens"], row["tool_errors"], row["cost_usd"], row["success"]),
                          (2, 30, 100, 70, 9, 1, 0.5, False))
 
     def test_report_ranks_gaps_and_excludes_infrastructure_errors(self):
-        lean = [line("termorch-bash", f"t{i}", True, 100 * i) for i in range(7)]
-        term = [line("termorch-kernel", f"t{i}", i != 2, 100) for i in range(7)]
+        lean = [line("orcharness-bash", f"t{i}", True, 100 * i) for i in range(7)]
+        term = [line("orcharness-kernel", f"t{i}", i != 2, 100) for i in range(7)]
         term[6]["infra_error"] = "AgentTimeoutError"
         text = bench_results.report([lean, term])
         self.assertIn("Tasks compared: 6", text)
@@ -494,27 +494,27 @@ class PureParts(unittest.TestCase):
         self.assertEqual(rows, ["t2", "t5", "t4", "t3", "t0"])
         self.assertIn("| Success | 6/6 (100.0 %) | 5/6 (83.3 %) |", text)
 
-    def test_three_arms_and_the_exit_rule_on_the_tasks_both_termorch_kernel_arms_judged(self):
-        lean = [line("termorch-bash", f"t{i}", True, 100) for i in range(20)]
-        base = [line("termorch-kernel", f"t{i}", i < 10, 100) for i in range(20)]
-        verify = [line("termorch-kernel-verify", f"t{i}", i < 11, 125) for i in range(20)]
-        # A termorch-bash exclusion leaves the main table but not the rule; a termorch-kernel one leaves both.
+    def test_three_arms_and_the_exit_rule_on_the_tasks_both_orcharness_kernel_arms_judged(self):
+        lean = [line("orcharness-bash", f"t{i}", True, 100) for i in range(20)]
+        base = [line("orcharness-kernel", f"t{i}", i < 10, 100) for i in range(20)]
+        verify = [line("orcharness-kernel-verify", f"t{i}", i < 11, 125) for i in range(20)]
+        # A orcharness-bash exclusion leaves the main table but not the rule; a orcharness-kernel one leaves both.
         lean[19]["infra_error"] = "ClaudeError"
         base[18]["infra_error"] = "NonZeroAgentExitCodeError"
         text = bench_results.report([verify, lean, base], exit_points=5)
         self.assertIn("Tasks compared: 18", text)
-        self.assertIn("| Measure | termorch-bash | termorch-kernel | termorch-kernel-verify |", text)
+        self.assertIn("| Measure | orcharness-bash | orcharness-kernel | orcharness-kernel-verify |", text)
         self.assertIn("| Success | 18/18 (100.0 %) | 10/18 (55.6 %) | 11/18 (61.1 %) |", text)
         rule = text.split("## Exit rule")[1].split("##")[0]
         self.assertIn("on the 19 tasks judged for both", rule)
         self.assertIn("| Success | 10/19 (52.6 %) | 11/19 (57.9 %) |", rule)
         self.assertIn("Gap: +5.3 points; extra cost in tokens: +25.0 %", rule)
-        self.assertIn("**termorch-kernel-verify kept** (5.3 points, threshold 5)", rule)
-        self.assertIn("**termorch-kernel-verify not kept** (5.3 points, threshold 6)",
+        self.assertIn("**orcharness-kernel-verify kept** (5.3 points, threshold 5)", rule)
+        self.assertIn("**orcharness-kernel-verify not kept** (5.3 points, threshold 6)",
                       bench_results.report([verify, lean, base], exit_points=6))
         # The gap table has a column per arm.
         self.assertIn("| t10 | yes / no / yes | 100 / 100 / 125 |", text)
-        # Without the rule's threshold, or without both termorch-kernel arms, no rule is printed.
+        # Without the rule's threshold, or without both orcharness-kernel arms, no rule is printed.
         self.assertNotIn("Exit rule", bench_results.report([verify, lean, base]))
         self.assertNotIn("Exit rule", bench_results.report([lean, base], exit_points=5))
         with self.assertRaisesRegex(ValueError, "two or three arms"):
@@ -526,13 +526,13 @@ class PureParts(unittest.TestCase):
             for task, exception in (("cut", "AgentTimeoutError"), ("lost", "AgentSetupTimeoutError")):
                 trial = job / f"{task}__abc1234"
                 (trial / "agent").mkdir(parents=True)
-                (trial / "agent" / "termorch-bash.jsonl").write_text(
+                (trial / "agent" / "orcharness-bash.jsonl").write_text(
                     '{"turn": 1, "role": "assistant", "input_tokens": 7}\n{"turn": 2, "role": "assist')
-                write_result(trial, task, "termorch_bash_agent:TermorchBashAgent", 1.0)
+                write_result(trial, task, "orcharness_bash_agent:OrcharnessBashAgent", 1.0)
                 result = json.loads((trial / "result.json").read_text())
                 result["exception_info"] = {"exception_type": exception}
                 (trial / "result.json").write_text(json.dumps(result))
-            cut, lost = bench_results.collect("termorch-bash", job)
+            cut, lost = bench_results.collect("orcharness-bash", job)
         self.assertEqual((cut["success"], cut["turns"], cut["input_tokens"], cut["infra_error"]), (True, 1, 7, None))
         self.assertEqual(lost["infra_error"], "AgentSetupTimeoutError")
 
@@ -541,29 +541,29 @@ class PureParts(unittest.TestCase):
             job = Path(tmp)
             for task in ("docker", "guard"):
                 (job / f"{task}__abc1234" / "agent").mkdir(parents=True)
-                write_result(job / f"{task}__abc1234", task, "termorch_bash_agent:TermorchBashAgent", 0.0)
-            (job / "docker__abc1234" / "agent" / "termorch-bash.jsonl").write_text("")
+                write_result(job / f"{task}__abc1234", task, "orcharness_bash_agent:OrcharnessBashAgent", 0.0)
+            (job / "docker__abc1234" / "agent" / "orcharness-bash.jsonl").write_text("")
             result = json.loads((job / "docker__abc1234" / "result.json").read_text())
             result.update(exception_info={"exception_type": "RuntimeError"}, verifier_result=None)
             (job / "docker__abc1234" / "result.json").write_text(json.dumps(result))
-            docker, guard = bench_results.collect("termorch-bash", job)
+            docker, guard = bench_results.collect("orcharness-bash", job)
         self.assertEqual((docker["infra_error"], guard["infra_error"]), ("RuntimeError", "NoJournal"))
 
     def test_percentile_and_repro_tolerance(self):
         self.assertEqual(bench_results.percentile(list(range(1, 11)), 90), 9)
         self.assertEqual(bench_results.percentile([None], 90), None)
-        run = lambda n: [line("termorch-bash", f"t{i}", i < n, 1) for i in range(10)]  # noqa: E731
+        run = lambda n: [line("orcharness-bash", f"t{i}", i < n, 1) for i in range(10)]  # noqa: E731
         self.assertTrue(bench_results.repro(run(5), run(6))[0])
         self.assertFalse(bench_results.repro(run(5), run(7))[0])
 
 
-# The adapter settings of each termorch-kernel arm, as contract.env gives them.
-ARM_SETTINGS = {"termorch-kernel": {"flags": "claude.sdk=on"},
-                "termorch-kernel-verify": {"flags": "claude.sdk=on,runtime.verify=on", "review": "always",
+# The adapter settings of each orcharness-kernel arm, as contract.env gives them.
+ARM_SETTINGS = {"orcharness-kernel": {"flags": "claude.sdk=on"},
+                "orcharness-kernel-verify": {"flags": "claude.sdk=on,runtime.verify=on", "review": "always",
                                           "goal_minutes": 150}}
 
 
-def fake_termorch_trial(job: Path, task: str, reward: float, arm: str = "termorch-kernel") -> None:
+def fake_orcharness_trial(job: Path, task: str, reward: float, arm: str = "orcharness-kernel") -> None:
     trial = job / f"{task}__abc1234"
     (trial / "agent").mkdir(parents=True)
     with closing(sqlite3.connect(trial / "agent" / "journal.sqlite3")) as db:
@@ -578,11 +578,11 @@ def fake_termorch_trial(job: Path, task: str, reward: float, arm: str = "termorc
                        [(k, json.dumps(p)) for k, p in events])
         db.commit()
     # The trial's config as Harbor records it, under the contract of contract.env.
-    name = "termorch_oauth_agent:TermorchOauthAgent"
+    name = "orcharness_oauth_agent:OrcharnessOauthAgent"
     config = {"agent_timeout_multiplier": 0.3125, "agent_setup_timeout_multiplier": 5.0,
               "agent": {"name": name, "model_name": "anthropic/claude-opus-5-5",
                         "kwargs": {"engine": "claude", "claude_auth": "oauth", "max_tool_calls": 300,
-                                   "turn_timeout": 9000, "claude_version": "2.1.319", "bin_dir": "/opt/termorch",
+                                   "turn_timeout": 9000, "claude_version": "2.1.319", "bin_dir": "/opt/orcharness",
                                    "relay": 8788} | ARM_SETTINGS[arm]}}
     write_result(trial, task, name, reward, config=config)
 
@@ -640,16 +640,16 @@ esac
 
 class SimulatedTask(unittest.TestCase):
     def prepare(self, steps, max_tool_calls):
-        """The adapter after its setup, with termorch-bash on the host, `docker exec` played locally
+        """The adapter after its setup, with orcharness-bash on the host, `docker exec` played locally
         and the fake `claude`. Returns (lean, environment, root, job, trial, workdir)."""
-        binary = Path(os.environ.get("TERMORCH_BASH_BIN", REPO.parent / "target" / "debug" / "termorch-bash"))
-        self.assertTrue(binary.is_file(), f"{binary} missing: run `cargo build -p termorch-bash` first")
+        binary = Path(os.environ.get("ORCHARNESS_BASH_BIN", REPO.parent / "target" / "debug" / "orcharness-bash"))
+        self.assertTrue(binary.is_file(), f"{binary} missing: run `cargo build -p orcharness-bash` first")
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        workdir, job = root / "app", root / "jobs" / "sim-termorch-bash"
+        workdir, job = root / "app", root / "jobs" / "sim-orcharness-bash"
         trial = job / "hello-sim__abc1234"
         for directory in (workdir, root / "bin", root / "claude", root / "home" / ".claude"):
             directory.mkdir(parents=True)
-        shutil.copy(binary, root / "bin" / "termorch-bash")
+        shutil.copy(binary, root / "bin" / "orcharness-bash")
         (root / "bin" / "docker").write_text(FAKE_DOCKER)
         (root / "bin" / "docker").chmod(0o755)
         shutil.copy(REPO / "tests" / "fake_claude.py", root / "claude" / "claude")
@@ -660,10 +660,10 @@ class SimulatedTask(unittest.TestCase):
         token.chmod(0o600)
         self.enterContext(mock.patch.dict(os.environ, {
             "PATH": f"{root / 'bin'}:{os.environ['PATH']}", "HOME": str(root / "home"),
-            "TERMORCH_BASH_CLAUDE": str(root / "claude" / "claude"), "TERMORCH_BASH_TOKEN_FILE": str(token),
+            "ORCHARNESS_BASH_CLAUDE": str(root / "claude" / "claude"), "ORCHARNESS_BASH_TOKEN_FILE": str(token),
         }))
         os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
-        lean = agent.TermorchBashAgent(logs_dir=trial / "agent", model_name="anthropic/claude-opus-5-5",
+        lean = agent.OrcharnessBashAgent(logs_dir=trial / "agent", model_name="anthropic/claude-opus-5-5",
                                       bin_dir=str(root / "bin"), max_tool_calls=max_tool_calls)
         environment = LocalEnvironment(workdir)
         asyncio.run(lean.setup(environment))
@@ -673,28 +673,28 @@ class SimulatedTask(unittest.TestCase):
         calls = (root / "bin" / "docker.log").read_text().splitlines()
         self.assertIn("label=com.docker.compose.project=hello-sim__abc1234", calls[0])
         self.assertIn("label=com.docker.compose.service=main", calls[0])
-        self.assertRegex(calls[1], r"^exec -u 0 0{63}7 cat /tmp/\.termorch-bash-[0-9a-f]{32}$")
-        self.assertFalse(list(Path("/tmp").glob(".termorch-bash-*")))
+        self.assertRegex(calls[1], r"^exec -u 0 0{63}7 cat /tmp/\.orcharness-bash-[0-9a-f]{32}$")
+        self.assertFalse(list(Path("/tmp").glob(".orcharness-bash-*")))
         return lean, environment, root, job, trial, workdir
 
     def test_the_token_never_enters_harbor_and_the_logs_are_never_followed(self):
         lean, environment, root, _, trial, _ = self.prepare([], 1)
         # Refused when Harbor builds the agent, before it starts the trial's environment.
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": REAL_TOKEN}):
-            with self.assertRaisesRegex(RuntimeError, "TERMORCH_BASH_TOKEN_FILE"):
-                agent.TermorchBashAgent(logs_dir=trial / "agent", bin_dir=str(root / "bin"))
+            with self.assertRaisesRegex(RuntimeError, "ORCHARNESS_BASH_TOKEN_FILE"):
+                agent.OrcharnessBashAgent(logs_dir=trial / "agent", bin_dir=str(root / "bin"))
         # Nor through `--ae` (`extra_env`), which Harbor applies to the container's commands; an API
         # key neither. The error names the variable, never its value.
         for name in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"):
             with self.assertRaisesRegex(RuntimeError, rf"{name} \(--ae\)") as refused:
-                agent.TermorchBashAgent(logs_dir=trial / "agent", bin_dir=str(root / "bin"),
+                agent.OrcharnessBashAgent(logs_dir=trial / "agent", bin_dir=str(root / "bin"),
                                        extra_env={name: REAL_TOKEN})
             self.assertNotIn(REAL_TOKEN, str(refused.exception))
         # A link the task left in its logs directory (mounted in the container) is never opened.
         victim = root / "victim"
         victim.write_text("kept")
         (trial / "agent").mkdir(parents=True, exist_ok=True)
-        (trial / "agent" / "termorch-bash.txt").symlink_to(victim)
+        (trial / "agent" / "orcharness-bash.txt").symlink_to(victim)
         with self.assertRaises(FileExistsError):
             asyncio.run(lean.run("t", environment, types.SimpleNamespace()))
         self.assertEqual(victim.read_text(), "kept")
@@ -727,9 +727,9 @@ class SimulatedTask(unittest.TestCase):
                 time.sleep(0.1)
             else:
                 self.fail(f"{name} {pid} still runs after the cancellation")
-        said = (trial / "agent" / "termorch-bash.txt").read_text()
+        said = (trial / "agent" / "orcharness-bash.txt").read_text()
         self.assertRegex(said, r"in the container: stopped [2-9]\d* unreadable \d+ \(exit 0\)")
-        # termorch-bash, killed, could not remove its run directory: the agent's private one went.
+        # orcharness-bash, killed, could not remove its run directory: the agent's private one went.
         tmpdir = Path(self.claude_log(root)[0]["env"]["TMPDIR"])
         self.assertTrue(tmpdir.is_absolute() and not tmpdir.exists(), tmpdir)
         # A process of the agent's own whose environment stays unreadable (here a non-dumpable one
@@ -737,7 +737,7 @@ class SimulatedTask(unittest.TestCase):
         unreadable = int(said.split(" unreadable ")[1].split()[0])
         self.assertEqual("WARNING: the inspection failed" in said, unreadable > 0, said)
         calls = (root / "bin" / "docker.log").read_text()
-        self.assertIn(f"exec -i -e TERMORCH_BASH_EXEC=1 -u {os.getuid()}:{os.getgid()} -w {workdir} ", calls)
+        self.assertIn(f"exec -i -e ORCHARNESS_BASH_EXEC=1 -u {os.getuid()}:{os.getgid()} -w {workdir} ", calls)
         # The stop runs as the agent's identity, which can read its own processes' environment.
         self.assertIn(f"exec -u {os.getuid()}:{os.getgid()} {lean.container} bash -c ", calls)
 
@@ -759,19 +759,19 @@ class SimulatedTask(unittest.TestCase):
         steps = [{"command": "true"}, {"command": "true"}]
         _, job, trial, _, context = self.play(steps, max_tool_calls=1)
         self.assertEqual((context.metadata["harnessExit"], context.metadata["stop"]), ("non-zero", "max_tool_calls"))
-        write_result(trial, "hello-sim", "termorch_bash_agent:TermorchBashAgent", 0.0, vars(context))
-        [row] = bench_results.collect("termorch-bash", job)
+        write_result(trial, "hello-sim", "orcharness_bash_agent:OrcharnessBashAgent", 0.0, vars(context))
+        [row] = bench_results.collect("orcharness-bash", job)
         self.assertEqual((row["success"], row["infra_error"], row["stop"]), (False, None, "max_tool_calls"))
 
     def test_one_task_end_to_end_with_claude_on_the_host_and_bash_in_the_container(self):
         steps = [{"command": "echo hello > hello.txt && env | sort"}, {"text": "Done."}]
         root, job, trial, workdir, context = self.play(steps, max_tool_calls=5)
-        self.assertEqual(context.metadata["harnessExit"], "zero", (trial / "agent" / "termorch-bash.txt").read_text())
+        self.assertEqual(context.metadata["harnessExit"], "zero", (trial / "agent" / "orcharness-bash.txt").read_text())
         # The verifier of the simulated task.
         reward = 1.0 if (workdir / "hello.txt").read_text() == "hello\n" else 0.0
-        write_result(trial, "hello-sim", "termorch_bash_agent:TermorchBashAgent", reward, vars(context))
+        write_result(trial, "hello-sim", "orcharness_bash_agent:OrcharnessBashAgent", reward, vars(context))
         log = self.claude_log(root)
-        # Claude Code got the token, the task as its first message, and termorch-bash's flags.
+        # Claude Code got the token, the task as its first message, and orcharness-bash's flags.
         self.assertEqual(log[0]["env"]["CLAUDE_CODE_OAUTH_TOKEN"], REAL_TOKEN)
         self.assertIn("--setting-sources=", log[0]["argv"])
         self.assertTrue(any(e.get("prompt", "").startswith("Working directory: ")
@@ -780,10 +780,10 @@ class SimulatedTask(unittest.TestCase):
         to_model = json.dumps([e for e in log if "received" in e])
         self.assertNotIn(REAL_TOKEN, to_model)
         for path in root.rglob("*"):
-            if path.is_file() and "claude" not in path.parts[-2:] and path.name not in ("termorch-bash", "token"):
+            if path.is_file() and "claude" not in path.parts[-2:] and path.name not in ("orcharness-bash", "token"):
                 self.assertNotIn(REAL_TOKEN.encode(), path.read_bytes(), path)
 
-        [row] = bench_results.collect("termorch-bash", job)
+        [row] = bench_results.collect("orcharness-bash", job)
         self.assertEqual(set(bench_results.FIELDS) - set(row), set())
         # Two requests of fake_claude.py: 3 + 3 input, 20 + 5 output, 100 + 200 read, 50 + 50 written.
         self.assertEqual((row["task_id"], row["success"], row["turns"], row["input_tokens"], row["output_tokens"],
@@ -792,11 +792,11 @@ class SimulatedTask(unittest.TestCase):
         self.assertEqual((context.n_input_tokens, context.n_cache_tokens, context.n_output_tokens), (406, 300, 25))
         self.assertAlmostEqual(row["cost_usd"], (6 * 4 + 300 * 0.2 + 100 * 5 + 25 * 20) / 1e6)
 
-        fake_termorch_trial(root / "jobs" / "sim-termorch-kernel", "hello-sim", reward=0.0)
-        other = bench_results.collect("termorch-kernel", root / "jobs" / "sim-termorch-kernel")
+        fake_orcharness_trial(root / "jobs" / "sim-orcharness-kernel", "hello-sim", reward=0.0)
+        other = bench_results.collect("orcharness-kernel", root / "jobs" / "sim-orcharness-kernel")
         text = bench_results.report([[row], other])
         self.assertIn("| Success | 1/1 (100.0 %) | 0/1 (0.0 %) |", text)
-        self.assertIn(f"`{trial / 'agent' / 'termorch-bash.jsonl'}`", text)
+        self.assertIn(f"`{trial / 'agent' / 'orcharness-bash.jsonl'}`", text)
 
 
 class Upstream(BaseHTTPRequestHandler):
@@ -855,15 +855,15 @@ class OauthRelay(unittest.TestCase):
             self.addCleanup(server.shutdown)
         return relay, certs
 
-    def test_the_termorch_kernel_container_gets_a_fake_token_and_the_relay_puts_the_real_one(self):
+    def test_the_orcharness_kernel_container_gets_a_fake_token_and_the_relay_puts_the_real_one(self):
         relay, certs = self.start()
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(mock.patch.object(oauth, "REMOTE_CA", PurePosixPath(root / "remote-ca.pem")))
         self.enterContext(mock.patch.dict(os.environ, {
-            "TERMORCH_BASH_FAKE_TOKEN": FAKE_TOKEN, "TERMORCH_BASH_PROXY_AUTH": PROXY_AUTH,
-            "TERMORCH_BASH_RELAY_CA": str(certs / "ca.pem")}))
+            "ORCHARNESS_BASH_FAKE_TOKEN": FAKE_TOKEN, "ORCHARNESS_BASH_PROXY_AUTH": PROXY_AUTH,
+            "ORCHARNESS_BASH_RELAY_CA": str(certs / "ca.pem")}))
         os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
-        term = oauth.TermorchOauthAgent(relay=f"127.0.0.1:{relay.server_port}", engine="claude", claude_auth="oauth")
+        term = oauth.OrcharnessOauthAgent(relay=f"127.0.0.1:{relay.server_port}", engine="claude", claude_auth="oauth")
         environment = LocalEnvironment(root)
         context = types.SimpleNamespace()
         asyncio.run(term.install(environment))
@@ -884,11 +884,11 @@ class OauthRelay(unittest.TestCase):
         # Harbor builds the agent before it starts the environment: nothing was started yet.
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": REAL_TOKEN}):
             with self.assertRaisesRegex(RuntimeError, "only oauth_relay.py may hold it"):
-                oauth.TermorchOauthAgent(relay=8788)
+                oauth.OrcharnessOauthAgent(relay=8788)
         # Nor in `--ae`, applied by Harbor to the container's commands; an API key neither.
         for name in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"):
             with self.assertRaisesRegex(RuntimeError, rf"{name} \(--ae\)") as refused:
-                oauth.TermorchOauthAgent(relay=8788, extra_env={name: REAL_TOKEN})
+                oauth.OrcharnessOauthAgent(relay=8788, extra_env={name: REAL_TOKEN})
             self.assertNotIn(REAL_TOKEN, str(refused.exception))
 
     def raw(self, relay, data: bytes) -> bytes:
@@ -999,7 +999,7 @@ class OauthRelay(unittest.TestCase):
 
     def test_the_relay_refuses_to_start_without_its_secrets_and_never_prints_them(self):
         env = {"PATH": os.environ["PATH"], "CLAUDE_CODE_OAUTH_TOKEN": REAL_TOKEN,
-               "TERMORCH_BASH_FAKE_TOKEN": "short", "TERMORCH_BASH_PROXY_AUTH": PROXY_AUTH}
+               "ORCHARNESS_BASH_FAKE_TOKEN": "short", "ORCHARNESS_BASH_PROXY_AUTH": PROXY_AUTH}
         with tempfile.TemporaryDirectory() as tmp:
             done = subprocess.run([sys.executable, "-I", str(HERE / "oauth_relay.py"), "127.0.0.1:0", tmp],
                                   env=env, capture_output=True, text=True, timeout=30)
@@ -1008,21 +1008,21 @@ class OauthRelay(unittest.TestCase):
 
 
 def stub_bin(tmp: Path) -> Path:
-    """harbor, termorch-bash, termorch-kernel and claude stand-ins; harbor plays nothing and logs its
+    """harbor, orcharness-bash, orcharness-kernel and claude stand-ins; harbor plays nothing and logs its
     arguments and whether it got the real token, never a value."""
     bin_dir = tmp / "bin"
     bin_dir.mkdir()
     harbor = (f'#!/bin/sh\n[ -n "$CLAUDE_CODE_OAUTH_TOKEN$oauth_token" ] && t=token || t=none\n'
-              f'[ -n "$TERMORCH_BASH_FAKE_TOKEN" ] && f=fake || f=none\n'
-              f'[ -s "$TERMORCH_BASH_TOKEN_FILE" ] && k=file || k=none\necho "$t $f $k $*" >> {tmp}/calls\n'
-              f'[ -z "$TERMORCH_BASH_TOKEN_FILE" ] || echo "$TERMORCH_BASH_TOKEN_FILE" >> {tmp}/token_files\n'
+              f'[ -n "$ORCHARNESS_BASH_FAKE_TOKEN" ] && f=fake || f=none\n'
+              f'[ -s "$ORCHARNESS_BASH_TOKEN_FILE" ] && k=file || k=none\necho "$t $f $k $*" >> {tmp}/calls\n'
+              f'[ -z "$ORCHARNESS_BASH_TOKEN_FILE" ] || echo "$ORCHARNESS_BASH_TOKEN_FILE" >> {tmp}/token_files\n'
               # The relay probe: a model reply relayed only when the test says the client got through.
               f'case "$*" in *-sonde-*) [ ! -e {tmp}/probe_ok ] || '
               f'echo "relayed POST /v1/messages 200" >> "$WORK/essai/relay.log" ;; esac\n')
     commit = next(line.split("=", 1)[1] for line in (HERE / "contract.env").read_text().splitlines()
-                  if line.startswith("TERMORCH_COMMIT="))
-    scripts = {"harbor": harbor, "termorch-bash": "#!/bin/sh\nexit 0\n", "termorch-kernel": "#!/bin/sh\nexit 0\n",
-               # termorch-kernel's sources at the pinned commit, unmodified.
+                  if line.startswith("ORCHARNESS_COMMIT="))
+    scripts = {"harbor": harbor, "orcharness-bash": "#!/bin/sh\nexit 0\n", "termorcharness": "#!/bin/sh\nexit 0\n",
+               # orcharness-kernel's sources at the pinned commit, unmodified.
                "git": f'#!/bin/sh\ncase "$*" in *rev-parse*) echo {commit} ;; esac\n',
                "claude": '#!/bin/sh\necho "2.1.319 (Claude Code)"\n'}
     for name, text in scripts.items():
@@ -1030,7 +1030,7 @@ def stub_bin(tmp: Path) -> Path:
         (bin_dir / name).chmod(0o755)
     # The Agent SDK bridges claude.sdk=on needs, with their metadata.
     for libc in ("gnu", "musl"):
-        bridge = f"termorch-kernel-claude-sdk-x86_64-unknown-linux-{libc}"
+        bridge = f"termorcharness-claude-sdk-x86_64-unknown-linux-{libc}"
         (bin_dir / bridge).write_text(f"bridge {libc}")
         (bin_dir / f"{bridge}.bridge.json").write_text("{}")
     return bin_dir
@@ -1041,7 +1041,7 @@ class DryRun(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = stub_bin(Path(tmp))
             env = {"PATH": os.environ["PATH"], "HOME": tmp, "CLAUDE_CODE_OAUTH_TOKEN": REAL_TOKEN,
-                   "TERMORCH_BASH_CLAUDE": str(bin_dir / "claude"),
+                   "ORCHARNESS_BASH_CLAUDE": str(bin_dir / "claude"),
                    "ONLY": "cad-model formal-crypto", "WORK": f"{tmp}/work", "TBENCH": tmp}
             done = subprocess.run(["bash", str(HERE / "compare.sh"), "--dry-run", "essai"],
                                   env=env, capture_output=True, text=True, timeout=30)
@@ -1058,26 +1058,26 @@ class DryRun(unittest.TestCase):
         for command in commands:
             self.assertIn("--ak max_tool_calls=300", command)
         lean, base, verify = commands
-        self.assertIn("-a termorch_bash_agent:TermorchBashAgent", lean)
+        self.assertIn("-a orcharness_bash_agent:OrcharnessBashAgent", lean)
         for command in (base, verify):
-            self.assertIn("-a termorch_oauth_agent:TermorchOauthAgent", command)
+            self.assertIn("-a orcharness_oauth_agent:OrcharnessOauthAgent", command)
             self.assertIn("--ak claude_auth=oauth --ak claude_version=2.1.319", command)
             self.assertIn("--ak relay=8788", command)
-        # The two termorch-kernel arms differ by their adapter settings only.
+        # The two orcharness-kernel arms differ by their adapter settings only.
         self.assertIn("--ak flags=claude.sdk=on --ak bin_dir=", base)
-        self.assertIn("--job-name essai-termorch-kernel", base)
+        self.assertIn("--job-name essai-orcharness-kernel", base)
         self.assertIn("--ak flags=claude.sdk=on\\,runtime.verify=on --ak review=always --ak goal_minutes=150 "
                       "--ak bin_dir=", verify)
-        self.assertIn("--job-name essai-termorch-kernel-verify", verify)
+        self.assertIn("--job-name essai-orcharness-kernel-verify", verify)
         self.assertEqual(base.split(" --ak flags=")[0], verify.split(" --ak flags=")[0])
         self.assertIn("auth      : oauth for the three arms, Claude Code 2.1.319 (host: 2.1.319); token set",
                       done.stdout)
         self.assertIn("at least 5 points of success", done.stdout)
-        self.assertIn("TERMORCH_BIN: termorch-kernel-claude-sdk-x86_64-unknown-linux-musl.bridge.json", done.stdout)
+        self.assertIn("ORCHARNESS_BIN: termorcharness-claude-sdk-x86_64-unknown-linux-musl.bridge.json", done.stdout)
         self.assertIn("task cad-model missing", done.stdout)
-        self.assertIn("TERMORCH_TBENCH", done.stdout)
+        self.assertIn("ORCHARNESS_TBENCH", done.stdout)
         # Sources outside a checkout of the pinned commit are not the reference.
-        self.assertIn("TERMORCH_TBENCH: revision unknown", done.stdout)
+        self.assertIn("ORCHARNESS_TBENCH: revision unknown", done.stdout)
 
 
 class JobContract(unittest.TestCase):
@@ -1086,7 +1086,7 @@ class JobContract(unittest.TestCase):
         bin_dir = stub_bin(tmp)
         (tmp / "private").mkdir()
         (tmp / "tbench").mkdir()
-        (tmp / "tbench" / "termorch_kernel_agent.py").write_text("")
+        (tmp / "tbench" / "termorcharness_agent.py").write_text("")
         for task in ("cad-model", "formal-crypto"):
             (tmp / "tbench/tasks/terminal-bench" / task).mkdir(parents=True)
             (tmp / "tbench/tasks/terminal-bench" / task / "task.toml").write_text("")
@@ -1098,8 +1098,8 @@ class JobContract(unittest.TestCase):
                    "CLAUDE_VERSION": "0.0.1",
                    # Exported by the caller's shell: compare.sh's copy of the token must not stay exported.
                    "oauth_token": "inherited",
-                   "LEAN_BIN": str(bin_dir), "TERMORCH_BIN": str(bin_dir), "TERMORCH_TBENCH": str(tmp / "tbench"),
-                   "TERMORCH_BASH_CLAUDE": str(bin_dir / "claude"), "RELAY_PORT": "0",
+                   "LEAN_BIN": str(bin_dir), "ORCHARNESS_BIN": str(bin_dir), "ORCHARNESS_TBENCH": str(tmp / "tbench"),
+                   "ORCHARNESS_BASH_CLAUDE": str(bin_dir / "claude"), "RELAY_PORT": "0",
                    "TBENCH": str(tmp / "tbench"), "WORK": str(tmp / "work"), "ONLY": only,
                    "TMPDIR": str(tmp / "private")}
             done = subprocess.run(["bash", str(HERE / "compare.sh"), job], env=env,
@@ -1108,47 +1108,47 @@ class JobContract(unittest.TestCase):
             return done
 
         first = compare("essai", "cad-model formal-crypto")
-        self.assertIn("termorch-bash: 2 task(s) without an attempt", first.stderr)
+        self.assertIn("orcharness-bash: 2 task(s) without an attempt", first.stderr)
         contract = (tmp / "work/essai/contract.txt").read_text()
         self.assertIn("TASKS=cad-model formal-crypto\n", contract)
         self.assertIn("AUTH=oauth\nLEAN_BACKEND=claude\nCLAUDE_VERSION=2.1.319\n", contract)
         self.assertIn("VERIFY_REVIEW=always\nGOAL_MINUTES=150\n", contract)
-        self.assertIn("SHA256 termorch-kernel-claude-sdk-x86_64-unknown-linux-musl=", contract)
+        self.assertIn("SHA256 termorcharness-claude-sdk-x86_64-unknown-linux-musl=", contract)
         narrower = compare("essai", "cad-model")
         self.assertNotEqual(narrower.returncode, 0)
         self.assertIn("the contract of job essai changed", narrower.stderr)
         self.assertIn("> TASKS=cad-model", narrower.stderr)
-        (tmp / "work/jobs/orphelin-termorch-bash").mkdir(parents=True)
+        (tmp / "work/jobs/orphelin-orcharness-bash").mkdir(parents=True)
         orphan = compare("orphelin", "cad-model")
         self.assertIn("attempts without a recorded contract", orphan.stderr)
-        # A termorch-kernel job imported without its contract: no record of the binary that played it.
-        (tmp / "work/jobs/importe-termorch-kernel").mkdir(parents=True)
+        # A orcharness-kernel job imported without its contract: no record of the binary that played it.
+        (tmp / "work/jobs/importe-orcharness-kernel").mkdir(parents=True)
         imported = compare("importe", "cad-model")
         self.assertIn("attempts without a recorded contract", imported.stderr)
         self.assertFalse((tmp / "work/importe/contract.txt").exists())
-        # With every termorch-bash trial in place, the termorch-kernel arm is launched through the relay.
+        # With every orcharness-bash trial in place, the orcharness-kernel arm is launched through the relay.
         for task in ("cad-model", "formal-crypto"):
-            trial = tmp / "work/jobs/essai-termorch-bash" / f"{task}__abc1234"
+            trial = tmp / "work/jobs/essai-orcharness-bash" / f"{task}__abc1234"
             (trial / "agent").mkdir(parents=True)
-            (trial / "agent" / "termorch-bash.jsonl").write_text('{"role": "summary", "stop": "end_turn"}\n')
-            write_result(trial, task, "termorch_bash_agent:TermorchBashAgent", 1.0)
-        # A probe without a model reply through the relay: the termorch-kernel arm is not launched.
+            (trial / "agent" / "orcharness-bash.jsonl").write_text('{"role": "summary", "stop": "end_turn"}\n')
+            write_result(trial, task, "orcharness_bash_agent:OrcharnessBashAgent", 1.0)
+        # A probe without a model reply through the relay: the orcharness-kernel arm is not launched.
         refused = compare("essai", "cad-model formal-crypto")
         self.assertIn("OAuth relay not validated", refused.stderr)
         calls = (tmp / "calls").read_text().splitlines()
-        self.assertFalse([c for c in calls if "--job-name essai-termorch-kernel " in c + " "], calls)
+        self.assertFalse([c for c in calls if "--job-name essai-orcharness-kernel " in c + " "], calls)
         [probe] = [c for c in calls if "-sonde-" in c]
         self.assertTrue(probe.startswith("none fake none "), probe)
         self.assertIn("-i terminal-bench/cad-model -m anthropic/claude-opus-5-5 -k 1 -n 1 ", probe)
         self.assertIn(f"-o {tmp}/work/sondes ", probe)
         (tmp / "probe_ok").write_text("")
         launched = compare("essai", "cad-model formal-crypto")
-        self.assertIn("termorch-kernel: 2 task(s) without an attempt", launched.stderr)
+        self.assertIn("orcharness-kernel: 2 task(s) without an attempt", launched.stderr)
         calls = (tmp / "calls").read_text().splitlines()
-        lean_call = next(c for c in calls if "termorch_bash_agent" in c)
-        term_call = next(c for c in calls if "--job-name essai-termorch-kernel " in c + " ")
-        # Neither Harbor has the token in its environment (Docker Compose reads it): termorch-bash's gets
-        # the file its adapter reads, termorch-kernel's the fake token only.
+        lean_call = next(c for c in calls if "orcharness_bash_agent" in c)
+        term_call = next(c for c in calls if "--job-name essai-orcharness-kernel " in c + " ")
+        # Neither Harbor has the token in its environment (Docker Compose reads it): orcharness-bash's gets
+        # the file its adapter reads, orcharness-kernel's the fake token only.
         self.assertTrue(lean_call.startswith("none none file "), lean_call)
         self.assertTrue(term_call.startswith("none fake none "), term_call)
         # The token file lived in a private directory outside the results, gone once the arm is over.
@@ -1158,7 +1158,7 @@ class JobContract(unittest.TestCase):
             self.assertEqual(path.parent.parent, tmp / "private", path)
             self.assertFalse(path.parent.exists(), "token file left behind")
         self.assertFalse(list((tmp / "private").iterdir()))
-        self.assertIn("TERMORCH_SHA256=", contract)
+        self.assertIn("ORCHARNESS_SHA256=", contract)
         self.assertRegex(term_call, r"--ak relay=[1-9][0-9]* ")
         self.assertIn("--ak claude_version=2.1.319 ", term_call)
         self.assertIn("--ak flags=claude.sdk=on --ak bin_dir=", term_call)
@@ -1166,12 +1166,12 @@ class JobContract(unittest.TestCase):
         self.assertEqual(os.listdir(relay), ["ca.pem"])
         self.assertTrue((relay / "ca.pem").read_text().startswith("-----BEGIN CERTIFICATE-----"))
         self.assertNotIn(REAL_TOKEN, (tmp / "work/essai/relay.log").read_text())
-        # The termorch-kernel job is checked against the contract, then collected.
-        termorch_job = tmp / "work/jobs/essai-termorch-kernel"
-        shutil.rmtree(termorch_job, ignore_errors=True)
-        fake_termorch_trial(termorch_job, "cad-model", reward=1.0)
-        fake_termorch_trial(termorch_job, "formal-crypto", reward=0.0)
-        played = termorch_job / "formal-crypto__abc1234/result.json"
+        # The orcharness-kernel job is checked against the contract, then collected.
+        orcharness_job = tmp / "work/jobs/essai-orcharness-kernel"
+        shutil.rmtree(orcharness_job, ignore_errors=True)
+        fake_orcharness_trial(orcharness_job, "cad-model", reward=1.0)
+        fake_orcharness_trial(orcharness_job, "formal-crypto", reward=0.0)
+        played = orcharness_job / "formal-crypto__abc1234/result.json"
         result = json.loads(played.read_text())
         result["config"]["agent"]["kwargs"]["claude_auth"] = "api-key"
         played.write_text(json.dumps(result))
@@ -1182,27 +1182,27 @@ class JobContract(unittest.TestCase):
         played.write_text(json.dumps(result))
         # The verify arm gets its own probe and its own settings, then the same checks.
         verify_missing = compare("essai", "cad-model formal-crypto")
-        self.assertIn("termorch-kernel-verify: 2 task(s) without an attempt", verify_missing.stderr)
+        self.assertIn("orcharness-kernel-verify: 2 task(s) without an attempt", verify_missing.stderr)
         calls = (tmp / "calls").read_text().splitlines()
-        self.assertTrue([c for c in calls if "--job-name essai-termorch-kernel-verify-sonde-" in c], calls)
-        verify_call = next(c for c in calls if "--job-name essai-termorch-kernel-verify " in c + " ")
+        self.assertTrue([c for c in calls if "--job-name essai-orcharness-kernel-verify-sonde-" in c], calls)
+        verify_call = next(c for c in calls if "--job-name essai-orcharness-kernel-verify " in c + " ")
         self.assertTrue(verify_call.startswith("none fake none "), verify_call)
         self.assertIn("--ak review=always --ak goal_minutes=150 ", verify_call)
-        verify_job = tmp / "work/jobs/essai-termorch-kernel-verify"
+        verify_job = tmp / "work/jobs/essai-orcharness-kernel-verify"
         shutil.rmtree(verify_job, ignore_errors=True)
-        fake_termorch_trial(verify_job, "cad-model", reward=1.0, arm="termorch-kernel-verify")
+        fake_orcharness_trial(verify_job, "cad-model", reward=1.0, arm="orcharness-kernel-verify")
         # A trial of the product-defaults settings in the verify job is out of contract.
-        fake_termorch_trial(verify_job, "formal-crypto", reward=1.0, arm="termorch-kernel")
+        fake_orcharness_trial(verify_job, "formal-crypto", reward=1.0, arm="orcharness-kernel")
         mixed = compare("essai", "cad-model formal-crypto")
-        self.assertIn("termorch-kernel-verify: job", mixed.stderr)
+        self.assertIn("orcharness-kernel-verify: job", mixed.stderr)
         self.assertIn("agent.kwargs.review = None, contract 'always'", mixed.stderr)
         shutil.rmtree(verify_job / "formal-crypto__abc1234")
-        fake_termorch_trial(verify_job, "formal-crypto", reward=1.0, arm="termorch-kernel-verify")
+        fake_orcharness_trial(verify_job, "formal-crypto", reward=1.0, arm="orcharness-kernel-verify")
         done = compare("essai", "cad-model formal-crypto")
         self.assertEqual(done.returncode, 0, done.stderr)
         rapport = (tmp / "work/essai/rapport.md").read_text()
         self.assertIn("Tasks compared: 2", rapport)
-        self.assertIn("**termorch-kernel-verify kept** (50.0 points, threshold 5)", rapport)
+        self.assertIn("**orcharness-kernel-verify kept** (50.0 points, threshold 5)", rapport)
 
 
 if __name__ == "__main__":

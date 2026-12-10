@@ -31,7 +31,7 @@ impl Trial {
             "---\nname: deploy\ndescription: How to deploy.\n---\nSKILL BODY MARKER\n",
         )
         .unwrap();
-        // The host login, as Claude Code keeps it: never read by termorch-bash, never seen by bash.
+        // The host login, as Claude Code keeps it: never read by orcharness-bash, never seen by bash.
         std::fs::write(home.join(".claude/.credentials.json"), CREDENTIALS).unwrap();
         std::fs::copy(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_claude.py"),
@@ -44,14 +44,14 @@ impl Trial {
 
     /// Run the harness; a run longer than a minute is killed and fails the test.
     fn run(&self, extra: &[&str], env: &[(&str, &str)]) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_termorch-bash"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_orcharness-bash"))
             .args(["run", "--task", "Create out.txt", "--workdir"])
             .arg(&self.work)
             .arg("--journal")
             .arg(self.root.join("journal.jsonl"))
             .args(extra)
             .current_dir(&self.root)
-            .env("TERMORCH_BASH_CLAUDE", self.fake.join("claude"))
+            .env("ORCHARNESS_BASH_CLAUDE", self.fake.join("claude"))
             .env("HOME", self.root.join("home"))
             .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
             .env_remove("ANTHROPIC_API_KEY")
@@ -210,7 +210,7 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
     assert_eq!(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "4000");
     assert_eq!(env["DISABLE_PROMPT_CACHING"], "1");
     assert_eq!(env["DISABLE_AUTOUPDATER"], "1");
-    // Same model policy as termorch-kernel by default: no switch to another model after a refusal.
+    // Same model policy as orcharness-kernel by default: no switch to another model after a refusal.
     assert_eq!(env["CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK"], "1");
     assert_eq!(t.find("cwd")[0], json!(t.work.to_str().unwrap()));
 
@@ -413,7 +413,7 @@ fn a_silent_claude_ends_the_run_as_claude_error() {
     ] {
         let t = Trial::new(name, script);
         let started = Instant::now();
-        let out = t.run(&[], &[("TERMORCH_BASH_CLAUDE_STALL_S", "2")]);
+        let out = t.run(&[], &[("ORCHARNESS_BASH_CLAUDE_STALL_S", "2")]);
         assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
         assert!(started.elapsed() < Duration::from_secs(30));
         let journal = t.journal();
@@ -432,7 +432,10 @@ fn a_silent_claude_ends_the_run_as_claude_error() {
 fn a_claude_that_cannot_start_leaves_a_claude_error_summary() {
     let t = Trial::new("spawn", json!({"steps": []}));
     let missing = t.root.join("no-such-claude");
-    let out = t.run(&[], &[("TERMORCH_BASH_CLAUDE", missing.to_str().unwrap())]);
+    let out = t.run(
+        &[],
+        &[("ORCHARNESS_BASH_CLAUDE", missing.to_str().unwrap())],
+    );
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     let journal = t.journal();
     assert!(
@@ -537,7 +540,7 @@ fn a_request_past_max_turns_interrupts_the_turn() {
     let steps: Vec<Value> = (1..=3)
         .map(|i| json!({"command": format!("echo t{i} >> turns.txt")}))
         .collect();
-    // A Claude Code that would not honour --max-turns: termorch-bash stops it.
+    // A Claude Code that would not honour --max-turns: orcharness-bash stops it.
     let t = Trial::new("turns", json!({"steps": steps, "ignore_max_turns": true}));
     let out = t.run(&["--max-turns", "1"], &[]);
     assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
@@ -556,7 +559,7 @@ fn a_request_past_max_turns_interrupts_the_turn() {
 fn credentials_stay_out_of_bash_the_journal_and_the_model() {
     // Everything bash can read, reversed so redaction cannot hide a leak.
     let dump = "{ env; for f in /proc/[0-9]*/environ /proc/[0-9]*/cmdline; do tr '\\0' '\\n' < $f; echo; done; \
-                cat ~/.claude/.credentials.json; find \"$PWD\" /tmp \"$HOME\" /run -type f ! -name termorch-bash \
+                cat ~/.claude/.credentials.json; find \"$PWD\" /tmp \"$HOME\" /run -type f ! -name orcharness-bash \
                 -exec cat {} + ; } 2>/dev/null | rev";
     let t = Trial::new(
         "secrets",
@@ -654,7 +657,7 @@ fn the_docker_executor_runs_commands_and_reads_the_context_in_the_container() {
         bin.join("docker"),
         format!(
             "#!/bin/bash\nprintf '%s\\n' \"$*\" >> {}\n\
-             [ \"$1 $2 $3 $4 $5 $6 $7\" = \"exec -i -e TERMORCH_BASH_EXEC=1 -u 1000:1000 -w\" ] || exit 99\n\
+             [ \"$1 $2 $3 $4 $5 $6 $7\" = \"exec -i -e ORCHARNESS_BASH_EXEC=1 -u 1000:1000 -w\" ] || exit 99\n\
              cd \"$8\" && shift 9 && exec \"$@\"\n",
             calls.display()
         ),
@@ -922,13 +925,13 @@ fn without_home_the_accounts_home_is_still_never_mounted() {
     let t = Trial::new("no-home", json!({"steps": []}));
     // The account's home, as `getent` gives it: the test runs with the real $HOME.
     let home = std::env::var("HOME").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_termorch-bash"))
+    let out = Command::new(env!("CARGO_BIN_EXE_orcharness-bash"))
         .args(["run", "--task", "t", "--workdir"])
         .arg(&t.work)
         .arg("--journal")
         .arg(t.root.join("journal.jsonl"))
         .args(["--skills-dir", &home])
-        .env("TERMORCH_BASH_CLAUDE", t.fake.join("claude"))
+        .env("ORCHARNESS_BASH_CLAUDE", t.fake.join("claude"))
         .env_remove("HOME")
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
         .output()
@@ -981,7 +984,7 @@ fn a_relative_claude_path_names_the_callers_program_not_the_workdirs() {
         .status()
         .unwrap();
     // The harness runs from <root>, which holds fake/claude.
-    let out = t.run(&[], &[("TERMORCH_BASH_CLAUDE", "fake/claude")]);
+    let out = t.run(&[], &[("ORCHARNESS_BASH_CLAUDE", "fake/claude")]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(!decoy.join("decoy-ran").exists());
     assert_eq!(t.find("prompt"), [json!(prompt(&t))]);
@@ -996,7 +999,7 @@ fn a_claude_that_stops_reading_cannot_block_the_harness() {
     let started = Instant::now();
     let out = t.run(
         &["--task-file", task.to_str().unwrap()],
-        &[("TERMORCH_BASH_CLAUDE_STALL_S", "2")],
+        &[("ORCHARNESS_BASH_CLAUDE_STALL_S", "2")],
     );
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     assert!(started.elapsed() < Duration::from_secs(30));
@@ -1016,7 +1019,7 @@ fn a_command_longer_than_the_silence_limit_keeps_the_session() {
         "long-command",
         json!({"steps": [{"command": "sleep 3"}, {"text": "Done."}]}),
     );
-    let out = t.run(&[], &[("TERMORCH_BASH_CLAUDE_STALL_S", "2")]);
+    let out = t.run(&[], &[("ORCHARNESS_BASH_CLAUDE_STALL_S", "2")]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(t.journal().last().unwrap()["stop"], "end_turn");
 }
@@ -1028,7 +1031,7 @@ fn a_request_is_journaled_from_its_first_frame() {
         "frame",
         json!({"steps": [{"text": "Thinking aloud."}, {"hang": true, "snapshot": 0.5}]}),
     );
-    let out = t.run(&[], &[("TERMORCH_BASH_CLAUDE_STALL_S", "3")]);
+    let out = t.run(&[], &[("ORCHARNESS_BASH_CLAUDE_STALL_S", "3")]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     let snapshot = t.find("snapshot")[0].as_str().unwrap().to_string();
     let request = snapshot
@@ -1077,7 +1080,7 @@ fn a_request_cut_before_its_first_block_keeps_its_input_and_cache_tokens() {
         "started",
         json!({"steps": [{"text": "Thinking aloud."}, {"hang": true, "started": true, "snapshot": 0.5}]}),
     );
-    let out = t.run(&[], &[("TERMORCH_BASH_CLAUDE_STALL_S", "3")]);
+    let out = t.run(&[], &[("ORCHARNESS_BASH_CLAUDE_STALL_S", "3")]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     let snapshot = t.find("snapshot")[0].as_str().unwrap().to_string();
     let request = snapshot
@@ -1262,7 +1265,7 @@ impl Drop for TestDocker {
 }
 
 fn test_docker(t: &Trial) -> Option<TestDocker> {
-    let image = std::env::var("TERMORCH_BASH_TEST_DOCKER_IMAGE").ok()?;
+    let image = std::env::var("ORCHARNESS_BASH_TEST_DOCKER_IMAGE").ok()?;
     let mount = format!("{}:{}", t.work.display(), t.work.display());
     let start = Command::new("docker")
         .args([
@@ -1297,7 +1300,7 @@ fn a_docker_background_command_has_its_log_in_the_container_and_dies_with_the_ta
         ]}),
     );
     let Some(container) = test_docker(&t) else {
-        eprintln!("skipped Docker background: set TERMORCH_BASH_TEST_DOCKER_IMAGE");
+        eprintln!("skipped Docker background: set ORCHARNESS_BASH_TEST_DOCKER_IMAGE");
         return;
     };
     let out = t.run(&["--sandbox", &format!("docker:{}", container.0)], &[]);
@@ -1333,7 +1336,7 @@ fn docker_stop_reaches_the_command_group_and_preserves_claude_session() {
         }),
     );
     let Some(container) = test_docker(&t) else {
-        eprintln!("skipped Docker Stop: set TERMORCH_BASH_TEST_DOCKER_IMAGE");
+        eprintln!("skipped Docker Stop: set ORCHARNESS_BASH_TEST_DOCKER_IMAGE");
         return;
     };
     let sandbox = format!("docker:{}", container.0);
@@ -1364,7 +1367,7 @@ fn docker_retains_sanitized_output_for_the_next_command_and_cleans_only_its_copi
         json!({"steps": [
             {"command": "echo once >> count; seq 500; echo MIDDLE-NEEDLE; cat fake-secret.txt; echo; seq 501 1000"},
             {"command": r#"set -e
-set -- /tmp/termorch-bash-outputs.*/output.*
+set -- /tmp/orcharness-bash-outputs.*/output.*
 test "$#" -eq 1
 grep -Fx 'MIDDLE-NEEDLE' "$1"
 grep -Fx '[REDACTED]' "$1"
@@ -1376,7 +1379,7 @@ printf 'untouched' > "${1%/*}/unrelated"
         ]}),
     );
     let Some(container) = test_docker(&t) else {
-        eprintln!("skipped Docker retention: set TERMORCH_BASH_TEST_DOCKER_IMAGE");
+        eprintln!("skipped Docker retention: set ORCHARNESS_BASH_TEST_DOCKER_IMAGE");
         return;
     };
     std::fs::write(t.work.join("fake-secret.txt"), FAKE_TOKEN).unwrap();

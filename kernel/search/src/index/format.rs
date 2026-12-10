@@ -61,7 +61,7 @@ impl List {
 }
 
 fn create(dir: &Path, name: &str) -> std::io::Result<BufWriter<File>> {
-    let file = termorch_kernel_platform::private_file(
+    let file = orcharness_kernel_platform::private_file(
         std::fs::OpenOptions::new().write(true).create_new(true),
     )
     .open(dir.join(name))?;

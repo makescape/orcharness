@@ -1,14 +1,14 @@
 use crate::support::{cell, harness, python, repo, task_tools, tempdir, write_tool, Collect};
+use orcharness_kernel::engine::ScriptedEngine;
+use orcharness_kernel::kernel::{ExecHandler, KernelConfig, KernelSupervisor, Outcome};
+use orcharness_kernel::permissions::{Decision, PermissionMode, StaticApprover};
+use orcharness_kernel::protocol::Stream;
+use orcharness_kernel::{kernel, Harness, HarnessConfig};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
-use termorch_kernel::engine::ScriptedEngine;
-use termorch_kernel::kernel::{ExecHandler, KernelConfig, KernelSupervisor, Outcome};
-use termorch_kernel::permissions::{Decision, PermissionMode, StaticApprover};
-use termorch_kernel::protocol::Stream;
-use termorch_kernel::{kernel, Harness, HarnessConfig};
 
 #[derive(Default)]
 struct Recorder {
@@ -52,7 +52,7 @@ pub(crate) struct Sandbox {
 
 pub(crate) fn sandbox(python: PathBuf, timeout: Duration) -> Sandbox {
     let dir = tempdir();
-    let base = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+    let base = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
     let worktree = base.join("wt");
     let home = base.join("home");
     std::fs::create_dir_all(&worktree).unwrap();
@@ -123,7 +123,7 @@ fn kernel_keeps_python_state_and_reports_errors_and_output() {
         "{trace}"
     );
     assert!(
-        !trace.contains("termorch_kernel_python.py"),
+        !trace.contains("orcharness_kernel_python.py"),
         "kernel frames are hidden: {trace}"
     );
 
@@ -205,7 +205,7 @@ def attempt(name, action):
     except Exception as e:
         results[name] = type(e).__name__
 attempt("worktree", lambda: open("out.txt", "w").write("x"))
-attempt("tmp", lambda: open("/tmp/termorch-leak-{pid}", "w").write("x"))
+attempt("tmp", lambda: open("/tmp/orcharness-leak-{pid}", "w").write("x"))
 attempt("home", lambda: open({secret:?}).read())
 attempt("net", lambda: socket.create_connection(("1.1.1.1", 443), timeout=2))
 attempt("environ", lambda: (_ for _ in ()).throw(KeyError()) if "CARGO" in "".join(os.environ) else None)
@@ -379,7 +379,7 @@ fn host_calls_round_trip_and_refusals_raise_in_python() {
         ..Default::default()
     };
     let ok = kernel
-        .exec("termorch.write_file('a.txt', 'hi')", &mut allowed)
+        .exec("orcharness.write_file('a.txt', 'hi')", &mut allowed)
         .unwrap();
     assert_eq!(ok.value.as_deref(), Some("{'bytes': 2}"));
     assert_eq!(
@@ -400,14 +400,14 @@ fn host_calls_round_trip_and_refusals_raise_in_python() {
         .exec(
             "import os\n\
              root = os.getcwd()\n\
-             termorch.write_file(os.path.join(root, 'src', 'abs.txt'), 'x')\n\
-             termorch.write_file('./b/../c.txt', 'x')\n\
+             orcharness.write_file(os.path.join(root, 'src', 'abs.txt'), 'x')\n\
+             orcharness.write_file('./b/../c.txt', 'x')\n\
              os.makedirs('ailleurs', exist_ok=True)\n\
              os.chdir('ailleurs')\n\
-             termorch.write_file('/etc/hosts', 'x')\n\
+             orcharness.write_file('/etc/hosts', 'x')\n\
              os.chdir(root)\n\
-             termorch.grep('x', path=root)\n\
-             termorch.grep('x', path=os.path.join(root, 'src'))",
+             orcharness.grep('x', path=root)\n\
+             orcharness.grep('x', path=os.path.join(root, 'src'))",
             &mut paths,
         )
         .unwrap();
@@ -434,7 +434,7 @@ fn host_calls_round_trip_and_refusals_raise_in_python() {
     };
     let denied = kernel
         .exec(
-            "try:\n    termorch.write_file('.env', 'x')\nexcept HostError as e:\n    r = str(e)\nr",
+            "try:\n    orcharness.write_file('.env', 'x')\nexcept HostError as e:\n    r = str(e)\nr",
             &mut refused,
         )
         .unwrap();
@@ -453,8 +453,8 @@ fn host_calls_round_trip_and_refusals_raise_in_python() {
         .exec(
             "from pathlib import Path\n\
              for p in ['crlf.php', 'lf.php', 'mixed.php', 'new.php']:\n\
-             \x20   termorch.write_file(p, 'x\\ny\\n')\n\
-             termorch.write_file('crlf.php', Path('crlf.php').read_text())",
+             \x20   orcharness.write_file(p, 'x\\ny\\n')\n\
+             orcharness.write_file('crlf.php', Path('crlf.php').read_text())",
             &mut written,
         )
         .unwrap();
@@ -528,7 +528,7 @@ fn the_task_kernel_cannot_read_other_temp_files_or_homes_but_git_still_works() {
         return;
     }
     let dir = tempdir();
-    // Another app's temporary file, next to termorch's own data in $TMPDIR.
+    // Another app's temporary file, next to orcharness's own data in $TMPDIR.
     let foreign = tempfile::tempdir().unwrap();
     std::fs::write(foreign.path().join("clipboard.png"), b"private").unwrap();
     let repo = repo(dir.path());
@@ -538,7 +538,7 @@ fn the_task_kernel_cannot_read_other_temp_files_or_homes_but_git_still_works() {
         Arc::new(Collect::default()),
     );
     let mut task = harness.create_task(&repo, "frontieres", "HEAD").unwrap();
-    let home = termorch_kernel_platform::home_dir().unwrap();
+    let home = orcharness_kernel_platform::home_dir().unwrap();
     let code = format!(
         "import os, subprocess\nout = {{}}\nfor name, path in [('tmpdir', {foreign:?}), ('home', {home:?}), ('homes', {homes:?}), ('stat', {foreign:?} + '/clipboard.png')]:\n    try:\n        os.stat(path) if name == 'stat' else os.listdir(path)\n        out[name] = 'lu'\n    except OSError as e:\n        out[name] = type(e).__name__\nout['git'] = subprocess.run(['git', 'ls-files'], capture_output=True, text=True).stdout.split()\nsorted(out.items())",
         foreign = foreign.path().to_string_lossy(),
@@ -575,12 +575,12 @@ fn the_task_kernel_cannot_read_other_temp_files_or_homes_but_git_still_works() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_auto_kernel_reads_the_home_but_neither_writes_it_nor_reads_its_secrets() {
-    let Some(home) = termorch_kernel::sandbox::testing::child_home() else {
+    let Some(home) = orcharness_kernel::sandbox::testing::child_home() else {
         if python().is_none() {
             return;
         }
         let dir = tempdir();
-        termorch_kernel::sandbox::testing::run_with_home(
+        orcharness_kernel::sandbox::testing::run_with_home(
             "kernel::an_auto_kernel_reads_the_home_but_neither_writes_it_nor_reads_its_secrets",
             &dir.path().join("home"),
         );
@@ -601,8 +601,8 @@ fn an_auto_kernel_reads_the_home_but_neither_writes_it_nor_reads_its_secrets() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, "secret").unwrap();
     }
-    // termorch's data under the home, where it lies by default.
-    let data = home.join(".local/share/termorch");
+    // orcharness's data under the home, where it lies by default.
+    let data = home.join(".local/share/orcharness");
     let harness = Harness::open(
         HarnessConfig::new(&data),
         Arc::new(StaticApprover(Decision::Allow)),
@@ -673,12 +673,12 @@ sorted(r.items())"#,
 #[cfg(target_os = "linux")]
 #[test]
 fn a_hard_link_to_a_hidden_file_keeps_the_home_hidden() {
-    let Some(home) = termorch_kernel::sandbox::testing::child_home() else {
+    let Some(home) = orcharness_kernel::sandbox::testing::child_home() else {
         if python().is_none() {
             return;
         }
         let dir = tempdir();
-        termorch_kernel::sandbox::testing::run_with_home(
+        orcharness_kernel::sandbox::testing::run_with_home(
             "kernel::a_hard_link_to_a_hidden_file_keeps_the_home_hidden",
             &dir.path().join("home"),
         );
@@ -688,7 +688,7 @@ fn a_hard_link_to_a_hidden_file_keeps_the_home_hidden() {
     std::fs::create_dir_all(home.join(".ssh")).unwrap();
     std::fs::write(home.join(".ssh/id_ed25519"), "secret").unwrap();
     let harness = Harness::open(
-        HarnessConfig::new(home.join(".local/share/termorch")),
+        HarnessConfig::new(home.join(".local/share/orcharness")),
         Arc::new(StaticApprover(Decision::Allow)),
         Arc::new(Collect::default()),
     )
@@ -708,7 +708,7 @@ fn a_hard_link_to_a_hidden_file_keeps_the_home_hidden() {
         .unwrap();
     assert!(before.kernel_config().home.is_none());
     let context = before
-        .project_context(termorch_kernel::harness::RulesFor::Codex)
+        .project_context(orcharness_kernel::harness::RulesFor::Codex)
         .unwrap();
     assert!(
         context.contains("hides the user's home directory"),
@@ -878,7 +878,7 @@ fn killing_the_harness_kills_what_the_cells_started() {
                 p = subprocess.Popen([sys.executable, '-c', beat])\n\
                 print('CHILD', p.pid, flush=True)\n\
                 time.sleep(120)";
-    let mut harness = Command::new(env!("CARGO_BIN_EXE_termorch-kernel"))
+    let mut harness = Command::new(env!("CARGO_BIN_EXE_orcharness-kernel"))
         .args(["demo", repo.to_str().unwrap(), cell, "--yes", "--data"])
         .arg(dir.path().join("data"))
         .env("NO_COLOR", "1")
@@ -1015,8 +1015,8 @@ fn a_cut_output_is_kept_whole_for_a_later_cell() {
     let expected_bytes = 1000 * 1006;
     assert_eq!(kept["bytes"], expected_bytes, "{kept}");
     assert_eq!(kept["status"], "kept", "{kept}");
-    let modifiable = termorch_kernel::permissions::Confinement::current()
-        != Some(termorch_kernel::permissions::Confinement::Sandbox);
+    let modifiable = orcharness_kernel::permissions::Confinement::current()
+        != Some(orcharness_kernel::permissions::Confinement::Sandbox);
     assert_eq!(kept["modifiable"], modifiable, "{kept}");
     assert_eq!(
         shown.contains("This file is writable in the current environment."),
@@ -1119,7 +1119,7 @@ fn full_access_marks_retained_output_modifiable_and_a_lost_kernel_keeps_no_file(
     assert_eq!(cell(&harness, &mut task, &replace)["status"], "ok");
     assert_eq!(std::fs::read_to_string(path).unwrap(), "replaced");
 
-    let crash = "import os\nprint('y' * 40_000, flush=True)\ntermorch.info()\nos._exit(9)";
+    let crash = "import os\nprint('y' * 40_000, flush=True)\norcharness.info()\nos._exit(9)";
     let outcome = cell(&harness, &mut task, crash);
     assert_eq!(outcome["status"], "crashed", "{outcome}");
     assert!(outcome.get("keptOutput").is_none(), "{outcome}");
@@ -1178,7 +1178,7 @@ fn a_removed_host_method_is_refused_without_its_data_in_the_journal() {
             &mut task,
             // Built in the cell: its code, journaled as the tool's input, never holds it.
             &format!(
-                "termorch.call('{method}', name='n', value='-'.join(['business', 'data', '7f3a']))"
+                "orcharness.call('{method}', name='n', value='-'.join(['business', 'data', '7f3a']))"
             ),
         );
         assert!(
@@ -1203,7 +1203,7 @@ fn a_removed_host_method_is_refused_without_its_data_in_the_journal() {
     harness.close_task(task).unwrap();
 }
 
-/// A folder that holds termorch's data (the accounts' logins in it) is never
+/// A folder that holds orcharness's data (the accounts' logins in it) is never
 /// granted to a sandboxed kernel: refused before anything of the task exists (no
 /// history, no mark, nothing journaled), so the same task starts once the data moved.
 #[test]
@@ -1223,7 +1223,7 @@ fn a_task_in_a_folder_holding_the_data_directory_is_refused() {
         .map(drop)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("termorch's data"), "{error}");
+    assert!(error.contains("orcharness's data"), "{error}");
     assert!(harness
         .journal()
         .task_events("around-1")
@@ -1258,7 +1258,7 @@ fn a_kernel_is_granted_nothing_around_the_data_nor_an_account_folder_in_it() {
     }
     let dir = tempdir();
     let repo = repo(dir.path());
-    let data = repo.join(".git/termorch");
+    let data = repo.join(".git/orcharness");
     let harness = Harness::open(
         HarnessConfig::new(&data),
         Arc::new(StaticApprover(Decision::Allow)),
@@ -1270,7 +1270,7 @@ fn a_kernel_is_granted_nothing_around_the_data_nor_an_account_folder_in_it() {
         .map(drop)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("termorch's data"), "{error}");
+    assert!(error.contains("orcharness's data"), "{error}");
     assert!(!data.join("worktrees/inside-1").exists());
 
     let account = data.join("codex-home");
@@ -1306,7 +1306,7 @@ fn a_kernel_never_becomes_confined_in_a_folder_holding_the_data_directory() {
         .set_mode(&mut task, PermissionMode::Plan)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("termorch's data"), "{error}");
+    assert!(error.contains("orcharness's data"), "{error}");
     assert_eq!(task.mode(), PermissionMode::Full);
     harness.close_task(task).unwrap();
 }
@@ -1329,7 +1329,7 @@ fn a_full_access_task_whose_engine_is_confined_is_refused_before_anything_is_wri
         .map(drop)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("termorch's data"), "{error}");
+    assert!(error.contains("orcharness's data"), "{error}");
     assert!(harness
         .journal()
         .task_events("full-early")
@@ -1348,11 +1348,11 @@ fn a_fork_or_a_reopening_around_the_data_is_refused_before_anything_is_written()
     }
     let dir = tempdir();
     let repo = repo(dir.path());
-    let data = repo.join(".git/termorch");
+    let data = repo.join(".git/orcharness");
     let open = |flags: &[&str]| {
         let mut config = HarnessConfig::new(&data);
         let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
-        config.flags = termorch_kernel::flags::Flags::load(&data, None, &flags).unwrap();
+        config.flags = orcharness_kernel::flags::Flags::load(&data, None, &flags).unwrap();
         Harness::open(
             config,
             Arc::new(StaticApprover(Decision::Allow)),
@@ -1374,7 +1374,7 @@ fn a_fork_or_a_reopening_around_the_data_is_refused_before_anything_is_written()
         .map(drop)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("termorch's data"), "{error}");
+    assert!(error.contains("orcharness's data"), "{error}");
     assert!(harness.journal().task_events("fork-1").unwrap().is_empty());
     assert!(!data.join("worktrees/fork-1").exists());
     let reopened = |harness: &Harness| {
@@ -1392,7 +1392,7 @@ fn a_fork_or_a_reopening_around_the_data_is_refused_before_anything_is_written()
         .map(drop)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("termorch's data"), "{error}");
+    assert!(error.contains("orcharness's data"), "{error}");
     assert_eq!(reopened(&harness), before);
 }
 
@@ -1461,7 +1461,7 @@ fn a_run_repository_is_a_git_dir_place_never_a_task_folder() {
     let harness = with_flags(dir.path(), &[]);
     let run = dir.path().join("data/runs/case-1");
     let repo = repo(&run);
-    let resolve = |p: &std::path::Path| termorch_kernel::sandbox::resolve_existing(p).unwrap();
+    let resolve = |p: &std::path::Path| orcharness_kernel::sandbox::resolve_existing(p).unwrap();
     let mut task = harness.create_task(&repo, "run-1", "main").unwrap();
     assert!(resolve(&task.worktree.path).starts_with(resolve(&dir.path().join("data/worktrees"))));
     // An existing file changed in place: a backend that refuses creating one at the
@@ -1542,8 +1542,8 @@ fn only_a_case_repository_git_dir_is_accepted_under_runs() {
     let (_dir, git_dir, result) = try_git_dir("runs/case-1/repo/.git");
     let common = result.unwrap();
     assert_eq!(
-        termorch_kernel::sandbox::resolve_existing(&common).unwrap(),
-        termorch_kernel::sandbox::resolve_existing(&git_dir).unwrap()
+        orcharness_kernel::sandbox::resolve_existing(&common).unwrap(),
+        orcharness_kernel::sandbox::resolve_existing(&git_dir).unwrap()
     );
 }
 
@@ -1609,7 +1609,7 @@ fn a_system_denied_root_is_refused_before_its_files_are_copied() {
     if python().is_none() {
         return;
     }
-    let Some(root) = termorch_kernel::sandbox::default_denied_roots()
+    let Some(root) = orcharness_kernel::sandbox::default_denied_roots()
         .into_iter()
         .find(|root| {
             (root == std::path::Path::new("/mnt") || root == std::path::Path::new("/media"))
@@ -1617,7 +1617,7 @@ fn a_system_denied_root_is_refused_before_its_files_are_copied() {
                 && std::fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_none())
         })
     else {
-        termorch_kernel::sandbox::testing::skip("neither /media nor /mnt empty here");
+        orcharness_kernel::sandbox::testing::skip("neither /media nor /mnt empty here");
         return;
     };
     let dir = tempdir();
@@ -1643,7 +1643,7 @@ fn a_projectless_fork_is_refused_before_its_export() {
     let dir = tempdir();
     let data = dir.path().join("data");
     let harness = with_flags(dir.path(), &[]);
-    let folder = termorch_kernel::harness::placement::session_folder(&data, "solo-1").unwrap();
+    let folder = orcharness_kernel::harness::placement::session_folder(&data, "solo-1").unwrap();
     let mut task = harness.create_task_in_folder(&folder, "solo-1").unwrap();
     cell(&harness, &mut task, "open('a.txt', 'w').write('a')");
     harness.close_task(task).unwrap();
@@ -1673,14 +1673,14 @@ fn a_projectless_fork_whose_own_history_leads_elsewhere_is_refused_before_its_ex
     let dir = tempdir();
     let data = dir.path().join("data");
     let harness = with_flags(dir.path(), &[]);
-    let folder = termorch_kernel::harness::placement::session_folder(&data, "solo-1").unwrap();
+    let folder = orcharness_kernel::harness::placement::session_folder(&data, "solo-1").unwrap();
     let mut task = harness.create_task_in_folder(&folder, "solo-1").unwrap();
     cell(&harness, &mut task, "open('a.txt', 'w').write('a')");
     harness.close_task(task).unwrap();
     // Where the fork's history will be: named after its folder, made here for the name.
     let dest = data.join("sessions/solo-2");
     std::fs::create_dir_all(&dest).unwrap();
-    let own = termorch_kernel::harness::folder_history(&data, &dest).unwrap();
+    let own = orcharness_kernel::harness::folder_history(&data, &dest).unwrap();
     std::fs::remove_dir(&dest).unwrap();
     let elsewhere = data.join("codex-home/history");
     std::fs::create_dir_all(&elsewhere).unwrap();

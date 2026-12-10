@@ -2,18 +2,18 @@
 //! reaches them over a socket, in the JSON lines of [`crate::rpc`]. Closing the window
 //! leaves the agents at work, and opening one reads them back from the journal.
 //!
-//! Two daemons share this code. `termorch-kernel-server` on a machine reached over SSH, built
-//! with the `host` backend of `termorch-kernel-sandbox` (no sandbox there, by the user's choice
-//! of host), and `termorch-kerneld` on this machine (DEV-ESC-46), built without it: its tasks
+//! Two daemons share this code. `orcharness-kernel-server` on a machine reached over SSH, built
+//! with the `host` backend of `orcharness-kernel-sandbox` (no sandbox there, by the user's choice
+//! of host), and `orcharness-kerneld` on this machine (DEV-ESC-46), built without it: its tasks
 //! run in the sandbox of the machine, as in the window.
 //!
 //! - [`gate`]: a shutdown never races a start
 //! - [`outbox`]: one queue and one writer per client, a slow one is dropped
 //! - [`instance`]: one daemon per data directory, never beside a window's own harness
 //! - [`client`]: the window's end of the lines
-//! - [`local`]: `termorch-kerneld`, its socket in the data directory, its start and its build
+//! - [`local`]: `orcharness-kerneld`, its socket in the data directory, its start and its build
 //!
-//! The socket is Unix only: on Windows `termorch-kerneld` serves the single client of its
+//! The socket is Unix only: on Windows `orcharness-kerneld` serves the single client of its
 //! standard streams (`--stdio`, [`Daemon::serve_stdio`]), or the window keeps the
 //! harness in its own process.
 
@@ -50,6 +50,6 @@ pub fn widen_buffers(stream: &std::os::unix::net::UnixStream) {
 }
 
 // Calls that may start or change work on disk: none passes a reserved shutdown. Read from
-// the method table (`termorch_rpc::methods`), where a method of [`crate::rpc::dispatch`]
+// the method table (`orcharness_rpc::methods`), where a method of [`crate::rpc::dispatch`]
 // says whether it starts work.
-pub use termorch_rpc::STARTS_WORK;
+pub use orcharness_rpc::STARTS_WORK;

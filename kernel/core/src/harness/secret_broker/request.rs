@@ -190,7 +190,7 @@ pub fn head(call: &Call, credential_line: &str) -> String {
         format!("{}:{}", call.host.name, call.host.port)
     };
     let mut head = format!(
-        "{} {} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: termorch-secret-broker/{}\r\nAccept-Encoding: identity\r\n",
+        "{} {} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: orcharness-secret-broker/{}\r\nAccept-Encoding: identity\r\n",
         call.method,
         call.path,
         env!("CARGO_PKG_VERSION")

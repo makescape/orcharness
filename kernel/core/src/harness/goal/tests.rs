@@ -1,7 +1,7 @@
 //! The fold of the journal and the checks on a new goal; the decisions with a real
 //! kernel are in `kernel/cli/tests/end_to_end/goal.rs`.
 use super::*;
-use termorch_kernel_store::journal::Event;
+use orcharness_kernel_store::journal::Event;
 
 fn event(seq: i64, kind: &str, turn: Option<u32>, payload: Value) -> Event {
     Event {
@@ -141,8 +141,8 @@ fn the_continuation_leaves_the_checks_to_the_harness() {
     let goal = GoalState::fold(&[created(1, "g1")]).unwrap();
     let prompt = prompts::continuation(&goal, goal.created_ms);
     assert!(!prompt.contains("run the checks again"), "{prompt}");
-    assert!(prompt.contains("termorch.goal.complete(summary)"));
-    assert!(prompt.contains("termorch.goal.block(reason)"));
+    assert!(prompt.contains("orcharness.goal.complete(summary)"));
+    assert!(prompt.contains("orcharness.goal.block(reason)"));
 }
 
 #[test]

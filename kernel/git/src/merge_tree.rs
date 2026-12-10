@@ -26,7 +26,7 @@ pub(crate) const MERGE_TREE_MIN_GIT: (u32, u32) = (2, 38);
 pub(crate) const MERGE_BASE_MIN_GIT: (u32, u32) = (2, 40);
 /// Set to `synthetic`, every merge takes the 2.38 path whatever the Git: how the
 /// rebase suite is run once on that path with a newer Git.
-pub const FORCE_SYNTHETIC_ENV: &str = "TERMORCH_KERNEL_GIT_MERGE_BASE";
+pub const FORCE_SYNTHETIC_ENV: &str = "ORCHARNESS_KERNEL_GIT_MERGE_BASE";
 
 /// How the chosen merge base reaches Git.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,7 +134,7 @@ pub(crate) struct WrittenTree {
 /// The three-way merge of `ours` and `theirs` (commits) from `base`:
 /// `merge-tree --write-tree -z --name-only --no-messages [--merge-base=<base>]
 /// --end-of-options <ours> <theirs>` with `overrides` before it, each Git run
-/// made by `make` (where the caller chose, with termorch's filter settings).
+/// made by `make` (where the caller chose, with orcharness's filter settings).
 /// Written to the object store only. Any exit but 0 and 1 is an error.
 pub(crate) fn write_tree(
     make: &dyn Fn() -> Result<Command, GitError>,
@@ -155,7 +155,7 @@ pub(crate) fn write_tree(
                     "-p",
                     base,
                     "-m",
-                    "termorch: merge base",
+                    "orcharness: merge base",
                     "--end-of-options",
                     tree.as_str(),
                 ];
@@ -272,7 +272,7 @@ fn relabel_tree(
     labels: &[(u8, &str, &str)],
 ) -> Result<String, GitError> {
     let index = std::env::temp_dir().join(format!(
-        "termorch-merge-{}-{}.index",
+        "orcharness-merge-{}-{}.index",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -20,9 +20,9 @@ use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, CREATE_NO_WINDOW};
 
 /// First argument of an executable used as its own launcher.
-pub const LAUNCH_FLAG: &str = "--termorch-kernel-sandbox-launch";
-const LAUNCHER_FILE: &str = "termorch-kernel-sandbox-launch.exe";
-const LAUNCHER_ENV: &str = "TERMORCH_KERNEL_SANDBOX_LAUNCHER";
+pub const LAUNCH_FLAG: &str = "--orcharness-kernel-sandbox-launch";
+const LAUNCHER_FILE: &str = "orcharness-kernel-sandbox-launch.exe";
+const LAUNCHER_ENV: &str = "ORCHARNESS_KERNEL_SANDBOX_LAUNCHER";
 
 static SELF_LAUNCHER: OnceLock<PathBuf> = OnceLock::new();
 
@@ -33,7 +33,7 @@ pub(crate) fn use_self_as_launcher() {
     }
 }
 
-/// Executable and leading arguments of the launcher: `TERMORCH_KERNEL_SANDBOX_LAUNCHER`,
+/// Executable and leading arguments of the launcher: `ORCHARNESS_KERNEL_SANDBOX_LAUNCHER`,
 /// the executable itself when it can launch, then the file beside it (or, for a
 /// test binary in `target/debug/deps`, one level up).
 fn launcher() -> Option<(PathBuf, Option<&'static str>)> {
@@ -69,7 +69,7 @@ pub(crate) fn command<A: AsRef<OsStr>>(
     profile: &SandboxProfile,
 ) -> Result<Command, SandboxError> {
     let (launcher, flag) = launcher().ok_or(SandboxError::Unsupported(
-        "launcher termorch-kernel-sandbox-launch.exe not found",
+        "launcher orcharness-kernel-sandbox-launch.exe not found",
     ))?;
     // An ACL grants existing paths: a family of names to come has no equivalent.
     if !profile.writable_siblings.is_empty() {
@@ -78,7 +78,7 @@ pub(crate) fn command<A: AsRef<OsStr>>(
         ));
     }
     let resolve = |path: &PathBuf| {
-        termorch_kernel_platform::canonicalize(path)
+        orcharness_kernel_platform::canonicalize(path)
             .map_err(|_| SandboxError::Missing(path.clone()))
     };
     let writable = profile
@@ -93,14 +93,17 @@ pub(crate) fn command<A: AsRef<OsStr>>(
         .collect::<Result<Vec<_>, _>>()?;
 
     let write_sid = |path: &Path| {
-        capability(&format!("termorch.write.{}", fingerprint(&path_key(path))))
-            .map_err(|e| grant_error(path, e))
+        capability(&format!(
+            "orcharness.write.{}",
+            fingerprint(&path_key(path))
+        ))
+        .map_err(|e| grant_error(path, e))
     };
     let mut capabilities = Vec::new();
     if profile.services == Services::Engine {
         capabilities.push(INTERNET_CLIENT.to_owned());
     }
-    let traverse = capability("termorch.traverse").map_err(|e| grant_error(program, e))?;
+    let traverse = capability("orcharness.traverse").map_err(|e| grant_error(program, e))?;
     capabilities.push(traverse.clone());
     for path in &writable {
         let sid = write_sid(path.as_path())?;
@@ -108,14 +111,14 @@ pub(crate) fn command<A: AsRef<OsStr>>(
         capabilities.push(sid);
     }
     // Taken back from the capability of the writable root they are in, not from
-    // the user: termorch writes them after a card, git checks them out. A path that
+    // the user: orcharness writes them after a card, git checks them out. A path that
     // does not exist yet has no DACL, and stays creatable (see AGENTS.md).
     // `git_protected` is applied only under the experimental `sandbox.windows_guard`,
     // after this loop; by default it is not, as before (SECURITY.md).
     let protected: Vec<PathBuf> = profile
         .write_denied
         .iter()
-        .filter_map(|path| termorch_kernel_platform::canonicalize(path).ok())
+        .filter_map(|path| orcharness_kernel_platform::canonicalize(path).ok())
         .collect();
     for path in &protected {
         let Some(root) = writable
@@ -143,7 +146,7 @@ pub(crate) fn command<A: AsRef<OsStr>>(
         guard_git(&profile.git_protected, &writable, &write_sid)?;
     }
     for path in &readable {
-        let sid = capability(&format!("termorch.read.{}", fingerprint(&path_key(path))))
+        let sid = capability(&format!("orcharness.read.{}", fingerprint(&path_key(path))))
             .map_err(|e| grant_error(path, e))?;
         match grant(path, &sid, READ, path.is_dir()) {
             // Program Files and the like: only their administrators may change
@@ -203,7 +206,7 @@ fn guard_git(
     for root in roots {
         // As on Linux: a root that does not resolve, or that no writable root holds,
         // is read-only to the child already.
-        let Ok(root) = termorch_kernel_platform::canonicalize(root) else {
+        let Ok(root) = orcharness_kernel_platform::canonicalize(root) else {
             continue;
         };
         let Some(owner) = writable
@@ -295,7 +298,7 @@ pub(crate) fn unconfined_command<A: AsRef<OsStr>>(
     args: &[A],
 ) -> Result<Command, SandboxError> {
     let (launcher, flag) = launcher().ok_or(SandboxError::Unsupported(
-        "launcher termorch-kernel-sandbox-launch.exe not found",
+        "launcher orcharness-kernel-sandbox-launch.exe not found",
     ))?;
     let mut command = Command::new(launcher);
     command.args(flag);
@@ -369,7 +372,7 @@ pub(crate) fn parse(arguments: impl Iterator<Item = OsString>) -> Option<Launch>
 /// means, closes the job and with it every process of the tree.
 pub fn launch(arguments: impl Iterator<Item = OsString>) -> u32 {
     let Some(mut launch) = parse(arguments) else {
-        eprintln!("termorch-kernel-sandbox-launch: invalid arguments");
+        eprintln!("orcharness-kernel-sandbox-launch: invalid arguments");
         return 125;
     };
     // Meant for the launcher only: the child inherits its environment.
@@ -382,7 +385,7 @@ pub fn launch(arguments: impl Iterator<Item = OsString>) -> u32 {
             Some(bytes) => launch.job_memory = Some(bytes),
             // A cap asked for and not understood must not mean no cap.
             None => {
-                eprintln!("termorch-kernel-sandbox-launch: unreadable memory cap {memory:?}");
+                eprintln!("orcharness-kernel-sandbox-launch: unreadable memory cap {memory:?}");
                 return 125;
             }
         }
@@ -390,7 +393,7 @@ pub fn launch(arguments: impl Iterator<Item = OsString>) -> u32 {
     match spawn_and_wait(&launch) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("termorch-kernel-sandbox-launch: {error}");
+            eprintln!("orcharness-kernel-sandbox-launch: {error}");
             125
         }
     }

@@ -1,10 +1,10 @@
-//! Termorch's MCP server, reached by the agent as a stdio server: the transport every ACP
+//! Orcharness's MCP server, reached by the agent as a stdio server: the transport every ACP
 //! agent must support. The agent starts `/bin/sh` with a script that creates a pair of
-//! named pipes in a folder of its own and copies its stdio through them; termorch, which
+//! named pipes in a folder of its own and copies its stdio through them; orcharness, which
 //! watches that folder, serves each pair. No port is opened: under the engine sandbox an
 //! agent reaches no local port, but writes its folder in the data directory.
 //!
-//! Termorch opens the pipes under a folder descriptor it holds, never by a path the agent
+//! Orcharness opens the pipes under a folder descriptor it holds, never by a path the agent
 //! could have replaced with a link, and checks that they are pipes. Everything but
 //! `tools/call` is answered here; a call goes to the engine (an [`Incoming::Call`]),
 //! which answers it once the harness has run it.
@@ -12,17 +12,17 @@
 mod fifo;
 
 use crate::rpc::Incoming;
+use orcharness_kernel_core::engine::{render_result, turn_limit_note, Capabilities, ToolResult};
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use termorch_kernel_core::engine::{render_result, turn_limit_note, Capabilities, ToolResult};
 
-/// The bridge, run by the agent: `$1` is the folder termorch watches. A pipe pair is
+/// The bridge, run by the agent: `$1` is the folder orcharness watches. A pipe pair is
 /// made under a temporary name, then renamed when complete. Requests go to `in`,
-/// answers come from `out`; when the agent closes stdin, `in` ends, termorch closes
+/// answers come from `out`; when the agent closes stdin, `in` ends, orcharness closes
 /// `out`, and the copy that read it ends too.
 pub const SCRIPT: &str = "PATH=/usr/bin:/bin
 d=$(mktemp -d \"$1/new.XXXXXX\") && mkfifo -m 600 \"$d/in\" \"$d/out\" || exit 1
@@ -70,7 +70,7 @@ impl McpCall {
         self.send(json!({ "jsonrpc": "2.0", "id": self.id, "result": tool_result(result) }));
     }
 
-    /// A call termorch does not run.
+    /// A call orcharness does not run.
     pub fn fail(self, message: &str) {
         self.send(json!({ "jsonrpc": "2.0", "id": self.id, "error": {
             "code": -32602, "message": message,
@@ -98,12 +98,12 @@ impl Bridge {
         let dir = work_dir.join(format!("mcp-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
-        termorch_kernel_platform::restrict_dir(&dir)?;
+        orcharness_kernel_platform::restrict_dir(&dir)?;
         let serving = unix::Serving::start(&dir, capabilities, calls)?;
         Ok(Self { dir, serving })
     }
 
-    /// Windows has no named pipe a sandboxed agent and termorch can share yet.
+    /// Windows has no named pipe a sandboxed agent and orcharness can share yet.
     #[cfg(not(unix))]
     pub fn start(_: &Path, _: Capabilities, _: Sender<Incoming>) -> std::io::Result<Self> {
         Err(std::io::Error::other(
@@ -139,6 +139,7 @@ impl Drop for Bridge {
 mod unix {
     use super::{fifo, McpCall};
     use crate::rpc::Incoming;
+    use orcharness_kernel_core::engine::Capabilities;
     use serde_json::Value;
     use std::collections::HashSet;
     use std::io::{BufRead, BufReader, Read, Write};
@@ -148,7 +149,6 @@ mod unix {
     use std::sync::mpsc::Sender;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
-    use termorch_kernel_core::engine::Capabilities;
 
     /// A folder listing per period and engine: the delay of a new connection.
     const POLL: Duration = Duration::from_millis(50);
@@ -318,9 +318,9 @@ mod unix {
 #[cfg(test)]
 pub(crate) mod result_tests {
     use super::tool_result;
+    use orcharness_kernel_core::engine::ToolResult;
+    use orcharness_kernel_core::image::ToolImage;
     use serde_json::json;
-    use termorch_kernel_core::engine::ToolResult;
-    use termorch_kernel_core::image::ToolImage;
 
     /// A complete 2x1 PNG, enough for `ToolImage::check`.
     pub(crate) fn png() -> Vec<u8> {

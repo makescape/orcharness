@@ -75,8 +75,8 @@ async function initialize() {
     mcpServers: { kernel },
     strictMcpConfig: true, settingSources: [], settings: { disableAllHooks: true, ...(args.harnessCompaction ? { autoCompactEnabled: false, precomputeCompactionEnabled: false, idleCompaction: false } : {}) },
     includePartialMessages: true, persistSession: args.persistent,
-    resume: args.values.get('--termorch-sdk-resume'),
-    sessionId: args.values.get('--termorch-sdk-session'),
+    resume: args.values.get('--orcharness-sdk-resume'),
+    sessionId: args.values.get('--orcharness-sdk-session'),
     model: args.values.get('--model'),
     // A display flag alone preserves Claude Code's configured thinking mode.
     extraArgs: { 'safe-mode': null, 'disable-slash-commands': null },

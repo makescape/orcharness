@@ -1,21 +1,21 @@
 //! What a machine says of an engine's program (`harness_engine_maintenance`) and of its
-//! update (`harness_engine_update`): compatibility, the manifest in use, termorch's copy,
+//! update (`harness_engine_update`): compatibility, the manifest in use, orcharness's copy,
 //! where an update goes and what it did.
 use serde::{Deserialize, Serialize};
 
-/// How a program version stands with this termorch.
+/// How a program version stands with this orcharness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "lowercase")]
 #[cfg_attr(test, ts(rename = "CompatibilityStatus"))]
 pub enum Status {
-    /// Checked by a contract test: termorch runs it.
+    /// Checked by a contract test: orcharness runs it.
     Supported,
-    /// Runs, with part of what termorch expects.
+    /// Runs, with part of what orcharness expects.
     Graceful,
-    /// Out of the range this termorch supports.
+    /// Out of the range this orcharness supports.
     Unsupported,
-    /// Known not to work with this termorch.
+    /// Known not to work with this orcharness.
     Broken,
     /// Nobody checked it.
     Unknown,
@@ -32,7 +32,7 @@ pub struct Compatibility {
     pub message: Option<String>,
     /// The version to install for a supported run, when known.
     pub recommended_version: Option<String>,
-    /// The range of versions this termorch supports, as a semver range.
+    /// The range of versions this orcharness supports, as a semver range.
     pub recommended_range: Option<String>,
 }
 
@@ -42,7 +42,7 @@ pub struct Compatibility {
 #[serde(rename_all = "lowercase")]
 #[cfg_attr(test, ts(rename = "ManifestOrigin"))]
 pub enum Origin {
-    /// Built into this termorch: the only origin since 0.2.13.
+    /// Built into this orcharness: the only origin since 0.2.13.
     Embedded,
     /// Read online by this process; no longer produced since 0.2.13 (kept for the contract).
     Online,
@@ -58,9 +58,9 @@ pub enum Origin {
 pub enum Source {
     /// The machine's own: along the PATH, or named by its variable.
     Machine,
-    /// termorch's copy, in the data directory.
-    Termorch,
-    /// None that termorch runs: to install.
+    /// orcharness's copy, in the data directory.
+    Orcharness,
+    /// None that orcharness runs: to install.
     Missing,
 }
 
@@ -73,16 +73,16 @@ pub struct ProgramView {
     pub path: String,
     /// Its version as it reports it; `None` when it gave none.
     pub version: Option<String>,
-    /// How that version stands with this termorch.
+    /// How that version stands with this orcharness.
     pub compatibility: Compatibility,
 }
 
-/// termorch's copy of the engine's validated version.
+/// orcharness's copy of the engine's validated version.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedView {
-    /// termorch installs this engine here (Codex, OpenCode); never Claude Code.
+    /// orcharness installs this engine here (Codex, OpenCode); never Claude Code.
     pub available: bool,
     /// The copy is on disk.
     pub installed: bool,
@@ -105,18 +105,18 @@ pub struct ManifestView {
     pub origin: Origin,
 }
 
-/// What termorch runs of the engine once the update is over.
+/// What orcharness runs of the engine once the update is over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum Afterwards {
     /// The updated program: a supported version, or an engine that runs any (Claude Code).
     Taken,
-    /// termorch stops taking the machine's program and runs its own copy.
-    TermorchCopy,
-    /// termorch has no program of this engine on this machine any more.
+    /// orcharness stops taking the machine's program and runs its own copy.
+    OrcharnessCopy,
+    /// orcharness has no program of this engine on this machine any more.
     Nothing,
-    /// termorch did not take the machine's program and still does not: nothing changes.
+    /// orcharness did not take the machine's program and still does not: nothing changes.
     Unchanged,
 }
 
@@ -130,11 +130,11 @@ pub struct Target {
     pub version: Option<String>,
     /// The installer is asked for [`Self::version`], the recommended one, not for the latest.
     pub pinned: bool,
-    /// What termorch runs of the engine afterwards.
+    /// What orcharness runs of the engine afterwards.
     pub afterwards: Afterwards,
     /// Said before the click, in French; `None` when there is nothing to say.
     pub note: Option<String>,
-    /// Not a plain action: termorch will not take the program afterwards. The window asks
+    /// Not a plain action: orcharness will not take the program afterwards. The window asks
     /// again, and `harness_engine_update` refuses it without `confirmed`.
     pub confirm: bool,
 }

@@ -1,7 +1,7 @@
 //! Several ChatGPT subscriptions, one `CODEX_HOME` each, as Claude has one
 //! `CLAUDE_CONFIG_DIR` per account. Codex keeps one login per home (the keychain
 //! item is named after it; `auth.json` inside on Windows), signed in and renewed by
-//! Codex itself in that home: termorch only names the folders, never holds a token.
+//! Codex itself in that home: orcharness only names the folders, never holds a token.
 //!
 //! The account `default` is `codex-home`, as before, and keeps its fallback on the
 //! CLI's login when it has none of its own. The others live in `codex-accounts/<id>/`
@@ -9,7 +9,7 @@
 //! CLI's login: a chosen account that is signed out fails, nothing replaces it. The
 //! account `cli` is the login of the machine's Codex CLI (`~/.codex`), borrowed as
 //! `with_cli_login` does: only its access token reaches the engine, which runs in
-//! `codex-cli`, a home without a login of its own; termorch never signs it in or out.
+//! `codex-cli`, a home without a login of its own; orcharness never signs it in or out.
 use crate::auth;
 use crate::client::ClientError;
 use crate::CodexConfig;
@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The account every Codex task had before there were several: `codex-home`.
-pub const DEFAULT_ACCOUNT: &str = termorch_kernel_core::engine::DEFAULT_ACCOUNT;
+pub const DEFAULT_ACCOUNT: &str = orcharness_kernel_core::engine::DEFAULT_ACCOUNT;
 /// The login of the machine's own Codex CLI.
 pub const CLI_ACCOUNT: &str = "cli";
 /// Folder of the other accounts, in the data directory.
@@ -45,7 +45,7 @@ pub enum AccountError {
     Unknown(String),
     #[error("the main ChatGPT account cannot be removed: it can only sign out")]
     DefaultIsPermanent,
-    #[error("the CLI account belongs to Codex: termorch does not rename, sign in, sign out or remove it (`codex logout` in a terminal)")]
+    #[error("the CLI account belongs to Codex: orcharness does not rename, sign in, sign out or remove it (`codex logout` in a terminal)")]
     Borrowed,
     #[error("the Codex CLI login is not found (`codex login` in a terminal, with file storage): pick another account in the model picker")]
     CliSignedOut,
@@ -121,7 +121,7 @@ struct Meta {
     created_at_ms: i64,
 }
 
-/// One account as termorch knows it, without anything of its login.
+/// One account as orcharness knows it, without anything of its login.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
@@ -131,7 +131,7 @@ pub struct Account {
     pub created_at_ms: Option<i64>,
     /// `account.json` unreadable: the account still works, under its id.
     pub error: Option<String>,
-    /// The CLI's login: termorch uses it and cannot rename, sign out or remove it.
+    /// The CLI's login: orcharness uses it and cannot rename, sign out or remove it.
     pub borrowed: bool,
 }
 
@@ -172,7 +172,7 @@ fn entry(id: &str, dir: &Path) -> Account {
 }
 
 /// The default account first, then the others by creation. A folder whose name is
-/// not an id is not an account of termorch's: it is left alone.
+/// not an id is not an account of orcharness's: it is left alone.
 pub fn list(data_dir: &Path) -> Result<Vec<Account>, AccountError> {
     let mut accounts = vec![entry(
         DEFAULT_ACCOUNT,
@@ -278,7 +278,7 @@ pub fn create(data_dir: &Path, name: &str) -> Result<Account, AccountError> {
     let name = label(name)?;
     let root = data_dir.join(ACCOUNTS_DIR);
     std::fs::create_dir_all(&root)?;
-    termorch_kernel_platform::restrict_dir(&root)?;
+    orcharness_kernel_platform::restrict_dir(&root)?;
     for attempt in 0..CREATE_ATTEMPTS {
         let id = format!("{}-{}", slug(&name), suffix(attempt));
         check_id(&id)?;
@@ -288,7 +288,7 @@ pub fn create(data_dir: &Path, name: &str) -> Result<Account, AccountError> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
         }
-        termorch_kernel_platform::restrict_dir(&dir)?;
+        orcharness_kernel_platform::restrict_dir(&dir)?;
         let meta = Meta {
             label: name,
             created_at_ms: now_ms(),
@@ -313,7 +313,7 @@ pub fn rename(data_dir: &Path, id: &str, name: &str) -> Result<Account, AccountE
     require(data_dir, id)?;
     let dir = account_dir(data_dir, id);
     std::fs::create_dir_all(&dir)?;
-    termorch_kernel_platform::restrict_dir(&dir)?;
+    orcharness_kernel_platform::restrict_dir(&dir)?;
     let created_at_ms = read_meta(&dir)
         .ok()
         .flatten()
@@ -328,7 +328,7 @@ pub fn rename(data_dir: &Path, id: &str, name: &str) -> Result<Account, AccountE
     Ok(entry(id, &dir))
 }
 
-/// Refuses what termorch may not sign in or out: the CLI's login belongs to Codex.
+/// Refuses what orcharness may not sign in or out: the CLI's login belongs to Codex.
 pub fn require_own(data_dir: &Path, id: &str) -> Result<(), AccountError> {
     if id == CLI_ACCOUNT {
         return Err(AccountError::Borrowed);
@@ -419,7 +419,7 @@ mod tests {
     }
 
     /// Only the default account (as before) and the CLI's borrow the CLI's login: a
-    /// chosen account of termorch signed out is never replaced by it.
+    /// chosen account of orcharness signed out is never replaced by it.
     #[test]
     fn only_the_default_and_cli_accounts_fall_back_on_the_cli_login() {
         let data = Path::new("/data");

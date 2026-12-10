@@ -1,4 +1,4 @@
-//! Tool attestation: what the model of a termorch thread may call, checked
+//! Tool attestation: what the model of a orcharness thread may call, checked
 //! against the tool list Codex really sends it. With `experimentalRawEvents`,
 //! app-server forwards that list once per thread as an `additional_tools`
 //! raw response item, before the model can call anything. A tool outside the
@@ -7,7 +7,7 @@
 use serde::Serialize;
 use serde_json::Value;
 
-/// Top-level tools of a termorch thread, as `namespace.name`.
+/// Top-level tools of a orcharness thread, as `namespace.name`.
 pub const ALLOWED_TOOLS: &[&str] = &[
     // Code Mode: JavaScript run by codex-code-mode-host, without fetch, require,
     // process or fs (measured by the `codemode` use case). It reaches the tools
@@ -33,7 +33,7 @@ pub const ALLOWED_CODE_MODE_TOOLS: &[&str] = &[
     "result",
     // Fails with "No usable execution environment": threads get `environments: []`.
     "apply_patch",
-    // No MCP server is configured in termorch's CODEX_HOME.
+    // No MCP server is configured in orcharness's CODEX_HOME.
     "list_mcp_resource_templates",
     "list_mcp_resources",
     "read_mcp_resource",
@@ -221,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn a_termorch_kernel_thread_reaching_only_run_code_passes() {
+    fn a_orcharness_kernel_thread_reaching_only_run_code_passes() {
         let set =
             ToolSet::from_item(&item(json!([functions(&["apply_patch", "run_code"])]))).unwrap();
         assert_eq!(set.tools, ["functions.exec", "functions.wait"]);

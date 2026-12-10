@@ -7,10 +7,10 @@ use super::{resolve, short};
 use crate::harness::rebase::Bases;
 use crate::harness::resume::unfinished_turn;
 use crate::harness::{Harness, HarnessError, Reopened, Task};
+use orcharness_kernel_git::FileChange;
+use orcharness_kernel_store::{journal::Event, turn_edits::TurnEdits};
 use serde::Serialize;
 use serde_json::json;
-use termorch_kernel_git::FileChange;
-use termorch_kernel_store::{journal::Event, turn_edits::TurnEdits};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,10 +85,10 @@ impl Harness {
         self.stop_rlm_jobs(task)?;
         let label = known.label();
         let backup = task.worktree.checkpoint(
-            &format!("termorch {} · before going back to the {label}", task.id),
+            &format!("orcharness {} · before going back to the {label}", task.id),
             &task.scratch,
         )?;
-        let message = format!("termorch {} · back to the {label}", task.id);
+        let message = format!("orcharness {} · back to the {label}", task.id);
         // A checkpoint made before or after a rebase counts from the base it was made on.
         let before = task.worktree.base.clone();
         let base = Bases::read(&events)

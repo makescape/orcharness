@@ -39,7 +39,7 @@ pub(super) fn coordinator_file_lock(
     if std::fs::symlink_metadata(&directory).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err("plan lock folder replaced by a link".into());
     }
-    termorch_kernel_platform::private_dir(&directory).map_err(|error| error.to_string())?;
+    orcharness_kernel_platform::private_dir(&directory).map_err(|error| error.to_string())?;
     let path = directory.join(format!("{:x}.lock", Sha256::digest(id.as_bytes())));
     if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err("plan lock replaced by a link".into());
@@ -56,7 +56,7 @@ pub(super) fn coordinator_file_lock(
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
     }
-    let file = termorch_kernel_platform::private_file(&mut options)
+    let file = orcharness_kernel_platform::private_file(&mut options)
         .open(path)
         .map_err(|error| error.to_string())?;
     #[cfg(windows)]
@@ -491,7 +491,7 @@ fn plan_stopped(task: &Task) -> bool {
     task.turn_control.interrupted() || task.turn_control.stopped().is_some()
 }
 
-fn plan_paused(events: &[termorch_kernel_store::journal::Event]) -> bool {
+fn plan_paused(events: &[orcharness_kernel_store::journal::Event]) -> bool {
     events
         .iter()
         .rev()

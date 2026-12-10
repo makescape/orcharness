@@ -1,12 +1,12 @@
 //! An ACP agent whose entry says how to set it up (OpenCode): its program, and the
 //! connections of its providers, as its own `auth list` gives them. It has no account of
-//! termorch's: it is connected once one of its providers is. No quota windows: an agent
+//! orcharness's: it is connected once one of its providers is. No quota windows: an agent
 //! says nothing of a subscription.
 use super::{AccountView, ConfiguredView, RuntimeView};
 use crate::programs::Choice;
+use orcharness_kernel_engine_acp::setup::VersionError;
+use orcharness_kernel_engine_acp::{AcpAgent, AcpConfig};
 use std::path::Path;
-use termorch_kernel_engine_acp::setup::VersionError;
-use termorch_kernel_engine_acp::{AcpAgent, AcpConfig};
 
 /// `program`: the agent's program on this machine (`programs`), looked for again when
 /// none was found; `None` for an agent whose entry finds its own (tests).
@@ -22,7 +22,7 @@ pub fn agent(agent: &'static AcpAgent, data_dir: &Path, program: Option<&Choice>
             let runtime = RuntimeView::chosen(program);
             match crate::engines::acp_config(agent, data_dir, Some(program)) {
                 Ok(config) => (config, runtime),
-                // None that termorch runs: the card offers to install the validated one.
+                // None that orcharness runs: the card offers to install the validated one.
                 Err(_) => return base(runtime, None),
             }
         }
@@ -75,7 +75,7 @@ pub fn agent(agent: &'static AcpAgent, data_dir: &Path, program: Option<&Choice>
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use termorch_kernel_engine_acp::setup::{AgentAuth, AgentSetup, ConfiguredProviders};
+    use orcharness_kernel_engine_acp::setup::{AgentAuth, AgentSetup, ConfiguredProviders};
 
     /// An agent whose program is a script printing its version and its connections.
     fn agent_printing(list: &'static str) -> &'static AcpAgent {
@@ -88,12 +88,12 @@ mod tests {
     ) -> &'static AcpAgent {
         let setup: &'static AgentSetup = Box::leak(Box::new(AgentSetup {
             command: "essai",
-            program_env: "TERMORCH_KERNEL_ESSAI",
+            program_env: "ORCHARNESS_KERNEL_ESSAI",
             release: || None,
             version_args: &["-c", "echo essai v1.0.0"],
             auth: AgentAuth {
                 list: Box::leak(Box::new(["-c", list])),
-                parse: termorch_kernel_engine_acp::opencode::parse_providers,
+                parse: orcharness_kernel_engine_acp::opencode::parse_providers,
                 login: &[],
                 logout: |_, _| Vec::new(),
                 configured,
@@ -107,7 +107,7 @@ mod tests {
             args: &[],
             agent_name: "essai",
             version: "1.0.0",
-            env: termorch_kernel_engine_acp::no_env,
+            env: orcharness_kernel_engine_acp::no_env,
             loopback: false,
             setup: Some(setup),
         }))
@@ -139,7 +139,7 @@ mod tests {
                 "-c",
                 "echo ollama/qwen3; echo anthropic/x; echo opencode/free",
             ],
-            parse: termorch_kernel_engine_acp::opencode::configured_providers,
+            parse: orcharness_kernel_engine_acp::opencode::configured_providers,
             file: "config.json",
         };
         let listed = r#"echo '[{"id":"anthropic","name":"Anthropic","connections":[{"type":"credential","id":"cred_1","label":"Anthropic","method":"key"}]}]'"#;
@@ -151,14 +151,14 @@ mod tests {
         assert!(view.connected && view.error.is_none());
         let local_only = ConfiguredProviders {
             list: &["-c", "echo ollama/qwen3"],
-            parse: termorch_kernel_engine_acp::opencode::configured_providers,
+            parse: orcharness_kernel_engine_acp::opencode::configured_providers,
             file: "config.json",
         };
         let view = super::agent(agent_with("echo '[]'", Some(local_only)), dir.path(), None);
         assert!(view.connected, "a local model is enough");
         let broken = ConfiguredProviders {
             list: &["-c", "echo panne >&2; exit 2"],
-            parse: termorch_kernel_engine_acp::opencode::configured_providers,
+            parse: orcharness_kernel_engine_acp::opencode::configured_providers,
             file: "config.json",
         };
         let view = super::agent(agent_with("echo '[]'", Some(broken)), dir.path(), None);

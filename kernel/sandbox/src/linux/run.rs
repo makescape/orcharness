@@ -63,7 +63,7 @@ pub fn launch(args: impl IntoIterator<Item = OsString>) -> i32 {
         Err(error) => Err(error),
     };
     outcome.unwrap_or_else(|reason| {
-        eprintln!("termorch-kernel-sandbox-launch: {reason}");
+        eprintln!("orcharness-kernel-sandbox-launch: {reason}");
         SETUP_FAILED
     })
 }
@@ -177,7 +177,7 @@ fn run(plan: &Plan) -> Result<i32, String> {
     // The program itself, wherever it is installed: the file a link leads to
     // (a link cannot be bound), the link coming back with its own folder.
     shown.push(
-        termorch_kernel_platform::canonicalize(&plan.program).unwrap_or(plan.program.clone()),
+        orcharness_kernel_platform::canonicalize(&plan.program).unwrap_or(plan.program.clone()),
     );
     ns::hide(&plan.denied, &shown)?;
     for path in &plan.protected {
@@ -249,14 +249,14 @@ fn init(
     // launch before the program, never lost on a PID 1 without a handler.
     forward_signals(0);
     if let Err(reason) = ns::mount_proc() {
-        eprintln!("termorch-kernel-sandbox-launch: {reason}");
+        eprintln!("orcharness-kernel-sandbox-launch: {reason}");
         std::process::exit(SETUP_FAILED);
     }
     let proxy = egress.map(|(hosts, forwarded)| {
         let started = egress::start_forwarders(hosts, forwarded, &plan.loopback_ports);
         stopped_before_the_program(&status);
         started.unwrap_or_else(|reason| {
-            eprintln!("termorch-kernel-sandbox-launch: {reason}");
+            eprintln!("orcharness-kernel-sandbox-launch: {reason}");
             std::process::exit(SETUP_FAILED)
         })
     });
@@ -345,7 +345,7 @@ fn start(plan: &Plan, filter: &BpfProgram, proxy: Option<u16>) -> i32 {
     // SAFETY: plain syscall.
     unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
     if let Err(reason) = confine(plan, filter) {
-        eprintln!("termorch-kernel-sandbox-launch: {reason}");
+        eprintln!("orcharness-kernel-sandbox-launch: {reason}");
         return SETUP_FAILED;
     }
     let mut command = std::process::Command::new(&plan.program);
@@ -360,7 +360,7 @@ fn start(plan: &Plan, filter: &BpfProgram, proxy: Option<u16>) -> i32 {
     restore_sigchld();
     let error = command.exec();
     eprintln!(
-        "termorch-kernel-sandbox-launch: {}: {error}",
+        "orcharness-kernel-sandbox-launch: {}: {error}",
         plan.program.display()
     );
     match error.kind() {
@@ -371,7 +371,7 @@ fn start(plan: &Plan, filter: &BpfProgram, proxy: Option<u16>) -> i32 {
 
 /// Landlock then seccomp, on the calling process and what it executes.
 fn confine(plan: &Plan, filter: &BpfProgram) -> Result<(), String> {
-    // Root of the namespace (termorch-kernel run as root) gets no capability back from
+    // Root of the namespace (orcharness-kernel run as root) gets no capability back from
     // the exec: any other uid has none after it already.
     let bits = libc::SECBIT_NOROOT | libc::SECBIT_NOROOT_LOCKED;
     // SAFETY: plain syscall.

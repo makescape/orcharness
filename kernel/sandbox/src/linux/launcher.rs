@@ -15,9 +15,9 @@ use std::sync::OnceLock;
 
 /// First argument of an executable used as its own launcher (the same flag as
 /// the Windows launcher's).
-pub const LAUNCH_FLAG: &str = "--termorch-kernel-sandbox-launch";
-const LAUNCHER_FILE: &str = "termorch-kernel-sandbox-launch";
-const LAUNCHER_ENV: &str = "TERMORCH_KERNEL_SANDBOX_LAUNCHER";
+pub const LAUNCH_FLAG: &str = "--orcharness-kernel-sandbox-launch";
+const LAUNCHER_FILE: &str = "orcharness-kernel-sandbox-launch";
+const LAUNCHER_ENV: &str = "ORCHARNESS_KERNEL_SANDBOX_LAUNCHER";
 
 static SELF_LAUNCHER: OnceLock<PathBuf> = OnceLock::new();
 
@@ -28,7 +28,7 @@ pub(crate) fn use_self_as_launcher() {
     }
 }
 
-/// Executable and leading argument of the launcher: `TERMORCH_KERNEL_SANDBOX_LAUNCHER`,
+/// Executable and leading argument of the launcher: `ORCHARNESS_KERNEL_SANDBOX_LAUNCHER`,
 /// the executable itself when it can launch (the app, the CLI), then the file
 /// beside it, or one level up for a test binary in `target/debug/deps`.
 fn launcher() -> Option<(PathBuf, Option<&'static str>)> {
@@ -158,7 +158,7 @@ fn probe(mut launcher: Command, request: &str) -> Result<(), String> {
     let detail = String::from_utf8_lossy(&output.stderr);
     let detail = detail.trim();
     let detail = detail
-        .strip_prefix("termorch-kernel-sandbox-launch: ")
+        .strip_prefix("orcharness-kernel-sandbox-launch: ")
         .unwrap_or(detail);
     Err(format!("Linux: {detail}"))
 }
@@ -187,7 +187,7 @@ pub(crate) fn command<A: AsRef<OsStr>>(
     let mut plan = resolve(program, args, profile)?;
     plan.via_bwrap = mode() == Ok(Mode::Bwrap);
     let mut command = launcher_command().ok_or(SandboxError::Unsupported(
-        "launcher termorch-kernel-sandbox-launch not found",
+        "launcher orcharness-kernel-sandbox-launch not found",
     ))?;
     command.args(plan.to_args());
     Ok(command)
@@ -210,7 +210,7 @@ fn unreadable(path: &Path, error: &std::io::Error) -> SandboxError {
 /// can be, with the rest of the path as written.
 fn resolved_as_far_as_possible(path: &Path) -> PathBuf {
     for folder in path.ancestors().skip(1) {
-        if let Ok(resolved) = termorch_kernel_platform::canonicalize(folder) {
+        if let Ok(resolved) = orcharness_kernel_platform::canonicalize(folder) {
             return resolved.join(path.strip_prefix(folder).unwrap_or(path));
         }
     }
@@ -223,7 +223,7 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
     profile: &SandboxProfile,
 ) -> Result<Plan, SandboxError> {
     let resolve = |path: &PathBuf| {
-        termorch_kernel_platform::canonicalize(path)
+        orcharness_kernel_platform::canonicalize(path)
             .map_err(|_| SandboxError::Missing(path.clone()))
     };
     let all = |paths: &[PathBuf]| paths.iter().map(resolve).collect::<Result<Vec<_>, _>>();
@@ -259,7 +259,7 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
     // cannot cross) refuses the launch when it is within: dropped, its folder would be
     // granted whole. Outside every writable root it is read-only already.
     let existing = |path: &PathBuf, within: &dyn Fn(&PathBuf) -> bool| {
-        match termorch_kernel_platform::canonicalize(path) {
+        match orcharness_kernel_platform::canonicalize(path) {
             Ok(path) => Ok(Some(path).filter(within)),
             Err(e) if gone(&e) => Ok(None),
             Err(e) if within(&resolved_as_far_as_possible(path)) => Err(unreadable(path, &e)),
@@ -370,7 +370,7 @@ mod tests {
         let mut failing = Command::new("/bin/sh");
         failing.args([
             "-c",
-            "echo 'termorch-kernel-sandbox-launch: no loopback' >&2; exit 125",
+            "echo 'orcharness-kernel-sandbox-launch: no loopback' >&2; exit 125",
             "sh",
         ]);
         assert_eq!(
@@ -397,7 +397,7 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let root = termorch_kernel_platform::canonicalize(dir.path()).unwrap();
+        let root = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
         let (wt, outside) = (root.join("wt"), root.join("outside"));
         for folder in [&wt, &outside] {
             std::fs::create_dir_all(folder.join("config")).unwrap();
@@ -483,7 +483,7 @@ mod tests {
             loopback_ports: Vec::new(),
         };
         let plan = resolve(Path::new("/bin/true"), &["x"], &profile).unwrap();
-        let real = termorch_kernel_platform::canonicalize(&worktree).unwrap();
+        let real = orcharness_kernel_platform::canonicalize(&worktree).unwrap();
         assert_eq!(plan.writable, vec![real.clone()]);
         assert_eq!(
             plan.protected,
@@ -493,7 +493,7 @@ mod tests {
         // Absent, still denied where it will be.
         assert_eq!(
             plan.denied,
-            vec![termorch_kernel_platform::canonicalize(dir.path())
+            vec![orcharness_kernel_platform::canonicalize(dir.path())
                 .unwrap()
                 .join("absent")]
         );

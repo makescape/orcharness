@@ -81,19 +81,19 @@ pub fn missing(folder: &Path) -> String {
 
 /// A worktree needs a repository with a commit.
 fn has_commit(dir: &Path) -> Result<bool, String> {
-    termorch_kernel_git::has_commit(dir).map_err(|e| format!("{}: {e}", dir.display()))
+    orcharness_kernel_git::has_commit(dir).map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 /// The branch checked out in `dir`, if any.
 pub fn current_branch(dir: &Path) -> Result<Option<String>, String> {
-    termorch_kernel_git::current_branch(dir).map_err(|e| e.to_string())
+    orcharness_kernel_git::current_branch(dir).map_err(|e| e.to_string())
 }
 
 /// The folder of a session started without a project. Not a repository.
 pub fn session_folder(data_dir: &Path, task_id: &str) -> Result<PathBuf, String> {
     let path = data_dir.join(SESSIONS).join(task_id);
     fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    termorch_kernel_platform::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))
+    orcharness_kernel_platform::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Removes the folder of a deleted session started without a project.
@@ -137,7 +137,7 @@ pub fn placement_and_reason(
     }
     // Resolved once: what is checked here is what git is then asked about.
     let asked =
-        termorch_kernel_platform::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+        orcharness_kernel_platform::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
     // A task could write there, `.git` included: git is not asked what that folder
     // is. Sessions without a project and folders worked in place stay folders.
     match written_by_a_task(data_dir, &asked) {
@@ -150,7 +150,7 @@ pub fn placement_and_reason(
         Some(Written::Folder) => return Ok((Placement::Folder, Some(FolderReason::InPlace))),
         None => {}
     }
-    if !termorch_kernel_git::is_repository(&asked)
+    if !orcharness_kernel_git::is_repository(&asked)
         .map_err(|e| format!("{}: {e}", asked.display()))?
     {
         return Ok((Placement::Folder, Some(FolderReason::NoRepository)));
@@ -164,7 +164,7 @@ pub fn placement_and_reason(
 
 /// Refuses a folder too big to snapshot, before anything of it is copied. Only
 /// what a snapshot takes counts: the `.gitignore` files of the folder and the
-/// user's global ones, as `git add -A` reads them from termorch's private history.
+/// user's global ones, as `git add -A` reads them from orcharness's private history.
 /// Not `git ls-files`: it lists a whole home folder before its first line,
 /// and this walk stops at the limit.
 pub fn check_size(folder: &Path) -> Result<(), String> {
@@ -182,7 +182,7 @@ pub fn check_size(folder: &Path) -> Result<(), String> {
         .require_git(false)
         .filter_entry(|entry| entry.file_name() != OsStr::new(".git"))
         .build();
-    // What termorch cannot list, git will not snapshot either.
+    // What orcharness cannot list, git will not snapshot either.
     for entry in walk.flatten() {
         // Links are not followed: a link counts as one small file.
         if entry.file_type().is_none_or(|kind| kind.is_dir()) {

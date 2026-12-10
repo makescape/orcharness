@@ -29,7 +29,9 @@ fn refresh_with(
         if state.needs_save {
             match save(data_dir, source, &state.cached) {
                 Ok(()) => state.needs_save = false,
-                Err(error) => eprintln!("[termorch] catalog {} not saved: {error}", source.file()),
+                Err(error) => {
+                    eprintln!("[orcharness] catalog {} not saved: {error}", source.file())
+                }
             }
         }
         let at = state.cached.checked_at_ms;
@@ -44,7 +46,7 @@ fn refresh_with(
     // Persist the claim before requesting: relaunching offline cannot retry endlessly.
     if let Err(error) = save(data_dir, source, &cached) {
         eprintln!(
-            "[termorch] check date of {} not saved: {error}",
+            "[orcharness] check date of {} not saved: {error}",
             source.file()
         );
     }
@@ -63,13 +65,13 @@ fn refresh_with(
         }
         Ok(Fetched::Unchanged) => cached.error = None,
         Err(error) => {
-            eprintln!("[termorch] catalog {} kept: {error}", source.file());
+            eprintln!("[orcharness] catalog {} kept: {error}", source.file());
             cached.error = Some(error);
         }
     }
     let saved = save(data_dir, source, &cached);
     if let Err(error) = &saved {
-        eprintln!("[termorch] catalog {} not saved: {error}", source.file());
+        eprintln!("[orcharness] catalog {} not saved: {error}", source.file());
     }
     with_state(data_dir, source, |state| {
         state.document = Arc::new(cached.document.clone());
@@ -84,7 +86,7 @@ fn fetch(source: Source, etag: Option<&str>) -> Result<Fetched, String> {
         .https_only(true)
         .connect_timeout(TIMEOUT)
         .timeout(TIMEOUT)
-        .user_agent("termorch-desktop")
+        .user_agent("orcharness-desktop")
         .build()
         .map_err(|e| e.to_string())?;
     let mut request = client.get(source.url());

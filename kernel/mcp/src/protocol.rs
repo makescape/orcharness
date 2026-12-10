@@ -1,4 +1,4 @@
-//! The revisions of the MCP protocol termorch speaks, as OpenCode negotiates them
+//! The revisions of the MCP protocol orcharness speaks, as OpenCode negotiates them
 //! (`packages/core/src/mcp/client.ts`, `protocol` of `packages/schema/src/mcp.ts`).
 //!
 //! - **legacy**: the `initialize` handshake and its `notifications/initialized`, for the
@@ -15,9 +15,9 @@
 use serde_json::{json, Map, Value};
 use std::time::Duration;
 
-/// The newest revision of the `initialize` era, the one termorch asks for.
+/// The newest revision of the `initialize` era, the one orcharness asks for.
 pub const LEGACY_VERSION: &str = "2025-11-25";
-/// The `initialize` revisions termorch accepts from a server, newest first.
+/// The `initialize` revisions orcharness accepts from a server, newest first.
 pub const LEGACY_VERSIONS: [&str; 5] = [
     "2025-11-25",
     "2025-06-18",
@@ -37,9 +37,9 @@ const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
 /// The first legacy revision whose HTTP requests carry `MCP-Protocol-Version`.
 const VERSION_HEADER_SINCE: &str = "2025-06-18";
 
-/// What termorch says of itself.
+/// What orcharness says of itself.
 pub(crate) fn client_info() -> Value {
-    json!({ "name": "termorch", "version": env!("CARGO_PKG_VERSION") })
+    json!({ "name": "orcharness", "version": env!("CARGO_PKG_VERSION") })
 }
 
 /// The revision a connection speaks, once negotiated.

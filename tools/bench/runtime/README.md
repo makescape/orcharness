@@ -17,13 +17,13 @@ files placed outside the fixture repo. The model and reviewer do not receive the
 
 Version 3 (12/11/2026) changes three things, before any run of it:
 
-- **Review trigger explicit.** termorch's default trigger is now `on_failure` (`ReviewConfig::default`,
+- **Review trigger explicit.** orcharness's default trigger is now `on_failure` (`ReviewConfig::default`,
   `kernel/core/src/harness/runtime/review.rs`): a run whose declared checks pass is not reviewed. The `verify`
   configurations therefore pre-register `"review": "always"`, passed as `--review-config <file>` (a path: inline
   JSON is read as a missing file, measured without a model on 12/11/2026); the runner writes
   `review-always.json` in the campaign directory. On 09/11 every candidate was reviewed (`claude-D`: 3 reviews on
   `bug`, 12 on `context-lifecycle`, in `results/2026-11-09.md`).
-- **A review configuration without its reviewer session is invalid, never a score.** The `termorch-kernel-bench/1` record
+- **A review configuration without its reviewer session is invalid, never a score.** The `orcharness-kernel-bench/1` record
   now carries, per run, `runtime.verifications` (`verification.started`), `runtime.reviewSessions`
   (`runtime.auxiliary_started` with role `review`) and `runtime.reviewTrigger` (last `verification.configured`).
   `runProblem` (`tools/bench/scripts/runtime-rules.ts`, tested) makes a run of a review configuration invalid when the
@@ -36,7 +36,7 @@ Version 3 (12/11/2026) changes three things, before any run of it:
   `worker.spawned`, so "offered but never used" is visible, and the workers' spending is added to the run's. Never
   run with a model: no reference figure.
 - Engine programs are no longer pinned (`versions.claude`, `versions.codex` removed): the runner records what
-  `termorch-kernel programs --json` says termorch runs, exports those paths to every run, and stops if one changes.
+  `orcharness-kernel programs --json` says orcharness runs, exports those paths to every run, and stops if one changes.
 
 `bug` keeps the initial tests intact. `context-lifecycle` imposes a conversation-only constraint,
 restarts the engine before turn 2, compacts before turn 4, and has a receipt that must not be rewritten.
@@ -46,14 +46,14 @@ the bench factory, not proof of the SSH/desktop supervisor or of an interruption
 
 ```sh
 bun --cwd kernel/claude-sdk run build
-cargo build --bin termorch
+cargo build --bin orcharness
 bun tools/bench/scripts/runtime.ts --provider claude                                        # preflight, no inference
-bun tools/bench/scripts/runtime.ts --provider claude --run --data /tmp/termorch-runtime-claude  # the Claude campaign, 30 runs
-bun tools/bench/scripts/runtime-report.ts /tmp/termorch-runtime-claude/campaign.json
+bun tools/bench/scripts/runtime.ts --provider claude --run --data /tmp/orcharness-runtime-claude  # the Claude campaign, 30 runs
+bun tools/bench/scripts/runtime-report.ts /tmp/orcharness-runtime-claude/campaign.json
 ```
 
 Without `--provider` every configuration is played, Codex included, as before. The first invocation displays the
-configurations, the estimate per configuration, the programs termorch would run and the first command, without
+configurations, the estimate per configuration, the programs orcharness would run and the first command, without
 inference; `--run` refuses an existing campaign directory.
 
 Estimate of the Claude campaign, printed by the preflight from the runs of `results/2026-11-09.json` (low effort,
@@ -83,8 +83,8 @@ The initial source is HEAD `040a4ed128db9bbf294ec77dae42e92c83aef1c6`; the priva
 created before the changes. A is the historical path instrumented in the same binary as the other arms. This is
 not a comparison of two independent releases; this choice isolates the options and keeps the metrics identical.
 
-The runner records the programs termorch would run (`termorch-kernel programs --json`), fixes their paths for the
-campaign (`TERMORCH_KERNEL_CLAUDE`, `TERMORCH_KERNEL_CODEX`), checks them again before every run, and records hashes of the
+The runner records the programs orcharness would run (`orcharness-kernel programs --json`), fixes their paths for the
+campaign (`ORCHARNESS_KERNEL_CLAUDE`, `ORCHARNESS_KERNEL_CODEX`), checks them again before every run, and records hashes of the
 sources, bridge, harness and fixtures. Turn errors make the campaign invalid, even if the `bench` executable
 could produce a table. Preliminary trial logs are separate from the 42 comparative runs.
 

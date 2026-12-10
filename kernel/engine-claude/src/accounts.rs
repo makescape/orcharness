@@ -1,6 +1,6 @@
 //! Several Claude subscriptions, one `CLAUDE_CONFIG_DIR` each: Claude Code keeps
 //! one login per directory (the macOS keychain item is named after a hash of it,
-//! elsewhere `.credentials.json` lies inside). termorch only names the directories,
+//! elsewhere `.credentials.json` lies inside). orcharness only names the directories,
 //! never holds a token: <https://code.claude.com/docs/en/authentication#log-in-with-multiple-accounts>.
 //!
 //! The account `default` is `claude-home`, as before; the others live in
@@ -8,22 +8,22 @@
 //! time, never a secret. The account `cli` is the login of the machine's own Claude
 //! Code (`~/.claude`, the keychain item without a suffix), as T3 Code uses it: on macOS
 //! Claude Code runs on it without `CLAUDE_CONFIG_DIR`; on Linux and Windows under the
-//! engine sandbox it runs in termorch's `claude-cli` with the CLI's current access
-//! token only ([`CLI_TOKEN_ONLY`]), as Codex's `with_cli_login`. termorch never
+//! engine sandbox it runs in orcharness's `claude-cli` with the CLI's current access
+//! token only ([`CLI_TOKEN_ONLY`]), as Codex's `with_cli_login`. orcharness never
 //! reads its refresh token, never renews it itself, and does not sign it out. The default
 //! account falls back on that login while it has none of its own ([`ClaudeConfig::on_cli_login`]).
-//! The CLI and `termorch-kernel-host` both go through here.
+//! The CLI and `orcharness-kernel-host` both go through here.
 use crate::auth::{self, AuthError};
 use crate::ClaudeConfig;
+use orcharness_kernel_core::engine_env::SecretValue;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use termorch_kernel_core::engine_env::SecretValue;
 
 /// The account every task had before there were several: `claude-home`.
-pub const DEFAULT_ACCOUNT: &str = termorch_kernel_core::engine::DEFAULT_ACCOUNT;
+pub const DEFAULT_ACCOUNT: &str = orcharness_kernel_core::engine::DEFAULT_ACCOUNT;
 /// The login of the machine's own Claude Code, borrowed like Codex's `with_cli_login`.
 pub const CLI_ACCOUNT: &str = "cli";
 /// Folder of the other accounts, in the data directory.
@@ -50,7 +50,7 @@ pub enum AccountError {
     Unknown(AccountId),
     #[error("the main Claude account cannot be removed: it can only sign out")]
     DefaultIsPermanent,
-    #[error("the CLI account belongs to Claude Code: termorch does not rename, sign out or remove it (`claude auth logout` in a terminal)")]
+    #[error("the CLI account belongs to Claude Code: orcharness does not rename, sign out or remove it (`claude auth logout` in a terminal)")]
     Borrowed,
     #[error("Claude account \"{id}\": cannot sign out ({source}); the account is not removed")]
     Logout { id: AccountId, source: AuthError },
@@ -93,12 +93,12 @@ impl AccountId {
         Self(CLI_ACCOUNT.to_owned())
     }
 
-    /// The machine's own login: termorch borrows it and never writes it.
+    /// The machine's own login: orcharness borrows it and never writes it.
     pub fn is_cli(&self) -> bool {
         self.0 == CLI_ACCOUNT
     }
 
-    /// One of the folders of `claude-accounts`, which termorch made and may remove.
+    /// One of the folders of `claude-accounts`, which orcharness made and may remove.
     fn is_owned_folder(&self) -> bool {
         !self.is_default() && !self.is_cli()
     }
@@ -128,7 +128,7 @@ pub fn account_dir(data_dir: &Path, id: &AccountId) -> PathBuf {
 }
 
 fn cli_home() -> PathBuf {
-    termorch_kernel_platform::home_dir().unwrap_or_default()
+    orcharness_kernel_platform::home_dir().unwrap_or_default()
 }
 
 /// What Claude Code writes outside `~/.claude` without `CLAUDE_CONFIG_DIR`, that a
@@ -147,7 +147,7 @@ pub fn cli_credentials_file() -> PathBuf {
 
 /// Nothing under the Windows profile is within an AppContainer's reach, and Landlock
 /// grants a folder, not the family of names `~/.claude.json` is saved under (AGENTS.md).
-/// There a sandboxed Claude Code on the CLI's login runs in termorch's own folder
+/// There a sandboxed Claude Code on the CLI's login runs in orcharness's own folder
 /// (`claude-cli`) and gets the CLI's current access token alone, in
 /// `CLAUDE_CODE_OAUTH_TOKEN`: never the refresh token, never the credentials file. macOS
 /// keeps the keychain and the Seatbelt grant of [`cli_config_file`]'s siblings.
@@ -347,7 +347,7 @@ struct Meta {
     created_at_ms: i64,
 }
 
-/// One account as termorch knows it, without anything of its login.
+/// One account as orcharness knows it, without anything of its login.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
@@ -357,7 +357,7 @@ pub struct Account {
     pub created_at_ms: Option<i64>,
     /// `account.json` unreadable: the account still works, under its id.
     pub error: Option<String>,
-    /// The CLI's login: termorch uses it and cannot rename, sign out or remove it.
+    /// The CLI's login: orcharness uses it and cannot rename, sign out or remove it.
     pub borrowed: bool,
 }
 
@@ -399,7 +399,7 @@ fn entry(id: &AccountId, dir: &Path) -> Account {
 }
 
 /// The default account first, then the others by creation. A folder whose name
-/// is not an id is not an account of termorch's: it is left alone.
+/// is not an id is not an account of orcharness's: it is left alone.
 pub fn list(data_dir: &Path) -> Result<Vec<Account>, AccountError> {
     let default = AccountId::default();
     let mut accounts = vec![entry(&default, &account_dir(data_dir, &default))];
@@ -525,7 +525,7 @@ pub fn create(data_dir: &Path, name: &str) -> Result<Account, AccountError> {
     let name = label(name)?;
     let root = data_dir.join(ACCOUNTS_DIR);
     std::fs::create_dir_all(&root)?;
-    termorch_kernel_platform::restrict_dir(&root)?;
+    orcharness_kernel_platform::restrict_dir(&root)?;
     for attempt in 0..CREATE_ATTEMPTS {
         let id = AccountId::parse(&format!("{}-{}", slug(&name), suffix(attempt)))?;
         let dir = account_dir(data_dir, &id);
@@ -534,7 +534,7 @@ pub fn create(data_dir: &Path, name: &str) -> Result<Account, AccountError> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
         }
-        termorch_kernel_platform::restrict_dir(&dir)?;
+        orcharness_kernel_platform::restrict_dir(&dir)?;
         let meta = Meta {
             label: name,
             created_at_ms: now_ms(),
@@ -602,7 +602,7 @@ impl ClaudeConfig {
         let config_dir = account_dir(data_dir, account);
         let isolated = Self::isolated(data_dir);
         Self {
-            // A sandboxed engine on the CLI's login works in termorch's data, never in `~/.claude`.
+            // A sandboxed engine on the CLI's login works in orcharness's data, never in `~/.claude`.
             work_dir: if account.is_cli() {
                 data_dir.join("claude-cli")
             } else {
@@ -647,12 +647,12 @@ impl ClaudeConfig {
     }
 
     /// On Linux and Windows under the engine sandbox, the CLI's login runs in
-    /// termorch's `claude-cli` with its access token alone ([`CLI_TOKEN_ONLY`]).
+    /// orcharness's `claude-cli` with its access token alone ([`CLI_TOKEN_ONLY`]).
     pub fn cli_token_only(&self) -> bool {
         CLI_TOKEN_ONLY
             && self.account.is_cli()
             && self.sandbox.is_some()
-            && self.mode == crate::Mode::Termorch
+            && self.mode == crate::Mode::Orcharness
     }
 
     /// Where Claude Code keeps this session's own files (`CLAUDE_CONFIG_DIR`, transcripts).
@@ -878,7 +878,7 @@ mod tests {
             ids(shown(vec![unusable, default.clone()], Some(false))),
             ["cli", "default"]
         );
-        // An account of termorch runs even with an unreadable name.
+        // An account of orcharness runs even with an unreadable name.
         assert_eq!(ids(shown(vec![default, work], Some(false))), ["work"]);
     }
 }

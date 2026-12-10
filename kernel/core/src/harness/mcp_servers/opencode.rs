@@ -1,18 +1,18 @@
 //! OpenCode's `mcp` section (`packages/schema/src/config/mcp.ts`): `{"mcp": {"timeout":
-//! {…}, "servers": {"<name>": {…}}}}`, the shape of termorch's own `mcp.json`
+//! {…}, "servers": {"<name>": {…}}}}`, the shape of orcharness's own `mcp.json`
 //! (owner decision, 08/12/2026) and of OpenCode's files, read too: the user's
 //! `opencode.json[c]` ([`global_files`]) and a trusted project's ([`project_servers`]).
 //!
 //! OpenCode's files are JSONC and accept its older form
 //! (`packages/core/src/config/normalize.ts`): a server directly under `mcp.<name>`,
 //! `enabled` for `disabled`, a number as a `timeout` (the same bound for every phase),
-//! `experimental.mcp_timeout` (catalog and execution). termorch's own file is
+//! `experimental.mcp_timeout` (catalog and execution). orcharness's own file is
 //! plain JSON in the current form only.
 use super::format::json_error;
+use orcharness_kernel_mcp::PhaseTimeouts;
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use termorch_kernel_mcp::PhaseTimeouts;
 
 /// The files OpenCode reads in a configuration folder, the later one winning.
 pub const NAMES: [&str; 2] = ["opencode.json", "opencode.jsonc"];
@@ -163,7 +163,7 @@ pub fn document(root: &Value, legacy: bool) -> Result<Document, String> {
                 && value.get("enabled").is_some_and(Value::is_boolean) => {}
             _ if legacy => older.push((key.clone(), converted(value))),
             _ => {
-                let key = match termorch_kernel_mcp::valid_name(key) {
+                let key = match orcharness_kernel_mcp::valid_name(key) {
                     true => key.as_str(),
                     false => "?",
                 };
@@ -258,7 +258,9 @@ pub fn global_files() -> Vec<PathBuf> {
     };
     let folder = variable("OPENCODE_CONFIG_DIR")
         .or_else(|| variable("XDG_CONFIG_HOME").map(|dir| dir.join("opencode")))
-        .or_else(|| termorch_kernel_platform::home_dir().map(|home| home.join(".config/opencode")));
+        .or_else(|| {
+            orcharness_kernel_platform::home_dir().map(|home| home.join(".config/opencode"))
+        });
     let mut files: Vec<PathBuf> = folder
         .map(|folder| NAMES.iter().map(|name| folder.join(name)).collect())
         .unwrap_or_default();
@@ -349,7 +351,7 @@ mod tests {
                 "oauth": { "client_id": "camel", "client_secret": "s" } })
         );
         assert_eq!(read.servers[1].1["command"], json!(["new"]));
-        // termorch's own file takes the current form only.
+        // orcharness's own file takes the current form only.
         let error = document(&root, false).unwrap_err();
         assert!(
             error.contains("only mcp.timeout and mcp.servers"),

@@ -1,5 +1,5 @@
 [package]
-name = "termorch-kernel-sandbox"
+name = "orcharness-kernel-sandbox"
 description = "Child sandbox profile: Seatbelt (macOS), AppContainer (Windows), Landlock and seccomp (Linux), fail-closed elsewhere."
 version.workspace = true
 edition.workspace = true
@@ -7,23 +7,23 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-# Terminal-Bench only (harness feature `tbench`): TERMORCH_KERNEL_SANDBOX=container runs the
+# Terminal-Bench only (harness feature `tbench`): ORCHARNESS_KERNEL_SANDBOX=container runs the
 # children unwrapped inside a container made for the run. Off by default: the default
 # build has no unsandboxed mode at all.
 container = []
-# termorch-kernel-server only: TERMORCH_KERNEL_SANDBOX=host runs the children unwrapped on a machine the user
+# orcharness-kernel-server only: ORCHARNESS_KERNEL_SANDBOX=host runs the children unwrapped on a machine the user
 # reached over SSH, with the rights of their account. Never in the desktop app or the CLI.
 host = []
 
 [dependencies]
-termorch-kernel-platform.workspace = true
+orcharness-kernel-platform.workspace = true
 # The dependencies a package.json names (`program_support`).
 serde_json.workspace = true
 thiserror.workspace = true
 
 # Linux: Landlock (files, TCP ports) by the crate of its author, seccomp-bpf by
 # Firecracker's compiler. Both pure Rust over libc: no C library in the musl
-# build of termorch-kernel-server.
+# build of orcharness-kernel-server.
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.7"
 libc.workspace = true

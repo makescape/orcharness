@@ -179,7 +179,7 @@ impl Harness {
                 let values = self.secret_values(task_id);
                 let sanitize = |text: &str| match &values {
                     Some(values) => values.sanitize(text).text,
-                    None => termorch_kernel_store::redact::redact(text),
+                    None => orcharness_kernel_store::redact::redact(text),
                 };
                 let project_rule = project_rule.filter(|candidate| {
                     evaluation.groupable
@@ -439,19 +439,19 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
         // that needed escaping: this holds whatever calls it).
         (RequestKind::HostCall, "mcp.call") => format!(
             "Call MCP tool {} of server {}",
-            termorch_kernel_mcp::redact::printable(
+            orcharness_kernel_mcp::redact::printable(
                 input.get("tool").and_then(Value::as_str).unwrap_or("?")
             ),
-            termorch_kernel_mcp::redact::printable(
+            orcharness_kernel_mcp::redact::printable(
                 input.get("server").and_then(Value::as_str).unwrap_or("?")
             )
         ),
         (RequestKind::HostCall, "mcp.read") => format!(
             "Read MCP resource {} of server {}",
-            termorch_kernel_mcp::redact::printable(
+            orcharness_kernel_mcp::redact::printable(
                 input.get("uri").and_then(Value::as_str).unwrap_or("?")
             ),
-            termorch_kernel_mcp::redact::printable(
+            orcharness_kernel_mcp::redact::printable(
                 input.get("server").and_then(Value::as_str).unwrap_or("?")
             )
         ),

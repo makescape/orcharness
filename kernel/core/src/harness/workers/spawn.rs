@@ -181,7 +181,7 @@ the user resumes them.",
             None => task
                 .worktree
                 .freeze_now(
-                    &format!("termorch {} · base of a worker", task.id),
+                    &format!("orcharness {} · base of a worker", task.id),
                     &task.scratch,
                 )
                 .map_err(|e| Refusal::Model(format!("spawn_task: {e}")))?,
@@ -335,7 +335,7 @@ left by earlier stops of the app"
         turn: u32,
         tool_id: &str,
         id: &str,
-        events: &[termorch_kernel_store::journal::Event],
+        events: &[orcharness_kernel_store::journal::Event],
     ) -> Result<Started, Refusal> {
         let created = events
             .iter()
@@ -562,7 +562,7 @@ mod tests {
             assert!(checked_base(bad).is_err(), "{bad:?}");
         }
         assert_eq!(
-            crate::engine::termorch_kernel_beside_sandbox(DECLARED_NOTE),
+            crate::engine::orcharness_kernel_beside_sandbox(DECLARED_NOTE),
             Vec::<String>::new()
         );
     }

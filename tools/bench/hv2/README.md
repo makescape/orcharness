@@ -5,7 +5,7 @@ never copied into our repositories, never written) on our harnesses, then grades
 graders. Python standard library only; run it with `python3 -I -B`.
 
 Run the examples from this directory. The runner uses bubblewrap and expects a local sibling
-`termorch-bash` checkout for its accounting helpers. Set `HV2_CLONE` and `HV2_LEAN_REPO` if
+`orcharness-bash` checkout for its accounting helpers. Set `HV2_CLONE` and `HV2_LEAN_REPO` if
 the checkouts are elsewhere. Runs and logs go to the sibling `ext-benchmarks-run` directory
 or to `HV2_ARTIFACTS`.
 
@@ -16,19 +16,19 @@ python3 -I -B hv2.py play --arms lean --run 1             # one real run (paid),
 python3 -I -B hv2.py grade <folder> <name>                # any submission folder
 ```
 
-Arms: `lean` (termorch-bash `run`, bwrap), `tc-claude` (`termorch-kernel bench`, `claude@termorch`,
+Arms: `lean` (orcharness-bash `run`, bwrap), `tc-claude` (`orcharness-kernel bench`, `claude@orcharness`,
 `claude.sdk=on` when the bridge is built, else `off`), `native-claude` (`claude -p`, its own tools, the control),
-`tc-codex` (`codex@termorch`). Defaults: `claude-opus-5-5` and `gpt-6.2-sol`, effort `medium`.
+`tc-codex` (`codex@orcharness`). Defaults: `claude-opus-5-5` and `gpt-6.2-sol`, effort `medium`.
 
 Limits (flags): `--timeout 5400` s of wall time per run, `--max-turns 300` model requests (lean, `claude -p`),
-`--max-tool-calls 300` (lean, termorch), `--budget-usd 20` and `--budget-tokens 40000000` (termorch).
+`--max-tool-calls 300` (lean, orcharness), `--budget-usd 20` and `--budget-tokens 40000000` (orcharness).
 
-`--turn-timeout 1200` and `--cell-timeout` (termorch, default its own 60 s).
+`--turn-timeout 1200` and `--cell-timeout` (orcharness, default its own 60 s).
 
 Refusals: `--refusal-fallback` lets Claude Code go on with another model after a refusal (lean `--refusal-fallback`,
-termorch `--flag claude.refusal_fallback=on` plus `--claude-refusal-fallback` for its report); `native-claude`
+orcharness `--flag claude.refusal_fallback=on` plus `--claude-refusal-fallback` for its report); `native-claude`
 keeps Claude Code's own setting, on as shipped. `--dry-run --dry-refusal [--refusal-fallback]` makes the fakes refuse
-the first request (lean needs a termorch-bash whose fake knows the `refuse` step). `HV2_LEAN_BIN` and `HV2_TC_BIN` pick
+the first request (lean needs a orcharness-bash whose fake knows the `refuse` step). `HV2_LEAN_BIN` and `HV2_TC_BIN` pick
 another binary (a worktree's: its checkout then gives the fakes and the SDK bridge). Each `result.json` holds a
 `manifest` (effort, command, binaries with sha256, Claude Code version, load average, UTC start and end) and, in
 `metrics`, `model_usage` per model, `refusals` and `first_switch_request`.
@@ -40,10 +40,10 @@ Confinement: the graders and everything they run (the submissions and their test
 network, no home, a tmpfs `/tmp`, the grading copy read-only and only its `results/` writable; the runner checks
 that before grading and grades nothing otherwise. The `native-claude` arm runs inside a bwrap that hides the clone,
 this folder, the artifacts folder, `/tmp` and the agents' transcripts (`~/.claude/projects`, `~/.codex/sessions`) behind empty tmpfs; lean
-and termorch rely on their own sandboxes, which do not mount or deny `/home`. A run whose trace names the
+and orcharness rely on their own sandboxes, which do not mount or deny `/home`. A run whose trace names the
 clone, a grading copy or a grader is reported `suspect`.
 
-## FreeHand and termorch on the GitHub task
+## FreeHand and orcharness on the GitHub task
 
 Run the offline comparison before making a provider request. `FREEHAND_SRC` points to a local
 snapshot of Microsoft FreeHand at `608160a91accf4c7c445c4a6c0e793cf3388a59a`.
@@ -75,7 +75,7 @@ account. Record the provider and account before comparing tool loops in isolatio
 a shared upstream, the pair measures the two end-to-end configurations. Compare engineering and
 compliance scores, code runtime, harness wall time, requests and token categories. FreeHand USD
 cost stays unknown until upstream billing is available. The runner's `--budget-usd` covers
-termorch. The relay supplies the FreeHand spending limit.
+orcharness. The relay supplies the FreeHand spending limit.
 
 When both CLIs already have their own ChatGPT sign-ins, use the local OAuth path:
 
@@ -95,7 +95,7 @@ on subscription runs. The two sign-ins and runtimes control their own request he
 
 ### Public delivery checks for the Codex arm
 
-Add `--delivery-check` to an HV2 pair to measure the opt-in termorch variant. It uses
+Add `--delivery-check` to an HV2 pair to measure the opt-in orcharness variant. It uses
 the existing `runtime.verify` loop to check the required files, the byte-identical notice, the
 heading template from the task prompt, and three reproducible command examples. A failed
 check allows one correction in the same task. The policy does not launch a reviewer model.

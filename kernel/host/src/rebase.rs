@@ -1,6 +1,6 @@
 //! A task's change replayed on the project's current commit, for a caller of
 //! the host (flag `changes.rebase`, phase 1: no RPC method yet). The rule is
-//! `termorch-kernel-core`'s (`harness/rebase/`); here, as for a restore, the task is held
+//! `orcharness-kernel-core`'s (`harness/rebase/`); here, as for a restore, the task is held
 //! for the time of the operation and never touched while a turn runs. An open
 //! task is rebased by the thread that owns it, between two turns; a closed one
 //! by the harness, which reopens it for that.
@@ -8,7 +8,7 @@
 use crate::hub::TaskState;
 use crate::sessions::Hold;
 use crate::HarnessHost;
-use termorch_kernel_core::harness::Rebased;
+use orcharness_kernel_core::harness::Rebased;
 
 impl HarnessHost {
     /// Replays the change of `task_id` on the project's current commit, after a
@@ -70,8 +70,8 @@ mod tests {
     /// the machine's `flags.json`, off by default.
     #[test]
     fn a_closed_task_is_rebased_by_the_harness_and_only_with_the_flag() {
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }
@@ -153,10 +153,10 @@ mod tests {
     fn an_open_session_is_rebased_between_turns_only() {
         use crate::attachments::Turn;
         use crate::engines;
-        use termorch_kernel_core::flags::{write_file, Flag};
-        use termorch_kernel_core::permissions::{Answer, Decision, Scope};
-        if termorch_kernel_sandbox::testing::backend_or_skip().is_none()
-            || termorch_kernel_python::find_python().is_none()
+        use orcharness_kernel_core::flags::{write_file, Flag};
+        use orcharness_kernel_core::permissions::{Answer, Decision, Scope};
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
         {
             return;
         }

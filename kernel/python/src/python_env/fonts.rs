@@ -3,7 +3,7 @@
 //! font of the machine at the first figure of each task (about 1 s, and
 //! "Matplotlib is building the font cache" in the cell's output on a slow disk).
 //! The cache is now made when the environment is prepared, kept in it
-//! (`termorch-fonts/`), and copied into the task's `MPLCONFIGDIR` when its kernel
+//! (`orcharness-fonts/`), and copied into the task's `MPLCONFIGDIR` when its kernel
 //! starts, by the kernel itself: nothing new is writable for it, and the host
 //! writes nothing in a folder a cell controls.
 //!
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 /// In an environment: the cache and what it was made from ([`STATE`]).
-pub(super) const DIR: &str = "termorch-fonts";
+pub(super) const DIR: &str = "orcharness-fonts";
 const STATE: &str = "fonts.json";
 
 /// What happened to the font cache in a preparation.
@@ -95,9 +95,9 @@ fn wanted(recipe: &Recipe) -> bool {
 }
 
 /// Makes the cache with `python` in `work`, and leaves it ready to move in
-/// `work/termorch-fonts`, which it returns.
+/// `work/orcharness-fonts`, which it returns.
 fn make(python: &Path, work: &Path, timeout: Duration) -> Result<PathBuf, String> {
-    let home = termorch_kernel_platform::home_dir().unwrap_or_default();
+    let home = orcharness_kernel_platform::home_dir().unwrap_or_default();
     let mut command = clean_command(python, Some(work));
     // With the system PATH only, as a kernel in the sandbox: neither Homebrew's
     // `fc-list` nor `system_profiler` (`/usr/sbin`) adds fonts it would not see.
@@ -179,7 +179,7 @@ pub(super) fn keep_fresh(env: &ManagedEnv, recipe: &Recipe, root: &Path) -> Font
     }
 }
 
-/// `termorch-fonts` of a protected environment, replaced whole, then protected again.
+/// `orcharness-fonts` of a protected environment, replaced whole, then protected again.
 fn replace(env: &Path, staged: &Path) -> std::io::Result<()> {
     let mut root = integrity::WritableRoot::open(env)?;
     let target = env.join(DIR);

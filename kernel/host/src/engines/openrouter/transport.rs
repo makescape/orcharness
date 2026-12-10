@@ -1,13 +1,13 @@
 //! Cancelable direct HTTPS streaming. No process, plugin, account cache.
 //! The same transport serves OpenRouter and the declarative OpenAI-compatible
 //! endpoints (`providers::declarative`): only the address and the name in errors differ.
+use orcharness_kernel_core::engine_env::SecretValue;
 use serde_json::Value;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc,
 };
 use std::time::Duration;
-use termorch_kernel_core::engine_env::SecretValue;
 
 const URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 const MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -189,7 +189,7 @@ async fn stream(
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(180))
-        .user_agent("termorch-desktop")
+        .user_agent("orcharness-desktop")
         .build()
         .map_err(|_| "HTTPS client unavailable")?;
     let name = &target.name;

@@ -136,7 +136,7 @@ impl Worktree {
                 [
                     "update-ref",
                     "-m",
-                    "termorch restore",
+                    "orcharness restore",
                     &self.checkpoint_ref,
                     &commit,
                     &expected,

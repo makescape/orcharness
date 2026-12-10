@@ -110,7 +110,7 @@ pub(crate) struct Facts {
     pub(crate) home: Option<String>,
     /// The folder of the users' profiles (`C:\Users`).
     pub(crate) profiles: String,
-    /// termorch's data folder.
+    /// orcharness's data folder.
     pub(crate) data: String,
 }
 
@@ -128,18 +128,18 @@ fn beneath(path: &str, root: &str) -> bool {
 /// sentence each. Only what `docs/agents/windows.md` records is checked; each is cited.
 pub(crate) fn unmet(facts: &Facts) -> Vec<String> {
     let mut unmet = Vec::new();
-    // windows.md: "Every child goes through a launcher (`--termorch-kernel-sandbox-launch`,
+    // windows.md: "Every child goes through a launcher (`--orcharness-kernel-sandbox-launch`,
     // called at the start of `main`)." Not where it lies: the host starts it with its own
     // rights, and it gives the AppContainer attributes to what it starts, so a per-user
     // launcher can work.
     if facts.launcher.is_none() {
         unmet.push(
-            "launcher termorch-kernel-sandbox-launch.exe not found (neither TERMORCH_KERNEL_SANDBOX_LAUNCHER \
+            "launcher orcharness-kernel-sandbox-launch.exe not found (neither ORCHARNESS_KERNEL_SANDBOX_LAUNCHER \
              nor next to the executable): no kernel will be able to start"
                 .to_owned(),
         );
     }
-    // windows.md: "On Windows, data is in `C:\termorch`, because `git` fails in
+    // windows.md: "On Windows, data is in `C:\orcharness`, because `git` fails in
     // AppContainer under `%USERPROFILE%`."
     if let Some(home) = facts
         .home
@@ -148,7 +148,7 @@ pub(crate) fn unmet(facts: &Facts) -> Vec<String> {
     {
         unmet.push(format!(
             "the data folder {} is in the profile {home}: git fails in AppContainer \
-             under %USERPROFILE%; use C:\\termorch",
+             under %USERPROFILE%; use C:\\orcharness",
             facts.data
         ));
     // windows.md: "A folder under `C:\Users` is outside the sandbox's reach: neither git nor
@@ -156,7 +156,7 @@ pub(crate) fn unmet(facts: &Facts) -> Vec<String> {
     } else if beneath(&facts.data, &facts.profiles) {
         unmet.push(format!(
             "the data folder {} is under {}: out of the sandbox's reach, git does not \
-             work there; use C:\\termorch",
+             work there; use C:\\orcharness",
             facts.data, facts.profiles
         ));
     }
@@ -370,20 +370,20 @@ mod tests {
     #[test]
     fn a_machine_installed_launcher_and_the_default_data_folder_meet_everything() {
         let ok = facts(
-            Some(r"C:\Program Files\termorch\termorch-kernel-sandbox-launch.exe"),
-            r"C:\termorch",
+            Some(r"C:\Program Files\orcharness\orcharness-kernel-sandbox-launch.exe"),
+            r"C:\orcharness",
         );
         assert!(unmet(&ok).is_empty());
         // A name that only starts like the profiles' folder is not in it.
-        let near = facts(Some(r"C:\termorch\launch.exe"), r"C:\Users2\data");
+        let near = facts(Some(r"C:\orcharness\launch.exe"), r"C:\Users2\data");
         assert!(unmet(&near).is_empty());
     }
 
     #[test]
     fn a_missing_launcher_is_said() {
-        let unmet = unmet(&facts(None, r"C:\termorch"));
+        let unmet = unmet(&facts(None, r"C:\orcharness"));
         assert_eq!(unmet.len(), 1);
-        assert!(unmet[0].starts_with("launcher termorch-kernel-sandbox-launch.exe not found"));
+        assert!(unmet[0].starts_with("launcher orcharness-kernel-sandbox-launch.exe not found"));
     }
 
     /// The host starts the launcher with its own rights: where it lies is not a
@@ -391,17 +391,17 @@ mod tests {
     #[test]
     fn a_per_user_launcher_is_not_said() {
         for launcher in [
-            r"C:\Users\kev\AppData\Local\Programs\termorch\launch.exe",
+            r"C:\Users\kev\AppData\Local\Programs\orcharness\launch.exe",
             "C:/Users/kev/launch.exe",
         ] {
-            assert!(unmet(&facts(Some(launcher), r"C:\termorch")).is_empty());
+            assert!(unmet(&facts(Some(launcher), r"C:\orcharness")).is_empty());
         }
     }
 
     /// Case and separators do not hide a data folder under the profiles.
     #[test]
     fn a_data_folder_is_compared_whatever_the_case_and_separators() {
-        let launcher = Some(r"C:\termorch\launch.exe");
+        let launcher = Some(r"C:\orcharness\launch.exe");
         for data in [
             r"c:\users\KEV\data",
             "C:/Users/kev/data",
@@ -413,11 +413,11 @@ mod tests {
 
     #[test]
     fn a_data_folder_in_the_profile_or_under_the_profiles_is_said_once() {
-        let launcher = Some(r"C:\termorch\launch.exe");
-        let home = unmet(&facts(launcher, r"C:\Users\kev\AppData\termorch\"));
+        let launcher = Some(r"C:\orcharness\launch.exe");
+        let home = unmet(&facts(launcher, r"C:\Users\kev\AppData\orcharness\"));
         assert_eq!(home.len(), 1);
         assert!(home[0].contains("is in the profile"), "{}", home[0]);
-        let other = unmet(&facts(launcher, r"C:\Users\Public\termorch"));
+        let other = unmet(&facts(launcher, r"C:\Users\Public\orcharness"));
         assert_eq!(other.len(), 1);
         assert!(other[0].contains(r"is under C:\Users"), "{}", other[0]);
         // No launcher and a data folder out of reach: two sentences.

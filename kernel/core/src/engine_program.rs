@@ -1,7 +1,7 @@
-//! Which version of an engine's program termorch runs (decision of 11/11/2026, every engine on
+//! Which version of an engine's program orcharness runs (decision of 11/11/2026, every engine on
 //! the latest installed version of its program): the version its contract test validated, or a
 //! newer one that the compatibility manifest neither refuses nor excludes, run without
-//! guarantee; never an older one. The one owner of that rule: termorch-kernel-host's choice of a
+//! guarantee; never an older one. The one owner of that rule: orcharness-kernel-host's choice of a
 //! program (`programs/`, with the manifest in use on the machine) and the programs the CLI and
 //! the bench start ([`choose`], for Codex and OpenCode, with the same manifest read offline,
 //! [`crate::compat::offline`]) both ask [`runs`]. The engine then accepts the chosen version
@@ -22,14 +22,14 @@ pub enum Word {
     Refused,
 }
 
-/// termorch runs `version` of a program whose contract test validated `validated`, the
+/// orcharness runs `version` of a program whose contract test validated `validated`, the
 /// manifest saying `word` of it.
 pub fn runs(version: Option<&str>, validated: &str, word: Word) -> bool {
     word == Word::Supported || runs_unchecked(version, validated, word)
 }
 
-/// termorch runs `version` without guarantee: newer than `validated`, and only unchecked by
-/// the manifest; never one it refuses, never an older one (termorch's copy of the validated
+/// orcharness runs `version` without guarantee: newer than `validated`, and only unchecked by
+/// the manifest; never one it refuses, never an older one (orcharness's copy of the validated
 /// version is then taken, or none).
 pub fn runs_unchecked(version: Option<&str>, validated: &str, word: Word) -> bool {
     word == Word::Unchecked
@@ -48,7 +48,7 @@ pub struct Spec<'a> {
     pub name: &'a str,
     /// Its name along the PATH: what starts when nothing is found.
     pub command: &'a str,
-    /// The version its contract test validated: the one of termorch's copy.
+    /// The version its contract test validated: the one of orcharness's copy.
     pub validated: &'a str,
 }
 
@@ -64,11 +64,11 @@ pub struct Seen {
     pub local: bool,
 }
 
-/// The program the CLI and the bench start, chosen as termorch-kernel-host chooses the app's (same
+/// The program the CLI and the bench start, chosen as orcharness-kernel-host chooses the app's (same
 /// places, same rule, same manifest read offline).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProgramChoice {
-    /// `machine` (named by its variable, or found), `termorch` (termorch's copy of the
+    /// `machine` (named by its variable, or found), `orcharness` (orcharness's copy of the
     /// validated version) or `missing`.
     pub source: &'static str,
     /// Named by its variable, not looked for.
@@ -90,7 +90,7 @@ pub struct ProgramChoice {
 }
 
 impl ProgramChoice {
-    /// `engine.<id>.program`, as termorch-kernel-host journals the app's (where it comes from, its
+    /// `engine.<id>.program`, as orcharness-kernel-host journals the app's (where it comes from, its
     /// path, version and status, and the machine program that was seen), and whether a
     /// local contract result made the version `supported`. No secret.
     pub fn journal(&self) -> serde_json::Value {
@@ -113,8 +113,8 @@ impl ProgramChoice {
 }
 
 /// The program of `spec`: `named` (its variable) first, whatever it is; else the first of
-/// `machine` whose version termorch runs ([`runs`], with what `manifest` says of it); else
-/// termorch's `copy` of the validated version, if it is there; else none. `read` gives the
+/// `machine` whose version orcharness runs ([`runs`], with what `manifest` says of it); else
+/// orcharness's `copy` of the validated version, if it is there; else none. `read` gives the
 /// version a program prints, `None` when it does not answer.
 pub fn choose(
     spec: &Spec,
@@ -157,7 +157,7 @@ pub fn choose(
     }
     let mut first: Option<Seen> = None;
     for program in machine {
-        // A program that does not answer is not one termorch runs.
+        // A program that does not answer is not one orcharness runs.
         let Some(version) = read(&program) else {
             continue;
         };
@@ -180,7 +180,7 @@ pub fn choose(
         // Checked by its sha256 at its installation: the validated version.
         let validated = seen(copy.clone(), Some(spec.validated.to_owned()));
         return ProgramChoice {
-            source: "termorch",
+            source: "orcharness",
             named: false,
             program: copy,
             version: Some(spec.validated.to_owned()),

@@ -19,9 +19,9 @@ use super::CompletionStatus;
 use crate::engine::{DeltaKind, Engine, EngineStep, ToolResult};
 use crate::questions::QuestionRequest;
 use completion::ReviewLoop;
+use orcharness_kernel_git::Checkpoint;
 use serde::Serialize;
 use serde_json::{json, Value};
-use termorch_kernel_git::Checkpoint;
 
 /// Continuations of the same engine session after a continuable failure that is not a
 /// reasoning cut: a response cut by the output limit after it began its answer (Claude
@@ -34,7 +34,7 @@ use termorch_kernel_git::Checkpoint;
 pub(super) const MAX_CONTINUED: u32 = 4;
 /// Continuations after a response cut by the output limit while the model was still
 /// reasoning, before any text or tool call (`Engine::output_cut_before_answer`), counted
-/// apart from [`MAX_CONTINUED`]. Claude Code drops that reasoning and termorch sends none
+/// apart from [`MAX_CONTINUED`]. Claude Code drops that reasoning and orcharness sends none
 /// of it back, so the continuation [`CONTINUE_TASK_AFTER_CUT`] starts the model again from
 /// its context. On Terminal-Bench `photonic-waveguide-routing` (24/11/2026, commit d66e0cb)
 /// every repeated cut came back cut again, about 20 minutes and 128,000 output tokens each,
@@ -44,13 +44,13 @@ pub(super) const MAX_CONTINUED_AFTER_CUT: u32 = 1;
 /// with [`RESTART_AFTER_REFUSAL`] and the user's request, counted apart from
 /// [`MAX_CONTINUED`]. On harness-v2 (04/12/2026, runs 42 and 43) a prompt injection in a
 /// task file got every later request of the session refused, on Opus 5.5 then Opus 5, and
-/// the turn failed after a minute with nothing written; termorch-bash passed the same runs
+/// the turn failed after a minute with nothing written; orcharness-bash passed the same runs
 /// once it started a new session (commit cba71bd there). Two, as there.
 pub(super) const MAX_RESTARTED_AFTER_REFUSAL: u32 = 2;
 /// Calls left in a turn under which each tool result says how many remain
 /// ([`HarnessConfig::max_tool_calls`](super::HarnessConfig::max_tool_calls)): the last five
 /// calls carry the note, the earlier ones nothing. A margin chosen, not measured: meant to
-/// leave room to check the work, give the final answer (in explicit mode `termorch.say`
+/// leave room to check the work, give the final answer (in explicit mode `orcharness.say`
 /// takes a call of its own) and redo a failed cell, with nothing showing it suffices. With
 /// the default of 64, a turn of 59 calls or fewer never sees it. The note goes only with a
 /// new tool result: the instructions and earlier messages, and so the provider's prompt
@@ -69,23 +69,23 @@ fn tool_calls_note(call: usize, max: usize, explicit: bool) -> Option<String> {
     Some(match left {
         // In explicit mode the answer itself is a call: past the last one it no longer runs.
         0 if explicit => format!(
-            "[termorch] That was the last tool call of this turn (limit {max} per turn). Even `termorch.say` is a tool call: {stop}"
+            "[orcharness] That was the last tool call of this turn (limit {max} per turn). Even `orcharness.say` is a tool call: {stop}"
         ),
         0 => format!(
-            "[termorch] That was the last tool call of this turn (limit {max} per turn). Do not call a tool again: {answer} now. {stop}"
+            "[orcharness] That was the last tool call of this turn (limit {max} per turn). Do not call a tool again: {answer} now. {stop}"
         ),
         1 => format!(
-            "[termorch] 1 tool call left in this turn (limit {max} per turn). Use it to {answer}. {stop}"
+            "[orcharness] 1 tool call left in this turn (limit {max} per turn). Use it to {answer}. {stop}"
         ),
         left => format!(
-            "[termorch] {left} tool calls left in this turn (limit {max} per turn). Wrap up: check your work, then {answer}. {stop}"
+            "[orcharness] {left} tool calls left in this turn (limit {max} per turn). Wrap up: check your work, then {answer}. {stop}"
         ),
     })
 }
 
 fn final_answer(explicit: bool) -> &'static str {
     if explicit {
-        "give your final answer with `termorch.say(text, final=True)`"
+        "give your final answer with `orcharness.say(text, final=True)`"
     } else {
         "give your final answer"
     }
@@ -145,7 +145,7 @@ fn budget_note(spend: &Spend, told: &mut Vec<Limit>, explicit: bool) -> Option<S
         })
         .collect();
     Some(format!(
-        "[termorch] By the usage the engine reported so far, this task has used {}. Reports can lag, so the real figure may already be higher. When a budget limit is reached, the turn is stopped after its checkpoint, even before your final answer. Wrap up: finish the step in progress, check your work, then {}. The user can then raise the budget and continue the task.",
+        "[orcharness] By the usage the engine reported so far, this task has used {}. Reports can lag, so the real figure may already be higher. When a budget limit is reached, the turn is stopped after its checkpoint, even before your final answer. Wrap up: finish the step in progress, check your work, then {}. The user can then raise the budget and continue the task.",
         used.join(" and "),
         final_answer(explicit)
     ))
@@ -253,7 +253,7 @@ impl Harness {
         // Deleted while the task stayed open: no turn starts in what is not there.
         folders_present(task)?;
         if task.system.is_some() {
-            if engine.uses_native_tools() || termorch_kernel_sandbox::host_reason().is_some() {
+            if engine.uses_native_tools() || orcharness_kernel_sandbox::host_reason().is_some() {
                 return Err(HarnessError::System("This engine or this machine cannot apply the orchestration system's restrictions".into()));
             }
             self.set_mode(task, task.mode())?;
@@ -284,7 +284,7 @@ impl Harness {
         if let Some(results) = &user_shell {
             prompt = format!("{results}\n\n{prompt}");
         }
-        // What the user's hooks add to a message they send, before it (termorch #189).
+        // What the user's hooks add to a message they send, before it (orcharness #189).
         let hooks = match operator_turn {
             true => self.run_hooks(task, turn, consigne),
             false => super::hooks::HookRun::default(),
@@ -306,7 +306,7 @@ impl Harness {
         }
         // The engine gets the message as written, and may keep it in its own transcript:
         // a value the journal masks bars its native resume (`native_resume_barred`).
-        let masked = !termorch_kernel_store::redact::ranges(consigne).is_empty()
+        let masked = !orcharness_kernel_store::redact::ranges(consigne).is_empty()
             || self
                 .secret_values(&task.id)
                 .is_some_and(|values| !values.find(consigne).is_empty());
@@ -330,7 +330,7 @@ impl Harness {
             started["engineEnvWithheld"] = json!(withheld);
         }
         let before = task.worktree.checkpoint(
-            &format!("termorch {} · before turn {turn}", task.id),
+            &format!("orcharness {} · before turn {turn}", task.id),
             &task.scratch,
         )?;
         self.record(
@@ -861,7 +861,7 @@ impl Harness {
                     let secrets = self.secret_values(&task.id);
                     if question_ids.iter().any(|id| {
                         secrets.as_ref().map_or_else(
-                            || termorch_kernel_store::redact::redact(id) != *id,
+                            || orcharness_kernel_store::redact::redact(id) != *id,
                             |secrets| secrets.sanitize(id).text != *id,
                         )
                     }) {
@@ -970,7 +970,7 @@ impl Harness {
                     refused_cells.push(format!(
                         "The code cell ({id}) was refused and did not run. If its work is still pending, \
                          redo it in smaller cells with one concern each. For edits, change a few files per cell \
-                         or use termorch.write_file once per file. Do not end the turn with the work undone \
+                         or use orcharness.write_file once per file. Do not end the turn with the work undone \
                          unless a smaller step is refused too."
                     ));
                     if tool_calls > self.config.max_tool_calls {
@@ -1076,7 +1076,7 @@ impl Harness {
                 &task.id,
                 Some(turn),
                 "engine.message",
-                json!({"text": text, "source": "termorch.say", "final": true}),
+                json!({"text": text, "source": "orcharness.say", "final": true}),
             )?;
             if let Some(text) = event.payload["text"].as_str() {
                 summary.messages.push(text.to_owned());
@@ -1137,7 +1137,7 @@ mod tests {
         // At the share: told once, with the numbers reported and no amount left.
         let spend = spent(tokens(1000), None, 850, 0);
         let note = budget_note(&spend, &mut told, false).unwrap();
-        assert!(note.starts_with("[termorch] By the usage the engine reported so far, this task has used 850 tokens of its budget of 1000 tokens (85 %)."), "{note}");
+        assert!(note.starts_with("[orcharness] By the usage the engine reported so far, this task has used 850 tokens of its budget of 1000 tokens (85 %)."), "{note}");
         assert!(note.contains("the real figure may already be higher"));
         assert!(note.contains("the turn is stopped after its checkpoint"));
         assert!(note.contains("then give your final answer."));
@@ -1224,14 +1224,14 @@ mod tests {
         let spend = spent(tokens(1000), None, 900, 0);
         let note = budget_note(&spend, &mut Vec::new(), true).unwrap();
         assert!(
-            note.contains("then give your final answer with `termorch.say(text, final=True)`."),
+            note.contains("then give your final answer with `orcharness.say(text, final=True)`."),
             "{note}"
         );
         // Joined as the turn loop joins them: the budget first, the calls left last,
-        // each a whole `[termorch]` paragraph of its own.
+        // each a whole `[orcharness]` paragraph of its own.
         let calls = tool_calls_note(63, 64, true).unwrap();
         let joined = [note.clone(), calls.clone()].join("\n");
-        assert_eq!(joined.matches("[termorch]").count(), 2);
+        assert_eq!(joined.matches("[orcharness]").count(), 2);
         assert!(joined.starts_with(&note) && joined.ends_with(&calls));
     }
 
@@ -1253,10 +1253,10 @@ mod tests {
         // In explicit mode the final answer is a call of its own.
         assert!(tool_calls_note(63, 64, true)
             .unwrap()
-            .contains("Use it to give your final answer with `termorch.say(text, final=True)`"));
+            .contains("Use it to give your final answer with `orcharness.say(text, final=True)`"));
         assert!(tool_calls_note(64, 64, true)
             .unwrap()
-            .contains("Even `termorch.say` is a tool call"));
+            .contains("Even `orcharness.say` is a tool call"));
         // A limit below the threshold: every call says it; none past the limit.
         assert!(tool_calls_note(1, 2, false)
             .unwrap()

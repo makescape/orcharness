@@ -1,18 +1,18 @@
-# Pilot bench: Claude Code and Codex, native and through termorch, against Pi
+# Pilot bench: Claude Code and Codex, native and through orcharness, against Pi
 
 One question per case of the parity matrix's section 4 that a bench can measure: on the same task, with the same
-model and effort, what do Claude Code and Codex cost and achieve on their own, driven by termorch, and next to
+model and effort, what do Claude Code and Codex cost and achieve on their own, driven by orcharness, and next to
 Pi? Five arms, five cases, three reruns each: 75 runs, a direction rather than a statistical proof.
 
 | Arm | What runs | Account |
 | --- | --- | --- |
 | `claude-native` | `claude@natif`: the official Claude Code (`claude -p`), its own tools | Claude subscription |
-| `claude-harness` | `claude@termorch`, `claude.sdk=on`, `runtime.context=off`, `runtime.verify=off` (what the app ships) | Claude subscription |
+| `claude-harness` | `claude@orcharness`, `claude.sdk=on`, `runtime.context=off`, `runtime.verify=off` (what the app ships) | Claude subscription |
 | `codex-native` | `codex@natif`: the official Codex, its own tools (`codex app-server`, the core `codex exec` runs) | ChatGPT subscription |
-| `codex-harness` | `codex@termorch`, `runtime.context=off`, `runtime.verify=off` | ChatGPT subscription |
+| `codex-harness` | `codex@orcharness`, `runtime.context=off`, `runtime.verify=off` | ChatGPT subscription |
 | `pi` | `pi --mode rpc --model openai-codex/gpt-6.2-sol`, its own tools, no extension, MCP, skill or rule file, confined (below) | ChatGPT subscription, Pi's own pilot profile |
 
-The four Claude and Codex arms are `termorch-kernel bench` runs, played as the [ladder](../ladder/README.md) plays them
+The four Claude and Codex arms are `orcharness-kernel bench` runs, played as the [ladder](../ladder/README.md) plays them
 (same verdict, `judge` in `ladder-rules.ts`; same pinned programs; same journal audit). Pi runs on a ChatGPT
 subscription only: Anthropic does not allow a third-party harness on a Claude subscription. Claude runs Opus 5.5 and
 the ChatGPT arms gpt-6.2-sol, both at `medium`: Pi compares with the Codex arms, not with Claude.
@@ -23,18 +23,18 @@ borrows the CLI's login, as `docs/agents/engine-accounts.md` describes (decision
 engine sandbox, Claude Code gets the CLI's access token only and Codex the CLI's login over app-server, read on the
 host; neither engine is granted `~/.claude` or `~/.codex`). The readiness holds a provider back unless its login is
 certain: Claude only when `claude auth status --json` exits 0 with `loggedIn: true` and `authMethod: claude.ai`
-(`claudeProblem`), Codex only when `termorch-kernel status` with no home exits 0, shows a ChatGPT account `through the
+(`claudeProblem`), Codex only when `orcharness-kernel status` with no home exits 0, shows a ChatGPT account `through the
 Codex CLI` and a quota that reads (`codexAccount`, also before each Codex run). Anything else, a timeout included, is not
 ready, with the reason and the CLI's own sign-in command. The report's notes name the logins of the arms played. Pi
-runs on a profile of its own (`--pi-agent-dir`, default `~/.pi/termorch-pilot`), signed in once to ChatGPT. API
+runs on a profile of its own (`--pi-agent-dir`, default `~/.pi/orcharness-pilot`), signed in once to ChatGPT. API
 keys are never used. The CLI login path itself is covered by the Rust tests (`kernel/cli/tests/cli_login.rs`,
 `kernel/engine-claude/tests/cli_token.rs`, `kernel/engine-codex/tests/cli_login.rs`) and
 by the readiness.
 
 Every program the runner starts gets an allowed environment only (`ENV_ALLOWED` in `pilot-rules.ts`): no API key,
-no cloud credential, no `BASH_ENV` or `ENV`. The bench runs, `termorch-kernel programs` and `termorch-kernel status`
+no cloud credential, no `BASH_ENV` or `ENV`. The bench runs, `orcharness-kernel programs` and `orcharness-kernel status`
 also get a pinned `PATH` (the folders of `node`, `python3`, `claude`, `codex`, `git` and `pi`, then the system's) and
-`TERMORCH_KERNEL_NO_LOGIN_SHELL=1`, which skips termorch's `$SHELL -ilc` probe of the user's login environment:
+`ORCHARNESS_KERNEL_NO_LOGIN_SHELL=1`, which skips orcharness's `$SHELL -ilc` probe of the user's login environment:
 no login shell runs with the real home, in a campaign or in the dry run.
 
 Pi is the one the operator's `PATH` names, resolved once to its real file (`PI`): every Pi probe and every Pi run start
@@ -67,7 +67,7 @@ it probes no Claude or Codex login without an arm of theirs; a resume lists and 
 `--arms` says. Without Pi, the preflight says so (`Pi is not installed`) and
 only the `pi` arm is held back: a campaign of other arms (`--arms codex-native`) starts without it.
 
-Every probe (a status command: `termorch-kernel status`, `termorch-kernel programs`, the Pi checks, the quotas,
+Every probe (a status command: `orcharness-kernel status`, `orcharness-kernel programs`, the Pi checks, the quotas,
 ChatGPT's usage request included) gets 10 s (`PROBE_MS`). A probe runs in a session of its own, killed whole when the
 probe returns, whether it exited or timed out: nothing it started outlives it. Past its deadline the probe answers nothing: what it printed is never read, and it counts as a refusal that says so. A probe
 that hangs never holds the runner, nor its stop on SIGTERM.
@@ -88,12 +88,12 @@ changed URL template, a URL that hard-codes the id 7). The hidden part is in the
 `hidden.enc` (AES-256-GCM, `tools/bench/scripts/pilot-vault.ts`). Its key, 32 random bytes in hex, is no file of the
 machine: the native arms read the whole home, so a key file there would open the vault to them. The owner keeps it in
 a password manager and pipes it to the runner's standard input (`<key>` in the commands below, such as `pass show
-termorch-pilot/vault-key`), which holds it in memory only: never an argument, a variable of a child's
+orcharness-pilot/vault-key`), which holds it in memory only: never an argument, a variable of a child's
 environment, a log or a result. A campaign copies only `case.json` without its oracle cells and `repo/`, in a folder
 under the home, outside every folder a confined arm is granted (the repository, a dry run's fake account homes `claude-home` and
 `codex-home` (a campaign has none), Pi's profile, the Node install and the modules Pi reads, and what
 the engine profiles grant the Claude and Codex programs, such as a native Codex's whole release folder, and what
-termorch-kernel-sandbox's `program_support` adds: a pnpm shim's target, its dependencies and the links on the way
+orcharness-kernel-sandbox's `program_support` adds: a pnpm shim's target, its dependencies and the links on the way
 (`engineRoots`, `programSupport`, the same rule line for line); `grantedRoots` builds them from the values the arms
 are launched with), compared once every symbolic link is resolved (`checkPlaces`; `--data` is refused otherwise). The
 runner locks that folder before it unseals the vault: a second runner stops at the lock without decrypting anything.
@@ -120,7 +120,7 @@ the next case. The runner's preflight does it only once the campaign folder is l
 which the next start removes if a crash left it; a preparation without `--run` opens nothing of the vault. `<key> | bun
 tools/bench/scripts/pilot-vault.ts unseal <dir>` and `seal <dir>` edit the hidden files.
 
-The Stop is `stopAfterActions` of `termorch-kernel bench`: once the turn's second action has started, the bench does
+The Stop is `stopAfterActions` of `orcharness-kernel bench`: once the turn's second action has started, the bench does
 what the app's Stop does (`harness_stop`). Every arm counts an action as it starts: a `run_code` request, a native
 Claude tool call, a native Codex command or patch (`engine.codex.item_started`), a Pi `tool_execution_start` (where
 Pi gets its `abort`). The tool calls a run reports are counted at that same point, from the journal of the bench arms
@@ -129,7 +129,7 @@ Stop interrupted, for that arm only. Only the Stop's own end counts as a stop: a
 failure. A run of a stop case whose stop never fired is invalid and played again once.
 
 The measured stop point is the start of the counted tool for every arm. The bench polls its journal every 20 ms
-(`STOP_POLL` in `termorch-kernel-bench`), well inside the half second the shortest tool of these cases takes; Pi gets
+(`STOP_POLL` in `orcharness-kernel-bench`), well inside the half second the shortest tool of these cases takes; Pi gets
 its `abort` on the `tool_execution_start` event itself. A stop that lands after the counted tool already ended (the
 bench saw its end, or Pi reported it ended without its own abort status, an ordinary error included: `lateStop`) is
 counted apart (`lateStops`) and the report says it (`n/N, k of them after the tool ended`).
@@ -152,7 +152,7 @@ the journal (`runtime.context` off) or resumes its native session; Pi reopens it
 Success by the case's checks, wall time, tokens by type (input outside the cache, cache reads, cache writes, output),
 API-equivalent cost, tool calls. The bench arms read them from the bench record (`uncachedInputTokens`,
 `outputTokens`, `cacheWriteTokens`, `cacheWriteLongTokens` since this pilot). The Pi arm sums the `usage` of each
-assistant `message_end` and prices each request with termorch's own table (`prices.rs`, parsed by
+assistant `message_end` and prices each request with orcharness's own table (`prices.rs`, parsed by
 `parsePrices`), long-context tier included. A request without its usage, an assistant message or compaction started
 and never ended, or an error reported with every counter at zero (a refusal and a connection cut after the provider
 accepted the request look alike) makes the cost unknown, never zero. So does a run that ends with a request possibly
@@ -171,7 +171,7 @@ reduced to what the measures read (`piLogEvent`: types, ids, tool names, stop re
 errors), never a tool's arguments or output nor a message's text, since its tools can read its profile; they and its
 diagnostics are written with its bearer token and any other secret value the runner holds masked.
 
-Pi runs in termorch's sandbox launcher: the system, its worktree, session, scratch folder and profile, nothing
+Pi runs in orcharness's sandbox launcher: the system, its worktree, session, scratch folder and profile, nothing
 else of the home. It needs outbound HTTPS to reach ChatGPT, and the launcher cannot start inside itself (a nested user
 namespace is refused), so its tools keep that HTTPS access, which the kernel has not, and can read the Pi profile.
 
@@ -179,7 +179,7 @@ Per case and arm, success and cost share one population, the jobs played: an inv
 passed and every paid attempt counts in the cost, per job and per success. Time, tool calls and tokens give the mean,
 sample deviation and range over the runs that measured them. The two Claude arms do not get the same cache duration:
 the bench runs with `--yes`, which gives `claude-harness` a 5-minute cache (`claude_cache_ttl` in
-`kernel/cli/src/bin/termorch-kernel/cli.rs`, `CLAUDE_CODE_PROMPT_CACHE_TTL`, what the app ships with no human answering), while
+`kernel/cli/src/bin/orcharness-kernel/cli.rs`, `CLAUDE_CODE_PROMPT_CACHE_TTL`, what the app ships with no human answering), while
 `claude-native` keeps Claude Code's own default. Each cache write is priced at its own duration's rate (a write whose
 duration Claude Code does not report counts at the one-hour rate, the dearer one).
 
@@ -221,7 +221,7 @@ The cost is the API equivalent computed from token counts, not a bill: subscript
   largest request, at most its reservation, but never less than the floor (a floor past the reservation is charged as
   is); with no floor, its reservation. A run the watchdog killed keeps as its floor the highest spend its journal
   showed (`killedCost`). The arm's costs are then upper bounds, shown `au plus` in the report. Every interrupted Codex
-  turn settles incomplete (`stop_with_usage` in `termorch-kernel-engine-codex`): each Codex run of the stop cases is
+  turn settles incomplete (`stop_with_usage` in `orcharness-kernel-engine-codex`): each Codex run of the stop cases is
   charged its floor plus 5.41 USD; an incomplete run is charged its floor plus as many largest requests as its
   reservation counts.
 - **Ledger**: `ledger.jsonl`, append-only. Each launch gets its own id: a `reserve` line at its worst case before it
@@ -245,7 +245,7 @@ The cost is the API equivalent computed from token counts, not a bill: subscript
   arguments (`beginResume`). If a reservation is open, it refuses and lists each open launch (arm, case, repetition,
   run folder, or its `-interrupted` name if an earlier resume renamed it before it stopped, and the sessions it
   recorded, read without waiting and without following a link; a record cut, unreadable, a link or a named pipe is
-  named in a warning) with how to check by hand that no engine runs (`pgrep -af "termorch|claude|codex|pi"`, `ps
+  named in a warning) with how to check by hand that no engine runs (`pgrep -af "orcharness|claude|codex|pi"`, `ps
   -s <session>`). Once the operator checked and stopped what was left, `--resume <dir> --engines-checked` settles each
   open launch at its whole reservation, nothing measured, so the report counts it as a bound, marks its run
   interrupted (its folder renamed `-interrupted`; reason and folder kept in the settlement, so a later resume rebuilds
@@ -264,7 +264,7 @@ The cost is the API equivalent computed from token counts, not a bill: subscript
   to refuse a dry run (anything but `dryRun: false`), and reads it again under the lock. A runner finding it refuses
   to start; a lock left by a runner that died is the operator's to remove once no runner plays the campaign, never the
   runner's.
-- **ChatGPT quota**: before each Codex run, the quota of the Codex CLI's login (`termorch-kernel status` with no home, its
+- **ChatGPT quota**: before each Codex run, the quota of the Codex CLI's login (`orcharness-kernel status` with no home, its
   data, working folder, temporary files and compile caches in the campaign folder, as every probe's: `probeEnv`);
   before each Pi run, the quota of Pi's own account, read from the ChatGPT usage endpoint with the credential `pi auth
   print-bearer-token` gives this process only (never written). At 90 % or unreadable, that arm stops.
@@ -276,8 +276,8 @@ doubled for these longer cases).
 ## Commands
 
 ```sh
-cargo build --bin termorch                         # the binary the campaign runs and hashes
-cargo build -p termorch-kernel-sandbox --bin termorch-kernel-sandbox-launch   # Pi's and the checks' sandbox
+cargo build --bin orcharness                         # the binary the campaign runs and hashes
+cargo build -p orcharness-kernel-sandbox --bin orcharness-kernel-sandbox-launch   # Pi's and the checks' sandbox
 <key> | bun tools/bench/scripts/pilot.ts                 # readiness of every arm and estimate, no model call
 <key> | bun tools/bench/scripts/pilot.ts --run           # the campaign; --arms a,b to play some arms only
 <key> | bun tools/bench/scripts/pilot.ts --resume <dir>  # the same campaign after a crash, from its ledger
@@ -292,18 +292,18 @@ Before the first campaign, once, by the owner (interactive sign-ins, with the CL
 ```sh
 claude auth login --claudeai                             # Claude Code's own login (Claude subscription)
 codex login                                              # the Codex CLI's own login (ChatGPT subscription)
-pi --agent-dir ~/.pi/termorch-pilot auth login openai-codex   # Pi's pilot profile, ChatGPT subscription
+pi --agent-dir ~/.pi/orcharness-pilot auth login openai-codex   # Pi's pilot profile, ChatGPT subscription
 bun --cwd kernel/claude-sdk run build                           # the Claude Agent SDK bridge of claude-harness
 ```
 
 A campaign's results go to `results/<date>-pilot.json` and `.md` (`--name` to choose a file name, never a path), a dry
 run's to `results/` in its own folder (`<date>-dry-run.json` and `.md`), the run folders to `--data` (default
-`~/termorch-pilot-<time>`; the dry run always uses a fresh `~/.cache/termorch-pilot-dry-XXXXXX/campaign`
+`~/orcharness-pilot-<time>`; the dry run always uses a fresh `~/.cache/orcharness-pilot-dry-XXXXXX/campaign`
 and refuses `--data`; with the ledger, `campaign.json` and one folder per run under `runs/`). The dry
 run plays the whole pipeline against the fakes the tests use: `fake_claude.py`, `fake_app_server.py`, and
 `fake_openai.py` behind the real, confined Pi; it pins the fakes as the engine programs and refuses to start any
 other. It plays fake accounts of its own instead of the CLI logins (`homes` in its `Setup`, null in a campaign): every
-probe and bench run names `--claude-home` or `--codex-home` in its folder, so no termorch process reads the real
+probe and bench run names `--claude-home` or `--codex-home` in its folder, so no orcharness process reads the real
 `~/.claude` or `~/.codex`. Every arm reaches its planned Stop, the quotas are read, and planned failures play one invalid run, one error,
 one restart that loses its context and one run that looks for the oracle (caught by the detector). Pi's fake quota
 rises to 95 % before its third repetition, so the quota stop runs and is reported. Without the Claude Agent SDK
@@ -312,7 +312,7 @@ never use the bridge. The fakes write the reference solutions. The ones the fake
 campaign folder (`.references`); once the dry run ends, however it ends, they and the fakes' staging folder are
 removed and each run folder of the campaign keeps only its figures and Pi's reduced events (`wipeAnswers`): no
 worktree, Pi work or session, bench journal, `run.log` or diagnostics, which print the fakes' cells. Each dry run
-writes into a fresh folder of its own, made by `mkdtemp` (mode 0700): `~/.cache/termorch-pilot-dry-XXXXXX`
+writes into a fresh folder of its own, made by `mkdtemp` (mode 0700): `~/.cache/orcharness-pilot-dry-XXXXXX`
 (campaign in `campaign/`, fakes in `fakes/`), whose path it prints at its start and at its end; its probes (the Codex
 quota, `pi auth`, the program checks) work in it too, their temporary files and compile caches included, not in the
 system's temporary folder; outside it, only Bun keeps its own transpiler cache of the scripts in

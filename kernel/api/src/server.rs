@@ -4,13 +4,13 @@ use crate::routes::{self, State};
 use crate::transport::{default_path, Listener};
 use crate::ApiError;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use orcharness_kernel_store::journal::Journal;
+use orcharness_kernel_store::transcript;
 use std::convert::Infallible;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use termorch_kernel_store::journal::Journal;
-use termorch_kernel_store::transcript;
 use tokio::sync::Semaphore;
 
 const MAX_CONNECTIONS: usize = 16;
@@ -95,7 +95,7 @@ pub fn serve_in_background(data_dir: &Path) -> Result<PathBuf, ApiError> {
     let data_dir = data_dir.to_path_buf();
     let (ready, bound) = std::sync::mpsc::channel();
     std::thread::Builder::new()
-        .name("termorch-kernel-api".into())
+        .name("orcharness-kernel-api".into())
         .spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

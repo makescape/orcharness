@@ -1,4 +1,4 @@
-//! Installs the version termorch drives of an engine, for a machine that has none: the
+//! Installs the version orcharness drives of an engine, for a machine that has none: the
 //! official package of the release, checked by its sha256, in the data directory where
 //! the engine sandbox can read it. Codex, and an ACP agent whose entry has a release
 //! (OpenCode, [`agent`]); Claude Code has no such package to take: the account card
@@ -63,7 +63,7 @@ fn download(
     on_progress: impl Fn(u64, Option<u64>),
 ) -> Result<(), String> {
     let mut response = reqwest::blocking::Client::builder()
-        .user_agent("termorch-desktop")
+        .user_agent("orcharness-desktop")
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(30 * 60))
         .build()
@@ -97,7 +97,7 @@ pub fn codex(
     on_progress: impl Fn(u64, Option<u64>),
 ) -> Result<PathBuf, String> {
     let release =
-        termorch_kernel_engine_codex::release().ok_or("no official Codex for this machine")?;
+        orcharness_kernel_engine_codex::release().ok_or("no official Codex for this machine")?;
     let target = release.dir(data_dir);
     if target.join("codex-package.json").exists() {
         return Ok(target);
@@ -123,7 +123,7 @@ pub fn codex(
 /// `runtime/<agent>/<version>-<target>/`, which `program` of its entry then prefers to
 /// the PATH. Nothing appears there until the program is complete.
 pub fn agent(
-    agent: &termorch_kernel_engine_acp::AcpAgent,
+    agent: &orcharness_kernel_engine_acp::AcpAgent,
     data_dir: &Path,
     cancelled: &AtomicBool,
     on_progress: impl Fn(u64, Option<u64>),
@@ -224,42 +224,42 @@ mod tests {
         assert_eq!(unpacked, b"ok");
     }
 
-    /// Downloads OpenCode's real package (about 90 MB) into `TERMORCH_KERNEL_INSTALL_TEST_DIR`,
+    /// Downloads OpenCode's real package (about 90 MB) into `ORCHARNESS_KERNEL_INSTALL_TEST_DIR`,
     /// then runs it with the agent's environment: `--version` is the validated one.
     #[test]
     #[ignore = "downloads the official OpenCode package"]
     fn the_official_package_of_opencode_installs_and_runs() {
-        let dir = PathBuf::from(std::env::var_os("TERMORCH_KERNEL_INSTALL_TEST_DIR").unwrap());
-        let agent = &termorch_kernel_engine_acp::opencode::OPENCODE;
+        let dir = PathBuf::from(std::env::var_os("ORCHARNESS_KERNEL_INSTALL_TEST_DIR").unwrap());
+        let agent = &orcharness_kernel_engine_acp::opencode::OPENCODE;
         let program = super::agent(agent, &dir, &AtomicBool::new(false), |_, _| {}).unwrap();
         assert!(program.starts_with(dir.join("runtime/opencode")));
-        let mut config = termorch_kernel_engine_acp::AcpConfig::new(agent, &dir);
+        let mut config = orcharness_kernel_engine_acp::AcpConfig::new(agent, &dir);
         config.program = vec![program.into()];
         let version = config.installed_version().unwrap();
         assert_eq!(
             version.as_deref(),
-            Some(termorch_kernel_engine_acp::opencode::OPENCODE_VERSION)
+            Some(orcharness_kernel_engine_acp::opencode::OPENCODE_VERSION)
         );
         // Already there: nothing downloaded again.
         let again = super::agent(agent, &dir, &AtomicBool::new(true), |_, _| {}).unwrap();
         assert!(again.is_file());
     }
 
-    /// Downloads the real package (about 150 MB) into `TERMORCH_KERNEL_INSTALL_TEST_DIR`.
+    /// Downloads the real package (about 150 MB) into `ORCHARNESS_KERNEL_INSTALL_TEST_DIR`.
     #[test]
     #[ignore = "downloads the official Codex package"]
     fn the_official_package_installs_and_runs() {
-        let dir = PathBuf::from(std::env::var_os("TERMORCH_KERNEL_INSTALL_TEST_DIR").unwrap());
+        let dir = PathBuf::from(std::env::var_os("ORCHARNESS_KERNEL_INSTALL_TEST_DIR").unwrap());
         let target = codex(&dir, &AtomicBool::new(false), |_, _| {}).unwrap();
         let binary = target
             .join("bin/codex")
             .with_extension(std::env::consts::EXE_EXTENSION);
-        let mut config = termorch_kernel_engine_codex::CodexConfig::isolated(&dir);
+        let mut config = orcharness_kernel_engine_codex::CodexConfig::isolated(&dir);
         config.program = vec![binary.into()];
         let version = config.installed_version().unwrap();
         assert_eq!(
             version.as_deref(),
-            Some(termorch_kernel_engine_codex::CODEX_VERSION)
+            Some(orcharness_kernel_engine_codex::CODEX_VERSION)
         );
     }
 }

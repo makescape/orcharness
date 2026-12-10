@@ -1,15 +1,15 @@
 //! DEV-ESC-84: the values of the task's secret files are masked in every form a
 //! cell may print them in, taint the task, and never reach the journal.
 use crate::support::{git, python, tempdir, Collect};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use termorch_kernel::engine::{
+use orcharness_kernel::engine::{
     render_result, Engine, EngineError, EngineStep, ScriptedEngine, ToolResult,
 };
-use termorch_kernel::permissions::{Decision, PermissionMode, StaticApprover};
-use termorch_kernel::redact::REDACTED;
-use termorch_kernel::taint::TaintSource;
-use termorch_kernel::{Harness, HarnessConfig};
+use orcharness_kernel::permissions::{Decision, PermissionMode, StaticApprover};
+use orcharness_kernel::redact::REDACTED;
+use orcharness_kernel::taint::TaintSource;
+use orcharness_kernel::{Harness, HarnessConfig};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// No known token format: only its file says it is a secret.
 const VALUE: &str = "Tr0ub4dor-and-3-horses";
@@ -76,9 +76,9 @@ pub(crate) fn plain_forms(value: &str) -> Vec<String> {
     ]
 }
 
-/// Every file termorch wrote in `data` but the task's folder and its history,
+/// Every file orcharness wrote in `data` but the task's folder and its history,
 /// which hold `.env` itself: the journal (SQLite and its WAL) and the transcripts.
-pub(crate) fn written_by_termorch(data: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+pub(crate) fn written_by_orcharness(data: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut found = Vec::new();
     let mut folders = vec![data.to_path_buf()];
     while let Some(folder) = folders.pop() {
@@ -99,7 +99,7 @@ pub(crate) fn written_by_termorch(data: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 }
 
 fn assert_absent_from(data: &Path, value: &str) {
-    let files = written_by_termorch(data);
+    let files = written_by_orcharness(data);
     assert!(
         files
             .iter()
@@ -120,7 +120,7 @@ fn assert_absent_from(data: &Path, value: &str) {
     }
 }
 
-fn masked_forms(task: &termorch_kernel::Task) -> Vec<String> {
+fn masked_forms(task: &orcharness_kernel::Task) -> Vec<String> {
     let mut forms: Vec<String> = task
         .taint()
         .iter()

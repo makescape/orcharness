@@ -4,10 +4,10 @@
 //! model and the window read the same state.
 use super::graph::PlanNode;
 use crate::harness::workers::{pending_card, WorkerState};
+use orcharness_kernel_store::journal::Event;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use termorch_kernel_store::journal::Event;
 
 /// Where a node of a plan stands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -1,10 +1,10 @@
 {
-  "format": "termorch-ladder-matrix/1",
+  "format": "orcharness-ladder-matrix/1",
   "comment": "Models and efforts the ladder compares. Adding a model released tomorrow is one line here; it must also be priced in kernel/core/src/harness/budget/prices.rs, or the preflight refuses it. Efforts are listed from lowest to highest: a higher effort inherits the tiers the effort below it saturated.",
   "providers": {
     "claude": {
       "native": "claude@natif",
-      "harness": "claude@termorch",
+      "harness": "claude@orcharness",
       "nativeFlags": ["claude.sdk=off", "runtime.context=off", "runtime.verify=off"],
       "harnessFlags": ["claude.sdk=on", "runtime.context=off", "runtime.verify=off"],
       "modelOption": "--claude-model",
@@ -17,7 +17,7 @@
     },
     "codex": {
       "native": "codex@natif",
-      "harness": "codex@termorch",
+      "harness": "codex@orcharness",
       "nativeFlags": ["runtime.context=off", "runtime.verify=off"],
       "harnessFlags": ["runtime.context=off", "runtime.verify=off"],
       "modelOption": "--model",

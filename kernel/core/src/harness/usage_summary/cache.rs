@@ -3,9 +3,9 @@
 //! engines' `usage`), per conversation: what the bench measures of a run
 //! ([`cache_trace`]), and the misses of a real session as they happen ([`CacheWatch`],
 //! journaled `cache.miss`).
+use orcharness_kernel_store::journal::Event;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use termorch_kernel_store::journal::Event;
 
 /// What a miss must be over: below it, the cache's breakpoints alone explain it.
 pub const NOISE_FLOOR_TOKENS: u64 = 1024;

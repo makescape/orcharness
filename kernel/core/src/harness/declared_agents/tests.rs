@@ -76,7 +76,7 @@ fn names(agents: &DeclaredAgents) -> Vec<(&str, &str)> {
 }
 
 #[test]
-fn trusted_agents_come_first_then_the_users_then_termorch_kernel_s() {
+fn trusted_agents_come_first_then_the_users_then_orcharness_kernel_s() {
     let dir = tempfile::tempdir().unwrap();
     let (root, user) = (dir.path().join("repo"), dir.path().join("user"));
     write(
@@ -86,18 +86,18 @@ fn trusted_agents_come_first_then_the_users_then_termorch_kernel_s() {
     );
     write(
         &root,
-        "app/.termorch/agents/reviewer.md",
+        "app/.orcharness/agents/reviewer.md",
         &agent("reviewer", "model: codex:strong\n"),
     );
     write(
         &root,
-        ".termorch/agents/tester.md",
+        ".orcharness/agents/tester.md",
         &agent(
             "tester",
             "model: fast\nskills: [review]\nmcp: [github, absent]\n",
         ),
     );
-    write(&root, ".termorch/agents/broken.md", "no front matter");
+    write(&root, ".orcharness/agents/broken.md", "no front matter");
     write(
         &user,
         "explorer.md",
@@ -111,18 +111,18 @@ fn trusted_agents_come_first_then_the_users_then_termorch_kernel_s() {
     write(&user, "notes.txt", "not an agent");
     let trusted = Declarations::read_down(&root, "app").items;
     let agents = resolve(&root, &trusted, Some(&user), &["github".to_owned()]);
-    let user_root = termorch_kernel_platform::canonicalize(&user).unwrap();
+    let user_root = orcharness_kernel_platform::canonicalize(&user).unwrap();
     let shown = |name: &str| user_root.join(name).display().to_string();
     let (explorer, review) = (shown("explorer.md"), shown("codex-review.md"));
     assert_eq!(
         names(&agents),
         [
-            ("reviewer", "app/.termorch/agents/reviewer.md"),
-            ("tester", ".termorch/agents/tester.md"),
+            ("reviewer", "app/.orcharness/agents/reviewer.md"),
+            ("tester", ".orcharness/agents/tester.md"),
             ("codex-review", review.as_str()),
             ("explorer", explorer.as_str()),
         ],
-        "the deepest folder wins, the user's own codex-review replaces termorch's"
+        "the deepest folder wins, the user's own codex-review replaces orcharness's"
     );
     let reviewer = &agents.agents[0];
     assert_eq!(
@@ -153,17 +153,17 @@ fn trusted_agents_come_first_then_the_users_then_termorch_kernel_s() {
         .collect();
     let has = |part: &str| reasons.iter().any(|r| r.contains(part));
     assert!(
-        has(".termorch/agents/broken.md: no YAML header"),
+        has(".orcharness/agents/broken.md: no YAML header"),
         "{reasons:?}"
     );
     assert!(has(
-        ".claude/agents/reviewer.md: same name as app/.termorch/agents/reviewer.md"
+        ".claude/agents/reviewer.md: same name as app/.orcharness/agents/reviewer.md"
     ));
     assert!(has("claude catalog unreadable (not signed in)"));
     assert!(has("skill \"review\" missing from the task"));
     assert!(has("MCP server \"absent\" missing from the task"));
     assert!(has("a sub-agent does not call them yet"));
-    assert!(has("termorch:codex-review: same name as"));
+    assert!(has("orcharness:codex-review: same name as"));
 
     let block = agents.block().unwrap();
     assert!(block.starts_with("# Agents\n\n"));
@@ -179,26 +179,29 @@ fn trusted_agents_come_first_then_the_users_then_termorch_kernel_s() {
     assert!(journal["agents"][0].get("instructions").is_none());
     assert_eq!(journal["agents"][0]["sha256"].as_str().unwrap().len(), 64);
     assert!(agents.same_as(&journal));
-    // What the model reads of ours never names termorch beside its sandbox (DEV-ESC-60).
+    // What the model reads of ours never names orcharness beside its sandbox (DEV-ESC-60).
     for text in [
         block,
         &agents.change_note(),
         &DeclaredAgents::default().change_note(),
     ] {
         assert_eq!(
-            crate::engine::termorch_kernel_beside_sandbox(text),
+            crate::engine::orcharness_kernel_beside_sandbox(text),
             Vec::<String>::new()
         );
     }
 }
 
 #[test]
-fn termorch_kernel_ships_the_codex_review_and_an_untrusted_agent_is_never_read() {
+fn orcharness_kernel_ships_the_codex_review_and_an_untrusted_agent_is_never_read() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write(root, ".claude/agents/reviewer.md", &agent("reviewer", ""));
     let agents = resolve(root, &[], None, &[]);
-    assert_eq!(names(&agents), [("codex-review", "termorch:codex-review")]);
+    assert_eq!(
+        names(&agents),
+        [("codex-review", "orcharness:codex-review")]
+    );
     let review = &agents.agents[0];
     assert_eq!(review.origin, AgentOrigin::Builtin);
     assert_eq!(
@@ -211,7 +214,7 @@ fn termorch_kernel_ships_the_codex_review_and_an_untrusted_agent_is_never_read()
     assert!(review.instructions.contains("most severe first"));
     assert!(agents.warnings.is_empty(), "{:?}", agents.warnings);
     assert_eq!(
-        crate::engine::termorch_kernel_beside_sandbox(&review.instructions),
+        crate::engine::orcharness_kernel_beside_sandbox(&review.instructions),
         Vec::<String>::new()
     );
     assert!(!agents.same_as(&serde_json::Value::Null));
@@ -221,16 +224,20 @@ fn termorch_kernel_ships_the_codex_review_and_an_untrusted_agent_is_never_read()
 fn an_agent_changed_since_its_trust_is_left_out() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    write(root, ".termorch/agents/reviewer.md", &agent("reviewer", ""));
+    write(
+        root,
+        ".orcharness/agents/reviewer.md",
+        &agent("reviewer", ""),
+    );
     let trusted = Declarations::read(root).items;
     assert_eq!(resolve(root, &trusted, None, &[]).agents.len(), 2);
     write(
         root,
-        ".termorch/agents/reviewer.md",
+        ".orcharness/agents/reviewer.md",
         &agent("reviewer", "model: codex:gpt-a\n"),
     );
     let after = resolve(root, &trusted, None, &[]);
-    assert_eq!(names(&after), [("codex-review", "termorch:codex-review")]);
+    assert_eq!(names(&after), [("codex-review", "orcharness:codex-review")]);
     assert!(after.warnings[0].reason.contains("changed"));
 }
 

@@ -3,13 +3,13 @@
 //! for a place. The task reopened takes the next message. An interruption of the cell is
 //! said to the model in words.
 use crate::support::{repo, tempdir, Collect};
+use orcharness_kernel::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
+use orcharness_kernel::permissions::{Decision, PermissionMode, StaticApprover};
+use orcharness_kernel::{Harness, HarnessConfig, HarnessError};
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use termorch_kernel::engine::{Engine, EngineError, EngineStep, ScriptedEngine, ToolResult};
-use termorch_kernel::permissions::{Decision, PermissionMode, StaticApprover};
-use termorch_kernel::{Harness, HarnessConfig, HarnessError};
 
 /// How long a silent fake lives, whatever production clock the harness keeps: past it the
 /// fake ends its turn by itself, so a stop that is not seen fails the test instead of hanging it.
@@ -36,7 +36,7 @@ fn open(dir: &Path, adjust: impl FnOnce(&mut HarnessConfig)) -> Harness {
 struct Silent {
     said: Vec<String>,
     until: Option<Instant>,
-    stop: termorch_kernel::engine::StopProbe,
+    stop: orcharness_kernel::engine::StopProbe,
     /// Two stops raised from inside this engine's wait, so the harness cannot see the first
     /// between two steps: the first, then, right after the probe saw it and before this
     /// engine returns, a second of another reason (a close overwriting the stop of a
@@ -47,7 +47,7 @@ struct Silent {
 const FIRST_STOP: &str = "the session that started this worker was stopped";
 
 struct Restop {
-    control: termorch_kernel::harness::TurnControl,
+    control: orcharness_kernel::harness::TurnControl,
     /// Set once the second stop was raised.
     second: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -64,7 +64,7 @@ impl Silent {
 
     fn stopped_twice(
         mut self,
-        control: termorch_kernel::harness::TurnControl,
+        control: orcharness_kernel::harness::TurnControl,
         second: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         self.restop = Some(Restop { control, second });
@@ -82,7 +82,7 @@ impl Engine for Silent {
         Ok(())
     }
 
-    fn watch_stop(&mut self, stop: termorch_kernel::engine::StopProbe) {
+    fn watch_stop(&mut self, stop: orcharness_kernel::engine::StopProbe) {
         self.stop = stop;
     }
 
@@ -114,7 +114,7 @@ impl Engine for Silent {
 }
 
 fn stop_after(
-    control: termorch_kernel::harness::TurnControl,
+    control: orcharness_kernel::harness::TurnControl,
     after: Duration,
 ) -> std::thread::JoinHandle<Instant> {
     std::thread::spawn(move || {
@@ -185,12 +185,12 @@ fn a_stop_ends_a_turn_whose_engine_is_silent_and_the_reopened_task_takes_the_nex
 /// again under another reason once it saw the first stop.
 struct SilentAgents(
     Option<(
-        termorch_kernel::harness::TurnControl,
+        orcharness_kernel::harness::TurnControl,
         Arc<std::sync::atomic::AtomicBool>,
     )>,
 );
 
-impl termorch_kernel::harness::AgentSource for SilentAgents {
+impl orcharness_kernel::harness::AgentSource for SilentAgents {
     fn connect(
         &self,
         _engine: &str,
@@ -311,7 +311,7 @@ impl Engine for NativeSilent {
         self.0.start_turn(consigne)
     }
 
-    fn watch_stop(&mut self, stop: termorch_kernel::engine::StopProbe) {
+    fn watch_stop(&mut self, stop: orcharness_kernel::engine::StopProbe) {
         self.0.watch_stop(stop);
     }
 
@@ -375,7 +375,7 @@ impl Engine for Records {
 /// Sub-agents whose engine takes 600 ms to connect.
 struct SlowAgents(Arc<std::sync::atomic::AtomicBool>);
 
-impl termorch_kernel::harness::AgentSource for SlowAgents {
+impl orcharness_kernel::harness::AgentSource for SlowAgents {
     fn connect(
         &self,
         _engine: &str,
@@ -505,7 +505,7 @@ const USER_STOP: &str = "stopped by the user";
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn stop_admitted_after(
-    control: termorch_kernel::harness::TurnControl,
+    control: orcharness_kernel::harness::TurnControl,
     after: Duration,
 ) -> std::thread::JoinHandle<Instant> {
     std::thread::spawn(move || {
@@ -515,7 +515,7 @@ fn stop_admitted_after(
     })
 }
 
-fn ends(harness: &Harness, task: &str) -> Vec<termorch_kernel::journal::Event> {
+fn ends(harness: &Harness, task: &str) -> Vec<orcharness_kernel::journal::Event> {
     harness
         .journal()
         .task_events(task)
@@ -529,7 +529,7 @@ fn ends(harness: &Harness, task: &str) -> Vec<termorch_kernel::journal::Event> {
 /// the probe an engine watches, with nothing running, so no timing decides it.
 #[test]
 fn the_first_reason_of_a_user_stop_holds() {
-    let control = termorch_kernel::harness::TurnControl::default();
+    let control = orcharness_kernel::harness::TurnControl::default();
     let admitted = control.admit();
     assert!(control.stop_admitted(USER_STOP));
     assert!(control.stop_admitted("un second arrêt"));
@@ -785,7 +785,7 @@ fn a_user_stop_leaves_a_background_command_of_an_earlier_turn_running() {
             EngineStep::UseTool {
                 id: "c1".into(),
                 name: "run_code".into(),
-                input: json!({ "code": "job = termorch.start_job(['/bin/sh', '-c', 'sleep 2; echo done > late.txt'])" }),
+                input: json!({ "code": "job = orcharness.start_job(['/bin/sh', '-c', 'sleep 2; echo done > late.txt'])" }),
             },
             EngineStep::Say {
                 text: "Lancé.".into(),

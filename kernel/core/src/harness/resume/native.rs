@@ -5,9 +5,9 @@
 //! starts again. The files the engine keeps of it go with the task.
 use super::super::{Harness, HarnessError};
 use crate::engine::Engine;
+use orcharness_kernel_store::journal::Event;
 use serde_json::json;
 use std::path::PathBuf;
-use termorch_kernel_store::journal::Event;
 
 /// The session a task last ran in on one engine, as the journal names it.
 #[derive(Debug, Clone, PartialEq)]
@@ -150,7 +150,7 @@ impl Harness {
 
     /// Removes what the engines kept of every session the task journaled with its folders
     /// (`caches` of `engine.<id>.session`): only that session's own files, under a root
-    /// termorch controls ([`super::super::runtime::delete_session_files`]).
+    /// orcharness controls ([`super::super::runtime::delete_session_files`]).
     pub(in crate::harness) fn delete_native_sessions(
         &self,
         task_id: &str,

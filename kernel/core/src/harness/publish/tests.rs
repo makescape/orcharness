@@ -4,9 +4,9 @@ use super::*;
 use crate::flags::Flags;
 use crate::harness::{HarnessConfig, NullSink};
 use crate::permissions::{Decision, StaticApprover};
+use orcharness_kernel_git::Worktree;
 use std::process::Command;
 use std::sync::Arc;
-use termorch_kernel_git::Worktree;
 
 const TASK: &str = "desk-42";
 
@@ -239,7 +239,7 @@ fn an_automatic_plan_coordinator_never_publishes() {
     );
     assert!(git_fails(
         &f.bare,
-        &["rev-parse", "--verify", "refs/heads/termorch/desk-42"]
+        &["rev-parse", "--verify", "refs/heads/orcharness/desk-42"]
     ));
 }
 
@@ -271,17 +271,17 @@ fn an_automatic_plan_worker_never_publishes() {
     );
     assert!(git_fails(
         &f.bare,
-        &["rev-parse", "--verify", "refs/heads/termorch/worker"]
+        &["rev-parse", "--verify", "refs/heads/orcharness/worker"]
     ));
 }
 
 #[test]
 fn a_checkpoint_containing_attachments_is_refused_before_publication() {
     let f = Fixture::new(true);
-    let attachment = f.repo.join(".termorch-attachments/batch");
+    let attachment = f.repo.join(".orcharness-attachments/batch");
     std::fs::create_dir_all(&attachment).unwrap();
     std::fs::write(attachment.join("private.txt"), "private").unwrap();
-    git(&f.repo, &["add", "-f", ".termorch-attachments"]);
+    git(&f.repo, &["add", "-f", ".orcharness-attachments"]);
     git(&f.repo, &["commit", "-q", "-m", "old checkpoint"]);
     let commit = git(&f.repo, &["rev-parse", "HEAD"]);
     git(
@@ -293,14 +293,14 @@ fn a_checkpoint_containing_attachments_is_refused_before_publication() {
     assert!(said.contains("attachments"), "{said}");
     assert!(git_fails(
         &f.repo,
-        &["rev-parse", "--verify", "refs/heads/termorch/desk-42"]
+        &["rev-parse", "--verify", "refs/heads/orcharness/desk-42"]
     ));
 }
 
 #[test]
 fn a_checkpoint_containing_a_unicode_attachment_alias_is_refused_before_publication() {
     let f = Fixture::new(true);
-    let name = ".TERMORCH-ATTACHMENTſ";
+    let name = ".ORCHARNESS-ATTACHMENTſ";
     let attachment = f.repo.join(name).join("batch");
     std::fs::create_dir_all(&attachment).unwrap();
     std::fs::write(attachment.join("private.txt"), "private").unwrap();
@@ -315,7 +315,7 @@ fn a_checkpoint_containing_a_unicode_attachment_alias_is_refused_before_publicat
     assert!(said.contains("attachments"), "{said}");
     assert!(git_fails(
         &f.repo,
-        &["rev-parse", "--verify", "refs/heads/termorch/desk-42"]
+        &["rev-parse", "--verify", "refs/heads/orcharness/desk-42"]
     ));
 }
 
@@ -328,7 +328,7 @@ fn with_the_flag_off_nothing_is_done_or_journaled() {
     assert!(!f.kinds().iter().any(|k| k.starts_with("task.publish")));
     assert!(git_fails(
         &f.repo,
-        &["rev-parse", "--verify", "refs/heads/termorch/desk-42"]
+        &["rev-parse", "--verify", "refs/heads/orcharness/desk-42"]
     ));
 }
 
@@ -347,7 +347,7 @@ fn never_during_a_turn() {
     assert_eq!(f.kinds().last().unwrap(), "turn.started");
     assert!(git_fails(
         &f.repo,
-        &["rev-parse", "--verify", "refs/heads/termorch/desk-42"]
+        &["rev-parse", "--verify", "refs/heads/orcharness/desk-42"]
     ));
 }
 
@@ -393,7 +393,7 @@ fn an_empty_change_is_refused() {
     assert_eq!(f.refused().len(), 2);
     assert!(git_fails(
         &f.bare,
-        &["rev-parse", "--verify", "refs/heads/termorch/desk-42"]
+        &["rev-parse", "--verify", "refs/heads/orcharness/desk-42"]
     ));
 }
 
@@ -401,18 +401,18 @@ fn an_empty_change_is_refused() {
 fn an_existing_local_branch_is_never_overwritten() {
     let f = Fixture::new(true);
     f.change("new.txt", "x\n");
-    git(&f.repo, &["branch", "termorch/mine"]);
-    let before = git(&f.repo, &["rev-parse", "termorch/mine"]);
+    git(&f.repo, &["branch", "orcharness/mine"]);
+    let before = git(&f.repo, &["rev-parse", "orcharness/mine"]);
     let request = PublishRequest {
         branch: Some("mine".into()),
         ..Default::default()
     };
     let said = reason(f.publish(&request));
     assert!(said.contains("already exists in the project"), "{said}");
-    assert_eq!(git(&f.repo, &["rev-parse", "termorch/mine"]), before);
+    assert_eq!(git(&f.repo, &["rev-parse", "orcharness/mine"]), before);
     assert!(git_fails(
         &f.bare,
-        &["rev-parse", "--verify", "refs/heads/termorch/mine"]
+        &["rev-parse", "--verify", "refs/heads/orcharness/mine"]
     ));
 }
 
@@ -422,18 +422,18 @@ fn an_existing_remote_branch_is_never_overwritten() {
     f.change("new.txt", "x\n");
     git(
         &f.repo,
-        &["push", "-q", "origin", "main:refs/heads/termorch/desk-42"],
+        &["push", "-q", "origin", "main:refs/heads/orcharness/desk-42"],
     );
-    let before = git(&f.bare, &["rev-parse", "refs/heads/termorch/desk-42"]);
+    let before = git(&f.bare, &["rev-parse", "refs/heads/orcharness/desk-42"]);
     let said = reason(f.publish(&PublishRequest::default()));
     assert!(said.contains("already exists on origin"), "{said}");
     assert_eq!(
-        git(&f.bare, &["rev-parse", "refs/heads/termorch/desk-42"]),
+        git(&f.bare, &["rev-parse", "refs/heads/orcharness/desk-42"]),
         before
     );
     assert!(git_fails(
         &f.repo,
-        &["rev-parse", "--verify", "refs/heads/termorch/desk-42"]
+        &["rev-parse", "--verify", "refs/heads/orcharness/desk-42"]
     ));
 }
 
@@ -464,13 +464,13 @@ fn a_push_the_remote_refuses_leaves_no_local_branch() {
     assert!(said.contains("was removed"), "{said}");
     assert!(git_fails(
         &f.repo,
-        &["rev-parse", "--verify", "refs/heads/termorch/desk-42"]
+        &["rev-parse", "--verify", "refs/heads/orcharness/desk-42"]
     ));
     assert_eq!(f.user_state(), before);
     // A retry once the remote accepts publishes cleanly.
     git(&f.bare, &["config", "--unset", "receive.maxInputSize"]);
     let published = f.publish(&PublishRequest::default()).unwrap();
-    assert_eq!(published.branch, "termorch/desk-42");
+    assert_eq!(published.branch, "orcharness/desk-42");
 }
 
 #[test]
@@ -482,7 +482,7 @@ fn a_project_without_origin_is_refused() {
     assert!(said.contains("origin"), "{said}");
     assert!(git_fails(
         &f.repo,
-        &["rev-parse", "--verify", "refs/heads/termorch/desk-42"]
+        &["rev-parse", "--verify", "refs/heads/orcharness/desk-42"]
     ));
 }
 
@@ -505,7 +505,7 @@ fn one_commit_on_the_base_with_the_checkpoint_tree_and_the_project_untouched() {
     let published = f.publish(&request).unwrap();
 
     let after = f.user_state();
-    let new_branch = format!("refs/heads/termorch/fix-data {}", published.commit);
+    let new_branch = format!("refs/heads/orcharness/fix-data {}", published.commit);
     let mut expected = before.clone();
     // Only one new ref among the branches.
     let mut refs: Vec<&str> = expected[4].lines().collect();
@@ -544,7 +544,7 @@ fn one_commit_on_the_base_with_the_checkpoint_tree_and_the_project_untouched() {
     assert_eq!(files, ["data.csv", "new.txt"]);
     // On origin: the commit, and none of the checkpoint commits.
     assert_eq!(
-        git(&f.bare, &["rev-parse", "refs/heads/termorch/fix-data"]),
+        git(&f.bare, &["rev-parse", "refs/heads/orcharness/fix-data"]),
         published.commit
     );
     for private in [&first, &checkpoint] {
@@ -553,14 +553,14 @@ fn one_commit_on_the_base_with_the_checkpoint_tree_and_the_project_untouched() {
             "{private} was pushed"
         );
     }
-    assert!(git(&f.bare, &["for-each-ref", "refs/termorch", "refs/tags"]).is_empty());
+    assert!(git(&f.bare, &["for-each-ref", "refs/orcharness", "refs/tags"]).is_empty());
     // A local remote is no platform: no address, which is not an error.
     assert_eq!(published.pull_request, None);
     assert!(!published.tainted);
     let events = f.events();
     let (kind, payload) = events.last().unwrap();
     assert_eq!(kind, "task.changes_published");
-    assert_eq!(payload["branch"], "termorch/fix-data");
+    assert_eq!(payload["branch"], "orcharness/fix-data");
     assert_eq!(payload["commit"], published.commit.as_str());
     assert_eq!(payload["tainted"], false);
     assert!(payload["pullRequest"].is_null());
@@ -595,7 +595,7 @@ fn a_tainted_task_is_refused_unless_the_human_lifts_it_and_the_journal_keeps_tha
     assert_eq!(f.user_state(), before);
     assert!(git_fails(
         &f.bare,
-        &["rev-parse", "--verify", "refs/heads/termorch/desk-42"]
+        &["rev-parse", "--verify", "refs/heads/orcharness/desk-42"]
     ));
     let (kind, payload) = f.events().pop().unwrap();
     assert_eq!(kind, "task.publish_refused");
@@ -638,7 +638,7 @@ fn an_untainted_publication_journals_no_override() {
 fn the_default_message_comes_from_the_title() {
     assert_eq!(
         message_for("t", &PublishRequest::default()).unwrap(),
-        "Changes of termorch-kernel task t"
+        "Changes of orcharness-kernel task t"
     );
     let long = PublishRequest {
         title: Some("x".repeat(100)),
@@ -675,7 +675,7 @@ fn a_credential_in_the_remote_url_never_reaches_the_journal_or_the_error() {
     assert!(!journal.contains("s3cret-token"), "{journal}");
     assert!(git_fails(
         &f.repo,
-        &["rev-parse", "--verify", "refs/heads/termorch/desk-42"]
+        &["rev-parse", "--verify", "refs/heads/orcharness/desk-42"]
     ));
 
     // Published through an `insteadOf` to the local remote: the journal keeps the URL without userinfo.
@@ -723,7 +723,7 @@ fn without_gh_the_address_of_a_new_pull_request_is_given() {
     assert_eq!(
         published.pull_request,
         Some(PullRequest::Compare {
-            url: "https://github.com/o/r/compare/termorch/desk-42?expand=1".into()
+            url: "https://github.com/o/r/compare/orcharness/desk-42?expand=1".into()
         })
     );
     assert_eq!(published.pull_request_error, None);
@@ -790,7 +790,7 @@ fn a_signed_in_gh_opens_a_draft_for_the_branch() {
             "create",
             "--draft",
             "--repo=github.com/o/r",
-            "--head=termorch/desk-42"
+            "--head=orcharness/desk-42"
         ]
     );
     assert_eq!(create[5], "--title=--title trap");
@@ -828,7 +828,7 @@ fn nothing_left(f: &Fixture, before: &[String]) {
     assert_eq!(f.user_state(), before);
     assert!(git_fails(
         &f.bare,
-        &["rev-parse", "--verify", "refs/heads/termorch/desk-42"]
+        &["rev-parse", "--verify", "refs/heads/orcharness/desk-42"]
     ));
     let reversed: String = VALUE.chars().rev().collect();
     for (kind, payload) in f.events() {
@@ -1054,7 +1054,7 @@ fn the_scan_finds_a_value_across_chunks_and_says_what_it_did_not_read() {
     std::fs::write(f.worktree.path.join("small.txt"), "rien\n").unwrap();
     let checkpoint = f.change("z.txt", "z\n");
     let entries =
-        termorch_kernel_git::publish::added_or_modified(&f.repo, &f.worktree.base, &checkpoint)
+        orcharness_kernel_git::publish::added_or_modified(&f.repo, &f.worktree.base, &checkpoint)
             .unwrap();
     let wt: &Path = &f.worktree.path;
     let known = guard::known_values(&[wt], None);

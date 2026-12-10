@@ -1,13 +1,13 @@
 //! The DTOs and input checks of the harness surface, shared by the embedded calls
-//! and the RPC of `termorch-kernel-server`. Inputs are checked here, at the border.
+//! and the RPC of `orcharness-kernel-server`. Inputs are checked here, at the border.
 use crate::attachments::{self, AttachmentInput, ImageInput, Turn};
+use orcharness_kernel_core::engine::ModelChoice;
+use orcharness_kernel_core::permissions::{Answer, Card, Decision, PermissionMode, Scope};
+use orcharness_rpc::session::SubscribedTask;
 use serde::Serialize;
 use std::path::PathBuf;
-use termorch_kernel_core::engine::ModelChoice;
-use termorch_kernel_core::permissions::{Answer, Card, Decision, PermissionMode, Scope};
-use termorch_rpc::session::SubscribedTask;
 
-pub use termorch_rpc::models::{CatalogModel, ModelCatalogView};
+pub use orcharness_rpc::models::{CatalogModel, ModelCatalogView};
 
 /// Longest consigne accepted from the window.
 const MAX_CONSIGNE: usize = 64 * 1024;
@@ -19,13 +19,13 @@ pub struct StatusView {
     pub review_protocol: u32,
     pub question_protocol: u32,
     #[serde(flatten)]
-    pub approvals: termorch_rpc::session::ApprovalCapabilities,
+    pub approvals: orcharness_rpc::session::ApprovalCapabilities,
     #[serde(flatten)]
-    pub steering: termorch_rpc::session::SteeringCapabilities,
+    pub steering: orcharness_rpc::session::SteeringCapabilities,
     #[serde(flatten)]
-    pub shell: termorch_rpc::session::ShellCapabilities,
+    pub shell: orcharness_rpc::session::ShellCapabilities,
     #[serde(flatten)]
-    pub agents: termorch_rpc::session::AgentCapabilities,
+    pub agents: orcharness_rpc::session::AgentCapabilities,
     /// Checkpoint-backed turn undo and redo.
     pub turn_edit_protocol: u32,
     /// Manual compaction of an idle runtime context, when built.
@@ -48,21 +48,21 @@ pub struct StatusView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prepare_protocol: Option<u32>,
     /// `harness_send` with `engine`: the open session switches engine between two turns
-    /// (`termorch_rpc::session::SendEngine`). Absent from an older host, which ignores
+    /// (`orcharness_rpc::session::SendEngine`). Absent from an older host, which ignores
     /// `engine` and sends on the session's engine.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine_switch_protocol: Option<u32>,
-    /// The version of the wire this machine speaks (`termorch_rpc::PROTOCOL_VERSION`).
-    /// Absent from an older machine. termorcli refuses a daemon that announces another version,
+    /// The version of the wire this machine speaks (`orcharness_rpc::PROTOCOL_VERSION`).
+    /// Absent from an older machine. orcli refuses a daemon that announces another version,
     /// or none.
     pub rpc_protocol: u32,
     pub available: bool,
     pub reason: Option<String>,
     pub sandbox: Option<&'static str>,
-    /// Why this machine runs without sandbox (`host`, termorch-kernel-server only): what Landlock
-    /// lacks there, or `TERMORCH_KERNEL_SANDBOX=host`. Under `landlock` without user namespaces,
+    /// Why this machine runs without sandbox (`host`, orcharness-kernel-server only): what Landlock
+    /// lacks there, or `ORCHARNESS_KERNEL_SANDBOX=host`. Under `landlock` without user namespaces,
     /// why the confinement is partial and what it loses (`partial_reason`). Absent from an
-    /// older termorch-kernel-server.
+    /// older orcharness-kernel-server.
     pub sandbox_reason: Option<&'static str>,
     pub python: Option<String>,
     pub data_dir: Option<String>,
@@ -71,8 +71,8 @@ pub struct StatusView {
     pub engine_sandbox: bool,
     /// Where the flag's value comes from (`default`, `file`, `env`, `cli`), for
     /// « Réglages → Sandbox »; `None` when the harness is unavailable.
-    pub engine_sandbox_source: Option<termorch_kernel_core::flags::Source>,
-    /// Version of termorch on this machine (`termorch_kernel_core::VERSION`), even when the harness is unavailable.
+    pub engine_sandbox_source: Option<orcharness_kernel_core::flags::Source>,
+    /// Version of orcharness on this machine (`orcharness_kernel_core::VERSION`), even when the harness is unavailable.
     pub version: &'static str,
 }
 
@@ -81,7 +81,7 @@ pub struct StatusView {
 pub struct Snapshot {
     pub tasks: Vec<SubscribedTask>,
     pub cards: Vec<Card>,
-    pub questions: Vec<termorch_kernel_core::questions::QuestionRequest>,
+    pub questions: Vec<orcharness_kernel_core::questions::QuestionRequest>,
 }
 
 /// Becomes a file and branch name in the harness: letters, digits, `-`, `_`.
@@ -126,7 +126,7 @@ pub fn checkpoint(value: &str) -> Result<String, String> {
     }
 }
 
-pub use termorch_rpc::session::ForkView;
+pub use orcharness_rpc::session::ForkView;
 
 fn consigne(value: String) -> Result<String, String> {
     if value.trim().is_empty() {
@@ -210,7 +210,7 @@ pub fn folder(value: &str) -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err(format!("the folder must be an absolute path: {value}"));
     }
-    let path = termorch_kernel_platform::canonicalize(&path)
+    let path = orcharness_kernel_platform::canonicalize(&path)
         .map_err(|e| format!("folder {value}: {e}"))?;
     if !path.is_dir() {
         return Err(format!("{} is not a folder", path.display()));
@@ -272,8 +272,8 @@ pub struct JournalEventView {
 /// Longest payload sent to the window, in characters of JSON.
 const MAX_PAYLOAD: usize = 4 * 1024;
 
-impl From<termorch_kernel_store::journal::Event> for JournalEventView {
-    fn from(event: termorch_kernel_store::journal::Event) -> Self {
+impl From<orcharness_kernel_store::journal::Event> for JournalEventView {
+    fn from(event: orcharness_kernel_store::journal::Event) -> Self {
         let text = event.payload.to_string();
         let payload = if text.chars().count() > MAX_PAYLOAD {
             serde_json::json!({ "truncated": text.chars().take(MAX_PAYLOAD).collect::<String>() })
@@ -291,7 +291,7 @@ impl From<termorch_kernel_store::journal::Event> for JournalEventView {
     }
 }
 
-pub use termorch_rpc::accounts::InstallProgress;
+pub use orcharness_rpc::accounts::InstallProgress;
 
 #[cfg(test)]
 mod tests {
@@ -335,7 +335,7 @@ mod tests {
         assert!(folder(dir.path().join("absent").to_str().unwrap()).is_err());
         assert_eq!(
             folder(dir.path().to_str().unwrap()).unwrap(),
-            termorch_kernel_platform::canonicalize(dir.path()).unwrap()
+            orcharness_kernel_platform::canonicalize(dir.path()).unwrap()
         );
     }
 

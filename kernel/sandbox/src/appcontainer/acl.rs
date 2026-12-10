@@ -297,7 +297,7 @@ unsafe fn entries(acl: *const ACL) -> Vec<Ace> {
 
 /// Leaves `sid` reading and executing `path`, and nothing else: the protected path of a
 /// policy. Its DACL stops inheriting, which is where the grant of the writable root
-/// came from; every other entry is kept as its own, so the user, termorch after a
+/// came from; every other entry is kept as its own, so the user, orcharness after a
 /// card and git keep their rights. A folder passes the same on to what it holds.
 pub(crate) fn read_only(path: &Path, sid: &str, folder: bool) -> io::Result<()> {
     let inheritance = if folder { CHILDREN } else { 0 };
@@ -523,7 +523,7 @@ fn add_entry_locked(
 /// the user's profile, whose directories stay out of reach.
 pub(crate) fn parents(path: &Path) -> Vec<PathBuf> {
     let profiles =
-        termorch_kernel_platform::home_dir().and_then(|h| h.parent().map(Path::to_path_buf));
+        orcharness_kernel_platform::home_dir().and_then(|h| h.parent().map(Path::to_path_buf));
     path.ancestors()
         .skip(1)
         .filter(|parent| parent.parent().is_some())
@@ -538,15 +538,15 @@ mod tests {
 
     #[test]
     fn the_profile_and_the_drive_root_get_no_stat_grant() {
-        let Some(home) = termorch_kernel_platform::home_dir() else {
+        let Some(home) = orcharness_kernel_platform::home_dir() else {
             return;
         };
         assert!(parents(&home.join("a/b")).is_empty());
         assert_eq!(
-            parents(Path::new(r"C:\termorch\worktrees\t1")),
+            parents(Path::new(r"C:\orcharness\worktrees\t1")),
             [
-                PathBuf::from(r"C:\termorch\worktrees"),
-                PathBuf::from(r"C:\termorch")
+                PathBuf::from(r"C:\orcharness\worktrees"),
+                PathBuf::from(r"C:\orcharness")
             ]
         );
     }

@@ -4,8 +4,8 @@ use super::{
     PROPOSE_PLAN, PROPOSE_PLAN_ID, TOOL_ID, TOOL_NAME, UNANSWERED,
 };
 use crate::{Mode, MCP_SERVER};
+use orcharness_kernel_core::engine::{EngineError, EngineStep};
 use serde_json::{json, Value};
-use termorch_kernel_core::engine::{EngineError, EngineStep};
 
 /// The id of a `tools/call`: Claude Code's tool use id, else one made of its JSON-RPC id. The Agent SDK bridge sends
 /// no tool use id and a string RPC id (`"sdk-2"`): its text is taken, not its JSON form, or the quotes reach the
@@ -50,15 +50,15 @@ impl ClaudeEngine {
     }
 
     pub(super) fn question_tool(&self, name: &str) -> bool {
-        self.config.mode == Mode::Termorch
+        self.config.mode == Mode::Orcharness
             && self.config.sdk_bridge.is_some()
             && name == ASK_USER_QUESTION
     }
 
-    /// Termorch mode accepts a session whose only tool is ours, whatever the version:
+    /// Orcharness mode accepts a session whose only tool is ours, whatever the version:
     /// `system/init` is journaled with it, and this check is what holds the floor.
     pub(super) fn check_init(&self, init: &Value) -> Result<(), EngineError> {
-        if self.config.mode != Mode::Termorch {
+        if self.config.mode != Mode::Orcharness {
             return Ok(());
         }
         if self.web_search.is_some() {
@@ -170,7 +170,7 @@ impl ClaudeEngine {
                 }
             }
             Some("can_use_tool")
-                if self.config.mode == Mode::Termorch
+                if self.config.mode == Mode::Orcharness
                     && self.permission_mode == ClaudePermissionMode::Auto
                     && request["tool_name"]
                         .as_str()
@@ -201,7 +201,7 @@ impl ClaudeEngine {
             }
             // The other modes enforce their permissions when the kernel call arrives.
             Some("can_use_tool")
-                if self.config.mode == Mode::Termorch
+                if self.config.mode == Mode::Orcharness
                     && self.permission_mode != ClaudePermissionMode::Auto
                     && request["tool_name"].as_str().is_some_and(|tool| {
                         (kernel_plan && tool == PROPOSE_PLAN_ID)
@@ -255,7 +255,7 @@ impl ClaudeEngine {
     }
 }
 
-fn claude_questions(input: &Value) -> Option<Vec<termorch_kernel_core::questions::Question>> {
+fn claude_questions(input: &Value) -> Option<Vec<orcharness_kernel_core::questions::Question>> {
     let mut texts = std::collections::HashSet::new();
     let questions = input
         .as_array()?
@@ -270,14 +270,14 @@ fn claude_questions(input: &Value) -> Option<Vec<termorch_kernel_core::questions
             serde_json::from_value(Value::Object(item)).ok()
         })
         .collect::<Option<Vec<_>>>()?;
-    termorch_kernel_core::questions::prepare_questions(questions)
+    orcharness_kernel_core::questions::prepare_questions(questions)
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::{allowed_tools, DELEGATE_ID};
     use super::*;
-    use termorch_kernel_core::engine::{Capabilities, DELEGATE_TOOL};
+    use orcharness_kernel_core::engine::{Capabilities, DELEGATE_TOOL};
 
     fn none() -> Capabilities {
         Capabilities::default()
@@ -368,7 +368,7 @@ mod tests {
     fn a_native_mcp_tool_is_listed_allowed_and_served() {
         let native = Capabilities {
             mcp: true,
-            mcp_tools: vec![termorch_kernel_core::engine::ToolSpec {
+            mcp_tools: vec![orcharness_kernel_core::engine::ToolSpec {
                 name: "gh_get-issue".into(),
                 description: "Get one issue".into(),
                 input_schema: json!({ "type": "object" }),

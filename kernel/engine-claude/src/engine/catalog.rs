@@ -3,10 +3,10 @@ use super::err;
 use super::mcp::answer_outside_turn;
 use crate::stream::ClaudeProcess;
 use crate::{ClaudeConfig, Mode, MCP_SERVER};
+use orcharness_kernel_core::engine::{EngineError, FastTier, ModelInfo};
+use orcharness_kernel_core::permissions::PermissionMode;
 use serde_json::{json, Value};
 use std::path::Path;
-use termorch_kernel_core::engine::{EngineError, FastTier, ModelInfo};
-use termorch_kernel_core::permissions::PermissionMode;
 
 /// Claude Code has one fast mode: it needs no name of its own.
 const FAST_MODE: &str = "fast";
@@ -55,7 +55,7 @@ pub fn models(config: ClaudeConfig, cwd: &Path) -> Result<Vec<ModelInfo>, Engine
         .map_err(err)?;
     let mut process = ClaudeProcess::spawn(command).map_err(err)?;
     let mut request = json!({ "subtype": "initialize" });
-    if config.mode == Mode::Termorch {
+    if config.mode == Mode::Orcharness {
         request["sdkMcpServers"] = json!([MCP_SERVER]);
     }
     let answer = process

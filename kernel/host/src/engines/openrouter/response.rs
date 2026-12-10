@@ -1,8 +1,10 @@
 //! Reading a streamed answer of a direct API engine: text, reasoning, tool calls and the token
 //! usage of the request.
+use orcharness_kernel_core::engine::{
+    Capabilities, DeltaKind, EngineError, EngineStep, TokenUsage,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use termorch_kernel_core::engine::{Capabilities, DeltaKind, EngineError, EngineStep, TokenUsage};
 
 #[derive(Default)]
 struct Call {
@@ -225,7 +227,7 @@ fn token_usage(usage: &Value, model: &str) -> TokenUsage {
     let details = &usage["prompt_tokens_details"];
     let cached = details["cached_tokens"].as_u64().unwrap_or(0).min(prompt);
     // `prompt_tokens` counts the tokens written to the cache too. OpenRouter does not
-    // say their duration; termorch asks for none, so they are the 5 minute writes.
+    // say their duration; orcharness asks for none, so they are the 5 minute writes.
     let written = details["cache_write_tokens"]
         .as_u64()
         .unwrap_or(0)

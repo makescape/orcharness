@@ -68,14 +68,14 @@ fn a_clean_task_has_no_finding_and_a_summary() {
         "task.created",
         json!({ "flags": { "engine.sandbox": { "on": false } } }),
     );
-    log.good_turn("t", 1, "termorch-claude");
+    log.good_turn("t", 1, "orcharness-claude");
     log.push(
         "t",
         Some(1),
         "engine.claude.usage",
         json!({ "costUsd": 0.25 }),
     );
-    log.good_turn("t", 2, "termorch-claude");
+    log.good_turn("t", 2, "orcharness-claude");
     log.push("t", None, "task.closed", json!({}));
     let report = analyze(&log.0);
     assert_eq!(report.findings, Vec::new());
@@ -89,7 +89,7 @@ fn a_clean_task_has_no_finding_and_a_summary() {
         ),
         (2, 2, 0, 2)
     );
-    assert_eq!(task.engine.as_deref(), Some("termorch-claude"));
+    assert_eq!(task.engine.as_deref(), Some("orcharness-claude"));
     assert_eq!(task.cost_usd, Some(0.25));
     assert!(task.closed && task.flags.is_some());
 }
@@ -102,7 +102,7 @@ fn broken_invariants_are_errors() {
         "t",
         t,
         "turn.started",
-        json!({ "engine": "termorch-claude" }),
+        json!({ "engine": "orcharness-claude" }),
     )
     .push("t", t, "tool.requested", json!({ "toolId": "a" }))
     .push(
@@ -172,7 +172,7 @@ fn a_turn_still_open_in_an_open_task_is_only_a_warning() {
 #[test]
 fn unchecked_engine_tools_and_secrets_in_clear_are_errors() {
     let mut log = Log::new();
-    log.good_turn("codex", 1, "termorch");
+    log.good_turn("codex", 1, "orcharness");
     log.push(
         "codex",
         Some(1),
@@ -183,7 +183,7 @@ fn unchecked_engine_tools_and_secrets_in_clear_are_errors() {
         "claude",
         Some(1),
         "turn.started",
-        json!({ "engine": "termorch-claude" }),
+        json!({ "engine": "orcharness-claude" }),
     )
     .push(
         "claude",
@@ -217,7 +217,7 @@ fn claude_tools_require_the_current_server_name() {
             "claude",
             t,
             "turn.started",
-            json!({ "engine": "termorch-claude" }),
+            json!({ "engine": "orcharness-claude" }),
         )
         .push(
             "claude",
@@ -244,7 +244,7 @@ fn claude_tools_of_the_harness_pass_and_any_other_is_an_error() {
             "claude",
             t,
             "turn.started",
-            json!({ "engine": "termorch-claude" }),
+            json!({ "engine": "orcharness-claude" }),
         )
         .push("claude", t, "engine.claude.init", json!({ "tools": tools }))
         .push("claude", t, "checkpoint.created", json!({}))
@@ -278,26 +278,31 @@ fn claude_tools_of_the_harness_pass_and_any_other_is_an_error() {
 fn checked_codex_tools_before_the_first_call_pass() {
     let t = Some(1);
     let mut log = Log::new();
-    log.push("codex", t, "turn.started", json!({ "engine": "termorch" }))
-        .push("codex", t, "engine.codex.tools", json!({}))
-        .push("codex", t, "tool.requested", json!({ "toolId": "a" }))
-        .push(
-            "codex",
-            t,
-            "permission.decided",
-            json!({ "key": "tool:run_code", "decision": { "decision": "allow" } }),
-        )
-        .push("codex", t, "kernel.exec", json!({ "toolId": "a" }))
-        .push("codex", t, "kernel.result", json!({ "toolId": "a" }))
-        .push("codex", t, "checkpoint.created", json!({}))
-        .push("codex", t, "turn.finished", json!({}));
+    log.push(
+        "codex",
+        t,
+        "turn.started",
+        json!({ "engine": "orcharness" }),
+    )
+    .push("codex", t, "engine.codex.tools", json!({}))
+    .push("codex", t, "tool.requested", json!({ "toolId": "a" }))
+    .push(
+        "codex",
+        t,
+        "permission.decided",
+        json!({ "key": "tool:run_code", "decision": { "decision": "allow" } }),
+    )
+    .push("codex", t, "kernel.exec", json!({ "toolId": "a" }))
+    .push("codex", t, "kernel.result", json!({ "toolId": "a" }))
+    .push("codex", t, "checkpoint.created", json!({}))
+    .push("codex", t, "turn.finished", json!({}));
     assert_eq!(log.codes(), Vec::<&str>::new());
 }
 
 #[test]
 fn provider_events_are_warnings_and_usage_is_summed() {
     let mut log = Log::new();
-    log.good_turn("t", 1, "termorch");
+    log.good_turn("t", 1, "orcharness");
     log.push(
         "t",
         Some(1),
@@ -363,7 +368,7 @@ fn a_grant_must_come_from_a_card_allowed_with_its_scope() {
     // a second cell of the same turn decided by that grant.
     fn granted_turn(log: &mut Log, turn: u32, card: &str, scope: &str, uses: &[(&str, &str, u32)]) {
         let t = Some(turn);
-        log.push("t", t, "turn.started", json!({ "engine": "termorch-claude" }))
+        log.push("t", t, "turn.started", json!({ "engine": "orcharness-claude" }))
             .push("t", t, "tool.requested", json!({ "toolId": format!("a{turn}") }))
             .push("t", t, "permission.card", json!({ "id": card }))
             .push(
@@ -620,15 +625,15 @@ fn a_native_exit_after_a_taint_is_reported_and_an_older_journal_stays_clean() {
 }
 
 #[test]
-fn the_summary_reads_the_termorch_kernel_version_and_tolerates_an_older_journal() {
+fn the_summary_reads_the_orcharness_kernel_version_and_tolerates_an_older_journal() {
     let mut log = Log::new();
     log.push(
         "new",
         None,
         "task.created",
-        json!({ "termorchVersion": "0.1.0" }),
+        json!({ "orcharnessVersion": "0.1.0" }),
     );
-    // Written before 0.1.0: no `termorchVersion`, still a valid task.
+    // Written before 0.1.0: no `orcharnessVersion`, still a valid task.
     log.push("old", None, "task.created", json!({ "flags": {} }));
     let report = analyze(&log.0);
     let version = |id: &str| {
@@ -637,7 +642,7 @@ fn the_summary_reads_the_termorch_kernel_version_and_tolerates_an_older_journal(
             .iter()
             .find(|t| t.task_id == id)
             .unwrap()
-            .termorch_version
+            .orcharness_version
             .clone()
     };
     assert_eq!(version("new").as_deref(), Some("0.1.0"));

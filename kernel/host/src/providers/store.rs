@@ -18,7 +18,7 @@ const VERSION: u32 = 1;
 pub struct Book {
     #[serde(default)]
     pub version: u32,
-    /// By id. Kept as read: an entry termorch cannot decode stays for a newer build.
+    /// By id. Kept as read: an entry orcharness cannot decode stays for a newer build.
     #[serde(default)]
     pub instances: BTreeMap<String, Value>,
     /// Ids of removed instances, never given again: an old journal naming one must
@@ -71,7 +71,7 @@ pub fn load(data_dir: &Path) -> Result<Book, String> {
     };
     serde_json::from_str(&text).map_err(|e| {
         format!(
-            "{} unreadable ({e}): termorch does not rewrite it, fix it or remove it",
+            "{} unreadable ({e}): orcharness does not rewrite it, fix it or remove it",
             path.display()
         )
     })
@@ -82,7 +82,7 @@ pub fn load(data_dir: &Path) -> Result<Book, String> {
 pub fn save(data_dir: &Path, book: &Book) -> Result<(), String> {
     if book.version > VERSION {
         return Err(format!(
-            "{} comes from a newer version of termorch (version {}): it is not rewritten",
+            "{} comes from a newer version of orcharness (version {}): it is not rewritten",
             FILE, book.version
         ));
     }
@@ -94,7 +94,7 @@ pub fn save(data_dir: &Path, book: &Book) -> Result<(), String> {
     let target = path(data_dir);
     let temp = data_dir.join(format!(".{FILE}.{}.tmp", std::process::id()));
     let written = (|| {
-        let mut file = termorch_kernel_platform::private_file(
+        let mut file = orcharness_kernel_platform::private_file(
             std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)

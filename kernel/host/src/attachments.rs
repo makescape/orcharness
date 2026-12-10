@@ -3,17 +3,17 @@
 //! the checkpoints (`git add -A`) and the merge leave them out, and the user's
 //! repository is not touched.
 use base64::Engine as _;
+use orcharness_kernel_core::engine::ModelChoice;
+use orcharness_kernel_core::harness::{write_attachment, write_attachment_new};
+use orcharness_kernel_core::permissions::PermissionMode;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use termorch_kernel_core::engine::ModelChoice;
-use termorch_kernel_core::harness::{write_attachment, write_attachment_new};
-use termorch_kernel_core::permissions::PermissionMode;
 
-const DIR: &str = ".termorch-attachments";
+const DIR: &str = ".orcharness-attachments";
 static BATCHES: AtomicU64 = AtomicU64::new(0);
 const MAX_FILES: usize = 20;
 /// Decoded bytes of one consigne.
@@ -24,8 +24,8 @@ const RESERVED: [&str; 22] = [
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-use termorch_kernel_core::image::{ToolImage, MAX_IMAGES_PER_TURN};
-pub use termorch_rpc::session::{AttachmentInput, ImageInput};
+use orcharness_kernel_core::image::{ToolImage, MAX_IMAGES_PER_TURN};
+pub use orcharness_rpc::session::{AttachmentInput, ImageInput};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Attachment {
@@ -43,14 +43,14 @@ pub(crate) struct RequestIdentity {
 /// One turn as it waits for its task's thread, the only one that knows the worktree.
 #[derive(Debug)]
 pub struct Turn {
-    pub runtime: Option<termorch_kernel_core::harness::RuntimeOptions>,
-    pub review: Option<Box<termorch_kernel_core::harness::ReviewConfig>>,
+    pub runtime: Option<orcharness_kernel_core::harness::RuntimeOptions>,
+    pub review: Option<Box<orcharness_kernel_core::harness::ReviewConfig>>,
     pub request_review: bool,
     pub consigne: String,
     pub attachments: Vec<Attachment>,
     /// Shown to the model with the consigne ([`Engine::attach_images`]), checked here once.
     ///
-    /// [`Engine::attach_images`]: termorch_kernel_core::engine::Engine::attach_images
+    /// [`Engine::attach_images`]: orcharness_kernel_core::engine::Engine::attach_images
     pub images: Vec<ToolImage>,
     /// The choice of the composer, when it has one.
     pub model: Option<ModelChoice>,
@@ -89,9 +89,9 @@ impl Turn {
         for (file, name, bytes, image) in files.chain(images) {
             let path = format!("queued-turns/{id}/{file}");
             write_attachment(root, &path, bytes).map_err(|e| e.to_string())?;
-            termorch_kernel_platform::restrict_file(&root.join(&path))
+            orcharness_kernel_platform::restrict_file(&root.join(&path))
                 .map_err(|e| e.to_string())?;
-            termorch_kernel_platform::sync_file(&root.join(&path)).map_err(|e| e.to_string())?;
+            orcharness_kernel_platform::sync_file(&root.join(&path)).map_err(|e| e.to_string())?;
             let mut reference = serde_json::json!({
                 "name": name,
                 "path": path,
@@ -154,12 +154,12 @@ impl Turn {
                 .ok_or("attachment without a name")?;
             let image = reference["image"] == true;
             let limit = if image {
-                termorch_kernel_core::image::MAX_USER_IMAGE_BYTES
+                orcharness_kernel_core::image::MAX_USER_IMAGE_BYTES
             } else {
                 MAX_BYTES
             };
             let (bytes, cut) =
-                termorch_kernel_core::harness::read_beneath(root, path, limit as u64)
+                orcharness_kernel_core::harness::read_beneath(root, path, limit as u64)
                     .map_err(|e| format!("pending attachment {path}: {e}"))?;
             if !image {
                 total += bytes.len();
@@ -219,7 +219,7 @@ impl Turn {
 
     pub fn with_review(
         mut self,
-        config: Option<termorch_kernel_core::harness::ReviewConfig>,
+        config: Option<orcharness_kernel_core::harness::ReviewConfig>,
         requested: bool,
     ) -> Result<Self, String> {
         if let Some(config) = &config {
@@ -231,7 +231,7 @@ impl Turn {
     }
     pub fn with_runtime(
         mut self,
-        runtime: Option<termorch_kernel_core::harness::RuntimeOptions>,
+        runtime: Option<orcharness_kernel_core::harness::RuntimeOptions>,
     ) -> Self {
         self.runtime = runtime;
         self
@@ -571,7 +571,7 @@ pub(crate) mod tests {
         chunk(b"IEND", &[]);
         format!(
             "data:image/png;base64,{}",
-            termorch_kernel_core::image::encode_base64(&data)
+            orcharness_kernel_core::image::encode_base64(&data)
         )
     }
 

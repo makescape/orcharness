@@ -35,7 +35,7 @@ impl Harness {
     fn events_of(
         &self,
         task_id: &str,
-    ) -> Result<Vec<termorch_kernel_store::journal::Event>, HarnessError> {
+    ) -> Result<Vec<orcharness_kernel_store::journal::Event>, HarnessError> {
         Ok(self.journal.task_events(task_id)?)
     }
 

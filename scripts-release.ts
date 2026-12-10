@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
-// Publishes a version's harness packages as assets of its GitHub release on `makescape/termorch`,
-// where termorcli downloads them (`termorcli harness update`).
+// Publishes a version's harness packages as assets of its GitHub release on `makescape/orcharness`,
+// where orcli downloads them (`orcli harness update`).
 //
 //   bun scripts-release.ts publish [vX.Y.Z] [--add <archive>]... [--dry-run]
 //
@@ -8,8 +8,8 @@
 // worktree of the tag, runs the package smoke test on it, adds archives built on other machines
 // (`--add`, their `harness.json` must carry the tag's build id), then uploads per target:
 //
-//   termorch-kernel-<target>.tar.gz   the package (scripts-package.ts)
-//   termorch-kernel-<target>.json     its harness.json, so a client reads the RPC protocol first
+//   orcharness-kernel-<target>.tar.gz   the package (scripts-package.ts)
+//   orcharness-kernel-<target>.json     its harness.json, so a client reads the RPC protocol first
 //   SHA256SUMS                        every asset above, merged with what the release already has
 //
 // Run it once per machine that builds a target: a second run on the same tag completes the
@@ -19,12 +19,12 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 
-export const REPOSITORY = 'makescape/termorch'
+export const REPOSITORY = 'makescape/orcharness'
 export const RELEASES = `https://github.com/${REPOSITORY}/releases/download/`
-/** The archive and manifest names of a target, as termorcli looks them up. */
+/** The archive and manifest names of a target, as orcli looks them up. */
 export const assetNames = (target: string) => ({
-  archive: `termorch-kernel-${target}.tar.gz`,
-  manifest: `termorch-kernel-${target}.json`,
+  archive: `orcharness-kernel-${target}.tar.gz`,
+  manifest: `orcharness-kernel-${target}.json`,
 })
 export const SUMS = 'SHA256SUMS'
 export const ARCHIVE_LIMIT = 512 * 1024 * 1024
@@ -133,8 +133,8 @@ function readPackage(archive: string, build: string): Package {
   // Relative names: a GNU tar reads a drive letter as a remote host.
   const manifest = run(['tar', '-xzOf', basename(archive), 'harness.json'], { cwd: dirname(archive) })
   const read = JSON.parse(manifest) as { id?: string; format?: number; version?: string; target?: string; rpcProtocol?: number }
-  if (read.id !== 'termorch' || read.format !== 1 || typeof read.target !== 'string' || typeof read.rpcProtocol !== 'number') {
-    throw new Error(`${archive}: not a termorch package`)
+  if (read.id !== 'orcharness' || read.format !== 1 || typeof read.target !== 'string' || typeof read.rpcProtocol !== 'number') {
+    throw new Error(`${archive}: not a orcharness package`)
   }
   if (read.version !== build) {
     throw new Error(`${archive} announces ${read.version}, the tag is ${build}: build it again from a clean tree of the tag`)
@@ -190,11 +190,11 @@ function buildHost(commit: string, build: string, work: string, out: string): Pa
     // On Linux a test binary confines through the launcher beside `target/debug/deps`, which a
     // fresh worktree has not built yet.
     if (built.target.includes('linux')) {
-      run(['cargo', 'build', '-p', 'termorch-kernel-sandbox', '--bin', 'termorch-kernel-sandbox-launch'], shown)
+      run(['cargo', 'build', '-p', 'orcharness-kernel-sandbox', '--bin', 'orcharness-kernel-sandbox-launch'], shown)
     }
-    run(['cargo', 'test', '-p', 'termorch-kernel-host', '--test', 'package_smoke'], {
+    run(['cargo', 'test', '-p', 'orcharness-kernel-host', '--test', 'package_smoke'], {
       ...shown,
-      env: { TERMORCH_KERNEL_PACKAGE: archive, TERMORCH_KERNEL_CONTRACT_REQUIRED: '1' },
+      env: { ORCHARNESS_KERNEL_PACKAGE: archive, ORCHARNESS_KERNEL_CONTRACT_REQUIRED: '1' },
     })
     return built
   } finally {
@@ -219,9 +219,9 @@ function publishedSums(tag: string, work: string): string {
 /** Creates or completes the GitHub release, checks every asset it now serves, publishes it. */
 function uploadRelease(tag: string, assets: string[], notes: string[], newest: boolean, work: string) {
   const notesFile = join(work, 'notes.md')
-  writeFileSync(notesFile, notes.length ? `${notes.map(note => `- ${note}`).join('\n')}\n` : `termorch ${tag}\n`)
+  writeFileSync(notesFile, notes.length ? `${notes.map(note => `- ${note}`).join('\n')}\n` : `orcharness ${tag}\n`)
   if (!succeeds(['gh', 'release', 'view', tag, '--repo', REPOSITORY])) {
-    gh(['release', 'create', tag, '--draft', '--verify-tag', '--title', `termorch ${tag}`, '--notes-file', notesFile])
+    gh(['release', 'create', tag, '--draft', '--verify-tag', '--title', `orcharness ${tag}`, '--notes-file', notesFile])
   }
   gh(['release', 'upload', tag, ...assets, '--clobber'], { stderr: 'inherit' })
   const check = join(work, 'check')
@@ -234,7 +234,7 @@ function uploadRelease(tag: string, assets: string[], notes: string[], newest: b
   gh(['release', 'edit', tag, '--draft=false', `--latest=${newest}`])
 }
 
-/** The public address answers, as termorcli will download it. */
+/** The public address answers, as orcli will download it. */
 async function reachable(url: string) {
   const response = await fetch(url, { headers: { Range: 'bytes=0-0' }, redirect: 'follow' })
   await response.body?.cancel()
@@ -272,7 +272,7 @@ async function publish(args: string[], dryRun: boolean) {
   if (new Set(targets).size !== targets.length) throw new Error(`two archives for one target: ${targets.join(', ')}`)
 
   const out = join(root, 'dist', 'release', tag)
-  const work = mkdtempSync(join(tmpdir(), `termorch-release-${tag}-`))
+  const work = mkdtempSync(join(tmpdir(), `orcharness-release-${tag}-`))
   try {
     mkdirSync(out, { recursive: true })
     const packages = [buildHost(commit, build, work, out), ...added]

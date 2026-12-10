@@ -4,11 +4,11 @@
 //! cmux hands its terminals). Starting is `initialize` answered: no model call.
 //!
 //! Needs the network and the three installers: ignored by default. Run with
-//! `TERMORCH_KERNEL_CONTRACT_REQUIRED=1 cargo test -p termorch-kernel-engine-codex --test installers -- --ignored`
+//! `ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1 cargo test -p orcharness-kernel-engine-codex --test installers -- --ignored`
 //! (a missing installer then fails instead of skipping).
 #![cfg(unix)]
-use termorch_kernel_engine_codex::{CodexConfig, EngineSandbox, CODEX_VERSION};
-use termorch_kernel_sandbox::testing::{backend_or_skip, install_global, INSTALLERS};
+use orcharness_kernel_engine_codex::{CodexConfig, EngineSandbox, CODEX_VERSION};
+use orcharness_kernel_sandbox::testing::{backend_or_skip, install_global, INSTALLERS};
 
 #[test]
 #[ignore = "installs Codex with npm, pnpm and bun (network)"]
@@ -19,7 +19,7 @@ fn codex_installed_by_each_package_manager_starts_under_the_engine_sandbox() {
     let root = tempfile::tempdir().unwrap();
     // Under the temporary folder: a denied root of the engine profile.
     let preload = root.path().join("preload.cjs");
-    std::fs::write(&preload, "process.env.TERMORCH_KERNEL_PRELOADED = '1';\n").unwrap();
+    std::fs::write(&preload, "process.env.ORCHARNESS_KERNEL_PRELOADED = '1';\n").unwrap();
     let package = format!("@openai/codex@{CODEX_VERSION}");
     for installer in INSTALLERS {
         let Some(program) = install_global(installer, &package, "codex", root.path()) else {

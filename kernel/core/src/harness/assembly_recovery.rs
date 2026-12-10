@@ -2,7 +2,7 @@
 //! automatic plan. The assembly was removed with automatic plans, so nothing can
 //! reconcile such an intent any more: the task stays held, fail closed.
 use super::HarnessError;
-use termorch_kernel_store::journal::Event;
+use orcharness_kernel_store::journal::Event;
 
 /// Whether an assembly is pending or its journal cannot be reconciled safely.
 pub fn assembly_recovery_needed(events: &[Event]) -> bool {

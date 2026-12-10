@@ -6,7 +6,7 @@
 //! - `disabled: true` turns a server off (the user's file).
 //!
 //! Other keys are ignored, as other clients ignore those they do not know: the
-//! `termorch` key (`network`, `unsandboxed`) went with the stdio sandbox
+//! `orcharness` key (`network`, `unsandboxed`) went with the stdio sandbox
 //! (owner decision, 08/12/2026), and a file that still holds it reads as if it did not.
 //!
 //! Any string may hold `${VAR}` or `${VAR:-default}`, resolved on the machine of the
@@ -16,10 +16,10 @@
 //! read into the same entry, with OpenCode's own substitutions instead: `{env:NAME}`
 //! and `{file:path}` ([`Syntax::OpenCode`]).
 use super::opencode::Timeout;
+use orcharness_kernel_mcp::{redact, OAuth, OAuthClient, Protocol, ServerSpec, TransportKind};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use termorch_kernel_mcp::{redact, OAuth, OAuthClient, Protocol, ServerSpec, TransportKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
@@ -109,7 +109,7 @@ fn pairs(name: &str, key: &str, value: Option<&Value>) -> Result<Vec<(String, St
 impl Entry {
     /// `server`, one value of `mcpServers`, checked; nothing resolved, nothing run.
     pub fn parse(name: &str, server: &Value) -> Result<Self, String> {
-        if !termorch_kernel_mcp::valid_name(name) {
+        if !orcharness_kernel_mcp::valid_name(name) {
             return Err("invalid server name (letters, digits, - and _, 64 at most)".into());
         }
         let object = server
@@ -162,12 +162,12 @@ impl Entry {
 
     /// One server of OpenCode's `mcp.servers` (`packages/schema/src/mcp.ts`), checked:
     /// `type` `local` (`command` array, `cwd`, `environment`) or `remote` (`url`,
-    /// `headers`, `oauth`, and termorch's own `transport: "sse"`, which OpenCode
+    /// `headers`, `oauth`, and orcharness's own `transport: "sse"`, which OpenCode
     /// ignores), with `disabled`, `timeout`, `codemode`, `protocol` and `pool` (read and
     /// ignored) for both. Other keys are ignored, as OpenCode ignores them. `base` is the
     /// folder of its file, where a relative `{file:path}` starts.
     pub fn opencode(name: &str, server: &Value, base: &Path) -> Result<Self, String> {
-        if !termorch_kernel_mcp::valid_name(name) {
+        if !orcharness_kernel_mcp::valid_name(name) {
             return Err("invalid server name (letters, digits, - and _, 64 at most)".into());
         }
         let object = server
@@ -321,7 +321,7 @@ impl Entry {
         names.into_iter().collect()
     }
 
-    /// The server as `termorch-kernel-mcp` reaches it, its variables taken from `found`.
+    /// The server as `orcharness-kernel-mcp` reaches it, its variables taken from `found`.
     pub fn resolve(&self, found: &HashMap<String, String>) -> Result<ServerSpec, String> {
         self.spec(found).map_err(|e| match self.line {
             Some(line) => format!("line {line}: {e}"),
@@ -362,7 +362,7 @@ impl Entry {
                     };
                     // A redirect URI the loopback callback cannot receive is refused here,
                     // where the configuration is read, not at the login.
-                    termorch_kernel_mcp::check_redirect(&resolved)
+                    orcharness_kernel_mcp::check_redirect(&resolved)
                         .map_err(|e| format!("{}: {e}", self.name))?;
                     client_secret = resolved.client_secret.clone();
                     OAuth::Client(resolved)
@@ -539,7 +539,7 @@ fn oauth_texts(client: &OAuthClient) -> [&Option<String>; 5] {
 
 /// `~` and `~/…` from the user's home, as OpenCode expands a `cwd`; empty is none.
 fn home_expanded(path: &str) -> Option<PathBuf> {
-    let home = || termorch_kernel_platform::home_dir().unwrap_or_default();
+    let home = || orcharness_kernel_platform::home_dir().unwrap_or_default();
     match path {
         "" => None,
         "~" => Some(home()),
@@ -630,7 +630,7 @@ fn expand_opencode(
 fn read_reference(base: &Path, path: &str) -> String {
     use std::io::Read;
     let path = match path.strip_prefix("~/") {
-        Some(rest) => termorch_kernel_platform::home_dir()
+        Some(rest) => orcharness_kernel_platform::home_dir()
             .unwrap_or_default()
             .join(rest),
         None => PathBuf::from(path),
@@ -851,7 +851,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_keys_of_the_removed_sandbox_are_ignored() {
-        let old = json!({ "command": "srv", "termorch": { "network": true, "unsandboxed": true } });
+        let old =
+            json!({ "command": "srv", "orcharness": { "network": true, "unsandboxed": true } });
         let plain = json!({ "command": "srv" });
         let read = |server: &Value| {
             let entry = Entry::parse("srv", server).unwrap();
@@ -886,7 +887,7 @@ mod tests {
         assert!(entry.disabled);
         let spec = entry.resolve(&HashMap::new()).unwrap();
         assert_eq!(spec.command.as_deref().unwrap(), ["npx", "-y", "server-x"]);
-        let home = termorch_kernel_platform::home_dir().unwrap();
+        let home = orcharness_kernel_platform::home_dir().unwrap();
         assert_eq!(spec.cwd, Some(home.join("tools")));
         assert_eq!(spec.env, [("API".into(), "value-0123456789".into())]);
         assert_eq!(
@@ -924,7 +925,7 @@ mod tests {
     }
 
     /// Every field of OpenCode's remote server reaches the spec: `url`, `headers`,
-    /// `oauth` (its `client_secret` a secret, never journaled), and termorch's own
+    /// `oauth` (its `client_secret` a secret, never journaled), and orcharness's own
     /// `transport: "sse"`.
     #[test]
     fn an_opencode_remote_server_reads_each_field() {

@@ -4,14 +4,14 @@
 
 A task on a repository writes to a detached worktree: nothing reaches the project without a decision (request from
 06/11/2026). "Appliquer au projet" (apply to the project; right column, `harness_apply_changes`, in `STARTS_WORK`) writes the
-diff to the repository's working copy, without index or commit. The rule is in `harness/apply.rs` of `termorch-kernel-core`, git in
-`termorch-kernel-git/src/apply.rs`: `git apply` is all or nothing; if a changed or untracked file in the project is affected, the
+diff to the repository's working copy, without index or commit. The rule is in `harness/apply.rs` of `orcharness-kernel-core`, git in
+`orcharness-kernel-git/src/apply.rs`: `git apply` is all or nothing; if a changed or untracked file in the project is affected, the
 whole operation is refused (`ApplyError::Dirty`); a project that has moved is also refused (`Conflict`), and never during a
 turn. `task.changes_applied` retains the applied checkpoint: the next time starts from it, not the base. A session working
 in a folder is already working there: no button.
 
 The project's working copy is read and written with the line endings of the user's git (defect found on 30/11/2026).
-termorch's git ignores the system configuration (`GIT_CONFIG_NOSYSTEM`), where Git for Windows sets
+orcharness's git ignores the system configuration (`GIT_CONFIG_NOSYSTEM`), where Git for Windows sets
 `core.autocrlf=true`: a CRLF checkout, clean for the user, was refused as already changed, and the patch did not match
 it. The commands that touch that copy (the dirty check of apply and of rebase, `git apply`, the comparison with the
 recorded images) repeat `core.autocrlf` and `core.eol` as the whole configuration resolves them (`command_checkout`).
@@ -31,7 +31,7 @@ read as the user wrote it. Folders worked in place take no filter from the syste
 content (`--no-verify` skips the hook that uploads it), so a published change to an LFS file needs `git lfs push` for
 its branch.
 
-What git-lfs may do under termorch's git is bounded wherever it is declared, `git lfs install` included (escape
+What git-lfs may do under orcharness's git is bounded wherever it is declared, `git lfs install` included (escape
 found on 30/11/2026: a setting of a repository's configuration, which a task working in place around it writes, ran a
 program outside the sandbox at the next checkpoint or worktree). It never downloads (`lfs.url` names nothing,
 `lfs.skipdownloaderrors`, as git itself fetches no missing object): a content the repository does not hold stays its
@@ -70,6 +70,6 @@ for changes already applied before a stop, even for such a plan, while any new a
 Attachment paths are excluded from new snapshots by host-owned Git pathspecs, including the Unicode long-s aliases
 that case-insensitive APFS resolves to the reserved directory. The exclusions are fixed before Git starts and do not
 depend on enumerating the mutable worktree. Applying or publishing an
-older change containing `.termorch-attachments` is refused before its effects, including when its ignore file is absent.
+older change containing `.orcharness-attachments` is refused before its effects, including when its ignore file is absent.
 If a legacy base already tracks that directory, creating a new checkpoint is refused with an explicit error; existing
 files stay in place, and the project index must be corrected before checkpointing can resume.

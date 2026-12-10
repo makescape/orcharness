@@ -46,7 +46,7 @@ pub trait CredentialStore: Send + Sync + std::fmt::Debug {
 /// hexadecimal digits of SHA-256(scope, NUL, name, NUL, URL). OpenCode keys its
 /// `credential` row by name and URL (sha1 there): two names for one URL hold two
 /// accounts, and a new URL needs a new login. The scope ([`ServerSpec::credential_scope`])
-/// is termorch's own: a project's server never reads the credential of a user's
+/// is orcharness's own: a project's server never reads the credential of a user's
 /// server of the same name and URL, nor the reverse.
 pub fn credential_reference(spec: &ServerSpec) -> String {
     let url = spec.url.as_deref().unwrap_or_default();
@@ -1080,7 +1080,7 @@ pub enum LoginState {
 /// What a login needs beside the server.
 #[derive(Debug, Clone)]
 pub struct LoginOptions {
-    /// The Client ID Metadata Document termorch publishes, if any: used as the
+    /// The Client ID Metadata Document orcharness publishes, if any: used as the
     /// `client_id` of an authorization server that announces the support and accepts
     /// public clients, when no `client_id` or `redirect_uri` is configured.
     pub client_metadata_url: Option<String>,
@@ -1551,7 +1551,7 @@ fn register(
     let endpoint = secure(endpoint, "registration_endpoint")?;
     let mut body = json!({
         "redirect_uris": registered,
-        "client_name": "termorch",
+        "client_name": "orcharness",
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
         "token_endpoint_auth_method": "none",
@@ -1790,7 +1790,7 @@ fn callback(
     let url = url::Url::parse(&format!("http://127.0.0.1{target}")).ok()?;
     let answer = |socket: &mut TcpStream, status: &str, text: &str| {
         let body = format!(
-            "<!doctype html><meta charset=\"utf-8\"><title>termorch</title><p>{}</p>",
+            "<!doctype html><meta charset=\"utf-8\"><title>orcharness</title><p>{}</p>",
             pending
                 .shown(text)
                 .replace('&', "&amp;")

@@ -1,5 +1,5 @@
-//! Host calls of a running cell (`termorch.write_file`, `termorch.info`,
-//! `termorch.grep`, `termorch.skill`, `termorch.show`): journaled, authorized and executed by
+//! Host calls of a running cell (`orcharness.write_file`, `orcharness.info`,
+//! `orcharness.grep`, `orcharness.skill`, `orcharness.show`): journaled, authorized and executed by
 //! the harness. Unchanged job status replies reuse the previously authorized and journaled result.
 use super::authorize::journal_preview;
 use super::fs::write_beneath;
@@ -13,14 +13,14 @@ use crate::image::ToolImage;
 use crate::permissions::{Decision, PermissionMode, PermissionRequest, RequestKind};
 use crate::secret_values::{SecretValues, StreamMasker};
 use crate::taint::TaintSource;
+use orcharness_kernel_frames::Stream;
+use orcharness_kernel_python::ExecHandler;
+use orcharness_kernel_sandbox as sandbox;
+use orcharness_kernel_search::WorktreeSearch;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use termorch_kernel_frames::Stream;
-use termorch_kernel_python::ExecHandler;
-use termorch_kernel_sandbox as sandbox;
-use termorch_kernel_search::WorktreeSearch;
 
 const NO_MCP: &str = "this task has no MCP server (harness option --mcp)";
 
@@ -41,7 +41,7 @@ pub(super) struct TurnHandler<'a> {
     pub mode: PermissionMode,
     pub tool_id: String,
     pub worktree: PathBuf,
-    pub placement: &'a termorch_kernel_git::Worktree,
+    pub placement: &'a orcharness_kernel_git::Worktree,
     /// The git places of worktree tasks the folder holds (`Task::held`): never written.
     pub held: &'a [String],
     /// stdout + stderr of the cell, masked, capped, returned to the engine.
@@ -51,12 +51,12 @@ pub(super) struct TurnHandler<'a> {
     /// `None` when neither `search.grep` nor `search.index` is on.
     pub search: Option<&'a WorktreeSearch>,
     /// `None` when the task has no MCP server.
-    pub mcp: Option<&'a mut termorch_kernel_mcp::Hub>,
+    pub mcp: Option<&'a mut orcharness_kernel_mcp::Hub>,
     /// The user's MCP permission rules, in order ([`crate::mcp_permissions`]).
     pub mcp_rules: &'a [crate::mcp_permissions::McpRule],
     /// Every server declared for the task, on or off ([`crate::mcp_permissions::ambiguous`]).
     pub mcp_declared: &'a std::collections::BTreeSet<String>,
-    /// What `termorch.skill` may load: the skills the engine was given.
+    /// What `orcharness.skill` may load: the skills the engine was given.
     pub skills: &'a Skills,
     /// The task's contamination, which this cell may add to.
     pub taint: &'a mut Taint,
@@ -75,7 +75,7 @@ pub(super) struct TurnHandler<'a> {
     pub stream: StreamMasker,
     pub rlm: &'a mut super::rlm::Runtime,
     pub scratch: &'a std::path::Path,
-    pub job_config: Option<termorch_kernel_python::KernelConfig>,
+    pub job_config: Option<orcharness_kernel_python::KernelConfig>,
     pub engine: Option<&'a dyn crate::engine::Engine>,
     pub spend: &'a mut super::budget::Spend,
     pub turn_control: &'a super::TurnControl,
@@ -210,18 +210,18 @@ impl TurnHandler<'_> {
         let messages = self
             .messages
             .as_deref_mut()
-            .ok_or("termorch.say is unavailable in this cell")?;
+            .ok_or("orcharness.say is unavailable in this cell")?;
         if self.turn_control.interrupted() || self.turn_control.stopped().is_some() {
             return Err("the turn was interrupted".into());
         }
         let text = params["text"]
             .as_str()
             .filter(|text| !text.trim().is_empty())
-            .ok_or("termorch.say requires non-empty text")?;
-        if text.len() > termorch_kernel_store::transcript::MAX_TEXT {
+            .ok_or("orcharness.say requires non-empty text")?;
+        if text.len() > orcharness_kernel_store::transcript::MAX_TEXT {
             return Err(format!(
-                "termorch.say text exceeds {} bytes",
-                termorch_kernel_store::transcript::MAX_TEXT
+                "orcharness.say text exceeds {} bytes",
+                orcharness_kernel_store::transcript::MAX_TEXT
             ));
         }
         let final_message = params["final"].as_bool().ok_or("final must be a boolean")?;
@@ -236,7 +236,7 @@ impl TurnHandler<'_> {
                 &self.task_id,
                 Some(self.turn),
                 "engine.message",
-                json!({"text": text, "source": "termorch.say", "final": false}),
+                json!({"text": text, "source": "orcharness.say", "final": false}),
             ) {
                 Ok(event) => messages.progress.push(
                     event.payload["text"]
@@ -253,7 +253,7 @@ impl TurnHandler<'_> {
         Ok(Value::Null.into())
     }
 
-    /// `termorch.report(kind, detail)`: an environment problem the model hit, kept
+    /// `orcharness.report(kind, detail)`: an environment problem the model hit, kept
     /// for the operator as `problem.reported`. Masked whole, then cut, so no cut leaves part
     /// of a secret legible. Nothing is notified and the cell goes on.
     fn report(&mut self, params: &Value) -> Result<Reply, String> {
@@ -391,7 +391,7 @@ impl TurnHandler<'_> {
             "search.grep" => {
                 let search = self
                     .search
-                    .ok_or("termorch.grep is off: it needs the flag search.grep")?;
+                    .ok_or("orcharness.grep is off: it needs the flag search.grep")?;
                 let (value, summary) = grep(search, params)?;
                 Ok(Reply {
                     value,
@@ -492,7 +492,7 @@ impl TurnHandler<'_> {
     fn mcp_reply(&self, method: &str, mut reply: Reply) -> Result<Reply, String> {
         mask_mcp_text(self.secrets.values(), &mut reply.value);
         let bytes = serde_json::to_vec(&reply.value).map_or(0, |bytes| bytes.len());
-        let limit = termorch_kernel_frames::MAX_FRAME_BYTES - 1024;
+        let limit = orcharness_kernel_frames::MAX_FRAME_BYTES - 1024;
         let what = if method == "mcp.read" {
             "resource"
         } else {
@@ -504,11 +504,11 @@ impl TurnHandler<'_> {
             ));
         }
         reply.journal = Some(if method == "mcp.read" {
-            termorch_kernel_mcp::resource_summary(&reply.value)
+            orcharness_kernel_mcp::resource_summary(&reply.value)
         } else {
-            let mut journal = termorch_kernel_mcp::journal_summary(&reply.value);
-            if let Some(images) = reply.value.get("termorchImages") {
-                journal["termorchImages"] = images.clone();
+            let mut journal = orcharness_kernel_mcp::journal_summary(&reply.value);
+            if let Some(images) = reply.value.get("orcharnessImages") {
+                journal["orcharnessImages"] = images.clone();
             }
             journal
         });
@@ -651,7 +651,7 @@ fn lenient_base64(text: &str) -> Option<Vec<u8>> {
 }
 
 /// What a host call handed to the kernel that taints its task: lines of a file
-/// marked secret from `termorch.grep`, a value the redaction would remove, or a
+/// marked secret from `orcharness.grep`, a value the redaction would remove, or a
 /// value of the task's secret files.
 fn result_taint(method: &str, value: &Value, values: &SecretValues) -> Vec<TaintSource> {
     let mut sources: Vec<TaintSource> = Vec::new();
@@ -678,7 +678,7 @@ fn result_taint(method: &str, value: &Value, values: &SecretValues) -> Vec<Taint
     sources
 }
 
-/// `termorch.skill(name)`, for a task's cell and a sub-agent's alike.
+/// `orcharness.skill(name)`, for a task's cell and a sub-agent's alike.
 pub(super) fn load_skill(skills: &Skills, params: &Value) -> Result<Reply, String> {
     let name = params
         .get("name")
@@ -747,7 +747,7 @@ impl ExecHandler for TurnHandler<'_> {
         let reply = self.process_host_call(method, params, interrupted);
         // A web call or a job wait cut by the interruption gets no reply: the cell is
         // interrupted. An MCP call (`mcp.call`, `mcp.tools`) cut the same way
-        // (`termorch_kernel_mcp::Stop`) does get its reply, the interrupted error, so
+        // (`orcharness_kernel_mcp::Stop`) does get its reply, the interrupted error, so
         // that the kernel and the journal say it was stopped, not failed.
         ((!super::is_web_method(method) && method != "rlm.job_wait") || !interrupted())
             .then_some(reply)
@@ -784,7 +784,7 @@ impl TurnHandler<'_> {
         };
         for (what, field) in named.into_iter().flat_map(|(what, f)| f.map(|f| (what, f))) {
             let text = params[field].as_str().unwrap_or_default();
-            if termorch_kernel_mcp::redact::printable(text) != text.replace('\\', "\\\\") {
+            if orcharness_kernel_mcp::redact::printable(text) != text.replace('\\', "\\\\") {
                 return Err(format!(
                     "MCP {what} refused: its {field} holds a control, format or line-separator character"
                 ));
@@ -792,7 +792,7 @@ impl TurnHandler<'_> {
         }
         // The output that came before the call is published before it. A secret
         // file the cell wrote is masked from the call and its card, and the
-        // value `termorch.write_file` writes is known before the call is journaled.
+        // value `orcharness.write_file` writes is known before the call is journaled.
         self.look();
         if method == "rlm.job_status" && self.job_config.is_some() && self.failure.is_none() {
             if let Some(status) = self
@@ -862,7 +862,7 @@ impl TurnHandler<'_> {
             }
         }
         if method == "chat.say" && self.messages.is_none() {
-            let error = "termorch.say is unavailable in this cell";
+            let error = "orcharness.say is unavailable in this cell";
             self.record(
                 "host.result",
                 json!({"method": method, "ok": false, "error": error}),
@@ -1090,7 +1090,7 @@ impl TurnHandler<'_> {
                     // JSON escaping or masking can expand a body past the
                     // kernel's frame limit even when the HTTP bytes fit.
                     if serde_json::to_vec(&reply.value).is_ok_and(|bytes| {
-                        bytes.len() > termorch_kernel_frames::MAX_FRAME_BYTES - 1024
+                        bytes.len() > orcharness_kernel_frames::MAX_FRAME_BYTES - 1024
                     }) {
                         result = Err("web response exceeds the kernel frame limit".into());
                     }

@@ -96,7 +96,7 @@ fn program_with(
         .map_err(error)?;
     rules.insert(libc::SYS_socketpair, pairs);
     // A terminal inherited from the user's shell: no keystrokes pushed into it.
-    // An ioctl request is a c_ulong with glibc, a c_int with musl (termorch-kernel-server).
+    // An ioctl request is a c_ulong with glibc, a c_int with musl (orcharness-kernel-server).
     #[allow(clippy::unnecessary_cast)]
     let requests = [libc::TIOCSTI as u64, libc::TIOCLINUX as u64];
     let ioctl = requests

@@ -3,7 +3,7 @@
 //!
 //! A flag never weakens the security floor (sandbox, policy, tool checks):
 //! those have no switch. Sources, the last one wins:
-//! default < `<data>/flags.json` < `TERMORCH_KERNEL_FLAGS` < `--flag`. An unknown name
+//! default < `<data>/flags.json` < `ORCHARNESS_KERNEL_FLAGS` < `--flag`. An unknown name
 //! or a malformed value is an error, never ignored; a retired name ([`RETIRED_FLAGS`])
 //! in the file or the variable is left out.
 use serde::Serialize;
@@ -13,12 +13,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const FLAGS_FILE: &str = "flags.json";
-pub const FLAGS_ENV: &str = "TERMORCH_KERNEL_FLAGS";
+pub const FLAGS_ENV: &str = "ORCHARNESS_KERNEL_FLAGS";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum Flag {
     ClaudeSdk,
-    /// Claude Code's Auto classifier for kernel tools in termorch mode.
+    /// Claude Code's Auto classifier for kernel tools in orcharness mode.
     ClaudeAutoClassifier,
     /// Claude Code's own refusal fallback: a refused answer is retried on another model.
     ClaudeRefusalFallback,
@@ -48,13 +48,13 @@ pub enum Flag {
     /// Linux only: a protected path absent when a kernel starts gets an empty placeholder,
     /// bound read-only like the others and removed at the end (`linux/absent.rs`).
     SandboxLinuxAbsentGuard,
-    /// `termorch.grep` in the kernel: the harness searches the worktree (phase 1).
+    /// `orcharness.grep` in the kernel: the harness searches the worktree (phase 1).
     SearchGrep,
-    /// `termorch.grep` answered from a trigram index of the base commit (phase 2).
+    /// `orcharness.grep` answered from a trigram index of the base commit (phase 2).
     SearchIndex,
-    /// The kernel runs in termorch's own Python environment, once prepared (DEV-ESC-83).
+    /// The kernel runs in orcharness's own Python environment, once prepared (DEV-ESC-83).
     PythonEnv,
-    /// `termorch.service(...)`: HTTPS calls under a declared identity whose credential the
+    /// `orcharness.service(...)`: HTTPS calls under a declared identity whose credential the
     /// harness adds (`harness::secret_broker`).
     SecretsBroker,
     /// Public web access through host calls from the isolated kernel.
@@ -97,14 +97,14 @@ pub const FLAGS: &[FlagSpec] = &[
         // On since 12/11/2026, as T3 Code, Synara and OpenCode drive Claude Code: measured the
         // same day as neither better nor worse than `claude -p` on macOS
         // (docs/agents/task-runtime.md#claude-agent-sdk), not yet run on Windows, desktop Linux
-        // or an SSH machine. Off only by choice (`flags.json`, `TERMORCH_KERNEL_FLAGS`, `--flag`),
+        // or an SSH machine. Off only by choice (`flags.json`, `ORCHARNESS_KERNEL_FLAGS`, `--flag`),
         // which returns to `claude -p`; a missing bridge is an
         // error, never a silent return to it.
         default: true,
         stage: Stage::Beta,
         block: "Task loop",
-        summary: "In termorch mode, Claude goes through the public SDK (the termorch-kernel-claude-sdk bridge) with the \
-                  official binary and its own login. On by default; off, termorch drives \
+        summary: "In orcharness mode, Claude goes through the public SDK (the orcharness-kernel-claude-sdk bridge) with the \
+                  official binary and its own login. On by default; off, orcharness drives \
                   `claude -p` directly.",
     },
     FlagSpec {
@@ -141,7 +141,7 @@ pub const FLAGS: &[FlagSpec] = &[
         default: true,
         stage: Stage::Beta,
         block: "Kernel",
-        summary: "Public web access, on by default, through termorch.fetch and termorch.web_search. \
+        summary: "Public web access, on by default, through orcharness.fetch and orcharness.web_search. \
                   In Ask and Auto modes, a card is required for calls without an applicable \
                   authorization and for every call of a tainted task. Plan mode refuses these calls.",
     },
@@ -162,7 +162,7 @@ pub const FLAGS: &[FlagSpec] = &[
     FlagSpec { flag: Flag::RuntimeGoal, name: "runtime.goal", default: false, stage: Stage::Experimental,
         block: "Task loop", summary: "A goal persists from one turn to the next: the harness restarts the model until it declares the goal reached and the declared checks pass, or a safeguard stops it." },
     FlagSpec { flag: Flag::KernelExplicitMessages, name: "kernel.explicit_messages", default: false, stage: Stage::Experimental,
-        block: "Kernel", summary: "The model's messages in the chat go through termorch.say in termorch mode." },
+        block: "Kernel", summary: "The model's messages in the chat go through orcharness.say in orcharness mode." },
     FlagSpec {
         flag: Flag::KernelJobs,
         name: "kernel.jobs",
@@ -173,7 +173,7 @@ pub const FLAGS: &[FlagSpec] = &[
         default: true,
         stage: Stage::Beta,
         block: "Kernel",
-        summary: "termorch.run(command) starts a command in the background with the rights of the task's \
+        summary: "orcharness.run(command) starts a command in the background with the rights of the task's \
                   kernel and returns at once; the model is told when it ends, and an idle \
                   session wakes up to go on.",
     },
@@ -192,12 +192,12 @@ pub const FLAGS: &[FlagSpec] = &[
         flag: Flag::EngineSandbox,
         name: "engine.sandbox",
         // On wherever a backend confines (DEV-ESC-85, 08/11/2026): the engine keeps to
-        // termorch's tools by its configuration, and the sandbox holds it there too. Off
-        // only by choice (`flags.json`, `TERMORCH_KERNEL_FLAGS`, `--flag`), journaled with its source.
+        // orcharness's tools by its configuration, and the sandbox holds it there too. Off
+        // only by choice (`flags.json`, `ORCHARNESS_KERNEL_FLAGS`, `--flag`), journaled with its source.
         default: true,
         stage: Stage::Beta,
-        block: "Other child processes · termorch-kernel-sandbox",
-        summary: "In termorch mode, Codex (app-server) and Claude Code run under the engine profile of the \
+        block: "Other child processes · orcharness-kernel-sandbox",
+        summary: "In orcharness mode, Codex (app-server) and Claude Code run under the engine profile of the \
                   platform sandbox (Seatbelt, AppContainer, Landlock); docs/agents/permission-modes.md \
                   points to the exact rules of each platform. On by default; no effect under \
                   the host backend (SSH machine without a sandbox) nor in a bench container. Outside the \
@@ -211,7 +211,7 @@ pub const FLAGS: &[FlagSpec] = &[
         name: "sandbox.windows_guard",
         default: false,
         stage: Stage::Experimental,
-        block: "Other child processes · termorch-kernel-sandbox",
+        block: "Other child processes · orcharness-kernel-sandbox",
         summary: "Windows only. A task's kernel can no longer change the worktree's .git: \
                   the .git file of a linked worktree, or config, config.worktree, \
                   commondir and hooks of a .git folder, through ACL denials set at launch on \
@@ -236,7 +236,7 @@ pub const FLAGS: &[FlagSpec] = &[
         name: "sandbox.windows_trial_launch",
         default: false,
         stage: Stage::Experimental,
-        block: "Other child processes · termorch-kernel-sandbox",
+        block: "Other child processes · orcharness-kernel-sandbox",
         summary: "Windows only. At startup, the host makes a trial launch through the \
                   AppContainer launcher (hostname.exe, environment emptied except the Windows \
                   essentials, disposable folder under the data, 30 s at most) and writes the \
@@ -256,7 +256,7 @@ pub const FLAGS: &[FlagSpec] = &[
         name: "sandbox.linux_absent_guard",
         default: false,
         stage: Stage::Experimental,
-        block: "Other child processes · termorch-kernel-sandbox",
+        block: "Other child processes · orcharness-kernel-sandbox",
         summary: "Linux only. A protected path missing when the kernel starts (.env, \
                   Cargo.lock, .github…) can no longer be created by the cell: the launcher creates in its \
                   place an empty file, always a file, mounted read-only like the \
@@ -271,8 +271,8 @@ pub const FLAGS: &[FlagSpec] = &[
         name: "search.grep",
         default: true,
         stage: Stage::Beta,
-        block: "Files and tools under harness control · termorch-kernel-search (approved gap)",
-        summary: "termorch.grep(pattern, …) in the kernel: the harness searches the worktree (files \
+        block: "Files and tools under harness control · orcharness-kernel-search (approved gap)",
+        summary: "orcharness.grep(pattern, …) in the kernel: the harness searches the worktree (files \
                   git sees), read-only, bounded results, journaled as a summary; announced \
                   to the model in its instructions.",
     },
@@ -281,8 +281,8 @@ pub const FLAGS: &[FlagSpec] = &[
         name: "search.index",
         default: false,
         stage: Stage::Experimental,
-        block: "Files and tools under harness control · termorch-kernel-search (approved gap)",
-        summary: "termorch.grep answers from a trigram index of the base commit (built in the \
+        block: "Files and tools under harness control · orcharness-kernel-search (approved gap)",
+        summary: "orcharness.grep answers from a trigram index of the base commit (built in the \
                   background, shared per repository), plus the changed files tracked by FSEvents; \
                   includes search.grep.",
     },
@@ -291,10 +291,10 @@ pub const FLAGS: &[FlagSpec] = &[
         name: "kernel.python_env",
         default: true,
         stage: Stage::Beta,
-        block: "Python kernel · termorch-kernel-python",
-        summary: "The kernel runs in termorch's Python environment (a venv of the machine's Python, \
+        block: "Python kernel · orcharness-kernel-python",
+        summary: "The kernel runs in orcharness's Python environment (a venv of the machine's Python, \
                   pandas, numpy, matplotlib, pillow, python-dotenv pinned by sha256), prepared outside \
-                  a turn when the app opens or by termorch-kernel python-env prepare; otherwise the \
+                  a turn when the app opens or by orcharness-kernel python-env prepare; otherwise the \
                   machine's Python, as before. Off: neither preparation nor use.",
     },
     FlagSpec {
@@ -303,7 +303,7 @@ pub const FLAGS: &[FlagSpec] = &[
         default: false,
         stage: Stage::Experimental,
         block: "Files and tools under harness control · secret broker",
-        summary: "termorch.service(identity, url, …) in the kernel: the harness calls an HTTPS service \
+        summary: "orcharness.service(identity, url, …) in the kernel: the harness calls an HTTPS service \
                   under an identity declared in secret-identities.json and adds its secret itself \
                   (keychain, else a private file); the kernel never sees it. Declared hosts only, \
                   no redirect followed, one card per call in every mode.",
@@ -313,7 +313,7 @@ pub const FLAGS: &[FlagSpec] = &[
         name: "providers.declarative",
         default: false,
         stage: Stage::Experimental,
-        block: "Providers · termorch-kernel-host",
+        block: "Providers · orcharness-kernel-host",
         summary: "A providers.json instance can target an OpenAI-compatible HTTPS endpoint \
                   (baseUrl, protocol, declared or discovered models, key in the machine's \
                   vault) with no extra code. Off: these instances stay listed as unavailable.",
@@ -326,7 +326,7 @@ pub const FLAGS: &[FlagSpec] = &[
         block: "Changes · replay on the project",
         summary: "When the project's commit moved on since a task started, the user can \
                   replay its changes onto it (three-way merge without a working copy, \
-                  termorch-kernel task rebase): a backup checkpoint first, undone by \
+                  orcharness-kernel task rebase): a backup checkpoint first, undone by \
                   restoring it; a conflict changes nothing and names its files. Off: refused.",
     },
     FlagSpec {
@@ -341,13 +341,13 @@ pub const FLAGS: &[FlagSpec] = &[
         stage: Stage::Experimental,
         block: "Project and changes",
         summary: "Publish a task: a single commit (last checkpoint on the task's base) on \
-                  a new branch termorch/<name> pushed to origin with the user's git \
+                  a new branch orcharness/<name> pushed to origin with the user's git \
                   credentials, never forced, then a draft pull request (gh) or its address. \
                   Working copy, index and existing branches untouched. Off: refused.",
     },
 ];
 
-/// Names of flags whose feature was deleted. Read from `flags.json` or `TERMORCH_KERNEL_FLAGS`,
+/// Names of flags whose feature was deleted. Read from `flags.json` or `ORCHARNESS_KERNEL_FLAGS`,
 /// they are ignored with one log line, and [`write_file`] drops them: a machine that had
 /// one set still opens. `--flag` and a systems package that requires one are refused.
 pub const RETIRED_FLAGS: &[&str] = &[
@@ -406,7 +406,7 @@ pub enum Source {
 
 #[derive(Debug, thiserror::Error)]
 pub enum FlagError {
-    #[error("unknown flag: {0} (termorch-kernel flags lists them)")]
+    #[error("unknown flag: {0} (orcharness-kernel flags lists them)")]
     Unknown(String),
     #[error("retired flag: {0} (its feature was removed)")]
     Retired(String),
@@ -483,7 +483,7 @@ fn retired_name(text: &str) -> Option<&str> {
 }
 
 impl Flags {
-    /// File of `data_dir`, then the `TERMORCH_KERNEL_FLAGS` value, then `--flag` assignments.
+    /// File of `data_dir`, then the `ORCHARNESS_KERNEL_FLAGS` value, then `--flag` assignments.
     /// Retired names of the file and the variable are left out, said in one log line.
     pub fn load(data_dir: &Path, env: Option<&str>, cli: &[String]) -> Result<Self, FlagError> {
         let mut flags = Self::default();
@@ -505,7 +505,7 @@ impl Flags {
         }
         if !retired.is_empty() {
             eprintln!(
-                "[termorch] retired flags ignored ({FLAGS_FILE}, {FLAGS_ENV}): {}",
+                "[orcharness] retired flags ignored ({FLAGS_FILE}, {FLAGS_ENV}): {}",
                 retired.join(", ")
             );
         }
@@ -603,7 +603,7 @@ pub fn write_file(data_dir: &Path, flag: Flag, on: Option<bool>) -> Result<(), F
     let io = |e: std::io::Error| FlagError::File(path.clone(), e.to_string());
     std::fs::create_dir_all(data_dir).map_err(io)?;
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let mut file = termorch_kernel_platform::private_file(
+    let mut file = orcharness_kernel_platform::private_file(
         std::fs::OpenOptions::new()
             .write(true)
             .create(true)

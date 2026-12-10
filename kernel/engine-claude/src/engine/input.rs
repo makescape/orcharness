@@ -1,7 +1,7 @@
 //! What the user sends Claude Code besides the prompt's text: the images joined to it
-//! ([`Engine::attach_images`](termorch_kernel_core::engine::Engine::attach_images)).
+//! ([`Engine::attach_images`](orcharness_kernel_core::engine::Engine::attach_images)).
+use orcharness_kernel_core::image::ToolImage;
 use serde_json::{json, Value};
-use termorch_kernel_core::image::ToolImage;
 
 /// The images of the next prompt, taken by the frame that sends it.
 #[derive(Default)]

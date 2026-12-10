@@ -31,7 +31,7 @@ pub(super) fn line(entry: &Entry) -> Result<Vec<u8>, TranscriptError> {
 }
 
 fn ensure_dir(dir: &Path) -> std::io::Result<()> {
-    termorch_kernel_platform::private_dir(dir)
+    orcharness_kernel_platform::private_dir(dir)
 }
 
 /// Replaces the transcript of a task, atomically (temporary file + rename).
@@ -39,7 +39,7 @@ pub fn write(dir: &Path, task_id: &str, entries: &[Entry]) -> Result<PathBuf, Tr
     let target = path(dir, task_id)?;
     ensure_dir(dir)?;
     let temporary = dir.join(format!(".{task_id}.jsonl.tmp"));
-    let mut file = termorch_kernel_platform::private_file(
+    let mut file = orcharness_kernel_platform::private_file(
         std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -114,7 +114,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn task_ids_cannot_termorch_kernel_the_directory() {
+    fn task_ids_cannot_orcharness_kernel_the_directory() {
         let dir = Path::new("/x");
         for bad in ["", "../a", "a/b", ".hidden", "a\0b", &"a".repeat(129)] {
             assert!(path(dir, bad).is_err(), "{bad:?}");

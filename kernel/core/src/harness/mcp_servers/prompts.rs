@@ -4,10 +4,10 @@
 //! user's message. A client asks between two turns; the task's own connections answer.
 use super::super::{Harness, HarnessError, Task};
 use crate::harness::shown;
+use orcharness_kernel_mcp::Hub;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use termorch_kernel_mcp::Hub;
 
 /// Of a prompt's joined text, the characters a client gets.
 const PROMPT_CHARS: usize = 100_000;
@@ -194,7 +194,7 @@ impl Harness {
     /// the prompt does not declare, is refused before the server is asked; an omitted
     /// optional one is not sent; each goes out under the exact name the server gave it.
     /// Its messages' text parts and embedded text resources, joined by line breaks
-    /// ([`termorch_kernel_mcp::prompt_text`]), masked, each line escaped ([`shown::lines`]),
+    /// ([`orcharness_kernel_mcp::prompt_text`]), masked, each line escaped ([`shown::lines`]),
     /// cut to [`PROMPT_CHARS`]. Journaled (`mcp.prompt`) with names and a size, never the
     /// text. `since`: as for [`Harness::mcp_prompts`].
     pub fn mcp_prompt(
@@ -283,7 +283,7 @@ impl Harness {
                             .map(|(shown, value)| (&exact_arguments[shown], value))
                             .collect();
                         hub.prompt(server, &exact, json!(sent), &stopped)
-                            .map(|result| termorch_kernel_mcp::prompt_text(&result))
+                            .map(|result| orcharness_kernel_mcp::prompt_text(&result))
                     }
                 }
             }

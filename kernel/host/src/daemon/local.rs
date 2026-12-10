@@ -1,8 +1,8 @@
-//! `termorch-kerneld`, the daemon of this machine (DEV-ESC-46): the harness out of the window,
+//! `orcharness-kerneld`, the daemon of this machine (DEV-ESC-46): the harness out of the window,
 //! with the sandbox of the machine (Seatbelt, AppContainer, Landlock), never the `host`
-//! backend of `termorch-kernel-server`.
+//! backend of `orcharness-kernel-server`.
 //!
-//! The window starts it as its own executable with [`ARG`] (`termorch-kerneld` the binary does
+//! The window starts it as its own executable with [`ARG`] (`orcharness-kerneld` the binary does
 //! the same, for the tests and a machine without window): one build, one set of
 //! features, nothing more to ship. Its socket, lock and log are in the data directory,
 //! private to the user, and it listens on no port.
@@ -14,6 +14,8 @@
 use super::client::{Client, CALL_LIMIT};
 use super::instance;
 #[cfg(unix)]
+use orcharness_rpc::methods::{SERVER_SHUTDOWN_FOR_UPDATE, SERVER_VERSION};
+#[cfg(unix)]
 use serde_json::json;
 use serde_json::Value;
 use std::ffi::OsString;
@@ -24,17 +26,15 @@ use std::sync::Arc;
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
-#[cfg(unix)]
-use termorch_rpc::methods::{SERVER_SHUTDOWN_FOR_UPDATE, SERVER_VERSION};
 
 /// The argument that makes the app's executable the daemon.
-pub const ARG: &str = "--termorch-kerneld";
+pub const ARG: &str = "--orcharness-kerneld";
 /// The argument that makes the daemon serve whoever started it, on its standard
 /// streams, instead of a socket: a call per line on stdin, answers and events on
 /// stdout, the log on stderr, and its end when stdin closes.
 pub const STDIO_ARG: &str = "--stdio";
 /// The argument that makes the daemon print the RPC protocol it speaks
-/// ([`termorch_rpc::PROTOCOL_VERSION`]) and exit 0, in any position, before any other
+/// ([`orcharness_rpc::PROTOCOL_VERSION`]) and exit 0, in any position, before any other
 /// work: no data folder, lock, log or network. What a client checks a candidate with.
 pub const RPC_PROTOCOL_ARG: &str = "--rpc-protocol";
 
@@ -45,22 +45,23 @@ pub fn rpc_protocol_asked<A: AsRef<std::ffi::OsStr>>(args: &[A]) -> bool {
 
 /// The answer to [`RPC_PROTOCOL_ARG`], on stdout.
 pub fn print_rpc_protocol() {
-    println!("{}", termorch_rpc::PROTOCOL_VERSION);
+    println!("{}", orcharness_rpc::PROTOCOL_VERSION);
 }
-pub const SOCKET: &str = "termorch-kerneld.sock";
+pub const SOCKET: &str = "orcharness-kerneld.sock";
+// Keep the shared lock name so older daemons cannot open the same data in parallel.
 pub const LOCK: &str = "termorch-kerneld.lock";
-pub const LOG: &str = "termorch-kerneld.log";
+pub const LOG: &str = "orcharness-kerneld.log";
 /// Who answers, in the errors the window shows.
-pub const PEER: &str = "the termorch-kerneld daemon";
+pub const PEER: &str = "the orcharness-kerneld daemon";
 
 /// Long enough for a first start that opens the journal and the back office.
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 /// The wait for a replaced daemon to give its socket back.
 #[cfg(unix)]
 const EXIT_TIMEOUT: Duration = Duration::from_secs(40);
-const HELD: &str = "the harness of This PC is already open, in a termorch window without daemon mode or by a termorch-kerneld that is starting: close it, then try again";
-pub const IN_PROCESS_REFUSED: &str = "the termorch-kerneld daemon already holds the harness of This PC: turn on \"termorch-kerneld daemon\" in Settings → Development, or stop it first";
-pub const UNSUPPORTED: &str = "the termorch-kerneld daemon does not run on Windows yet: it would need a named pipe restricted to the user there. The harness stays in the window";
+const HELD: &str = "the harness of This PC is already open, in a orcharness window without daemon mode or by a orcharness-kerneld that is starting: close it, then try again";
+pub const IN_PROCESS_REFUSED: &str = "the orcharness-kerneld daemon already holds the harness of This PC: turn on \"orcharness-kerneld daemon\" in Settings → Development, or stop it first";
+pub const UNSUPPORTED: &str = "the orcharness-kerneld daemon does not run on Windows yet: it would need a named pipe restricted to the user there. The harness stays in the window";
 
 pub fn socket(data: &Path) -> PathBuf {
     data.join(SOCKET)
@@ -70,13 +71,13 @@ pub fn lock(data: &Path) -> PathBuf {
     data.join(LOCK)
 }
 
-/// The build of this executable. A harness package bakes it in (`TERMORCH_KERNEL_BUILD_ID` at
+/// The build of this executable. A harness package bakes it in (`ORCHARNESS_KERNEL_BUILD_ID` at
 /// compile time, the same string as its manifest's `version`), so the window that
 /// installed the package recognizes its daemon whatever the file's copy date. Otherwise
 /// its version, size and date: a window and the daemon it started are the same file,
 /// so a different answer means another build.
 pub fn build_id() -> String {
-    if let Some(baked) = option_env!("TERMORCH_KERNEL_BUILD_ID").filter(|id| !id.is_empty()) {
+    if let Some(baked) = option_env!("ORCHARNESS_KERNEL_BUILD_ID").filter(|id| !id.is_empty()) {
         return baked.to_owned();
     }
     let stamp = std::env::current_exe()
@@ -90,13 +91,13 @@ pub fn build_id() -> String {
             format!("{:x}.{date:x}", meta.len())
         })
         .unwrap_or_default();
-    format!("{}+{stamp}", termorch_kernel_core::VERSION)
+    format!("{}+{stamp}", orcharness_kernel_core::VERSION)
 }
 
 /// The lock a window holds while its harness runs in its own process, or `None`
-/// while `termorch-kerneld` runs on these data. Kept for the life of that harness.
+/// while `orcharness-kerneld` runs on these data. Kept for the life of that harness.
 pub fn hold_in_process(data: &Path) -> Result<Option<File>, String> {
-    termorch_kernel_platform::private_dir(data).map_err(|e| e.to_string())?;
+    orcharness_kernel_platform::private_dir(data).map_err(|e| e.to_string())?;
     instance::try_share(&lock(data)).map_err(|e| e.to_string())
 }
 
@@ -109,7 +110,7 @@ struct Options {
     stdio: bool,
 }
 
-/// `[--termorch-kerneld] [--stdio] [--data <dossier>]`.
+/// `[--orcharness-kerneld] [--stdio] [--data <dossier>]`.
 fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> {
     let mut args = args.into_iter().peekable();
     if args.peek().is_some_and(|a| a == ARG) {
@@ -143,7 +144,7 @@ fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> 
     })
 }
 
-/// `termorch-kerneld --factory-reset <resume|finish> [--completed] --data <folder>`: the offline
+/// `orcharness-kerneld --factory-reset <resume|finish> [--completed] --data <folder>`: the offline
 /// half of a factory reset, for a window whose harness is an installed package and no
 /// longer in its own process. Answers JSON on stdout: `resume` the report (and, when no
 /// phase ran yet and `--completed` is absent, the reset itself), `finish` `null`.
@@ -180,7 +181,7 @@ pub fn factory_reset_command(args: &[OsString]) -> Result<Value, String> {
             let report = crate::reset::resume(&data)?;
             let report = if report.phases_done.is_empty() && !completed {
                 crate::HarnessHost::open(data.clone()).factory_reset(
-                    termorch_rpc::reset::FactoryReset {
+                    orcharness_rpc::reset::FactoryReset {
                         data_dir: data.display().to_string(),
                     },
                 )?
@@ -199,22 +200,22 @@ pub fn factory_reset_command(args: &[OsString]) -> Result<Value, String> {
 /// The daemon itself, until the process ends: `args` without the program name.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
     let args: Vec<OsString> = args.into_iter().collect();
-    // Before anything else, whichever entry led here (`termorch-kerneld`, the app's
-    // `--termorch-kerneld`): this flag reads nothing and writes nothing.
+    // Before anything else, whichever entry led here (`orcharness-kerneld`, the app's
+    // `--orcharness-kerneld`): this flag reads nothing and writes nothing.
     if rpc_protocol_asked(&args) {
         print_rpc_protocol();
         return Ok(());
     }
-    if termorch_kernel_sandbox::HOST_BUILD {
-        return Err("termorch-kerneld is built with the host backend of termorch-kernel-sandbox: it needs the machine's sandbox".into());
+    if orcharness_kernel_sandbox::HOST_BUILD {
+        return Err("orcharness-kerneld is built with the host backend of orcharness-kernel-sandbox: it needs the machine's sandbox".into());
     }
-    if std::env::var_os(termorch_kernel_sandbox::SANDBOX_ENV)
-        .is_some_and(|v| v == termorch_kernel_sandbox::HOST)
+    if std::env::var_os(orcharness_kernel_sandbox::SANDBOX_ENV)
+        .is_some_and(|v| v == orcharness_kernel_sandbox::HOST)
     {
         return Err(format!(
-            "termorch-kerneld does not run outside the sandbox: remove {}={}",
-            termorch_kernel_sandbox::SANDBOX_ENV,
-            termorch_kernel_sandbox::HOST
+            "orcharness-kerneld does not run outside the sandbox: remove {}={}",
+            orcharness_kernel_sandbox::SANDBOX_ENV,
+            orcharness_kernel_sandbox::HOST
         ));
     }
     let options = options(args)?;
@@ -227,8 +228,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
 
 /// The sandbox as the log line says it: the backend, and why it is partial.
 fn sandbox_label() -> String {
-    let backend = termorch_kernel_sandbox::backend().unwrap_or("none");
-    match termorch_kernel_sandbox::partial_reason() {
+    let backend = orcharness_kernel_sandbox::backend().unwrap_or("none");
+    match orcharness_kernel_sandbox::partial_reason() {
         Some(reason) => format!("{backend}, {reason}"),
         None => backend.to_owned(),
     }
@@ -237,14 +238,14 @@ fn sandbox_label() -> String {
 /// The daemon of whoever started it, on its standard streams, until stdin ends.
 fn serve_stdio(data: &Path) -> Result<(), String> {
     // First, before any thread or child: none may read a call or write among the answers.
-    let (input, output) = termorch_kernel_platform::stdio::take().map_err(|e| e.to_string())?;
-    termorch_kernel_platform::private_dir(data).map_err(|e| e.to_string())?;
+    let (input, output) = orcharness_kernel_platform::stdio::take().map_err(|e| e.to_string())?;
+    orcharness_kernel_platform::private_dir(data).map_err(|e| e.to_string())?;
     // Held until exit, alone: no window's own harness nor other daemon on these data.
     let Some(_instance) = instance::claim(&lock(data), || false, START_TIMEOUT, HELD)? else {
         return Err(HELD.into());
     };
     eprintln!(
-        "termorch-kerneld {}: stdio (sandbox: {})",
+        "orcharness-kerneld {}: stdio (sandbox: {})",
         build_id(),
         sandbox_label()
     );
@@ -256,20 +257,20 @@ fn serve_stdio(data: &Path) -> Result<(), String> {
 #[cfg(unix)]
 fn serve(data: &Path) -> Result<(), String> {
     use std::os::unix::net::UnixStream;
-    termorch_kernel_platform::private_dir(data).map_err(|e| e.to_string())?;
+    orcharness_kernel_platform::private_dir(data).map_err(|e| e.to_string())?;
     let path = socket(data);
     // Held until exit: only its holder removes a dead socket and binds.
     let answers = || UnixStream::connect(&path).is_ok();
     let Some(_instance) = instance::claim(&lock(data), answers, START_TIMEOUT, HELD)? else {
         eprintln!(
-            "termorch-kerneld: a daemon already answers on {}",
+            "orcharness-kerneld: a daemon already answers on {}",
             path.display()
         );
         return Ok(());
     };
     let listener = super::bind(&path).map_err(|e| e.to_string())?;
     eprintln!(
-        "termorch-kerneld {}: {} (sandbox: {})",
+        "orcharness-kerneld {}: {} (sandbox: {})",
         build_id(),
         path.display(),
         sandbox_label()
@@ -285,7 +286,7 @@ fn serve(data: &Path) -> Result<(), String> {
 /// daemon they start through [`start`] (out of their process group, without a parent
 /// death signal) never outlives them, whatever becomes of its data folder.
 #[cfg(unix)]
-pub const WATCH_PID_ENV: &str = "TERMORCH_KERNELD_WATCH_PID";
+pub const WATCH_PID_ENV: &str = "ORCHARNESS_KERNELD_WATCH_PID";
 
 #[cfg(unix)]
 fn watch_pid() {
@@ -301,7 +302,7 @@ fn watch_pid() {
         let gone = unsafe { libc::kill(pid, 0) } != 0
             && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         if gone {
-            eprintln!("termorch-kerneld: process {pid} ended, stopping");
+            eprintln!("orcharness-kerneld: process {pid} ended, stopping");
             super::serve::exit_after_cleanups();
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -311,7 +312,7 @@ fn watch_pid() {
 #[cfg(not(unix))]
 fn serve(_data: &Path) -> Result<(), String> {
     Err(format!(
-        "{UNSUPPORTED}. Without a window: termorch-kerneld {STDIO_ARG}"
+        "{UNSUPPORTED}. Without a window: orcharness-kerneld {STDIO_ARG}"
     ))
 }
 
@@ -324,11 +325,11 @@ pub fn run_if_asked() {
     let code = match run(args) {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("termorch-kerneld: {error}");
+            eprintln!("orcharness-kerneld: {error}");
             1
         }
     };
-    use termorch_kernel_core::mcp::{finish_cleanups, EXIT_CLEANUP_LIMIT};
+    use orcharness_kernel_core::mcp::{finish_cleanups, EXIT_CLEANUP_LIMIT};
     finish_cleanups(EXIT_CLEANUP_LIMIT);
     std::process::exit(code);
 }
@@ -339,7 +340,7 @@ pub fn run_if_asked() {
 pub fn start(exe: &Path, data: &Path) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    termorch_kernel_platform::private_dir(data).map_err(|e| e.to_string())?;
+    orcharness_kernel_platform::private_dir(data).map_err(|e| e.to_string())?;
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -355,7 +356,7 @@ pub fn start(exe: &Path, data: &Path) -> Result<(), String> {
         .stderr(errors)
         .process_group(0)
         .spawn()
-        .map_err(|e| format!("termorch-kerneld does not start: {e}"))?;
+        .map_err(|e| format!("orcharness-kerneld does not start: {e}"))?;
     // Reaped when it ends, so a daemon stopped while the window lives leaves no zombie.
     std::thread::spawn(move || child.wait());
     Ok(())
@@ -377,7 +378,7 @@ pub fn reach(exe: &Path, data: &Path) -> Result<std::os::unix::net::UnixStream, 
             Err(error) if Instant::now() >= deadline => {
                 let log = data.join(LOG);
                 return Err(format!(
-                    "termorch-kerneld unreachable: {error} (see {})",
+                    "orcharness-kerneld unreachable: {error} (see {})",
                     log.display()
                 ));
             }
@@ -486,14 +487,14 @@ fn request_replacement(
     })
 }
 
-/// For a window without the mode dev `daemon` that finds `termorch-kerneld` on its data: an
+/// For a window without the mode dev `daemon` that finds `orcharness-kerneld` on its data: an
 /// idle daemon is stopped and the lock of [`hold_in_process`] taken back; one whose
 /// sessions work stays, and the reason says so.
 #[cfg(unix)]
 pub fn take_back(data: &Path) -> Result<File, String> {
     use std::os::unix::net::UnixStream;
     let stream = UnixStream::connect(socket(data))
-        .map_err(|_| format!("{IN_PROCESS_REFUSED} (termorch-kerneld does not answer)"))?;
+        .map_err(|_| format!("{IN_PROCESS_REFUSED} (orcharness-kerneld does not answer)"))?;
     let daemon = Connection::open(stream, |_| {}, || {})?;
     let stopped = daemon.call("server_shutdown", Value::Null);
     daemon.close();
@@ -568,7 +569,7 @@ mod tests {
     #[test]
     fn the_data_directory_is_given_absolute_or_is_the_default() {
         let dir = if cfg!(windows) {
-            r"C:\termorch"
+            r"C:\orcharness"
         } else {
             "/tmp/esc"
         };
@@ -593,7 +594,7 @@ mod tests {
     #[test]
     fn the_standard_streams_are_asked_for_beside_the_data_directory() {
         let dir = if cfg!(windows) {
-            r"C:\termorch"
+            r"C:\orcharness"
         } else {
             "/tmp/esc"
         };
@@ -610,7 +611,7 @@ mod tests {
     fn a_build_names_its_version() {
         let id = build_id();
         assert!(
-            id.starts_with(&format!("{}+", termorch_kernel_core::VERSION)),
+            id.starts_with(&format!("{}+", orcharness_kernel_core::VERSION)),
             "{id}"
         );
         assert_eq!(id, build_id());

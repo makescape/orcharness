@@ -114,11 +114,11 @@ mod windows {
         let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
             (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3)
         });
-        PathBuf::from(format!(r"\\.\pipe\termorch-kernel-api-{hash:016x}"))
+        PathBuf::from(format!(r"\\.\pipe\orcharness-kernel-api-{hash:016x}"))
     }
 
     fn create(path: &Path, first: bool) -> std::io::Result<NamedPipeServer> {
-        let sid = termorch_kernel_platform::user_sid()?;
+        let sid = orcharness_kernel_platform::user_sid()?;
         let sddl: Vec<u16> = format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)")
             .encode_utf16()
             .chain(Some(0))

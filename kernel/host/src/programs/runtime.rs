@@ -1,4 +1,4 @@
-//! termorch's copies of the engines' programs: `runtime/<engine>/<version>-<target>/` of the
+//! orcharness's copies of the engines' programs: `runtime/<engine>/<version>-<target>/` of the
 //! data directory. Removed whole on the user's word, the older ones once a new one is
 //! installed. Nothing outside `runtime/<engine>/` is ever touched, and a link found there
 //! is removed as a link, never followed.
@@ -10,7 +10,7 @@ pub fn root(data_dir: &Path, engine: &str) -> PathBuf {
     data_dir.join("runtime").join(engine)
 }
 
-/// `runtime/` and the engine's folder, refused when either is a link: termorch made them.
+/// `runtime/` and the engine's folder, refused when either is a link: orcharness made them.
 fn engine_folder(data_dir: &Path, engine: &str) -> Result<Option<PathBuf>, String> {
     let valid = !engine.is_empty()
         && engine
@@ -25,7 +25,7 @@ fn engine_folder(data_dir: &Path, engine: &str) -> Result<Option<PathBuf>, Strin
             Err(e) => return Err(format!("{} unreadable: {e}", path.display())),
             Ok(meta) if !meta.file_type().is_dir() => {
                 return Err(format!(
-                    "{} is not a termorch folder: nothing is erased",
+                    "{} is not a orcharness folder: nothing is erased",
                     path.display()
                 ))
             }
@@ -145,7 +145,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_link_in_place_of_termorch_kernel_s_folders_removes_nothing() {
+    fn a_link_in_place_of_orcharness_kernel_s_folders_removes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         let outside = dir.path().join("dehors");

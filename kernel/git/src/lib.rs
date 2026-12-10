@@ -1,5 +1,5 @@
 //! Detached worktree per task and one checkpoint per turn, stored as a commit
-//! under `refs/termorch/checkpoints/<task>`. The user's branches, index and
+//! under `refs/orcharness/checkpoints/<task>`. The user's branches, index and
 //! working tree are never touched; repository hooks and fsmonitor never run.
 //!
 //! - [`files`]: what git sees in a worktree, for search (listings, blobs)
@@ -47,7 +47,15 @@ pub mod files;
 // U+017F (long s) case-folds to ASCII s on case-insensitive APFS. Git's
 // icase pathspec does not fold it, so include the long-s spelling explicitly.
 // Keep this list fixed: discovering names from the worktree would race writers.
-pub(crate) const ATTACHMENT_NAMES: [&str; 2] = [".termorch-attachments", ".termorch-attachmentſ"];
+pub(crate) const ATTACHMENT_NAMES: [&str; 6] = [
+    ".orcharness-attachments",
+    ".orcharness-attachmentſ",
+    // Protect existing worktrees against accidentally publishing earlier attachments.
+    ".termorch-attachments",
+    ".termorch-attachmentſ",
+    ".termorcharness-attachments",
+    ".termorcharness-attachmentſ",
+];
 
 /// A host-owned attachment directory, independent of worktree ignore rules.
 pub fn is_attachment_path(path: &str) -> bool {
@@ -66,7 +74,7 @@ pub enum GitError {
     Failed { command: String, stderr: String },
     #[error("invalid task id: {0}")]
     InvalidTaskId(String),
-    #[error("the start commit tracks .termorch-attachments: remove these files from the project's index before creating a checkpoint")]
+    #[error("the start commit tracks .orcharness-attachments: remove these files from the project's index before creating a checkpoint")]
     TrackedAttachments,
     #[error("removing {0}: {1}")]
     Remove(PathBuf, std::io::Error),
