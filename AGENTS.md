@@ -1,6 +1,9 @@
 # Harness working agreements
 
 This repository owns the standalone Rust execution harness, machine host, RPC contract and Claude bridge.
+`bash/` holds the minimal harness (one `bash` tool, formerly the leanharness repository) compared with it on the
+bench; its own rules are in `bash/AGENTS.md`, and it may depend on no crate of this repository but the RPC contract
+(`bash/tests/workspace_guard.rs`).
 Read `docs/agents/architecture.md` and the relevant topic documentation before changing behavior.
 Use Bun for TypeScript. Keep code, comments and documentation in English; user-visible messages are English (owner decision of 09/12/2026, #213: as Codex CLI and OpenCode, the harness speaks English only; termorcli shows its texts as received).
 Use isolated kernels for agent execution. Preserve permission, journal and platform guarantees.
