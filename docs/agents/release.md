@@ -5,7 +5,7 @@ desktop app (`docs/codeharness-release.md` in the Codescape repository).
 
 ## Version and tags
 
-There is one version, `version` in `[workspace.package]` of the root `Cargo.toml` (0.4.0 today). Every crate takes it
+The Kernel workspace version is `version` in `[workspace.package]` of the root `Cargo.toml`. Kernel crates take it
 (`version.workspace = true`); it is read as `orcharness_kernel_core::VERSION`, journaled in each `task.created`
 (`orcharnessVersion`) and returned by `GET /v1/health`. The Claude SDK bridge reads the same field when it is built
 (`kernel/claude-sdk/scripts/build.ts`) and writes it as `harnessVersion` in `kernel/claude-sdk/dist/manifest.json`.
@@ -30,6 +30,8 @@ The package is what Codescape installs: `bin/orcharness-kerneld`, `bin/orcharnes
 embeds), and a `harness.json` manifest that pins each file by SHA-256 and
 executable bit, with the build id, the target triple, the launch program, the RPC protocol and the bridge's SDK
 version.
+
+Linux packages also include `bin/orcharness-bash` and its digest in `harness.json`. The Bash crate declares its own binary version.
 
 ```sh
 (cd kernel/claude-sdk && bun install --frozen-lockfile && bun run build)

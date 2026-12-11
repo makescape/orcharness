@@ -45,21 +45,27 @@ const dirty = run(['git', 'status', '--porcelain', '--untracked-files=no']) !== 
 const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+$/, '')
 const buildId = `${version}+${revision}${dirty ? `.dirty.${stamp}` : ''}`
 
-console.error(`[package] orcharness-kerneld ${buildId} (${target})`)
+const programs: [string, string][] = [['orcharness-kernel-host', 'orcharness-kerneld']]
+if (target.includes('linux')) programs.push(['orcharness-bash', 'orcharness-bash'])
+const binaries = new Set(programs.map(([, program]) => program))
+console.error(`[package] ${buildId} (${target}): ${[...binaries].join(', ')}`)
 const build = run(
-  ['cargo', 'build', '--release', '--locked', '--target', target, '-p', 'orcharness-kernel-host', '--bin', 'orcharness-kerneld', '--message-format=json-render-diagnostics'],
+  ['cargo', 'build', '--release', '--locked', '--target', target,
+    ...programs.flatMap(([pkg, program]) => ['-p', pkg, '--bin', program]), '--message-format=json-render-diagnostics'],
   { ORCHARNESS_KERNEL_BUILD_ID: buildId },
 )
 const executables = build.split('\n')
   .filter(line => line.startsWith('{'))
   .flatMap(line => {
     const message = JSON.parse(line) as { reason?: string; target?: { name: string }; executable?: string }
-    return message.reason === 'compiler-artifact' && message.target?.name === 'orcharness-kerneld' && message.executable
-      ? [message.executable]
+    const name = message.target?.name
+    return message.reason === 'compiler-artifact' && name && binaries.has(name) && message.executable
+      ? [[message.executable, name] as const]
       : []
   })
-if (executables.length !== 1) throw new Error(`cargo reported ${executables.length} orcharness-kerneld executables, expected one`)
-const [kerneld] = executables
+if (new Set(executables.map(([, name]) => name)).size !== binaries.size || executables.length !== binaries.size) {
+  throw new Error(`cargo did not report one executable for each of ${[...binaries].join(', ')}`)
+}
 
 const sdkDir = resolve(option('--sdk') ?? join(root, 'kernel/claude-sdk', 'dist'))
 const sdkManifest = JSON.parse(readFileSync(join(sdkDir, 'manifest.json'), 'utf8')) as { harnessVersion: string; target: string; executable: string; sha256: string; sdkVersion: string; protocolVersion?: number }
@@ -85,7 +91,8 @@ const windows = target.includes('windows')
 const suffix = windows ? '.exe' : ''
 const program = `bin/orcharness-kerneld${suffix}`
 const files: Record<string, { sha256: string; executable: boolean }> = {}
-for (const [source, path] of [[kerneld, program], [sdk, `bin/orcharness-kernel-claude-sdk${suffix}`]] as const) {
+const packagedPrograms = executables.map(([source, name]) => [source, `bin/${name}${suffix}`] as const)
+for (const [source, path] of [...packagedPrograms, [sdk, `bin/orcharness-kernel-claude-sdk${suffix}`] as const]) {
   const destination = join(staging, path)
   copyFileSync(source, destination)
   chmodSync(destination, 0o755)
