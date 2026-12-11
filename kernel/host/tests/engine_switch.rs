@@ -459,8 +459,13 @@ fn a_session_switches_engine_in_place_and_keeps_it_across_a_daemon_restart() {
     assert_eq!(setup.codex_threads().len(), 1);
     assert_eq!(setup.claude_launches().len(), 1);
     assert_eq!(setup.claude_prompts().last().unwrap(), "Third turn");
-    // Naming the session's own engine is an ordinary send too.
-    daemon.call("harness_send", on("claude", "Fourth turn"));
+    // Naming the session's own engine is an ordinary send too. Both ends of
+    // this message must reach Codex when the history fits its context.
+    let long = format!(
+        "EARLY-HANDOFF-MARKER {} LATE-HANDOFF-MARKER",
+        "body ".repeat(600)
+    );
+    daemon.call("harness_send", on("claude", &long));
     daemon.finished(4);
     assert_eq!(daemon.kinds("task.engine_changed").len(), 1);
 
@@ -480,6 +485,10 @@ fn a_session_switches_engine_in_place_and_keeps_it_across_a_daemon_restart() {
             && threads[1].contains("MARKER-CLAUDE"),
         "{}",
         threads[1]
+    );
+    assert!(
+        threads[1].contains(&long),
+        "Codex lost part of the long message"
     );
     assert_eq!(daemon.task()["engine"], "codex");
     daemon.close();
@@ -501,6 +510,21 @@ fn a_session_switches_engine_in_place_and_keeps_it_across_a_daemon_restart() {
     assert_eq!(second.kinds("task.engine_changed").len(), 2);
     assert_eq!(setup.codex_threads().len(), 3);
     assert_eq!(setup.claude_launches().len(), 1);
+    second.close();
+
+    // Clients that must close and reopen also get the portable history.
+    let third = Daemon::start(&setup);
+    let mut resume = on("claude", "Continue after closing");
+    resume["permissionMode"] = json!("full");
+    third.call("harness_resume", resume);
+    third.finished(7);
+    let launches = setup.claude_launches();
+    let system = flag(&launches[1], "--append-system-prompt").unwrap();
+    assert!(
+        system.contains(&long),
+        "reopening lost part of the long message"
+    );
+    assert!(system.contains("The Python kernel is new."));
 }
 
 /// A switch while a turn runs is refused like any message, an unknown engine before

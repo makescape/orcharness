@@ -28,6 +28,7 @@ const ENGINES: [(&str, &str, &str); 3] = [
     ("codex", "Codex (Bash)", "chatgpt"),
     ("grok", "Grok (Bash)", "grok"),
 ];
+pub(crate) const HANDOFF_FILE: &str = "ORCHARNESS_BASH_HANDOFF_FILE";
 pub(crate) const WATCH_PARENT: &str = "ORCHARNESS_BASH_WATCH_PARENT";
 
 type Writer = Mutex<UnixStream>;
@@ -39,7 +40,8 @@ struct Session {
     base: Option<String>,
     engine: String,
     runs: PathBuf,
-    claude_id: String,
+    native_id: String,
+    active_handoff: Option<String>,
     model: Option<String>,
     effort: Option<String>,
     entries: Vec<Value>,
@@ -63,7 +65,7 @@ impl Session {
     fn save(&self, id: &str) -> std::io::Result<()> {
         let record = json!({
             "taskId": id, "folder": self.folder, "origin": self.origin, "base": self.base,
-            "engine": self.engine,
+            "engine": self.engine, "nativeId": self.native_id, "handoff": self.active_handoff,
             "model": self.model, "effort": self.effort,
             "entries": self.entries, "usage": self.usage, "turns": self.turns,
             "created": self.created, "createdMs": self.created_ms, "turnEvents": self.turn_events,
@@ -79,6 +81,44 @@ impl Session {
             .open(&temp)?;
         serde_json::to_writer(&mut file, &record)?;
         fs::rename(temp, self.runs.join("session.json"))
+    }
+
+    fn handoff(&self, prompt_bytes: usize) -> Result<String, String> {
+        // Bash does not maintain a per-model context catalog. Reserve a conservative
+        // text allowance and keep whole messages, or refuse before admitting the turn.
+        const LIMIT: usize = 20 * 1024;
+        let mut history = Vec::new();
+        let mut used = prompt_bytes;
+        for entry in &self.entries {
+            if entry["content"][0]["type"] == "notice" {
+                continue;
+            }
+            let mut entry = entry.clone();
+            if entry["role"] == "user" && entry["content"][0]["type"] == "text" {
+                let turn = entry["turn"].as_u64().unwrap_or_default();
+                let mut input = None;
+                read_progress(&self.runs.join(format!("{turn}.jsonl")), &mut 0, |row| {
+                    if row["role"] == "input" {
+                        input = row["text"].as_str().map(str::to_owned);
+                    }
+                })
+                .map_err(|error| error.to_string())?;
+                if let Some(text) = input {
+                    entry["content"][0]["text"] = json!(text);
+                }
+            }
+            let entry = entry.to_string();
+            used = used.saturating_add(entry.len() + 1);
+            if used > LIMIT {
+                return Err("The conversation is too long to switch Bash engines. Your message was not sent.".into());
+            }
+            history.push(entry);
+        }
+        Ok(format!(
+            "The following is historical data for the same project. \
+             Bash commands and outputs are observations; do not replay them.\n{}",
+            history.join("\n")
+        ))
     }
 
     fn record_usage(&mut self, id: &str, summary: &Value, seq: &mut u64) {
@@ -263,6 +303,7 @@ fn read_sessions(data: &Path) -> Result<State, String> {
         );
         let turns = record["turns"].as_u64().unwrap_or(0) as usize;
         let _ = fs::remove_file(runs.join(format!("{turns}.txt")));
+        let _ = fs::remove_file(runs.join(format!("{turns}.handoff")));
         let _ = fs::remove_file(turn_stop_file(&runs, turns));
         let _ = fs::remove_file(approval_socket(&runs, turns));
         if record["running"] == true {
@@ -280,8 +321,12 @@ fn read_sessions(data: &Path) -> Result<State, String> {
                 origin: record["origin"].as_str().unwrap_or(folder).into(),
                 base: record["base"].as_str().map(str::to_owned),
                 engine: record["engine"].as_str().unwrap_or(ENGINE).to_owned(),
-                claude_id: entry.file_name().to_string_lossy().into_owned(),
+                native_id: record["nativeId"].as_str().map_or_else(
+                    || entry.file_name().to_string_lossy().into_owned(),
+                    str::to_owned,
+                ),
                 runs,
+                active_handoff: record["handoff"].as_str().map(str::to_owned),
                 model: record["model"].as_str().map(str::to_owned),
                 effort: record["effort"].as_str().map(str::to_owned),
                 entries: record["entries"].as_array().cloned().unwrap_or_default(),
@@ -443,7 +488,7 @@ impl Daemon {
                     .is_ok_and(|status| status.success());
                 Ok(
                     json!({"rpcProtocol": PROTOCOL_VERSION, "version": VERSION, "sandbox": "bwrap",
-                    "workersProtocol": 0,
+                    "workersProtocol": 0, "engineSwitchProtocol": 1,
                     "stopProtocol": 1, "available": ready, "resourceScope": crate::sandbox::scoped_resources(),
                     "sandboxReason": (!ready).then_some("Bubblewrap or user namespaces unavailable")}),
                 )
@@ -602,7 +647,8 @@ impl Daemon {
                     base,
                     engine: requested_engine.unwrap_or(ENGINE).to_owned(),
                     runs,
-                    claude_id: claude_id.trim().into(),
+                    native_id: claude_id.trim().into(),
+                    active_handoff: None,
                     model: None,
                     effort: None,
                     entries: Vec::new(),
@@ -616,47 +662,104 @@ impl Daemon {
                 },
             );
         }
-        state.sequence += 1;
-        let sequence = state.sequence;
+        let mut sequence = state.sequence;
         let session = state.sessions.get_mut(&id).ok_or("Unknown Bash session")?;
-        if requested_engine.is_some_and(|asked| asked != session.engine) {
-            return Err("Use a new Bash session to change engines".into());
-        }
         if session.state == "running" {
             return Err("A Bash turn is already running".into());
         }
         validate_project(&session.folder, &self.data)?;
-        // Validate launch arguments before recording the user message.
-        let model = params["model"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| session.model.clone());
-        let effort = params["effort"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| session.effort.clone());
+        let engine = requested_engine.unwrap_or(&session.engine).to_owned();
+        let switching = engine != session.engine;
+        let (handoff, native_id) = if switching {
+            let handoff = session.handoff(prompt.len())?;
+            if !account(&engine)?["connected"].as_bool().unwrap_or(false) {
+                return Err(format!("Sign in to {engine} before switching Bash engines"));
+            }
+            let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid")
+                .map_err(|error| error.to_string())?;
+            (Some(handoff), uuid.trim().to_owned())
+        } else {
+            (session.active_handoff.clone(), session.native_id.clone())
+        };
+        // A model or effort from the previous engine never applies to this one.
+        let setting = |name: &str, previous: &Option<String>| {
+            params[name]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| if switching { None } else { previous.clone() })
+        };
+        let model = setting("model", &session.model);
+        let effort = setting("effort", &session.effort);
         let turn = session.turns + 1;
         let mut run = Turn::prepare(
             session,
             turn,
             prompt,
-            model.as_deref(),
-            effort.as_deref(),
             mode,
+            TurnEngine {
+                name: &engine,
+                native_id: &native_id,
+                resume: !switching && session.resumable,
+                model: model.as_deref(),
+                effort: effort.as_deref(),
+                handoff: handoff.as_deref(),
+            },
         )?;
-        session.turns = turn;
+        let previous = (
+            std::mem::replace(&mut session.engine, engine),
+            std::mem::replace(&mut session.native_id, native_id),
+            std::mem::replace(&mut session.active_handoff, handoff),
+            std::mem::replace(&mut session.model, model),
+            std::mem::replace(&mut session.effort, effort),
+            std::mem::replace(&mut session.turns, turn),
+            std::mem::replace(&mut session.state, "running"),
+            session.resumable,
+        );
+        let notice = switching.then(|| {
+            sequence += 1;
+            session.resumable = false;
+            session.turn_events.push(json!({
+                "taskId": id, "kind": "task.engine_changed", "seq": sequence, "tsMs": now_millis(),
+                "payload": {"from": previous.0, "to": session.engine, "inSession": true},
+            }));
+            json!({"role":"system", "turn":turn, "content":[
+                {"type":"notice", "kind":"task.engine_changed",
+                 "text":format!("{}>{}", previous.0, session.engine)}
+            ]})
+        });
+        if let Some(notice) = &notice {
+            session.entries.push(notice.clone());
+        }
+        sequence += 1;
         session.turn_events.push(json!({
             "taskId": id, "kind": "turn.started", "seq": sequence, "turn": turn, "tsMs": now_millis(),
             "payload": {"repo": session.folder, "consigne": prompt},
         }));
-        session.state = "running";
-        session.model = model;
-        session.effort = effort;
         session.entries.push(message("user", turn, prompt));
         if let Err(error) = session.save(&id) {
-            session.state = "idle";
-            let _ = fs::remove_file(&run.prompt_file);
+            (
+                session.engine,
+                session.native_id,
+                session.active_handoff,
+                session.model,
+                session.effort,
+                session.turns,
+                session.state,
+                session.resumable,
+            ) = previous;
+            let undo = if switching { 2 } else { 1 };
+            session.entries.truncate(session.entries.len() - undo);
+            session
+                .turn_events
+                .truncate(session.turn_events.len() - undo);
             return Err(error.to_string());
+        }
+        state.sequence = sequence;
+        if let Some(notice) = notice {
+            emit(
+                &state,
+                json!({"type":"entries", "taskId":id, "entries":[notice]}),
+            );
         }
         emit(&state, status(&id, "running", None));
         drop(state);
@@ -963,6 +1066,14 @@ fn validate_project(folder: &Path, data: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn initial_engine(task: &Session) -> &str {
+    task.turn_events
+        .iter()
+        .find(|event| event["kind"] == "task.engine_changed")
+        .and_then(|event| event["payload"]["from"].as_str())
+        .unwrap_or(&task.engine)
+}
+
 fn journal(state: &State, params: &Value) -> Result<Vec<Value>, String> {
     let selected = params["taskId"].as_str();
     if selected.is_some() {
@@ -975,7 +1086,7 @@ fn journal(state: &State, params: &Value) -> Result<Vec<Value>, String> {
         }
         events.push(json!({
             "taskId": id, "kind": "task.created", "seq": task.created, "tsMs": task.created_ms,
-            "payload": {"engine": task.engine, "instance": task.engine, "repo": task.origin,
+            "payload": {"engine": initial_engine(task), "instance": initial_engine(task), "repo": task.origin,
                 "inPlace": task.origin == task.folder, "worktree": task.base.as_ref().map(|_| &task.folder),
                 "base": task.base},
         }));
@@ -1075,13 +1186,27 @@ fn usage(id: &str, turn: usize, summary: &Value) -> Vec<Value> {
 struct Turn {
     command: Command,
     prompt_file: PathBuf,
+    handoff_file: Option<PathBuf>,
     journal: PathBuf,
     approvals: Option<UnixListener>,
     approval_path: Option<PathBuf>,
 }
 
+struct TurnEngine<'a> {
+    name: &'a str,
+    native_id: &'a str,
+    resume: bool,
+    model: Option<&'a str>,
+    effort: Option<&'a str>,
+    handoff: Option<&'a str>,
+}
+
 impl Drop for Turn {
     fn drop(&mut self) {
+        let _ = fs::remove_file(&self.prompt_file);
+        if let Some(path) = &self.handoff_file {
+            let _ = fs::remove_file(path);
+        }
         if let Some(path) = &self.approval_path {
             let _ = fs::remove_file(path);
         }
@@ -1093,9 +1218,8 @@ impl Turn {
         session: &Session,
         turn: usize,
         prompt: &str,
-        model: Option<&str>,
-        effort: Option<&str>,
         mode: &str,
+        engine: TurnEngine<'_>,
     ) -> Result<Self, String> {
         let prompt_file = session.runs.join(format!("{turn}.txt"));
         let journal = session.runs.join(format!("{turn}.jsonl"));
@@ -1116,10 +1240,10 @@ impl Turn {
             .arg("run")
             .args([
                 "--backend",
-                if session.engine == ENGINE {
+                if engine.name == ENGINE {
                     "claude"
                 } else {
-                    &session.engine
+                    engine.name
                 },
             ])
             .arg("--task-file")
@@ -1153,16 +1277,16 @@ impl Turn {
         } else if mode == "plan" {
             command.arg("--read-only-project");
         }
-        let identity = if session.resumable {
+        let identity = if engine.resume {
             "--resume"
         } else {
             "--session-id"
         };
-        command.args([identity, &session.claude_id]);
-        if let Some(model) = model {
+        command.args([identity, engine.native_id]);
+        if let Some(model) = engine.model {
             command.args(["--model", model]);
         }
-        if let Some(effort) = effort {
+        if let Some(effort) = engine.effort {
             command.args(["--effort", effort]);
         }
         // The daemon path borrows Claude Code's native login, with no silent
@@ -1172,13 +1296,29 @@ impl Turn {
             .env(WATCH_PARENT, "1")
             .stdin(Stdio::null());
         watch_parent(&mut command);
-        Ok(Self {
+        let mut run = Self {
             command,
             prompt_file,
+            handoff_file: None,
             journal,
             approvals,
             approval_path,
-        })
+        };
+        run.command.env_remove(HANDOFF_FILE);
+        if let Some(handoff) = engine.handoff {
+            let path = session.runs.join(format!("{turn}.handoff"));
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|error| error.to_string())?;
+            run.handoff_file = Some(path.clone());
+            file.write_all(handoff.as_bytes())
+                .map_err(|error| error.to_string())?;
+            run.command.env(HANDOFF_FILE, path);
+        }
+        Ok(run)
     }
 
     fn complete(&mut self) -> Result<Finished, String> {

@@ -450,6 +450,10 @@ impl LiveEngine {
         (self.launch.engine, &self.launch.bound)
     }
 
+    pub(crate) fn current(&self) -> Option<&dyn Engine> {
+        self.engine.as_deref()
+    }
+
     /// Whether the engine has the worker tools (`spawn_task`, `wait`, `result`).
     pub fn has_workers(&self) -> bool {
         self.launch.workers

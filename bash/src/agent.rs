@@ -602,7 +602,7 @@ pub fn run(
         note = "The sandbox has no network access.\n".into();
     }
     // AGENTS.md and the skills index are read where bash runs.
-    let system = context::system_prompt(
+    let mut system = context::system_prompt(
         &mut sandbox,
         &cfg.workdir,
         &cfg.skills_dir,
@@ -622,6 +622,14 @@ pub fn run(
         sandbox,
         journal,
     };
+    if std::env::var_os(crate::daemon::WATCH_PARENT).is_some() {
+        h.write(json!({"role":"input", "text": cfg.task}))?;
+        if let Some(path) = std::env::var_os(crate::daemon::HANDOFF_FILE) {
+            let handoff = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+            system.push_str("\n\n");
+            system.push_str(&h.redactor.apply(&handoff));
+        }
+    }
     let stop = backend.run(&mut h, &system);
     let Harness {
         sandbox,

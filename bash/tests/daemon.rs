@@ -176,6 +176,72 @@ fn grok_auto_runs_the_harness_command_without_native_plan_mode() {
 }
 
 #[test]
+fn bash_switches_engines_in_one_session_with_the_complete_fitting_prompt() {
+    let (trial, _daemon, project, mut rpc, mut events) = start_daemon(json!({
+        "grok": true,
+        "steps": [{"text": "CLAUDE_WITNESS"}],
+    }));
+    assert_eq!(
+        rpc.call("harness_status", Value::Null)["engineSwitchProtocol"],
+        1
+    );
+    let task = "engine-switch";
+    let prompt = format!("EARLY {} LATE-HANDOFF-MARKER", "body ".repeat(600));
+    rpc.call(
+        "harness_start",
+        json!({
+            "taskId": task, "repo": project, "placement": "folder", "engine": "claude",
+            "consigne": prompt, "permissionMode": "full"
+        }),
+    );
+    let (idle, _) = events.finish_turn(task);
+    assert!(idle["error"].is_null(), "{idle}");
+    rpc.call(
+        "harness_send",
+        json!({
+            "taskId": task, "engine": "grok", "consigne": "Continue", "permissionMode": "full"
+        }),
+    );
+    let (idle, answer) = events.finish_turn(task);
+    assert!(idle["error"].is_null(), "{idle}");
+    assert_eq!(answer.unwrap()["content"][0]["text"], "GROK_OK");
+    assert_eq!(
+        fs::read_to_string(project.join("grok.txt")).unwrap(),
+        "GROK_OK\n"
+    );
+    let history = fs::read_to_string(trial.0.join("grok-system.log")).unwrap();
+    assert!(history.contains(&prompt) && history.contains("CLAUDE_WITNESS"));
+    rpc.call(
+        "harness_send",
+        json!({
+            "taskId": task, "consigne": "Check the work", "permissionMode": "full"
+        }),
+    );
+    let (idle, _) = events.finish_turn(task);
+    assert!(idle["error"].is_null(), "{idle}");
+    let history = fs::read_to_string(trial.0.join("grok-system.log")).unwrap();
+    assert!(
+        history.contains(&prompt),
+        "the following turn lost the handoff"
+    );
+    let changes = rpc.call(
+        "harness_journal",
+        json!({"taskId": task, "kind": "task.engine_changed"}),
+    );
+    assert_eq!(changes.as_array().unwrap().len(), 1);
+    assert_eq!(changes[0]["payload"]["to"], "grok");
+    let too_large = rpc.reply("harness_send", json!({
+        "taskId": task, "engine": "claude", "consigne": "body ".repeat(4200), "permissionMode": "full"
+    }));
+    assert!(too_large["error"].as_str().unwrap().contains("too long"));
+    let turns = rpc.call(
+        "harness_journal",
+        json!({"taskId": task, "kind": "turn.started"}),
+    );
+    assert_eq!(turns.as_array().unwrap().len(), 3);
+}
+
+#[test]
 fn daemon_runs_resumes_and_stops_a_bash_session_over_rpc() {
     let scenario = json!({
         "steps": [{"command": "echo first > first.txt; echo first-tool-preview"}, {"text": "First turn done."}],

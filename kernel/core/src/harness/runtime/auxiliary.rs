@@ -129,6 +129,20 @@ impl Harness {
             .into());
         }
         engine.set_mode(crate::permissions::PermissionMode::Plan)?;
+        if role == "handoff" {
+            // The caller is waiting to admit the switch request. Stop well before
+            // the normal turn timeout so a slow handoff cannot outlive that RPC.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+            let stop = task.agents_stop();
+            engine.watch_stop(crate::engine::StopProbe::new(move || {
+                if stop.load(Ordering::SeqCst) {
+                    Some("Engine handoff interrupted".to_owned())
+                } else {
+                    (std::time::Instant::now() >= deadline)
+                        .then(|| "Engine handoff timed out; no engine change was made".to_owned())
+                }
+            }));
+        }
         let mut config = task.kernel.config.clone();
         config.task_id = format!("{}-{role}", task.id);
         config.scratch_dir = task.scratch.join("runtime").join(role);
@@ -192,7 +206,9 @@ impl Harness {
                 let step = match engine.next(last.take()).map_err(HarnessError::from) {
                     // A cut or overloaded answer leaves the session usable: the review goes on
                     // instead of ending the turn without a verdict, at most as often as a turn.
-                    Err(HarnessError::Engine(error)) if engine.continuable_failure() => {
+                    Err(HarnessError::Engine(error))
+                        if role != "handoff" && engine.continuable_failure() =>
+                    {
                         let output_cut = engine.output_cut_before_answer();
                         let (attempt, max) = if output_cut {
                             (&mut continued_after_cut, MAX_CONTINUED_AFTER_CUT)
@@ -250,7 +266,7 @@ impl Harness {
                         {
                             return Err(stop);
                         }
-                        if role == "summary" && output_tokens > 8000 {
+                        if matches!(role, "summary" | "handoff") && output_tokens > 8000 {
                             return Err(EngineError("summary over 8000 tokens".into()).into());
                         }
                     }

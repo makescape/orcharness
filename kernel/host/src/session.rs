@@ -78,6 +78,7 @@ pub(crate) struct EngineSwitch {
     pub engine: EngineChoice,
     pub bound: providers::Bound,
     pub model: Option<orcharness_kernel_core::engine::ModelChoice>,
+    pub prompt_bytes: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1644,7 +1645,23 @@ fn switch_engine(
         .journal()
         .task_events(&task.id)
         .map_err(|e| e.to_string())?;
-    let recap = orcharness_kernel_core::harness::switched_recap(&events, from.name(), to.name());
+    let saved = crate::engine_restart::journaled_model(&events, to.id())?;
+    let model = switch
+        .model
+        .as_ref()
+        .or(saved.as_ref())
+        .and_then(|choice| choice.model.as_deref());
+    let budget =
+        crate::model_catalog::handoff_budget(data_dir, to.id(), model, switch.prompt_bytes);
+    let recap = harness
+        .engine_handoff(
+            &events,
+            from.name(),
+            to.name(),
+            budget,
+            Some((task, engine.current())),
+        )
+        .map_err(|error| error.to_string())?;
     harness
         .record_engine_change_with(
             &task.id,
@@ -1654,6 +1671,7 @@ fn switch_engine(
             journaled_alias,
             Some(serde_json::json!({
                 "inSession": true,
+                "portable": true,
                 "afterTurn": task.turn(),
                 "recap": recap,
             })),
