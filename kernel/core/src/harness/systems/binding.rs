@@ -58,12 +58,36 @@ impl Harness {
         self.open_bound_system(binding)
     }
 
+    /// Resolves an installed revision by digest. The session still needs project trust.
+    pub fn bind_system_revision(
+        &self,
+        id: &str,
+        digest: &str,
+    ) -> Result<BoundSystem, HarnessError> {
+        let (snapshot, manifest) = self.revision_snapshot(id, digest)?;
+        let binding = SystemBinding {
+            id: manifest.id.clone(),
+            version: manifest.version.clone(),
+            digest: digest.to_owned(),
+        };
+        self.bind_snapshot(binding, manifest, snapshot)
+    }
+
     pub(crate) fn open_bound_system(
         &self,
         binding: SystemBinding,
     ) -> Result<BoundSystem, HarnessError> {
         let snapshot = self.system_snapshot(&binding)?;
         let manifest = snapshot.manifest().map_err(HarnessError::System)?;
+        self.bind_snapshot(binding, manifest, snapshot)
+    }
+
+    fn bind_snapshot(
+        &self,
+        binding: SystemBinding,
+        manifest: Manifest,
+        snapshot: Snapshot,
+    ) -> Result<BoundSystem, HarnessError> {
         // The review loop is retired: a package that requires it never binds (fail closed).
         if manifest
             .delegation
