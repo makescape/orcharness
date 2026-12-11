@@ -208,23 +208,37 @@ print(json.dumps({'implementation': sys.implementation.name, 'version': platform
 'minor': '%d.%d' % sys.version_info[:2], 'machine': platform.machine(), \
 'inVenv': sys.prefix != sys.base_prefix}))";
 
-/// Asks `python` what it is, once per process for a given interpreter (a new
-/// install resolves to another file, so it is asked again).
-pub fn probe(python: &Path) -> Result<Probe, EnvError> {
-    /// By the interpreter as found and the file it resolves to.
-    type Probes = HashMap<(PathBuf, Option<PathBuf>), Probe>;
-    static PROBES: Mutex<Option<Probes>> = Mutex::new(None);
-    let key = (
+/// By the interpreter as found and the file it resolves to.
+type ProbeKey = (PathBuf, Option<PathBuf>);
+static PROBES: Mutex<Option<HashMap<ProbeKey, Probe>>> = Mutex::new(None);
+
+fn probe_key(python: &Path) -> ProbeKey {
+    (
         python.to_path_buf(),
         orcharness_kernel_platform::canonicalize(python).ok(),
-    );
-    if let Some(known) = PROBES
+    )
+}
+
+fn cached_probe_for_key(key: &ProbeKey) -> Option<Probe> {
+    PROBES
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .as_ref()
-        .and_then(|probes| probes.get(&key))
-    {
-        return Ok(known.clone());
+        .and_then(|probes| probes.get(key))
+        .cloned()
+}
+
+/// Returns the identity learned by an earlier [`probe`], without launching Python.
+pub fn cached_probe(python: &Path) -> Option<Probe> {
+    cached_probe_for_key(&probe_key(python))
+}
+
+/// Asks `python` what it is, once per process for a given interpreter (a new
+/// install resolves to another file, so it is asked again).
+pub fn probe(python: &Path) -> Result<Probe, EnvError> {
+    let key = probe_key(python);
+    if let Some(known) = cached_probe_for_key(&key) {
+        return Ok(known);
     }
     let mut command = process::clean_command(python, None);
     command.args(["-I", "-B", "-c", PROBE]);

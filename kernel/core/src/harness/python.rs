@@ -130,10 +130,10 @@ impl Harness {
     }
 
     /// The interpreter a task opened now would most likely run, for `harness_status`:
-    /// the managed environment as its manifest records it, without the digest of what
-    /// it holds (a stat per file, about 15 ms) nor a rebuild. Opening a task still
-    /// checks it through [`Self::kernel_python`], and falls back on the machine's
-    /// interpreter if it was altered.
+    /// the managed environment as its manifest records it when the base identity is
+    /// cached, otherwise the discovered machine Python. Status never launches Python.
+    /// Opening a task checks the managed environment through [`Self::kernel_python`],
+    /// and falls back on the machine's interpreter if it was altered.
     pub fn shown_python(&self) -> Option<PathBuf> {
         if let Some(path) = &self.config.python {
             return Some(path.clone());
@@ -143,16 +143,12 @@ impl Harness {
                 Some(path)
             }
             Located::Machine(base) => {
-                let managed = python_env::probe(&base)
-                    .ok()
-                    .filter(|_| self.config.flags.on(Flag::PythonEnv))
-                    .and_then(|probe| {
-                        python_env::recorded(
-                            &self.config.data_dir,
-                            &probe,
-                            self.config.python_env.lock,
-                        )
-                    });
+                if !self.config.flags.on(Flag::PythonEnv) {
+                    return Some(base);
+                }
+                let managed = python_env::cached_probe(&base).and_then(|probe| {
+                    python_env::recorded(&self.config.data_dir, &probe, self.config.python_env.lock)
+                });
                 Some(managed.unwrap_or(base))
             }
         }
@@ -347,6 +343,95 @@ fn journal_prepared(
 mod tests {
     use super::*;
     use orcharness_kernel_python::python_env::{Manifest, Package, Probe};
+
+    #[cfg(unix)]
+    #[test]
+    fn status_uses_cached_python_identity_without_probing() {
+        use crate::harness::{HarnessConfig, NullSink};
+        use crate::permissions::{Decision, StaticApprover};
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+        // Isolate PATH and the process-wide probe cache from other tests.
+        const CHILD: &str = "ORCHARNESS_TEST_PYTHON_STATUS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().canonicalize().unwrap().join("bin");
+            fs::create_dir(&bin).unwrap();
+            let python = bin.join("python3.14");
+            fs::write(
+                &python,
+                b"#!/bin/sh\n: > probe-ran\nprintf '%s\\n' \
+                  '{\"implementation\":\"cpython\",\"version\":\"3.14.0\",\"minor\":\"3.14\",\"machine\":\"arm64\",\"inVenv\":false}'\n",
+            )
+            .unwrap();
+            fs::set_permissions(&python, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "harness::python::tests::status_uses_cached_python_identity_without_probing",
+                ])
+                .current_dir(dir.path())
+                .env(CHILD, "1")
+                .env("PATH", bin)
+                .env_remove("ORCHARNESS_KERNEL_PYTHON")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            return;
+        }
+
+        let dir = std::env::current_dir().unwrap();
+        let base = dir.join("bin/python3.14");
+        let marker = dir.join("probe-ran");
+        let config = HarnessConfig::new(dir.join("data"));
+        let mut disabled = config.clone();
+        disabled.flags = disabled.flags.without(Flag::PythonEnv);
+        let open = |config| {
+            Harness::open(
+                config,
+                Arc::new(StaticApprover(Decision::Allow)),
+                Arc::new(NullSink),
+            )
+            .unwrap()
+        };
+        let disabled = open(disabled);
+        let enabled = open(config.clone());
+        let show = |harness: &Harness| harness.status().python.map(PathBuf::from);
+        for (harness, flag) in [(&disabled, "off"), (&enabled, "on")] {
+            assert_eq!(show(harness).as_deref(), Some(base.as_path()));
+            assert!(
+                !marker.exists(),
+                "status probed Python with kernel.python_env {flag}"
+            );
+        }
+
+        let probe = python_env::probe(&base).unwrap();
+        fs::remove_file(&marker).unwrap();
+        let lock = config.python_env.lock;
+        let fingerprint = python_env::fingerprint(&probe, lock);
+        let managed = python_env::root(&config.data_dir).join(&fingerprint);
+        let interpreter = python_env::interpreter(&managed);
+        fs::create_dir_all(interpreter.parent().unwrap()).unwrap();
+        fs::write(&interpreter, "").unwrap();
+        python_env::seal(
+            &managed,
+            Manifest {
+                fingerprint,
+                lock_sha256: python_env::lock_sha256(lock),
+                base: probe,
+                ..env().manifest
+            },
+        )
+        .unwrap();
+        assert_eq!(show(&enabled).as_deref(), Some(interpreter.as_path()));
+        assert_eq!(show(&disabled).as_deref(), Some(base.as_path()));
+        assert!(!marker.exists(), "status probed Python with a warm cache");
+        python_env::remove(&managed).unwrap();
+    }
 
     fn env() -> ManagedEnv {
         let base = Probe {

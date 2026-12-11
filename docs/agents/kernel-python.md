@@ -22,7 +22,10 @@ Sole owner of the choice: `harness/python.rs` in `orcharness-kernel-core` (`Harn
 4. otherwise the machine's Python as found, as before (`machine`).
 
 `task.created.python` journals this choice (`executable`, `source`, `version`, `env`: fingerprint, `packages`),
-`kernel.started` gives the launched interpreter (`executable`), as do `harness_status` / `orcharness-kernel status`.
+and `kernel.started` gives the launched interpreter (`executable`). `harness_status` / `orcharness-kernel status`
+show the configured or discovered interpreter. With `kernel.python_env` enabled, status can show the managed
+interpreter from its manifest once preparation or task selection has cached the machine interpreter's identity.
+Status never launches Python.
 
 ### orcharness's environment
 
