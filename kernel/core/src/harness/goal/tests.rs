@@ -143,6 +143,17 @@ fn the_continuation_leaves_the_checks_to_the_harness() {
     assert!(!prompt.contains("run the checks again"), "{prompt}");
     assert!(prompt.contains("orcharness.goal.complete(summary)"));
     assert!(prompt.contains("orcharness.goal.block(reason)"));
+    assert!(prompt.contains("The harness then runs the goal's checks (`true`)"));
+    assert!(!prompt.contains("observable check"));
+}
+
+#[test]
+fn a_continuation_without_checks_requires_observable_evidence() {
+    let mut goal = GoalState::fold(&[created(1, "g1")]).unwrap();
+    goal.checks.clear();
+    let prompt = prompts::continuation(&goal, goal.created_ms);
+    assert!(prompt.contains("observable check before claiming completion"));
+    assert!(prompt.contains("report the missing evidence and block"));
 }
 
 #[test]
