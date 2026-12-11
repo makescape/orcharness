@@ -45,12 +45,26 @@ impl Rpc {
     }
 
     fn call(&mut self, method: &str, params: Value) -> Value {
+        let reply = self.reply(method, params);
+        assert!(reply.get("error").is_none(), "{method}: {reply}");
+        reply.get("result").expect("missing RPC result").clone()
+    }
+
+    fn reply(&mut self, method: &str, params: Value) -> Value {
         let request = json!({"id": 1, "method": method, "params": params});
         writeln!(self.0.get_mut(), "{request}").unwrap();
         let reply = self.read();
         assert_eq!(reply["id"], 1, "{method}: {reply}");
-        assert!(reply.get("error").is_none(), "{method}: {reply}");
-        reply.get("result").expect("missing RPC result").clone()
+        reply
+    }
+
+    fn until(&mut self, kind: &str) -> Value {
+        loop {
+            let frame = self.read();
+            if frame["event"]["type"] == kind {
+                return frame["event"].clone();
+            }
+        }
     }
 
     fn finish_turn(&mut self, task: &str) -> (Value, Option<Value>) {
@@ -76,8 +90,7 @@ impl Rpc {
     }
 }
 
-#[test]
-fn daemon_runs_resumes_and_stops_a_bash_session_over_rpc() {
+fn start_daemon(scenario: Value) -> (TrialDirectory, Daemon, PathBuf, Rpc, Rpc) {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -97,13 +110,6 @@ fn daemon_runs_resumes_and_stops_a_bash_session_over_rpc() {
         &fake,
     )
     .unwrap();
-    let scenario = json!({
-        "steps": [{"command": "echo first > first.txt"}, {"text": "First turn done."}],
-        "steps2": [
-            {"command": "if test -f resumed.txt; then touch stopping && sleep 30 && touch too-late; else cat first.txt > resumed.txt; fi"},
-            {"text": "Resumed turn done."}
-        ]
-    });
     fs::write(trial.0.join("script.json"), scenario.to_string()).unwrap();
 
     let child = Command::new(env!("CARGO_BIN_EXE_orcharness-bash"))
@@ -135,7 +141,20 @@ fn daemon_runs_resumes_and_stops_a_bash_session_over_rpc() {
     assert!(version.as_str().unwrap().starts_with("orcharness-bash "));
     let mut events = Rpc::connect(&socket).unwrap();
     assert_eq!(events.call("subscribe", Value::Null)["tasks"], json!([]));
+    (trial, daemon, project, rpc, events)
+}
 
+#[test]
+fn daemon_runs_resumes_and_stops_a_bash_session_over_rpc() {
+    let scenario = json!({
+        "steps": [{"command": "echo first > first.txt"}, {"text": "First turn done."}],
+        "steps2": [
+            {"command": "if test -f resumed.txt; then touch stopping && sleep 30 && touch too-late; else cat first.txt > resumed.txt; fi"},
+            {"text": "Resumed turn done."}
+        ]
+    });
+    let (trial, mut daemon, project, mut rpc, mut events) = start_daemon(scenario);
+    let socket = trial.0.join("data/orcharness-kerneld.sock");
     let task = "test-bash-rpc";
     let model = "claude-fake-rpc";
     let started = rpc.call(
@@ -222,4 +241,132 @@ fn daemon_runs_resumes_and_stops_a_bash_session_over_rpc() {
     };
     assert!(exit.success(), "{exit}");
     assert!(!socket.exists());
+}
+
+#[test]
+fn plan_auto_and_yolo_enforce_their_project_and_network_permissions() {
+    let scenario = json!({
+        "steps": [{
+            "command": "cat seed.txt >/tmp/seed && cmp seed.txt /tmp/seed || exit 34; touch changed; result=$?; curl -sS -m 8 https://example.invalid/ 2>&1; exit \"$result\""
+        }, {"text": "Done."}],
+    });
+    let (trial, _daemon, project, mut rpc, mut events) = start_daemon(scenario);
+    fs::write(project.join("seed.txt"), "readable seed\n").unwrap();
+    let start = |rpc: &mut Rpc, task: &str, mode: &str| {
+        rpc.call("harness_start", json!({
+            "taskId": task, "repo": project, "consigne": "Check permissions", "permissionMode": mode,
+        }));
+    };
+    start(&mut rpc, "plan", "plan");
+    let (idle, _) = events.finish_turn("plan");
+    assert!(idle["error"].is_null(), "{idle}");
+    assert!(
+        !project.join("changed").exists(),
+        "Plan changed the project"
+    );
+
+    start(&mut rpc, "auto-denied", "auto");
+    let card = events.until("card")["card"].clone();
+    let id = card["id"].as_str().unwrap();
+    assert_eq!(card["taskId"], "auto-denied");
+    assert_eq!(card["kind"], "host_call");
+    assert_eq!(card["input"], json!({"host":"example.invalid", "port":443}));
+    assert_eq!(card["groupable"], false);
+    let mut observer = Rpc::connect(&trial.0.join("data/orcharness-kerneld.sock")).unwrap();
+    assert_eq!(
+        observer.call("subscribe", Value::Null)["cards"],
+        json!([card])
+    );
+    assert!(
+        project.join("changed").exists(),
+        "Auto could not write in the project"
+    );
+    let wrong_scope = rpc.reply(
+        "harness_answer",
+        json!({"cardId":id, "scope":"task", "decision":"allow"}),
+    );
+    assert!(wrong_scope.get("error").is_some());
+    rpc.call(
+        "harness_answer",
+        json!({"cardId":id, "scope":"once", "decision":"deny"}),
+    );
+    assert_eq!(events.until("cardClosed")["cardId"], id);
+    assert_eq!(events.until("status")["state"], "idle");
+
+    start(&mut rpc, "auto-allowed", "auto");
+    let next = events.until("card")["card"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(id, next);
+    rpc.call(
+        "harness_answer",
+        json!({"cardId":next, "scope":"once", "decision":"allow"}),
+    );
+    assert_eq!(events.until("cardClosed")["cardId"], next);
+    assert_eq!(events.until("status")["state"], "idle");
+
+    start(&mut rpc, "auto-stopped", "auto");
+    let stopped = events.until("card")["card"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    rpc.call("harness_stop", json!({"taskId":"auto-stopped"}));
+    assert_eq!(events.until("cardClosed")["cardId"], stopped);
+    assert_eq!(events.until("status")["state"], "idle");
+    assert!(
+        rpc.reply(
+            "harness_answer",
+            json!({"cardId":stopped,"scope":"once","decision":"allow"})
+        )
+        .get("error")
+        .is_some()
+    );
+
+    fs::remove_file(project.join("changed")).unwrap();
+    start(&mut rpc, "yolo", "full");
+    let (idle, _) = events.finish_turn("yolo");
+    assert!(idle["error"].is_null(), "{idle}");
+    assert!(
+        project.join("changed").exists(),
+        "YOLO could not write in the project"
+    );
+
+    let records = |task: &str| -> Vec<Value> {
+        fs::read_dir(trial.0.join("data"))
+            .unwrap()
+            .flatten()
+            .find_map(|dir| {
+                let session: Value =
+                    serde_json::from_slice(&fs::read(dir.path().join("session.json")).ok()?)
+                        .ok()?;
+                (session["taskId"] == task).then(|| {
+                    fs::read_to_string(dir.path().join("1.jsonl"))
+                        .unwrap()
+                        .lines()
+                        .map(|line| serde_json::from_str(line).unwrap())
+                        .collect()
+                })
+            })
+            .unwrap()
+    };
+    let plan = records("plan");
+    assert!(
+        plan.iter()
+            .any(|entry| entry["role"] == "tool" && entry["exit_code"] == 1),
+        "{plan:?}"
+    );
+    for (task, decision, reason) in [
+        ("plan", "denied", "host not allowed"),
+        ("auto-denied", "denied", "HTTPS access was refused"),
+        ("auto-allowed", "allowed", "user approved HTTPS tunnel"),
+        ("yolo", "denied", "host not allowed"),
+    ] {
+        assert!(
+            records(task).iter().any(|entry| entry["role"] == "proxy"
+                && entry["decision"] == decision
+                && entry["reason"] == reason),
+            "{task}"
+        );
+    }
 }

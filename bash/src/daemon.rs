@@ -1,10 +1,11 @@
 //! Local RPC transport for using the same Bash runner from a terminal client.
 
-use orcharness_rpc::{Event, PROTOCOL_VERSION, Request, Response};
+use crate::proxy::{self, APPROVAL_TIMEOUT};
+use orcharness_rpc::{Event, PROTOCOL_VERSION, Request, Response, session::AnswerCard};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -12,9 +13,10 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SOCKET: &str = "orcharness-kerneld.sock";
 const LOCK: &str = "termorch-kerneld.lock";
@@ -86,9 +88,16 @@ impl Session {
 #[derive(Default)]
 struct State {
     sessions: HashMap<String, Session>,
+    cards: HashMap<String, PendingApproval>,
     subscribers: Vec<Weak<Writer>>,
     shutdown: bool,
     sequence: u64,
+}
+
+struct PendingApproval {
+    card: Value,
+    stream: UnixStream,
+    deadline: Instant,
 }
 
 struct Daemon {
@@ -245,6 +254,7 @@ fn read_sessions(data: &Path) -> Result<State, String> {
         let turns = record["turns"].as_u64().unwrap_or(0) as usize;
         let _ = fs::remove_file(runs.join(format!("{turns}.txt")));
         let _ = fs::remove_file(turn_stop_file(&runs, turns));
+        let _ = fs::remove_file(approval_socket(&runs, turns));
         if record["running"] == true {
             let journal = runs.join(format!("{turns}.jsonl"));
             if journal.is_file() {
@@ -428,8 +438,10 @@ impl Daemon {
                     .iter()
                     .map(|(id, session)| session.view(id))
                     .collect();
-                Ok(json!({ "tasks": tasks, "cards": [], "questions": [] }))
+                let cards: Vec<_> = state.cards.values().map(|pending| &pending.card).collect();
+                Ok(json!({ "tasks": tasks, "cards": cards, "questions": [] }))
             }
+            "harness_answer" => self.answer(params),
             "harness_start" => self.start(params, true),
             "harness_send" | "harness_resume" => self.start(params, false),
             "harness_stop" | "harness_interrupt" => {
@@ -489,12 +501,10 @@ impl Daemon {
         {
             return Err("Bash uses the Claude Code (Bash) engine".into());
         }
-        if params["permissionMode"] != "full" {
-            return Err(
-                "Bash runs commands in Bubblewrap without approval cards. Select --mode full."
-                    .into(),
-            );
-        }
+        let mode = match params["permissionMode"].as_str() {
+            Some(mode @ ("plan" | "auto" | "full")) => mode,
+            _ => return Err("Bash supports Plan, Auto and YOLO (full)".into()),
+        };
         if params["placement"]
             .as_str()
             .is_some_and(|place| place != "folder")
@@ -569,7 +579,14 @@ impl Daemon {
             .map(str::to_owned)
             .or_else(|| session.effort.clone());
         let turn = session.turns + 1;
-        let mut run = Turn::prepare(session, turn, prompt, model.as_deref(), effort.as_deref())?;
+        let mut run = Turn::prepare(
+            session,
+            turn,
+            prompt,
+            model.as_deref(),
+            effort.as_deref(),
+            mode,
+        )?;
         session.turns = turn;
         session.turn_events.push(json!({
             "taskId": id, "kind": "turn.started", "seq": sequence, "turn": turn, "tsMs": now_millis(),
@@ -589,10 +606,116 @@ impl Daemon {
         let response = json!({"taskId": id});
         let daemon = Arc::clone(self);
         thread::spawn(move || {
-            let result = run.complete();
+            let result = if let Some(listener) = run.approvals.take() {
+                let done = AtomicBool::new(false);
+                thread::scope(|scope| {
+                    scope.spawn(|| daemon.listen_for_approvals(&id, turn, &listener, &done));
+                    let result = run.complete();
+                    done.store(true, Ordering::Release);
+                    result
+                })
+            } else {
+                run.complete()
+            };
             daemon.finished(&id, turn, result);
         });
         Ok(response)
+    }
+
+    fn listen_for_approvals(
+        &self,
+        task: &str,
+        turn: usize,
+        listener: &UnixListener,
+        done: &AtomicBool,
+    ) {
+        let stop = self.state.lock().unwrap().sessions[task].stop_file();
+        while !done.load(Ordering::Acquire) && !stop.exists() {
+            match listener.accept() {
+                Ok((stream, _)) => self.network_card(task, turn, stream),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(40));
+                }
+                Err(_) => break,
+            }
+            self.expire_cards(task, false);
+        }
+        self.expire_cards(task, true);
+    }
+
+    fn network_card(&self, task: &str, turn: usize, stream: UnixStream) {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut host = String::new();
+        if BufReader::new(&stream)
+            .take(255)
+            .read_line(&mut host)
+            .is_err()
+        {
+            return;
+        }
+        let Some(host) = host
+            .strip_suffix('\n')
+            .filter(|host| proxy::valid_approval_host(host))
+        else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap();
+        if state.sessions[task].stop_file().exists() {
+            return;
+        }
+        state.sequence += 1;
+        let id = format!("{task}-https-{turn}-{}", state.sequence);
+        let card = json!({
+            "id": id, "taskId": task, "turn": turn, "kind": "host_call", "name": "bash.https",
+            "summary": format!("Allow one HTTPS connection to {host}:443? Bash can send project data to this host."),
+            "input": {"host": host, "port": 443}, "groupable": false,
+        });
+        state.cards.insert(
+            id,
+            PendingApproval {
+                card: card.clone(),
+                stream,
+                deadline: Instant::now() + APPROVAL_TIMEOUT,
+            },
+        );
+        emit(&state, json!({"type": "card", "card": card}));
+    }
+
+    fn expire_cards(&self, task: &str, all: bool) {
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        let expired: Vec<_> = state
+            .cards
+            .iter()
+            .filter(|(_, pending)| {
+                pending.card["taskId"] == task && (all || pending.deadline <= now)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            let _ = finish_card(&mut state, &id, false);
+        }
+    }
+
+    fn answer(&self, params: &Value) -> Answer {
+        let answer: AnswerCard =
+            serde_json::from_value(params.clone()).map_err(|error| error.to_string())?;
+        if answer.scope != "once" || !matches!(answer.decision.as_str(), "allow" | "deny") {
+            return Err("A Bash HTTPS card accepts a single allow or deny".into());
+        }
+        let mut state = self.state.lock().unwrap();
+        let pending = state
+            .cards
+            .get(&answer.card_id)
+            .ok_or("Bash approval already handled or unknown")?;
+        let task = pending.card["taskId"].as_str().expect("Bash card task");
+        if pending.deadline <= Instant::now() || state.sessions[task].stop_file().exists() {
+            let _ = finish_card(&mut state, &answer.card_id, false);
+            return Err("Bash approval expired or the turn stopped".into());
+        }
+        finish_card(&mut state, &answer.card_id, answer.decision == "allow")
+            .map_err(|error| error.to_string())?;
+        Ok(Value::Null)
     }
 
     fn finished(&self, id: &str, turn: usize, result: Result<Finished, String>) {
@@ -626,6 +749,21 @@ impl Daemon {
         emit(&state, status(id, "idle", error.as_deref()));
         self.settled.notify_all();
     }
+}
+
+fn finish_card(state: &mut State, id: &str, allow: bool) -> std::io::Result<()> {
+    let mut pending = state.cards.remove(id).expect("pending card under lock");
+    let _ = pending
+        .stream
+        .set_write_timeout(Some(Duration::from_millis(500)));
+    let result = pending.stream.write_all(if allow { b"1" } else { b"0" });
+    emit(
+        state,
+        json!({
+            "type": "cardClosed", "taskId": pending.card["taskId"], "cardId": id,
+        }),
+    );
+    result
 }
 
 fn validate_project(folder: &Path, data: &Path) -> Result<(), String> {
@@ -700,6 +838,10 @@ fn turn_stop_file(runs: &Path, turn: usize) -> PathBuf {
     runs.join(format!("{turn}.stop"))
 }
 
+fn approval_socket(runs: &Path, turn: usize) -> PathBuf {
+    runs.join(format!("{turn}.approval.sock"))
+}
+
 fn task_id(params: &Value) -> Result<&str, String> {
     params["taskId"]
         .as_str()
@@ -753,6 +895,16 @@ struct Turn {
     command: Command,
     prompt_file: PathBuf,
     journal: PathBuf,
+    approvals: Option<UnixListener>,
+    approval_path: Option<PathBuf>,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if let Some(path) = &self.approval_path {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 impl Turn {
@@ -762,6 +914,7 @@ impl Turn {
         prompt: &str,
         model: Option<&str>,
         effort: Option<&str>,
+        mode: &str,
     ) -> Result<Self, String> {
         let prompt_file = session.runs.join(format!("{turn}.txt"));
         let journal = session.runs.join(format!("{turn}.jsonl"));
@@ -774,8 +927,10 @@ impl Turn {
             .mode(0o600)
             .open(&prompt_file)
             .map_err(|error| error.to_string())?;
-        file.write_all(prompt.as_bytes())
-            .map_err(|error| error.to_string())?;
+        if let Err(error) = file.write_all(prompt.as_bytes()) {
+            let _ = fs::remove_file(&prompt_file);
+            return Err(error.to_string());
+        }
         command
             .arg("run")
             .arg("--task-file")
@@ -787,6 +942,28 @@ impl Turn {
             .arg("--stop-file")
             .arg(&stop_file)
             .args(["--sandbox", "bwrap", "--no-view-media"]);
+        let approval_path = (mode == "auto").then(|| approval_socket(&session.runs, turn));
+        let mut approvals = None;
+        if let Some(path) = &approval_path {
+            let bind = proxy::at_approval_socket(path, |path| UnixListener::bind(path));
+            match bind {
+                Ok(listener) => {
+                    if let Err(error) = listener.set_nonblocking(true) {
+                        let _ = fs::remove_file(path);
+                        let _ = fs::remove_file(&prompt_file);
+                        return Err(error.to_string());
+                    }
+                    approvals = Some(listener);
+                    command.arg("--approval-socket").arg(path);
+                }
+                Err(error) => {
+                    let _ = fs::remove_file(&prompt_file);
+                    return Err(error.to_string());
+                }
+            }
+        } else if mode == "plan" {
+            command.arg("--read-only-project");
+        }
         let identity = if session.resumable {
             "--resume"
         } else {
@@ -810,6 +987,8 @@ impl Turn {
             command,
             prompt_file,
             journal,
+            approvals,
+            approval_path,
         })
     }
 

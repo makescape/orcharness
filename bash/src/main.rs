@@ -239,6 +239,8 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         max_timeout: 600,
         max_async_after: 0,
         sandbox: sandbox::Backend::Bwrap,
+        read_only: false,
+        approval_socket: None,
         policy: Arc::default(),
         session: None,
         resume: false,
@@ -275,6 +277,10 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             }
             "--no-view-media" => {
                 cfg.view_media = false;
+                continue;
+            }
+            "--read-only-project" => {
+                cfg.read_only = true;
                 continue;
             }
             "--meter" => {
@@ -405,6 +411,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             }
             "--session-id" | "--resume" => return Err(format!("{flag}: expected a UUID")),
             "--stop-file" => cfg.stop_file = Some(PathBuf::from(value)),
+            "--approval-socket" => cfg.approval_socket = Some(PathBuf::from(value)),
             "--then" => cfg.then = Some(value.clone()),
             _ => return Err(format!("unknown option {flag}")),
         }
@@ -428,6 +435,14 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         ));
     }
     let docker = matches!(cfg.sandbox, sandbox::Backend::Docker(_));
+    if (cfg.read_only || cfg.approval_socket.is_some())
+        && (cfg.sandbox != sandbox::Backend::Bwrap
+            || !secrets.is_empty()
+            || !allow_hosts.is_empty()
+            || cfg.read_only && cfg.approval_socket.is_some())
+    {
+        return Err("Plan and Auto require Bubblewrap without preset network access".into());
+    }
     if cfg.backend == agent::BackendKind::Api && cfg.effort.is_some() {
         return Err("--effort applies to --backend claude only (claude --effort)".into());
     }

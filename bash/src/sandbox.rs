@@ -107,6 +107,7 @@ pub const SYSTEM_DIRS: &[&str] = &[
 ];
 
 pub struct Sandbox {
+    pub read_only: bool,
     backend: Backend,
     workdir: PathBuf,
     skills_dir: PathBuf,
@@ -407,6 +408,7 @@ impl Sandbox {
             find_sockets(workdir, &mut sockets);
         }
         Ok(Sandbox {
+            read_only: false,
             backend,
             workdir: workdir.to_path_buf(),
             skills_dir: skills_dir.to_path_buf(),
@@ -493,6 +495,11 @@ impl Sandbox {
         let inner_socket = format!("{INNER_DIR}/proxy.sock");
         let mut cmd = Command::new("bwrap");
         let (w, s) = (&self.workdir, &self.skills_dir);
+        let mount = if self.read_only {
+            "--ro-bind"
+        } else {
+            "--bind"
+        };
         cmd.args(["--die-with-parent", "--unshare-all", "--new-session"]);
         // The root is an empty tmpfs: only system directories come from the host.
         for dir in SYSTEM_DIRS {
@@ -508,13 +515,13 @@ impl Sandbox {
             .filter(|h| h.is_absolute() && h != Path::new("/") && h != w);
         match home {
             Some(h) if h.starts_with(w) => {
-                cmd.arg("--bind").args([w, w]).arg("--tmpfs").arg(h);
+                cmd.arg(mount).args([w, w]).arg("--tmpfs").arg(h);
             }
             Some(h) => {
-                cmd.arg("--tmpfs").arg(h).arg("--bind").args([w, w]);
+                cmd.arg("--tmpfs").arg(h).arg(mount).args([w, w]);
             }
             None => {
-                cmd.arg("--bind").args([w, w]);
+                cmd.arg(mount).args([w, w]);
             }
         }
         if !s.starts_with(w) {

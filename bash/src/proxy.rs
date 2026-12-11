@@ -13,7 +13,8 @@
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -34,6 +35,7 @@ pub const MIN_SECRET_LEN: usize = 8;
 pub type Events = Arc<Mutex<Option<Box<dyn FnMut(Value) -> std::io::Result<()> + Send>>>>;
 /// Longest wait for each read of a request head or body from the sandbox.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
 /// User name of the proxy credential (`http://lh:<credential>@127.0.0.1:<port>`).
 pub const USER: &str = "lh";
 
@@ -128,7 +130,12 @@ fn agent_config(loopback: bool) -> ureq::config::ConfigBuilder<ureq::typestate::
 /// Listen on `socket` until the process exits. Returns the random credential
 /// clients must send: the relay port on the host (`--sandbox none`) is open
 /// to every local user.
-pub fn start(socket: &Path, policy: Arc<Policy>, events: Events) -> std::io::Result<String> {
+pub fn start(
+    socket: &Path,
+    policy: Arc<Policy>,
+    events: Events,
+    approval_socket: Option<std::path::PathBuf>,
+) -> std::io::Result<String> {
     let mut random = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
     let credential: String = random.iter().map(|b| format!("{b:02x}")).collect();
@@ -139,6 +146,7 @@ pub fn start(socket: &Path, policy: Arc<Policy>, events: Events) -> std::io::Res
     let listener = UnixListener::bind(socket)?;
     let shared = Arc::new(Shared {
         policy,
+        approval_socket,
         // An upstream can close an idle connection just after ureq probes it.
         agents: [false, true].map(|loopback| {
             agent_config(loopback)
@@ -174,6 +182,7 @@ pub fn start(socket: &Path, policy: Arc<Policy>, events: Events) -> std::io::Res
 
 struct Shared {
     policy: Arc<Policy>,
+    approval_socket: Option<std::path::PathBuf>,
     agents: [ureq::Agent; 2],
     events: Events,
     auth: String,
@@ -368,6 +377,69 @@ fn contains_ci(data: &[u8], needle: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
+/// Open through the private directory's fd to stay within the Unix socket path limit.
+pub fn at_approval_socket<T>(
+    path: &Path,
+    open: impl FnOnce(&Path) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let dir = std::fs::File::open(path.parent().unwrap_or_else(|| Path::new(".")))?;
+    let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let short = std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name);
+    open(&short)
+}
+
+pub fn valid_approval_host(host: &str) -> bool {
+    host.len() <= 253
+        && host
+            .rsplit_once('.')
+            .is_some_and(|(_, tld)| tld.bytes().any(|byte| byte.is_ascii_alphabetic()))
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn approved(path: &Path, host: &str) -> std::io::Result<bool> {
+    let mut socket = at_approval_socket(path, |path| UnixStream::connect(path))?;
+    socket.set_write_timeout(Some(READ_TIMEOUT))?;
+    socket.set_read_timeout(Some(APPROVAL_TIMEOUT + READ_TIMEOUT))?;
+    writeln!(socket, "{host}")?;
+    let mut decision = [0];
+    socket.read_exact(&mut decision)?;
+    Ok(decision[0] == b'1')
+}
+
+fn public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_documentation()
+        || a == 0
+        || a >= 224
+        || a == 100 && (64..=127).contains(&b)
+        || a == 192 && b == 0 && c == 0
+        || a == 198 && (18..=19).contains(&b))
+}
+
+fn connect_public(host: &str) -> std::io::Result<TcpStream> {
+    // Resolve only after approval and connect to a checked IP. This also keeps
+    // the proxy from reaching local services through a public-looking DNS name.
+    let addresses = (host, 443).to_socket_addrs()?;
+    for address in addresses {
+        if matches!(address, SocketAddr::V4(v4) if public_ipv4(*v4.ip()))
+            && let Ok(socket) = TcpStream::connect_timeout(&address, Duration::from_secs(5))
+        {
+            return Ok(socket);
+        }
+    }
+    Err(std::io::Error::other("no reachable public IPv4 address"))
+}
+
 fn handle(mut client: UnixStream, shared: &Shared) {
     let (policy, auth) = (&*shared.policy, shared.auth.as_str());
     let Ok(read_half) = client.try_clone() else {
@@ -437,7 +509,12 @@ fn handle(mut client: UnixStream, shared: &Shared) {
     };
 
     if connect {
-        if !policy.allowed(&host) {
+        let preset = policy.allowed(&host);
+        let approvable = shared
+            .approval_socket
+            .as_ref()
+            .filter(|_| port == 443 && valid_approval_host(&host));
+        if !preset && approvable.is_none() {
             let reason = if policy.secret_host(&host) {
                 "HTTPS tunnels cannot carry secrets: use a plain http:// URL, the proxy adds TLS"
             } else {
@@ -446,11 +523,23 @@ fn handle(mut client: UnixStream, shared: &Shared) {
             decide(&mut client, false, reason, &[]);
             return;
         }
-        if !decide(&mut client, true, "allow-host tunnel", &[]) {
+        let allowed =
+            preset || approvable.is_some_and(|socket| matches!(approved(socket, &host), Ok(true)));
+        let reason = match (preset, allowed) {
+            (true, _) => "allow-host tunnel",
+            (false, true) => "user approved HTTPS tunnel",
+            (false, false) => "HTTPS access was refused",
+        };
+        if !decide(&mut client, allowed, reason, &[]) {
             return;
         }
         let _ = client.set_read_timeout(None);
-        match TcpStream::connect((host.as_str(), port)) {
+        let upstream = if preset {
+            TcpStream::connect((host.as_str(), port))
+        } else {
+            connect_public(&host)
+        };
+        match upstream {
             Ok(upstream) => {
                 let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
                 splice(client, upstream);
@@ -673,6 +762,34 @@ mod tests {
         assert!(forms.iter().any(|f| f == python));
     }
 
+    #[test]
+    fn auto_approvals_accept_only_dns_names_and_public_ipv4_destinations() {
+        assert!(valid_approval_host("downloads.example.com"));
+        for forbidden in [
+            "localhost",
+            "127.0.0.1",
+            "2001:db8::1",
+            "example.com/path",
+            "example.com\n",
+        ] {
+            assert!(!valid_approval_host(forbidden), "{forbidden}");
+        }
+        for forbidden in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.20.1.1",
+            "192.168.0.1",
+            "169.254.169.254",
+            "100.64.1.2",
+            "198.18.0.1",
+            "224.1.2.3",
+            "0.1.2.3",
+        ] {
+            assert!(!public_ipv4(forbidden.parse().unwrap()), "{forbidden}");
+        }
+        assert!(public_ipv4("93.184.216.34".parse().unwrap()));
+    }
+
     /// Upstream that reports "<target> <authorization>|<user-agent>", then
     /// "|<method> <body>" when a body came, and echoes the header. `/hold`
     /// answers once released; HEAD and `/204` answer without a body.
@@ -758,7 +875,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let journal = move |line| tx.send(line).map_err(std::io::Error::other);
         let events: Events = Arc::new(Mutex::new(Some(Box::new(journal))));
-        let credential = start(&socket, Arc::new(policy), Arc::clone(&events)).unwrap();
+        let credential = start(&socket, Arc::new(policy), Arc::clone(&events), None).unwrap();
         let auth = format!("Basic {}", base64(format!("lh:{credential}").as_bytes()));
         (socket, auth, rx, events)
     }

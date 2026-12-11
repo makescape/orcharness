@@ -67,12 +67,19 @@ The detailed trace of requests or tool results is optional.
 
 Point `ORCLI_BASH_HARNESS` at a local executable and choose `--harness bash`.
 The comparison uses Claude Code's existing login. Commands stay inside Bubblewrap.
-Select `--mode full` explicitly to allow commands without approval cards.
 
 ```sh
 export ORCLI_BASH_HARNESS=/absolute/path/to/orcharness-bash
-orcli --harness bash --mode full --model claude-sonnet-4-6 -p "Inspect this project"
+orcli --harness bash --mode plan -p "Inspect this project and propose a plan"
+orcli --harness bash --mode auto
+orcli --harness bash --yolo
 ```
+
+- **Plan** mounts the project read-only and blocks network access.
+- **Auto** is the default. Bash can write in the project. Each connection to a public HTTPS
+  host on port 443 requires a one-time approval. An unattended `-p` run denies the request.
+- **YOLO** allows project writes with the default network block and no approval cards.
+  `--mode full` is the equivalent spelling.
 
 Orcli uses a dedicated Bash data directory. A Bash turn runs in the current folder
 and publishes its answer when the runner completes. For a comparison, use
